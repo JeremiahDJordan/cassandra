@@ -21,19 +21,12 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.util.concurrent.Uninterruptibles;
-import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
 
-import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.config.CassandraRelevantProperties;
-import org.apache.cassandra.db.ReadExecutionController;
-import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
-import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.index.sai.disk.format.Version;
-import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
-import org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher;
 
 import static org.junit.Assert.assertEquals;
 
@@ -1108,32 +1101,7 @@ public class QueryContextTest extends SAITester.Versioned
 
     private QueryContext.Snapshot queryContext(String query, Object[]... rows)
     {
-        // First execute the query with the normal test path to validate the results
         assertRowsIgnoringOrder(execute(query), rows);
-
-        // Get an index searcher for the query
-        ReadCommand command = parseReadCommand(query);
-        StorageAttachedIndexQueryPlan plan = (StorageAttachedIndexQueryPlan) command.indexQueryPlan();
-        Assert.assertNotNull(plan);
-        StorageAttachedIndexSearcher searcher = plan.searcherFor(command);
-
-        // Execute the search for the query and consume the results to popupate the query context
-        try (ReadExecutionController executionController = command.executionController();
-             UnfilteredPartitionIterator partitions = searcher.search(executionController))
-        {
-            while (partitions.hasNext())
-            {
-                try (UnfilteredRowIterator partition = partitions.next())
-                {
-                    while (partition.hasNext())
-                    {
-                        partition.next();
-                    }
-                }
-            }
-        }
-
-        // Return the query context snapshot, which should be populated
-        return searcher.queryContext().snapshot();
+        return searchAndSnapshot(query, Integer.MAX_VALUE);
     }
 }

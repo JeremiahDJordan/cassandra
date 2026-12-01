@@ -148,7 +148,11 @@ public class EmptyIndex implements SearchableIndex
     }
 
     @Override
-    public List<OrderingCollector> collectResultsBy(QueryContext context, Orderer orderer, int limit, long totalRows)
+    public List<OrderingCollector> collectResultsBy(QueryContext context,
+                                                    Orderer orderer,
+                                                    boolean mayPostFilter,
+                                                    int limit,
+                                                    long totalRows)
     {
         return List.of();
     }

@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.cql;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -26,6 +27,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -37,6 +39,8 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
@@ -598,6 +602,32 @@ public class BM25Test extends SAITester
                        row(3),  // 3 occurrences
                        row(2),  // 2 occurrences
                        row(1)); // 1 occurrence
+        });
+    }
+
+    @Test
+    public void testSortThenFilterPastKeptDocuments() throws Throwable
+    {
+        // Every document has the same score, so they are returned in token order, and only the keys with the highest
+        // tokens match the filter. More documents are tied than a segment's ordered scan keeps at a time, so it reads
+        // the postings again from within the tied documents.
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, p int, v text)");
+        createAnalyzedIndex();
+        createIndex("CREATE CUSTOM INDEX ON %s(p) USING 'StorageAttachedIndex'");
+
+        int rows = 4000;
+        List<Integer> keysByToken = IntStream.range(0, rows).boxed()
+                                             .sorted(Comparator.comparingLong(k -> Murmur3Partitioner.instance.getToken(Int32Type.instance.decompose(k)).getLongValue()))
+                                             .collect(Collectors.toList());
+        List<Integer> matching = keysByToken.subList(rows - 400, rows);
+        for (int k = 0; k < rows; k++)
+            execute("INSERT INTO %s (k, p, v) VALUES (?, ?, 'apple word')", k, matching.contains(k) ? 0 : 1);
+
+        beforeAndAfterFlush(() ->
+        {
+            var result = execute("SELECT k FROM %s WHERE p = 0 ORDER BY v BM25 OF 'apple' LIMIT 10 " +
+                                 "WITH optimizer_options = {'hybrid_sort_order': 'sort_then_filter'}");
+            assertRows(result, matching.subList(0, 10).stream().map(k -> row(k)).toArray(Object[][]::new));
         });
     }
 

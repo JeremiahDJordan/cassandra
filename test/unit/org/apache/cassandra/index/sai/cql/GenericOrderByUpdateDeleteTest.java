@@ -69,6 +69,76 @@ public class GenericOrderByUpdateDeleteTest extends SAITester
     }
 
     @Test
+    public void testNaNOverwrittenByNaNWithOtherBits() throws Throwable
+    {
+        for (String type : new String[]{ "double", "float" })
+        {
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, val " + type + ")");
+            createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+
+            // a NaN with the sign bit set, which the index orders before every other value
+            String negativeNaN = type.equals("double") ? "blobAsDouble(0xfff8000000000000)" : "blobAsFloat(0xffc00000)";
+            execute("INSERT INTO %s (pk, val) VALUES (0, " + negativeNaN + ')');
+            execute("INSERT INTO %s (pk, val) VALUES (1, 0)");
+            // the type compares the two NaNs as equal, the index orders this one after every other value
+            execute("UPDATE %s SET val = NaN WHERE pk = 0");
+
+            assertRows(execute("SELECT pk FROM %s WHERE val > 0.5"), row(0));
+            assertRows(execute("SELECT pk FROM %s ORDER BY val DESC LIMIT 1"), row(0));
+            flush();
+            assertRows(execute("SELECT pk FROM %s ORDER BY val DESC LIMIT 1"), row(0));
+        }
+    }
+
+    @Test
+    public void testDecimalOverwrittenByEqualValueWithOtherBytes() throws Throwable
+    {
+        for (String newValue : new String[]{ "1.00", "1.000" })
+        {
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, val decimal)");
+            createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+            execute("INSERT INTO %s (pk, val) VALUES (0, 1.0)");
+            execute("INSERT INTO %s (pk, val) VALUES (1, 1.0)");
+            execute("UPDATE %s SET val = " + newValue + " WHERE pk = 0");
+
+            beforeAndAfterFlush(() -> {
+                assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE val = 1"), row(0), row(1));
+                assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE val > 0"), row(0), row(1));
+                assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE val <= 1"), row(0), row(1));
+            });
+        }
+
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val decimal)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, val) VALUES (0, 100)");
+        execute("INSERT INTO %s (pk, val) VALUES (1, 100)");
+        execute("UPDATE %s SET val = 1E+2 WHERE pk = 0");
+        beforeAndAfterFlush(() -> assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE val = 100"), row(0), row(1)));
+    }
+
+    @Test
+    public void testValueOverwrittenByOneWithTheSameTruncatedTerm() throws Throwable
+    {
+        // the index truncates the terms of varint and decimal values, so these two have the same term
+        String oldValue = "1" + "0".repeat(68) + '1';
+        String newValue = "1" + "0".repeat(68) + '2';
+        for (String type : new String[]{ "varint", "decimal" })
+        {
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, val " + type + ')');
+            createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+            execute("INSERT INTO %s (pk, val) VALUES (0, " + oldValue + ')');
+            execute("INSERT INTO %s (pk, val) VALUES (1, " + oldValue + ')');
+            execute("UPDATE %s SET val = " + newValue + " WHERE pk = 0");
+
+            beforeAndAfterFlush(() -> {
+                assertRows(execute("SELECT pk FROM %s WHERE val = " + newValue), row(0));
+                assertRows(execute("SELECT pk FROM %s WHERE val > " + oldValue), row(0));
+                assertRows(execute("SELECT pk FROM %s WHERE val = " + oldValue), row(1));
+            });
+        }
+    }
+
+    @Test
     public void endToEndTextOrderingTest() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, str_val text)");

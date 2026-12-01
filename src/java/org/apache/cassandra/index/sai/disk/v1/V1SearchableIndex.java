@@ -276,13 +276,17 @@ public class V1SearchableIndex implements SearchableIndex
     }
 
     @Override
-    public List<OrderingCollector> collectResultsBy(QueryContext context, Orderer orderer, int limit, long totalRows)
+    public List<OrderingCollector> collectResultsBy(QueryContext context,
+                                                    Orderer orderer,
+                                                    boolean mayPostFilter,
+                                                    int limit,
+                                                    long totalRows)
     {
         var collectors = new ArrayList<OrderingCollector>(segments.size());
         for (Segment segment : segments)
         {
             var segmentLimit = segment.proportionalAnnLimit(limit, totalRows);
-            collectors.add(segment.collectResultsBy(context, orderer, segmentLimit));
+            collectors.add(segment.collectResultsBy(context, orderer, mayPostFilter, segmentLimit));
         }
         return collectors;
     }

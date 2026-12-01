@@ -70,6 +70,9 @@ public class Segment implements Closeable
 
     private final IndexSearcher index;
 
+    // the term count summed from the document lengths if the metadata doesn't store it, or -1 until it is summed
+    private volatile long summedTermCount = -1;
+
     public Segment(IndexContext indexContext, SSTableContext sstableContext, PerIndexFiles indexFiles, SegmentMetadata metadata) throws IOException
     {
         this.minKeyBound = metadata.minKey.token().minKeyBound();
@@ -137,6 +140,8 @@ public class Segment implements Closeable
     {
         if (metadata.totalTermCount != SegmentMetadata.INVALID_TOTAL_TERM_COUNT)
             return metadata.totalTermCount;
+        if (summedTermCount >= 0)
+            return summedTermCount;
 
         SegmentMetadata.ComponentMetadata docLengthsMeta = metadata.componentMetadatas.getOptional(IndexComponentType.DOC_LENGTHS);
         if (docLengthsMeta == null)
@@ -145,7 +150,8 @@ public class Segment implements Closeable
         try (FileHandle docLengths = indexFiles.docLengths();
              DocLengthsReader reader = new DocLengthsReader(docLengths, docLengthsMeta, indexFiles.usedPerIndexComponents().version()))
         {
-            return reader.sum(Math.toIntExact(metadata.maxSSTableRowId - metadata.segmentRowIdOffset), context);
+            summedTermCount = reader.sum(Math.toIntExact(metadata.maxSSTableRowId - metadata.segmentRowIdOffset), context);
+            return summedTermCount;
         }
     }
 
@@ -207,9 +213,9 @@ public class Segment implements Closeable
         return index.orderResultsBy(sstableContext.sstable, context, keys, orderer, limit);
     }
 
-    public OrderingCollector collectResultsBy(QueryContext context, Orderer orderer, int limit)
+    public OrderingCollector collectResultsBy(QueryContext context, Orderer orderer, boolean mayPostFilter, int limit)
     {
-        return index.collectResultsBy(sstableContext.sstable, context, orderer, limit);
+        return index.collectResultsBy(sstableContext.sstable, context, orderer, mayPostFilter, limit);
     }
 
     @Override

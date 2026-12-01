@@ -76,11 +76,14 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
@@ -1183,6 +1186,33 @@ public class SAITester extends CQLTester
         {
             searcher.abort();
         }
+    }
+
+    /**
+     * Runs the replica search of the given query, reading at most the given number of rows of its result, and returns
+     * the query context of the search.
+     */
+    protected QueryContext.Snapshot searchAndSnapshot(String query, int maxRows)
+    {
+        ReadCommand command = parseReadCommand(query);
+        StorageAttachedIndexSearcher searcher = ((StorageAttachedIndexQueryPlan) command.indexQueryPlan()).searcherFor(command);
+        int rows = 0;
+        try (ReadExecutionController executionController = command.executionController();
+             UnfilteredPartitionIterator partitions = searcher.search(executionController))
+        {
+            while (rows < maxRows && partitions.hasNext())
+            {
+                try (UnfilteredRowIterator partition = partitions.next())
+                {
+                    while (rows < maxRows && partition.hasNext())
+                    {
+                        if (partition.next().isRow())
+                            rows++;
+                    }
+                }
+            }
+        }
+        return searcher.queryContext().snapshot();
     }
 
     protected void assertQueryHasSubplan(String select, Class<? extends Plan.AnyIndexScan> indexScan, Object[]... rows)

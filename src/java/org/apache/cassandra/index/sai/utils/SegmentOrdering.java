@@ -61,8 +61,15 @@ public interface SegmentOrdering
 
     /**
      * Returns a collector that orders the keys it is given by score. Only ANN supports it.
+     *
+     * @param mayPostFilter whether the collector may stop taking keys and search the whole index, leaving the rows
+     * that don't match the keys to the post-filter of the query
      */
-    default OrderingCollector collectResultsBy(SSTableReader reader, QueryContext context, Orderer orderer, int limit)
+    default OrderingCollector collectResultsBy(SSTableReader reader,
+                                               QueryContext context,
+                                               Orderer orderer,
+                                               boolean mayPostFilter,
+                                               int limit)
     {
         throw new UnsupportedOperationException();
     }

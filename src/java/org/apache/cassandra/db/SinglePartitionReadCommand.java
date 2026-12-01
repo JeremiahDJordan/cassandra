@@ -1112,14 +1112,12 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
             }
         }
 
-        cfs.metric.updateSSTableIterated(metricsCollector.getMergedSSTables(), view.sstables.size(), Clock.Global.nanoTime() - startTimeNanos);
-
         if (result == null || result.isEmpty())
+        {
+            cfs.metric.updateSSTableIterated(metricsCollector.getMergedSSTables(), view.sstables.size(), Clock.Global.nanoTime() - startTimeNanos);
             return EmptyIterators.unfilteredRow(metadata(), partitionKey(), false);
+        }
 
-        DecoratedKey key = result.partitionKey();
-        cfs.metric.topReadPartitionFrequency.addSample(key.getKey(), 1);
-        cfs.metric.topReadPartitionSSTableCount.addSample(key.getKey(), metricsCollector.getMergedSSTables());
         StorageHook.instance.reportRead(cfs.metadata.id, partitionKey());
 
         UnfilteredRowIterator iterator = result.unfilteredIterator(columnFilter(), Slices.ALL, clusteringIndexFilter().isReversed());
@@ -1142,17 +1140,15 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         UnfilteredRowIterator iter = makeRowIterator(cfs, sstable, filter, metricsCollector);
         try
         {
-            cfs.metric.updateSSTableIterated(metricsCollector.getMergedSSTables(), view.sstables.size(), Clock.Global.nanoTime() - startTimeNanos);
             if (iter.isEmpty())
             {
+                cfs.metric.updateSSTableIterated(metricsCollector.getMergedSSTables(), view.sstables.size(), Clock.Global.nanoTime() - startTimeNanos);
                 iter.close();
                 return EmptyIterators.unfilteredRow(metadata(), partitionKey(), false);
             }
 
             if (!sstable.isRepaired())
                 controller.updateMinOldestUnrepairedTombstone(iter.stats().minLocalDeletionTime);
-            cfs.metric.topReadPartitionFrequency.addSample(partitionKey().getKey(), 1);
-            cfs.metric.topReadPartitionSSTableCount.addSample(partitionKey().getKey(), metricsCollector.getMergedSSTables());
             StorageHook.instance.reportRead(cfs.metadata.id, partitionKey());
 
             UnfilteredRowIterator wrapped = rowTransformer != null ? Transformation.apply(iter, rowTransformer.apply(sstable.getId()))

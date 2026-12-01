@@ -107,6 +107,10 @@ Upgrading
     - memtable_offheap_space: 0 is now rejected at startup when memtable_allocation_type is
     offheap_buffers or offheap_objects. Set a positive memtable_offheap_space, or an allocation
     type that does not allocate off-heap. See CASSANDRA-21019.
+    - ANN queries on an index on a partition key vector of a table with static columns return every live row of a
+      matching partition. Indexes flushed by earlier releases miss rows in filter-then-sort queries until their
+      sstables are compacted or the index is rebuilt (nodetool rebuild_index, one node at a time, once every node is
+      upgraded).
 
 5.0.7
 ======

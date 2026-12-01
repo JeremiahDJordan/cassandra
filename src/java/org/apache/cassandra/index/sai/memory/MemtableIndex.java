@@ -86,6 +86,14 @@ public interface MemtableIndex extends MemtableOrdering
      */
     long estimateMatchingRowsCount(Expression expression);
 
+    /**
+     * As {@link #estimateMatchingRowsCount(Expression)}, for the rows a search of the given key range reads.
+     */
+    default long estimateMatchingRowsCount(Expression expression, AbstractBounds<PartitionPosition> keyRange)
+    {
+        return estimateMatchingRowsCount(expression);
+    }
+
     Iterator<Pair<ByteComparable.Preencoded, List<MemoryIndex.PkWithFrequency>>> iterator(DecoratedKey min, DecoratedKey max);
 
     static MemtableIndex createIndex(IndexContext indexContext, Memtable mt)

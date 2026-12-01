@@ -237,7 +237,8 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         if (oldRemaining == 0 && newRemaining == 0)
             return;
 
-        if (oldRemaining == newRemaining && validator.compare(oldValue, newValue) == 0)
+        // equal bytes, because values the type compares as equal, such as NaNs, can have different index terms
+        if (oldRemaining == newRemaining && oldValue.equals(newValue))
             return;
 
         RequestSensors sensors = requestTracker.get();
@@ -401,6 +402,21 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
     @Override
     public long estimateMatchingRowsCount(Expression expression)
     {
+        return estimateMatchingRowsCount(expression, 0, shardCount() - 1);
+    }
+
+    /**
+     * As {@link #estimateMatchingRowsCount(Expression)}, for the shards of the given key range, which are those a
+     * search of the range reads.
+     */
+    @Override
+    public long estimateMatchingRowsCount(Expression expression, AbstractBounds<PartitionPosition> keyRange)
+    {
+        return estimateMatchingRowsCount(expression, boundaries.getShardForToken(keyRange.left.getToken()), getEndShardForBounds(keyRange));
+    }
+
+    private long estimateMatchingRowsCount(Expression expression, int firstShard, int lastShard)
+    {
         // Control how many shards are taken for estimating the number of keys matching the query expression.
         // Shards are taken until we reach at least MIN_MATCHING_ROWS matching rows
         // or the total number of indexed rows in all the shards we considered reaches MIN_INDEXED_ROWS.
@@ -417,7 +433,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         long indexedRows = 0;
         int processedShards = 0;
 
-        for (int shard = 0; shard < shardCount(); ++shard)
+        for (int shard = firstShard; shard <= lastShard; ++shard)
         {
             assert rangeIndexes[shard] != null;
             matchingRows += rangeIndexes[shard].estimateMatchingRowsCount(expression);
@@ -431,7 +447,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         }
 
         assert processedShards >= 1 : "Must process at least one shard for estimating matching rows count";
-        return Math.round(matchingRows * (double) (shardCount()) / processedShards);
+        return Math.round(matchingRows * (double) (lastShard - firstShard + 1) / processedShards);
     }
 
     @Override

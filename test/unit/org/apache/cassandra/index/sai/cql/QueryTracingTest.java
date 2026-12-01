@@ -152,6 +152,21 @@ public class QueryTracingTest extends SAITester
                               "bkdSegmentsHit: 0");
     }
 
+    @Test
+    public void testBm25MetricsTracing()
+    {
+        createTable("CREATE TABLE %s(k int PRIMARY KEY, b text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        for (int k = 0; k < 3000; k++)
+            execute("INSERT INTO %s(k, b) VALUES (?, 'apple pie')", k);
+        flush();
+        for (int k = 1; k < 3000; k++)
+            execute("DELETE FROM %s WHERE k = ?", k);
+
+        // the ordered scan reads the postings again for the documents after the deleted ones
+        assertTraceHasMetrics("SELECT k FROM %s ORDER BY b BM25 OF 'apple pie' LIMIT 10", "rowsReturned: 1\n");
+    }
+
     private void assertTraceHasMetrics(String query, String... expected)
     {
         assertTraceHas(query, "Index query took", expected);

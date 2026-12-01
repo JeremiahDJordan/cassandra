@@ -79,6 +79,16 @@ public class TopKSelector<T> extends BinaryHeap
         }
     }
 
+    /**
+     * @return the largest of the kept items once the limit is reached, which a later item must be smaller than to be
+     * kept, or null before that
+     */
+    @SuppressWarnings("unchecked")
+    public T largestKept()
+    {
+        return size == heap.length && size > 0 ? (T) top() : null;
+    }
+
     public void addAll(Iterable<? extends T> items)
     {
         for (T item : items)

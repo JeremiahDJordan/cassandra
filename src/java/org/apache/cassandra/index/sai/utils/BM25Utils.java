@@ -26,7 +26,8 @@ import java.util.Map;
 import javax.annotation.Nullable;
 
 import io.github.jbellis.jvector.graph.NodeQueue;
-import io.github.jbellis.jvector.util.BoundedLongHeap;
+import io.github.jbellis.jvector.util.GrowableLongHeap;
+import io.github.jbellis.jvector.util.NumericUtils;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.index.sai.IndexContext;
@@ -139,14 +140,22 @@ public class BM25Utils
     {
         assert source instanceof Memtable || source instanceof SSTableId : "Invalid source " + source.getClass();
 
-        // data structures for document stats and frequencies
-        ArrayList<DocTF> documents = new ArrayList<>();
-
-        // Compute TF within each document
+        // Score each document as it is read, so that only its key and score are kept
+        ArrayList<PrimaryKeyWithSortKey> keys = new ArrayList<>();
+        var nodeQueue = new NodeQueue(new GrowableLongHeap(16), NodeQueue.Order.MAX_HEAP);
+        double[] idf = idf(docStats, queryTerms);
         try
         {
             while (docIterator.hasNext())
-                documents.add(docIterator.next());
+            {
+                if ((keys.size() & (DOCUMENTS_PER_CHECKPOINT - 1)) == 0)
+                    queryContext.checkpoint();
+                var doc = docIterator.next();
+                float score = score(doc, idf, docStats.getAvgDocLength(), queryTerms);
+                nodeQueue.push(keys.size(), score);
+                keys.add(source instanceof Memtable ? doc.primaryKey(indexContext, (Memtable) source, score)
+                                                    : doc.primaryKey(indexContext, (SSTableId<?>) source, score));
+            }
         }
         catch (Throwable t)
         {
@@ -154,95 +163,95 @@ public class BM25Utils
             throw t;
         }
 
-        if (documents.isEmpty())
+        if (keys.isEmpty())
         {
             FileUtils.closeQuietly(docIterator);
             return CloseableIterator.emptyIterator();
         }
 
-        // Calculate BM25 scores.
-        // Uses a NodeQueue that avoids allocating an object for each document.
-        var nodeQueue = new NodeQueue(new BoundedLongHeap(documents.size()), NodeQueue.Order.MAX_HEAP);
-        // Create an anonymous NodeScoreIterator that holds the logic for computing BM25
-        var iter = new NodeQueue.NodeScoreIterator() {
-            int current = 0;
+        return new NodeQueueDocTFIterator(nodeQueue, keys, docIterator);
+    }
 
-            @Override
-            public boolean hasNext() {
-                return current < documents.size();
-            }
-
-            @Override
-            public int pop() {
-                if ((current & (DOCUMENTS_PER_CHECKPOINT - 1)) == 0)
-                    queryContext.checkpoint();
-                return current++;
-            }
-
-            @Override
-            public float topScore() {
-                // Compute BM25 for the current document
-                return scoreDoc(documents.get(current),
-                                docStats.getFrequencies(), docStats.getDocCount(), docStats.getAvgDocLength(),
-                                queryTerms);
-            }
-        };
-        // pushMany is an O(n) operation where n is the final size of the queue. Iterative calls to push is O(n log n).
-        try
+    /**
+     * @return the inverse document frequency of each query term, in the order of the query terms
+     */
+    public static double[] idf(DocBm25Stats docStats, List<ByteBuffer> queryTerms)
+    {
+        long docCount = docStats.getDocCount();
+        double[] idf = new double[queryTerms.size()];
+        for (int i = 0; i < idf.length; i++)
         {
-            nodeQueue.pushMany(iter, documents.size());
+            Long df = docStats.getFrequencies().get(queryTerms.get(i));
+            // we shouldn't have more hits for a term than we counted total documents
+            assert df <= docCount : String.format("df=%d, totalDocs=%d", df, docCount);
+            idf[i] = Math.log(1 + (docCount - df + 0.5) / (df + 0.5));
         }
-        catch (Throwable t)
-        {
-            FileUtils.closeQuietly(docIterator);
-            throw t;
-        }
-
-        return new NodeQueueDocTFIterator(nodeQueue, documents, indexContext, source, docIterator);
+        return idf;
     }
 
     /**
      * Scores one document with the query-wide statistics, as {@link #computeScores} does.
+     *
+     * @param idf the inverse document frequencies from {@link #idf}
      */
-    public static float score(DocTF doc, DocBm25Stats docStats, List<ByteBuffer> queryTerms)
-    {
-        return scoreDoc(doc, docStats.getFrequencies(), docStats.getDocCount(), docStats.getAvgDocLength(), queryTerms);
-    }
-
-    private static float scoreDoc(DocTF doc, Map<ByteBuffer, Long> frequencies, long docCount, double avgDocLength, List<ByteBuffer> queryTerms)
+    public static float score(DocTF doc, double[] idf, double avgDocLength, List<ByteBuffer> queryTerms)
     {
         double score = 0.0;
-        for (var queryTerm : queryTerms)
-        {
-            int tf = doc.getTermFrequency(queryTerm);
-            Long df = frequencies.get(queryTerm);
-            // we shouldn't have more hits for a term than we counted total documents
-            assert df <= docCount : String.format("df=%d, totalDocs=%d", df, docCount);
-
-            double normalizedTf = tf / (tf + K1 * (1 - B + B * doc.termCount() / avgDocLength));
-            double idf = Math.log(1 + (docCount - df + 0.5) / (df + 0.5));
-            double deltaScore = normalizedTf * idf;
-            assert deltaScore >= 0 : String.format("BM25 score for tf=%d, df=%d, tc=%d, totalDocs=%d is %f",
-                                                   tf, df, doc.termCount(), docCount, deltaScore);
-            score += deltaScore;
-        }
+        for (int i = 0; i < idf.length; i++)
+            score += termScore(doc.getTermFrequency(queryTerms.get(i)), doc.termCount(), idf[i], avgDocLength);
         return (float) score;
+    }
+
+    /**
+     * @param termFrequencies the frequency of each query term in the document, in the order of the query terms
+     * @param idf the inverse document frequencies from {@link #idf}
+     */
+    public static float score(int[] termFrequencies, int termCount, double[] idf, double avgDocLength)
+    {
+        double score = 0.0;
+        for (int i = 0; i < idf.length; i++)
+            score += termScore(termFrequencies[i], termCount, idf[i], avgDocLength);
+        return (float) score;
+    }
+
+    private static double termScore(int tf, int termCount, double idf, double avgDocLength)
+    {
+        double normalizedTf = tf / (tf + K1 * (1 - B + B * termCount / avgDocLength));
+        double deltaScore = normalizedTf * idf;
+        assert deltaScore >= 0 : String.format("BM25 score for tf=%d, tc=%d, idf=%f is %f",
+                                               tf, termCount, idf, deltaScore);
+        return deltaScore;
+    }
+
+    /**
+     * Encodes a score and a document ordinal in a long that sorts as the documents are returned in descending order:
+     * by score, then by ascending ordinal, as a {@link NodeQueue} in {@link NodeQueue.Order#MAX_HEAP} order pops them.
+     */
+    public static long encode(float score, int ordinal)
+    {
+        return ((long) NumericUtils.floatToSortableInt(score) << 32) | (~ordinal & 0xFFFFFFFFL);
+    }
+
+    public static float decodeScore(long encoded)
+    {
+        return NumericUtils.sortableIntToFloat((int) (encoded >> 32));
+    }
+
+    public static int decodeOrdinal(long encoded)
+    {
+        return ~(int) encoded;
     }
 
     private static class NodeQueueDocTFIterator extends AbstractIterator<PrimaryKeyWithSortKey>
     {
         private final NodeQueue nodeQueue;
-        private final List<DocTF> documents;
-        private final IndexContext indexContext;
-        private final Object source;
+        private final List<PrimaryKeyWithSortKey> keys;
         private final CloseableIterator<DocTF> docIterator;
 
-        NodeQueueDocTFIterator(NodeQueue nodeQueue, List<DocTF> documents, IndexContext indexContext, Object source, CloseableIterator<DocTF> docIterator)
+        NodeQueueDocTFIterator(NodeQueue nodeQueue, List<PrimaryKeyWithSortKey> keys, CloseableIterator<DocTF> docIterator)
         {
             this.nodeQueue = nodeQueue;
-            this.documents = documents;
-            this.indexContext = indexContext;
-            this.source = source;
+            this.keys = keys;
             this.docIterator = docIterator;
         }
 
@@ -252,13 +261,7 @@ public class BM25Utils
             if (nodeQueue.size() == 0)
                 return endOfData();
 
-            var score = nodeQueue.topScore();
-            var node = nodeQueue.pop();
-            var doc = documents.get(node);
-            if (source instanceof Memtable)
-                return doc.primaryKey(indexContext, (Memtable) source, score);
-            else
-                return doc.primaryKey(indexContext, (SSTableId<?>) source, score);
+            return keys.get(nodeQueue.pop());
         }
 
         @Override
