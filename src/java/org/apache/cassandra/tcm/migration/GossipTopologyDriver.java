@@ -1000,7 +1000,9 @@ public final class GossipTopologyDriver
         {
             if (answer.right.kind() == Discovery.DiscoveredNodes.Kind.CMS_ONLY)
                 throw new IllegalStateException("The cluster metadata service was initialized while this node joined the ring; " +
-                                                "restart this node to join through the metadata service");
+                                                (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(6)
+                                                 ? "restart this node with storage_compatibility_mode: NONE"
+                                                 : "restart this node") + " to join through the metadata service");
         }
     }
 

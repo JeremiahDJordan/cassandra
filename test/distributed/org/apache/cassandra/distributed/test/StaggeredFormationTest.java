@@ -41,8 +41,8 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A new cluster in storage compatibility mode NONE whose seeds start one at a time: each waits in its shadow round for
- * every other seed, which answers once it is listening, so the cluster forms soon after the last seed starts.
+ * A new cluster whose seeds start one at a time: each waits in its shadow round for every other seed, which answers
+ * once it is listening, so the cluster forms soon after the last seed starts.
  */
 public class StaggeredFormationTest extends TestBaseImpl
 {
@@ -53,15 +53,40 @@ public class StaggeredFormationTest extends TestBaseImpl
     @Test
     public void testSeedsStartedOneAtATime() throws Throwable
     {
-        IInstanceConfig.ParameterizedClass seeds = new IInstanceConfig.ParameterizedClass(SimpleSeedProvider.class.getName(),
-                                                                                          Collections.singletonMap("seeds", "127.0.0.1,127.0.0.2,127.0.0.3"));
         // longer than the formation may take, so that waiting for the next attempt's syns fails the test
         try (WithProperties properties = new WithProperties().set(TCM_SHADOW_ROUND_TIMEOUT, 30000);
-             Cluster cluster = Cluster.build(NODES)
-                                      .withConfig(config -> config.with(NETWORK, GOSSIP)
-                                                                  .set("storage_compatibility_mode", "NONE")
-                                                                  .set("seed_provider", seeds))
-                                      .createWithoutStarting())
+             Cluster cluster = startOneAtATime("NONE"))
+        {
+            for (int n = 1; n <= NODES; n++)
+                assertThat(cluster.get(n).callOnInstance(() -> ClusterMetadata.current().epoch.isAfter(Epoch.FIRST))).isTrue();
+        }
+    }
+
+    /**
+     * In a source mode, a seed that finds no ring founds one, and the seeds that founded rings at the same time merge
+     * them through gossip.
+     */
+    @Test
+    public void testSeedsStartedOneAtATimeInHcd2() throws Throwable
+    {
+        try (WithProperties properties = new WithProperties().set(TCM_SHADOW_ROUND_TIMEOUT, 30000);
+             Cluster cluster = startOneAtATime("HCD_2"))
+        {
+            init(cluster);
+            GossipModeClusterTest.awaitGossipModeRing(cluster);
+        }
+    }
+
+    private static Cluster startOneAtATime(String mode) throws Throwable
+    {
+        IInstanceConfig.ParameterizedClass seeds = new IInstanceConfig.ParameterizedClass(SimpleSeedProvider.class.getName(),
+                                                                                          Collections.singletonMap("seeds", "127.0.0.1,127.0.0.2,127.0.0.3"));
+        Cluster cluster = Cluster.build(NODES)
+                                 .withConfig(config -> config.with(NETWORK, GOSSIP)
+                                                             .set("storage_compatibility_mode", mode)
+                                                             .set("seed_provider", seeds))
+                                 .createWithoutStarting();
+        try
         {
             long start = System.nanoTime();
             List<CompletableFuture<Void>> starts = new ArrayList<>();
@@ -76,8 +101,12 @@ public class StaggeredFormationTest extends TestBaseImpl
             long formationMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
             logger.info("The cluster formed in {} ms", formationMillis);
             assertThat(formationMillis).isLessThan(30000);
-            for (int n = 1; n <= NODES; n++)
-                assertThat(cluster.get(n).callOnInstance(() -> ClusterMetadata.current().epoch.isAfter(Epoch.FIRST))).isTrue();
+            return cluster;
+        }
+        catch (Throwable t)
+        {
+            cluster.close();
+            throw t;
         }
     }
 }

@@ -72,22 +72,22 @@ public class SchemaTablesCompatibilityModeTest extends TestBaseImpl
     }
 
     /**
-     * DataStax 5.0 writes allow_auto_snapshot and incremental_backups in HCD_1 too, as HCD_2 does.
+     * DataStax 5.0 writes allow_auto_snapshot and incremental_backups in HCD_1 too, as HCD_2 does. A node restarted from
+     * UPGRADING back into HCD_1 replays the compaction_history rows written in UPGRADING.
      */
     @Test
     public void testSwitchToHcd1ModeWithoutDrain() throws Throwable
     {
         try (Cluster cluster = init(Cluster.create(1, config -> config.set("materialized_views_enabled", true)
-                                                                      .set("storage_compatibility_mode", StorageCompatibilityMode.HCD_2.toString()))))
+                                                                      .set("storage_compatibility_mode", StorageCompatibilityMode.HCD_1.toString()))))
         {
+            restart(cluster, StorageCompatibilityMode.UPGRADING);
             createTableAndView(cluster, "flushed");
-            cluster.get(1).flush(SchemaConstants.SCHEMA_KEYSPACE_NAME);
 
-            // only in the commit log: a table and view, and compaction_history rows with compaction_properties
+            // only in the commit log: compaction_history rows with compaction_properties
             CassandraRelevantProperties.UNSAFE_SYSTEM.setBoolean(true);
             try
             {
-                createTableAndView(cluster, "logged");
                 for (int i = 0; i < 2; i++)
                 {
                     cluster.coordinator(1).execute("INSERT INTO " + KEYSPACE + ".flushed (k, v) VALUES (?, 1)", ALL, i);
@@ -103,15 +103,12 @@ public class SchemaTablesCompatibilityModeTest extends TestBaseImpl
             cluster.get(1).config().set("storage_compatibility_mode", StorageCompatibilityMode.HCD_1.toString());
             cluster.get(1).startup();
 
-            for (String table : new String[]{ "flushed", "logged" })
-            {
-                cluster.coordinator(1).execute("INSERT INTO " + KEYSPACE + '.' + table + " (k, v) VALUES (5, 2)", ALL);
-                assertRows(cluster.coordinator(1).execute("SELECT v FROM " + KEYSPACE + '.' + table + " WHERE k = 5", ALL), row(2));
-            }
+            cluster.coordinator(1).execute("INSERT INTO " + KEYSPACE + ".flushed (k, v) VALUES (5, 2)", ALL);
+            assertRows(cluster.coordinator(1).execute("SELECT v FROM " + KEYSPACE + ".flushed WHERE k = 5", ALL), row(2));
             assertRows(cluster.coordinator(1).execute("SELECT table_name, allow_auto_snapshot, incremental_backups FROM system_schema.tables WHERE keyspace_name = ?", ALL, KEYSPACE),
-                       row("flushed", false, false), row("logged", false, false));
+                       row("flushed", false, false));
             assertRows(cluster.coordinator(1).execute("SELECT view_name, allow_auto_snapshot, incremental_backups FROM system_schema.views WHERE keyspace_name = ?", ALL, KEYSPACE),
-                       row("flushed_view", false, false), row("logged_view", false, false));
+                       row("flushed_view", false, false));
             // the schema a node loads from its schema tables in gossip mode
             assertThat(cluster.get(1).callOnInstance(() -> {
                 Set<String> enabled = new HashSet<>();
@@ -134,18 +131,27 @@ public class SchemaTablesCompatibilityModeTest extends TestBaseImpl
                              + " WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k) WITH allow_auto_snapshot = false AND incremental_backups = false");
     }
 
+    /**
+     * A node restarted from HCD_2 into UPGRADING keeps the schema tables of the HCD_2 family, and replays its commit log
+     * in HCD_2.
+     */
     @Test
     public void testSwitchFromUpgradingToHcd2ModeWithoutDrain() throws Throwable
     {
         try (Cluster cluster = init(Cluster.create(1, config -> config.set("accord.enabled", true)
-                                                                      .set("storage_compatibility_mode", StorageCompatibilityMode.UPGRADING.toString()))))
+                                                                      .set("storage_compatibility_mode", StorageCompatibilityMode.HCD_2.toString()))))
         {
-            // only in the commit log: fast_path of a keyspace and a table, and auto_repair of a table
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".flushed (k int PRIMARY KEY, v int)");
+            restart(cluster, StorageCompatibilityMode.UPGRADING);
+            assertThat(cluster.coordinator(1).executeWithResult("SELECT * FROM system_schema.keyspaces", ALL).names()).doesNotContain("fast_path");
+            assertThat(cluster.coordinator(1).executeWithResult("SELECT * FROM system_schema.tables", ALL).names()).doesNotContain("fast_path", "auto_repair");
+
+            // only in the commit log: a keyspace's schema rows and a table's row
             CassandraRelevantProperties.UNSAFE_SYSTEM.setBoolean(true);
             try
             {
                 cluster.schemaChange("CREATE KEYSPACE logged_ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
-                cluster.schemaChange("CREATE TABLE logged_ks.logged (k int PRIMARY KEY, v int)");
+                cluster.coordinator(1).execute("INSERT INTO " + KEYSPACE + ".flushed (k, v) VALUES (5, 2)", ALL);
                 cluster.get(1).shutdown().get();
             }
             finally
@@ -155,8 +161,8 @@ public class SchemaTablesCompatibilityModeTest extends TestBaseImpl
             cluster.get(1).config().set("storage_compatibility_mode", StorageCompatibilityMode.HCD_2.toString());
             cluster.get(1).startup();
 
-            cluster.coordinator(1).execute("INSERT INTO logged_ks.logged (k, v) VALUES (5, 2)", ALL);
-            assertRows(cluster.coordinator(1).execute("SELECT v FROM logged_ks.logged WHERE k = 5", ALL), row(2));
+            assertRows(cluster.coordinator(1).execute("SELECT v FROM " + KEYSPACE + ".flushed WHERE k = 5", ALL), row(2));
+            assertRows(cluster.get(1).executeInternal("SELECT keyspace_name FROM system_schema.keyspaces WHERE keyspace_name = 'logged_ks'"), row("logged_ks"));
 
             cluster.get(1).flush(SchemaConstants.SCHEMA_KEYSPACE_NAME);
             cluster.get(1).forceCompact(SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.KEYSPACES);
@@ -164,6 +170,13 @@ public class SchemaTablesCompatibilityModeTest extends TestBaseImpl
             assertThat(sstableColumns(cluster, SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.KEYSPACES)).doesNotContain("fast_path");
             assertThat(sstableColumns(cluster, SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.TABLES)).doesNotContain("fast_path", "auto_repair");
         }
+    }
+
+    private static void restart(Cluster cluster, StorageCompatibilityMode mode) throws Exception
+    {
+        cluster.get(1).shutdown().get();
+        cluster.get(1).config().set("storage_compatibility_mode", mode.toString());
+        cluster.get(1).startup();
     }
 
     private static void assertColumns(StorageCompatibilityMode mode, Set<String> tables, Set<String> views) throws Exception

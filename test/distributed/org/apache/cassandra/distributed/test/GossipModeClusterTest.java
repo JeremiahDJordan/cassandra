@@ -1,0 +1,284 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.distributed.test;
+
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.stream.Collectors;
+
+import net.bytebuddy.ByteBuddy;
+import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
+import net.bytebuddy.implementation.MethodDelegation;
+import net.bytebuddy.implementation.bind.annotation.SuperCall;
+
+import org.assertj.core.api.AbstractThrowableAssert;
+import org.junit.Test;
+
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.Constants;
+import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.api.TokenSupplier;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.exceptions.StartupException;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.membership.NodeState;
+import org.apache.cassandra.tcm.migration.GossipTopologyDriver;
+
+import static java.util.concurrent.TimeUnit.MINUTES;
+import static net.bytebuddy.matcher.ElementMatchers.named;
+import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
+import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
+import static org.junit.Assert.assertEquals;
+
+public class GossipModeClusterTest extends TestBaseImpl
+{
+    @Test
+    public void testFoundedThroughGossipThenInitialized() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3).withConfig(c -> c.with(GOSSIP, NETWORK).set("storage_compatibility_mode", "HCD_2")).start()))
+        {
+            cluster.get(1).logs().watchFor("Admission decided GOSSIP_FOUND");
+            awaitGossipModeRing(cluster);
+            assertSchemaChangeAndData(cluster);
+            cluster.get(2).nodetoolResult("rebuild").asserts().success();
+
+            for (String mode : new String[]{ "UPGRADING", "NONE" })
+            {
+                for (IInvokableInstance node : cluster)
+                {
+                    node.shutdown().get();
+                    node.config().set("storage_compatibility_mode", mode);
+                    node.startup();
+                    awaitPeersUp(cluster);
+                }
+            }
+            awaitGossipModeRing(cluster);
+            cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();
+            for (IInvokableInstance node : cluster)
+                await().atMost(1, MINUTES).until(() -> node.callOnInstance(() -> ClusterMetadata.current().epoch.isAfter(Epoch.FIRST)));
+            cluster.schemaChange(withKeyspace("ALTER TABLE %s.tbl ADD w int"));
+            cluster.coordinator(2).execute(withKeyspace("UPDATE %s.tbl SET w = 2 WHERE k = 1"), ConsistencyLevel.ALL);
+            assertRows(cluster.coordinator(3).execute(withKeyspace("SELECT k, v, w FROM %s.tbl WHERE k = 1"), ConsistencyLevel.ALL), row(1, 1, 2));
+        }
+    }
+
+    /**
+     * The seed that founds the ring has written the replicated system keyspaces' rows when it announces that it is
+     * normal.
+     */
+    @Test
+    public void testFoundingRowsWrittenBeforeNormal() throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(1)
+                                      .withInstanceInitializer(FoundingRows::install)
+                                      .withConfig(c -> c.with(GOSSIP, NETWORK).set("storage_compatibility_mode", "HCD_2"))
+                                      .start())
+        {
+            cluster.get(1).logs().watchFor("Admission decided GOSSIP_FOUND");
+            assertEquals(Arrays.asList("system_auth", "system_distributed", "system_traces"),
+                         cluster.get(1).callOnInstance(() -> FoundingRows.atAnnouncement));
+        }
+    }
+
+    /**
+     * A node ignored at the initialization, which has no metadata log, is refused when it starts again in HCD_2.
+     */
+    @Test
+    public void testIgnoredNodeRefusedInSourceMode() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3).withConfig(c -> c.with(GOSSIP, NETWORK)
+                                                                      .set("storage_compatibility_mode", "HCD_2")
+                                                                      .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false))
+                                           .start()))
+        {
+            cluster.setUncaughtExceptionsFilter(t -> t.getMessage() != null && t.getMessage().contains(StartupException.class.getName()));
+            IInvokableInstance ignored = cluster.get(3);
+            ignored.shutdown().get();
+            for (String mode : new String[]{ "UPGRADING", "NONE" })
+            {
+                for (int node = 1; node <= 2; node++)
+                {
+                    cluster.get(node).shutdown().get();
+                    cluster.get(node).config().set("storage_compatibility_mode", mode);
+                    cluster.get(node).startup();
+                    awaitPeersUp(cluster);
+                }
+            }
+            cluster.get(1).nodetoolResult("cms", "initialize", "--ignore", "127.0.0.3").asserts().success();
+
+            assertStartupRefused(ignored, "The cluster metadata service is initialized (seen on",
+                                 "so this node can't start with storage_compatibility_mode: HCD_2; set it to NONE");
+        }
+    }
+
+    @Test
+    public void testNewClusterInUpgradingRefused() throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(1).withConfig(c -> c.set("storage_compatibility_mode", "UPGRADING")).createWithoutStarting())
+        {
+            assertThatThrownBy(() -> cluster.get(1).startup())
+            .hasStackTraceContaining("a new cluster can't start with storage_compatibility_mode: UPGRADING; start a new cluster in NONE, or in HCD_2");
+        }
+    }
+
+    @Test
+    public void testSourceModeRefusedNextToTheMetadataService() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(2)
+                                           .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(3))
+                                           .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(3, "dc0", "rack0"))
+                                           .withConfig(c -> c.with(GOSSIP, NETWORK)
+                                                                      .set("storage_compatibility_mode", "NONE")
+                                                                      .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false))
+                                           .start()))
+        {
+            cluster.setUncaughtExceptionsFilter(t -> t.getMessage() != null && t.getMessage().contains(StartupException.class.getName()));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int)"));
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (1, 1)"), ConsistencyLevel.ALL);
+
+            // a node with a metadata log
+            IInvokableInstance node = cluster.get(2);
+            node.shutdown().get();
+            node.config().set("storage_compatibility_mode", "HCD_2");
+            assertStartupRefused(node, "This node has a cluster metadata log, so it can't start with storage_compatibility_mode: HCD_2; set it to NONE");
+            node.config().set("storage_compatibility_mode", "NONE");
+            node.startup();
+
+            // a new node
+            IInvokableInstance added = ClusterUtils.addInstance(cluster, cluster.get(1).config(), c -> c.set("storage_compatibility_mode", "HCD_2"));
+            assertStartupRefused(added, "The cluster metadata service is initialized (seen on [/127.0.0.1:7012, /127.0.0.2:7012])",
+                                 "so this node can't start with storage_compatibility_mode: HCD_2; set it to NONE");
+            awaitPeersUp(cluster.get(1), cluster.get(2));
+            assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT k, v FROM %s.tbl WHERE k = 1"), ConsistencyLevel.ALL), row(1, 1));
+        }
+    }
+
+    private static void assertStartupRefused(IInvokableInstance node, String... messages) throws InterruptedException
+    {
+        AbstractThrowableAssert<?, ?> refusal = assertThatThrownBy(node::startup);
+        for (String message : messages)
+            refusal.hasStackTraceContaining(message);
+        try
+        {
+            node.shutdown().get();
+        }
+        catch (ExecutionException e)
+        {
+            // a start refused before it set up the cluster metadata leaves parts of the shutdown nothing to stop
+        }
+    }
+
+    private static void awaitPeersUp(Cluster cluster)
+    {
+        awaitPeersUp(cluster.stream().filter(node -> !node.isShutdown()).toArray(IInvokableInstance[]::new));
+    }
+
+    private static void awaitPeersUp(IInvokableInstance... nodes)
+    {
+        for (IInvokableInstance node : nodes)
+        {
+            for (IInvokableInstance peer : nodes)
+            {
+                if (node != peer)
+                    ClusterUtils.awaitRingStatus(node, peer, "Up");
+            }
+        }
+    }
+
+    private static void assertSchemaChangeAndData(Cluster cluster)
+    {
+        // the replicated system keyspaces, which the seed that founded the ring wrote to the schema tables
+        cluster.schemaChange("ALTER KEYSPACE system_auth WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}");
+        cluster.schemaChange("ALTER TABLE system_distributed.repair_history WITH comment = 'founded'");
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int)"));
+        Set<String> versions = cluster.stream().map(node -> node.callOnInstance(() -> Schema.instance.getVersion().toString())).collect(Collectors.toSet());
+        assertEquals(1, versions.size());
+        // coordinated by a node the change was pushed to
+        cluster.coordinator(2).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (1, 1)"), ConsistencyLevel.ALL);
+        assertRows(cluster.coordinator(3).execute(withKeyspace("SELECT k, v FROM %s.tbl WHERE k = 1"), ConsistencyLevel.ALL), row(1, 1));
+    }
+
+    public static class FoundingRows
+    {
+        static volatile List<String> atAnnouncement;
+
+        public static void install(ClassLoader cl, int node)
+        {
+            new ByteBuddy().rebase(GossipTopologyDriver.class)
+                           .method(named("checkNoMetadataService"))
+                           .intercept(MethodDelegation.to(FoundingRows.class))
+                           .make()
+                           .load(cl, ClassLoadingStrategy.Default.INJECTION);
+        }
+
+        @SuppressWarnings("unused")
+        public static void checkNoMetadataService(@SuperCall Callable<?> zuper) throws Exception
+        {
+            UntypedResultSet rows = QueryProcessor.executeInternal("SELECT keyspace_name FROM system_schema.keyspaces");
+            atAnnouncement = rows.stream()
+                                 .map(row -> row.getString("keyspace_name"))
+                                 .filter(name -> name.equals("system_auth") || name.equals("system_distributed") || name.equals("system_traces"))
+                                 .sorted()
+                                 .collect(Collectors.toList());
+            zuper.call();
+        }
+    }
+
+    /** Waits until every node runs in gossip mode with a derived ring and placements that hold every node. */
+    static void awaitGossipModeRing(Cluster cluster)
+    {
+        Set<String> expected = cluster.stream().map(node -> node.config().broadcastAddress().getAddress().getHostAddress()).collect(Collectors.toSet());
+        for (IInvokableInstance node : cluster)
+        {
+            await().atMost(1, MINUTES).untilAsserted(() -> {
+                assertEquals("GOSSIP", node.callOnInstance(() -> ClusterMetadataService.state().name()));
+                List<String> ring = node.callOnInstance(() -> {
+                    ClusterMetadata metadata = ClusterMetadata.current();
+                    return metadata.directory.peerIds()
+                                             .stream()
+                                             .filter(id -> metadata.directory.peerState(id) == NodeState.JOINED)
+                                             .map(id -> metadata.directory.endpoint(id).getAddress().getHostAddress())
+                                             .collect(Collectors.toList());
+                });
+                assertEquals(expected, new HashSet<>(ring));
+                List<String> replicas = node.callOnInstance(() -> {
+                    ClusterMetadata metadata = ClusterMetadata.current();
+                    return metadata.placements().get(metadata.schema.getKeyspaceMetadata(KEYSPACE).params.replication)
+                                   .writes.byEndpoint().keySet().stream()
+                                   .map(endpoint -> endpoint.getAddress().getHostAddress())
+                                   .collect(Collectors.toList());
+                });
+                assertEquals(expected, new HashSet<>(replicas));
+            });
+        }
+    }
+}

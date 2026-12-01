@@ -94,6 +94,7 @@ import org.apache.cassandra.tcm.transformations.UnsafeJoin;
 import org.apache.cassandra.tcm.transformations.cms.Initialize;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.tcm.ClusterMetadataService.State.LOCAL;
 import static org.apache.cassandra.tcm.compatibility.GossipHelper.emptyWithSchemaFromSystemTables;
@@ -193,8 +194,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                         {
                             throw new StartupRefusal(e);
                         }
-                        if (Admission.isSwitchedOn(admitted.decision)
-                            && (admitted.decision.outcome == StartupAdmission.Outcome.GOSSIP_JOIN || admitted.decision.outcome == StartupAdmission.Outcome.GOSSIP_FOUND))
+                        if (admitted.decision.outcome == StartupAdmission.Outcome.GOSSIP_JOIN || admitted.decision.outcome == StartupAdmission.Outcome.GOSSIP_FOUND)
                             throw new GossipStart(admitted);
                         return admitted;
                     });
@@ -737,7 +737,9 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
             throw new StartupException(StartupException.ERR_WRONG_DISK_STATE, IncompleteLocalLog.refusalAfterReplay(replayed));
         throw new StartupException(StartupException.ERR_WRONG_DISK_STATE,
                                    "The commit log replay restored the local cluster metadata log, which this start read without it; " +
-                                   "start the node again, and it starts from the restored log");
+                                   (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(6)
+                                    ? "start the node again with storage_compatibility_mode: NONE"
+                                    : "start the node again") + ", and it starts from the restored log");
     }
 
     public static void reinitializeWithClusterMetadata(String fileName, Function<Processor, Processor> wrapProcessor, Runnable initMessaging) throws IOException, StartupException
@@ -1000,10 +1002,11 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                 UpgradeSourceRecord.removeIfInitializationInSSTables();
             Admission.checkLocal(Admission.admission(), Admission.localState(log.log));
 
-            // For CCM and local dev clusters
+            // For CCM and local dev clusters; in the other modes admission decides, as for any new node
             boolean isOnlySeed = DatabaseDescriptor.getSeeds().size() == 1
                                  && DatabaseDescriptor.getSeeds().contains(FBUtilities.getBroadcastAddressAndPort())
-                                 && DatabaseDescriptor.getSeeds().iterator().next().getAddress().isLoopbackAddress();
+                                 && DatabaseDescriptor.getSeeds().iterator().next().getAddress().isLoopbackAddress()
+                                 && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.NONE;
             boolean hasBootedBefore = SystemKeyspace.getLocalHostId() != null;
             logger.info("hasAnyEpoch = {}, hasBootedBefore = {}", hasAnyEpoch, hasBootedBefore);
             if (!hasAnyEpoch && hasBootedBefore &&
