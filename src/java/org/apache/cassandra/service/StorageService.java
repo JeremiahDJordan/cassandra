@@ -869,7 +869,10 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
         Gossiper.instance.register(this);
         if (ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP)
+        {
             GossipSchemaCoordinator.instance().start();
+            notifyPeersFromStartup();
+        }
         Gossiper.instance.addLocalApplicationState(ApplicationState.NET_VERSION, valueFactory.networkVersion());
         Gossiper.instance.addLocalApplicationState(ApplicationState.SSTABLE_VERSIONS,
                                                    valueFactory.sstableVersions(sstablesTracker.versionsInUse()));
@@ -2559,6 +2562,21 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
         if (state != null)
             Gossiper.instance.addLocalApplicationState(ApplicationState.RPC_READY, valueFactory.rpcReady(isRpcReady));
+    }
+
+    /**
+     * Notifies the gossip subscribers of the peers' states that a start in gossip mode took from its shadow round, as
+     * gossip notifies them of the states of a peer it learns about.
+     */
+    public void notifyPeersFromStartup()
+    {
+        Gossiper.runInGossipStageBlocking(() -> {
+            for (Map.Entry<InetAddressAndPort, EndpointState> entry : Gossiper.instance.getEndpointStates().entrySet())
+            {
+                if (!entry.getKey().equals(getBroadcastAddressAndPort()) && !Gossiper.instance.isDeadState(entry.getValue()))
+                    onJoin(entry.getKey(), entry.getValue());
+            }
+        });
     }
 
     public void onJoin(InetAddressAndPort endpoint, EndpointState epState)
