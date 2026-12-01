@@ -2343,6 +2343,17 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         {
             return;
         }
+        convictJoinedPeers();
+        awaitSettled(forceAfter);
+    }
+
+    /**
+     * Marks the joined peers down until gossip marks them up, without waiting for gossip to settle.
+     */
+    public static void convictJoinedPeers()
+    {
+        if (GOSSIPER_SKIP_WAITING_TO_SETTLE.getInt() == 0)
+            return;
         // Previously gossip contained only nodes that were actually in the cluster. Now we
         // initialize gossip with nodes that may be down. If we do not add the initial marker,
         // they will never be marked as up.
@@ -2355,6 +2366,21 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
                 FailureDetector.instance.forceConviction(peer);
             }
         }
+    }
+
+    /**
+     * Waits until the number of endpoints in gossip stops changing, as DataStax 5.0 does after joining the ring,
+     * without convicting the peers first.
+     */
+    public static void waitToSettleAfterJoin()
+    {
+        int forceAfter = GOSSIPER_SKIP_WAITING_TO_SETTLE.getInt();
+        if (forceAfter != 0)
+            awaitSettled(forceAfter);
+    }
+
+    private static void awaitSettled(int forceAfter)
+    {
         final int GOSSIP_SETTLE_MIN_WAIT_MS = CassandraRelevantProperties.GOSSIP_SETTLE_MIN_WAIT_MS.getInt();
         final int GOSSIP_SETTLE_POLL_INTERVAL_MS = CassandraRelevantProperties.GOSSIP_SETTLE_POLL_INTERVAL_MS.getInt();
         final int GOSSIP_SETTLE_POLL_SUCCESSES_REQUIRED = CassandraRelevantProperties.GOSSIP_SETTLE_POLL_SUCCESSES_REQUIRED.getInt();

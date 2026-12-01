@@ -890,7 +890,11 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             JVMStabilityInspector.inspectThrowable(t);
             logger.warn("Error loading counter cache", t);
         }
-        Gossiper.waitToSettle();
+        // in gossip mode, gossip settles once the node has joined, before it serves clients, as in DataStax 5.0
+        if (GossipTopologyDriver.routes())
+            Gossiper.convictJoinedPeers();
+        else
+            Gossiper.waitToSettle();
 
         Startup.checkApacheMetadataVersions(ClusterMetadata.current().directory);
         if (!joinRing && GossipTopologyDriver.routes() && SystemKeyspace.getLocalHostId() == null)

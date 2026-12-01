@@ -746,6 +746,7 @@ public final class GossipTopologyDriver
         start("bootstrap");
         try
         {
+            awaitJoinedPeersMarkedUp();
             if (isReplacing)
                 replace(shouldBootstrap, replacingSameAddress);
             else
@@ -1004,6 +1005,24 @@ public final class GossipTopologyDriver
                                                  ? "restart this node with storage_compatibility_mode: NONE"
                                                  : "restart this node") + " to join through the metadata service");
         }
+    }
+
+    /**
+     * Waits, at most as long as gossip takes to settle, for gossip to mark up the joined peers that the start marked
+     * down ({@link Gossiper#convictJoinedPeers}), so that the schema agreement and the checks of the join count them.
+     */
+    private static void awaitJoinedPeersMarkedUp()
+    {
+        if (CassandraRelevantProperties.GOSSIPER_SKIP_WAITING_TO_SETTLE.getInt() == 0)
+            return;
+        long timeout = CassandraRelevantProperties.GOSSIP_SETTLE_MIN_WAIT_MS.getLong()
+                       + CassandraRelevantProperties.GOSSIP_SETTLE_POLL_INTERVAL_MS.getLong() * CassandraRelevantProperties.GOSSIP_SETTLE_POLL_SUCCESSES_REQUIRED.getInt();
+        long deadline = nanoTime() + MILLISECONDS.toNanos(timeout);
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        InetAddressAndPort replaced = DatabaseDescriptor.getReplaceAddress();
+        while (nanoTime() < deadline && !ClusterMetadata.current().directory.allJoinedEndpoints().stream()
+                                                        .allMatch(endpoint -> endpoint.equals(self) || endpoint.equals(replaced) || FailureDetector.instance.isAlive(endpoint)))
+            Uninterruptibles.sleepUninterruptibly(100, MILLISECONDS);
     }
 
     /**
