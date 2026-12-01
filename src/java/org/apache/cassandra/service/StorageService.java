@@ -1729,7 +1729,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                                               MovementMap movements,
                                               MovementMap strictMovements)
     {
-        logger.info("Starting to bootstrap...");
+        // DataStax 5.0's text in gossip mode; with the metadata service, LegacyStateListener logs it at BOOTSTRAPPING
+        logger.info(GossipTopologyDriver.routes() ? "JOINING: Starting to bootstrap..." : "Starting to bootstrap...");
         SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.IN_PROGRESS);
         BootStrapper bootstrapper = new BootStrapper(getBroadcastAddressAndPort(), metadata, movements, strictMovements);
         boolean res = ongoingBootstrap.compareAndSet(null, bootstrapper);
