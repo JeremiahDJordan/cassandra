@@ -670,6 +670,13 @@ public final class GossipTopologyDriver
      */
     public static void initializeForGossipJoin(Map<InetAddressAndPort, EndpointState> states)
     {
+        // refused at the address of a node the ring has states for, unless that node left or was removed, or this node
+        // replaces it; a hibernating node is a replacement that was attempted
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        EndpointState previous = states.get(self);
+        if (previous != null && !StorageService.isReplacingSameAddress()
+            && (Gossiper.isHibernate(previous) || (previous.getApplicationState(ApplicationState.HOST_ID) != null && !Gossiper.instance.isDeadState(previous))))
+            throw new IllegalStateException(String.format("A node with address %s already exists, cancelling join. Use cassandra.replace_address if you want to replace this node.", self));
         ClusterMetadata schemaOnly = GossipHelper.emptyWithSchemaFromSystemTables().forceEpoch(Epoch.UPGRADE_GOSSIP);
         ClusterMetadata initial = GossipHelper.fromEndpointStates(schemaOnly.schema, states);
         logger.info("Created initial ClusterMetadata {} to join the ring through gossip", initial.conciseToString());
