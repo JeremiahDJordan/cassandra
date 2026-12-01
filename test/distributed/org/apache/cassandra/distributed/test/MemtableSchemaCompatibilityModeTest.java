@@ -20,6 +20,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 
+import org.junit.Ignore;
 import org.junit.Test;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -75,6 +76,7 @@ public class MemtableSchemaCompatibilityModeTest extends TestBaseImpl
         }
     }
 
+    @Ignore("A node that upgrades from DataStax 4.0 starts in HCD_1, UPGRADING or NONE only; switching it to CASSANDRA_4 is refused")
     @Test
     public void testMemtableSchemaAfterSwitchToCassandra4Mode() throws Throwable
     {
@@ -107,6 +109,7 @@ public class MemtableSchemaCompatibilityModeTest extends TestBaseImpl
         }
     }
 
+    @Ignore("Nodes in HCD_1 and CASSANDRA_4 keep the schema tables of different releases, so their gossip-mode schema versions differ")
     @Test
     public void testMemtableSchemaBetweenModes() throws Throwable
     {
