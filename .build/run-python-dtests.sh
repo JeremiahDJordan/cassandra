@@ -170,6 +170,9 @@ if [[ "${DTEST_TARGET}" != *"-novnode"* ]]; then
 fi
 if [[ "${DTEST_TARGET}" == *"-latest"* ]]; then
     DTEST_ARGS+=" --configuration-yaml=cassandra_latest.yaml"
+elif [[ "${DTEST_TARGET}" != *"-upgrade"* ]]; then
+    # cassandra.yaml's storage compatibility mode, which the dtests otherwise replace with NONE
+    export TEST_STORAGE_COMPATIBILITY_MODE="${TEST_STORAGE_COMPATIBILITY_MODE:-HCD_2}"
 fi
 if [[ "${DTEST_TARGET}" == *"-upgrade"* ]]; then
     DTEST_ARGS+=" --execute-upgrade-tests --execute-upgrade-tests-only --upgrade-target-version-only --upgrade-version-selection all"
