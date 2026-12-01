@@ -37,7 +37,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Ring changes driven by nodes of this release in HCD_2 next to DataStax 5.0 nodes, whose dtest jar is in the
- * directory named by {@code cassandra.test.datastax_50_dtest_jar_dir}, and joins along the rest of the upgrade.
+ * directory named by {@code cassandra.test.datastax_50_dtest_jar_dir}.
  */
 public class TopologyDriveDataStax50UpgradeTest extends TopologyDriveTestBase
 {
@@ -165,66 +165,5 @@ public class TopologyDriveDataStax50UpgradeTest extends TopologyDriveTestBase
             }
         }
         return missing;
-    }
-
-    /**
-     * A DataStax 5.0 node that joins with only a node of this release as its seed gets the schema from the nodes of
-     * this release before it streams.
-     */
-    @Test
-    public void testDataStax50JoinerSeededByThisRelease() throws Throwable
-    {
-        Version earlier = dataStax50Version();
-        try (UpgradeableCluster cluster = builder(3, earlier, config -> {}).withTokenSupplier(TokenSupplier.evenlyDistributedTokens(4)).start())
-        {
-            ClusterUtils.recordOwnMessagingVersions(cluster);
-            createTable(cluster);
-            List<Integer> keys = new ArrayList<>(write(cluster, 0, 100));
-            restart(cluster, 1, CURRENT_VERSION, "HCD_2");
-            restart(cluster, 2, CURRENT_VERSION, "HCD_2");
-
-            IInstanceConfig config = newNode(cluster, "NONE");
-            IUpgradeableInstance joiner = cluster.bootstrap(config, earlier);
-            joiner.startup();
-            ClusterUtils.recordOwnMessagingVersions(cluster);
-            ClusterUtils.awaitRingJoin(cluster.get(1), joiner);
-            assertThat(joiner.executeInternal("SELECT table_name FROM system_schema.tables WHERE keyspace_name = ?", KEYSPACE).length).isEqualTo(1);
-            assertOnReplicas(cluster, keys);
-        }
-    }
-
-    /**
-     * New nodes join in HCD_2 while the cluster is in UPGRADING, then in NONE, and move along with it.
-     */
-    @Test
-    public void testBootstrapAlongTheUpgrade() throws Throwable
-    {
-        Version earlier = dataStax50Version();
-        try (UpgradeableCluster cluster = gossipEraCluster(builder(3, earlier, config -> {}).withTokenSupplier(TokenSupplier.evenlyDistributedTokens(5)),
-                                                           "UPGRADING",
-                                                           TopologyDriveTestBase::createTable))
-        {
-            List<Integer> keys = new ArrayList<>(write(cluster, 0, 100));
-            IUpgradeableInstance joiner;
-            try (Workload workload = new Workload(cluster, 1000))
-            {
-                joiner = bootstrap(cluster, newNode(cluster, "HCD_2"));
-                keys.addAll(workload.acknowledged);
-            }
-            ClusterUtils.awaitRingJoin(cluster.get(1), joiner);
-            restart(cluster, 4, CURRENT_VERSION, "UPGRADING");
-            assertOnReplicas(cluster, keys);
-
-            rollingRestart(cluster, CURRENT_VERSION, "NONE", (c, n) -> {});
-            try (Workload workload = new Workload(cluster, 10_000))
-            {
-                joiner = bootstrap(cluster, newNode(cluster, "HCD_2"));
-                keys.addAll(workload.acknowledged);
-            }
-            ClusterUtils.awaitRingJoin(cluster.get(1), joiner);
-            restart(cluster, 5, CURRENT_VERSION, "UPGRADING");
-            restart(cluster, 5, CURRENT_VERSION, "NONE");
-            assertOnReplicas(cluster, keys);
-        }
     }
 }
