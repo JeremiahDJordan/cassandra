@@ -492,6 +492,17 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
     }
 
     /**
+     * Writes the rows of a keyspace whose definition the schema holds without rows in the schema tables, as the
+     * replicated system keyspaces on the seed that founds a ring, and publishes the schema they give.
+     *
+     * @return the published metadata, or null if the log has enacted an epoch
+     */
+    ClusterMetadata writeRows(KeyspaceMetadata keyspace, long timestamp)
+    {
+        return applyMutations(SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.none(), Keyspaces.of(keyspace)), timestamp), false);
+    }
+
+    /**
      * Applies schema mutations of a peer: all of them, or none if any of the keyspaces they change fails to load.
      *
      * @return the published metadata, or null if the log has enacted an epoch

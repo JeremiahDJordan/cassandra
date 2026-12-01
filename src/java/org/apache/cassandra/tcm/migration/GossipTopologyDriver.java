@@ -68,7 +68,6 @@ import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.Schema;
-import org.apache.cassandra.schema.SchemaTransformations;
 import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.streaming.StreamOperation;
@@ -836,12 +835,14 @@ public final class GossipTopologyDriver
                 return;
             }
         }
-        finishJoiningRing(tokens, bootstrap, null);
+        // before the tokens and the completed bootstrap are saved, after which a restart doesn't found the ring again
         if (founding)
             writeReplicatedSystemKeyspaces();
+        finishJoiningRing(tokens, bootstrap, null);
     }
 
-    // through the gossip-mode schema coordinator, as the other nodes that start alone and then meet write the same rows
+    // as rows: the gossip-mode schema holds these definitions already, so a schema change would write nothing; seeds that
+    // found rings at the same time write the same rows
     private static void writeReplicatedSystemKeyspaces()
     {
         List<Pair<KeyspaceMetadata, Long>> keyspaces = new ArrayList<>();
@@ -850,9 +851,8 @@ public final class GossipTopologyDriver
         keyspaces.add(Pair.create(AuthKeyspace.metadata(), AuthKeyspace.GENERATION));
         for (Pair<KeyspaceMetadata, Long> keyspace : keyspaces)
         {
-            GossipSchemaCoordinator.instance().submit(SchemaTransformations.updateSystemKeyspace(keyspace.left, keyspace.right), transformation -> {
+            if (GossipSchemaCoordinator.instance().writeRows(keyspace.left, keyspace.right) == null)
                 throw new IllegalStateException("The cluster metadata service was initialized before " + keyspace.left.name + " was created");
-            });
         }
         founding = false;
     }
