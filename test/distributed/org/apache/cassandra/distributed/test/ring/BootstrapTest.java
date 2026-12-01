@@ -121,6 +121,8 @@ public class BootstrapTest extends TestBaseImpl
                                             .set(Constants.KEY_DTEST_FULL_STARTUP, true);
             IInvokableInstance newInstance = cluster.bootstrap(config);
             newInstance.startup(cluster);
+            // the start of the bootstrap is logged once with the JOINING prefix, which tools wait for
+            assertEquals(1, newInstance.logs().grep("JOINING: Starting to bootstrap").getResult().size());
 
             for (Map.Entry<Integer, Long> e : count(cluster).entrySet())
                 assertEquals("Node " + e.getKey() + " has incorrect row state",

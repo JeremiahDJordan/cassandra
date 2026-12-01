@@ -189,6 +189,27 @@ public class GossipModeClusterTest extends TestBaseImpl
     }
 
     /**
+     * A node that bootstraps into a gossip-mode ring logs DataStax 5.0's JOINING messages, each once.
+     */
+    @Test
+    public void testBootstrapLogsJoiningMessages() throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(2)
+                                      .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(3))
+                                      .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(3, "dc0", "rack0"))
+                                      .withConfig(c -> c.with(GOSSIP, NETWORK).set("storage_compatibility_mode", "HCD_2"))
+                                      .start())
+        {
+            IInvokableInstance joiner = cluster.bootstrap(cluster.newInstanceConfig().set("auto_bootstrap", true));
+            joiner.startup(cluster);
+            List<String> messages = joiner.logs().grep("calculation complete|Starting to bootstrap").getResult().stream()
+                                          .map(line -> line.substring(line.indexOf(" - ") + 3))
+                                          .collect(Collectors.toList());
+            assertEquals(Arrays.asList("JOINING: calculation complete, ready to bootstrap", "JOINING: Starting to bootstrap..."), messages);
+        }
+    }
+
+    /**
      * A gossip-mode node that restarts waits once for gossip to settle, after it joins.
      */
     @Test

@@ -813,6 +813,7 @@ public final class GossipTopologyDriver
         }, planned -> {
             if (bootstrap)
             {
+                logger.info("JOINING: calculation complete, ready to bootstrap");
                 List<Pair<ApplicationState, VersionedValue>> states = new ArrayList<>();
                 states.add(Pair.create(ApplicationState.TOKENS, StorageService.instance.valueFactory.tokens(tokens)));
                 states.addAll(status(StorageService.instance.valueFactory.bootstrapping(tokens)));
@@ -882,6 +883,7 @@ public final class GossipTopologyDriver
                 checkReplacedIsDead(replaced);
             return Pair.create(metadata, sameAddress ? null : placementProvider().planForReplacement(metadata, replacedId, self, nonLocalKeyspaces(metadata)));
         }, planned -> {
+            logger.info("JOINING: calculation complete, ready to bootstrap");
             NodeId replacedId = sameAddress ? planned.left.myNodeId() : planned.left.directory.peerId(replaced);
             Collection<Token> tokens = planned.left.tokenMap.tokens(replacedId);
             List<Pair<ApplicationState, VersionedValue>> states = new ArrayList<>();
