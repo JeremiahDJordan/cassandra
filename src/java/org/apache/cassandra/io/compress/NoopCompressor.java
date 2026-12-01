@@ -37,9 +37,12 @@ import java.util.Set;
  */
 public class NoopCompressor implements ICompressor
 {
+    private static final NoopCompressor instance = new NoopCompressor();
+
+    // one instance, as the other stateless compressors, so that compression parameters read back equal those created
     public static NoopCompressor create(Map<String, String> ignored)
     {
-        return new NoopCompressor();
+        return instance;
     }
 
     public int initialCompressedBufferLength(int chunkLength)

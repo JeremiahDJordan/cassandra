@@ -80,6 +80,13 @@ public class CompressionParamsTest
     }
 
     @Test
+    public void testNoopEqualsWhenReadBack()
+    {
+        CompressionParams created = CompressionParams.fromMap(Collections.singletonMap(CompressionParams.CLASS, "NoopCompressor"));
+        assertThat(CompressionParams.fromMap(created.asMap())).isEqualTo(created);
+    }
+
+    @Test
     public void testRejectsNonCompressorWithoutInitializing()
     {
         ClassLoadingTestSupport.assertNotInitialized(ClassLoadingTestNonAssignable.class);
