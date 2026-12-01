@@ -43,6 +43,7 @@ import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.exceptions.StartupException;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -164,6 +165,58 @@ public class GossipModeClusterTest extends TestBaseImpl
             assertEquals("GOSSIP", cluster.get(1).callOnInstance(() -> ClusterMetadataService.state().name()));
             assertEquals(false, cluster.get(2).callOnInstance(() -> StorageService.instance.isJoined()));
         }
+    }
+
+    /**
+     * A node that bootstraps into a gossip-mode ring serves clients once its peers have it joined.
+     */
+    @Test
+    public void testPeersHaveJoinedNodeWhenStartupReturns() throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(2)
+                                      .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(3))
+                                      .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(3, "dc0", "rack0"))
+                                      .withConfig(c -> c.with(GOSSIP, NETWORK).set("storage_compatibility_mode", "HCD_2"))
+                                      .start())
+        {
+            IInvokableInstance joiner = cluster.bootstrap(cluster.newInstanceConfig()
+                                                                 .set("auto_bootstrap", true)
+                                                                 .set(Constants.KEY_DTEST_FULL_STARTUP, true));
+            joiner.startup(cluster);
+            for (int node = 1; node <= 2; node++)
+                assertEquals(NodeState.JOINED.name(), cluster.get(node).callOnInstance(() -> peerState("127.0.0.3")));
+        }
+    }
+
+    /**
+     * A gossip-mode node that restarts waits once for gossip to settle, after it joins.
+     */
+    @Test
+    public void testRestartSettlesOnce() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(3))
+                                           .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(3, "dc0", "rack0"))
+                                           .withConfig(c -> c.with(GOSSIP, NETWORK).set("storage_compatibility_mode", "HCD_2"))
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int)"));
+            IInvokableInstance node = cluster.get(3);
+            long mark = node.logs().mark();
+            node.shutdown().get();
+            node.config().set(Constants.KEY_DTEST_FULL_STARTUP, true);
+            node.startup();
+            assertEquals(1, node.logs().grep(mark, "Waiting for gossip to settle").getResult().size());
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl2 (k int PRIMARY KEY, v int)"), false, cluster.get(1));
+            cluster.coordinator(3).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (1, 1)"), ConsistencyLevel.ALL);
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl2 (k, v) VALUES (1, 1)"), ConsistencyLevel.ALL);
+        }
+    }
+
+    private static String peerState(String address)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        return metadata.directory.peerState(metadata.directory.peerId(InetAddressAndPort.getByNameUnchecked(address))).name();
     }
 
     public static void failBootstrapOfNode2(ClassLoader cl, int node)

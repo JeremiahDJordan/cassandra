@@ -912,6 +912,10 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 throw e;
             }
             JVMStabilityInspector.removeShutdownHooks();
+            // see CassandraDaemon.setup: in gossip mode, after the join, also on the node at the loopback address, as
+            // it has peers here
+            if (GossipTopologyDriver.routes())
+                Gossiper.waitToSettleAfterJoin();
         }
         else if (gossipMode)
         {
