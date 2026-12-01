@@ -864,6 +864,78 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         Assassinate.assassinateEndpoint(endpoint);
     }
 
+    /**
+     * Gossips the endpoint, which this node removes, as removing with this node as the removal coordinator, as if the
+     * endpoint had changed its own state; before the cluster metadata service is initialized, as DataStax 5.0 does.
+     */
+    public void advertiseRemoving(InetAddressAndPort endpoint, UUID hostId, UUID localHostId)
+    {
+        checkProperThreadForStateMutation();
+        EndpointState epState = endpointStateMap.get(endpoint);
+        logger.info("Advertising removal for {}", endpoint);
+        epState.updateTimestamp(); // make sure we don't evict it too soon
+        epState.forceNewerGenerationUnsafe();
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.STATUS_WITH_PORT, StorageService.instance.valueFactory.removingNonlocal(hostId));
+        states.put(ApplicationState.STATUS, StorageService.instance.valueFactory.removingNonlocal(hostId));
+        states.put(ApplicationState.REMOVAL_COORDINATOR, StorageService.instance.valueFactory.removalCoordinator(localHostId));
+        epState.addApplicationStates(states);
+    }
+
+    /**
+     * Gossips the endpoint {@link #advertiseRemoving} removes as removed, and waits for a gossip round; before the
+     * cluster metadata service is initialized, as DataStax 5.0 does.
+     */
+    public void advertiseTokenRemoved(InetAddressAndPort endpoint, UUID hostId)
+    {
+        runInGossipStageBlocking(() -> {
+            EndpointState epState = endpointStateMap.get(endpoint);
+            epState.updateTimestamp(); // make sure we don't evict it too soon
+            epState.forceNewerGenerationUnsafe();
+            long expireTime = computeExpireTime();
+            epState.addApplicationState(ApplicationState.STATUS_WITH_PORT, StorageService.instance.valueFactory.removedNonlocal(hostId, expireTime));
+            epState.addApplicationState(ApplicationState.STATUS, StorageService.instance.valueFactory.removedNonlocal(hostId, expireTime));
+            logger.info("Completing removal of {}", endpoint);
+            addExpireTimeForEndpoint(endpoint, expireTime);
+        });
+        // ensure at least one gossip round occurs before returning
+        Uninterruptibles.sleepUninterruptibly(intervalInMillis * 2, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Gossips the endpoint as left, unless it started again or gossiped since the given generation and heartbeat;
+     * before the cluster metadata service is initialized, as DataStax 5.0's assassinate does. The caller waits for
+     * the gossip rounds that spread it.
+     */
+    public void assassinateInGossipMode(InetAddressAndPort endpoint, int generation, int heartbeat, Collection<Token> tokens)
+    {
+        runInGossipStageBlocking(() -> {
+            EndpointState epState = endpointStateMap.get(endpoint);
+            if (epState == null)
+            {
+                logger.warn("Endpoint {} disappeared while trying to assassinate, continuing anyway", endpoint);
+                epState = new EndpointState(new HeartBeatState((int) ((currentTimeMillis() + 60000) / 1000), 9999));
+            }
+            else if (epState.getHeartBeatState().getGeneration() != generation)
+            {
+                throw new RuntimeException("Endpoint still alive: " + endpoint + " generation changed while trying to assassinate it");
+            }
+            else if (epState.getHeartBeatState().getHeartBeatVersion() != heartbeat)
+            {
+                throw new RuntimeException("Endpoint still alive: " + endpoint + " heartbeat changed while trying to assassinate it");
+            }
+            else
+            {
+                epState.updateTimestamp(); // make sure we don't evict it too soon
+                epState.forceNewerGenerationUnsafe();
+            }
+            long expireTime = computeExpireTime();
+            epState.addApplicationState(ApplicationState.STATUS_WITH_PORT, StorageService.instance.valueFactory.left(tokens, expireTime));
+            epState.addApplicationState(ApplicationState.STATUS, StorageService.instance.valueFactory.left(tokens, expireTime));
+            handleMajorStateChange(endpoint, epState);
+        });
+    }
+
     public void reviveEndpoint(String address) throws UnknownHostException
     {
         InetAddressAndPort endpoint = InetAddressAndPort.getByName(address);

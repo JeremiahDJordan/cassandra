@@ -30,6 +30,7 @@ import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MetadataKey;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.migration.GossipTopologyDriver;
 import org.apache.cassandra.tcm.ownership.PlacementDeltas;
 import org.apache.cassandra.tcm.ownership.PlacementProvider;
 import org.apache.cassandra.tcm.sequences.LeaveStreams;
@@ -60,6 +61,11 @@ public class Assassinate extends PrepareLeave
      */
     public static void assassinateEndpoint(InetAddressAndPort endpoint)
     {
+        if (GossipTopologyDriver.routes())
+        {
+            GossipTopologyDriver.assassinate(endpoint);
+            return;
+        }
         ClusterMetadata metadata = ClusterMetadata.current();
         // Gossip implementation of assassinate was a no-op. Preserving this behaviour.
         if (!metadata.directory.isRegistered(endpoint))

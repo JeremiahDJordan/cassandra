@@ -18,9 +18,11 @@ package org.apache.cassandra.tcm.migration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -34,19 +36,24 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.batchlog.BatchlogManager;
+import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.ApplicationState;
+import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.VersionedValue;
+import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.locator.DynamicEndpointSnitch;
 import org.apache.cassandra.locator.EndpointsByReplica;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.NetworkTopologyStrategy;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.ReplicationParams;
@@ -102,6 +109,10 @@ public final class GossipTopologyDriver
 
     // the operation this node drives, one at a time
     private static final AtomicReference<String> running = new AtomicReference<>();
+    // the node this node removes as the removal coordinator
+    private static volatile InetAddressAndPort removing;
+    private static volatile UUID removingHostId;
+    private static volatile Collection<Token> removingTokens;
 
     private GossipTopologyDriver()
     {
@@ -284,6 +295,273 @@ public final class GossipTopologyDriver
         {
             running.set(null);
         }
+    }
+
+    /**
+     * Removes a dead node with DataStax 5.0's protocol, this node coordinating: after making sure the node doesn't
+     * gossip for {@link StorageService#RING_DELAY_MILLIS}, it gossips the node as removing with itself as the removal
+     * coordinator, and waits until every live node that gains replicas of the node's ranges, itself included, has
+     * fetched them and confirmed with {@code REPLICATION_DONE_REQ}, also after a failed stream. Then it removes the
+     * node and gossips it as removed. A node that never confirms holds the removal until {@link #forceRemoveCompletion}.
+     *
+     * @param force completes the removal of the node in progress, as {@link #forceRemoveCompletion}; otherwise
+     *              ignored, as the removal doesn't check the replication factor
+     */
+    public static void removeNode(UUID hostId, boolean force)
+    {
+        if (force && (hostId.equals(removingHostId) || isGossipedRemoving(hostId)))
+        {
+            forceRemoveCompletion();
+            return;
+        }
+        start("removenode");
+        try
+        {
+            removeNode(hostId);
+        }
+        finally
+        {
+            running.set(null);
+        }
+    }
+
+    private static void removeNode(UUID hostId)
+    {
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        ClusterMetadata metadata = ClusterMetadata.current();
+        InetAddressAndPort endpoint = checkRemoval(metadata, hostId);
+        if (metadata.directory.peerState(endpoint) == NodeState.LEAVING)
+            logger.warn("Node {} is already being removed, continuing removal anyway", endpoint);
+        if (!StorageService.instance.replicatingNodes().isEmpty())
+            throw new UnsupportedOperationException("This node is already processing a removal. Wait for it to complete, or use 'removenode force' if this has failed.");
+        UUID localHostId = metadata.directory.hostId(metadata.myNodeId());
+
+        int generation = Gossiper.instance.getEndpointStateForEndpoint(endpoint).getHeartBeatState().getGeneration();
+        logger.info("Removing host: {}", hostId);
+        logger.info("Sleeping for {}ms to ensure {} does not change", StorageService.RING_DELAY_MILLIS, endpoint);
+        Uninterruptibles.sleepUninterruptibly(StorageService.RING_DELAY_MILLIS, MILLISECONDS);
+
+        Collection<Token> tokens;
+        try
+        {
+            tokens = admit(GossipMetadataPublisher.instance, current -> {
+                InetAddressAndPort again = checkRemoval(current, hostId);
+                if (!again.equals(endpoint) || Gossiper.instance.getEndpointStateForEndpoint(endpoint).getHeartBeatState().getGeneration() != generation)
+                    throw new RuntimeException("Endpoint " + endpoint + " generation changed while trying to remove it");
+                checkNoTransientReplication(current);
+                // set before the gossip shows the removal, which the gaining nodes confirm
+                StorageService.instance.replicatingNodes().addAll(replicatingNodes(current, current.directory.peerId(endpoint)));
+                removing = endpoint;
+                removingHostId = hostId;
+                return current.tokenMap.tokens(current.directory.peerId(endpoint));
+            }, removed -> Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.advertiseRemoving(endpoint, hostId, localHostId)));
+        }
+        catch (Throwable t)
+        {
+            clearRemoval();
+            throw t;
+        }
+        removingTokens = tokens;
+        try
+        {
+            // this node fetches what it gains as every other node does, and confirms to itself
+            GossipReplicaRestoration.restoreLater(endpoint);
+            while (!StorageService.instance.replicatingNodes().isEmpty())
+                Uninterruptibles.sleepUninterruptibly(100, MILLISECONDS);
+
+            // unless forceRemoveCompletion completed it
+            if (removing != null)
+                completeRemoval(endpoint, hostId, tokens);
+        }
+        finally
+        {
+            clearRemoval();
+        }
+        logger.info("Removed {} ({})", endpoint, hostId);
+    }
+
+    /**
+     * The host id {@code nodetool removenode} names: DataStax 5.0's {@code removenode force} is
+     * {@code removenode --force <host id>} here.
+     */
+    public static UUID removalHostId(String hostId)
+    {
+        if ("force".equalsIgnoreCase(hostId))
+            throw new IllegalArgumentException("Before the cluster metadata service is initialized, complete a removal with removenode --force <host id>");
+        try
+        {
+            return UUID.fromString(hostId);
+        }
+        catch (IllegalArgumentException e)
+        {
+            throw new UnsupportedOperationException("Host ID not found.");
+        }
+    }
+
+    /**
+     * Completes the removal this node coordinates without waiting for the gaining nodes that haven't confirmed, and
+     * removes the other nodes gossip shows as removing, as DataStax 5.0's {@code removenode force} does.
+     */
+    public static void forceRemoveCompletion()
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        List<InetAddressAndPort> removingEndpoints = new ArrayList<>();
+        for (Map.Entry<NodeId, NodeState> entry : metadata.directory.states.entrySet())
+        {
+            InetAddressAndPort endpoint = metadata.directory.endpoint(entry.getKey());
+            if (entry.getValue() == NodeState.LEAVING && VersionedValue.REMOVING_TOKEN.equals(status(endpoint)))
+                removingEndpoints.add(endpoint);
+        }
+        if (StorageService.instance.replicatingNodes().isEmpty() && removingEndpoints.isEmpty())
+        {
+            logger.warn("No nodes to force removal on, call 'removenode' first");
+            return;
+        }
+        logger.warn("Removal not confirmed for {}", StorageService.instance.replicatingNodes());
+        for (InetAddressAndPort endpoint : removingEndpoints)
+        {
+            NodeId node = metadata.directory.peerId(endpoint);
+            completeRemoval(endpoint, metadata.directory.hostId(node), metadata.tokenMap.tokens(node));
+        }
+        clearRemoval();
+    }
+
+    /**
+     * The removal this node coordinates, as DataStax 5.0 shows it.
+     */
+    public static String removalStatus(boolean withPort)
+    {
+        InetAddressAndPort endpoint = removing;
+        Collection<Token> tokens = removingTokens;
+        if (endpoint == null || tokens == null)
+            return "No token removals in process.";
+        List<String> waiting = StorageService.instance.replicatingNodes().stream()
+                                             .map(node -> node.toString(withPort))
+                                             .collect(Collectors.toList());
+        return String.format("Removing token (%s). Waiting for replication confirmation from [%s].",
+                             tokens.iterator().next(), String.join(",", waiting));
+    }
+
+    /**
+     * Gossips the endpoint as left after making sure it doesn't gossip for {@link StorageService#RING_DELAY_MILLIS},
+     * as DataStax 5.0's assassinate does.
+     */
+    public static void assassinate(InetAddressAndPort endpoint)
+    {
+        assassinate(GossipMetadataPublisher.instance, endpoint);
+    }
+
+    /**
+     * @throws GossipMetadataPublisher.FencedException while the metadata service is being initialized, as for the
+     *                                                 other ring changes
+     */
+    @VisibleForTesting
+    static void assassinate(GossipMetadataPublisher publisher, InetAddressAndPort endpoint)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        NodeId node = metadata.directory.peerId(endpoint);
+        Collection<Token> tokens = node == null ? Collections.emptyList() : metadata.tokenMap.tokens(node);
+        if (tokens.isEmpty())
+        {
+            logger.warn("Trying to assassinate an endpoint {} that does not have any tokens assigned. This should not have happened, trying to continue with a random token.", endpoint);
+            tokens = Collections.singletonList(metadata.partitioner.getRandomToken());
+        }
+        logger.warn("Assassinating {} via gossip", endpoint);
+        EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
+        int generation = state == null ? 0 : state.getHeartBeatState().getGeneration();
+        int heartbeat = state == null ? 0 : state.getHeartBeatState().getHeartBeatVersion();
+        if (state != null)
+        {
+            logger.info("Sleeping for {}ms to ensure {} does not change", StorageService.RING_DELAY_MILLIS, endpoint);
+            Uninterruptibles.sleepUninterruptibly(StorageService.RING_DELAY_MILLIS, MILLISECONDS);
+        }
+        Collection<Token> left = tokens;
+        admit(publisher, current -> endpoint, assassinated -> Gossiper.instance.assassinateInGossipMode(endpoint, generation, heartbeat, left));
+        Uninterruptibles.sleepUninterruptibly(Gossiper.intervalInMillis * 4, MILLISECONDS);
+        logger.warn("Finished assassinating {}", endpoint);
+    }
+
+    /**
+     * The endpoint of the node to remove, refusing what DataStax 5.0 refuses: an unknown host id, a node outside the
+     * ring, this node, a live node.
+     */
+    @VisibleForTesting
+    static InetAddressAndPort checkRemoval(ClusterMetadata metadata, UUID hostId)
+    {
+        NodeId node = metadata.directory.nodeIdFromHostId(hostId);
+        InetAddressAndPort endpoint = node == null ? null : metadata.directory.endpoint(node);
+        if (endpoint == null)
+            throw new UnsupportedOperationException("Host ID not found.");
+        if (metadata.tokenMap.tokens(node).isEmpty())
+            throw new UnsupportedOperationException("Node to be removed is not a member of the token ring");
+        if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
+            throw new UnsupportedOperationException("Cannot remove self");
+        if (Gossiper.instance.getLiveMembers().contains(endpoint))
+            throw new UnsupportedOperationException("Node " + endpoint + " is alive and owns this ID. Use decommission command to remove it from the ring");
+        return endpoint;
+    }
+
+    /**
+     * The live nodes that gain replicas of the removed node's ranges in keyspaces with more than one replica, which
+     * confirm the removal; a down node is left out with a warning, as DataStax 5.0 does.
+     */
+    @VisibleForTesting
+    static Set<InetAddressAndPort> replicatingNodes(ClusterMetadata metadata, NodeId removed)
+    {
+        Keyspaces keyspaces = nonLocalKeyspaces(metadata);
+        Map<ReplicationParams, EndpointsByReplica> changed = GossipPendingRanges.changedReplicasForLeaving(metadata, removed, keyspaces);
+        Set<InetAddressAndPort> replicating = new HashSet<>();
+        for (KeyspaceMetadata keyspace : keyspaces)
+        {
+            // with a single replica the data is lost, so there is nothing to wait for
+            if (keyspace.replicationStrategy.getReplicationFactor().allReplicas == 1)
+                continue;
+            EndpointsByReplica changedReplicas = changed.get(keyspace.params.replication);
+            if (changedReplicas == null)
+                continue;
+            for (Replica replica : changedReplicas.flattenValues())
+            {
+                if (FailureDetector.instance.isAlive(replica.endpoint()))
+                    replicating.add(replica.endpoint());
+                else
+                    logger.warn("Endpoint {} is down and will not receive data for re-replication of {}", replica.endpoint(), metadata.directory.endpoint(removed));
+            }
+        }
+        return replicating;
+    }
+
+    // removes the node from gossip and the peers table, drops its hints once writes to it have timed out, and gossips it as removed
+    private static void completeRemoval(InetAddressAndPort endpoint, UUID hostId, Collection<Token> tokens)
+    {
+        logger.info("Removing tokens {} for {}", tokens, endpoint);
+        // enough time for writes to expire and the timeout callbacks, which write most hints, to fire
+        long delay = DatabaseDescriptor.getMinRpcTimeout(MILLISECONDS) + DatabaseDescriptor.getWriteRpcTimeout(MILLISECONDS);
+        ScheduledExecutors.optionalTasks.schedule(() -> HintsService.instance.excise(hostId), delay, MILLISECONDS);
+        Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.removeEndpoint(endpoint));
+        Nodes.peers().remove(endpoint, true, false);
+        Gossiper.instance.advertiseTokenRemoved(endpoint, hostId);
+        publishAnnouncement();
+    }
+
+    private static void clearRemoval()
+    {
+        removing = null;
+        removingHostId = null;
+        removingTokens = null;
+        StorageService.instance.replicatingNodes().clear();
+    }
+
+    private static boolean isGossipedRemoving(UUID hostId)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        NodeId node = metadata.directory.nodeIdFromHostId(hostId);
+        return node != null && VersionedValue.REMOVING_TOKEN.equals(status(metadata.directory.endpoint(node)));
+    }
+
+    private static String status(InetAddressAndPort endpoint)
+    {
+        EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
+        return state == null ? null : state.getStatus();
     }
 
     /**
