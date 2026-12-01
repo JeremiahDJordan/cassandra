@@ -190,7 +190,7 @@ public class AdmissionTest
     }
 
     @Test
-    public void testFreshNodeBeforeActivation()
+    public void testFreshNodeWaitsForTheSeeds()
     {
         StartupAdmission.Evidence silent = evidence();
         StartupAdmission.Evidence covered = new StartupAdmission.Evidence(Collections.emptyMap(), Collections.singleton(seed), Collections.singleton(seed),
@@ -219,7 +219,7 @@ public class AdmissionTest
                                                                        Collections.singleton(seed), Collections.singleton(seed),
                                                                        Collections.emptySet(), Collections.emptyList(), false);
         assertEquals(StartupAdmission.Outcome.GOSSIP_JOIN, admission(HCD_2, false).decide(fresh(), ring).outcome);
-        assertFalse(Admission.isSwitchedOn(admission(HCD_2, false).decide(fresh(), ring)));
+        assertTrue(Admission.isSwitchedOn(admission(HCD_2, false).decide(fresh(), ring)));
         assertTrue(Admission.isSwitchedOn(admission(NONE, false).decide(fresh(), ring)));
     }
 

@@ -42,7 +42,7 @@ public final class SchemaPullVerbHandler implements IVerbHandler<NoPayload>
 
     public void doVerb(Message<NoPayload> message)
     {
-        if (GossipSchemaCoordinator.ACTIVE && GossipSchemaCoordinator.isGossipMode(ClusterMetadata.current()))
+        if (GossipSchemaCoordinator.isGossipMode(ClusterMetadata.current()))
         {
             if (GossipSchemaCoordinator.exchangesSchemaWith(message.from()))
                 MessagingService.instance().send(message.responseWith(GossipSchemaCoordinator.instance().schemaMutations()), message.from());
