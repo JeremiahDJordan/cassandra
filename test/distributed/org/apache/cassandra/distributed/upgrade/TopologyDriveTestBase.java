@@ -30,7 +30,6 @@ import java.util.stream.Collectors;
 import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.AfterClass;
-import org.junit.Assume;
 import org.junit.BeforeClass;
 
 import org.apache.cassandra.db.marshal.Int32Type;
@@ -45,7 +44,6 @@ import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.tcm.migration.GossipTopologyDriver;
 import org.apache.cassandra.tcm.ownership.ReplicaGroups;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.BROADCAST_INTERVAL_MS;
@@ -66,7 +64,6 @@ public abstract class TopologyDriveTestBase extends DataStaxUpgradeTestBase
     @BeforeClass
     public static void shortenDelays()
     {
-        Assume.assumeTrue("The gossip-era topology drivers are not switched on", GossipTopologyDriver.ACTIVE);
         properties = new WithProperties().set(RING_DELAY, 5000).set(BROADCAST_INTERVAL_MS, 5000);
     }
 

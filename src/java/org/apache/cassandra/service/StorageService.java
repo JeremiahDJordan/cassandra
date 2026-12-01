@@ -212,6 +212,7 @@ import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.migration.GossipRingListener;
+import org.apache.cassandra.tcm.migration.GossipSchemaCoordinator;
 import org.apache.cassandra.tcm.migration.GossipTopologyDriver;
 import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.tcm.ownership.MovementMap;
@@ -866,6 +867,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         }
 
         Gossiper.instance.register(this);
+        if (ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP)
+            GossipSchemaCoordinator.instance().start();
         Gossiper.instance.addLocalApplicationState(ApplicationState.NET_VERSION, valueFactory.networkVersion());
         Gossiper.instance.addLocalApplicationState(ApplicationState.SSTABLE_VERSIONS,
                                                    valueFactory.sstableVersions(sstablesTracker.versionsInUse()));
@@ -5182,14 +5185,14 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public void resetLocalSchema() throws IOException
     {
-        // TODO: remove method?
-        //Schema.instance.resetLocalSchema();
+        if (GossipSchemaCoordinator.isGossipMode(ClusterMetadata.current()))
+            GossipSchemaCoordinator.instance().resetLocalSchema(CassandraRelevantProperties.BOOTSTRAP_SCHEMA_DELAY_MS.getLong(30_000));
     }
 
     public void reloadLocalSchema()
     {
-        // TODO: remove method?
-        //Schema.instance.reloadSchema();
+        if (GossipSchemaCoordinator.isGossipMode(ClusterMetadata.current()))
+            GossipSchemaCoordinator.instance().reloadLocalSchema();
     }
 
     public void setTraceProbability(double probability)

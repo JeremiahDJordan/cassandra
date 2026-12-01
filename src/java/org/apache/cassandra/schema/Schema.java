@@ -304,7 +304,7 @@ public final class Schema implements SchemaProvider
     @Override
     public ClusterMetadata submit(SchemaTransformation transformation)
     {
-        if (GossipSchemaCoordinator.ACTIVE && GossipSchemaCoordinator.routes(ClusterMetadata.current()))
+        if (GossipSchemaCoordinator.routes(ClusterMetadata.current()))
             return GossipSchemaCoordinator.instance().submit(transformation, this::commit);
         return commit(transformation);
     }

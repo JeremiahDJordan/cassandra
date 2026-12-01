@@ -126,12 +126,6 @@ public final class GossipTopologyDriver
 {
     private static final Logger logger = LoggerFactory.getLogger(GossipTopologyDriver.class);
 
-    /**
-     * Whether the ring changes of nodes in gossip mode go through this driver; until then they are refused before the
-     * metadata service is initialized.
-     */
-    public static final boolean ACTIVE = false;
-
     // as DataStax 5.0 waits for the schema by default
     private static final long SCHEMA_DELAY_MILLIS = 30_000;
 
@@ -151,12 +145,11 @@ public final class GossipTopologyDriver
     }
 
     /**
-     * Whether a ring change of this node goes through this driver: it is switched on and the node has no metadata
-     * epoch yet.
+     * Whether a ring change of this node goes through this driver: the node has no metadata epoch yet.
      */
     public static boolean routes()
     {
-        return ACTIVE && ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP;
+        return ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP;
     }
 
     /**

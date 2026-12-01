@@ -125,13 +125,6 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
 
     private static final String STILL_APPLYING = "the schema received from other nodes is still being applied and may replace the local schema";
 
-    /**
-     * Whether schema changes before the first epoch go through this coordinator: {@link Schema#submit}, the schema push
-     * and pull verb handlers and the exchange with the peers. A constant, so that the callers don't initialize this
-     * class while it is false.
-     */
-    public static final boolean ACTIVE = false;
-
     private static final class Holder
     {
         private static final GossipSchemaCoordinator instance = new GossipSchemaCoordinator(MessagingService.instance(),

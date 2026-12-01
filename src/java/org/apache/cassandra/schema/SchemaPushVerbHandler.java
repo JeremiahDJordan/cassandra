@@ -45,7 +45,7 @@ public final class SchemaPushVerbHandler implements IVerbHandler<Collection<Muta
 
     public void doVerb(final Message<Collection<Mutation>> message)
     {
-        if (GossipSchemaCoordinator.ACTIVE && GossipSchemaCoordinator.isGossipMode(ClusterMetadata.current()))
+        if (GossipSchemaCoordinator.isGossipMode(ClusterMetadata.current()))
             GossipSchemaCoordinator.instance().applyPushed(message.from(), message.payload);
         else
             logger.warn("Ignoring schema push request from {}, please upgrade", message.from());
