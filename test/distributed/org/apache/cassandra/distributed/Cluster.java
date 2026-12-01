@@ -20,6 +20,7 @@ package org.apache.cassandra.distributed;
 
 import java.io.IOException;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
@@ -29,6 +30,7 @@ import org.apache.cassandra.distributed.api.IIsolatedExecutor;
 import org.apache.cassandra.distributed.api.IMessage;
 import org.apache.cassandra.distributed.impl.AbstractCluster;
 import org.apache.cassandra.distributed.impl.Instance;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.Versions;
 import org.apache.cassandra.net.Message;
 
@@ -77,6 +79,13 @@ public class Cluster extends AbstractCluster<IInvokableInstance>
             super(Cluster::new);
             withVersion(CURRENT_VERSION);
         }
+    }
+
+    @Override
+    public void startup()
+    {
+        super.startup();
+        ClusterUtils.awaitGossipModeRing(stream().filter(instance -> !instance.isShutdown()).collect(Collectors.toList()));
     }
 
     public void forEach(IIsolatedExecutor.SerializableRunnable runnable)

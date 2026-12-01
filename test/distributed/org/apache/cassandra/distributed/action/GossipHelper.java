@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.distributed.action;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.util.Arrays;
 import java.util.Collection;
@@ -39,8 +41,14 @@ import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.VersionedValue;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.tcm.migration.GossipMetadataPublisher;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.distributed.impl.TestEndpointCache.toCassandraInetAddressAndPort;
@@ -203,6 +211,73 @@ public class GossipHelper
                     storageService.onChange(endpoint, as, vv);
                 }
             });
+        });
+    }
+
+    /**
+     * Gives the other instances of the same release the gossip state of {@code instance}, and {@code instance} theirs,
+     * as a gossip round would between members of a gossip-mode ring whose instances start without gossip. The states
+     * are applied as gossip applies them, which marks the endpoints alive and notifies the listeners the cluster
+     * metadata is derived by, and each instance publishes its derivation before this returns. Instances that have no
+     * host id in their gossip state yet are left out.
+     */
+    public static void exchangeGossipStates(IInvokableInstance instance, Stream<IInvokableInstance> peers)
+    {
+        byte[] own = ownGossipState(instance);
+        if (own == null)
+            return;
+        peers.filter(peer -> peer != instance && !peer.isShutdown() && peer.getReleaseVersionString().equals(instance.getReleaseVersionString()))
+             .forEach(peer -> {
+                 byte[] theirs = ownGossipState(peer);
+                 if (theirs == null)
+                     return;
+                 applyGossipState(peer, instance.broadcastAddress(), own);
+                 applyGossipState(instance, peer.broadcastAddress(), theirs);
+             });
+    }
+
+    private static byte[] ownGossipState(IInvokableInstance instance)
+    {
+        return instance.callOnInstance(() -> {
+            ClusterMetadata metadata = ClusterMetadata.currentNullable();
+            if (metadata == null || !metadata.epoch.is(Epoch.UPGRADE_GOSSIP))
+                return null;
+            EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(FBUtilities.getBroadcastAddressAndPort());
+            if (state == null || state.getApplicationState(ApplicationState.HOST_ID) == null)
+                return null;
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                EndpointState.serializer.serialize(state, out, MessagingService.current_version);
+                return out.toByteArray();
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        });
+    }
+
+    private static void applyGossipState(IInvokableInstance target, InetSocketAddress address, byte[] serialized)
+    {
+        target.runOnInstance(() -> {
+            InetAddressAndPort endpoint = toCassandraInetAddressAndPort(address);
+            EndpointState state;
+            try (DataInputBuffer in = new DataInputBuffer(serialized))
+            {
+                state = EndpointState.serializer.deserialize(in, MessagingService.current_version);
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+            Gossiper.runInGossipStageBlocking(() -> {
+                Gossiper.instance.applyStateLocally(Collections.singletonMap(endpoint, state));
+                // also a state copied at startup, which isn't live until marked so
+                EndpointState applied = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
+                if (applied != null && !Gossiper.instance.getLiveMembers().contains(endpoint) && !Gossiper.instance.isDeadState(applied) && !Gossiper.isShutdown(applied))
+                    Gossiper.instance.realMarkAlive(endpoint, applied);
+            });
+            GossipMetadataPublisher.instance.runBlocking(publisher -> publisher.publish(null, () -> {}));
         });
     }
 

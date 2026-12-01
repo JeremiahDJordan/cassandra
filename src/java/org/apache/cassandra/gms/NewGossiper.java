@@ -41,6 +41,7 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageDelivery;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
 import static org.apache.cassandra.config.DatabaseDescriptor.getClusterName;
@@ -119,11 +120,25 @@ public class NewGossiper
 
     /**
      * Whether this node answers shadow rounds with an empty acknowledgement, as it does during its own: while it is in
-     * one, while it waits in the discovery of its first boot, or if it runs without gossip (in-JVM tests).
+     * one, while it waits in the discovery of its first boot, or if it runs without gossip (in-JVM tests) and doesn't
+     * {@link #answersShadowRoundsWithStates answer with its gossip states}.
      */
     public boolean answersShadowRounds()
     {
-        return isInShadowRound() || inFirstBootDiscovery || withoutGossip;
+        return isInShadowRound() || inFirstBootDiscovery || (withoutGossip && !answersShadowRoundsWithStates());
+    }
+
+    /**
+     * Whether this node runs without gossip (in-JVM tests) and answers shadow rounds with its gossip states as a running
+     * gossiper would: once it is a member of a gossip-mode ring.
+     */
+    public boolean answersShadowRoundsWithStates()
+    {
+        if (!withoutGossip || isInShadowRound() || inFirstBootDiscovery)
+            return false;
+        ClusterMetadata metadata = ClusterMetadata.currentNullable();
+        EndpointState self = Gossiper.instance.getEndpointStateForEndpoint(getBroadcastAddressAndPort());
+        return metadata != null && metadata.epoch.is(Epoch.UPGRADE_GOSSIP) && self != null && !self.getStatus().isEmpty();
     }
 
     @VisibleForTesting

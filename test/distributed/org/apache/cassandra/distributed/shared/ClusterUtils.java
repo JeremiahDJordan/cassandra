@@ -62,12 +62,14 @@ import accord.topology.EpochReady;
 import org.apache.cassandra.db.virtual.AccordDebugKeyspace;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.ICluster;
 import org.apache.cassandra.distributed.api.IInstance;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.api.IIsolatedExecutor;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.distributed.api.Row;
@@ -77,6 +79,7 @@ import org.apache.cassandra.distributed.impl.InstanceConfig;
 import org.apache.cassandra.distributed.impl.TestChangeListener;
 import org.apache.cassandra.distributed.test.log.TestProcessor;
 import org.apache.cassandra.gms.ApplicationState;
+import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -98,6 +101,7 @@ import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.compatibility.TokenRingUtils;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.ReplicaGroups;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Isolated;
@@ -496,8 +500,97 @@ public class ClusterUtils
             instances[i].logs().watchFor(marks[i], waitString);
     }
 
+    /**
+     * Waits until every node in gossip mode sees every node that was started to join the ring as joined and alive: a
+     * node learns of a join through gossip after the joining node started, while the metadata service has every node
+     * apply a join once it is committed. Fails if that doesn't happen within a minute.
+     */
+    public static void awaitGossipModeRing(List<IInvokableInstance> running)
+    {
+        // blank gossip states show no node as joined
+        if (running.isEmpty() || running.get(0).config().has(Feature.BLANK_GOSSIP))
+            return;
+        long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
+        if (!callBefore(running.get(0), () -> ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP, deadline))
+            return;
+        Set<String> joining = new HashSet<>();
+        for (IInvokableInstance instance : running)
+        {
+            if (startedToJoin(instance, deadline))
+                joining.add(instance.config().broadcastAddress().getAddress().getHostAddress() + ':' + instance.config().broadcastAddress().getPort());
+        }
+        for (IInvokableInstance instance : running)
+        {
+            while (true)
+            {
+                if (System.nanoTime() > deadline)
+                    throw new IllegalStateException("Node " + instance.config().num() + " doesn't see " + joining + " joined and alive");
+                if (callBefore(instance, () -> seesJoinedAndAlive(joining), deadline))
+                    break;
+                sleepUninterruptibly(100, TimeUnit.MILLISECONDS);
+            }
+        }
+    }
+
+    /**
+     * Whether the node was started to join the ring: with gossip as a node does, without it as the harness decides.
+     */
+    private static boolean startedToJoin(IInvokableInstance instance, long deadline)
+    {
+        if (!instance.config().has(Feature.GOSSIP))
+        {
+            Object joinRing = instance.config().get(Constants.KEY_DTEST_JOIN_RING);
+            return joinRing == null || (boolean) joinRing;
+        }
+        return callBefore(instance, () -> StorageService.instance.shouldJoinRing(), deadline);
+    }
+
+    private static <T> T callBefore(IInvokableInstance instance, IIsolatedExecutor.SerializableCallable<T> call, long deadline)
+    {
+        long timeout = deadline - System.nanoTime();
+        if (timeout <= 0)
+            throw new IllegalStateException("Node " + instance.config().num() + " doesn't see the gossip-mode ring within a minute");
+        try
+        {
+            return instance.asyncCallsOnInstance(call).call().get(timeout, TimeUnit.NANOSECONDS);
+        }
+        catch (TimeoutException e)
+        {
+            throw new IllegalStateException("Node " + instance.config().num() + " didn't answer within a minute while waiting for the gossip-mode ring", e);
+        }
+        catch (InterruptedException | ExecutionException e)
+        {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static boolean seesJoinedAndAlive(Set<String> endpoints)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        for (String endpoint : endpoints)
+        {
+            InetAddressAndPort address = InetAddressAndPort.getByNameUnchecked(endpoint);
+            NodeId id = metadata.directory.peerId(address);
+            if (id == null || metadata.directory.peerState(id) != NodeState.JOINED || !FailureDetector.instance.isAlive(address))
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * Fails if the node runs in gossip mode, without the cluster metadata service: it has no epochs, and commits nothing.
+     */
+    private static void checkMetadataService(IInvokableInstance instance)
+    {
+        if (instance.callOnInstance(() -> ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP))
+            throw new IllegalStateException("Node " + instance.config().num() + " runs in gossip mode, without the cluster metadata " +
+                                            "service's epochs and commits; annotate the test class with @RequiresClusterMetadataService, " +
+                                            "or run nodetool cms initialize first");
+    }
+
     public static Epoch getClusterMetadataVersion(IInvokableInstance inst)
     {
+        checkMetadataService(inst);
         return decode(inst.callOnInstance(() -> encode(ClusterMetadata.current().epoch)));
     }
 
@@ -518,6 +611,7 @@ public class ClusterUtils
 
     public static void dropAllEntriesBeginningAt(IInvokableInstance instance, Epoch epoch)
     {
+        checkMetadataService(instance);
         instance.runOnInstance(() -> ClusterMetadataService.instance().log().addFilter(e -> e.epoch.isEqualOrAfter(epoch)));
     }
 
@@ -541,6 +635,7 @@ public class ClusterUtils
                                                         long wait,
                                                         TimeUnit waitUnit)
     {
+        checkMetadataService(instance);
         return instance.callOnInstance(() -> {
             TestChangeListener listener = TestChangeListener.instance;
             AsyncPromise<?> promise = new AsyncPromise<>();
@@ -567,6 +662,7 @@ public class ClusterUtils
 
     public static Callable<Void> pauseAfterEnacting(IInvokableInstance instance, Epoch epoch)
     {
+        checkMetadataService(instance);
         return pauseAfterEnacting(instance, epoch, 10, TimeUnit.SECONDS);
     }
 
@@ -601,6 +697,7 @@ public class ClusterUtils
 
     public static Callable<Epoch> pauseBeforeCommit(IInvokableInstance cmsInstance, SerializablePredicate<Transformation> predicate)
     {
+        checkMetadataService(cmsInstance);
         Callable<Long> remoteCallable = cmsInstance.callOnInstance(() -> {
             TestProcessor processor = (TestProcessor) ((ClusterMetadataService.SwitchableProcessor) ClusterMetadataService.instance().processor()).delegate();
             AsyncPromise<Epoch> promise = new AsyncPromise<>();
@@ -624,6 +721,7 @@ public class ClusterUtils
     public static Callable<Epoch> getSequenceAfterCommit(IInvokableInstance cmsInstance,
                                                          SerializableBiPredicate<Transformation, Commit.Result> predicate)
     {
+        checkMetadataService(cmsInstance);
         Callable<Long> remoteCallable = cmsInstance.callOnInstance(() -> {
             TestProcessor processor = (TestProcessor) ((ClusterMetadataService.SwitchableProcessor) ClusterMetadataService.instance().processor()).delegate();
 
@@ -784,22 +882,26 @@ public class ClusterUtils
 
     public static Epoch fetchLogFromCMS(IInvokableInstance inst, long awaitedEpoch)
     {
+        checkMetadataService(inst);
         long latest = inst.callOnInstance(() -> ClusterMetadataService.instance().fetchLogFromCMS(Epoch.create(awaitedEpoch)).epoch.getEpoch());
         return Epoch.create(latest);
     }
 
     public static Epoch getCurrentEpoch(IInvokableInstance inst)
     {
+        checkMetadataService(inst);
         return decode(inst.callOnInstance(() -> encode(ClusterMetadata.current().epoch)));
     }
 
     public static Epoch getNextEpoch(IInvokableInstance inst)
     {
+        checkMetadataService(inst);
         return decode(inst.callOnInstance(() -> encode(ClusterMetadata.current().nextEpoch())));
     }
 
     public static Epoch snapshotClusterMetadata(IInvokableInstance inst)
     {
+        checkMetadataService(inst);
         return decode(inst.callOnInstance(() -> {
             ClusterMetadata snapshotted = ClusterMetadataService.instance().triggerSnapshot();
             return encode(snapshotted.epoch);
@@ -808,6 +910,7 @@ public class ClusterUtils
 
     public static Map<String, Epoch> getPeerEpochs(IInvokableInstance requester)
     {
+        checkMetadataService(requester);
         Map<String, Long> map = requester.callOnInstance(() -> {
             Set<InetAddressAndPort> peers = ClusterMetadata.current().directory.allAddresses();
             CountDownLatch latch = CountDownLatch.newCountDownLatch(peers.size());
