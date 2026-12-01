@@ -45,6 +45,7 @@ import org.apache.cassandra.locator.EndpointsByReplica;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.accord.AccordService;
@@ -235,9 +236,10 @@ public class Rebuild
         if (keyspace == null)
         {
             metadata.placements().forEach((params, placement) -> movementMapBuilder.put(params, addMovementsForParams(placement, null)));
-            // Special case to include the system metadata keyspace
-            ReplicationParams metaParams = Keyspace.open(METADATA_KEYSPACE_NAME).getMetadata().params.replication;
-            movementMapBuilder.put(metaParams, addMovementsForParams(metadata.placement(metaParams), null));
+            // Special case to include the system metadata keyspace, which exists once the metadata service is initialized
+            KeyspaceMetadata meta = metadata.schema.getKeyspaces().getNullable(METADATA_KEYSPACE_NAME);
+            if (meta != null)
+                movementMapBuilder.put(meta.params.replication, addMovementsForParams(metadata.placement(meta.params.replication), null));
         }
         else if (tokens == null)
         {
