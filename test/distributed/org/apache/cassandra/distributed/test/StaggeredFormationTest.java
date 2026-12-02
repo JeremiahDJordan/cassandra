@@ -24,8 +24,6 @@ import java.util.concurrent.TimeUnit;
 import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.Test;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
@@ -46,15 +44,19 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 public class StaggeredFormationTest extends TestBaseImpl
 {
-    private static final Logger logger = LoggerFactory.getLogger(StaggeredFormationTest.class);
     private static final int NODES = 3;
     private static final long STAGGER_MILLIS = 2000;
+    // far longer than a start takes, so that a seed times out its shadow round only if it waits for one
+    private static final long SHADOW_ROUND_TIMEOUT_MILLIS = 120000;
 
+    /**
+     * In NONE, seeds started one at a time form one cluster with an initialized metadata service, without waiting for a
+     * shadow round to time out.
+     */
     @Test
     public void testSeedsStartedOneAtATime() throws Throwable
     {
-        // longer than the formation may take, so that waiting for the next attempt's syns fails the test
-        try (WithProperties properties = new WithProperties().set(TCM_SHADOW_ROUND_TIMEOUT, 30000);
+        try (WithProperties properties = new WithProperties().set(TCM_SHADOW_ROUND_TIMEOUT, SHADOW_ROUND_TIMEOUT_MILLIS);
              Cluster cluster = startOneAtATime("NONE"))
         {
             for (int n = 1; n <= NODES; n++)
@@ -69,7 +71,7 @@ public class StaggeredFormationTest extends TestBaseImpl
     @Test
     public void testSeedsStartedOneAtATimeInHcd2() throws Throwable
     {
-        try (WithProperties properties = new WithProperties().set(TCM_SHADOW_ROUND_TIMEOUT, 30000);
+        try (WithProperties properties = new WithProperties().set(TCM_SHADOW_ROUND_TIMEOUT, SHADOW_ROUND_TIMEOUT_MILLIS);
              Cluster cluster = startOneAtATime("HCD_2"))
         {
             init(cluster);
@@ -88,7 +90,6 @@ public class StaggeredFormationTest extends TestBaseImpl
                                  .createWithoutStarting();
         try
         {
-            long start = System.nanoTime();
             List<CompletableFuture<Void>> starts = new ArrayList<>();
             for (int n = 1; n <= NODES; n++)
             {
@@ -98,9 +99,8 @@ public class StaggeredFormationTest extends TestBaseImpl
                     Uninterruptibles.sleepUninterruptibly(STAGGER_MILLIS, TimeUnit.MILLISECONDS);
             }
             CompletableFuture.allOf(starts.toArray(new CompletableFuture[0])).get(5, TimeUnit.MINUTES);
-            long formationMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
-            logger.info("The cluster formed in {} ms", formationMillis);
-            assertThat(formationMillis).isLessThan(30000);
+            for (int n = 1; n <= NODES; n++)
+                assertThat(cluster.get(n).logs().grep("Got no sufficient response for shadow round|Not able to complete the shadow round").getResult()).isEmpty();
             return cluster;
         }
         catch (Throwable t)
