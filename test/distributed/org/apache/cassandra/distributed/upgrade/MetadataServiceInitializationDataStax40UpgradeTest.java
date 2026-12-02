@@ -24,8 +24,8 @@ public class MetadataServiceInitializationDataStax40UpgradeTest extends Metadata
 {
     /**
      * The same from DataStax 4.0, whose dtest jar is in the directory named by
-     * {@code cassandra.test.datastax_40_dtest_jar_dir}, through HCD_1; the schema changes made while DataStax 4.0 nodes
-     * remain reach every node once the roll ends.
+     * {@code cassandra.test.datastax_40_dtest_jar_dir}, through HCD_1, with schema changes paused until every node
+     * runs this release and agrees on the schema.
      */
     @Test
     public void testInitializationAlongTheUpgradeFromDataStax40() throws Throwable
