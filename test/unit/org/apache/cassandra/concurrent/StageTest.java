@@ -17,6 +17,7 @@
 package org.apache.cassandra.concurrent;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -24,6 +25,7 @@ import org.junit.Test;
 import org.apache.cassandra.config.DatabaseDescriptor;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_TASK_EXECUTION_CALLBACK_CLASS;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -59,5 +61,14 @@ public class StageTest
         {
             Stage.READ.unsafeSetExecutor(executor);
         }
+    }
+
+    @Test
+    public void testMaybeExecuteImmediatelyRunsOnCallingThread()
+    {
+        assertFalse(CUSTOM_TASK_EXECUTION_CALLBACK_CLASS.isPresent());
+        AtomicReference<Thread> ranOn = new AtomicReference<>();
+        Stage.READ.maybeExecuteImmediately(() -> ranOn.set(Thread.currentThread()));
+        assertEquals(Thread.currentThread(), ranOn.get());
     }
 }
