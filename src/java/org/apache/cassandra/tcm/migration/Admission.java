@@ -269,7 +269,8 @@ public final class Admission
         if (!decision.skippedOlderPeers.isEmpty())
         {
             logger.warn("Starting with -D{}=true although nodes of an earlier release are in the cluster: {}; this node can't " +
-                        "initialize the cluster metadata service or vote for it",
+                        "initialize the cluster metadata service or take part in its initialization until it restarts " +
+                        "without the property",
                         CassandraRelevantProperties.SKIP_OLDER_PEERS_CHECK.getKey(), decision.skippedOlderPeers);
             skippedOlderPeers = decision.skippedOlderPeers;
         }
@@ -342,7 +343,7 @@ public final class Admission
         if (source != null)
             return source.name();
         return "the mode this node upgraded from (HCD_2 from DataStax 5.0, HCD_1 from DataStax 4.0, CASSANDRA_5 from " +
-               "Apache Cassandra 5.0, CASSANDRA_4 from Apache Cassandra 4.0)";
+               "Apache Cassandra 5.0, CASSANDRA_4 from Apache Cassandra 4.x)";
     }
 
     @VisibleForTesting

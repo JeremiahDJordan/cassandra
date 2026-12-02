@@ -48,6 +48,6 @@ public final class SchemaPushVerbHandler implements IVerbHandler<Collection<Muta
         if (GossipSchemaCoordinator.isGossipMode(ClusterMetadata.current()))
             GossipSchemaCoordinator.instance().applyPushed(message.from(), message.payload);
         else
-            logger.warn("Ignoring schema push request from {}, please upgrade", message.from());
+            logger.warn("Ignoring gossip schema push request from {}: this node is no longer in gossip mode", message.from());
     }
 }

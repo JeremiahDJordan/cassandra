@@ -270,9 +270,10 @@ public class StartupAdmission
                                         "This node has no record of the release it upgrades from and no cluster metadata log, so it " +
                                         "can't start with storage_compatibility_mode: %s. If the cluster metadata service isn't " +
                                         "initialized, start it once in the mode of the release it upgraded from (HCD_2 from DataStax 5.0, " +
-                                        "HCD_1 from DataStax 4.0, CASSANDRA_5 from Apache Cassandra 5.0, CASSANDRA_4 from Apache Cassandra 4.0). " +
-                                        "If it was initialized while this node was ignored (nodetool cms initialize --ignore), remove and " +
-                                        "replace this node, or wipe its data and bootstrap it as a new node",
+                                        "HCD_1 from DataStax 4.0, CASSANDRA_5 from Apache Cassandra 5.0, CASSANDRA_4 from Apache Cassandra 4.x). " +
+                                        "If it was initialized while this node was ignored (nodetool cms initialize --ignore), replace " +
+                                        "this node with the replacement procedure, or remove it with nodetool removenode and bootstrap it " +
+                                        "with empty data directories",
                                         mode);
             if (local.sourceMode != null && isSourceMode(mode) && local.sourceMode != mode)
                 return Decision.refused(Refusal.OTHER_SOURCE_MODE,

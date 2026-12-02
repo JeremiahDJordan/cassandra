@@ -376,7 +376,7 @@ public final class GossipTopologyDriver
         if (metadata.directory.peerState(endpoint) == NodeState.LEAVING)
             logger.warn("Node {} is already being removed, continuing removal anyway", endpoint);
         if (!StorageService.instance.replicatingNodes().isEmpty())
-            throw new UnsupportedOperationException("This node is already processing a removal. Wait for it to complete, or use 'removenode force' if this has failed.");
+            throw new UnsupportedOperationException("This node is already processing a removal. Wait for it to complete, or, if it has failed, use 'removenode --force <host id>' with the host id of the node being removed.");
         UUID localHostId = metadata.directory.hostId(metadata.myNodeId());
 
         int generation = Gossiper.instance.getEndpointStateForEndpoint(endpoint).getHeartBeatState().getGeneration();
@@ -1270,8 +1270,8 @@ public final class GossipTopologyDriver
     {
         List<String> others = otherRingChanges(metadata, self);
         if (!others.isEmpty())
-            throw new UnsupportedOperationException("Other bootstrapping/leaving/moving nodes detected, cannot change the ring " +
-                                                    "before the cluster metadata service is initialized until they complete: " + others);
+            throw new UnsupportedOperationException("Other bootstrapping/leaving/moving nodes detected; before the cluster metadata " +
+                                                    "service is initialized, wait until they complete: " + others);
     }
 
     /**

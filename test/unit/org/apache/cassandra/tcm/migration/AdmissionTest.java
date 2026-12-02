@@ -161,7 +161,7 @@ public class AdmissionTest
         // without a record, the refusal names the modes the node may have upgraded from
         assertThat(Admission.refusal(admission(NONE, false).decide(booted(null), evidence()), booted(null)))
         .hasMessageContaining("start it once in the mode of the release it upgraded from")
-        .hasMessageContaining("remove and replace this node")
+        .hasMessageContaining("replace this node with the replacement procedure")
         .hasMessageContaining("start the node once in the mode this node upgraded from (HCD_2 from DataStax 5.0, HCD_1 from DataStax 4.0");
     }
 

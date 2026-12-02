@@ -743,7 +743,8 @@ public class Election
                 return;
             logger.warn("Schema and ring changes on this node have waited for the initialization of the metadata service by {} for longer than it can take. " +
                         "Run nodetool cms abortinitialization --initiator {} only after {} has restarted and either started without a cluster metadata log, " +
-                        "or been refused with the incomplete-log error and been started with -D{}=true (or is gone for good); while {} is still running, " +
+                        "or been refused with the incomplete-log error and been started with -D{}=true (or is gone for good, and every other node answers " +
+                        "nodetool cms describe with no epoch after 1); while {} is still running, " +
                         "restart it first",
                         fencedBy.endpoint, fencedBy.endpoint, fencedBy.endpoint, CassandraRelevantProperties.DISCARD_INCOMPLETE_CMS_INITIALIZATION.getKey(), fencedBy.endpoint);
             scheduleLongFenceWarning(fencedBy);

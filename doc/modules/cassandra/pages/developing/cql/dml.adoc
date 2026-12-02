@@ -234,7 +234,7 @@ While such a member is among the members a read checks, a 6.0 coordinator accept
 
 The same fallback applies if an older node is recorded between page requests. The client can continue with its existing paging state. A zero row failure threshold does not create a zero-row fallback or reject an otherwise valid byte request; it continues to reject explicit client row page requests. The original byte request remains subject to the byte page-size guardrails.
 
-When upgrading from DataStax 4.0 or 5.0, if reads page by bytes, which includes the aggregation subpages unless `aggregation_subpage_size` is `0B`, first move every DataStax 4.0 or 5.0 node to a build whose short read protection counts replica responses at their full row size. With earlier builds, reads by bytes during the upgrade can return rows deleted after the last row a replica returned, and aggregations count them.
+When upgrading from DataStax 4.0 or 5.0, if reads page by bytes, which includes the aggregation subpages unless `aggregation_subpage_size` is `0B`, first move every DataStax 4.0 or 5.0 node to a build with the change "Don't count expired and deleted data in the live size of a row for byte limits", which also counts replica responses at their full row size in short read protection. With earlier builds, reads by bytes during the upgrade can return rows deleted after the last row a replica returned, and aggregations count them.
 
 [[page-size-guardrails]]
 ==== Page size guardrails

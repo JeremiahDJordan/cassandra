@@ -125,7 +125,7 @@ public class IncompleteLocalLogTest
     @Test
     public void testRefusalByRole()
     {
-        String unsafeBootOnce = "once with -Dcassandra.unsafe_boot_with_clustermetadata=<the dump's file> and remove the property afterwards";
+        String unsafeBootOnce = "once with -Dcassandra.unsafe_boot_with_clustermetadata=<the copy's path> and remove the property afterwards";
         insertPreInitialize(self);
         IncompleteLocalLog.Contents initiator = IncompleteLocalLog.read();
         assertThat(IncompleteLocalLog.refusal(initiator, true)).contains("started by " + self)

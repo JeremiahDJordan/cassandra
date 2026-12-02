@@ -50,6 +50,6 @@ public final class SchemaPullVerbHandler implements IVerbHandler<NoPayload>
                 logger.info("Ignoring schema pull request from {}, a node this node exchanges no schema with", message.from());
         }
         else
-            logger.warn("Schema pull request from {} ignored - please upgrade", message.from());
+            logger.warn("Ignoring gossip schema pull request from {}: this node is no longer in gossip mode", message.from());
     }
 }
