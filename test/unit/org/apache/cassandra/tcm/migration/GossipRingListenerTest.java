@@ -16,6 +16,7 @@
 package org.apache.cassandra.tcm.migration;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -103,7 +104,10 @@ public class GossipRingListenerTest
             events.add("LEAVE " + endpoint);
         }
 
-        public void onUp(InetAddressAndPort endpoint) {}
+        public void onUp(InetAddressAndPort endpoint)
+        {
+            events.add("UP " + endpoint);
+        }
 
         public void onDown(InetAddressAndPort endpoint) {}
 
@@ -179,6 +183,21 @@ public class GossipRingListenerTest
         assertTrue(ReplicaLayout.forTokenWriteLiveAndDown(ClusterMetadata.current(), KEYSPACE, t(150)).pending().isEmpty());
         assertEquals(Collections.singletonList("JOIN " + joiner), events);
         assertFalse(Gossiper.instance.isGossipOnlyMember(joiner));
+    }
+
+    @Test
+    public void testJoinWithRpcReady()
+    {
+        put(joiner, withStatus(normal(1000, new UUID(0, 5), 150), vvf.bootstrapping(Collections.singleton(t(150)))));
+        change(joiner, ApplicationState.STATUS_WITH_PORT);
+        // the joiner's status and readiness arrive in one gossip update, before the derivation that adds it
+        EndpointState ready = withStatus(Gossiper.instance.getEndpointStateForEndpoint(joiner), vvf.normal(Collections.singleton(t(150))));
+        ready.addApplicationState(ApplicationState.RPC_READY, vvf.rpcReady(true));
+        put(joiner, ready);
+        Gossiper.runInGossipStageBlocking(() -> StorageService.instance.onChange(joiner, ApplicationState.RPC_READY, ready.getApplicationState(ApplicationState.RPC_READY)));
+        change(joiner, ApplicationState.STATUS_WITH_PORT);
+        assertEquals(NodeState.JOINED, ClusterMetadata.current().directory.peerState(joiner));
+        assertEquals(Arrays.asList("JOIN " + joiner, "UP " + joiner), events);
     }
 
     @Test

@@ -54,7 +54,8 @@ public class ClientNotificationListener implements ChangeListener
     @Override
     public void notifyPostCommit(ClusterMetadata prev, ClusterMetadata next, boolean fromSnapshot)
     {
-        List<Pair<InetAddressAndPort, ChangeType>> diff = next.epoch.is(Epoch.UPGRADE_GOSSIP)
+        boolean gossipMode = next.epoch.is(Epoch.UPGRADE_GOSSIP);
+        List<Pair<InetAddressAndPort, ChangeType>> diff = gossipMode
                                                           ? gossipModeDiff(prev.directory, next.directory)
                                                           : diff(prev.directory, next.directory);
         logger.debug("Maybe notify listeners about {}", diff);
@@ -66,6 +67,9 @@ public class ClientNotificationListener implements ChangeListener
             {
                 case JOIN:
                     StorageService.instance.notifyJoined(endpoint);
+                    // the node's RPC_READY is ignored when it arrives before the derivation that adds the node
+                    if (gossipMode)
+                        StorageService.instance.notifyUp(endpoint);
                     break;
                 case MOVE:
                     StorageService.instance.notifyMoved(endpoint);
