@@ -73,7 +73,7 @@ public class StaggeredFormationTest extends TestBaseImpl
              Cluster cluster = startOneAtATime("HCD_2"))
         {
             init(cluster);
-            GossipModeClusterTest.awaitGossipModeRing(cluster);
+            GossipModeClusterTest.awaitGossipModeRingAndPlacements(cluster);
         }
     }
 
