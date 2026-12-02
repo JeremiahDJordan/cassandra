@@ -158,10 +158,26 @@ public class ShardManagerDiskAware extends ShardManagerNoDisks
         private void ensureInitialized()
         {
             if (diskIndex < 0)
-            {
-                enterDisk(0);
-                setEndToken();
-            }
+                initialize(0);
+        }
+
+        private void initialize(int diskIndex)
+        {
+            enterDisk(diskIndex);
+            setEndToken();
+            // In disk ranges with fewer tokens than shards, the first shards can end at the start token; skip them.
+            while (currentEnd != null && currentEnd.compareTo(currentStart) <= 0)
+                nextShard();
+        }
+
+        private void nextShard()
+        {
+            if (nextShardIndex == countPerDisk)
+                enterDisk(diskIndex + 1);
+            else
+                ++nextShardIndex;
+
+            setEndToken();
         }
 
         public double shardSpanSize()
@@ -181,8 +197,7 @@ public class ShardManagerDiskAware extends ShardManagerNoDisks
                 if (search < 0)
                     search = -1 - search;
                 // otherwise (on equal) we are good as ranges are end-inclusive
-                enterDisk(search);
-                setEndToken();
+                initialize(search);
             }
 
             if (currentEnd == null || nextToken.compareTo(currentEnd) <= 0)
@@ -190,12 +205,7 @@ public class ShardManagerDiskAware extends ShardManagerNoDisks
             do
             {
                 currentStart = currentEnd;
-                if (nextShardIndex == countPerDisk)
-                    enterDisk(diskIndex + 1);
-                else
-                    ++nextShardIndex;
-
-                setEndToken();
+                nextShard();
             }
             while (!(currentEnd == null || nextToken.compareTo(currentEnd) <= 0));
             return true;
