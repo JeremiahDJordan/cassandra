@@ -18,6 +18,7 @@ package org.apache.cassandra.tcm.migration;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -123,6 +124,7 @@ import static org.apache.cassandra.net.Verb.SCHEMA_PULL_REQ;
 import static org.apache.cassandra.net.Verb.SCHEMA_PUSH_REQ;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -266,59 +268,66 @@ public class GossipSchemaCoordinatorTest
         Collection<Mutation> invalid = peerChange(before, created, withValueType(table, Int32Type.instance));
         Collection<Mutation> valid = peerChange(before, created, table);
 
+        CountDownLatch firstPulled = new CountDownLatch(1);
+        CountDownLatch pulled = new CountDownLatch(2);
+        GossipSchemaCoordinator pulling = coordinatorCounting(datastax60, firstPulled, pulled, new ConcurrentHashMap<>(), () -> publisher);
         MockMessagingSpy pulls = MockMessagingService.when(all(verb(SCHEMA_PULL_REQ), to(datastax60))).respond((request, to) -> request.responseWith(invalid));
         UUID invalidVersion = UUID.randomUUID();
-        coordinator.reportEndpointVersion(datastax60, invalidVersion).get(10, TimeUnit.SECONDS);
+        pulling.reportEndpointVersion(datastax60, invalidVersion).get(10, TimeUnit.SECONDS);
         pulls.captureMessageOut().get(10, TimeUnit.SECONDS);
-        assertSame(before, awaitPull(before));
-        coordinator.pullUnreceivedSchemaVersions();
+        assertTrue(firstPulled.await(10, TimeUnit.SECONDS));
+        assertSame(before, ClusterMetadata.current());
+        pulling.pullUnreceivedSchemaVersions();
         assertThat(pulls.interceptNoMsg(500, TimeUnit.MILLISECONDS).get(1, TimeUnit.SECONDS)).isTrue();
         assertSame(before, ClusterMetadata.current());
 
         MockMessagingService.cleanup();
         pulls = MockMessagingService.when(all(verb(SCHEMA_PULL_REQ), to(datastax60))).respond((request, to) -> request.responseWith(valid));
-        coordinator.reportEndpointVersion(datastax60, UUID.randomUUID()).get(10, TimeUnit.SECONDS);
+        pulling.reportEndpointVersion(datastax60, UUID.randomUUID()).get(10, TimeUnit.SECONDS);
         pulls.captureMessageOut().get(10, TimeUnit.SECONDS);
-        assertNotNull(awaitPull(before).schema.getTableMetadata(KEYSPACE, "pulled"));
+        assertTrue(pulled.await(10, TimeUnit.SECONDS));
+        assertNotNull(ClusterMetadata.current().schema.getTableMetadata(KEYSPACE, "pulled"));
     }
 
     @Test
     public void testQueuedChangesUseCurrentSchema() throws Exception
     {
-        CountDownLatch held = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
-        publisher.submit(p -> {
-            held.countDown();
-            Uninterruptibles.awaitUninterruptibly(release);
-            return null;
-        });
-        held.await();
-
         List<Thread> threads = new ArrayList<>();
         List<Throwable> failures = Collections.synchronizedList(new ArrayList<>());
-        for (String column : new String[]{ "first", "second" })
+        try
         {
-            Thread thread = new Thread(() -> {
-                try
-                {
-                    submit(metadata -> {
-                        TableMetadata table = metadata.schema.getTableMetadata(KEYSPACE, TABLE);
-                        return metadata.schema.getKeyspaces().withAddedOrUpdated(withTable(metadata, table.unbuild().addRegularColumn(column, UTF8Type.instance).build()));
-                    });
-                }
-                catch (Throwable t)
-                {
-                    failures.add(t);
-                }
-            });
-            thread.start();
-            threads.add(thread);
+            holdPublisher(release);
+            for (String column : new String[]{ "first", "second" })
+            {
+                Thread thread = new Thread(() -> {
+                    try
+                    {
+                        submit(metadata -> {
+                            TableMetadata table = metadata.schema.getTableMetadata(KEYSPACE, TABLE);
+                            return metadata.schema.getKeyspaces().withAddedOrUpdated(withTable(metadata, table.unbuild().addRegularColumn(column, UTF8Type.instance).build()));
+                        });
+                    }
+                    catch (Throwable t)
+                    {
+                        failures.add(t);
+                    }
+                });
+                thread.start();
+                threads.add(thread);
+            }
+            // both changes wait for the publisher
+            await().atMost(10, TimeUnit.SECONDS).until(() -> threads.stream().allMatch(thread -> waitsIn(thread, "runBlocking")));
         }
-        // both changes wait for the publisher
-        FBUtilities.sleepQuietly(500);
-        release.countDown();
+        finally
+        {
+            release.countDown();
+        }
         for (Thread thread : threads)
+        {
             thread.join(TimeUnit.SECONDS.toMillis(30));
+            assertFalse(thread.isAlive());
+        }
         assertThat(failures).isEmpty();
 
         for (TableMetadata table : new TableMetadata[]{ ClusterMetadata.current().schema.getTableMetadata(KEYSPACE, TABLE),
@@ -622,38 +631,34 @@ public class GossipSchemaCoordinatorTest
                 Gossiper.instance.injectApplicationState(datastax60, ApplicationState.SCHEMA, vvf.schema(UUID.randomUUID()));
             });
 
-            CountDownLatch respondedB = new CountDownLatch(1);
+            CountDownLatch claimedA = new CountDownLatch(1);
             CountDownLatch completedA = new CountDownLatch(1);
             CountDownLatch completed = new CountDownLatch(2);
             CountDownLatch release = new CountDownLatch(1);
-            AtomicBoolean claimed = new AtomicBoolean();
-            GossipSchemaCoordinator resetting = coordinatorCounting(datastax50, completedA, completed, () -> {
-                // the response claiming the reset is held until the other response is in, when they arrive together
-                if (delivery == Delivery.MERGE_DURING_REPLACE && claimed.compareAndSet(false, true))
+            Map<InetAddressAndPort, Thread> receiving = new ConcurrentHashMap<>();
+            GossipSchemaCoordinator resetting = coordinatorCounting(datastax50, completedA, completed, receiving, () -> {
+                // the response claiming the reset is held until the other response waits for it, when they arrive together
+                if (claimedA.getCount() > 0)
                 {
-                    Uninterruptibles.awaitUninterruptibly(respondedB, 10, TimeUnit.SECONDS);
-                    FBUtilities.sleepQuietly(500);
+                    claimedA.countDown();
+                    if (delivery == Delivery.MERGE_DURING_REPLACE)
+                        await().atMost(10, TimeUnit.SECONDS).until(() -> waitsForReset(receiving.get(datastax60)));
                 }
                 return publisher;
             });
             MockMessagingService.when(all(verb(SCHEMA_PULL_REQ), to(datastax50))).respond((request, to) -> request.responseWith(schemaA));
             MockMessagingService.when(all(verb(SCHEMA_PULL_REQ), to(datastax60))).respond((request, to) -> {
-                if (delivery == Delivery.SEQUENTIAL)
-                    Uninterruptibles.awaitUninterruptibly(completedA, 10, TimeUnit.SECONDS);
-                else
-                    FBUtilities.sleepQuietly(300);
-                respondedB.countDown();
+                Uninterruptibles.awaitUninterruptibly(delivery == Delivery.SEQUENTIAL ? completedA : claimedA, 10, TimeUnit.SECONDS);
                 return request.responseWith(schemaB);
             });
-            if (delivery == Delivery.APPLIED_TOGETHER)
-                holdPublisher(release);
             try
             {
+                if (delivery == Delivery.APPLIED_TOGETHER)
+                    holdPublisher(release);
                 Future<Void> reset = resetting.requestReset();
                 if (delivery == Delivery.APPLIED_TOGETHER)
                 {
-                    assertTrue(respondedB.await(10, TimeUnit.SECONDS));
-                    FBUtilities.sleepQuietly(500);
+                    await().atMost(10, TimeUnit.SECONDS).until(() -> waitsForReset(receiving.get(datastax60)));
                     release.countDown();
                 }
                 reset.get(20, TimeUnit.SECONDS);
@@ -702,11 +707,10 @@ public class GossipSchemaCoordinatorTest
         CountDownLatch claimed = new CountDownLatch(1);
         CountDownLatch completed = new CountDownLatch(2);
         CountDownLatch release = new CountDownLatch(1);
-        GossipSchemaCoordinator resetting = coordinatorCounting(datastax50, new CountDownLatch(1), completed, () -> {
+        GossipSchemaCoordinator resetting = coordinatorCounting(datastax50, new CountDownLatch(1), completed, new ConcurrentHashMap<>(), () -> {
             claimed.countDown();
             return publisher;
         });
-        holdPublisher(release);
         List<Throwable> failures = Collections.synchronizedList(new ArrayList<>());
         Thread caller = new Thread(() -> {
             try
@@ -721,6 +725,7 @@ public class GossipSchemaCoordinatorTest
         boolean waiting;
         try
         {
+            holdPublisher(release);
             long start = System.nanoTime();
             caller.start();
             assertTrue(claimed.await(10, TimeUnit.SECONDS));
@@ -1002,15 +1007,16 @@ public class GossipSchemaCoordinatorTest
     }
 
     /**
-     * A coordinator on the test's publisher, through {@code publisher}, whose pull callbacks count down
-     * {@code completed} once they have returned, and {@code completedFirst} for those of {@code first}.
+     * A coordinator on the test's publisher, through {@code publisher}, whose pull callbacks put their thread in
+     * {@code receiving} by the peer they pulled from, and count down {@code completed} once they have returned, and
+     * {@code completedFirst} for those of {@code first}.
      */
     private static GossipSchemaCoordinator coordinatorCounting(InetAddressAndPort first, CountDownLatch completedFirst, CountDownLatch completed,
-                                                               Supplier<GossipMetadataPublisher> publisher)
+                                                               Map<InetAddressAndPort, Thread> receiving, Supplier<GossipMetadataPublisher> publisher)
     {
         MessageDelivery messaging = (MessageDelivery) Proxy.newProxyInstance(MessageDelivery.class.getClassLoader(), new Class<?>[]{ MessageDelivery.class }, (proxy, method, args) -> {
             if (method.getName().equals("sendWithCallback"))
-                args[2] = counting((InetAddressAndPort) args[1], (RequestCallback<?>) args[2], first, completedFirst, completed);
+                args[2] = counting((InetAddressAndPort) args[1], (RequestCallback<?>) args[2], first, completedFirst, completed, receiving);
             try
             {
                 return method.invoke(MessagingService.instance(), args);
@@ -1023,7 +1029,8 @@ public class GossipSchemaCoordinatorTest
         return new GossipSchemaCoordinator(messaging, publisher, 3);
     }
 
-    private static <T> RequestCallback<T> counting(InetAddressAndPort to, RequestCallback<T> callback, InetAddressAndPort first, CountDownLatch completedFirst, CountDownLatch completed)
+    private static <T> RequestCallback<T> counting(InetAddressAndPort to, RequestCallback<T> callback, InetAddressAndPort first, CountDownLatch completedFirst, CountDownLatch completed,
+                                                   Map<InetAddressAndPort, Thread> receiving)
     {
         Runnable done = () -> {
             if (to.equals(first))
@@ -1034,6 +1041,7 @@ public class GossipSchemaCoordinatorTest
         {
             public void onResponse(Message<T> message)
             {
+                receiving.put(to, Thread.currentThread());
                 try
                 {
                     callback.onResponse(message);
@@ -1063,6 +1071,19 @@ public class GossipSchemaCoordinatorTest
         };
     }
 
+    // the pull callback on the thread waits for the reset claimed by another response, before it applies its schema
+    private static boolean waitsForReset(Thread thread)
+    {
+        return thread != null && waitsIn(thread, "applyPulled") && !waitsIn(thread, "applyMutations");
+    }
+
+    // the thread waits with the method on its stack
+    private static boolean waitsIn(Thread thread, String method)
+    {
+        return thread.getState() == Thread.State.WAITING && Arrays.stream(thread.getStackTrace()).anyMatch(frame -> frame.getMethodName().equals(method));
+    }
+
+    // the caller releases the hold in a finally block that covers this call
     private static void holdPublisher(CountDownLatch release) throws InterruptedException
     {
         CountDownLatch held = new CountDownLatch(1);
@@ -1071,7 +1092,7 @@ public class GossipSchemaCoordinatorTest
             Uninterruptibles.awaitUninterruptibly(release);
             return null;
         });
-        held.await();
+        assertTrue(held.await(10, TimeUnit.SECONDS));
     }
 
     /** An index class without the constructor that creating an index uses. */
@@ -1081,14 +1102,6 @@ public class GossipSchemaCoordinatorTest
         {
             super(baseCfs, metadata);
         }
-    }
-
-    private static ClusterMetadata awaitPull(ClusterMetadata before)
-    {
-        // a pull applies through the publisher, after which the publisher has no task queued from it
-        FBUtilities.sleepQuietly(200);
-        publisher.runBlocking(p -> null);
-        return ClusterMetadata.current();
     }
 
     private static TableMetadata withIndex(TableMetadata table, Map<String, String> options)
