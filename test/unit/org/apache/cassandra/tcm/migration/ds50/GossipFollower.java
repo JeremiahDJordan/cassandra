@@ -53,7 +53,7 @@ import org.apache.cassandra.utils.Pair;
 import static com.google.common.collect.Iterables.tryFind;
 
 /**
- * What a DataStax 5.0 node ({@code ca75a4d05af}) makes of the ring from gossip: the order in which
+ * What a DataStax 5.0 node ({@code 31ed944dafe}) makes of the ring from gossip: the order in which
  * {@code Gossiper.applyNewStates} notifies a peer's new states, and the parts of {@code StorageService}'s
  * {@code onJoin}, {@code onChange} and {@code onRemove} handlers that change its {@code TokenMetadata}, with pending
  * ranges calculated for every keyspace as {@code PendingRangeCalculatorService} does. Liveness is given by the

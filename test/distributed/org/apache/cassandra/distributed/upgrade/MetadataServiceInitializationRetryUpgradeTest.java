@@ -40,9 +40,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class MetadataServiceInitializationRetryUpgradeTest extends MetadataServiceInitializationTestBase
 {
     /**
-     * An attempt with a node down since a schema change it missed fails for that node's answer. An attempt without an
-     * answer from one node is aborted, which unfences the nodes it prepared; the next attempt matches every node by the
-     * host id it had before.
+     * An attempt with a node down since a schema change it missed fails without that node's answer. An attempt without
+     * an answer from one node is aborted, which unfences the nodes it prepared; the next attempt matches every node by
+     * the host id it had before.
      */
     @Test
     public void testRetryAfterAbort() throws Throwable
@@ -53,7 +53,7 @@ public class MetadataServiceInitializationRetryUpgradeTest extends MetadataServi
             for (int n = 1; n <= 3; n++)
                 hostIds.put(n, hostId(cluster.get(n)));
 
-            // a node down since before a schema change isn't waited for: it doesn't answer
+            // the schema agreement wait skips a node down since before a schema change, which then doesn't answer
             cluster.get(3).shutdown().get();
             List<String> tables = new ArrayList<>();
             createTable(cluster, 1, tables, false);

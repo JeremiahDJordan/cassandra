@@ -41,7 +41,8 @@ import org.apache.cassandra.locator.ReplicaCollection.Builder.Conflict;
 import static org.apache.cassandra.config.CassandraRelevantProperties.LINE_SEPARATOR;
 
 /**
- * DataStax 5.0's {@code PendingRangeMaps} ({@code 4f29a36f9d6}) for {@link TokenMetadata}.
+ * DataStax 5.0's {@code PendingRangeMaps} for {@link TokenMetadata}, listing a node pending for several ranges that
+ * hold a token once, the full replica over a transient one.
  */
 public class PendingRangeMaps implements Iterable<Map.Entry<Range<Token>, EndpointsForRange.Builder>>
 {

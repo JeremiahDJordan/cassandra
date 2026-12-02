@@ -48,7 +48,7 @@ import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.utils.Pair;
 
 /**
- * DataStax 5.0's replica calculation over {@link TokenMetadata} ({@code ca75a4d05af}): the {@code TokenMetadata}
+ * DataStax 5.0's replica calculation over {@link TokenMetadata} ({@code 31ed944dafe}): the {@code TokenMetadata}
  * methods of {@code AbstractReplicationStrategy}, and {@code calculateNaturalReplicas} of {@code SimpleStrategy},
  * {@code NetworkTopologyStrategy} (with the snitch's default {@code acceptsNodesFromSameRack}, without validating the
  * replication factor) and {@code EverywhereStrategy}.

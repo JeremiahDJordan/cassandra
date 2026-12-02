@@ -155,9 +155,8 @@ public class NonStrictFilteringCoordinatorVersionTest extends TestBaseImpl
     }
 
     /**
-     * Replicas filter strictly for coordinators that don't send the parameter, as DataStax releases before 5.0.10 and
-     * Apache Cassandra releases, which filter the reconciled rows but don't ask. Those coordinators can't find the
-     * split row.
+     * Replicas filter strictly for coordinators of this version's messaging version that don't send the parameter, as
+     * DataStax releases before 5.0.10 do. Those coordinators can't find the split row.
      */
     @Test
     public void testCoordinatorsOmittingTheParameter()

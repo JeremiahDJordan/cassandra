@@ -42,7 +42,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 /**
- * DataStax 5.0's {@code PendingRangesTest} cases ({@code ca75a4d05af}) on its {@link TokenMetadata} copy.
+ * DataStax 5.0's {@code PendingRangesTest} cases ({@code 31ed944dafe}) on its {@link TokenMetadata} copy.
  */
 public class PendingRangesTest
 {
