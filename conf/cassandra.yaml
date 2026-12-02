@@ -2980,15 +2980,17 @@ max_security_label_length: 48
 #
 # Possible values are:
 #
-# ** CASSANDRA_4: Stays compatible with Apache Cassandra 4.x in features, formats and component versions.
+# ** CASSANDRA_4: Stays compatible with Apache Cassandra 4.x in features, formats and component versions. Use it when
+#                upgrading from Apache Cassandra 4.x.
 # ** HCD_1:       Stays compatible with the HCD 1 (DataStax 4.0) line in features, formats and component versions,
 #                including the system_schema tables. Use it when upgrading from HCD 1, or from HCD 2 nodes that still
 #                run in HCD_1.
 # ** CASSANDRA_5: Stays compatible with Apache Cassandra 5.0 in features and in the formats of sstables, commit log,
-#                hints, batchlog and system_schema tables. It writes big sstables as oa and bti sstables as da, as
-#                Apache Cassandra 5.0 does; don't set -Dcassandra.trie_index_format_version to an earlier bti version,
-#                which Apache Cassandra 5.0 can't read. SAI indexes are written in this version's formats and must
-#                be rebuilt after a rollback to Apache Cassandra 5.0.
+#                hints, batchlog and system_schema tables. Use it when upgrading from Apache Cassandra 5.0. It writes
+#                big sstables as oa and bti sstables as da, as Apache Cassandra 5.0 does; don't set
+#                -Dcassandra.trie_index_format_version to an earlier bti version, which Apache Cassandra 5.0 can't
+#                read. SAI indexes are written in this version's formats and must be rebuilt after a rollback to
+#                Apache Cassandra 5.0.
 # ** HCD_2:       Stays compatible with the HCD 2 (DataStax 5.0) line in features, formats and component versions,
 #                including the system_schema tables. Use it when upgrading from HCD 2 nodes that run in UPGRADING or
 #                NONE.
@@ -3009,10 +3011,10 @@ max_security_label_length: 48
 # nodetool cms initialize is run on one node; a new cluster can't start in UPGRADING.
 #
 # An upgrade from HCD 2 or HCD 1 is a rolling upgrade with every node in the mode of the version upgraded from (HCD_2
-# or HCD_1), then, once every node runs this version, a rolling restart in UPGRADING and one in NONE. Until then the
-# cluster runs without the cluster metadata service, as the version upgraded from does; once every node runs in NONE,
-# nodetool cms initialize, run on one node with schema changes and auto-repair paused, initializes it, and a last
-# rolling restart gives the system_schema tables this version's layout. Rolling back to the version upgraded from is
+# or HCD_1), then, once every node runs this version, a rolling restart in UPGRADING and one in NONE. The cluster
+# runs without the cluster metadata service, as the version upgraded from does, until nodetool cms initialize, run on
+# one node once every node runs in NONE, with schema changes and auto-repair paused, initializes it; a last rolling
+# restart then gives the system_schema tables this version's layout. Rolling back to the version upgraded from is
 # possible only until a node first starts in UPGRADING or NONE. A node with a cluster metadata log can't start in a
 # mode before 6.0.
 # See NEWS.txt for the details.

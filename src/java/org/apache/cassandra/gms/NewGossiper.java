@@ -85,7 +85,7 @@ public class NewGossiper
             for (int tries = 0; tries < maxTries; tries++)
             {
                 if (tries > 0)
-                    logger.warn("Got no sufficient response for shadow round, answers from {}", shadowRoundHandler.snapshot(false).answered);
+                    logger.warn("The shadow round's answers aren't enough yet to decide how to start, retrying; answers from {}", shadowRoundHandler.snapshot(false).answered);
                 shadowRoundHandler.doShadowRound();
                 long deadline = nanoTime() + timeoutNanos;
                 while (true)
@@ -101,7 +101,7 @@ public class NewGossiper
                         shadowRoundHandler.resendToUnanswered();
                 }
             }
-            logger.warn("Not able to complete the shadow round, answers from {}", shadowRoundHandler.snapshot(false).answered);
+            logger.warn("The shadow round ended without enough answers to decide how to start; answers from {}", shadowRoundHandler.snapshot(false).answered);
             return shadowRoundHandler.snapshot(true);
         }
         finally

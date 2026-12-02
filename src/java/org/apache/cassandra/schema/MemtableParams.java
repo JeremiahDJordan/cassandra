@@ -516,7 +516,7 @@ public final class MemtableParams
             throw new ConfigurationException(
                 String.format("Memtable configuration '%s' is not compatible with CC4. " +
                              "Sharded memtable types were introduced in CC5. " +
-                             "Please use 'skiplist' or 'trie' when storage_compatibility_mode is HCD_1.",
+                             "Please use 'skiplist' or 'trie' while the schema tables have the HCD_1 layout.",
                              configKey));
         }
 

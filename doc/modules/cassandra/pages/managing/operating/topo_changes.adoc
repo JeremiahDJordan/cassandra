@@ -165,8 +165,15 @@ replacement then; the joining node skips that check when started with
 refuse to bootstrap, replace, decommission, move or start a removal.
 Don't make these changes from DataStax 5.0 nodes either.
 * A removal in progress is completed with
-`nodetool removenode --force <host id>`, and a move interrupted by a
-restart by running the same `nodetool move` again.
+`nodetool removenode --force <host id>`, with the host id of the node
+being removed, on a node that sees that removal in progress. As
+DataStax 5.0's `removenode force` does, it completes every removal
+that node sees in progress without waiting for the remaining
+confirmations. A
+move interrupted by a restart is completed by running the same
+`nodetool move` again.
+* A replacement at the address of the node it replaces resumes when
+the replacing node is restarted, not with `nodetool bootstrap resume`.
 * A new node can't start with `-Dcassandra.join_ring=false` or
 `-Dcassandra.write_survey=true`, and a node started with
 `-Dcassandra.join_ring=false` can't join with `nodetool join`.

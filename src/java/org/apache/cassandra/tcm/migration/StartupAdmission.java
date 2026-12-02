@@ -274,8 +274,9 @@ public class StartupAdmission
                                         "initialized, start it once in the mode of the release it upgraded from (HCD_2 from DataStax 5.0, " +
                                         "HCD_1 from DataStax 4.0); a node that upgraded from Apache Cassandra can't go back to that release " +
                                         "after this start: replace it with the replacement procedure. " +
-                                        "If the service was initialized while this node was ignored (nodetool cms initialize --ignore), remove and " +
-                                        "replace this node, or wipe its data and bootstrap it as a new node",
+                                        "If the service was initialized while this node was ignored (nodetool cms initialize --ignore), replace " +
+                                        "this node with the replacement procedure, or remove it with nodetool removenode and bootstrap it " +
+                                        "with empty data directories",
                                         mode);
             if (local.sourceMode != null && isSourceMode(mode) && local.sourceMode != mode)
                 return Decision.refused(Refusal.OTHER_SOURCE_MODE,

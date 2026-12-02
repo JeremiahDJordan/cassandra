@@ -183,7 +183,7 @@ public class AdmissionTest
         // without a record, the refusal names the modes the node may have upgraded from
         assertThat(Admission.refusal(admission(NONE, false).decide(booted(null), evidence()), booted(null)))
         .hasMessageContaining("start it once in the mode of the release it upgraded from")
-        .hasMessageContaining("remove and replace this node")
+        .hasMessageContaining("replace this node with the replacement procedure")
         .hasMessageContaining("HCD_1 from DataStax 4.0); a node that upgraded from Apache Cassandra can't go back to that release")
         .hasMessageContaining("a start in the mode of the release the node upgraded from replays and then removes the segments")
         .hasMessageNotContaining("start the node once in");

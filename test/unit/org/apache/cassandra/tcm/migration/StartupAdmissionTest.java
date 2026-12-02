@@ -115,7 +115,7 @@ public class StartupAdmissionTest
             Decision decision = admission(mode).checkLocal(booted(null));
             assertRefused(Refusal.NO_SOURCE_RECORD, decision);
             assertContains(decision, "HCD_1 from DataStax 4.0); a node that upgraded from Apache Cassandra can't go back to that release");
-            assertContains(decision, "ignored (nodetool cms initialize --ignore), remove and replace this node");
+            assertContains(decision, "ignored (nodetool cms initialize --ignore), replace this node with the replacement procedure");
         }
         for (StorageCompatibilityMode mode : SOURCE_MODES)
             assertNull(admission(mode).checkLocal(booted(null)));

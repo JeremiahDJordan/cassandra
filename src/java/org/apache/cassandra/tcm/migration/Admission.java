@@ -219,7 +219,8 @@ public final class Admission
         if (!decision.skippedOlderPeers.isEmpty())
         {
             logger.warn("Starting with -D{}=true although nodes of an earlier release are in the cluster: {}; this node can't " +
-                        "initialize the cluster metadata service or vote for it",
+                        "initialize the cluster metadata service or take part in its initialization until it restarts " +
+                        "without the property",
                         CassandraRelevantProperties.SKIP_OLDER_PEERS_CHECK.getKey(), decision.skippedOlderPeers);
             skippedOlderPeers = decision.skippedOlderPeers;
         }
