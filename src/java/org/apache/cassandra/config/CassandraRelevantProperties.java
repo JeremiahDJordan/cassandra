@@ -520,8 +520,8 @@ public enum CassandraRelevantProperties
     DRAIN_EXECUTOR_TIMEOUT_MS("cassandra.drain_executor_timeout_ms", convertToString(TimeUnit.MINUTES.toMillis(5))),
     DROP_OVERSIZED_READ_REPAIR_MUTATIONS("cassandra.drop_oversized_readrepair_mutations"),
     /**
-     * The current messaging version. A node can speak an earlier version than its default, such as DS 20 (110)
-     * during an upgrade from an earlier 5.0 release (see NEWS.txt), or for testing.
+     * The current messaging version. A node can speak an earlier version than its default for testing; a node started
+     * with a messaging version before 6.0 counts as a node of an earlier release (see NEWS.txt).
      */
     DS_CURRENT_MESSAGING_VERSION("ds.current_messaging_version", Integer.toString(MessagingService.VERSION_DS_30)),
     DTEST_ACCORD_ENABLED("jvm_dtest.accord.enabled", "true"),
