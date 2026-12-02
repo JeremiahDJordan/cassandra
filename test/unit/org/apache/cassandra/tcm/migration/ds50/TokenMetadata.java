@@ -58,7 +58,7 @@ import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.SortedBiMultiValMap;
 
 /**
- * DataStax 5.0's {@code TokenMetadata} ({@code ca75a4d05af}), kept as the reference for the ring and the pending
+ * DataStax 5.0's {@code TokenMetadata} ({@code 31ed944dafe}), kept as the reference for the ring and the pending
  * ranges a DataStax 5.0 node derives from gossip. Only what the reference uses is kept; the locks, caches, ring
  * versions and host id liveness check are dropped, and the topology takes each endpoint's location from a function
  * instead of the snitch.

@@ -46,8 +46,8 @@ import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Keyspaces;
 
 /**
- * Random sequences of the gossip states DataStax 5.0 nodes announce while the ring changes: bootstraps (some
- * aborted), decommissions, moves (single tokens only, as 5.0 allows), replacements with a new or the same address,
+ * Random sequences of the gossip states DataStax 5.0 nodes announce while the ring changes: bootstraps (some aborted),
+ * decommissions, moves (single tokens only, as DataStax 5.0 allows), replacements with a new or the same address,
  * removals (some forced), restarts, with several operations in flight at once, and keyspaces created and their
  * replication altered in between. A {@link Replay} applies a sequence to a {@link GossipFollower} and keeps the
  * endpoint states a node holds after each step.

@@ -36,7 +36,7 @@ public class ANNOptionsDistributedTest extends TestBaseImpl
     private static final int RF = 2;
 
     /**
-     * ANN options are accepted with every node on the current version (although SAI rejects them for now).
+     * ANN options are accepted with every node on the current version.
      * {@code QueryOptionsPeerGateTest} checks their refusal for nodes on earlier versions.
      */
     @Test

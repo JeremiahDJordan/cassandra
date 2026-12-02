@@ -39,7 +39,7 @@ import static org.junit.Assert.assertNull;
  * DETERMINISTIC and MONOTONIC functions created on DataStax 5.0, whose dtest jar is in the directory named by
  * {@code cassandra.test.datastax_50_dtest_jar_dir}, along the upgrade to 6.0 in HCD_2, then UPGRADING, then NONE, and
  * the initialization of the cluster metadata service, after which the nodes' record of the release they upgrade from
- * goes at their next start.
+ * is gone by their next start.
  */
 public class FunctionFlagsDataStax50UpgradeTest extends DataStaxUpgradeTestBase
 {
@@ -72,7 +72,7 @@ public class FunctionFlagsDataStax50UpgradeTest extends DataStaxUpgradeTestBase
             {
                 cluster.get(n).shutdown().get();
                 cluster.get(n).startup();
-                // the start reads the local metadata log through the initialization, so the record goes
+                // the local metadata log holds the initialization, so the record is gone
                 assertNull(record(cluster.get(n)));
             }
             assertFunctions(cluster);

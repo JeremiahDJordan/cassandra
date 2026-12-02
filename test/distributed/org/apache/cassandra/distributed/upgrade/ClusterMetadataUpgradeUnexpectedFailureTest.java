@@ -63,9 +63,10 @@ public class ClusterMetadataUpgradeUnexpectedFailureTest extends UpgradeTestBase
     }
 
     /**
-     * The upgrade from each release with the failure before the PRE_INITIALIZE_CMS, or after it. Each case has its own
-     * class, {@link ClusterMetadataUpgradeUnexpectedFailureBeforeInitializeTest} for the latter, as each takes most of
-     * a class's time limit.
+     * The upgrade from 4.1 with a failure before the PRE_INITIALIZE_CMS entry, or after it, as the INITIALIZE_CMS entry
+     * is being committed. Each case has its own class,
+     * {@link ClusterMetadataUpgradeUnexpectedFailureBeforeInitializeTest} for the latter, as each takes most of a
+     * class's time limit.
      */
     static void testCMSInitializationError(boolean failBeforePreInit,
                                             boolean failAfterPreInit,
