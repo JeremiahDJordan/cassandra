@@ -40,7 +40,6 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.schema.SchemaConstants.METADATA_KEYSPACE_NAME;
 import static org.junit.Assert.assertEquals;
 
-@RequiresClusterMetadataService
 public class RepairOperationalTest extends TestBaseImpl
 {
     @Test
@@ -220,7 +219,7 @@ public class RepairOperationalTest extends TestBaseImpl
     public void repairClusterMetadataKeyspaceAlwaysUsesFullRange() throws IOException
     {
         try (Cluster cluster = init(Cluster.build(2)
-                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK))
+                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK).set("storage_compatibility_mode", "NONE"))
                                            .start()))
         {
             cluster.get(1).nodetoolResult("cms", "reconfigure", "2").asserts().success();

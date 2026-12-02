@@ -62,11 +62,11 @@ import org.apache.cassandra.distributed.api.IMessageFilters.Filter;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
-import org.apache.cassandra.distributed.test.accord.AccordTestBase;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.metrics.ReadRepairMetrics;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.reads.repair.BlockingReadRepair;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
@@ -92,7 +92,6 @@ import static org.apache.cassandra.utils.concurrent.Condition.newOneTimeConditio
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
-@RequiresClusterMetadataService
 public class ReadRepairTest extends TestBaseImpl
 {
     private static int tableNum = 0;
@@ -137,11 +136,17 @@ public class ReadRepairTest extends TestBaseImpl
     }
 
     private void testReadRepair(ReadRepairStrategy strategy, boolean brrThroughAccord) throws Throwable {
-        try (Cluster cluster = init(Cluster.create(3, c -> c.with(Feature.GOSSIP, Feature.NETWORK)))) {
+        try (Cluster cluster = init(Cluster.create(3, c -> {
+            c.with(Feature.GOSSIP, Feature.NETWORK);
+            // Accord needs the cluster metadata service
+            if (brrThroughAccord)
+                c.set("storage_compatibility_mode", "NONE");
+        }))) {
             TransactionalMode transactionalMode = brrThroughAccord ? TransactionalMode.test_unsafe_writes : TransactionalMode.off;
             cluster.schemaChange(withKeyspace("CREATE TABLE %s." + tableName + " (k int, c int, v int, PRIMARY KEY (k, c)) WITH transactional_mode='" + transactionalMode.toString().toLowerCase() + '\'' +
                     String.format(" AND read_repair='%s'", strategy)));
-            AccordTestBase.ensureTableIsAccordManaged(cluster, KEYSPACE, "t");
+            String table = tableName;
+            Assert.assertEquals(transactionalMode.name(), cluster.get(1).callOnInstance(() -> Schema.instance.getTableMetadata(KEYSPACE, table).params.transactionalMode.name()));
 
             Object[] row = row(1, 1, 1);
             String insertQuery = withKeyspace("INSERT INTO %s." + tableName + " (k, c, v) VALUES (?, ?, ?)");
@@ -228,7 +233,7 @@ public class ReadRepairTest extends TestBaseImpl
     {
         // TODO: rewrite using FuzzTestBase to control progress through decommission
         // TODO: fails with vnode enabled
-        try (Cluster cluster = init(Cluster.build(4).withoutVNodes().start(), 3))
+        try (Cluster cluster = init(Cluster.build(4).withoutVNodes().withConfig(c -> c.set("storage_compatibility_mode", "NONE")).start(), 3))
         {
             List<Token> tokens = cluster.tokens();
 
@@ -291,7 +296,7 @@ public class ReadRepairTest extends TestBaseImpl
                                            .withNodes(3)
                                            .withTokenSupplier(tokenSupplier)
                                            .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(4, "dc0", "rack0"))
-                                           .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK))
+                                           .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK).set("storage_compatibility_mode", "NONE"))
                                            .withInstanceInitializer(BlockingRRByteBuddy::install)
                                            .start()))
         {
