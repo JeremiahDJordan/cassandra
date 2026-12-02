@@ -47,7 +47,7 @@ public class GossipTopologyDriveRemoveNodeTest extends GossipTopologyDriveTestBa
             try (Workload workload = new Workload(cluster, 1000))
             {
                 cluster.get(1).nodetoolResult("removenode", hostId).asserts().success();
-                keys.addAll(workload.acknowledged);
+                keys.addAll(workload.stop());
             }
             assertThat(cluster.get(1).nodetoolResult("removenode", "status").getStdout()).contains("No token removals in process.");
             assertThat(ClusterUtils.ring(cluster.get(2))).noneMatch(node -> node.getAddress().equals("127.0.0.4"));

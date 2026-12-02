@@ -44,18 +44,25 @@ public class MetadataServiceInitializationNotificationUpgradeTest extends Metada
     {
         try (UpgradeableCluster cluster = initializationCluster())
         {
+            CompletableFuture<Void> change;
             // node 3 gets the prepare and nothing after it
             cluster.filters().inbound().to(3).messagesMatching((from, to, message) -> message.verb() != Verb.TCM_INIT_MIG_REQ.id).drop();
-            cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();
-            awaitInitialized(cluster.get(1));
-            awaitInitialized(cluster.get(2));
-            assertThat(isMigrating(cluster.get(3))).isTrue();
-            assertThat(epoch(cluster.get(3)).isBefore(Epoch.EMPTY)).isTrue();
-            CompletableFuture<Void> change = CompletableFuture.runAsync(() -> execute(cluster, 3, "CREATE TABLE " + KEYSPACE + ".notify_lost (k int PRIMARY KEY)"));
-            Thread.sleep(1000);
-            assertThat(change).isNotDone();
-
-            cluster.filters().reset();
+            try
+            {
+                cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();
+                awaitInitialized(cluster.get(1));
+                awaitInitialized(cluster.get(2));
+                assertThat(isMigrating(cluster.get(3))).isTrue();
+                assertThat(epoch(cluster.get(3)).isBefore(Epoch.EMPTY)).isTrue();
+                long mark = cluster.get(3).logs().mark();
+                change = CompletableFuture.runAsync(() -> execute(cluster, 3, "CREATE TABLE " + KEYSPACE + ".notify_lost (k int PRIMARY KEY)"));
+                cluster.get(3).logs().watchFor(mark, "Schema change waits: The metadata service is being initialized");
+                assertThat(change).isNotDone();
+            }
+            finally
+            {
+                cluster.filters().reset();
+            }
             change.get(1, TimeUnit.MINUTES);
             assertInitializedWith(cluster, "notify_lost");
             assertThat(((IInvokableInstance) cluster.get(3)).callOnInstance(() -> ClusterMetadata.current().schema.getKeyspaceMetadata(KEYSPACE)

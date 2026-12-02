@@ -15,15 +15,20 @@
  */
 package org.apache.cassandra.distributed.upgrade;
 
+import java.util.Arrays;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.UpgradeableCluster;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.NodeToolResult;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * A schema change on the initiator of the initialization of the metadata service of a cluster upgraded from DataStax
@@ -32,8 +37,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class MetadataServiceInitializationInitiatorUpgradeTest extends MetadataServiceInitializationTestBase
 {
     /**
-     * A schema change on the initiator held between its preview and its write: the initiator's fence follows it, and
-     * the change is in the first epoch.
+     * The initiator queues its fence behind an in-flight schema change. The initial metadata includes that change.
      */
     @Test
     public void testSchemaChangeOnInitiator() throws Throwable
@@ -42,14 +46,27 @@ public class MetadataServiceInitializationInitiatorUpgradeTest extends MetadataS
         {
             Faults.hold("publish", "127.0.0.1");
             CompletableFuture<Void> change = CompletableFuture.runAsync(() -> execute(cluster, 1, "CREATE TABLE " + KEYSPACE + ".on_initiator (k int PRIMARY KEY)"));
-            Faults.awaitReached();
-            CompletableFuture<NodeToolResult> initialize = CompletableFuture.supplyAsync(() -> cluster.get(1).nodetoolResult("cms", "initialize"));
-            Thread.sleep(1000);
-            assertThat(isMigrating(cluster.get(2))).isFalse();
-            Faults.release();
+            CompletableFuture<NodeToolResult> initialize;
+            try
+            {
+                Faults.awaitReached();
+                initialize = CompletableFuture.supplyAsync(() -> cluster.get(1).nodetoolResult("cms", "initialize"));
+                // the initiator waits for the publisher, behind the held change, to fence
+                await().atMost(1, TimeUnit.MINUTES).until(() -> ((IInvokableInstance) cluster.get(1)).callOnInstance(() -> Thread.getAllStackTraces().entrySet().stream().anyMatch(e -> e.getKey().getState() == Thread.State.WAITING
+                        && Arrays.stream(e.getValue()).anyMatch(f -> f.getMethodName().equals("initializeFromGossip"))
+                        && Arrays.stream(e.getValue()).anyMatch(f -> f.getMethodName().equals("runBlocking")))));
+                assertThat(isMigrating(cluster.get(2))).isFalse();
+            }
+            finally
+            {
+                Faults.release();
+            }
             change.get(1, TimeUnit.MINUTES);
             initialize.get(5, TimeUnit.MINUTES).asserts().success();
             assertInitializedWith(cluster, "on_initiator");
+            assertThat(((IInvokableInstance) cluster.get(2)).callOnInstance(() -> ClusterMetadata.current().schema.getKeyspaceMetadata(KEYSPACE)
+                                                                                                    .getTableOrViewNullable("on_initiator").epoch.getEpoch()))
+            .isLessThanOrEqualTo(Epoch.FIRST.nextEpoch().getEpoch());
         }
     }
 }

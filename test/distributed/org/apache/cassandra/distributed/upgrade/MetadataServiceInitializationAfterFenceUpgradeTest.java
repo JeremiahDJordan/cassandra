@@ -47,14 +47,22 @@ public class MetadataServiceInitializationAfterFenceUpgradeTest extends Metadata
             // every node prepared and fenced, the initiator held before the first metadata log entry
             Faults.hold("finish", "127.0.0.1");
             CompletableFuture<NodeToolResult> initialize = CompletableFuture.supplyAsync(() -> cluster.get(1).nodetoolResult("cms", "initialize"));
-            Faults.awaitReached();
-            assertThat(isMigrating(cluster.get(2))).isTrue();
-            CompletableFuture<Void> change = CompletableFuture.runAsync(() -> execute(cluster, 2, "CREATE TABLE " + KEYSPACE + ".after_fence (k int PRIMARY KEY)"));
-            Thread.sleep(1000);
-            assertThat(change).isNotDone();
-            // the fence holds it, not the publisher, which still runs tasks
-            ((IInvokableInstance) cluster.get(2)).runOnInstance(() -> GossipMetadataPublisher.instance.runBlocking(publisher -> null));
-            Faults.release();
+            CompletableFuture<Void> change;
+            try
+            {
+                Faults.awaitReached();
+                assertThat(isMigrating(cluster.get(2))).isTrue();
+                long mark = cluster.get(2).logs().mark();
+                change = CompletableFuture.runAsync(() -> execute(cluster, 2, "CREATE TABLE " + KEYSPACE + ".after_fence (k int PRIMARY KEY)"));
+                // the fence holds it, not the publisher, which still runs tasks
+                cluster.get(2).logs().watchFor(mark, "Schema change waits: The metadata service is being initialized");
+                ((IInvokableInstance) cluster.get(2)).runOnInstance(() -> GossipMetadataPublisher.instance.runBlocking(publisher -> null));
+                assertThat(change).isNotDone();
+            }
+            finally
+            {
+                Faults.release();
+            }
             initialize.get(5, TimeUnit.MINUTES).asserts().success();
             change.get(1, TimeUnit.MINUTES);
             assertInitializedWith(cluster, "after_fence");
