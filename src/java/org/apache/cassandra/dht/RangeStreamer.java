@@ -506,7 +506,12 @@ public class RangeStreamer
              EndpointsForRange sources;
              //Due to CASSANDRA-5953 we can have a higher RF than we have endpoints.
              //So we need to be careful to only be strict when endpoints == RF
-             boolean isStrictConsistencyApplicable = useStrictConsistency && (movements.get(params).get(toFetch).size() == strat.getReplicationFactor().allReplicas);
+             //EverywhereStrategy replicates to every node, so no replica loses the range to us and we fetch it from one.
+             //As the join raises its RF, a write before the join and a read after it at levels such as QUORUM and TWO
+             //may not intersect; QUORUM reads still do after a single join.
+             boolean isStrictConsistencyApplicable = useStrictConsistency
+                                                     && strat.isPartitioned()
+                                                     && (movements.get(params).get(toFetch).size() == strat.getReplicationFactor().allReplicas);
              if (isStrictConsistencyApplicable)
              {
                  EndpointsForRange strictEndpoints = strictMovements.get(params).get(toFetch);
