@@ -222,17 +222,19 @@ The byte budget uses Cassandra's internal row-data size. A page can exceed that 
 
 ==== Aggregation subpages
 
-Aggregation queries, including `COUNT(*)` and `GROUP BY`, read their input in internal subpages. When the client omits a page size, `aggregation_subpage_size` controls the byte budget for those subpages and defaults to `2MiB`. Setting it to `0B` removes that configured byte limit.
+Aggregation queries, including `COUNT(*)` and `GROUP BY`, read their input in internal subpages. `aggregation_subpage_size` sets the byte budget of those subpages, whatever the client's row page size, and defaults to `2MiB`. Setting it to `0B` removes that byte budget: the subpages then use the client's row page size, if supplied.
 
-An explicit client row page size takes precedence over `aggregation_subpage_size`, subject to configured guardrails. Aggregation queries currently reject explicit client byte page sizes; their internal subpages can still use bytes when the client omits a page size.
+Specify client page sizes in rows for aggregation queries, including `COUNT(*)` and `GROUP BY`: they reject explicit client byte page sizes. With `GROUP BY`, the client's row page size counts groups; without it, the query returns one row. Either way, the client's row page size is subject to the page size guardrails.
 
 ==== Rolling upgrades and downgrades
 
-Byte paging becomes active only when all cluster members run Cassandra 6.0 or later. An older node that is down still prevents activation until it is upgraded or removed from membership.
+A read pages by bytes only if the coordinator's messaging version check for that read passes: the coordinator and the members it checks support the byte limit of a page, as DataStax 4.0, 5.0 and 6.0 do. With Apache Cassandra peers, byte paging needs 6.0-alpha3 or later, the first with the byte limit format; upgrade earlier 6.0 prereleases before using byte paging, as they announce the same messaging version. The coordinator checks its own version and those of the members that have not left; at `LOCAL_ONE`, `LOCAL_QUORUM` and `LOCAL_SERIAL`, only those of its own datacenter. A member in scope that advertised a version without byte-limit support, such as an Apache Cassandra 4.x or 5.0 node, or that has a connection at such a version, or a live member whose version is not known yet, makes the read use row pages. A member known to lack byte-limit support does so even while it is down, until it is upgraded or removed from membership; a down member whose version the coordinator hasn't learned since it started doesn't.
 
-While a 4.x or 5.0 node remains, a 6.0 coordinator accepts byte page requests and uses row pages instead. The fallback is 10,000 rows, reduced to the client's applicable positive `page_size_fail_threshold` when that threshold is smaller. For client byte requests, the coordinator returns a warning. Aggregation queries that would use configured byte subpages also fall back to rows and log a warning on the coordinator.
+While such a member is among the members a read checks, a 6.0 coordinator accepts byte page requests and uses row pages instead. The fallback is 10,000 rows, reduced to the client's applicable positive `page_size_fail_threshold` when that threshold is smaller. For client byte requests, the coordinator returns a warning. Aggregation queries that would use configured byte subpages also fall back to rows and log a warning on the coordinator.
 
 The same fallback applies if an older node is recorded between page requests. The client can continue with its existing paging state. A zero row failure threshold does not create a zero-row fallback or reject an otherwise valid byte request; it continues to reject explicit client row page requests. The original byte request remains subject to the byte page-size guardrails.
+
+When upgrading from DataStax 4.0 or 5.0, if reads page by bytes, which includes the aggregation subpages unless `aggregation_subpage_size` is `0B`, first move every DataStax 4.0 or 5.0 node to a build whose short read protection counts replica responses at their full row size. With earlier builds, reads by bytes during the upgrade can return rows deleted after the last row a replica returned, and aggregations count them.
 
 [[page-size-guardrails]]
 ==== Page size guardrails

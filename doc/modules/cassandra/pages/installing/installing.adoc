@@ -58,6 +58,16 @@ Install the Debian build on Ubuntu and other Debian-based distributions if you w
 Note that both the YUM and APT methods required `root` permissions and will install the binaries and configuration files as the `cassandra` OS user.
 ====
 
+[[new-cluster-mode]]
+== Storage compatibility mode of a new cluster
+
+For DataStax 6.0: the shipped `cassandra.yaml` sets `storage_compatibility_mode: HCD_2`, the mode of an upgrade from HCD 2.
+Before the first start of the nodes of a new cluster, set `storage_compatibility_mode: NONE` in the `cassandra.yaml` of every node.
+The cluster then forms its cluster metadata service as it starts, with one member; add members with `nodetool cms reconfigure`, as NEWS.txt describes.
+The DataStax 6.0 Debian package starts Cassandra when it installs it, in `HCD_2`: see the step after the installation in the Debian steps below.
+Clearing a node's data, commit log, hints, saved caches and metadata directories to start it again in `NONE` is only for a new node that has no data to keep and has never been in a ring with other nodes.
+The nodes of a cluster that has formed its ring in `HCD_1` or `HCD_2` move to `NONE` as NEWS.txt describes for a new cluster started in those modes.
+
 == Install with Docker
 
 . Pull the docker image. For the latest image, use:
@@ -169,6 +179,7 @@ include::cassandra:example$TEXT/tarball_install_dirs.txt[]
 <4> location of system and debug logs
 <5>location of cassandra-stress tool
 +
+. For a new cluster of DataStax 6.0, set `storage_compatibility_mode: NONE` in `conf/cassandra.yaml` (see <<new-cluster-mode>>).
 . Start Cassandra:
 +
 [source,shell]
@@ -231,6 +242,9 @@ include::cassandra:example$BASH/apt-get_update.sh[]
 ----
 include::cassandra:example$BASH/apt-get_cass.sh[]
 ----
+. For a new cluster of DataStax 6.0, set `storage_compatibility_mode: NONE` in `/etc/cassandra/cassandra.yaml` (see <<new-cluster-mode>>).
+If the package already started Cassandra in `HCD_2` when it installed it, reset it only if the node has no data to keep and has never been in a ring with other nodes: stop it with `sudo service cassandra stop`, and clear its data, commit log, hints, saved caches and metadata directories, all under `/var/lib/cassandra` with the package defaults.
+Then start the service with `sudo service cassandra start`.
 +
 include::cassandra:partial$tail_syslog.adoc[]
 +
@@ -266,6 +280,7 @@ include::cassandra:example$BASH/yum_cass.sh[]
 A new Linux user `cassandra` will get created as part of the installation.
 The Cassandra service will also be run as this user.
 ====
+. For a new cluster of DataStax 6.0, set `storage_compatibility_mode: NONE` in `/etc/cassandra/conf/cassandra.yaml` (see <<new-cluster-mode>>).
 . Start the Cassandra service:
 +
 [source,shell]
