@@ -64,7 +64,12 @@ public class GossipTopologyDriveTest extends GossipTopologyDriveTestBase
                 joiner.nodetoolResult("move", token).asserts().success();
                 keys.addAll(workload.stop());
             }
-            awaitToken(cluster.get(1), "127.0.0.4", token);
+            // every node sees the move finished before another ring change starts
+            for (IUpgradeableInstance node : cluster)
+            {
+                awaitToken(node, "127.0.0.4", token);
+                awaitState(node, "127.0.0.4", "JOINED");
+            }
             assertOnReplicas(cluster, keys);
 
             try (Workload workload = new Workload(cluster, 20_000))
