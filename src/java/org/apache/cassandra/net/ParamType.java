@@ -126,7 +126,7 @@ public enum ParamType
      * know the params of Apache Cassandra 6.0, and those that are DataStax nodes use the ids of
      * {@link #WRITE_SIZE_WARN} and {@link #WRITE_TOMBSTONE_WARN} for {@link #TRACE_KEYSPACE} and
      * {@link #REQUEST_VERB_NAME}. Nodes with the 6.0 changes don't know {@link #SNAPSHOT_RANGES}. {@link #sendableCount}
-     * counts the params that aren't sent the same way.
+     * leaves out the same params from its count.
      */
     int idFor(int version)
     {

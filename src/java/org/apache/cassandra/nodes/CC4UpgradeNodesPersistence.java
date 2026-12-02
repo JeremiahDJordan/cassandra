@@ -47,10 +47,9 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
  *
  * The nodes directory is archived only in a storage compatibility mode that doesn't allow going back to CC4, once the
  * start is admitted ({@link Admission#admitted}) and the migrated rows are flushed, so that a refused start leaves the
- * directory to CC4. Until
- * then CC4 starts from it again, and it is migrated again if CC4 ran since this node last ran CC5, which CC4 shows by
- * writing a higher gossip generation at every start. CC4 doesn't see the node metadata changed while on CC5, such as
- * truncation records, so drain a node before going back to CC4.
+ * directory to CC4. Until then CC4 starts from it again, and it is migrated again if CC4 ran since this node last ran
+ * CC5, which CC4 shows by writing a higher gossip generation at every start. CC4 doesn't see the node metadata changed
+ * while on CC5, such as truncation records, so drain a node before going back to CC4.
  */
 public class CC4UpgradeNodesPersistence extends NodesPersistence
 {

@@ -908,7 +908,7 @@ public class Keyspace
         private KeyspaceMetadata getWithCaching()
         {
             // the distributed keyspaces change with every schema change, also before the first epoch, where the
-            // schema version stays the same
+            // epoch stays the same
             Keyspaces distributed = provider.distributedKeyspaces();
 
             KeyspaceMetadataCache cache = cachedKeyspaceMetadata;

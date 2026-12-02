@@ -514,8 +514,8 @@ public class StartupAdmission
     }
 
     /**
-     * The node's host id, or the one a removal notice names: 5.0 announces {@code removed,<host id>,<expiry>} for a
-     * node whose own states it may not have.
+     * The node's host id, or the one a removal notice names: DataStax 5.0 announces {@code removed,<host id>,<expiry>}
+     * for a node whose own states it may not have.
      */
     @Nullable
     private static UUID hostId(EndpointState state)

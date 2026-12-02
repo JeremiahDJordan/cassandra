@@ -328,8 +328,8 @@ public final class MemtableParams
      * During upgrades or in mixed clusters, the column may contain either format.
      *
      * This method uses byte-sniffing (detecting null bytes) to determine the actual
-     * format of the stored data. The storage_compatibility_mode determines the format
-     * to write, but doesn't guarantee the format of existing stored data.
+     * format of the stored data. The layout of the schema tables ({@link SchemaKeyspace#layoutMode()}) determines the
+     * format to write, but doesn't guarantee the format of existing stored data.
      *
      * This defensive approach handles:
      * <ul>

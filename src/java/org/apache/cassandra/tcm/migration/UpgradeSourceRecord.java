@@ -72,9 +72,10 @@ import org.apache.cassandra.utils.SyncUtil;
 import org.apache.cassandra.utils.Throwables;
 
 /**
- * The storage compatibility mode of the release a node upgrades from, kept in {@link #FILE} of its metadata directory
- * from its first start in that mode until the local metadata log would replay through the initialization of the
- * metadata service. Until then, the system_schema tables keep that mode's layouts in every mode the node starts in.
+ * The storage compatibility mode in which a node first ran this release, that of the release it upgrades from, kept in
+ * {@link #FILE} of its metadata directory from its first start in that mode until the local metadata log would replay
+ * through the initialization of the metadata service. Until then, the system_schema tables keep that mode's layouts in
+ * every mode the node starts in.
  */
 public final class UpgradeSourceRecord
 {
@@ -155,10 +156,9 @@ public final class UpgradeSourceRecord
     }
 
     /**
-     * Removes the record after this node has enacted the initialization of the metadata service: the local metadata
-     * log and the metadata snapshots are flushed, then the record is removed as
-     * {@link #removeIfInitializationInSSTables()} does. A
-     * failed flush leaves what it held out of the sstables, so the record stays unless they already hold the
+     * Removes the record after this node has enacted the initialization of the metadata service: the local metadata log
+     * and the metadata snapshots are flushed, then the record is removed as {@link #removeIfInitializationInSSTables()}
+     * does. A failed flush leaves what it held out of the sstables, so the record stays unless they already hold the
      * initialization; a later start removes it then.
      *
      * @return whether there is no record left
