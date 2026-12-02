@@ -109,6 +109,7 @@ public class NewGossiper
             // future gossip messages aren't routed to the shadow round handler (see GossipDigestSynVerbHandler &
             // GossipDigestAckVerbHandler)
             shadowRoundHandler.markDone();
+            handler = null;
         }
     }
 
