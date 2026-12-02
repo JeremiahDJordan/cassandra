@@ -235,6 +235,30 @@ public class GossipModeClusterTest extends TestBaseImpl
     }
 
     /**
+     * A gossip-mode node that restarts marks its peers down before gossip starts, not after, and gossip marks them up.
+     */
+    @Test
+    public void testRestartMarksPeersDownBeforeGossipStarts() throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(2).withConfig(c -> c.with(GOSSIP, NETWORK).set("storage_compatibility_mode", "HCD_2")).start())
+        {
+            IInvokableInstance node = cluster.get(2);
+            long mark = node.logs().mark();
+            node.shutdown().get();
+            node.config().set(Constants.KEY_DTEST_FULL_STARTUP, true);
+            node.startup();
+            // the registration is logged before gossip starts
+            List<String> messages = node.logs().grep(mark, "/127.0.0.1:7012 is now|This node is registered").getResult().stream()
+                                        .map(line -> line.substring(line.indexOf(" - ") + 3))
+                                        .collect(Collectors.toList());
+            assertEquals(Arrays.asList("InetAddress /127.0.0.1:7012 is now DOWN",
+                                       "This node is registered, moving state to REGISTERED and interrupting any previously established peer connections",
+                                       "InetAddress /127.0.0.1:7012 is now UP"),
+                         messages);
+        }
+    }
+
+    /**
      * A gossip-mode node that isn't normal refuses to decommission before the decommission starts.
      */
     @Test

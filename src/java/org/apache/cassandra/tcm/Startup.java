@@ -18,10 +18,12 @@
 package org.apache.cassandra.tcm;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -658,13 +660,16 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
      * included, as the peers showed them; a peer that isn't alive by its state is marked dead, and the members' states
      * write their peers rows again, keeping the datacenter, rack and tokens of the stored row that the derivation
      * completed a member's state from. Endpoints with the states of a node that the metadata leaves out, as replaced or
-     * stale nodes, are quarantined, and so is this node's old address.
+     * stale nodes, are quarantined, and so is this node's old address. The peers given a state are then marked down,
+     * before gossip starts, until gossip marks them up, as DataStax 5.0 learns its peers through gossip after its shadow
+     * round.
      */
     public static void populateGossip(ClusterMetadata initial, Map<InetAddressAndPort, EndpointState> epStates, @Nullable InetAddressAndPort switchIp)
     {
         Map<InetAddressAndPort, IPeerInfo> stored = new HashMap<>();
         Nodes.peers().get().forEach(peer -> stored.put(peer.getPeerAddressAndPort(), peer));
         Gossiper.instance.clearUnsafe();
+        List<InetAddressAndPort> installed = new ArrayList<>();
         Gossiper.runInGossipStageBlocking(() -> {
             if (switchIp != null)
                 Gossiper.instance.removeEndpoint(switchIp);
@@ -691,8 +696,10 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                 {
                     Gossiper.instance.endpointStateMap.put(endpoint, state);
                 }
+                installed.add(endpoint);
             }
         });
+        Gossiper.convictPeers(installed);
     }
 
     private static void keepStoredLocation(InetAddressAndPort endpoint, EndpointState state, @Nullable IPeerInfo row)
