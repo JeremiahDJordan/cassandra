@@ -23,6 +23,7 @@ import java.net.UnknownHostException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -37,6 +38,8 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Splitter;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
@@ -146,6 +149,15 @@ public class DiskBoundaryManagerTest extends CQLTester
         Assert.assertEquals(Lists.newArrayList(datadirs.get(0), datadirs.get(1)), diskBoundaries.getDisksInBounds(dk(100), dk(200)));
         Assert.assertEquals(Lists.newArrayList(datadirs.get(1)),                  diskBoundaries.getDisksInBounds(dk(101), dk(101)));
 
+    }
+
+    @Test
+    public void testRangesSmallerThanDirectories()
+    {
+        // a node owning fewer tokens than it has data directories gets one boundary
+        List<Splitter.WeightedRange> ranges = Collections.singletonList(new Splitter.WeightedRange(1.0, new Range<>(t(0), t(2))));
+        List<Token> boundaries = DiskBoundaryManager.getDiskBoundaries(ranges, Murmur3Partitioner.instance, dirs.getWriteableLocations());
+        Assert.assertEquals(Collections.singletonList(Murmur3Partitioner.instance.getMaximumToken()), boundaries);
     }
 
     @Test
