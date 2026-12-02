@@ -170,6 +170,21 @@ public class CassandraVersionTest
         v2 = new CassandraVersion("1.2.3-alpha");
         assertTrue(v1.compareTo(v2) > 0);
 
+        // numeric identifiers up to the largest int compare as numbers, larger ones as text, after the numbers
+        v1 = new CassandraVersion("1.2.3-2147483647");
+        v2 = new CassandraVersion("1.2.3-02147483647");
+        assertTrue(v1.compareTo(v2) == 0);
+        v1 = new CassandraVersion("1.2.3-9");
+        v2 = new CassandraVersion("1.2.3-2147483648");
+        assertTrue(v1.compareTo(v2) < 0);
+
+        // a null identifier set through the identifier list isn't a number
+        v1 = new CassandraVersion("1.2.3-1");
+        v2 = new CassandraVersion("1.2.3-1");
+        v2.getPreRelease().set(0, null);
+        assertTrue(v1.compareTo(v2) < 0);
+        assertTrue(v2.compareTo(v1) > 0);
+
         v1 = new CassandraVersion("1.2.3");
         v2 = new CassandraVersion("1.2.3+foo");
         assertTrue(v1.compareTo(v2) < 0);

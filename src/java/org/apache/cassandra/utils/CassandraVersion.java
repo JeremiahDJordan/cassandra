@@ -257,16 +257,29 @@ public class CassandraVersion implements Comparable<CassandraVersion>
         return 0;
     }
 
+    // as Integer.valueOf, null for what it rejects, without the cost of an exception for identifiers such as SNAPSHOT
     private static Integer tryParseInt(String str)
     {
-        try
-        {
-            return Integer.valueOf(str);
-        }
-        catch (NumberFormatException e)
-        {
+        if (str == null)
             return null;
+
+        boolean negative = str.startsWith("-");
+        int start = negative || str.startsWith("+") ? 1 : 0;
+        if (start == str.length())
+            return null;
+
+        long limit = negative ? -(long) Integer.MIN_VALUE : Integer.MAX_VALUE;
+        long value = 0;
+        for (int i = start; i < str.length(); i++)
+        {
+            int digit = Character.digit(str.charAt(i), 10);
+            if (digit < 0)
+                return null;
+            value = value * 10 + digit;
+            if (value > limit)
+                return null;
         }
+        return (int) (negative ? -value : value);
     }
 
     @Override
