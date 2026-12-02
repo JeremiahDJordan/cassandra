@@ -78,9 +78,12 @@ public class FrozenCollectionElementsIndexTest extends SAITester.Versioned
         write("INSERT INTO %s (pk, pl, cl, l, m) VALUES (4, [5], {7}, [9], {9: 'z'}) USING TTL 1");
         Thread.sleep(2000);
         assertMatchesTwin();
+        // the row written with a TTL has expired
+        assertEmpty(execute("SELECT pk FROM %s WHERE l CONTAINS 9"));
 
         flush();
         assertMatchesTwin();
+        assertEmpty(execute("SELECT pk FROM %s WHERE l CONTAINS 9"));
 
         write("UPDATE %s SET l = [4] WHERE pk = 0 AND pl = [1, 2] AND cl = {1}");
         write("UPDATE %s SET m = null WHERE pk = 2 AND pl = [3, 1] AND cl = {5}");
