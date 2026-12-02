@@ -23,6 +23,7 @@ import java.net.UnknownHostException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -40,6 +41,8 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Splitter;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -158,6 +161,14 @@ public class DiskBoundaryManagerTest extends CQLTester
         assertFalse(cfs.getLiveSSTables().isEmpty());
         Assert.assertNull(cfs.getDiskBoundaries().getPositions());
         assertFalse(cfs.hasMisplacedSSTables());
+    }
+
+    @Test
+    public void testRangesSmallerThanDirectories()
+    {
+        List<Splitter.WeightedRange> ranges = Collections.singletonList(new Splitter.WeightedRange(1.0, new Range<>(t(0), t(2))));
+        List<Token> boundaries = DiskBoundaryManager.getDiskBoundaries(ranges, Murmur3Partitioner.instance, dirs.getWriteableLocations());
+        Assert.assertEquals(Collections.singletonList(Murmur3Partitioner.instance.getMaximumTokenForSplitting()), boundaries);
     }
 
     @Test

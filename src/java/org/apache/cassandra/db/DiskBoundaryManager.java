@@ -19,6 +19,8 @@ package org.apache.cassandra.db;
 
 import java.util.List;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -147,7 +149,8 @@ public class DiskBoundaryManager
      *
      * The final entry in the returned list will always be the partitioner maximum tokens upper key bound
      */
-    private static List<Token> getDiskBoundaries(List<Splitter.WeightedRange> weightedRanges, IPartitioner partitioner, Directories.DataDirectory[] dataDirectories)
+    @VisibleForTesting
+    static List<Token> getDiskBoundaries(List<Splitter.WeightedRange> weightedRanges, IPartitioner partitioner, Directories.DataDirectory[] dataDirectories)
     {
         assert partitioner.splitter().isPresent();
 
@@ -155,7 +158,8 @@ public class DiskBoundaryManager
         Splitter.SplitType splitType = DatabaseDescriptor.getNumTokens() > 1 ? Splitter.SplitType.PREFER_WHOLE : Splitter.SplitType.ALWAYS_SPLIT;
 
         List<Token> boundaries = splitter.splitOwnedRanges(dataDirectories.length, weightedRanges, splitType).boundaries;
-        assert boundaries.size() == dataDirectories.length : "Wrong number of boundaries for directories: " + boundaries.size();
+        // ranges with fewer tokens than there are directories aren't split: they all go to the first directory
+        assert boundaries.size() == dataDirectories.length || boundaries.size() == 1 : "Wrong number of boundaries for directories: " + boundaries.size();
         return boundaries;
     }
 }
