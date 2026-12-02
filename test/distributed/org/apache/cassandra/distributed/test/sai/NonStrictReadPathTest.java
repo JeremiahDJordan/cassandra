@@ -42,7 +42,6 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.impl.Instance;
-import org.apache.cassandra.distributed.test.RequiresClusterMetadataService;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.Verb;
@@ -71,7 +70,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  * The coordinator, node 1, isn't a replica of the queried partitions, so that all the replica reads are messages. The
  * table's speculative retry threshold is longer than the read timeout, so that no read actually speculates.
  */
-@RequiresClusterMetadataService
 public class NonStrictReadPathTest extends TestBaseImpl
 {
     private static final String RF3_KEYSPACE = "rf3_keyspace";
