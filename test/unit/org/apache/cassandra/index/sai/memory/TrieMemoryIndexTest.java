@@ -22,21 +22,27 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.IntFunction;
 
 import org.junit.Before;
 import org.junit.Test;
 
+import com.google.common.collect.Ordering;
+
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.DecimalType;
@@ -44,13 +50,17 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.TimestampType;
+import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.index.TargetParser;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
+import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.schema.CachingParams;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
@@ -62,6 +72,7 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 
+import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -111,6 +122,134 @@ public class TrieMemoryIndexTest
             valueCount++;
         }
         assertEquals(10, valueCount);
+    }
+
+    private static void update(TrieMemoryIndex index, DecoratedKey key, String oldValue, String newValue)
+    {
+        index.update(key, Clustering.EMPTY, UTF8Type.instance.decompose(oldValue), UTF8Type.instance.decompose(newValue),
+                     allocatedBytes -> {}, allocatedBytes -> {});
+    }
+
+    /** Keys added to a term after an exact match read its bounds are not returned outside them. */
+    @Test
+    public void testExactMatchKeysAddedOutsideBounds()
+    {
+        IndexContext context = newIndexContext(UTF8Type.instance, UTF8Type.instance);
+        TrieMemoryIndex lower = new TrieMemoryIndex(context);
+        TrieMemoryIndex upper = new TrieMemoryIndex(context);
+        List<DecoratedKey> keys = keysInTokenOrder(10);
+        for (int i : new int[]{ 2, 3 })
+            add(lower, keys.get(i), "a");
+        for (int i : new int[]{ 5, 7 })
+            add(upper, keys.get(i), "a");
+
+        KeyRangeIterator union = KeyRangeUnionIterator.build(List.of(exactMatch(lower, "a"), exactMatch(upper, "a")));
+        for (int i : new int[]{ 0, 6, 9 })
+            add(lower, keys.get(i), "a");
+
+        assertEquals(List.of(keys.get(2), keys.get(3), keys.get(5), keys.get(7)), partitionKeys(union));
+    }
+
+    /** The only row of a term is updated to another value while an exact match reads the term. */
+    @Test
+    public void testExactMatchOnTermEmptiedDuringSearch() throws Throwable
+    {
+        TrieMemoryIndex index = newTrieMemoryIndex(UTF8Type.instance, UTF8Type.instance);
+        DecoratedKey key = makeKey(table, "0");
+        add(index, key, "a");
+
+        Injections.Hold hold = Injections.newHold("exact match")
+                                         .add(newInvokePoint().onClass(TrieMemoryIndex.class).onMethod("mayHaveStaticKeys"))
+                                         .build();
+        Injections.inject(hold);
+        try
+        {
+            CompletableFuture<List<DecoratedKey>> search = CompletableFuture.supplyAsync(() -> partitionKeys(exactMatch(index, "a")));
+            hold.awaitHeld();
+            update(index, key, "a", "b");
+            hold.release();
+            assertEquals(List.of(), search.get());
+        }
+        finally
+        {
+            Injections.Hold.releaseAll();
+            hold.disable();
+        }
+    }
+
+    /** The rows of a term are updated to another value after a range search collected the term. */
+    @Test
+    public void testRangeMatchOnTermEmptiedDuringSearch() throws Throwable
+    {
+        TrieMemoryIndex index = newTrieMemoryIndex(UTF8Type.instance, UTF8Type.instance);
+        List<DecoratedKey> keys = keysInTokenOrder(4);
+        add(index, keys.get(0), "a");
+        add(index, keys.get(1), "a");
+        add(index, keys.get(2), "b");
+        add(index, keys.get(3), "b");
+
+        List<DecoratedKey> found = rangeMatchWithUpdate(index, "a", () -> {
+            update(index, keys.get(0), "a", "c");
+            update(index, keys.get(1), "a", "c");
+        });
+        assertTrue(found.toString(), found.containsAll(keys.subList(2, 4)) && keys.containsAll(found));
+        assertTrue(found.toString(), Ordering.natural().isStrictlyOrdered(found));
+    }
+
+    /** Runs a range search from the given value, with the update between collecting the terms and merging their keys. */
+    private static List<DecoratedKey> rangeMatchWithUpdate(TrieMemoryIndex index, String lower, Runnable update) throws Throwable
+    {
+        Injections.Hold hold = Injections.newHold("range match")
+                                         .add(newInvokePoint().onClass(TrieMemoryIndex.MergingKeyRangeIterator.Builder.class).onMethod("build"))
+                                         .build();
+        Injections.inject(hold);
+        try
+        {
+            Expression expression = new Expression(index.indexContext).add(Operator.GTE, UTF8Type.instance.decompose(lower));
+            CompletableFuture<List<DecoratedKey>> search = CompletableFuture.supplyAsync(() -> partitionKeys(index.search(expression, fullRange())));
+            hold.awaitHeld();
+            update.run();
+            hold.release();
+            return search.get();
+        }
+        finally
+        {
+            Injections.Hold.releaseAll();
+            hold.disable();
+        }
+    }
+
+    private static void add(TrieMemoryIndex index, DecoratedKey key, String value)
+    {
+        index.add(key, Clustering.EMPTY, UTF8Type.instance.decompose(value), allocatedBytes -> {}, allocatedBytes -> {});
+    }
+
+    private List<DecoratedKey> keysInTokenOrder(int count)
+    {
+        List<DecoratedKey> keys = new ArrayList<>(count);
+        for (int i = 0; i < count; i++)
+            keys.add(makeKey(table, Integer.toString(i)));
+        keys.sort(Comparator.naturalOrder());
+        return keys;
+    }
+
+    private static KeyRangeIterator exactMatch(TrieMemoryIndex index, String value)
+    {
+        Expression expression = new Expression(index.indexContext).add(Operator.EQ, UTF8Type.instance.decompose(value));
+        return index.search(expression, fullRange());
+    }
+
+    private static AbstractBounds<PartitionPosition> fullRange()
+    {
+        return DataRange.allData(Murmur3Partitioner.instance).keyRange();
+    }
+
+    private static List<DecoratedKey> partitionKeys(KeyRangeIterator iterator)
+    {
+        List<DecoratedKey> keys = new ArrayList<>();
+        while (iterator.hasNext())
+            keys.add(iterator.next().partitionKey());
+        return keys;
     }
 
     @Test
