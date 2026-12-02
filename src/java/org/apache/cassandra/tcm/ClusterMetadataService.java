@@ -415,7 +415,8 @@ public class ClusterMetadataService
             return preInit -> {
                 try
                 {
-                    if (DistributedMetadataLogKeyspace.insertPreInitialize(preInit))
+                    Retry retryPolicy = getRetryPolicy(Transformation.Kind.PRE_INITIALIZE_CMS, nanoTime() + getCmsAwaitTimeout().to(TimeUnit.NANOSECONDS));
+                    if (DistributedMetadataLogKeyspace.insertPreInitialize(preInit, retryPolicy))
                         logger.info("Successfully inserted pre-initialize entry into distributed metadata log");
                     else
                         throw new IllegalStateException("Failed to insert pre-initialize entry into distributed metadata log. Check server for details");
