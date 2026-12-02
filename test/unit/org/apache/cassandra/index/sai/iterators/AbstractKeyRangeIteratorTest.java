@@ -277,7 +277,7 @@ public class AbstractKeyRangeIteratorTest extends SaiRandomizedTest
     /**
      * Creates a row-aware primary key with non-empty clustering
      */
-    static PrimaryKey makeKeyForRegularRow(long partitionKey, long clustering)
+    public static PrimaryKey makeKeyForRegularRow(long partitionKey, long clustering)
     {
         DecoratedKey decoratedKey = decorate(partitionKey);
         ByteBuffer clusteringValue = LongType.instance.getSerializer().serialize(clustering);
@@ -287,7 +287,7 @@ public class AbstractKeyRangeIteratorTest extends SaiRandomizedTest
     /**
      * Creates a row-aware primary key with static clustering
      */
-    static PrimaryKey makeKeyForStaticRow(long partitionKey)
+    public static PrimaryKey makeKeyForStaticRow(long partitionKey)
     {
         DecoratedKey decoratedKey = decorate(partitionKey);
         return TEST_PRIMARY_KEY_FACTORY.create(decoratedKey, Clustering.STATIC_CLUSTERING);
