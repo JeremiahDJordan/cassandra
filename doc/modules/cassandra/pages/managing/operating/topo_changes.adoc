@@ -148,6 +148,35 @@ replaced.
 replacement takes longer than `max_hint_window`.
 ====
 
+== Before the cluster metadata service is initialized
+
+A cluster upgraded from DataStax 5.0 or 4.0, or started in
+`storage_compatibility_mode` `HCD_1` or `HCD_2`, makes these changes
+through gossip until `nodetool cms initialize` initializes the cluster
+metadata service, with the safety level of DataStax 5.0 rather than that
+of the cluster metadata service:
+
+* Make one change at a time. A node of this release refuses to start a
+decommission or move while another node joins, leaves or moves. With the
+default range-movement settings, it also refuses a bootstrap or
+replacement then; the joining node skips that check when started with
+`-Dcassandra.consistent.rangemovement=false`.
+* While a keyspace uses transient replication, nodes of this release
+refuse to bootstrap, replace, decommission, move or start a removal.
+Don't make these changes from DataStax 5.0 nodes either.
+* A removal in progress is completed with
+`nodetool removenode --force <host id>`, and a move interrupted by a
+restart by running the same `nodetool move` again.
+* A new node can't start with `-Dcassandra.join_ring=false` or
+`-Dcassandra.write_survey=true`, and a node started with
+`-Dcassandra.join_ring=false` can't join with `nodetool join`.
+* Set `storage_compatibility_mode` of a new node to the mode the
+cluster's nodes first ran this release in (`HCD_2` or `HCD_1`). A new
+node in `UPGRADING` or `NONE` is refused.
+
+`nodetool cms initialize` is refused while a node joins, leaves or
+moves. See NEWS.txt for the upgrade procedure.
+
 == Monitoring progress
 
 Bootstrap, replace, move and remove progress can be monitored using
