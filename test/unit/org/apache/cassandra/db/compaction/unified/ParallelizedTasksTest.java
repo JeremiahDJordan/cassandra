@@ -36,11 +36,16 @@ import org.apache.cassandra.db.compaction.AbstractCompactionTask;
 import org.apache.cassandra.db.compaction.ActiveCompactionsTracker;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.ShardManager;
+import org.apache.cassandra.db.compaction.ShardManagerDiskAware;
 import org.apache.cassandra.db.compaction.ShardManagerNoDisks;
 import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy;
 import org.apache.cassandra.db.lifecycle.CompositeLifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.PartialLifecycleTransaction;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Splitter;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.Transactional;
@@ -84,6 +89,32 @@ public class ParallelizedTasksTest extends ShardingTestBase
         testParallelized(numShards, PARTITIONS, numShards, false);
     }
 
+    @Test
+    public void testInputOutsideLocalRanges() throws Throwable
+    {
+        int rowCount = 100;
+        ColumnFamilyStore cfs = getColumnFamilyStore();
+        cfs.disableAutoCompaction();
+
+        populate(rowCount, false);
+
+        // the sstables cover the whole ring, the node owns less of it
+        for (Range<Token> owned : List.of(new Range<>(new Murmur3Partitioner.LongToken(0), new Murmur3Partitioner.LongToken(1L << 62)),
+                                          new Range<>(new Murmur3Partitioner.LongToken(0), new Murmur3Partitioner.LongToken(2))))
+        {
+            ColumnFamilyStore.VersionedLocalRanges localRanges = new ColumnFamilyStore.VersionedLocalRanges(RING_VERSION_IRRELEVANT, 1);
+            localRanges.add(new Splitter.WeightedRange(1.0, owned));
+            List<Token> diskBoundaries = cfs.getPartitioner().splitter().get().splitOwnedRanges(2, localRanges, false);
+            for (ShardManager shardManager : List.of(new ShardManagerNoDisks(localRanges, 1 << 16),
+                                                     new ShardManagerDiskAware(localRanges, diskBoundaries, 1 << 16)))
+            {
+                compactParallelized(cfs, shardManager, 4);
+                validateData(cfs, rowCount);
+            }
+        }
+        cfs.truncateBlocking();
+    }
+
     private void testParallelized(int numShards, int rowCount, int numOutputSSTables, boolean compact) throws Throwable
     {
         ColumnFamilyStore cfs = getColumnFamilyStore();
@@ -91,9 +122,16 @@ public class ParallelizedTasksTest extends ShardingTestBase
 
         populate(rowCount, compact);
 
-        LifecycleTransaction transaction = cfs.getTracker().tryModify(cfs.getLiveSSTables(), OperationType.COMPACTION);
-
         ShardManager shardManager = new ShardManagerNoDisks(ColumnFamilyStore.fullWeightedRange(RING_VERSION_IRRELEVANT, cfs.getPartitioner()), 1 << 16);
+        assertEquals(numOutputSSTables, compactParallelized(cfs, shardManager, numShards));
+
+        verifySharding(numShards, rowCount, numOutputSSTables, cfs);
+        cfs.truncateBlocking();
+    }
+
+    private int compactParallelized(ColumnFamilyStore cfs, ShardManager shardManager, int numShards)
+    {
+        LifecycleTransaction transaction = cfs.getTracker().tryModify(cfs.getLiveSSTables(), OperationType.COMPACTION);
 
         Controller mockController = Mockito.mock(Controller.class);
         UnifiedCompactionStrategy mockStrategy = Mockito.mock(UnifiedCompactionStrategy.class, Mockito.CALLS_REAL_METHODS);
@@ -116,13 +154,10 @@ public class ParallelizedTasksTest extends ShardingTestBase
                                   rangeSSTables)
         );
         compositeTransaction.completeInitialization();
-        assertEquals(numOutputSSTables, tasks.size());
 
         List<Future<?>> futures = tasks.stream().map(t -> ForkJoinPool.commonPool().submit(() -> t.execute(ActiveCompactionsTracker.NOOP))).collect(Collectors.toList());
         FBUtilities.waitOnFutures(futures);
         assertTrue(transaction.state() == Transactional.AbstractTransactional.State.COMMITTED);
-
-        verifySharding(numShards, rowCount, numOutputSSTables, cfs);
-        cfs.truncateBlocking();
+        return tasks.size();
     }
 }

@@ -250,6 +250,9 @@ public interface ShardManager
                                               BiFunction<Collection<SSTableReader>, Range<Token>, T> maker)
     {
         ShardTracker boundaries = boundaries(numShardsForDensity);
+        // The sstables can start before the first shard, outside the local ranges. The first shard's range starts at
+        // the minimum token, so that its task reads them too.
+        Token firstShardStart = boundaries.shardStart();
         List<T> tasks = new ArrayList<>();
         SSTableReader[] items = sstables.toArray(SSTableReader[]::new);
         Arrays.sort(items, SSTableReader.firstKeyComparator);
@@ -267,7 +270,10 @@ public interface ShardManager
             while (i < items.length && (shardEnd == null || items[i].getFirst().getToken().compareTo(shardEnd) <= 0))
                 active.add(items[i++]);
 
-            final T result = maker.apply(active, boundaries.shardSpan());
+            Range<Token> shardSpan = boundaries.shardSpan();
+            if (shardSpan.left.equals(firstShardStart))
+                shardSpan = new Range<>(firstShardStart.minValue(), shardSpan.right);
+            final T result = maker.apply(active, shardSpan);
             if (result != null)
                 tasks.add(result);
 
