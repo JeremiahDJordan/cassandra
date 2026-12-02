@@ -50,7 +50,7 @@ public class GossipTopologyDriveReplaceTest extends GossipTopologyDriveTestBase
                  WithProperties properties = new WithProperties().set(REPLACE_ADDRESS_FIRST_BOOT, "127.0.0.3"))
             {
                 replacement = bootstrap(cluster, config);
-                keys.addAll(workload.acknowledged);
+                keys.addAll(workload.stop());
             }
             ClusterUtils.awaitRingJoin(cluster.get(1), replacement);
             String replacedToken = ClusterUtils.getTokens(replaced).get(0);
@@ -75,7 +75,7 @@ public class GossipTopologyDriveReplaceTest extends GossipTopologyDriveTestBase
                 lost.shutdown().get();
                 lost.startup();
                 ClusterUtils.recordOwnMessagingVersions(cluster);
-                keys.addAll(workload.acknowledged);
+                keys.addAll(workload.stop());
             }
             assertThat(Faults.streams("127.0.0.2")).isEqualTo(1);
             // the replacement keeps the replaced node's host id, as in DataStax 5.0

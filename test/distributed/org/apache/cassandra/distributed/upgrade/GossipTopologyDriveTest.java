@@ -51,7 +51,7 @@ public class GossipTopologyDriveTest extends GossipTopologyDriveTestBase
             try (Workload workload = new Workload(cluster, 1000))
             {
                 joiner = bootstrap(cluster, newNode(cluster, "HCD_2"));
-                keys.addAll(workload.acknowledged);
+                keys.addAll(workload.stop());
             }
             ClusterUtils.awaitRingJoin(cluster.get(1), joiner);
             assertOnReplicas(cluster, keys);
@@ -69,7 +69,7 @@ public class GossipTopologyDriveTest extends GossipTopologyDriveTestBase
             try (Workload workload = new Workload(cluster, 10_000))
             {
                 joiner.nodetoolResult("move", token).asserts().success();
-                keys.addAll(workload.acknowledged);
+                keys.addAll(workload.stop());
             }
             awaitToken(cluster.get(1), "127.0.0.4", token);
             assertOnReplicas(cluster, keys);
@@ -88,7 +88,7 @@ public class GossipTopologyDriveTest extends GossipTopologyDriveTestBase
             try (Workload workload = new Workload(cluster, 20_000))
             {
                 cluster.get(2).nodetoolResult("decommission").asserts().success();
-                keys.addAll(workload.acknowledged);
+                keys.addAll(workload.stop());
             }
             cluster.get(2).shutdown().get();
             assertThat(ClusterUtils.ring(cluster.get(1))).noneMatch(node -> node.getAddress().equals("127.0.0.2"));

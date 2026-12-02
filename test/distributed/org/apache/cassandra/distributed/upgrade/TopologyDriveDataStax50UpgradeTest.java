@@ -61,7 +61,7 @@ public class TopologyDriveDataStax50UpgradeTest extends TopologyDriveTestBase
             try (Workload workload = new Workload(cluster, 1000))
             {
                 joiner = bootstrap(cluster, newNode(cluster, "HCD_2"));
-                keys.addAll(workload.acknowledged);
+                keys.addAll(workload.stop());
             }
             ClusterUtils.awaitRingJoin(cluster.get(1), joiner);
             assertOnReplicas(cluster, keys);
@@ -73,7 +73,7 @@ public class TopologyDriveDataStax50UpgradeTest extends TopologyDriveTestBase
             try (Workload workload = new Workload(cluster, 10_000))
             {
                 joiner.nodetoolResult("move", token).asserts().success();
-                keys.addAll(workload.acknowledged);
+                keys.addAll(workload.stop());
             }
             awaitToken(cluster.get(1), "127.0.0.5", token);
             assertOnReplicas(cluster, keys);
@@ -81,7 +81,7 @@ public class TopologyDriveDataStax50UpgradeTest extends TopologyDriveTestBase
             try (Workload workload = new Workload(cluster, 20_000))
             {
                 joiner.nodetoolResult("decommission").asserts().success();
-                keys.addAll(workload.acknowledged);
+                keys.addAll(workload.stop());
             }
             joiner.shutdown().get();
             assertThat(ClusterUtils.ring(cluster.get(1))).noneMatch(node -> node.getAddress().equals("127.0.0.5"));
@@ -94,7 +94,7 @@ public class TopologyDriveDataStax50UpgradeTest extends TopologyDriveTestBase
             try (Workload workload = new Workload(cluster, 30_000))
             {
                 cluster.get(1).nodetoolResult("removenode", hostId).asserts().success();
-                keys.addAll(workload.acknowledged);
+                keys.addAll(workload.stop());
             }
             assertThat(ClusterUtils.ring(cluster.get(4))).noneMatch(node -> node.getAddress().equals("127.0.0.2"));
             assertOnReplicas(cluster, keys);
@@ -108,7 +108,7 @@ public class TopologyDriveDataStax50UpgradeTest extends TopologyDriveTestBase
                  WithProperties properties = new WithProperties().set(REPLACE_ADDRESS_FIRST_BOOT, "127.0.0.4"))
             {
                 replacement = bootstrap(cluster, config);
-                keys.addAll(workload.acknowledged);
+                keys.addAll(workload.stop());
             }
             ClusterUtils.awaitRingJoin(cluster.get(1), replacement);
             ClusterUtils.awaitRingHealthy(cluster.get(1));

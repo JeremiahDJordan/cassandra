@@ -50,7 +50,7 @@ public class JoinDataStax50UpgradeTest extends TopologyDriveTestBase
             try (Workload workload = new Workload(cluster, 1000))
             {
                 joiner = bootstrap(cluster, newNode(cluster, "HCD_2"));
-                keys.addAll(workload.acknowledged);
+                keys.addAll(workload.stop());
             }
             ClusterUtils.awaitRingJoin(cluster.get(1), joiner);
             restart(cluster, 4, CURRENT_VERSION, "UPGRADING");
@@ -60,7 +60,7 @@ public class JoinDataStax50UpgradeTest extends TopologyDriveTestBase
             try (Workload workload = new Workload(cluster, 10_000))
             {
                 joiner = bootstrap(cluster, newNode(cluster, "HCD_2"));
-                keys.addAll(workload.acknowledged);
+                keys.addAll(workload.stop());
             }
             ClusterUtils.awaitRingJoin(cluster.get(1), joiner);
             restart(cluster, 5, CURRENT_VERSION, "UPGRADING");

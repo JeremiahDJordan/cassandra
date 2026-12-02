@@ -25,8 +25,11 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
+import com.google.common.base.Throwables;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.AfterClass;
@@ -42,6 +45,9 @@ import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.exceptions.UnavailableException;
+import org.apache.cassandra.exceptions.WriteFailureException;
+import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ownership.ReplicaGroups;
@@ -50,6 +56,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.BROADCAST_
 import static org.apache.cassandra.config.CassandraRelevantProperties.RING_DELAY;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Ring changes that nodes of this release drive before the metadata service is initialized, with a QUORUM workload
@@ -114,12 +121,17 @@ public abstract class TopologyDriveTestBase extends DataStaxUpgradeTestBase
 
     /**
      * Writes at QUORUM through node 1 until stopped, from key {@code first}, keeping the keys whose writes were
-     * acknowledged.
+     * acknowledged. The constructor returns once a first write is acknowledged.
      */
     static class Workload implements AutoCloseable
     {
-        final List<Integer> acknowledged = Collections.synchronizedList(new ArrayList<>());
+        private static final Set<String> WRITE_FAILURES = ImmutableSet.of(WriteTimeoutException.class.getName(),
+                                                                          WriteFailureException.class.getName(),
+                                                                          UnavailableException.class.getName());
+
+        private final List<Integer> acknowledged = Collections.synchronizedList(new ArrayList<>());
         private final AtomicBoolean stop = new AtomicBoolean();
+        private final AtomicReference<Throwable> error = new AtomicReference<>();
         private final Thread thread;
 
         Workload(UpgradeableCluster cluster, int first)
@@ -136,13 +148,42 @@ public abstract class TopologyDriveTestBase extends DataStaxUpgradeTestBase
                     }
                     catch (Throwable t)
                     {
-                        // not acknowledged
+                        // a write that times out, misses replicas, fails on them or whose replicas change isn't acknowledged
+                        if (!isRequestFailure(t))
+                        {
+                            error.set(t);
+                            return;
+                        }
                     }
                     // a few hundred writes a second: enough to cross every step, few enough to read them all back
                     Uninterruptibles.sleepUninterruptibly(5, TimeUnit.MILLISECONDS);
                 }
             }, "workload");
             thread.start();
+            try
+            {
+                await().atMost(1, TimeUnit.MINUTES).until(() -> !acknowledged.isEmpty() || error.get() != null);
+                checkError();
+            }
+            catch (RuntimeException | Error e)
+            {
+                stop.set(true);
+                throw e;
+            }
+        }
+
+        /** Stops the writes and returns the keys whose writes were acknowledged. */
+        List<Integer> stop() throws InterruptedException
+        {
+            close();
+            checkError();
+            return new ArrayList<>(acknowledged);
+        }
+
+        private void checkError()
+        {
+            if (error.get() != null)
+                throw new AssertionError("A write failed unexpectedly", error.get());
         }
 
         @Override
@@ -150,7 +191,25 @@ public abstract class TopologyDriveTestBase extends DataStaxUpgradeTestBase
         {
             stop.set(true);
             thread.join();
-            assertThat(acknowledged).isNotEmpty();
+        }
+
+        // by class name, as the classes of a node of an earlier build have the same names
+        private static boolean isRequestFailure(Throwable t)
+        {
+            for (Throwable cause : Throwables.getCausalChain(t))
+            {
+                // refused by ReplicaPlan.ForWrite#stillAppliesTo as the replicas changed
+                if (cause.getClass().getName().equals(IllegalStateException.class.getName())
+                    && String.valueOf(cause.getMessage()).contains("the ring has changed")
+                    && String.valueOf(cause.getMessage()).contains("would make responses violate the consistency level"))
+                    return true;
+                for (Class<?> c = cause.getClass(); c != null; c = c.getSuperclass())
+                {
+                    if (WRITE_FAILURES.contains(c.getName()))
+                        return true;
+                }
+            }
+            return false;
         }
     }
 
