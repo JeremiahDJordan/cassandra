@@ -61,6 +61,7 @@ import org.apache.cassandra.locator.Locator;
 import org.apache.cassandra.locator.ReplicaLayout;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.ReplicaPlans;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
@@ -511,15 +512,6 @@ public class GossipModeMetadataConsumersTest
 
     private static EndpointState normalState(UUID hostId, long token, String datacenter)
     {
-        EndpointState state = new EndpointState(new HeartBeatState(1, 0));
-        Token t = new Murmur3Partitioner.LongToken(token);
-        state.addApplicationState(ApplicationState.HOST_ID, vvf.hostId(hostId));
-        state.addApplicationState(ApplicationState.DC, vvf.datacenter(datacenter));
-        state.addApplicationState(ApplicationState.RACK, vvf.rack("rack1"));
-        state.addApplicationState(ApplicationState.RELEASE_VERSION, vvf.releaseVersion());
-        state.addApplicationState(ApplicationState.NET_VERSION, vvf.networkVersion());
-        state.addApplicationState(ApplicationState.TOKENS, vvf.tokens(Collections.singleton(t)));
-        state.addApplicationState(ApplicationState.STATUS_WITH_PORT, vvf.normal(Collections.singleton(t)));
-        return state;
+        return GossipStates.normal(1, hostId, datacenter, FBUtilities.getReleaseVersionString(), MessagingService.current_version, token);
     }
 }

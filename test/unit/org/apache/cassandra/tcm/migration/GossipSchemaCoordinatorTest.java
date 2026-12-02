@@ -53,7 +53,6 @@ import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.dht.Murmur3Partitioner;
-import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.OverloadedException;
@@ -61,7 +60,6 @@ import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
-import org.apache.cassandra.gms.HeartBeatState;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
@@ -1167,15 +1165,6 @@ public class GossipSchemaCoordinatorTest
 
     private static EndpointState normalState(UUID hostId, long token)
     {
-        EndpointState state = new EndpointState(new HeartBeatState(1, 0));
-        Token t = new Murmur3Partitioner.LongToken(token);
-        state.addApplicationState(ApplicationState.HOST_ID, vvf.hostId(hostId));
-        state.addApplicationState(ApplicationState.DC, vvf.datacenter("datacenter1"));
-        state.addApplicationState(ApplicationState.RACK, vvf.rack("rack1"));
-        state.addApplicationState(ApplicationState.RELEASE_VERSION, vvf.releaseVersion());
-        state.addApplicationState(ApplicationState.NET_VERSION, vvf.networkVersion());
-        state.addApplicationState(ApplicationState.TOKENS, vvf.tokens(Collections.singleton(t)));
-        state.addApplicationState(ApplicationState.STATUS_WITH_PORT, vvf.normal(Collections.singleton(t)));
-        return state;
+        return GossipStates.normal(1, hostId, "datacenter1", FBUtilities.getReleaseVersionString(), MessagingService.current_version, token);
     }
 }

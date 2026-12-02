@@ -37,7 +37,6 @@ import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.dht.Murmur3Partitioner;
-import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
@@ -65,6 +64,9 @@ import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 
+import static org.apache.cassandra.tcm.migration.GossipStates.put;
+import static org.apache.cassandra.tcm.migration.GossipStates.t;
+import static org.apache.cassandra.tcm.migration.GossipStates.withStatus;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -472,36 +474,8 @@ public class GossipTopologyDriverTest
         });
     }
 
-    private static void put(InetAddressAndPort endpoint, EndpointState state)
+    private static EndpointState normal(int generation, UUID hostId, long... tokens)
     {
-        Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.endpointStateMap.put(endpoint, state));
-    }
-
-    private static EndpointState normal(int generation, UUID hostId, long... tokenValues)
-    {
-        List<Token> tokens = new ArrayList<>();
-        for (long token : tokenValues)
-            tokens.add(t(token));
-        EndpointState state = new EndpointState(new HeartBeatState(generation, 0));
-        state.addApplicationState(ApplicationState.HOST_ID, vvf.hostId(hostId));
-        state.addApplicationState(ApplicationState.DC, vvf.datacenter("dc1"));
-        state.addApplicationState(ApplicationState.RACK, vvf.rack("rack1"));
-        state.addApplicationState(ApplicationState.RELEASE_VERSION, vvf.releaseVersion("6.0.0.0"));
-        state.addApplicationState(ApplicationState.NET_VERSION, vvf.networkVersion(MessagingService.current_version));
-        state.addApplicationState(ApplicationState.TOKENS, vvf.tokens(tokens));
-        state.addApplicationState(ApplicationState.STATUS_WITH_PORT, vvf.normal(tokens));
-        return state;
-    }
-
-    private static EndpointState withStatus(EndpointState state, VersionedValue status)
-    {
-        EndpointState copy = new EndpointState(state);
-        copy.addApplicationState(ApplicationState.STATUS_WITH_PORT, status);
-        return copy;
-    }
-
-    private static Token t(long token)
-    {
-        return new Murmur3Partitioner.LongToken(token);
+        return GossipStates.normal(generation, hostId, "dc1", "6.0.0.0", MessagingService.current_version, tokens);
     }
 }
