@@ -51,6 +51,7 @@ import org.apache.cassandra.gms.IFailureDetectionEventListener;
 import org.apache.cassandra.gms.IFailureDetector;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.streaming.StreamOperation;
@@ -133,6 +134,40 @@ public class BootStrapperTest
     {
         testSkipStreamingCandidatesOptmizationFeatureFlag(true, true, false, getRangeStreamer());
         testSkipStreamingCandidatesOptmizationFeatureFlag(false, true, true, getRangeStreamer());
+    }
+
+    @Test
+    public void testEverywhereStrategySources() throws UnknownHostException
+    {
+        String keyspace = "BootStrapperEverywhere";
+        InetAddressAndPort myEndpoint = InetAddressAndPort.getByName("127.0.0.1");
+        try
+        {
+            for (int clusterSize : new int[]{ 1, 3 })
+            {
+                ServerTestUtils.resetCMS();
+                generateFakeEndpoints(clusterSize);
+                SchemaLoader.createKeyspace(keyspace, KeyspaceParams.everywhere(), SchemaLoader.standardCFMD(keyspace, "Standard1"));
+
+                RangeStreamer s = getRangeStreamer();
+                s.addKeyspaceToFetch(keyspace);
+                Multimap<InetAddressAndPort, RangeStreamer.FetchReplica> toFetch = s.toFetch().get(keyspace);
+
+                // the joining node replicates every range, each fetched from one other node
+                Set<Range<Token>> fetchRanges = toFetch.values()
+                                                       .stream()
+                                                       .map(fr -> fr.local.range())
+                                                       .collect(Collectors.toSet());
+                int expectedRangeCount = clusterSize + 1 + (includesWraparound(fetchRanges) ? 1 : 0);
+                assertEquals(expectedRangeCount, fetchRanges.size());
+                assertEquals(expectedRangeCount, toFetch.size());
+                assertTrue(toFetch.keys().stream().noneMatch(myEndpoint::equals));
+            }
+        }
+        finally
+        {
+            ServerTestUtils.resetCMS();
+        }
     }
 
     private void testSkipStreamingCandidatesOptmizationFeatureFlag(boolean disableOptimization, boolean nonOptimizedPathHit, boolean optimizedPathHit, RangeStreamer s) throws UnknownHostException
