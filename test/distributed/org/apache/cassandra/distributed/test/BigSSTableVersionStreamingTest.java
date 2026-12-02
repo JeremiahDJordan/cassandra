@@ -43,8 +43,9 @@ public class BigSSTableVersionStreamingTest extends TestBaseImpl
     private static final String NEWER_VERSIONS_WARNING = "sstables of versions newer than a release of storage_compatibility_mode";
 
     /**
-     * A node in HCD_2 streams a "pa" sstable it reads by partitions, so the receiver writes "oa", which DataStax 5.0
-     * reads, and starts again without the warning about newer versions.
+     * A node in HCD_2 holding a "pa" sstable, as after the recovery of a start refused in NONE, streams it by
+     * partitions, so the receiver writes "oa", which DataStax 5.0 reads, and starts again without the warning about
+     * newer versions.
      */
     @Test
     public void testNewerSSTableStreamedByPartitions() throws Exception
