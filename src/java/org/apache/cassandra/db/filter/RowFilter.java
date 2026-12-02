@@ -1321,11 +1321,7 @@ public class RowFilter
 
     public boolean hasInExpression()
     {
-        for (Expression e : expressions())
-            if (e.operator() == Operator.IN)
-                return true;
-
-        return false;
+        return root.hasInExpression();
     }
 
     public boolean hasStaticExpression()
@@ -1980,6 +1976,21 @@ public class RowFilter
             for (FilterElement child : children)
             {
                 if (child.hasCustomExpression())
+                    return true;
+            }
+            return false;
+        }
+
+        private boolean hasInExpression()
+        {
+            for (Expression expression : expressions)
+            {
+                if (expression.operator() == Operator.IN)
+                    return true;
+            }
+            for (FilterElement child : children)
+            {
+                if (child.hasInExpression())
                     return true;
             }
             return false;
