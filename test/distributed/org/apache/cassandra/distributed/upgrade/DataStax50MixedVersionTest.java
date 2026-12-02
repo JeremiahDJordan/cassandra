@@ -24,6 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 
@@ -47,6 +48,7 @@ import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERS
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * A DataStax 5.0 node and nodes of this release in HCD_2 work together, as they do during the upgrade: writes, batches,
@@ -174,8 +176,13 @@ public class DataStax50MixedVersionTest extends DataStaxUpgradeTestBase
     private static void assertSaiReads(UpgradeableCluster cluster)
     {
         for (int i = 2; i <= 3; i++)
+        {
+            IInvokableInstance node = (IInvokableInstance) cluster.get(i);
             for (String index : new String[]{ "sai_v_idx", "sai_i_idx", "sai_vec_idx" })
-                SAIUtil.awaitIndexQueryableQuietly((IInvokableInstance) cluster.get(i), KEYSPACE, "sai", index);
+                await().atMost(1, TimeUnit.MINUTES).untilAsserted(() -> assertThat(SAIUtil.isIndexQueryable(node, KEYSPACE, "sai", index))
+                                                                        .as("%s queryable on node %d", index, node.config().num())
+                                                                        .isTrue());
+        }
 
         for (int coordinator = 1; coordinator <= 3; coordinator++)
         {
