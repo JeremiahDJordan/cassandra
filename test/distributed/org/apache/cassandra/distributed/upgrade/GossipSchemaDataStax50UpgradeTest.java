@@ -15,8 +15,11 @@
  */
 package org.apache.cassandra.distributed.upgrade;
 
+import java.net.InetAddress;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
@@ -112,16 +115,27 @@ public class GossipSchemaDataStax50UpgradeTest extends DataStaxUpgradeTestBase
         List<String> addresses = new ArrayList<>();
         for (IUpgradeableInstance node : cluster)
             addresses.add(node.config().broadcastAddress().getAddress().getHostAddress());
+        List<String> endpoints = new ArrayList<>();
+        for (IUpgradeableInstance node : cluster)
+            endpoints.add(endpoint(node.config().broadcastAddress().getAddress(), node.config().broadcastAddress().getPort()));
 
         for (IUpgradeableInstance node : cluster)
         {
             assertThat(localSchemaVersion(node)).as("system.local of node %d", node.config().num()).isEqualTo(expected);
+            Map<String, String> expectedPeers = new HashMap<>();
+            for (String endpoint : endpoints)
+            {
+                if (!endpoint.equals(endpoint(node.config().broadcastAddress().getAddress(), node.config().broadcastAddress().getPort())))
+                    expectedPeers.put(endpoint, expected);
+            }
             await().atMost(1, TimeUnit.MINUTES).untilAsserted(() -> {
                 assertThat(gossipedSchemaVersions(node)).as("gossip states on node %d", node.config().num())
                                                         .hasSize(NODES)
                                                         .containsOnly(expected);
-                for (Object[] peer : node.executeInternal("SELECT peer, schema_version FROM system.peers_v2"))
-                    assertThat(peer[1].toString()).as("system.peers_v2 row of %s on node %d", peer[0], node.config().num()).isEqualTo(expected);
+                Map<String, String> peers = new HashMap<>();
+                for (Object[] peer : node.executeInternal("SELECT peer, peer_port, schema_version FROM system.peers_v2"))
+                    peers.put(endpoint((InetAddress) peer[0], (Integer) peer[1]), String.valueOf(peer[2]));
+                assertThat(peers).as("system.peers_v2 rows on node %d", node.config().num()).isEqualTo(expectedPeers);
             });
             if (!node.getReleaseVersionString().startsWith("5."))
             {
@@ -131,6 +145,11 @@ public class GossipSchemaDataStax50UpgradeTest extends DataStaxUpgradeTestBase
                                                                       .containsOnly(expected);
             }
         }
+    }
+
+    private static String endpoint(InetAddress address, int port)
+    {
+        return address.getHostAddress() + ':' + port;
     }
 
     private static String localSchemaVersion(IUpgradeableInstance node)
