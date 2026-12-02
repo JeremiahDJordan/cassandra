@@ -26,7 +26,7 @@ public class MetadataServiceInitializationDataStaxUpgradeTest extends MetadataSe
     /**
      * DataStax 5.0 in NONE, then HCD_2, UPGRADING and NONE, with schema changes from every restarted node, from a
      * DataStax 5.0 node while one remains, and one ring change in each step; the metadata service initialized with
-     * schema changes paused, then a schema change through it and a rolling restart.
+     * schema changes paused, its members added, then a schema change through it and a rolling restart.
      */
     @Test
     public void testInitializationAlongTheUpgrade() throws Throwable

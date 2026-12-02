@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -69,6 +70,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.MIGRATION_
 import static org.apache.cassandra.config.CassandraRelevantProperties.SCHEMA_PULL_INTERVAL_MS;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Helpers and fixtures of the tests of the initialization of the metadata service of a cluster upgraded from
@@ -104,15 +106,22 @@ public abstract class MetadataServiceInitializationTestBase extends TopologyDriv
             createTable(cluster, 1, tables);
 
             String mode = compatibilityMode(earlier);
-            // DataStax 4.0 nodes and nodes of this release exchange no schema, as DataStax 5.0 and 4.0 don't: a change
-            // made on one side reaches the other once the roll ends
-            boolean exchanges = earlier.version.getMajor() > 4;
-            rollingRestart(cluster, CURRENT_VERSION, mode, (c, n) -> {
-                createTable(c, n, tables, exchanges);
-                if (n > 1)
-                    createTable(c, 1, tables, exchanges);
-            });
-            assertTables(cluster, tables);
+            if (earlier.version.getMajor() > 4)
+            {
+                rollingRestart(cluster, CURRENT_VERSION, mode, (c, n) -> {
+                    createTable(c, n, tables);
+                    if (n > 1)
+                        createTable(c, 1, tables);
+                });
+            }
+            else
+            {
+                // DataStax 4.0 nodes and nodes of this release exchange no schema: schema changes are paused while
+                // DataStax 4.0 nodes remain
+                rollingRestart(cluster, CURRENT_VERSION, mode, (c, n) -> {});
+                awaitSchemaAgreement(cluster);
+                createTable(cluster, 1, tables);
+            }
             for (IUpgradeableInstance node : cluster)
                 assertThat(node.logs().grep("incompatible schema encountered").getResult()).isEmpty();
             IUpgradeableInstance joiner = bootstrap(cluster, newNode(cluster, mode));
@@ -149,6 +158,19 @@ public abstract class MetadataServiceInitializationTestBase extends TopologyDriv
             });
             assertTables(cluster, tables);
 
+            cluster.get(1).nodetoolResult("cms", "reconfigure", "3").asserts().success();
+            // every surviving node sees the three intended members at an epoch after the first
+            for (int n = 1; n <= 3; n++)
+            {
+                IInvokableInstance node = (IInvokableInstance) cluster.get(n);
+                await().atMost(1, TimeUnit.MINUTES).untilAsserted(() -> assertThat(node.callOnInstance(() -> {
+                    ClusterMetadata metadata = ClusterMetadata.current();
+                    Set<String> members = new TreeSet<>();
+                    metadata.fullCMSMembers().forEach(member -> members.add(member.getHostAddressAndPort()));
+                    return metadata.epoch.isAfter(Epoch.FIRST) + " " + members;
+                })).as("node %d", node.config().num()).isEqualTo("true [127.0.0.1:7012, 127.0.0.2:7012, 127.0.0.3:7012]"));
+            }
+
             createTable(cluster, 3, tables);
             Epoch afterInitialization = epoch(cluster.get(3));
             assertThat(afterInitialization.isAfter(Epoch.FIRST.nextEpoch())).isTrue();
@@ -179,16 +201,24 @@ public abstract class MetadataServiceInitializationTestBase extends TopologyDriv
 
     protected static void createTable(UpgradeableCluster cluster, int node, List<String> tables)
     {
-        createTable(cluster, node, tables, true);
-    }
-
-    protected static void createTable(UpgradeableCluster cluster, int node, List<String> tables, boolean everywhere)
-    {
         String table = "t" + tables.size();
         execute(cluster, node, "CREATE TABLE " + KEYSPACE + '.' + table + " (k int PRIMARY KEY, v int)");
         tables.add(table);
-        if (everywhere)
-            assertTables(cluster, tables);
+        assertTables(cluster, tables);
+    }
+
+    /** Waits until every running node has the same schema version. */
+    protected static void awaitSchemaAgreement(UpgradeableCluster cluster)
+    {
+        await().atMost(1, TimeUnit.MINUTES).until(() -> {
+            Set<String> versions = new HashSet<>();
+            for (IUpgradeableInstance node : cluster)
+            {
+                if (!node.isShutdown())
+                    versions.add(node.executeInternal("SELECT schema_version FROM system.local WHERE key = 'local'")[0][0].toString());
+            }
+            return versions.size() == 1;
+        });
     }
 
     protected static void execute(UpgradeableCluster cluster, int node, String statement)

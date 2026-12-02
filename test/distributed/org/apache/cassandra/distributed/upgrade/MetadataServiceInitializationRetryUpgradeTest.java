@@ -56,7 +56,7 @@ public class MetadataServiceInitializationRetryUpgradeTest extends MetadataServi
             // the schema agreement wait skips a node down since before a schema change, which then doesn't answer
             cluster.get(3).shutdown().get();
             List<String> tables = new ArrayList<>();
-            createTable(cluster, 1, tables, false);
+            createTable(cluster, 1, tables);
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().failure()
                    .errorContains("Did not get response from [/127.0.0.3:7012]");
             restart(cluster, 3, CURRENT_VERSION, "NONE");
