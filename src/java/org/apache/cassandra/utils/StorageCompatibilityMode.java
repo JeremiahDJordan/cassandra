@@ -84,8 +84,9 @@ public enum StorageCompatibilityMode
 
     /**
      * Don't try to be compatible with older versions. Data will be written with the most recent format, which might
-     * prevent a rollback to previous Cassandra versions. Features that are not compatible with older nodes will be
-     * enabled, assuming that all nodes in the cluster are in the same major version as this node.
+     * prevent a rollback to previous Cassandra versions. As in {@link #UPGRADING}, the features that need the other
+     * nodes on this version wait until they are; the features that need the cluster metadata service wait until it is
+     * initialized, which only this mode can do.
      */
     NONE(Integer.MAX_VALUE);
 

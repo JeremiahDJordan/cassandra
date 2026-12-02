@@ -42,9 +42,10 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.SyncUtil;
 
 /**
- * The storage compatibility mode of the release a node upgrades from, kept in {@link #FILE} of its metadata directory
- * from its first start in that mode until the local metadata log holds the initialization of the metadata service.
- * Until then, the system_schema tables keep that mode's layouts in every mode the node starts in.
+ * The storage compatibility mode in which a node first ran this release, that of the release it upgrades from, kept in
+ * {@link #FILE} of its metadata directory from its first start in that mode until the local metadata log holds the
+ * initialization of the metadata service. Until then, the system_schema tables keep that mode's layouts in every mode
+ * the node starts in.
  */
 public final class UpgradeSourceRecord
 {

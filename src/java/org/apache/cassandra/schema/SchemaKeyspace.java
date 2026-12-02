@@ -191,7 +191,7 @@ public final class SchemaKeyspace
               + "PRIMARY KEY ((keyspace_name)))");
 
     // CC4 and CC5 schema without fast_path
-    // Used when storage_compatibility_mode is HCD_1 or HCD_2 to support downgrade to CC4 or CC5
+    // Used in the layouts of HCD_1 and HCD_2 to support downgrade to CC4 or CC5
     private static final TableMetadata KeyspacesLegacy =
         parse(KEYSPACES,
               "keyspace definitions",
@@ -203,7 +203,7 @@ public final class SchemaKeyspace
               + "PRIMARY KEY ((keyspace_name)))");
 
     // CC4-compatible schema with memtable as frozen<map<text, text>>
-    // Used when storage_compatibility_mode is HCD_1 to support downgrade to CC4
+    // Used in the layout of HCD_1 to support downgrade to CC4
     private static final TableMetadata TablesLegacy =
         parse(TABLES,
               "table definitions",
@@ -237,7 +237,7 @@ public final class SchemaKeyspace
               + "PRIMARY KEY ((keyspace_name), table_name))");
 
     // CC5 schema with memtable as text, without fast_path; auto_repair only with AUTOREPAIR_ENABLE, as in DataStax 5.0
-    // Used when storage_compatibility_mode is HCD_2 to support downgrade to CC5
+    // Used in the layout of HCD_2 to support downgrade to CC5
     private static final TableMetadata TablesCC5 =
         parse(TABLES,
               "table definitions",
@@ -272,7 +272,7 @@ public final class SchemaKeyspace
               + "PRIMARY KEY ((keyspace_name), table_name))");
 
     // CC5 schema with memtable as text, with fast_path and auto_repair
-    // Used when storage_compatibility_mode is UPGRADING or NONE
+    // Used in the layouts of UPGRADING and NONE
     private static final TableMetadata Tables =
         parse(TABLES,
               "table definitions",
@@ -526,7 +526,7 @@ public final class SchemaKeyspace
 
     // Cassandra 5.0 schema, without the DataStax columns; the tables and views have auto_repair only with
     // AUTOREPAIR_ENABLE
-    // Used when storage_compatibility_mode is CASSANDRA_5, and CASSANDRA_4 except for tables and views, to support
+    // Used in the layouts of CASSANDRA_5, and CASSANDRA_4 except for tables and views, to support
     // downgrade to Cassandra
     private static final TableMetadata KeyspacesApache =
         parse(KEYSPACES,
@@ -568,7 +568,7 @@ public final class SchemaKeyspace
 
 
     // Cassandra 4.x and 5.0 schema, without the deterministic and monotonic columns
-    // Used when storage_compatibility_mode is CASSANDRA_4 or CASSANDRA_5 to support downgrade to Cassandra. The
+    // Used in the layouts of CASSANDRA_4 and CASSANDRA_5 to support downgrade to Cassandra. The
     // columns are recorded as dropped, so cells written in other modes are ignored instead of failing deserialization
     private static final TableMetadata FunctionsCassandra4 =
         builder(FUNCTIONS,

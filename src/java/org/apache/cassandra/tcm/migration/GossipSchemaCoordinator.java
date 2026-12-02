@@ -101,7 +101,7 @@ import static org.apache.cassandra.utils.Clock.Global.nanoTime;
  * Makes and exchanges the schema changes of a node before its first metadata epoch as DataStax 5.0 nodes do: a local
  * change is written to the schema tables and pushed to the live peers, and the node pulls the schema of a peer that
  * gossips another schema version than this node's, also when a peer of an earlier release comes back alive or restarts.
- * Nodes of an earlier release never pull from or push to this release's nodes, so such a peer whose schema version
+ * Nodes of an earlier release may not pull from or push to this release's nodes, so such a peer whose schema version
  * still differs once this node pulled from it gets the whole schema pushed, with the timestamps of its rows.
  * <p>
  * The schema version is the digest of the schema tables ({@link SchemaKeyspace#calculateSchemaDigest}), whose layout
@@ -322,9 +322,9 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
 
     /**
      * Applies a schema change made on this node before its first epoch and pushes it to the live peers. While the
-     * metadata service is being initialized, the change waits, up to the request timeout, until it is initialized,
-     * and is then committed by {@code commit}, as it is if the log enacts an epoch before the change is written, or if
-     * the node has no gossip-mode metadata.
+     * metadata service is being initialized, the change waits, up to the request timeout: if the attempt is aborted, it
+     * is applied through gossip; if the metadata service is initialized, it is committed by {@code commit}, as it is if
+     * the log enacts an epoch before the change is written, or if the node has no gossip-mode metadata.
      */
     public ClusterMetadata submit(SchemaTransformation transformation, Function<SchemaTransformation, ClusterMetadata> commit)
     {
@@ -808,7 +808,7 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
     }
 
     /**
-     * Whether {@code endpoint} runs a release before this one, which neither pulls from nor pushes to this node.
+     * Whether {@code endpoint} exchanges schema with this node and runs a release before this one.
      */
     private static boolean isEarlierRelease(InetAddressAndPort endpoint)
     {

@@ -328,8 +328,9 @@ public final class GossipTopologyDriver
      * fetched them and confirmed with {@code REPLICATION_DONE_REQ}, also after a failed stream. Then it removes the
      * node and gossips it as removed. A node that never confirms holds the removal until {@link #forceRemoveCompletion}.
      *
-     * @param force completes the removal of the node in progress, as {@link #forceRemoveCompletion}; otherwise
-     *              ignored, as the removal doesn't check the replication factor
+     * @param force if the node is being removed, by this node or as gossip shows, completes the removals in progress as
+     *              {@link #forceRemoveCompletion} does; otherwise ignored, as the removal doesn't check the replication
+     *              factor
      */
     public static void removeNode(UUID hostId, boolean force)
     {
@@ -679,7 +680,7 @@ public final class GossipTopologyDriver
         NodeId replaced = initial.directory.peerId(FBUtilities.getBroadcastAddressAndPort());
         if (StorageService.isReplacingSameAddress() && replaced != null)
             replacedHostId = initial.directory.hostId(replaced);
-        // the new node keeps the layout of the release the cluster upgrades from, as the nodes that upgraded from it
+        // a new node records the mode it starts in as the upgraded nodes did, so that it keeps their layout
         if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(6))
             UpgradeSourceRecord.record(DatabaseDescriptor.getStorageCompatibilityMode());
         Startup.populateGossip(initial, states, null);

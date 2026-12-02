@@ -51,13 +51,14 @@ import org.apache.cassandra.utils.FBUtilities;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 /**
- * Follows the ring of a node in gossip mode, before its first epoch: a change of a gossip state the cluster metadata
- * is derived from queues a derivation, and the gossip side of a ring change runs as DataStax 5.0's handlers run it. The
- * node a replacement replaced, and an endpoint whose tokens a node that started later took over, is removed from
- * gossip and evicted once that node is normal, unless it is alive; this node restores
- * the replicas of an endpoint a DataStax 5.0 node removes ({@link GossipReplicaRestoration}); an endpoint that left or
- * was removed is removed from gossip, its peers rows are removed and, if it was in the ring, its hints are dropped.
- * Address and version changes are handled by {@link GossipCMSListener}.
+ * Follows the ring of a node in gossip mode, before its first epoch: a change of a gossip state the cluster metadata is
+ * derived from queues a derivation, and the gossip side of a ring change runs as DataStax 5.0's handlers run it. The
+ * node a replacement replaced, and an endpoint whose tokens a node that started later took over, is removed from gossip
+ * and evicted once that node is normal, unless it is alive; this node restores the replicas of an endpoint a DataStax
+ * 5.0 node removes ({@link GossipReplicaRestoration}); an endpoint that left or was removed is removed from gossip, its
+ * peers rows are removed and, if it was in the ring, its hints are dropped. Address and version changes are handled by
+ * {@link GossipCMSListener}. The directory is derived on its own thread after gossip applies the states, so a callback
+ * must not expect the derived directory to reflect the endpoint it is handling yet.
  */
 public class GossipRingListener extends GossipCMSListener
 {

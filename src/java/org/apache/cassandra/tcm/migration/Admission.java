@@ -95,7 +95,7 @@ public final class Admission
 
     /**
      * The nodes of an earlier release that {@code cassandra.skip_older_peers_check} let this start ignore; a node
-     * started so can't initialize the metadata service or vote for it.
+     * that ignored them can't initialize the metadata service or take part in its initialization.
      */
     public static List<String> skippedOlderPeers()
     {
