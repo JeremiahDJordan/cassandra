@@ -84,8 +84,9 @@ map of HCD_1:
     - CREATE FUNCTION with DETERMINISTIC or MONOTONIC, and CREATE AGGREGATE with DETERMINISTIC, are refused.
     - The definitions of functions and aggregates come from the cluster metadata, which every node shares, so a
       function or aggregate created in another mode keeps its DETERMINISTIC and MONOTONIC flags; only the schema
-      tables of these modes don't store them. The schema version comes from the cluster metadata too, so nodes whose
-      schema tables have different layouts don't report different schema versions.
+      tables of these modes don't store them. Once the cluster metadata service is initialized, the schema version
+      comes from the cluster metadata too, so nodes whose schema tables have different layouts don't report different
+      schema versions; before, it is the digest of the node's schema tables.
     - Earlier releases wrote the three function columns in CASSANDRA_4 too, and so does this release in the other
       modes; Cassandra 4.x and 5.0 can't read sstables that have them. Before a rollback to Cassandra 4.x or 5.0, run
       `nodetool upgradesstables -a system_schema functions aggregates` on every node in CASSANDRA_4 or CASSANDRA_5,
@@ -99,7 +100,9 @@ map of HCD_1:
       CASSANDRA_5 and HCD_2 they have it only if the node is started with `-Dcassandra.autorepair.enable=true`, as in
       Cassandra 5.0.8 and later and DataStax 5.0: keep the property on the nodes upgraded from a version that had it
       enabled, and don't enable it for the first time while the cluster may roll back to a version without it. In
-      UPGRADING and NONE they always have it.
+      UPGRADING and NONE they always have it, except on a node that first ran this release in CASSANDRA_4, HCD_1,
+      CASSANDRA_5 or HCD_2: it keeps that mode's layout until its first restart after `nodetool cms initialize`, and
+      refuses non-default auto_repair options until then if that layout lacks the column.
 
 CLUSTER METADATA WITH APACHE CASSANDRA 6.0 NODES
 ================================================
@@ -245,13 +248,22 @@ New features
       version or messaging change is needed.
     - Query paging supports byte budgets for client fetch pages and internal replica reads (CASSANDRA-11745).
       Set a byte fetch size through a supporting client using native protocol v5 or later; replica reads inherit
-      that budget. For aggregation queries without a client page size, configure aggregation_subpage_size in
-      cassandra.yaml (default 2MiB; 0B disables the limit). Explicit client row page sizes take precedence;
-      aggregation queries reject explicit client byte page sizes.
+      that budget. Specify client page sizes in rows for aggregation queries, including COUNT(*) and GROUP BY: they
+      reject explicit client byte page sizes. They read their input in subpages of aggregation_subpage_size, set in
+      cassandra.yaml (default 2MiB), whatever the client's row page size; with 0B, the subpages use the client's row
+      page size, if supplied. With GROUP BY, the client's row page size counts groups; without it, the query returns
+      one row. Either way, the client's row page size is subject to the page size guardrails.
       Configure page_size_in_bytes_warn_threshold and page_size_in_bytes_fail_threshold in cassandra.yaml
       to warn or reject oversized client page requests. Both accept storage units and default to null (disabled).
-      Byte paging requires every node of the cluster to run DataStax 4.0, 5.0 or 6.0, or Apache Cassandra 6.0-alpha3
-      or later; while an Apache Cassandra 5.0 node is in the cluster, reads use row pages.
+      A read pages by bytes only if the coordinator's messaging version check for that read passes: the coordinator
+      and the nodes it checks support the byte limit of a page, as DataStax 4.0, 5.0 and 6.0 do; otherwise, such as
+      with an Apache Cassandra 5.0 node among them, it uses row pages and row subpages (see the paging guide below for
+      the nodes a read checks). With Apache Cassandra peers, byte paging needs 6.0-alpha3 or later, the first with the
+      byte limit format: upgrade earlier 6.0 prereleases before using byte paging, as they announce the same messaging
+      version. Reads by bytes include the subpages of aggregation queries unless aggregation_subpage_size is 0B.
+      If reads page by bytes during an upgrade from DataStax 5.0 or 4.0, upgrade from a build whose short read
+      protection counts replica responses at their full row size: with earlier builds, reads by bytes during the
+      upgrade can return rows deleted after the last row a replica returned, and aggregations count them.
       Byte budgets measure internal row data and can be exceeded to include the last row of a page.
       See "Result paging" in doc/modules/cassandra/pages/developing/cql/dml.adoc for usage and upgrade details,
       and doc/native_protocol_v5.spec for client capability discovery and request encoding.
@@ -327,11 +339,174 @@ New features
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
 Upgrading
 ---------
-    - A new cluster whose nodes start in HCD_1 or HCD_2 forms a ring through gossip, without the cluster metadata
-      service, as an HCD 1 or HCD 2 cluster does, until `nodetool cms initialize`; a new cluster can't start in
-      UPGRADING. If the only seed of a new cluster is refused at a restart with "Unable to contact any seeds ...; a
+    - New clusters: set storage_compatibility_mode: NONE in cassandra.yaml before the first start of a new cluster's
+      nodes (the shipped cassandra.yaml sets HCD_2, the mode of an upgrade from HCD 2). A new cluster whose nodes start
+      in NONE forms the cluster metadata service as it comes up: one node elects itself its first member, and nodes that
+      start during or after the election learn of it. The metadata service then has a single member; add members with
+      `nodetool cms reconfigure` as soon as possible, as in step 5 of the upgrade below. A new cluster whose nodes start
+      in HCD_1 or HCD_2 forms a ring through gossip, without the cluster metadata service, as an HCD 1 or HCD 2 cluster
+      does. To initialize the metadata service later, restart every node in NONE, then follow steps 4 to 6 of the
+      upgrade below; the restart in UPGRADING is only for an upgrade from an earlier release. A new cluster can't start
+      in UPGRADING. If the only seed of a new cluster is refused at a restart with "Unable to contact any seeds ...; a
       node whose bootstrap isn't complete starts only when a seed answers" (it stopped during its first start), clear
       its data, commit log and saved caches directories, and start it again.
+    - Upgrading from DataStax 5.0 (HCD 2) or DataStax 4.0 (HCD 1). The cluster runs without the cluster metadata
+      service, in gossip mode as the earlier release does, until the last steps, which initialize it. Steps 1, 2, 3
+      and 6 are rolling restarts of every node:
+        1. Start every node on this release with storage_compatibility_mode HCD_2 if the cluster runs DataStax 5.0 in
+           UPGRADING or NONE, or HCD_1 if it runs DataStax 4.0 (or DataStax 5.0 still in HCD_1). In HCD_1, keep
+           paxos_variant: v1, the default (cassandra_latest.yaml sets v2; see the entry about HCD_1 and Paxos below).
+        2. Once every node runs this release, restart every node in UPGRADING.
+        3. Restart every node in NONE.
+        4. Pause schema changes and auto-repair, and run `nodetool cms initialize` on one node (see the next
+           entries). It gives every node a new host id (see the entry about host ids below). Resume schema changes
+           once it has succeeded, and auto-repair as that entry says.
+        5. Add members to the metadata service with `nodetool cms reconfigure` (see below), and check with `nodetool
+           cms describe` on each node that it lists the intended members and an epoch after 1.
+        6. Restart every node.
+        7. Optionally, rewrite the sstables of earlier versions with nodetool upgradesstables.
+      A node's first start in HCD_2 or HCD_1 records that mode in the node's metadata directory: until its first
+      restart after the initialization, the node keeps that mode's system_schema layout whatever mode it starts in,
+      and before the initialization it refuses to start in another mode before 6.0 ("This node upgrades from HCD_2;
+      start it in HCD_2, UPGRADING or NONE"). A node of an earlier release that is started on this release in UPGRADING
+      or NONE without that first start is refused ("This node has no record of the release it upgrades from ...").
+      After step 4, until its restart in step 6, a node's system_schema tables, which the drivers read, lack the table
+      options that the earlier release's layout lacks, such as fast_path, or auto_repair when the earlier release ran
+      without -Dcassandra.autorepair.enable=true, although the cluster metadata holds them. A node whose layout lacks
+      auto_repair also refuses non-default auto_repair options until then ("auto_repair option is not supported while
+      storage_compatibility_mode is NONE; ...").
+      The metadata service has the node that ran `nodetool cms initialize` as its only member, which isn't suitable
+      for a real cluster. With one datacenter, run `nodetool cms reconfigure <number of members>`. With several, run
+      `nodetool cms reconfigure <datacenter>:<number of members> ...`, naming each datacenter that should hold members:
+      a bare number puts every member in the first datacenter by name. The metadata service commits through Paxos
+      with a majority of all its members, so the minimum safe size is 3 members, and it survives the loss of a
+      datacenter only if the members in the other datacenters are a majority. Don't make every node a member:
+      redundancy matters, not locality or latency, so aim for 3 to 7 members per datacenter, depending on the size
+      of the cluster.
+      Rolling back to DataStax 5.0 or 4.0 is possible only during step 1, until a node of this release first starts
+      in UPGRADING or NONE: those modes write commit log segments, hints and sstables in versions those releases can't
+      read. Restart each node on its earlier release; see the entry about the sstable versions written for the
+      sstables to rewrite first.
+      A node refuses to start in UPGRADING or NONE while nodes of an earlier release are in the cluster ("Nodes of an
+      earlier release are in the cluster: ...; this node can't start with storage_compatibility_mode: UPGRADING until
+      they are upgraded"). -Dcassandra.skip_older_peers_check=true lets one start ignore them; a node started so can't
+      run `nodetool cms initialize` or take part in it until it restarts without the property. A start of a node that
+      ran before, refused for its mode, writes commit log segments in the refused mode's format: before going back to
+      the earlier release, follow the refusal: start the node once in the mode it upgrades from, run nodetool
+      upgradesstables -a if the refusal says that the commit log replay may have flushed tables, and drain it. A node of
+      this release refuses to start next to Apache Cassandra 6.0 nodes whose cluster metadata service isn't
+      initialized: run `nodetool cms initialize` once, on one node of that cluster, first.
+      From DataStax 5.0, schema changes can be made on any node during step 1: the nodes of this release push their
+      changes to the DataStax 5.0 nodes and pull the changes of those nodes. DataStax 5.0 builds with the change that
+      makes them exchange schema with DataStax 6.0 nodes also push and pull themselves. From DataStax 4.0, nodes of this
+      release and DataStax 4.0 nodes exchange no schema, as DataStax 5.0 and 4.0 nodes don't: pause schema changes
+      while DataStax 4.0 nodes remain. A change made then stays on the nodes of the release it was made on until every
+      node runs this release, when the nodes pull it from each other; if any was made, check that every node reports
+      the same schema version (nodetool describecluster) once every node runs this release, before the next change.
+      Start the nodes added before the initialization in the mode the cluster's nodes first ran this release in (HCD_2
+      or HCD_1), set in their cassandra.yaml; they go through the later steps with the other nodes. A new node in
+      UPGRADING or NONE is refused ("This node is new to a cluster whose cluster metadata service isn't initialized
+      ..."), and so is a new node with -Dcassandra.join_ring=false or -Dcassandra.write_survey=true.
+    - Before `nodetool cms initialize`, in every storage_compatibility_mode, schema changes and ring changes
+      (bootstrap, replace, decommission, move, removenode, assassinate) go through gossip as on DataStax 5.0, with
+      DataStax 5.0's safety level, not the cluster metadata service's. Make one ring change at a time: a node of this
+      release refuses to start a decommission or move while another node joins, leaves or moves. With the default
+      range-movement settings, as on DataStax 5.0, it also refuses a bootstrap or replacement then; the joining node
+      skips that check when started with -Dcassandra.consistent.rangemovement=false.
+      While a keyspace uses transient replication, nodes of this release refuse to bootstrap, replace, decommission,
+      move or start a removal, as they follow pending transient replicas as full replicas until then; don't make
+      these changes from DataStax 5.0 nodes either. Complete a removal in progress with `nodetool removenode --force
+      <host id>` (DataStax 5.0's `removenode force`), and a move interrupted by a restart by running the same `nodetool
+      move` again. A node started with -Dcassandra.join_ring=false can't join with `nodetool join` until then.
+      In HCD_1 and HCD_2, the query features of this release listed next are refused ("... is not available while
+      storage_compatibility_mode is HCD_2: it needs UPGRADING or NONE on the coordinator and every node at a 6.0
+      messaging version"). In UPGRADING and NONE, they are available once the coordinator and every node that hasn't
+      left run this release and advertise a 6.0 messaging version, which this release does by default in every mode
+      ("... is not available until every node runs a 6.0 messaging version; ..."): BETWEEN, entry
+      restrictions on frozen maps, the functions format_bytes, format_time, length, octet_length and
+      transformation_kind, GENERATED PASSWORD, CREATE GENERATED ROLE, LIST SUPERUSERS, CREATE TABLE ... LIKE and
+      COMMENT ON TABLE.
+      Until the metadata service is initialized, in every mode, Accord transactions (BEGIN TRANSACTION), and schema
+      changes that set fast_path or transactional_mode or create SAI indexes on the elements of frozen collections,
+      are refused ("... is not available until the cluster metadata service is initialized"). So are the schema
+      options that the earlier release's system_schema layout can't hold or that release can't load: dictionary
+      compression, the SAI index option 'shards', memtable configurations without a DataStax 4.0 form on a
+      coordinator that first ran this release in HCD_1, and any other option of a schema change that those tables
+      don't read back as written, such as column constraints. Non-default auto_repair options wait for the node's
+      layout (see the upgrade above).
+    - `nodetool cms initialize` runs on a joined node and initializes the metadata service from the ring and the
+      schema that every node agrees on. Every node that hasn't left and isn't ignored with --ignore takes part. The
+      command is refused, naming the nodes, when one of them doesn't run this release ("All nodes are not yet
+      upgraded"), when the node it runs on doesn't run in NONE ("Can't initialize the metadata service while
+      storage_compatibility_mode is UPGRADING on ...; restart every node with storage_compatibility_mode: NONE first"),
+      or was started with -Dcassandra.skip_older_peers_check=true, or while a node joins, leaves or moves ("... while
+      nodes join, leave or move: ...; retry once they have completed"). Each other node that takes part checks the
+      same and refuses ("[...] refused the initialization of the metadata service; check their logs for the reason").
+      Each of them must answer: one that doesn't fails the command ("Did not get response from ... Ignore down hosts
+      with --ignore <host>"). Pass --ignore only for nodes that are stopped, other than the node the command runs on,
+      and keep them stopped until the command has succeeded: an ignored node that is alive is refused ("... while
+      ignored node ... is alive; remove or replace it, or stop it, before initializing"). An ignored node of this
+      release catches up when it next starts in UPGRADING or NONE. A node of an earlier release can't join the
+      initialized cluster: before initializing, upgrade it, or remove or replace it. Upgraded afterwards, it is refused
+      ("This node has no record of the release it upgrades from ..."): replace it with the replacement procedure, or
+      remove it with nodetool removenode and bootstrap it with empty data directories; until it is removed, its
+      address can join only as a replacement.
+      The command first waits until every live node that takes part gossips the same schema version as the node it
+      runs on, at most about two minutes per attempt with the default cassandra.migration_delay_ms and
+      cassandra.schema_pull_interval_ms, and fails if they don't agree by then ("The schema versions of ... differ from
+      this node's, ...; pause schema changes and retry once they agree"). Then each node that takes part stops
+      applying schema and ring changes until the metadata service is initialized or the attempt is aborted, and
+      compares its ring and schema with those of the node the command runs on. A schema change made on a node before
+      that node stops makes the attempt start again; after three attempts, the command fails with "The schema of ...
+      kept changing during the initialization of the metadata service; pause schema changes and retry". If it fails
+      with "Got mismatching cluster metadatas. Check logs on peers (...)", those nodes log how their ring or schema
+      differs; right after a ring change, give gossip a few seconds, or check that nodetool status shows the same ring
+      on every node, and run the command again. When an attempt fails before its first metadata log entry is stored,
+      the node it runs on sends an abort, and the nodes that receive it apply schema and ring changes again, through
+      gossip; a failure between the two entries is described next. A schema change made on a node after it has stopped
+      waits, and fails with "Schema changes wait while the metadata service is being initialized; retry the change",
+      or goes through the metadata service if the initialization succeeds meanwhile, or through gossip if the attempt
+      is aborted. Ring changes started meanwhile fail.
+      Don't restart or add nodes while the command runs: a node that is down when the command asks the nodes to stop
+      their changes fails it, and a node restarted after that no longer waits for it. A node that needs evidence from
+      its peers to decide how to start waits if it sees a node at epoch 1, as the node the command ran on is after the
+      failure described next until it is restarted; if its evidence still shows a node at epoch 1 when the wait ends,
+      the start is refused ("Initialization of the cluster metadata service is in progress on ...; retry"). Make only
+      the restarts that the steps below ask for.
+    - If `nodetool cms initialize` fails with "The initialization of the metadata service stopped between its two
+      metadata log entries; restart this node and follow the steps it logs", the outcome can't be told from that node
+      alone, and the nodes that took part keep waiting for it. Restart the node the command ran on. If its local
+      metadata log holds the initialization, it starts normally, and the other nodes catch up from it; if the commit
+      log replay restored that log, the start is refused once ("The commit log replay restored the local cluster
+      metadata log ...; start the node again"), and the next start reads it. Otherwise the start is refused with the
+      steps for its case. For a local metadata log that holds only the first entry, they are:
+        1. Run `nodetool cms describe` on every other node. Start any node that is down or doesn't answer, and go
+           on only once every other node has answered.
+        2. If a node has a cluster metadata log (an epoch after 1), the initialization committed: run `nodetool cms
+           dump` on that node, which writes the file on that node and prints its path, copy the file to the node the
+           command ran on, start that node once with -Dcassandra.unsafe_boot_with_clustermetadata=<the copy's path>,
+           and remove the property afterwards: a node started with it boots from that file at every start, and drops
+           the epochs committed since.
+        3. If no node has one, start the node the command ran on once with
+           -Dcassandra.discard_incomplete_cms_initialization=true and remove the property afterwards. Then, if a node
+           that took part hasn't restarted since, run `nodetool cms abortinitialization --initiator <that node>` once,
+           on one such node (a node that restarted no longer waits for the attempt), and run `nodetool cms initialize`
+           again.
+      If the commit log replay restored an incomplete log, the refusal says so and gives the steps that work then.
+      `nodetool cms abortinitialization --initiator <node>`, run on a node that still waits for the attempt of the node
+      where `nodetool cms initialize` ran, clears that attempt there and sends the abort to every node that hasn't left,
+      so that they apply schema and ring changes again; on a node that doesn't wait for that attempt, it fails
+      ("Current initiator ... does not match provided ..."). A failed attempt normally aborts itself; a node that
+      missed the abort logs, after three times cms_await_timeout, that its schema and ring changes have waited longer
+      than an initialization can take. Run the command only as that message says: after the initiating node has
+      restarted and either started without a cluster metadata log, or been refused with the incomplete-log error and
+      started with -Dcassandra.discard_incomplete_cms_initialization=true (or is gone for good). While the initiating
+      node is still running, restart it first: it may still have committed the initialization.
+    - After `nodetool cms initialize`, nodes start in UPGRADING or NONE only. A node with a cluster metadata log
+      refuses to start in a mode before 6.0 ("This node has a cluster metadata log, so it can't start with
+      storage_compatibility_mode: HCD_2; set it to NONE"), and so does a node without one next to an initialized
+      metadata service ("The cluster metadata service is initialized (seen on ...), so this node can't start with
+      storage_compatibility_mode: HCD_2; set it to NONE"): set storage_compatibility_mode: NONE and start it again.
     - storage_compatibility_mode CASSANDRA_4 is for upgrades from Apache Cassandra 4.x: an Apache Cassandra 5.0 or 6.0
       cluster finishes its own upgrade (storage_compatibility_mode NONE) before it is upgraded to this version.
     - With storage_compatibility_mode NONE, `sai_options.non_strict_replica_filtering_enabled` defaults to true, as
@@ -339,10 +514,9 @@ Upgrading
       WHERE clause restricts more than one non-primary key column find the rows whose columns were written to
       different replicas, and cost more the more unrepaired rows their restrictions match. In the other modes it
       defaults to false, as in DataStax 5.0. Set it to false to keep strict replica filtering in NONE.
-    - storage_compatibility_mode HCD_1 stores the memtable option of system_schema.tables and views as a map, the
-      other modes as text, and a node fails at startup if its commit log holds the other form. Run nodetool drain
-      before switching a node into or out of HCD_1; after a crash, start the node once in its previous mode and drain
-      it before switching. Draining only empties the commit log.
+    - The system_schema layout of HCD_1 stores the memtable option of system_schema.tables and views as a map, the
+      other layouts as text; a node reads either form. A node that first ran this release in HCD_1 keeps that layout
+      in UPGRADING and NONE until its first restart after `nodetool cms initialize` (step 6 of the upgrade).
     - In HCD_1, paxos_variant must be v1: HCD 1 (DataStax 4.0) can't read the Paxos state the v2 variants write,
       and they are refused at startup. A replica writes the state that the coordinator's variant asks for, so rolling
       back to HCD 1 also needs every node on v1 (including any change through JMX), and no state written by v2 left
@@ -353,12 +527,21 @@ Upgrading
       CREATE or ALTER TABLE and MATERIALIZED VIEW, as the default compression of new tables and views, as the
       compression CREATE TABLE LIKE copies, and as a local compression override through JMX. Cassandra 4.x and 5.0
       and HCD 1 and 2 have no dictionary compression and can't load the schema of a table that uses it.
-    - Nodes upgraded from Cassandra 5.0 or DataStax 5.0 keep their host ids until `nodetool cms initialize`, which
-      gives each node a host id derived from its node id, and auto-repair moves the node's history and priority to
-      it then. Pause auto-repair on every node first, for each repair type it runs
-      (`nodetool setautorepairconfig -t <repair type> enabled false`), and let the repairs that are running finish.
-      Resume it (`enabled true`) once every node has applied the initialization. A repair that runs during the move
-      can lose its history, or its priority, and be repeated or delayed.
+    - Upgraded nodes keep their host ids until `nodetool cms initialize`, which gives each node a new host id derived
+      from its node id, shown from then on by nodetool status, system.local, system.peers and the drivers. A node that
+      applies the initialization then moves its auto-repair history and priority to the new host id in the background
+      ("Migrating auto-repair history from pre-upgrade host ID ...", then a line for each record it moves). Pause
+      auto-repair on every node first, for each repair type it runs (`nodetool setautorepairconfig -t <repair type>
+      enabled false`), and let the repairs that are running finish. That pause lasts until the node restarts: to
+      restart a node before its move has finished, disable those repair types in its cassandra.yaml for that start
+      (enabled: false under auto_repair.repair_type_overrides.<repair type>). If a move fails ("Could not migrate
+      auto_repair_history ..." or "Failed to migrate auto-repair history for upgrade"), a start of the node with the
+      auto-repair scheduler enabled tries it again while the old records remain. Record the host ids of the nodes
+      (nodetool status) before `nodetool cms initialize`. Resume auto-repair once every node has applied the
+      initialization and, for each repair type, none of those host ids appears in the host_id column of
+      system_distributed.auto_repair_history or in the repair_priority set of system_distributed.auto_repair_priority:
+      restore the cassandra.yaml settings you changed, and run `nodetool setautorepairconfig -t <repair type> enabled
+      true`. A repair that runs during the move can lose its history, or its priority, and be repeated or delayed.
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
       6.0-alpha3 or later, or 5.0.10 or later. Earlier versions, including 6.0-alpha1 and 6.0-alpha2, do not
       recognize the option. When one of them coordinates a schema change that validates the whole table definition,
@@ -376,59 +559,6 @@ Upgrading
     behavior. (CASSANDRA-21694)
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
-    - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first
-    upgrade to at least the latest 4.0 release. When a cluster is upgraded to 5.1 there is an additional step for
-    operators to perform. The upgrade is not considered complete until:
-      1. All UP nodes are running 5.1
-      2. The Cluster Metadata Service (CMS) has been enabled
-    The first step is just a regular upgrade, there are no changes to external APIs, SSTable formats to consider.
-    Step 2 requires an operator to run a new nodetool subcommand, intializecms, on one node in the cluster.
-      - > nodetool cms initialize
-    Doing so creates the CMS with the local node as its only member. The initialize command cannot be executed until
-    step 1 is complete and all nodes are running 5.1 as migrating metadata management over to the new TCM system
-    requires all nodes to be in agreement over the current state of the cluster. Essentially this means agreement on
-    schema and topology. Once the upgrade has started, but before the initialize command is run, metadata-changing
-    operations are not permitted and if attempted from an upgraded node will be rejected.
-    Prohibited operations include:
-      - schema changes
-      - node replacement
-      - bootstrap
-      - decommission
-      - move
-      - assasinate
-    For the time being there is no mechanism in place to prevent these operations being executed by a node still running
-    a previous version, though this is planned before release. Any automation which can trigger these operations should
-    be disabled for the cluster prior to starting the upgrade.
-    Should any of the prohibited operations be executed (i.e. on a node that is still running a pre-5.1 version) before
-    the CMS intialization, nodes which are DOWN or which have been upgraded will not process the metadata changes.
-    However, nodes still UP and running the old version will. This will eventually cause the migration to fail, as the
-    cluster will not be in agreement.
-      - > nodetool cms initialize
-        Got mismatching cluster metadatas. Check logs on peers ([/x.x.x.x:7000]) for details of mismatches.
-        Aborting migration.
-        See 'nodetool help' or 'nodetool help <command>'.
-    If the cms initialize command fails, it will indicate which nodes’ current metadata does not agree with the node
-    where the command was executed. To mitigate this situation, bring any mismatching nodes DOWN and rerun the
-    cms initialize command with the additional —ignore flag.
-      - nodetool cms intialize -ignore x.x.x.x
-    Once the command has run successfully the ignored nodes can be restarted but any metadata changes that they
-    accepted/and or applied whilst the cluster was in mixed mode will be lost. We plan to improve this before beta, but
-    in the meantime operators should ensure no schema or membership/ownership changes are performed during the upgrade.
-    Although the restrictions on metadata-changing operations will be removed as soon as the initial CMS migration is
-    complete, at that point the CMS will only contain a single member, which is not suitable for real clusters. To
-    modify the membership of the CMS a second nodetool subcommand, cms reconfigure, should be run. This command allows
-    the number of required number of CMS members to be specified for each datacenter. Consensus for metadata operations
-    by the CMS is obtained via Paxos, operating at SERIAL/QUORUM consistency, so the minimum safe size for the CMS is 3
-    nodes. In multi-DC deployments, the CMS members may be distributed across DCs to ensure resilience in the case of a
-    DC outage. It is not recommended to make every node a member of the CMS. Redundancy is the primary concern here, not
-    locality or latency, so between 3 and 7 nodes per DC depending on the size of the cluster should be the goal.
-    Deploying to a fresh cluster is more straightforward. As the cluster comes up, at least one node will automatically
-    nominate itself as the first CMS node. A simple election mechanism ensures that only one node will be chosen if
-    multiple peers attempt to nominate themselves. As soon as the election is complete, metadata modifications are
-    supported. Typically, this takes only a few seconds and is likely to complete before all nodes are fully UP. Nodes
-    which come up during or after an election will learn of the elected first CMS node and direct metadata updates to
-    it. It is important to remember that at the completion of the election, the CMS still only comprises a single
-    member. Just as in the upgrade case, operators should add further members as soon as possible.
     - native_transport_port_ssl property was removed. Please transition to using one port only. Encrypted communication
     may be optional by setting `optional` flag in `client_encryption_options` to `true` and it should be set only
     while in unencrypted or transitional operation. Please consult `client_encryption_options` in cassandra.yaml
@@ -450,14 +580,15 @@ Upgrading
       the memtable that file selects. To keep the skip-list memtable with the new file, change the `default`
       configuration to `inherits: skiplist`.
 
-    - This release speaks messaging version DS 21 (111), which tells the other nodes that it supports LIKE and blob
-      indexes, and serializes everything as DS 20 (110), the version of the earlier 5.0 releases: reads, writes,
-      repair, hints, batches, streaming, commit logs and Paxos state work across an upgrade and a downgrade. Upgrade
-      from an earlier 5.0 release in two rolling restarts: first start 5.0.10 with -Dds.current_messaging_version=110,
-      then, once every node runs 5.0.10, remove the option. A node started with the option speaks DS 20, so schema
-      changes reach every node during the upgrade; without it, the earlier releases neither pull schema from 5.0.10
-      nodes nor push schema to them. LIKE and blob indexes stay unavailable until the option is removed: a node
-      started with it counts as a node that supports neither.
+    - This release speaks messaging version DS 30 (120), Apache Cassandra 6.0's with the DataStax features. Its nodes
+      push schema to and pull it from the nodes of every DataStax 5.0 release (see the upgrade from DataStax 5.0), so
+      the two rolling restarts of the upgrade to DataStax 5.0.10, the first with -Dds.current_messaging_version=110,
+      don't apply. Don't set that property: a node of this release started with a messaging version before 6.0 counts
+      as a node of an earlier release, so the other nodes refuse to start in UPGRADING or NONE next to it, `nodetool
+      cms initialize` is refused, and the query features of this release stay unavailable. DataStax 5.0 added the new
+      LIKE semantics and SAI indexes on blob values in 5.0.10 (messaging version DS 21); see the entries about them
+      below for how nodes on an earlier messaging version, such as DataStax 4.0 nodes and DataStax 5.0 nodes before
+      5.0.10, affect LIKE queries and the creation of blob indexes.
     - The sstable versions written by default follow storage_compatibility_mode. A node and its offline tools write
       big "nb" in CASSANDRA_4 and HCD_1, "oa" in CASSANDRA_5 and HCD_2, and "pa", the version of Apache Cassandra 6.0,
       in UPGRADING and NONE. They write bti "cc" in HCD_1, the version its releases read, and "da", the version
@@ -469,14 +600,12 @@ Upgrading
       A cluster that runs an earlier release in HCD_1 stays in HCD_1 during the upgrade, and sets UPGRADING only once
       every node runs this release. In the other modes an upgraded node writes bti "da" (in CASSANDRA_4, for the bti
       tables it receives by partitions). The nodes of earlier DataStax 5.0 releases accept an entire "da" sstable but
-      don't read it, so a node streams its "da" sstables by partitions to the nodes of earlier
-      DataStax 5.0 messaging versions: those of the earlier releases, and those of this release started with
-      -Dds.current_messaging_version=110, which advertise the same version. The DataStax nodes before 5.0 (HCD 1.x,
-      DSE 6.8) can't decode them even by partitions, so a stream of a "da" sstable to them, or to a node whose
-      messaging version isn't known yet, fails, naming the sstable to rewrite as "cc" first: a cluster that still has
-      such nodes must neither import "da" sstables nor set -Dcassandra.trie_index_format_version=da. Apache Cassandra
-      nodes, DataStax 5.0 nodes from 5.0.10 on (messaging version DS 21) and the nodes of this release receive "da"
-      sstables entire, as before. Starting each
+      don't read it, so a node streams its "da" sstables by partitions to them (messaging version DS 20). The DataStax
+      nodes before 5.0 (HCD 1.x, DSE 6.8) can't decode them even by partitions, so a stream of a "da" sstable to them,
+      or to a node whose messaging version isn't known yet, fails, naming the sstable to rewrite as "cc" first: a
+      cluster that still has such nodes must neither import "da" sstables nor set
+      -Dcassandra.trie_index_format_version=da. Apache Cassandra nodes, DataStax 5.0 nodes from 5.0.10 on (messaging
+      version DS 21) and the nodes of this release receive "da" sstables entire, as before. Starting each
       upgraded node with -Dcassandra.trie_index_format_version=cc until every node runs this release avoids writing
       "da" at all, so that a rollback needs no rewrite; set -Dcassandra.trie_index_format_version=da only once every
       node runs this release. Nodes in UPGRADING and NONE stream "da" sstables entire to nodes of this release in
@@ -493,23 +622,24 @@ Upgrading
       CASSANDRA_5, UPGRADING or NONE, the file doesn't set its stream_entire_sstables, as in Apache Cassandra. It
       doesn't know the messaging versions of the nodes it loads into, so it always streams bti "da" sstables and big
       sstables after "o" by partitions; don't load bti "da" sstables into DataStax nodes before 5.0.
-      A rollback to a DataStax 5.0 release is possible only before the cluster metadata service is initialized (see
-      the upgrade notes about it). To rewrite the sstables for it once nodes have run in UPGRADING or NONE, which write
-      big "pa", restart every node in HCD_2, rewrite the sstables of every node with nodetool upgradesstables -a, which
-      writes big sstables as "oa", and check that no node logs the warning about sstables of versions newer than a
-      release of HCD_2 reads when it next starts. DataStax 5.0 releases before 5.0.10 read bti "da" sstables only when
-      started with -Dcassandra.trie_index_format_version=da: before rolling back to one of them without it, also
-      rewrite the bti sstables as "cc", as described next for an earlier release that ran in UPGRADING or NONE.
-      To roll back to an earlier release that ran in HCD_1, restart every node in HCD_1 without
-      -Dcassandra.trie_index_format_version set to a version later than "cc", rewrite the sstables of every node with
-      nodetool upgradesstables -a, and check that no node logs the warning about sstables of versions newer than a
-      release of HCD_1 reads when it next starts. For an earlier release that ran in CASSANDRA_4, UPGRADING or NONE,
-      keep the mode, restart every node with -Dcassandra.trie_index_format_version=cc, rewrite the sstables of every
-      node with nodetool upgradesstables -a, and check that no live bti sstable of major version "d" is left (no file
-      named d*-bti-Data.db in the data directories, outside of snapshots and backups). Only then install the earlier
-      release. Do this before 2038-01-19T03:14:06Z: a rewrite as "cc" or "nb" records the partition deletions made
-      after that date as that time (see the next entry), which these checks, that only look at sstable versions, don't
-      show.
+      A rollback to DataStax 5.0 or 4.0 is possible only in step 1 of the upgrade from them, until a node of this
+      release first starts in UPGRADING or NONE (see its entry). To roll back to an earlier release that ran in HCD_2,
+      first rewrite the big sstables after "o" that each upgraded node has, such as imported ones, with nodetool
+      upgradesstables -a, which writes big sstables as "oa", and check that no upgraded node logs the warning about
+      sstables of versions newer than a release of HCD_2 reads when it next starts. DataStax 5.0 releases before 5.0.10
+      read bti "da" sstables only when started with -Dcassandra.trie_index_format_version=da: before rolling back to
+      one of them without it, also restart each upgraded node in HCD_2 with -Dcassandra.trie_index_format_version=cc,
+      rewrite its sstables with nodetool upgradesstables -a, and check that no live bti sstable of major version "d"
+      is left (no file named d*-bti-Data.db in the data directories, outside of snapshots and backups).
+      To roll back to an earlier release that ran in HCD_1 (DataStax 4.0, or DataStax 5.0 still in HCD_1), restart each
+      upgraded node in HCD_1 without -Dcassandra.trie_index_format_version set to a version later than "cc", rewrite
+      its sstables with nodetool upgradesstables -a, and check that no upgraded node logs the warning about sstables of
+      versions newer than a release of HCD_1 reads when it next starts. For an earlier release that ran in CASSANDRA_4,
+      keep that mode, restart each upgraded node with -Dcassandra.trie_index_format_version=cc, rewrite its sstables
+      with nodetool upgradesstables -a, and check that no live bti sstable of major version "d" is left. Only then
+      install the earlier release. Do this before 2038-01-19T03:14:06Z: a rewrite as "cc" or "nb" records the partition
+      deletions made after that date as that time (see the next entry), which these checks, that only look at sstable
+      versions, don't show.
     - The sstable versions without unsigned deletion times (BTI cc and earlier, BIG nb and earlier) can't represent a
       local deletion time after 2038-01-19T03:14:06Z in their metadata, their partition deletions and the copies of
       open range tombstones kept in their row indexes; the expiration times of cells and rows are encoded separately.
@@ -609,10 +739,9 @@ Upgrading
       nodes that serve it. Such queries aren't rejected while those nodes can be contacted.
     - LIKE restrictions, whether an index serves them or not, are rejected while the query can contact a node on a
       messaging version below DS 21 (the messaging version of 5.0.10), counted as for the DataStax-only SELECT
-      features above, including nodes of this release started with -Dds.current_messaging_version=110. Apache
-      Cassandra 5.0 nodes, and DataStax 5.0 nodes before 5.0.10, filter a pattern without wildcards or with inner
-      wildcards as a plain "contains" (LIKE 'abc' returns 'xabcx'). The new_feature_peer_version_check setting in
-      cassandra.yaml can turn this check off. (CASSANDRA-17198)
+      features above. Apache Cassandra 5.0 nodes, and DataStax 5.0 nodes before 5.0.10, filter a pattern without
+      wildcards or with inner wildcards as a plain "contains" (LIKE 'abc' returns 'xabcx'). The
+      new_feature_peer_version_check setting in cassandra.yaml can turn this check off. (CASSANDRA-17198)
     - CREATE INDEX of a storage-attached index on blob values (see New features) is rejected while any node, in any
       datacenter, is on a messaging version below DS 21 (the messaging version of 5.0.10), as the schema reaches every
       node and every node builds the index. A node whose messaging version isn't known counts even when it's down (or
