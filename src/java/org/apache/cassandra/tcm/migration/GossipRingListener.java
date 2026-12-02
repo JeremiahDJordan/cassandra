@@ -16,6 +16,8 @@
 package org.apache.cassandra.tcm.migration;
 
 import java.net.UnknownHostException;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -31,6 +33,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
@@ -81,21 +84,26 @@ public class GossipRingListener extends GossipCMSListener
         EndpointState epState = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
         boolean isStatus = state == ApplicationState.STATUS_WITH_PORT
                            || (state == ApplicationState.STATUS && (epState == null || epState.getApplicationState(ApplicationState.STATUS_WITH_PORT) == null));
+        // the ring before the derivation queued here, which may publish this status first
+        ClusterMetadata metadata = ClusterMetadata.current();
+        String[] pieces = isStatus ? value.splitValue() : null;
+        if (pieces != null && VersionedValue.STATUS_MOVING.equals(pieces[0]))
+            logger.debug("Node {} state {}, tokens {}", endpoint, VersionedValue.STATUS_MOVING, tokens(metadata, endpoint));
         if (!isStatus || epState == null || endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
         {
             ringChanged();
             return;
         }
 
-        // the ring before the derivation queued here, which may publish this status first
-        ClusterMetadata metadata = ClusterMetadata.current();
-        String[] pieces = value.splitValue();
         switch (pieces[0])
         {
             case VersionedValue.STATUS_BOOTSTRAPPING_REPLACE:
                 InetAddressAndPort original = address(pieces);
                 if (original != null)
+                {
                     replacing.put(endpoint, original);
+                    logger.debug("Node {} is replacing {}, tokens {}", endpoint, original, Gossiper.instance.getTokensFor(endpoint, metadata.partitioner));
+                }
                 ringChanged();
                 break;
             case VersionedValue.STATUS_NORMAL:
@@ -142,6 +150,19 @@ public class GossipRingListener extends GossipCMSListener
         return ClusterMetadata.current().epoch.is(Epoch.UPGRADE_GOSSIP);
     }
 
+    static void logCompletedReplacement(InetAddressAndPort replacement, InetAddressAndPort replaced, Collection<Token> tokens)
+    {
+        logger.info("Node {} will complete replacement of {} for tokens {}", replacement, replaced, tokens);
+        for (Token token : tokens)
+            logger.warn("Token {} changing ownership from {} to {}", token, replaced, replacement);
+    }
+
+    private static Collection<Token> tokens(ClusterMetadata metadata, InetAddressAndPort endpoint)
+    {
+        NodeId node = metadata.directory.peerId(endpoint);
+        return node == null ? Collections.emptyList() : metadata.tokenMap.tokens(node);
+    }
+
     @Nullable
     private static InetAddressAndPort address(String[] pieces)
     {
@@ -176,6 +197,8 @@ public class GossipRingListener extends GossipCMSListener
                 logger.error("Node {} cannot complete the replacement of {}, which is alive; not removing it from gossip", endpoint, node);
                 continue;
             }
+            if (node.equals(original))
+                logCompletedReplacement(endpoint, node, Gossiper.instance.getTokensFor(endpoint, metadata.partitioner));
             logger.info("Endpoint {} was replaced by {}; removing it from gossip", node, endpoint);
             GossipHelper.removeAndEvict(node);
         }
