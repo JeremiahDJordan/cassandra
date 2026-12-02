@@ -34,6 +34,9 @@ import org.apache.cassandra.db.compaction.ShardManager;
 import org.apache.cassandra.db.compaction.ShardManagerDiskAware;
 import org.apache.cassandra.db.compaction.ShardManagerNoDisks;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Splitter;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 
@@ -100,6 +103,27 @@ public class ShardedCompactionWriterTest extends ShardingTestBase
         assertEquals(rowCount, rows);
 
         verifySharding(numShards, rowCount, numOutputSSTables, cfs);
+        cfs.truncateBlocking();
+    }
+
+    @Test
+    public void testLocalRangeSmallerThanShardCount() throws Throwable
+    {
+        int rowCount = 100;
+        ColumnFamilyStore cfs = getColumnFamilyStore();
+        cfs.disableAutoCompaction();
+
+        populate(rowCount, false);
+
+        // the sstables cover the whole ring, the node now owns (0, 2]
+        Range<Token> owned = new Range<>(new Murmur3Partitioner.LongToken(0), new Murmur3Partitioner.LongToken(2));
+        ColumnFamilyStore.VersionedLocalRanges localRanges = new ColumnFamilyStore.VersionedLocalRanges(RING_VERSION_IRRELEVANT, 1);
+        localRanges.add(new Splitter.WeightedRange(1.0, owned));
+        List<Token> diskBoundaries = cfs.getPartitioner().splitter().get().splitOwnedRanges(2, localRanges, false);
+        assertEquals(rowCount, compact(4, cfs, new ShardManagerNoDisks(localRanges, 1 << 16), cfs.getLiveSSTables()));
+        assertEquals(rowCount, compact(4, cfs, new ShardManagerDiskAware(localRanges, diskBoundaries, 1 << 16), cfs.getLiveSSTables()));
+
+        validateData(cfs, rowCount);
         cfs.truncateBlocking();
     }
 
