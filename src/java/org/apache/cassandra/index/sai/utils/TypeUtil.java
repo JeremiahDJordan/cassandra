@@ -27,6 +27,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
@@ -42,6 +43,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.BooleanType;
@@ -656,34 +658,93 @@ public class TypeUtil
         boolean hasKeys = ((CollectionType<?>) baseType(type)).kind == CollectionType.Kind.MAP;
         boolean getKeys = hasKeys && indexType == IndexTarget.Type.KEYS;
         boolean getEntries = hasKeys && indexType == IndexTarget.Type.KEYS_AND_VALUES;
-        int size = CollectionSerializer.readCollectionSize(value, ByteBufferAccessor.instance);
-        int offset = CollectionSerializer.sizeOfCollectionSize();
-        List<ByteBuffer> elements = new ArrayList<>(size);
-        for (int i = 0; i < size; i++)
+        return new FrozenCollectionIterator(value, hasKeys, getKeys, getEntries, onUnindexableMapEntry);
+    }
+
+    private static final class FrozenCollectionIterator implements Iterator<ByteBuffer>
+    {
+        private final ByteBuffer value;
+        private final boolean hasKeys;
+        private final boolean getKeys;
+        private final boolean getEntries;
+        @Nullable
+        private final BiConsumer<ByteBuffer, ByteBuffer> onUnindexableMapEntry;
+        private int remaining;
+        private int offset = CollectionSerializer.sizeOfCollectionSize();
+        // the next entry term, read ahead as entries that can't be terms are left out
+        private ByteBuffer nextEntry;
+
+        private FrozenCollectionIterator(ByteBuffer value,
+                                         boolean hasKeys,
+                                         boolean getKeys,
+                                         boolean getEntries,
+                                         @Nullable BiConsumer<ByteBuffer, ByteBuffer> onUnindexableMapEntry)
         {
-            ByteBuffer key = null;
-            if (hasKeys)
+            this.value = value;
+            this.hasKeys = hasKeys;
+            this.getKeys = getKeys;
+            this.getEntries = getEntries;
+            this.onUnindexableMapEntry = onUnindexableMapEntry;
+            this.remaining = CollectionSerializer.readCollectionSize(value, ByteBufferAccessor.instance);
+        }
+
+        @Override
+        public boolean hasNext()
+        {
+            if (!getEntries)
+                return remaining > 0;
+
+            while (nextEntry == null && remaining > 0)
             {
-                key = CollectionSerializer.readValue(value, ByteBufferAccessor.instance, offset);
-                if (getKeys)
-                    elements.add(key);
-                offset += CollectionSerializer.sizeOfValue(key, ByteBufferAccessor.instance);
-            }
-            ByteBuffer element = CollectionSerializer.readValue(value, ByteBufferAccessor.instance, offset);
-            if (getEntries)
-            {
+                remaining--;
+                ByteBuffer key = readValue();
+                ByteBuffer element = readValue();
                 if (fitsMapEntryTerm(key.remaining(), element.remaining()))
-                    elements.add(CompositeType.build(ByteBufferAccessor.instance, key, element));
+                    nextEntry = CompositeType.build(ByteBufferAccessor.instance, key, element);
                 else if (onUnindexableMapEntry != null)
                     onUnindexableMapEntry.accept(key, element);
             }
-            else if (!getKeys)
-            {
-                elements.add(element);
-            }
-            offset += CollectionSerializer.sizeOfValue(element, ByteBufferAccessor.instance);
+            return nextEntry != null;
         }
-        return elements.iterator();
+
+        @Override
+        public ByteBuffer next()
+        {
+            if (!hasNext())
+                throw new NoSuchElementException();
+
+            if (getEntries)
+            {
+                ByteBuffer entry = nextEntry;
+                nextEntry = null;
+                return entry;
+            }
+
+            remaining--;
+            if (getKeys)
+            {
+                ByteBuffer key = readValue();
+                offset = skipValue(value, offset);
+                return key;
+            }
+            if (hasKeys)
+                offset = skipValue(value, offset);
+            return readValue();
+        }
+
+        private ByteBuffer readValue()
+        {
+            ByteBuffer read = CollectionSerializer.readValue(value, ByteBufferAccessor.instance, offset);
+            offset += CollectionSerializer.sizeOfValue(read, ByteBufferAccessor.instance);
+            return read;
+        }
+    }
+
+    // the offset after the value of a serialized collection at the offset, which is null if its size is negative
+    private static int skipValue(ByteBuffer collection, int offset)
+    {
+        int size = ByteBufferAccessor.instance.getInt(collection, offset);
+        return offset + TypeSizes.INT_SIZE + Math.max(size, 0);
     }
 
     private static boolean useFastByteOperations(AbstractType<?> type, Version version)
