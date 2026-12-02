@@ -34,6 +34,7 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import static org.apache.cassandra.config.CassandraRelevantProperties.REPLACE_ADDRESS_FIRST_BOOT;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Ring changes driven by nodes of this release in HCD_2 next to DataStax 5.0 nodes, whose dtest jar is in the
@@ -132,10 +133,7 @@ public class TopologyDriveDataStax50UpgradeTest extends TopologyDriveTestBase
             cluster.schemaChange("CREATE MATERIALIZED VIEW " + KEYSPACE + ".mv AS SELECT k, v FROM " + TABLE +
                                  " WHERE v IS NOT NULL AND k IS NOT NULL PRIMARY KEY (v, k)");
             List<Integer> keys = write(cluster, 0, 200);
-            long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
-            while (!withoutViewRow(cluster, 1, 2, 3, 4).isEmpty() && System.nanoTime() < deadline)
-                Thread.sleep(200);
-            assertThat(withoutViewRow(cluster, 1, 2, 3, 4)).isEmpty();
+            await().atMost(1, TimeUnit.MINUTES).untilAsserted(() -> assertThat(withoutViewRow(cluster, 1, 2, 3, 4)).isEmpty());
             // in sstables of DataStax 5.0, which node 4 receives entire, without making view rows of them
             for (int node = 1; node <= 4; node++)
                 cluster.get(node).flush(KEYSPACE);

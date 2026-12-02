@@ -15,13 +15,9 @@
  */
 package org.apache.cassandra.distributed.upgrade;
 
-import java.io.File;
-import java.io.IOException;
 import java.net.URLClassLoader;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -34,8 +30,6 @@ import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
 
-import org.apache.commons.io.FileUtils;
-
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.UpgradeableCluster;
@@ -46,7 +40,6 @@ import org.apache.cassandra.distributed.shared.Versions.Version;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.migration.GossipTopologyDriver;
 import org.apache.cassandra.tcm.ownership.DataPlacement;
 import org.apache.cassandra.tcm.ownership.MovementMap;
@@ -58,6 +51,7 @@ import static net.bytebuddy.matcher.ElementMatchers.named;
 import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_AVOID_SYSTEM_EXIT;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Helpers and fault injection of the tests of ring changes driven by nodes of this release in a cluster of this release
@@ -93,22 +87,9 @@ public abstract class GossipTopologyDriveTestBase extends TopologyDriveTestBase
         });
     }
 
-    protected static void awaitState(IUpgradeableInstance node, String address, String expected) throws InterruptedException
+    protected static void awaitState(IUpgradeableInstance node, String address, String expected)
     {
-        long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
-        while (!expected.equals(state(node, address)) && System.nanoTime() < deadline)
-            Thread.sleep(100);
-        assertThat(state(node, address)).isEqualTo(expected);
-    }
-
-    // the state of the node at the address in the cluster metadata of the given node of this release
-    protected static String state(IUpgradeableInstance node, String address)
-    {
-        return ((IInvokableInstance) node).callOnInstance(() -> {
-            ClusterMetadata metadata = ClusterMetadata.current();
-            NodeId id = metadata.directory.peerId(InetAddressAndPort.getByNameUnchecked(address));
-            return id == null ? null : metadata.directory.peerState(id).name();
-        });
+        await().atMost(1, TimeUnit.MINUTES).until(() -> expected.equals(peerState(node, address)));
     }
 
     protected UpgradeableCluster cluster(int nodes) throws Throwable
@@ -118,21 +99,6 @@ public abstract class GossipTopologyDriveTestBase extends TopologyDriveTestBase
         UpgradeableCluster.Builder builder = builder(nodes, earlier, config -> {}).withTokenSupplier(TokenSupplier.evenlyDistributedTokens(nodes + 3))
                                                                                 .withInstanceInitializer(Interceptor::install);
         return gossipEraCluster(builder, "HCD_2", TopologyDriveTestBase::createTable);
-    }
-
-    protected static void wipe(IUpgradeableInstance node) throws IOException
-    {
-        List<String> directories = new ArrayList<>();
-        for (String name : new String[]{ "saved_caches_directory", "commitlog_directory", "hints_directory", "cdc_raw_directory", "metadata_directory" })
-        {
-            Object directory = node.config().get(name);
-            if (directory != null)
-                directories.add(directory.toString());
-        }
-        for (String directory : (String[]) node.config().get("data_file_directories"))
-            directories.add(directory);
-        for (String directory : directories)
-            FileUtils.deleteDirectory(new File(directory));
     }
 
     /**

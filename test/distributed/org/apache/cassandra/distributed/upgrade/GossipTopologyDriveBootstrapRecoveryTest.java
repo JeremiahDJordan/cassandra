@@ -36,6 +36,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW
 import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_TIMEOUT;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * The recovery of failed bootstraps through gossip before the metadata service is initialized.
@@ -54,7 +55,7 @@ public class GossipTopologyDriveBootstrapRecoveryTest extends GossipTopologyDriv
             Faults.failStreams("127.0.0.4", 1);
             Faults.refuseJoins("127.0.0.4", 1);
             IUpgradeableInstance joiner = bootstrap(cluster, newNode(cluster, "HCD_2"));
-            assertThat(state(cluster.get(1), "127.0.0.4")).isEqualTo("BOOTSTRAPPING");
+            assertThat(peerState(cluster.get(1), "127.0.0.4")).isEqualTo("BOOTSTRAPPING");
             assertThat(joiner.nodetoolResult("bootstrap", "resume", "--force").getError())
             .hasMessageContaining("restart this node to join through the metadata service");
             assertThat(Faults.streams("127.0.0.4")).isEqualTo(1);
@@ -86,10 +87,7 @@ public class GossipTopologyDriveBootstrapRecoveryTest extends GossipTopologyDriv
                 assertThat(pendingWrites(cluster.get(1))).isTrue();
                 cluster.filters().allVerbs().from(6).drop();
                 cluster.filters().allVerbs().to(6).drop();
-                long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(2);
-                while (state(cluster.get(1), "127.0.0.6") != null && System.nanoTime() < deadline)
-                    Thread.sleep(500);
-                assertThat(state(cluster.get(1), "127.0.0.6")).isNull();
+                await().atMost(2, TimeUnit.MINUTES).until(() -> peerState(cluster.get(1), "127.0.0.6") == null);
                 assertThat(pendingWrites(cluster.get(1))).isFalse();
             }
             finally

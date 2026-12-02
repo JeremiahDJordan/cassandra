@@ -47,6 +47,7 @@ import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.Versions;
 import org.apache.cassandra.distributed.shared.Versions.Version;
 import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DATASTAX_40_DTEST_JAR_DIR;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DATASTAX_50_DTEST_JAR_DIR;
@@ -222,6 +223,13 @@ public abstract class DataStaxUpgradeTestBase extends UpgradeTestBase
      */
     protected static void restart(UpgradeableCluster cluster, int node, Version version, String mode) throws Exception
     {
+        restartWithoutAwaitingPeers(cluster, node, version, mode);
+        awaitPeersUp(cluster);
+    }
+
+    /** {@link #restart}, without waiting for the peers, for a cluster with a node outside the ring. */
+    protected static void restartWithoutAwaitingPeers(UpgradeableCluster cluster, int node, Version version, String mode) throws Exception
+    {
         IUpgradeableInstance instance = cluster.get(node);
         if (!instance.isShutdown() && !isCurrent(instance))
             assertEarlierMode(instance);
@@ -241,7 +249,6 @@ public abstract class DataStaxUpgradeTestBase extends UpgradeTestBase
                 throw new AssertionError("Node " + node + " restarted in storage_compatibility_mode " + mode + " runs in " + actual);
         }
         ClusterUtils.recordOwnMessagingVersions(cluster);
-        awaitPeersUp(cluster);
     }
 
     /**
@@ -257,9 +264,15 @@ public abstract class DataStaxUpgradeTestBase extends UpgradeTestBase
             throw new AssertionError("Node " + node.config().num() + " of " + node.getReleaseVersionString() + " runs in storage_compatibility_mode " + actual);
     }
 
-    private static boolean isCurrent(IUpgradeableInstance node)
+    protected static boolean isCurrent(IUpgradeableInstance node)
     {
         return node.getReleaseVersionString().startsWith("6.");
+    }
+
+    /** The mode of the earlier release that the node of this release upgrades from, as recorded at its first start. */
+    protected static String record(IUpgradeableInstance node)
+    {
+        return ((IInvokableInstance) node).callOnInstance(() -> Objects.toString(UpgradeSourceRecord.read(), null));
     }
 
     /** Waits until every running node sees every other running node up. */

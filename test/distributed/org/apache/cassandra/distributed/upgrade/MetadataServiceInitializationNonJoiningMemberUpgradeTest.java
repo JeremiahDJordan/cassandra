@@ -15,6 +15,8 @@
  */
 package org.apache.cassandra.distributed.upgrade;
 
+import java.util.concurrent.TimeUnit;
+
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.UpgradeableCluster;
@@ -33,6 +35,7 @@ import org.apache.cassandra.net.Verb;
 import static org.apache.cassandra.config.CassandraRelevantProperties.JOIN_RING;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * The initialization of the metadata service of a cluster upgraded from DataStax 5.0 with a node that never joined
@@ -65,21 +68,17 @@ public class MetadataServiceInitializationNonJoiningMemberUpgradeTest extends Me
             {
                 for (int n = 4; n >= 1; n--)
                 {
-                    IUpgradeableInstance node = cluster.get(n);
-                    node.shutdown().get();
-                    node.config().set("storage_compatibility_mode", mode);
-                    node.setVersion(CURRENT_VERSION);
                     try (WithProperties properties = new WithProperties().set(JOIN_RING, n != 4))
                     {
-                        node.startup();
+                        restartWithoutAwaitingPeers(cluster, n, CURRENT_VERSION, mode);
                     }
-                    ClusterUtils.recordOwnMessagingVersions(cluster);
+                    IUpgradeableInstance node = cluster.get(n);
                     // the non-joining node isn't in the ring nodetool shows
                     for (IUpgradeableInstance peer : cluster)
                     {
                         String address = node.config().broadcastAddress().getAddress().getHostAddress();
                         if (peer != node && !peer.isShutdown() && isCurrent(peer))
-                            awaitTrue(() -> ((IInvokableInstance) peer).callOnInstance(() -> FailureDetector.instance.isAlive(InetAddressAndPort.getByNameUnchecked(address))));
+                            await().atMost(1, TimeUnit.MINUTES).until(() -> ((IInvokableInstance) peer).callOnInstance(() -> FailureDetector.instance.isAlive(InetAddressAndPort.getByNameUnchecked(address))));
                     }
                 }
             }
@@ -89,7 +88,7 @@ public class MetadataServiceInitializationNonJoiningMemberUpgradeTest extends Me
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().failure()
                    .errorContains("Did not get response from [/127.0.0.4:7012]");
             IUpgradeableInstance member = cluster.get(4);
-            awaitTrue(() -> !isMigrating(member));
+            await().atMost(1, TimeUnit.MINUTES).until(() -> !isMigrating(member));
             cluster.filters().reset();
 
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();

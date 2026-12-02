@@ -82,6 +82,7 @@ public class GossipTopologyDriveTest extends GossipTopologyDriveTestBase
                 return id.toString();
             });
             cluster.get(2).nodetoolResult("decommission").asserts().failure().errorContains(batch);
+            assertThat(peerState(cluster.get(1), "127.0.0.2")).isEqualTo("JOINED");
             ((IInvokableInstance) cluster.get(2)).runOnInstance(() -> executeInternal("DELETE FROM system.batches WHERE id = ?",
                                                                                       TimeUUID.fromString(batch)));
 

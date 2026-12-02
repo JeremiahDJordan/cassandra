@@ -25,6 +25,7 @@ import org.apache.cassandra.distributed.api.NodeToolResult;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * A move during the initialization of the metadata service of a cluster upgraded from DataStax 5.0.
@@ -44,7 +45,7 @@ public class MetadataServiceInitializationMoveUpgradeTest extends MetadataServic
             Faults.awaitReached();
             String token = Long.toString(Long.parseLong(ClusterUtils.getTokens(cluster.get(2)).get(0)) + 1000);
             CompletableFuture<NodeToolResult> move = CompletableFuture.supplyAsync(() -> cluster.get(2).nodetoolResult("move", token));
-            awaitTrue(() -> "MOVING".equals(peerState(cluster.get(1), "127.0.0.2")));
+            await().atMost(1, TimeUnit.MINUTES).until(() -> "MOVING".equals(peerState(cluster.get(1), "127.0.0.2")));
             Faults.release();
             initialize.get(5, TimeUnit.MINUTES).asserts().failure()
                       .errorContains("Can't initialize the metadata service while nodes join, leave or move: [/127.0.0.2:7012 MOVING]");

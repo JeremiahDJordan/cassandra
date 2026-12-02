@@ -33,8 +33,6 @@ import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.impl.InstanceConfig;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.Versions.Version;
-import org.apache.cassandra.io.util.File;
-import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.SimpleSeedProvider;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -66,13 +64,7 @@ public class FreshNodeDataStax50UpgradeTest extends TopologyDriveTestBase
             upgrade(cluster, earlier, (c, n) -> {});
 
             IUpgradeableInstance fresh = cluster.get(1);
-            List<File> directories = new ArrayList<>(ClusterUtils.getDirectories(fresh));
-            directories.add(ClusterUtils.getMetadataDirectory(fresh));
-            for (File directory : directories)
-            {
-                if (directory.exists())
-                    PathUtils.deleteRecursive(directory.toPath());
-            }
+            wipe(fresh);
             ((InstanceConfig) fresh.config()).setHostId(UUID.randomUUID());
             fresh.config()
                  .set("seed_provider", seeds("127.0.0.2,127.0.0.3"))

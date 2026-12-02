@@ -50,7 +50,7 @@ public class StartupAdmissionDataStax40UpgradeTest extends DataStaxUpgradeTestBa
                                  "mode of the release the node upgraded from replays and then removes the segments");
 
             restart(cluster, 2, CURRENT_VERSION, "HCD_1");
-            assertThat(StartupAdmissionDataStaxUpgradeTest.record(node)).isEqualTo("HCD_1");
+            assertThat(record(node)).isEqualTo("HCD_1");
 
             // with the record, a start in UPGRADING next to the DataStax 4.0 node keeps the 4.0 node files too
             node.shutdown().get();

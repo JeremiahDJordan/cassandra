@@ -17,6 +17,7 @@ package org.apache.cassandra.distributed.upgrade;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 
@@ -28,6 +29,7 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.DISCARD_INCOMPLETE_CMS_INITIALIZATION;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * An initialization of the metadata service of a cluster upgraded from DataStax 5.0 that fails between its two
@@ -64,7 +66,7 @@ public class MetadataServiceInitializationFailureUpgradeTest extends MetadataSer
             for (int n = 1; n <= 3; n++)
             {
                 IUpgradeableInstance node = cluster.get(n);
-                awaitTrue(() -> !isMigrating(node));
+                await().atMost(1, TimeUnit.MINUTES).until(() -> !isMigrating(node));
             }
             List<String> tables = new ArrayList<>();
             createTable(cluster, 2, tables);

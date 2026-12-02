@@ -16,7 +16,6 @@
 package org.apache.cassandra.distributed.upgrade;
 
 import java.util.Collections;
-import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
@@ -26,7 +25,6 @@ import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 import org.apache.cassandra.tcm.ClusterMetadataService;
-import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
@@ -77,11 +75,6 @@ public class FunctionFlagsDataStax50UpgradeTest extends DataStaxUpgradeTestBase
             }
             assertFunctions(cluster);
         }
-    }
-
-    private static String record(IUpgradeableInstance node)
-    {
-        return ((IInvokableInstance) node).callOnInstance(() -> Objects.toString(UpgradeSourceRecord.read(), null));
     }
 
     private static void setup(UpgradeableCluster cluster)
