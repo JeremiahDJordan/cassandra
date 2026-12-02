@@ -125,15 +125,18 @@ public class IncompleteLocalLogTest
     @Test
     public void testRefusalByRole()
     {
+        String unsafeBootOnce = "once with -Dcassandra.unsafe_boot_with_clustermetadata=<the dump's file> and remove the property afterwards";
         insertPreInitialize(self);
         IncompleteLocalLog.Contents initiator = IncompleteLocalLog.read();
         assertThat(IncompleteLocalLog.refusal(initiator, true)).contains("started by " + self)
                                                                .contains("nodetool cms describe")
-                                                               .contains("-Dcassandra.unsafe_boot_with_clustermetadata=")
+                                                               .contains(unsafeBootOnce)
                                                                .contains("-Dcassandra.discard_incomplete_cms_initialization=true")
-                                                               .contains("nodetool cms abortinitialization --initiator " + self);
+                                                               .contains("If another node that took part hasn't restarted since, it still waits for this attempt")
+                                                               .contains("nodetool cms abortinitialization --initiator " + self + "` once, on one such node");
         // on first boot the other voters have no JMX until they have started
-        assertThat(IncompleteLocalLog.refusal(initiator, false)).contains("-Dcassandra.discard_incomplete_cms_initialization=true")
+        assertThat(IncompleteLocalLog.refusal(initiator, false)).contains(unsafeBootOnce)
+                                                                .contains("-Dcassandra.discard_incomplete_cms_initialization=true")
                                                                 .contains("restart the other nodes")
                                                                 .doesNotContain("abortinitialization");
 
@@ -147,6 +150,7 @@ public class IncompleteLocalLogTest
         insertInitialize(self);
         assertThat(IncompleteLocalLog.refusal(IncompleteLocalLog.read(), true)).contains("entries after epoch 1 without epoch 1")
                                                                                .contains("keep this node down")
+                                                                               .contains(unsafeBootOnce)
                                                                                .doesNotContain("catches up from the cluster metadata log")
                                                                                .doesNotContain("discard_incomplete_cms_initialization");
 

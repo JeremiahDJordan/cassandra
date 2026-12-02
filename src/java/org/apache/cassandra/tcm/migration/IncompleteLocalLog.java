@@ -220,7 +220,8 @@ public final class IncompleteLocalLog
                 return message.append(otherNode).toString();
             if (!bootedBefore)
                 return message.append(String.format("1. If any other node has finished starting, it has a cluster metadata log: run " +
-                                                     "`nodetool cms dump` on it, then start this node with -D%s=<the dump's file>. " +
+                                                     "`nodetool cms dump` on it, then start this node once with -D%s=<the dump's file> " +
+                                                     "and remove the property afterwards. " +
                                                      "2. Otherwise start this node once with -D%s=true, remove the property afterwards, " +
                                                      "and restart the other nodes.",
                                                      unsafeBoot, discard))
@@ -228,17 +229,19 @@ public final class IncompleteLocalLog
             return message.append(String.format("1. Run `nodetool cms describe` on every other node. If any node is down or doesn't answer, " +
                                                  "start it first: nothing below applies until every node has answered. " +
                                                  "2. If any node has a cluster metadata log (an epoch after 1), the initialization committed: " +
-                                                 "run `nodetool cms dump` on that node, then start this node with -D%s=<the dump's file>. " +
+                                                 "run `nodetool cms dump` on that node, then start this node once with -D%s=<the dump's file> " +
+                                                 "and remove the property afterwards. " +
                                                  "3. If no node has one, the initialization took effect nowhere else: start this node once " +
-                                                 "with -D%s=true, remove the property afterwards, then run " +
-                                                 "`nodetool cms abortinitialization --initiator %s` on one other node and retry " +
-                                                 "`nodetool cms initialize`.",
+                                                 "with -D%s=true and remove the property afterwards. If another node that took part hasn't " +
+                                                 "restarted since, it still waits for this attempt: run `nodetool cms abortinitialization " +
+                                                 "--initiator %s` once, on one such node. Then retry `nodetool cms initialize`.",
                                                  unsafeBoot, discard, self))
                           .toString();
         }
 
         String initiator = String.format("If another node has a cluster metadata log (`nodetool cms describe` shows an epoch after 1), " +
-                                         "%s, run `nodetool cms dump` on that node and start this node with -D%s=<the dump's file>. " +
+                                         "%s, run `nodetool cms dump` on that node and start this node once with -D%s=<the dump's file> " +
+                                         "and remove the property afterwards. " +
                                          "If no node has one, keep this node down with its files intact for recovery with assistance.",
                                          moveAside, unsafeBoot);
         if (contents.initializedMembers == null)
