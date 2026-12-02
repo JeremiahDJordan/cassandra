@@ -19,8 +19,10 @@ package org.apache.cassandra.index.sai.utils;
 
 import java.util.Comparator;
 import java.util.Iterator;
-import java.util.SortedSet;
+import java.util.Map;
+import java.util.NavigableSet;
 import java.util.concurrent.ConcurrentSkipListMap;
+import javax.annotation.Nullable;
 
 import com.google.common.collect.Iterators;
 
@@ -122,9 +124,21 @@ public class PrimaryKeys implements Iterable<MemoryIndex.PkWithFrequency>
         }
     }
 
-    public SortedSet<PrimaryKey> keys()
+    public NavigableSet<PrimaryKey> keys()
     {
         return keys.keySet();
+    }
+
+    public @Nullable PrimaryKey first()
+    {
+        Map.Entry<PrimaryKey, Integer> entry = keys.firstEntry();
+        return entry == null ? null : entry.getKey();
+    }
+
+    public @Nullable PrimaryKey last()
+    {
+        Map.Entry<PrimaryKey, Integer> entry = keys.lastEntry();
+        return entry == null ? null : entry.getKey();
     }
 
     public int size()
