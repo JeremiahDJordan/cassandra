@@ -49,7 +49,6 @@ import org.apache.cassandra.tcm.ClusterMetadataService;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DATASTAX_40_DTEST_JAR_DIR;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DATASTAX_50_DTEST_JAR_DIR;
-import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DATASTAX_50_PATCHED_DTEST_JAR_DIR;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
@@ -63,21 +62,14 @@ import static org.apache.cassandra.distributed.impl.AbstractCluster.SHARED_PREDI
  * with the DataStax 5.0 change "Read every supported SSTable version as Apache Cassandra does".
  * <p>
  * The earlier builds run from the single dtest jar in the directory named by
- * {@code cassandra.test.datastax_50_dtest_jar_dir} (DataStax 5.0),
- * {@code cassandra.test.datastax_50_patched_dtest_jar_dir} (DataStax 5.0 with its patch for the upgrade to this
- * release) or {@code cassandra.test.datastax_40_dtest_jar_dir} (DataStax 4.0); without the property a test is skipped.
+ * {@code cassandra.test.datastax_50_dtest_jar_dir} (DataStax 5.0) or {@code cassandra.test.datastax_40_dtest_jar_dir}
+ * (DataStax 4.0); without the property a test is skipped.
  */
 public abstract class DataStaxUpgradeTestBase extends UpgradeTestBase
 {
     protected static Version dataStax50Version() throws IOException
     {
         return version(TEST_DATASTAX_50_DTEST_JAR_DIR);
-    }
-
-    /** DataStax 5.0 with its patch for the upgrade to this release, for the tests of that patch alone. */
-    protected static Version dataStax50PatchedVersion() throws IOException
-    {
-        return version(TEST_DATASTAX_50_PATCHED_DTEST_JAR_DIR);
     }
 
     protected static Version dataStax40Version() throws IOException
