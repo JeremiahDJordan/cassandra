@@ -443,7 +443,7 @@ public class GossipHelper
                                                       Directory previous,
                                                       @Nullable ClusterMetadata previousMetadata)
     {
-        Directory directory = new Directory().withLastModified(Epoch.UPGRADE_GOSSIP);
+        Directory.NonUpgradedNodesBuilder nodes = new Directory().withLastModified(Epoch.UPGRADE_GOSSIP).nonUpgradedNodesBuilder();
         TokenMap tokenMap = new TokenMap(partitioner).withLastModified(Epoch.UPGRADE_GOSSIP);
 
         GossipRingIdentity identity = ringIdentity(epStates, partitioner, previous, previousMetadata == null ? new TokenMap(partitioner) : previousMetadata.tokenMap);
@@ -461,20 +461,16 @@ public class GossipHelper
             NodeVersion nodeVersion = getVersionFromEndpointState(endpoint, epState, hostId, previous);
             NodeState kept = identity.stateWithoutStatus(endpoint);
             NodeState nodeState = kept != null ? kept : toNodeState(endpoint, epState);
-            directory = directory.withNonUpgradedNode(nodeAddresses,
-                                                      new Location(dc, rack),
-                                                      nodeVersion,
-                                                      nodeState,
-                                                      hostId);
+            NodeId nodeId = nodes.add(nodeAddresses, new Location(dc, rack), nodeVersion, nodeState, hostId);
             if (nodeState == NodeState.JOINED || nodeState == NodeState.LEAVING || nodeState == NodeState.MOVING)
             {
-                NodeId nodeId = directory.peerId(endpoint);
                 tokens.put(nodeId, identity.tokens(endpoint));
                 // withNonUpgradedNode places only joined nodes by datacenter and rack
                 if (nodeState != NodeState.JOINED)
-                    directory = directory.withRackAndDC(nodeId);
+                    nodes.withRackAndDC(nodeId);
             }
         }
+        Directory directory = nodes.build();
         boolean sameTokens = previousMetadata != null
                              && previousMetadata.epoch.is(Epoch.UPGRADE_GOSSIP)
                              && sameTokens(previousMetadata, directory, tokens);
