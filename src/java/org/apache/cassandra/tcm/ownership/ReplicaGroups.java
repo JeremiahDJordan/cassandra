@@ -608,6 +608,8 @@ public class ReplicaGroups
 
     public boolean equivalentTo(ReplicaGroups other)
     {
+        if (this == other)
+            return true;
         if (!ranges.equals(other.ranges))
             return false;
 
