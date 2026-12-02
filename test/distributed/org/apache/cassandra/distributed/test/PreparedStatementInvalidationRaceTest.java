@@ -33,6 +33,7 @@ import net.bytebuddy.implementation.bind.annotation.SuperCall;
 
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QueryHandler;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.SelectStatement;
@@ -48,6 +49,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 
 public class PreparedStatementInvalidationRaceTest extends TestBaseImpl
 {
@@ -88,7 +90,12 @@ public class PreparedStatementInvalidationRaceTest extends TestBaseImpl
                     Collection<QueryHandler.Prepared> serverSidePrepared = QueryProcessor.instance.getPreparedStatements().values();
                     assertEquals(1, serverSidePrepared.size());
                     for (QueryHandler.Prepared ssp : QueryProcessor.instance.getPreparedStatements().values())
-                        assertEquals(tableMetadata.epoch, ((SelectStatement)ssp.statement).table.epoch);
+                    {
+                        TableMetadata table = ((SelectStatement)ssp.statement).table;
+                        assertEquals(tableMetadata.epoch, table.epoch);
+                        // epochs are equal in gossip mode
+                        assertNotNull(table.getColumn(ColumnIdentifier.getInterned("x", false)));
+                    }
                 });
             }
         }
