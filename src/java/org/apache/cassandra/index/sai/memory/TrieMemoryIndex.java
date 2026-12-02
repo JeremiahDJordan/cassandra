@@ -36,6 +36,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableSet;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.concurrent.atomic.LongAdder;
@@ -443,11 +444,11 @@ public class TrieMemoryIndex extends MemoryIndex
     {
         final ByteComparable prefix = expression.lower == null ? ByteComparable.EMPTY : asByteComparable(expression.lower.value.encoded);
         final PrimaryKeys primaryKeys = data.get(prefix);
-        if (primaryKeys == null || primaryKeys.keys().isEmpty())
-        {
+        if (primaryKeys == null)
             return KeyRangeIterator.empty();
-        }
-        return new FilteringKeyRangeIterator(new SortedSetKeyRangeIterator(primaryKeys.keys(), mayHaveStaticKeys(), indexContext.keyFactory()), keyRange);
+
+        SortedSetKeyRangeIterator keys = SortedSetKeyRangeIterator.create(primaryKeys, mayHaveStaticKeys(), indexContext.keyFactory());
+        return keys == null ? KeyRangeIterator.empty() : new FilteringKeyRangeIterator(keys, keyRange);
     }
 
     // Only an index on a static or partition key column of a table with static columns holds static row keys; checked
@@ -703,16 +704,26 @@ public class TrieMemoryIndex extends MemoryIndex
 
             public void add(PrimaryKeys primaryKeys)
             {
-                if (primaryKeys.isEmpty())
+                PrimaryKey first = primaryKeys.first();
+                if (first == null)
                     return;
 
-                int size = primaryKeys.size();
-                SortedSet<PrimaryKey> keys = primaryKeys.keys();
-                if (size == 1)
-                    keySets.add(keys.first());
-                else
-                    keySets.add(new SortedSetKeyRangeIterator(keys, min, max, size, mayHaveStaticKeys, factory));
+                NavigableSet<PrimaryKey> keys = primaryKeys.keys();
+                if (keys.higher(first) == null)
+                {
+                    keySets.add(first);
+                    count++;
+                    return;
+                }
 
+                // the keys may have changed since first(): the item takes its first key from the iterator it continues
+                Iterator<PrimaryKey> iterator = keys.iterator();
+                if (!iterator.hasNext())
+                    return;
+
+                // the size can be 0 while keys are moved
+                long size = Math.max(1, primaryKeys.size());
+                keySets.add(new SortedSetKeyRangeIterator(keys, iterator, iterator.next(), min, max, size, mayHaveStaticKeys, factory));
                 count += size;
             }
 
@@ -735,6 +746,8 @@ public class TrieMemoryIndex extends MemoryIndex
 
     static class SortedSetKeyRangeIterator extends KeyRangeIterator
     {
+        // whether the bounds were read from the set, which can gain keys outside them
+        private final boolean boundedBySet;
         // whether the set can hold keys of static rows, see mayHaveStaticKeys()
         private final boolean mayHaveStaticKeys;
         private final PrimaryKey.Factory keyFactory;
@@ -743,23 +756,54 @@ public class TrieMemoryIndex extends MemoryIndex
         private PrimaryKey lastComputedKey;
         // the lower bound of primaryKeySet, set by the last skip
         private PrimaryKey skippedTo;
+        // whether keys are checked against the minimum: until the iterator returns its first key
+        private boolean checkMinimum;
 
-        SortedSetKeyRangeIterator(SortedSet<PrimaryKey> source, boolean mayHaveStaticKeys, PrimaryKey.Factory keyFactory)
+        /**
+         * Returns an iterator over the keys of the set, bounded by its first and last keys, or null if it is empty.
+         */
+        static @Nullable SortedSetKeyRangeIterator create(PrimaryKeys keys, boolean mayHaveStaticKeys, PrimaryKey.Factory keyFactory)
         {
-            this(source, source.first(), source.last(), source.size(), mayHaveStaticKeys, keyFactory);
+            // a key present across both reads is between them: there is none if they are absent or inverted
+            PrimaryKey min = keys.first();
+            PrimaryKey max = min == null ? null : keys.last();
+            if (max == null || keys.keys().comparator().compare(min, max) > 0)
+                return null;
+
+            // the size can be 0 while keys are moved
+            return new SortedSetKeyRangeIterator(keys.keys(), min, max, Math.max(1, keys.size()), true, mayHaveStaticKeys, keyFactory);
         }
 
         private SortedSetKeyRangeIterator(SortedSet<PrimaryKey> source,
                                           PrimaryKey min,
                                           PrimaryKey max,
                                           long count,
+                                          boolean boundedBySet,
                                           boolean mayHaveStaticKeys,
                                           PrimaryKey.Factory keyFactory)
         {
             super(min, max, count);
             this.primaryKeySet = source;
+            this.boundedBySet = boundedBySet;
             this.mayHaveStaticKeys = mayHaveStaticKeys;
             this.keyFactory = keyFactory;
+        }
+
+        // continues the iterator that read the first key, which the queue of the range search peeks at
+        private SortedSetKeyRangeIterator(SortedSet<PrimaryKey> source,
+                                          Iterator<PrimaryKey> iterator,
+                                          PrimaryKey first,
+                                          PrimaryKey min,
+                                          PrimaryKey max,
+                                          long count,
+                                          boolean mayHaveStaticKeys,
+                                          PrimaryKey.Factory keyFactory)
+        {
+            this(source, min, max, count, false, mayHaveStaticKeys, keyFactory);
+            this.iterator = iterator;
+            this.lastComputedKey = first;
+            this.next = first;
+            this.state = State.READY;
         }
 
         @Override
@@ -767,9 +811,28 @@ public class TrieMemoryIndex extends MemoryIndex
         {
             // Skip can be called multiple times in a row, so defer iterator creation until needed
             if (iterator == null)
+            {
                 iterator = primaryKeySet.iterator();
-            lastComputedKey = iterator.hasNext() ? iterator.next() : endOfData();
-            return lastComputedKey;
+                checkMinimum = boundedBySet;
+            }
+            while (iterator.hasNext())
+            {
+                PrimaryKey key = iterator.next();
+                if (boundedBySet)
+                {
+                    // a key added after the bounds were read can be outside them; the set's order refines compareTo
+                    if (comparator().compare(key, getMaximum()) > 0)
+                        break;
+                    if (checkMinimum && comparator().compare(key, getMinimum()) < 0)
+                        continue;
+                    // later keys of this iterator sort higher
+                    checkMinimum = false;
+                }
+                lastComputedKey = key;
+                return key;
+            }
+            lastComputedKey = null;
+            return endOfData();
         }
 
         @Override
