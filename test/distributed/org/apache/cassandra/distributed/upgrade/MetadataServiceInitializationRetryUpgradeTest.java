@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 
@@ -32,6 +33,7 @@ import org.apache.cassandra.tcm.membership.NodeId;
 
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Initializations of the metadata service of a cluster upgraded from DataStax 5.0 that fail for a node, and their
@@ -68,7 +70,7 @@ public class MetadataServiceInitializationRetryUpgradeTest extends MetadataServi
             for (int n = 1; n <= 3; n++)
             {
                 IUpgradeableInstance node = cluster.get(n);
-                awaitTrue(() -> !isMigrating(node));
+                await().atMost(1, TimeUnit.MINUTES).until(() -> !isMigrating(node));
             }
             createTable(cluster, 3, tables);
             // nothing of the aborted attempt changed how a node knows the others

@@ -48,8 +48,10 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.exceptions.WriteFailureException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.ownership.ReplicaGroups;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.BROADCAST_INTERVAL_MS;
@@ -106,17 +108,37 @@ public abstract class TopologyDriveTestBase extends DataStaxUpgradeTestBase
     }
 
     /** Waits until the node's ring shows the node at the address with the token. */
-    static void awaitToken(IUpgradeableInstance node, String address, String token) throws InterruptedException
+    static void awaitToken(IUpgradeableInstance node, String address, String token)
     {
-        long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
-        while (ClusterUtils.ring(node).stream().noneMatch(n -> n.getAddress().equals(address) && n.getToken().equals(token)) && System.nanoTime() < deadline)
-            Thread.sleep(200);
-        assertThat(ClusterUtils.ring(node)).anyMatch(n -> n.getAddress().equals(address) && n.getToken().equals(token));
+        await().atMost(1, TimeUnit.MINUTES)
+               .untilAsserted(() -> assertThat(ClusterUtils.ring(node)).anyMatch(n -> n.getAddress().equals(address) && n.getToken().equals(token)));
+    }
+
+    // the state of the node at the address in the cluster metadata of the given node of this release
+    static String peerState(IUpgradeableInstance node, String address)
+    {
+        return ((IInvokableInstance) node).callOnInstance(() -> {
+            ClusterMetadata metadata = ClusterMetadata.current();
+            NodeId id = metadata.directory.peerId(InetAddressAndPort.getByNameUnchecked(address));
+            return id == null ? null : metadata.directory.peerState(id).name();
+        });
     }
 
     static String hostId(IUpgradeableInstance node)
     {
         return (String) node.executeInternal("SELECT host_id FROM system.local")[0][0].toString();
+    }
+
+    /** Deletes the directories of the stopped node, its metadata directory included, as for a node that lost its data. */
+    static void wipe(IUpgradeableInstance node)
+    {
+        List<File> directories = new ArrayList<>(ClusterUtils.getDirectories(node));
+        directories.add(ClusterUtils.getMetadataDirectory(node));
+        for (File directory : directories)
+        {
+            if (directory.exists())
+                directory.deleteRecursive();
+        }
     }
 
     /**

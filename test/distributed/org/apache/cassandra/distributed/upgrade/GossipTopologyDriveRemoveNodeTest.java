@@ -28,6 +28,7 @@ import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.net.Verb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Node removals driven by nodes of this release before the metadata service is initialized.
@@ -59,15 +60,9 @@ public class GossipTopologyDriveRemoveNodeTest extends GossipTopologyDriveTestBa
             forced.shutdown().get();
             cluster.filters().verbs(Verb.REPLICATION_DONE_REQ.id).from(2).to(1).drop();
             CompletableFuture<Void> removal = CompletableFuture.runAsync(() -> cluster.get(1).nodetoolResult("removenode", forcedId).asserts().success());
-            long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(2);
-            String status;
-            do
-            {
-                Thread.sleep(500);
-                status = cluster.get(1).nodetoolResult("removenode", "status").getStdout();
-            }
-            while (!status.contains("Waiting for replication confirmation from [/127.0.0.2]") && System.nanoTime() < deadline);
-            assertThat(status).contains("Waiting for replication confirmation from [/127.0.0.2]");
+            await().atMost(2, TimeUnit.MINUTES)
+                   .untilAsserted(() -> assertThat(cluster.get(1).nodetoolResult("removenode", "status").getStdout())
+                                        .contains("Waiting for replication confirmation from [/127.0.0.2]"));
             cluster.get(1).nodetoolResult("removenode", "--force", forcedId).asserts().success();
             removal.get(1, TimeUnit.MINUTES);
             cluster.filters().reset();

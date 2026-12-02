@@ -47,14 +47,12 @@ import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.Versions.Version;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.Startup;
 import org.apache.cassandra.tcm.Transformation;
-import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.migration.CMSInitializationException;
 import org.apache.cassandra.tcm.migration.Election;
 import org.apache.cassandra.tcm.migration.GossipMetadataPublisher;
@@ -147,10 +145,10 @@ public abstract class MetadataServiceInitializationTestBase extends TopologyDriv
                 awaitInitialized(cluster.get(n));
                 // the record of the release it upgrades from goes once the node has the initialization in its log
                 IInvokableInstance node = (IInvokableInstance) cluster.get(n);
-                awaitTrue(() -> node.callOnInstance(() -> UpgradeSourceRecord.read() == null));
+                await().atMost(1, TimeUnit.MINUTES).until(() -> node.callOnInstance(() -> UpgradeSourceRecord.read() == null));
             }
             // every node has the same ring and placements
-            awaitTrue(() -> {
+            await().atMost(1, TimeUnit.MINUTES).until(() -> {
                 Set<String> rings = new HashSet<>();
                 for (int n = 1; n <= 3; n++)
                     rings.add(ring(cluster.get(n)));
@@ -234,7 +232,7 @@ public abstract class MetadataServiceInitializationTestBase extends TopologyDriv
             if (node.isShutdown())
                 continue;
             for (String table : tables)
-                awaitTrue(() -> node.executeInternal("SELECT table_name FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?", KEYSPACE, table).length == 1);
+                await().atMost(1, TimeUnit.MINUTES).until(() -> node.executeInternal("SELECT table_name FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?", KEYSPACE, table).length == 1);
         }
     }
 
@@ -243,24 +241,14 @@ public abstract class MetadataServiceInitializationTestBase extends TopologyDriv
         for (IUpgradeableInstance node : cluster)
         {
             awaitInitialized(node);
-            awaitTrue(() -> ((IInvokableInstance) node).callOnInstance(() -> ClusterMetadata.current().schema.getKeyspaceMetadata(KEYSPACE).getTableOrViewNullable(table) != null));
+            await().atMost(1, TimeUnit.MINUTES).until(() -> ((IInvokableInstance) node).callOnInstance(() -> ClusterMetadata.current().schema.getKeyspaceMetadata(KEYSPACE).getTableOrViewNullable(table) != null));
         }
     }
 
     protected static void awaitInitialized(IUpgradeableInstance node)
     {
-        awaitTrue(() -> ((IInvokableInstance) node).callOnInstance(() -> ClusterMetadata.current().epoch.isAfter(Epoch.FIRST)
+        await().atMost(1, TimeUnit.MINUTES).until(() -> ((IInvokableInstance) node).callOnInstance(() -> ClusterMetadata.current().epoch.isAfter(Epoch.FIRST)
                                                                          && !ClusterMetadataService.instance().isMigrating()));
-    }
-
-    // the state of the node at the address in the given node's cluster metadata
-    protected static String peerState(IUpgradeableInstance node, String address)
-    {
-        return ((IInvokableInstance) node).callOnInstance(() -> {
-            ClusterMetadata metadata = ClusterMetadata.current();
-            NodeId id = metadata.directory.peerId(InetAddressAndPort.getByNameUnchecked(address));
-            return id == null ? null : metadata.directory.peerState(id).name();
-        });
     }
 
     // the epoch, the nodes with their tokens by host id, and the placements by replication, of the node's metadata
@@ -274,11 +262,6 @@ public abstract class MetadataServiceInitializationTestBase extends TopologyDriv
         });
     }
 
-    protected static boolean isCurrent(IUpgradeableInstance node)
-    {
-        return node.getReleaseVersionString().startsWith("6.");
-    }
-
     protected static boolean isMigrating(IUpgradeableInstance node)
     {
         return ((IInvokableInstance) node).callOnInstance(() -> Election.instance.isMigrating());
@@ -288,28 +271,6 @@ public abstract class MetadataServiceInitializationTestBase extends TopologyDriv
     {
         long epoch = ((IInvokableInstance) node).callOnInstance(() -> ClusterMetadata.current().epoch.getEpoch());
         return Epoch.create(epoch);
-    }
-
-    protected static void awaitTrue(Callable<Boolean> condition)
-    {
-        long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
-        try
-        {
-            while (!condition.call())
-            {
-                if (System.nanoTime() > deadline)
-                    throw new AssertionError("Condition not met in a minute");
-                Thread.sleep(100);
-            }
-        }
-        catch (RuntimeException | AssertionError e)
-        {
-            throw e;
-        }
-        catch (Exception e)
-        {
-            throw new RuntimeException(e);
-        }
     }
 
     /**

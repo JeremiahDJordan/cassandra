@@ -16,21 +16,18 @@
 package org.apache.cassandra.distributed.upgrade;
 
 import java.io.File;
-import java.util.Objects;
 
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
-import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.Versions.Version;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_OLDER_PEERS_CHECK;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TCM_SHADOW_ROUND_MAX_ATTEMPTS;
@@ -157,11 +154,6 @@ public class StartupAdmissionDataStaxUpgradeTest extends DataStaxUpgradeTestBase
             cluster.close();
             throw t;
         }
-    }
-
-    static String record(IUpgradeableInstance node)
-    {
-        return ((IInvokableInstance) node).callOnInstance(() -> Objects.toString(UpgradeSourceRecord.read(), null));
     }
 
     private static int commitLogSegments(IUpgradeableInstance node)

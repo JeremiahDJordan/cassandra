@@ -49,7 +49,7 @@ public class StartupAdmissionDataStax40UpgradeTest extends DataStaxUpgradeTestBa
                                  "This start wrote commit log segments in the NONE format; start the node once in the mode this node upgraded from");
 
             restart(cluster, 2, CURRENT_VERSION, "HCD_1");
-            assertThat(StartupAdmissionDataStaxUpgradeTest.record(node)).isEqualTo("HCD_1");
+            assertThat(record(node)).isEqualTo("HCD_1");
 
             // with the record, a start in UPGRADING next to the DataStax 4.0 node keeps the 4.0 node files too
             node.shutdown().get();
