@@ -21,7 +21,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ExecutionException;
 import java.util.stream.Collectors;
 
 import net.bytebuddy.ByteBuddy;
@@ -30,7 +29,6 @@ import net.bytebuddy.implementation.FixedValue;
 import net.bytebuddy.implementation.MethodDelegation;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
 
-import org.assertj.core.api.AbstractThrowableAssert;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.QueryProcessor;
@@ -60,49 +58,47 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.apache.cassandra.distributed.test.FreshNodeAdmissionTest.assertStartupRefused;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
 
 public class GossipModeClusterTest extends TestBaseImpl
 {
+    /**
+     * Nodes in HCD_2 without gossip form a ring in gossip mode, take schema changes and data, and a restarted node
+     * starts from what its peers show.
+     */
     @Test
     public void testWithoutGossip() throws Throwable
     {
         try (Cluster cluster = init(Cluster.build(3).withConfig(c -> c.set("storage_compatibility_mode", "HCD_2")).start()))
         {
-            awaitGossipModeRing(cluster);
+            awaitGossipModeRingAndPlacements(cluster);
             assertSchemaChangeAndData(cluster);
 
-            // a restarted node starts from what its peers show
             cluster.get(2).shutdown().get();
             cluster.get(2).startup();
-            awaitGossipModeRing(cluster);
+            awaitGossipModeRingAndPlacements(cluster);
             assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT k, v FROM %s.tbl WHERE k = 1"), ConsistencyLevel.ALL), row(1, 1));
         }
     }
 
+    /**
+     * A cluster formed through gossip in HCD_2 initializes its metadata service after a rolling restart in NONE.
+     */
     @Test
     public void testFoundedThroughGossipThenInitialized() throws Throwable
     {
         try (Cluster cluster = init(Cluster.build(3).withConfig(c -> c.with(GOSSIP, NETWORK).set("storage_compatibility_mode", "HCD_2")).start()))
         {
             cluster.get(1).logs().watchFor("Admission decided GOSSIP_FOUND");
-            awaitGossipModeRing(cluster);
+            awaitGossipModeRingAndPlacements(cluster);
             assertSchemaChangeAndData(cluster);
             cluster.get(2).nodetoolResult("rebuild").asserts().success();
 
-            for (String mode : new String[]{ "UPGRADING", "NONE" })
-            {
-                for (IInvokableInstance node : cluster)
-                {
-                    node.shutdown().get();
-                    node.config().set("storage_compatibility_mode", mode);
-                    node.startup();
-                    awaitPeersUp(cluster);
-                }
-            }
-            awaitGossipModeRing(cluster);
+            restartInNone(cluster, 1, 2, 3);
+            awaitGossipModeRingAndPlacements(cluster);
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().success();
             for (IInvokableInstance node : cluster)
                 await().atMost(1, MINUTES).until(() -> node.callOnInstance(() -> ClusterMetadata.current().epoch.isAfter(Epoch.FIRST)));
@@ -305,16 +301,7 @@ public class GossipModeClusterTest extends TestBaseImpl
             cluster.setUncaughtExceptionsFilter(t -> t.getMessage() != null && t.getMessage().contains(StartupException.class.getName()));
             IInvokableInstance ignored = cluster.get(3);
             ignored.shutdown().get();
-            for (String mode : new String[]{ "UPGRADING", "NONE" })
-            {
-                for (int node = 1; node <= 2; node++)
-                {
-                    cluster.get(node).shutdown().get();
-                    cluster.get(node).config().set("storage_compatibility_mode", mode);
-                    cluster.get(node).startup();
-                    awaitPeersUp(cluster);
-                }
-            }
+            restartInNone(cluster, 1, 2);
             cluster.get(1).nodetoolResult("cms", "initialize", "--ignore", "127.0.0.3").asserts().success();
 
             assertStartupRefused(ignored, "The cluster metadata service is initialized (seen on",
@@ -364,18 +351,15 @@ public class GossipModeClusterTest extends TestBaseImpl
         }
     }
 
-    private static void assertStartupRefused(IInvokableInstance node, String... messages) throws InterruptedException
+    // a rolling restart of the nodes in NONE, as a cluster created on this release takes before its initialization
+    private static void restartInNone(Cluster cluster, int... nodes) throws Exception
     {
-        AbstractThrowableAssert<?, ?> refusal = assertThatThrownBy(node::startup);
-        for (String message : messages)
-            refusal.hasStackTraceContaining(message);
-        try
+        for (int node : nodes)
         {
-            node.shutdown().get();
-        }
-        catch (ExecutionException e)
-        {
-            // a start refused before it set up the cluster metadata leaves parts of the shutdown nothing to stop
+            cluster.get(node).shutdown().get();
+            cluster.get(node).config().set("storage_compatibility_mode", "NONE");
+            cluster.get(node).startup();
+            awaitPeersUp(cluster);
         }
     }
 
@@ -436,7 +420,7 @@ public class GossipModeClusterTest extends TestBaseImpl
     }
 
     /** Waits until every node runs in gossip mode with a derived ring and placements that hold every node. */
-    static void awaitGossipModeRing(Cluster cluster)
+    static void awaitGossipModeRingAndPlacements(Cluster cluster)
     {
         Set<String> expected = cluster.stream().map(node -> node.config().broadcastAddress().getAddress().getHostAddress()).collect(Collectors.toSet());
         for (IInvokableInstance node : cluster)
