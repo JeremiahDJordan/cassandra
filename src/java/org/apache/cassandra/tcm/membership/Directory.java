@@ -206,11 +206,30 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
                                          NodeState state,
                                          UUID hostId)
     {
+        return withNonUpgradedNode(addresses, location, version, state, hostId, true);
+    }
+
+    private Directory withNonUpgradedNode(NodeAddresses addresses,
+                                          Location location,
+                                          NodeVersion version,
+                                          NodeState state,
+                                          UUID hostId,
+                                          boolean computeVersions)
+    {
         NodeId id = new NodeId(nextId);
-        Directory updated = with(addresses, id, hostId, location, version).withNodeState(id, state);
+        Directory updated = with(addresses, id, hostId, location, version, computeVersions).withNodeState(id, state, computeVersions);
         if (state == NodeState.JOINED)
             updated = updated.withRackAndDC(id);
         return updated;
+    }
+
+    /**
+     * Adds nodes as {@link #withNonUpgradedNode} does, computing the versions of the cluster once, when it builds the
+     * directory, rather than for every node.
+     */
+    public NonUpgradedNodesBuilder nonUpgradedNodesBuilder()
+    {
+        return new NonUpgradedNodesBuilder(this);
     }
 
     @VisibleForTesting
@@ -235,6 +254,11 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
 
     private Directory with(NodeAddresses nodeAddresses, NodeId id, UUID hostId, Location location, NodeVersion nodeVersion)
     {
+        return with(nodeAddresses, id, hostId, location, nodeVersion, true);
+    }
+
+    private Directory with(NodeAddresses nodeAddresses, NodeId id, UUID hostId, Location location, NodeVersion nodeVersion, boolean computeVersions)
+    {
         if (peers.containsKey(id))
             return this;
         if (peers.containsValue(nodeAddresses.broadcastAddress))
@@ -242,22 +266,32 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
         if (locations.containsKey(id))
             return this;
 
+        BTreeMap<NodeId, NodeState> newStates = states.withForce(id, NodeState.REGISTERED);
+        BTreeMap<NodeId, NodeVersion> newVersions = versions.withForce(id, nodeVersion);
         return new Directory(nextId + 1,
                              lastModified,
                              peers.without(id).with(id, nodeAddresses.broadcastAddress),
                              removedNodes,
                              locations.withForce(id, location),
-                             states.withForce(id, NodeState.REGISTERED),
-                             versions.withForce(id, nodeVersion),
+                             newStates,
+                             newVersions,
                              hostIds.withForce(id, hostId),
                              addresses.withForce(id, nodeAddresses),
                              endpointsByDC,
-                             racksByDC);
+                             racksByDC,
+                             clusterVersions(newStates, newVersions, computeVersions));
     }
 
     public Directory withNodeState(NodeId id, NodeState state)
     {
-        return new Directory(nextId, lastModified, peers, removedNodes, locations, states.withForce(id, state), versions, hostIds, addresses, endpointsByDC, racksByDC);
+        return withNodeState(id, state, true);
+    }
+
+    private Directory withNodeState(NodeId id, NodeState state, boolean computeVersions)
+    {
+        BTreeMap<NodeId, NodeState> newStates = states.withForce(id, state);
+        return new Directory(nextId, lastModified, peers, removedNodes, locations, newStates, versions, hostIds, addresses, endpointsByDC, racksByDC,
+                             clusterVersions(newStates, versions, computeVersions));
     }
 
     public Directory withNodeVersion(NodeId id, NodeVersion version)
@@ -840,6 +874,12 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
                equivalentTo(directory);
     }
 
+    // the versions of the cluster with these states and versions, or this directory's until they are computed
+    private ClusterVersions clusterVersions(BTreeMap<NodeId, NodeState> states, BTreeMap<NodeId, NodeVersion> versions, boolean compute)
+    {
+        return compute ? clusterVersions(states, versions) : new ClusterVersions(clusterMinVersion, clusterMaxVersion, commonSerializationVersion);
+    }
+
     private static ClusterVersions clusterVersions(BTreeMap<NodeId, NodeState> states, BTreeMap<NodeId, NodeVersion> versions)
     {
         NodeVersion minVersion = null;
@@ -1014,6 +1054,36 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
         public int compareTo(RemovedNode o)
         {
             return id.compareTo(o.id);
+        }
+    }
+
+    public static final class NonUpgradedNodesBuilder
+    {
+        private Directory directory;
+
+        private NonUpgradedNodesBuilder(Directory directory)
+        {
+            this.directory = directory;
+        }
+
+        /**
+         * @return the id of the node at the broadcast address
+         */
+        public NodeId add(NodeAddresses addresses, Location location, NodeVersion version, NodeState state, UUID hostId)
+        {
+            directory = directory.withNonUpgradedNode(addresses, location, version, state, hostId, false);
+            return directory.peerId(addresses.broadcastAddress);
+        }
+
+        public void withRackAndDC(NodeId id)
+        {
+            directory = directory.withRackAndDC(id);
+        }
+
+        public Directory build()
+        {
+            Directory d = directory;
+            return new Directory(d.nextId, d.lastModified, d.peers, d.removedNodes, d.locations, d.states, d.versions, d.hostIds, d.addresses, d.endpointsByDC, d.racksByDC);
         }
     }
 

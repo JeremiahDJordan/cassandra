@@ -47,6 +47,7 @@ import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.membership.NodeVersion;
@@ -424,6 +425,32 @@ public class GossipHelperTest
         assertEquals(Version.OLD, GossipHelper.getNodeVersion(epstate.getReleaseVersion(), epstate).serializationVersion());
         epstate.addApplicationState(NET_VERSION, vvf.networkVersion(MessagingService.VERSION_DS_30));
         assertEquals(NodeVersion.CURRENT, GossipHelper.getNodeVersion(epstate.getReleaseVersion(), epstate));
+    }
+
+    @Test
+    public void clusterVersionsTest() throws UnknownHostException
+    {
+        Object[][] versions = { { "6.0.0.0", MessagingService.VERSION_DS_30 },
+                                { "5.0.10.1", MessagingService.VERSION_DS_21 },
+                                { "6.0.0", MessagingService.VERSION_60 } };
+        Map<InetAddressAndPort, EndpointState> epstates = new HashMap<>();
+        for (int i = 0; i < versions.length; i++)
+        {
+            InetAddressAndPort endpoint = getByName("127.0.0." + (i + 2));
+            EndpointState epstate = epstate(endpoint, endpoint, t(i * 1000L), UUID.randomUUID(), "dc1");
+            epstate.addApplicationState(RELEASE_VERSION, vvf.releaseVersion((String) versions[i][0]));
+            epstate.addApplicationState(NET_VERSION, vvf.networkVersion((Integer) versions[i][1]));
+            epstates.put(endpoint, epstate);
+        }
+        Directory directory = fromEndpointStates(epstates, Murmur3Partitioner.instance, new DistributedSchema(Keyspaces.NONE.with(KSM))).directory;
+
+        Directory expected = new Directory();
+        for (NodeId id : directory.peerIds())
+            expected = expected.withNonUpgradedNode(directory.getNodeAddresses(id), directory.location(id), directory.version(id), directory.peerState(id), directory.hostId(id));
+        assertEquals(new CassandraVersion("5.0.10.1"), directory.clusterMinVersion.cassandraVersion);
+        assertEquals(expected.clusterMinVersion, directory.clusterMinVersion);
+        assertEquals(expected.clusterMaxVersion, directory.clusterMaxVersion);
+        assertEquals(expected.commonSerializationVersion, directory.commonSerializationVersion);
     }
 
     @Test
