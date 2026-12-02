@@ -287,8 +287,8 @@ public class TableMetadataRef
 
     private TableMetadata getWithCaching()
     {
-        // the distributed keyspaces change with every schema change, also before the first epoch, where the schema
-        // version stays the same
+        // the distributed keyspaces change with every schema change, also before the first epoch, where the
+        // epoch stays the same
         Keyspaces distributed = schema.distributedKeyspaces();
 
         TableMetadataCache cache = cachedTableMetadata;
