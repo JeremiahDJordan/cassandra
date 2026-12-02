@@ -16,7 +16,6 @@
 
 package org.apache.cassandra.distributed.test.sai;
 
-import org.assertj.core.api.Assertions;
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
@@ -36,8 +35,8 @@ public class ANNOptionsDistributedTest extends TestBaseImpl
     private static final int RF = 2;
 
     /**
-     * ANN options are accepted with every node on the current version.
-     * {@code QueryOptionsPeerGateTest} checks their refusal for nodes on earlier versions.
+     * ANN options are accepted with every node on the current version. {@code QueryOptionsPeerGateTest} checks their
+     * refusal for nodes on earlier versions.
      */
     @Test
     public void testANNOptionsWithCurrentVersion() throws Throwable
@@ -46,35 +45,19 @@ public class ANNOptionsDistributedTest extends TestBaseImpl
                                            .withConfig(config -> config.with(GOSSIP).with(NETWORK))
                                            .start(), RF))
         {
-            // null indicates that the query should succeed
-            testSelectWithAnnOptions(cluster, null);
-        }
-    }
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, n int, v vector<float, 2>)"));
+            cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX ON %s.t(v) USING 'StorageAttachedIndex'"));
+            // Wait for index to be queryable on all nodes since test queries from all coordinators
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
 
-    private static void testSelectWithAnnOptions(Cluster cluster, String expectedErrorMessage)
-    {
-        cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, n int, v vector<float, 2>)"));
-        cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX ON %s.t(v) USING 'StorageAttachedIndex'"));
-        // Wait for index to be queryable on all nodes since test queries from all coordinators
-        SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
+            String selectRerankk = withKeyspace("SELECT * FROM %s.t ORDER BY v ANN OF [1, 1] LIMIT 10 WITH ann_options = {'rerank_k': 10}");
+            String selectUsePruning = withKeyspace("SELECT * FROM %s.t ORDER BY v ANN OF [1, 1] LIMIT 10 WITH ann_options = {'use_pruning': false}");
 
-        String selectRerankk = withKeyspace("SELECT * FROM %s.t ORDER BY v ANN OF [1, 1] LIMIT 10 WITH ann_options = {'rerank_k': 10}");
-        String selectUsePruning = withKeyspace("SELECT * FROM %s.t ORDER BY v ANN OF [1, 1] LIMIT 10 WITH ann_options = {'use_pruning': false}");
-
-        for (int i = 1; i <= cluster.size(); i++)
-        {
-            ICoordinator coordinator = cluster.coordinator(i);
-            if (expectedErrorMessage == null)
+            for (int i = 1; i <= cluster.size(); i++)
             {
+                ICoordinator coordinator = cluster.coordinator(i);
                 coordinator.execute(selectRerankk, ConsistencyLevel.ONE);
                 coordinator.execute(selectUsePruning, ConsistencyLevel.ONE);
-            }
-            else
-            {
-                Assertions.assertThatThrownBy(() -> coordinator.execute(selectRerankk, ConsistencyLevel.ONE))
-                          .hasMessageContaining(expectedErrorMessage);
-                Assertions.assertThatThrownBy(() -> coordinator.execute(selectUsePruning, ConsistencyLevel.ONE))
-                          .hasMessageContaining(expectedErrorMessage);
             }
         }
     }
