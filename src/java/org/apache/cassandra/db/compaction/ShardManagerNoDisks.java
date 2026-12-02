@@ -112,8 +112,16 @@ public class ShardManagerNoDisks implements ShardManager
             rangeStep = localSpaceCoverage() / count;
             currentStart = localRanges.getRanges().get(0).left();
             currentRange = 0;
-            nextShardIndex = 1;
-            if (nextShardIndex == count)
+            nextShardIndex = 0;
+            // In local ranges with fewer tokens than shards, the first shards can end at the start token; skip them.
+            do
+                setNextShardEnd();
+            while (currentEnd != null && currentEnd.compareTo(currentStart) <= 0);
+        }
+
+        private void setNextShardEnd()
+        {
+            if (++nextShardIndex == count)
                 currentEnd = null;
             else
                 currentEnd = getEndToken(rangeStep * nextShardIndex);
@@ -166,10 +174,7 @@ public class ShardManagerNoDisks implements ShardManager
             do
             {
                 currentStart = currentEnd;
-                if (++nextShardIndex == count)
-                    currentEnd = null;
-                else
-                    currentEnd = getEndToken(rangeStep * nextShardIndex);
+                setNextShardEnd();
             }
             while (!(currentEnd == null || nextToken.compareTo(currentEnd) <= 0));
             return true;
