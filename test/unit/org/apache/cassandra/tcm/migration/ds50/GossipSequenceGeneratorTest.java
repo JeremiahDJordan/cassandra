@@ -38,6 +38,7 @@ import javax.annotation.Nullable;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 
+import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -117,14 +118,22 @@ public class GossipSequenceGeneratorTest
     private static IPartitioner partitioner;
     private static int gainedReplicasCompared;
     private static InetAddressAndPort self;
+    private static boolean transientReplicationEnabled;
 
     @BeforeClass
     public static void beforeClass()
     {
         ServerTestUtils.prepareServerNoRegister();
+        transientReplicationEnabled = DatabaseDescriptor.isTransientReplicationEnabled();
         DatabaseDescriptor.setTransientReplicationEnabledUnsafe(true);
         partitioner = Murmur3Partitioner.instance;
         self = FBUtilities.getBroadcastAddressAndPort();
+    }
+
+    @AfterClass
+    public static void afterClass()
+    {
+        DatabaseDescriptor.setTransientReplicationEnabledUnsafe(transientReplicationEnabled);
     }
 
     /**
