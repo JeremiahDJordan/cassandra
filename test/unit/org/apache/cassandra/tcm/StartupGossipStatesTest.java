@@ -28,8 +28,10 @@ import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.HeartBeatState;
 import org.apache.cassandra.gms.VersionedValue;
@@ -41,6 +43,7 @@ import org.apache.cassandra.tcm.compatibility.GossipHelper;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIPER_SKIP_WAITING_TO_SETTLE;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
@@ -165,11 +168,17 @@ public class StartupGossipStatesTest
         ClusterMetadata initial = GossipHelper.fromEndpointStates(states, Murmur3Partitioner.instance, new DistributedSchema(Keyspaces.NONE));
         assertNull(initial.directory.peerId(replaced));
 
-        Startup.populateGossip(initial, states, oldAddress);
+        try (WithProperties properties = new WithProperties().set(GOSSIPER_SKIP_WAITING_TO_SETTLE, -1))
+        {
+            Startup.populateGossip(initial, states, oldAddress);
+        }
         assertNull(Gossiper.instance.endpointStateMap.get(replaced));
         assertTrue(Gossiper.instance.isQuarantined(replaced));
         assertTrue(Gossiper.instance.isQuarantined(oldAddress));
         assertTrue(Gossiper.instance.endpointStateMap.containsKey(leaving));
+        // the installed peer is marked down until gossip hears from it; the failure detector has no sample for the others
+        assertFalse(Gossiper.instance.isAlive(leaving));
+        assertFalse(FailureDetector.instance.toString().contains(replaced.toString()));
     }
 
     @Test

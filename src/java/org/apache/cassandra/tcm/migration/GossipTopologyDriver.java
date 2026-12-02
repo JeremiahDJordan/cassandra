@@ -1003,7 +1003,7 @@ public final class GossipTopologyDriver
 
     /**
      * Waits, at most as long as gossip takes to settle, for gossip to mark up the joined peers that the start marked
-     * down ({@link Gossiper#convictJoinedPeers}), so that the schema agreement and the checks of the join count them.
+     * down ({@link Gossiper#convictPeers}), so that the schema agreement and the checks of the join count them.
      */
     private static void awaitJoinedPeersMarkedUp()
     {
