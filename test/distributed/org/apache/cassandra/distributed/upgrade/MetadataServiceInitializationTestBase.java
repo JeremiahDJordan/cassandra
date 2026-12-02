@@ -38,6 +38,9 @@ import net.bytebuddy.implementation.bind.annotation.SuperCall;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
@@ -47,6 +50,8 @@ import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.Versions.Version;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.exceptions.CasWriteTimeoutException;
+import org.apache.cassandra.schema.DistributedMetadataLogKeyspace;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
@@ -67,6 +72,7 @@ import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
 import static org.apache.cassandra.config.CassandraRelevantProperties.MIGRATION_DELAY;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SCHEMA_PULL_INTERVAL_MS;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
+import static org.apache.cassandra.schema.SchemaConstants.METADATA_KEYSPACE_NAME;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
@@ -276,7 +282,8 @@ public abstract class MetadataServiceInitializationTestBase extends TopologyDriv
     /**
      * Holds a node of this release at a point of the initialization until released: "publish", a schema change between
      * its preview and its write; "finish", the initiator once every node is prepared; "checked", the initiator after its
-     * first checks. "fail-initialize" fails the commit of the second entry, once.
+     * first checks. "fail-initialize" fails the commit of the second entry, once. "timeout-preinitialize" times out the
+     * first insert of the first entry after it is applied, once.
      */
     @Shared
     public static class Faults
@@ -379,6 +386,11 @@ public abstract class MetadataServiceInitializationTestBase extends TopologyDriv
                            .intercept(MethodDelegation.to(FinishInterceptor.class))
                            .make()
                            .load(cl, ClassLoadingStrategy.Default.INJECTION);
+            new ByteBuddy().rebase(QueryProcessor.class)
+                           .method(named("execute").and(takesArguments(3)))
+                           .intercept(MethodDelegation.to(ExecuteInterceptor.class))
+                           .make()
+                           .load(cl, ClassLoadingStrategy.Default.INJECTION);
         }
     }
 
@@ -415,6 +427,20 @@ public abstract class MetadataServiceInitializationTestBase extends TopologyDriv
         {
             zuper.call();
             Faults.holdIfAt("checked", FBUtilities.getBroadcastAddressAndPort().getAddress().getHostAddress());
+        }
+    }
+
+    public static class ExecuteInterceptor
+    {
+        @SuppressWarnings("unused")
+        public static UntypedResultSet execute(@Argument(0) String query, @SuperCall Callable<UntypedResultSet> zuper) throws Exception
+        {
+            UntypedResultSet result = zuper.call();
+            // the first entry is the first insert into the log
+            if (query.startsWith("INSERT INTO " + METADATA_KEYSPACE_NAME + '.' + DistributedMetadataLogKeyspace.TABLE_NAME)
+                && Faults.take("timeout-preinitialize", FBUtilities.getBroadcastAddressAndPort().getAddress().getHostAddress()))
+                throw new CasWriteTimeoutException(WriteType.CAS, org.apache.cassandra.db.ConsistencyLevel.QUORUM, 0, 1, 0);
+            return result;
         }
     }
 

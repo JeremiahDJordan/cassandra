@@ -39,6 +39,7 @@ import org.apache.cassandra.service.accord.topology.FastPathStrategy;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MetadataSnapshots;
+import org.apache.cassandra.tcm.Retry;
 import org.apache.cassandra.tcm.Transformation;
 import org.apache.cassandra.tcm.log.Entry;
 import org.apache.cassandra.tcm.log.LogReader;
@@ -81,40 +82,48 @@ public final class DistributedMetadataLogKeyspace
                                                           "compaction_window_size","1")))
         .build();
 
-    public static boolean insertPreInitialize(PreInitialize preInit) throws IOException
+    public static boolean insertPreInitialize(PreInitialize preInit, Retry retryPolicy) throws IOException
     {
-        try
+        while (true)
         {
-            String init = String.format("INSERT INTO %s.%s (epoch, transformation, kind, entry_id) " +
-                                        "VALUES(?, ?, ?, ?) " +
-                                        "IF NOT EXISTS", METADATA_KEYSPACE_NAME, TABLE_NAME);
-            UntypedResultSet result = QueryProcessor.execute(init, ConsistencyLevel.QUORUM,
-                                                             FIRST.getEpoch(),
-                                                             Transformation.Kind.PRE_INITIALIZE_CMS.toVersionedBytes(preInit),
-                                                             Transformation.Kind.PRE_INITIALIZE_CMS.id,
-                                                             Entry.Id.NONE.entryId);
+            try
+            {
+                String init = String.format("INSERT INTO %s.%s (epoch, transformation, kind, entry_id) " +
+                                            "VALUES(?, ?, ?, ?) " +
+                                            "IF NOT EXISTS", METADATA_KEYSPACE_NAME, TABLE_NAME);
+                UntypedResultSet result = QueryProcessor.execute(init, ConsistencyLevel.QUORUM,
+                                                                 FIRST.getEpoch(),
+                                                                 Transformation.Kind.PRE_INITIALIZE_CMS.toVersionedBytes(preInit),
+                                                                 Transformation.Kind.PRE_INITIALIZE_CMS.id,
+                                                                 Entry.Id.NONE.entryId);
 
-            UntypedResultSet.Row row = result.one();
-            if (row.getBoolean("[applied]"))
-                return true;
+                UntypedResultSet.Row row = result.one();
+                if (row.getBoolean("[applied]"))
+                    return true;
 
-            if (row.getLong("epoch") == FIRST.getEpoch() &&
-                row.getLong("entry_id") == Entry.Id.NONE.entryId &&
-                Transformation.Kind.PRE_INITIALIZE_CMS.id == row.getInt("kind"))
-                return true;
+                if (row.getLong("epoch") == FIRST.getEpoch() &&
+                    row.getLong("entry_id") == Entry.Id.NONE.entryId &&
+                    Transformation.Kind.PRE_INITIALIZE_CMS.id == row.getInt("kind"))
+                    return true;
 
-            throw new IllegalStateException("Could not initialize log.");
-        }
-        catch (CasWriteTimeoutException t)
-        {
-            logger.warn("Timed out while trying to CAS", t);
-            return false;
-        }
-        catch (Throwable t)
-        {
-            JVMStabilityInspector.inspectThrowable(t);
-            logger.error("Caught an exception while trying to CAS", t);
-            return false;
+                throw new IllegalStateException("Could not initialize log.");
+            }
+            catch (CasWriteTimeoutException t)
+            {
+                // the insert may have been applied, which the next attempt finds as the existing entry
+                logger.warn("Timed out inserting the pre-initialize entry into the distributed metadata log", t);
+                if (!retryPolicy.maybeSleep() || retryPolicy.hasExpired())
+                {
+                    logger.warn("Gave up inserting the pre-initialize entry into the distributed metadata log");
+                    return false;
+                }
+            }
+            catch (Throwable t)
+            {
+                JVMStabilityInspector.inspectThrowable(t);
+                logger.error("Caught an exception while trying to CAS", t);
+                return false;
+            }
         }
     }
 

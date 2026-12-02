@@ -29,10 +29,12 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.metrics.TCMMetrics;
 import org.apache.cassandra.schema.DistributedMetadataLogKeyspace;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.MetadataSnapshots;
+import org.apache.cassandra.tcm.Retry;
 import org.apache.cassandra.tcm.transformations.CustomTransformation;
 import org.apache.cassandra.tcm.transformations.TriggerSnapshot;
 import org.apache.cassandra.tcm.transformations.cms.PreInitialize;
@@ -82,7 +84,7 @@ public class DistributedLogStateTest extends LogStateTestBase
             {
 
                 if (currentEpoch == Epoch.FIRST)
-                    DistributedMetadataLogKeyspace.insertPreInitialize(PreInitialize.blank());
+                    DistributedMetadataLogKeyspace.insertPreInitialize(PreInitialize.blank(), Retry.withNoTimeLimit(TCMMetrics.instance.commitRetries));
 
                 nextEpoch = currentEpoch.nextEpoch();
                 boolean applied = DistributedMetadataLogKeyspace.tryCommit(new Entry.Id(currentEpoch.getEpoch()),
