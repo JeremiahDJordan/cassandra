@@ -221,6 +221,29 @@ public class ShardManagerTest
         assertThat(coveringRange.contains(minimumToken)).isTrue();
     }
 
+    @Test
+    public void testSplitSSTablesInShardsInputBeforeFirstShard()
+    {
+        CompactionRealm realm = Mockito.mock(CompactionRealm.class);
+        when(realm.getPartitioner()).thenReturn(partitioner);
+        SortedLocalRanges sortedRanges = SortedLocalRanges.forTesting(realm, ImmutableList.of(new Splitter.WeightedRange(1.0, range(0.5, 0.9))));
+        ShardManager shardManager = new ShardManagerNoDisks(sortedRanges);
+        CompactionSSTable table = mockedTable(0.1, 0.95, Double.NaN);
+
+        List<Range<Token>> ranges = shardManager.splitSSTablesInShards(ImmutableList.of(table), 4, (sstables, range) -> range);
+        assertEquals(4, ranges.size());
+        assertEquals(minimumToken, ranges.get(0).left);
+
+        List<Range<Token>> capped = shardManager.splitSSTablesInShardsLimited(ImmutableList.of(table), null, 4, 4, 2, (sstables, range) -> range);
+        assertEquals(2, capped.size());
+        assertEquals(minimumToken, capped.get(0).left);
+        // the tasks group the shards by their spans, not by the widened first range
+        assertEquals(ranges.get(2).right, capped.get(0).right);
+
+        ranges = shardManager.splitSSTablesInShards(ImmutableList.of(table), range(0.6, 0.8), 4, (sstables, range) -> range);
+        assertFalse(ranges.get(0).left.isMinimum());
+    }
+
     Token tokenAt(double pos)
     {
         return partitioner.split(minimumToken, minimumToken, pos);
