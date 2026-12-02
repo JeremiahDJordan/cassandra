@@ -978,6 +978,8 @@ public final class GossipTopologyDriver
         };
         if (didBootstrap || replaced != null)
         {
+            if (replaced != null)
+                GossipRingListener.logCompletedReplacement(FBUtilities.getBroadcastAddressAndPort(), replaced, tokens);
             announceNormal.run();
             publishAnnouncement();
         }

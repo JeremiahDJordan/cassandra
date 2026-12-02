@@ -31,6 +31,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
 
@@ -40,6 +41,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -85,6 +87,10 @@ import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
 import org.apache.cassandra.transport.Event;
 import org.apache.cassandra.transport.Server;
 import org.apache.cassandra.utils.FBUtilities;
+
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -638,6 +644,37 @@ public class GossipRingListenerTest
         assertNull(ClusterMetadata.current().directory.peerId(peer2));
         assertEquals(Collections.singletonList(t(200)), ClusterMetadata.current().tokenMap.tokens(ClusterMetadata.current().directory.peerId(joiner)));
         assertEquals(ImmutableSet.of(joiner, peer3), ReplicaLayout.forTokenWriteLiveAndDown(ClusterMetadata.current(), KEYSPACE, t(150)).all().endpoints());
+    }
+
+    @Test
+    public void testReplacementLoggedWithItsTokens()
+    {
+        Logger logger = (Logger) LoggerFactory.getLogger(GossipRingListener.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try
+        {
+            Gossiper.instance.getEndpointStateForEndpoint(peer2).markDead();
+            put(joiner, withStatus(normal(1000, new UUID(0, 5), 200), vvf.bootReplacingWithPort(peer2)));
+            change(joiner, ApplicationState.STATUS_WITH_PORT);
+            // a derivation publishes the replacement as normal, removing the replaced node, before the listener sees its status
+            put(joiner, withStatus(Gossiper.instance.getEndpointStateForEndpoint(joiner), vvf.normal(Collections.singleton(t(200)))));
+            GossipMetadataPublisher.instance.runBlocking(p -> p.publish(null, () -> {}));
+            assertNull(ClusterMetadata.current().directory.peerId(peer2));
+            change(joiner, ApplicationState.STATUS_WITH_PORT);
+            assertEquals(Arrays.asList("Node " + joiner + " is replacing " + peer2 + ", tokens [200]",
+                                       "Node " + joiner + " will complete replacement of " + peer2 + " for tokens [200]",
+                                       "Token 200 changing ownership from " + peer2 + " to " + joiner),
+                         appender.list.stream()
+                                      .map(ILoggingEvent::getFormattedMessage)
+                                      .filter(m -> m.contains(" is replacing ") || m.contains("will complete replacement") || m.contains("changing ownership"))
+                                      .collect(Collectors.toList()));
+        }
+        finally
+        {
+            logger.detachAppender(appender);
+        }
     }
 
     @Test
