@@ -15,7 +15,10 @@
  */
 package org.apache.cassandra.tcm.migration;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -23,7 +26,13 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+
+import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableSet;
 
@@ -70,8 +79,11 @@ import org.apache.cassandra.tcm.MetadataSnapshots;
 import org.apache.cassandra.tcm.compatibility.GossipHelper;
 import org.apache.cassandra.tcm.listeners.ClientNotificationListener;
 import org.apache.cassandra.tcm.log.LocalLog;
+import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
+import org.apache.cassandra.transport.Event;
+import org.apache.cassandra.transport.Server;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.assertEquals;
@@ -103,7 +115,10 @@ public class GossipRingListenerTest
             events.add("LEAVE " + endpoint);
         }
 
-        public void onUp(InetAddressAndPort endpoint) {}
+        public void onUp(InetAddressAndPort endpoint)
+        {
+            events.add("UP " + endpoint);
+        }
 
         public void onDown(InetAddressAndPort endpoint) {}
 
@@ -179,6 +194,401 @@ public class GossipRingListenerTest
         assertTrue(ReplicaLayout.forTokenWriteLiveAndDown(ClusterMetadata.current(), KEYSPACE, t(150)).pending().isEmpty());
         assertEquals(Collections.singletonList("JOIN " + joiner), events);
         assertFalse(Gossiper.instance.isGossipOnlyMember(joiner));
+    }
+
+    @Test
+    public void testJoinWithRpcReady()
+    {
+        put(joiner, withStatus(normal(1000, new UUID(0, 5), 150), vvf.bootstrapping(Collections.singleton(t(150)))));
+        change(joiner, ApplicationState.STATUS_WITH_PORT);
+        // the joiner's status and readiness arrive in one gossip update, before the derivation that adds it
+        EndpointState ready = withStatus(Gossiper.instance.getEndpointStateForEndpoint(joiner), vvf.normal(Collections.singleton(t(150))));
+        ready.addApplicationState(ApplicationState.RPC_READY, vvf.rpcReady(true));
+        put(joiner, ready);
+        Gossiper.runInGossipStageBlocking(() -> StorageService.instance.onChange(joiner, ApplicationState.RPC_READY, ready.getApplicationState(ApplicationState.RPC_READY)));
+        change(joiner, ApplicationState.STATUS_WITH_PORT);
+        assertEquals(NodeState.JOINED, ClusterMetadata.current().directory.peerState(joiner));
+        assertEquals(Arrays.asList("JOIN " + joiner, "UP " + joiner), events);
+    }
+
+    @Test
+    public void testJoinWithConcurrentRpcReadyTopologyFirst() throws Exception
+    {
+        assertEquals(Arrays.asList("NEW_NODE", "UP"), joinWithConcurrentRpcReady(true, false));
+    }
+
+    @Test
+    public void testJoinWithConcurrentRpcReadyStatusFirst() throws Exception
+    {
+        assertEquals(Arrays.asList("UP", "NEW_NODE"), joinWithConcurrentRpcReady(false, false));
+    }
+
+    @Test
+    public void testMetadataServiceJoinWithConcurrentRpcReadyTopologyFirst() throws Exception
+    {
+        assertEquals(Arrays.asList("NEW_NODE", "UP"), joinWithConcurrentRpcReady(true, true));
+    }
+
+    @Test
+    public void testMetadataServiceJoinWithConcurrentRpcReadyStatusFirst() throws Exception
+    {
+        assertEquals(Arrays.asList("UP", "NEW_NODE"), joinWithConcurrentRpcReady(false, true));
+    }
+
+    /**
+     * Notifies the clients of the joiner's join while gossip handles its readiness: both read the native transport's
+     * record of the joiner before either updates it, then they update it in the given order. The join is published by
+     * the gossip-mode publisher, or by the metadata service's listener.
+     *
+     * @return the events sent to the clients
+     */
+    private List<String> joinWithConcurrentRpcReady(boolean topologyFirst, boolean metadataService) throws Exception
+    {
+        EndpointState ready = normal(1000, new UUID(0, 5), 150);
+        ready.addApplicationState(ApplicationState.RPC_READY, vvf.rpcReady(true));
+        put(joiner, ready);
+        Runnable publication = metadataService ? metadataServiceJoin() : () -> GossipMetadataPublisher.instance.runBlocking(p -> p.publish(null, () -> {}));
+
+        InterleavedEvents records = new InterleavedEvents(topologyFirst);
+        RecordingNotifier notifier = new RecordingNotifier(records);
+        StorageService.instance.register(notifier);
+        try
+        {
+            FutureTask<Void> rpcReady = start(() -> {
+                await(records.publisherArrived);
+                Gossiper.runInGossipStageBlocking(() -> {
+                    records.gossipThread = Thread.currentThread();
+                    StorageService.instance.onChange(joiner, ApplicationState.RPC_READY, ready.getApplicationState(ApplicationState.RPC_READY));
+                });
+            });
+            publication.run();
+            rpcReady.get(1, TimeUnit.MINUTES);
+            return notifier.sent;
+        }
+        finally
+        {
+            StorageService.instance.unregister(notifier);
+        }
+    }
+
+    @Test
+    public void testMetadataServiceJoinWhileReadinessArrives() throws Exception
+    {
+        // the joiner becomes ready after the join's notification found it not ready, before that notification goes on
+        CountDownLatch checked = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        AtomicReference<Thread> publisher = new AtomicReference<>();
+        EndpointState state = new EndpointState(normal(1000, new UUID(0, 5), 150))
+        {
+            @Override
+            public boolean isRpcReady()
+            {
+                boolean ready = super.isRpcReady();
+                if (Thread.currentThread() == publisher.get() && !ready)
+                {
+                    checked.countDown();
+                    await(resume);
+                }
+                return ready;
+            }
+        };
+        put(joiner, state);
+        Runnable join = metadataServiceJoin();
+        RecordingNotifier notifier = new RecordingNotifier(null);
+        StorageService.instance.register(notifier);
+        try
+        {
+            FutureTask<Void> notification = start(() -> {
+                publisher.set(Thread.currentThread());
+                join.run();
+            });
+            await(checked);
+            AtomicReference<Thread> gossip = new AtomicReference<>();
+            FutureTask<Void> rpcReady = start(() -> Gossiper.runInGossipStageBlocking(() -> {
+                gossip.set(Thread.currentThread());
+                state.addApplicationState(ApplicationState.RPC_READY, vvf.rpcReady(true));
+                StorageService.instance.onChange(joiner, ApplicationState.RPC_READY, state.getApplicationState(ApplicationState.RPC_READY));
+            }));
+            // until gossip has handled the readiness, or waits for the join's notification to go on
+            long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
+            while (!rpcReady.isDone() && (gossip.get() == null || gossip.get().getState() != Thread.State.BLOCKED))
+            {
+                assertTrue(System.nanoTime() < deadline);
+                Thread.sleep(10);
+            }
+            resume.countDown();
+            notification.get(1, TimeUnit.MINUTES);
+            rpcReady.get(1, TimeUnit.MINUTES);
+            assertEquals(Arrays.asList("NEW_NODE", "UP"), notifier.sent);
+        }
+        finally
+        {
+            resume.countDown();
+            StorageService.instance.unregister(notifier);
+        }
+    }
+
+    @Test
+    public void testJoinWhileReadinessIsLost() throws Exception
+    {
+        EndpointState state = normal(1000, new UUID(0, 5), 150);
+        state.addApplicationState(ApplicationState.RPC_READY, vvf.rpcReady(true));
+        put(joiner, state);
+        // the publisher's UP for the join is held after its readiness check, until gossip has handled a readiness loss
+        CountDownLatch held = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        RecordingNotifier notifier = new RecordingNotifier(null)
+        {
+            @Override
+            protected InetAddressAndPort getNativeAddress(InetAddressAndPort endpoint)
+            {
+                if (Thread.currentThread().getName().contains("GossipMetadataPublisher") && sent.size() == 1)
+                {
+                    held.countDown();
+                    await(resume);
+                }
+                return super.getNativeAddress(endpoint);
+            }
+        };
+        StorageService.instance.register(notifier);
+        try
+        {
+            FutureTask<Void> publication = start(() -> GossipMetadataPublisher.instance.runBlocking(p -> p.publish(null, () -> {})));
+            await(held);
+            Gossiper.runInGossipStageBlocking(() -> {
+                state.addApplicationState(ApplicationState.RPC_READY, vvf.rpcReady(false));
+                StorageService.instance.onChange(joiner, ApplicationState.RPC_READY, state.getApplicationState(ApplicationState.RPC_READY));
+            });
+            resume.countDown();
+            publication.get(1, TimeUnit.MINUTES);
+            assertEquals(Arrays.asList("NEW_NODE", "DOWN"), notifier.sent);
+        }
+        finally
+        {
+            resume.countDown();
+            StorageService.instance.unregister(notifier);
+        }
+    }
+
+    @Test
+    public void testJoinAgainAfterUp() throws Exception
+    {
+        EndpointState state = normal(1000, new UUID(0, 5), 150);
+        state.addApplicationState(ApplicationState.RPC_READY, vvf.rpcReady(true));
+        put(joiner, state);
+        RecordingNotifier notifier = new RecordingNotifier(null);
+        notifier.onJoinCluster(joiner);
+        notifier.onUp(joiner);
+        notifier.onJoinCluster(joiner);
+        assertEquals(Arrays.asList("NEW_NODE", "UP"), notifier.sent);
+    }
+
+    @Test
+    public void testMoveAgainAfterStatusChange() throws Exception
+    {
+        EndpointState state = normal(1000, new UUID(0, 5), 150);
+        state.addApplicationState(ApplicationState.RPC_READY, vvf.rpcReady(true));
+        put(joiner, state);
+        RecordingNotifier notifier = new RecordingNotifier(null);
+        notifier.onJoinCluster(joiner);
+        notifier.onMove(joiner);
+        notifier.onDown(joiner);
+        notifier.onUp(joiner);
+        notifier.onMove(joiner);
+        assertEquals(Arrays.asList("NEW_NODE", "MOVED_NODE", "DOWN", "UP", "MOVED_NODE"), notifier.sent);
+    }
+
+    @Test
+    public void testLeaveCancelsPendingJoin() throws Exception
+    {
+        EndpointState state = normal(1000, new UUID(0, 5), 150);
+        put(joiner, state);
+        RecordingNotifier notifier = new RecordingNotifier(null);
+        notifier.onJoinCluster(joiner);
+        notifier.onLeaveCluster(joiner);
+        state.addApplicationState(ApplicationState.RPC_READY, vvf.rpcReady(true));
+        notifier.onUp(joiner);
+        assertEquals(Arrays.asList("REMOVED_NODE", "UP"), notifier.sent);
+    }
+
+    @Test
+    public void testSendFailureKeepsLaterEvents() throws Exception
+    {
+        EndpointState state = normal(1000, new UUID(0, 5), 150);
+        put(joiner, state);
+        RecordingNotifier notifier = new RecordingNotifier(null);
+        notifier.failures = 1;
+        notifier.onJoinCluster(joiner);
+        state.addApplicationState(ApplicationState.RPC_READY, vvf.rpcReady(true));
+        // one UP sends the pending NEW_NODE, which fails, then UP
+        notifier.onUp(joiner);
+        assertEquals(Arrays.asList("NEW_NODE", "UP"), notifier.sent);
+    }
+
+    /**
+     * Derives the joiner's join from its gossip states, then returns the metadata service listener's notification of a
+     * join of the joiner.
+     */
+    private Runnable metadataServiceJoin()
+    {
+        change(joiner, ApplicationState.STATUS_WITH_PORT);
+        ClusterMetadata current = ClusterMetadata.current().forceEpoch(Epoch.FIRST);
+        NodeId id = current.directory.peerId(joiner);
+        ClusterMetadata prev = current.transformer().with(current.directory.withNodeState(id, NodeState.REGISTERED)).build().metadata;
+        ClusterMetadata next = prev.transformer().with(prev.directory.withNodeState(id, NodeState.JOINED)).build().metadata;
+        return () -> new ClientNotificationListener().notifyPostCommit(prev, next, false);
+    }
+
+    /**
+     * A native transport notifier that records the events it sends.
+     */
+    private static class RecordingNotifier extends Server.EventNotifier
+    {
+        final List<String> sent = Collections.synchronizedList(new ArrayList<>());
+        // the number of sends to fail, after recording them
+        volatile int failures;
+
+        RecordingNotifier(@Nullable InterleavedEvents records) throws Exception
+        {
+            if (records != null)
+            {
+                Field latestEvents = Server.EventNotifier.class.getDeclaredField("latestEvents");
+                latestEvents.setAccessible(true);
+                latestEvents.set(this, records);
+            }
+            Method registerConnectionTracker = Server.EventNotifier.class.getDeclaredMethod("registerConnectionTracker", Server.ConnectionTracker.class);
+            registerConnectionTracker.setAccessible(true);
+            registerConnectionTracker.invoke(this, new Server.ConnectionTracker(() -> true)
+            {
+                @Override
+                public void send(Event event)
+                {
+                    sent.add(event instanceof Event.TopologyChange ? ((Event.TopologyChange) event).change.name()
+                                                                   : ((Event.StatusChange) event).status.name());
+                    if (records != null)
+                        records.sent();
+                    if (failures > 0)
+                    {
+                        failures--;
+                        throw new IllegalStateException("send failed");
+                    }
+                }
+            });
+        }
+
+        @Override
+        protected InetAddressAndPort getNativeAddress(InetAddressAndPort endpoint)
+        {
+            return InetAddressAndPort.getByAddressOverrideDefaults(endpoint.getAddress(), 9042);
+        }
+    }
+
+    /**
+     * Records of the events sent per endpoint, where the publisher of the join and the gossip stage both reach the
+     * record before either updates it, then update it in the given order: a reader reads before it waits for the
+     * other, and the second to update waits until the first has.
+     */
+    private static class InterleavedEvents extends ConcurrentHashMap<InetAddressAndPort, Object>
+    {
+        private final CountDownLatch publisherArrived = new CountDownLatch(1);
+        private final CountDownLatch bothArrived = new CountDownLatch(2);
+        private final CountDownLatch firstUpdated = new CountDownLatch(1);
+        private final CountDownLatch bothUpdated = new CountDownLatch(2);
+        private final Set<Thread> arrived = ConcurrentHashMap.newKeySet();
+        private final Set<Thread> updated = ConcurrentHashMap.newKeySet();
+        private final boolean publisherFirst;
+        private volatile Thread gossipThread;
+
+        private InterleavedEvents(boolean publisherFirst)
+        {
+            this.publisherFirst = publisherFirst;
+        }
+
+        @Override
+        public Object get(Object endpoint)
+        {
+            if (updated.contains(Thread.currentThread()))
+                await(bothUpdated);
+            Object record = super.get(endpoint);
+            arrive();
+            return record;
+        }
+
+        @Override
+        public Object put(InetAddressAndPort endpoint, Object record)
+        {
+            boolean first = !updated.contains(Thread.currentThread());
+            if (first && !isFirst())
+                await(firstUpdated);
+            try
+            {
+                return super.put(endpoint, record);
+            }
+            finally
+            {
+                if (first)
+                    updated();
+            }
+        }
+
+        @Override
+        public Object computeIfAbsent(InetAddressAndPort endpoint, Function<? super InetAddressAndPort, ?> create)
+        {
+            // the record is updated under its own lock once this returns, and the first to update sends an event
+            if (arrive() && !isFirst())
+                await(firstUpdated);
+            return super.computeIfAbsent(endpoint, create);
+        }
+
+        private void sent()
+        {
+            if (isFirst())
+                firstUpdated.countDown();
+        }
+
+        private boolean arrive()
+        {
+            Thread thread = Thread.currentThread();
+            if (!arrived.add(thread))
+                return false;
+            if (thread != gossipThread)
+                publisherArrived.countDown();
+            bothArrived.countDown();
+            await(bothArrived);
+            return true;
+        }
+
+        private boolean isFirst()
+        {
+            return publisherFirst != (Thread.currentThread() == gossipThread);
+        }
+
+        private void updated()
+        {
+            updated.add(Thread.currentThread());
+            if (isFirst())
+                firstUpdated.countDown();
+            bothUpdated.countDown();
+        }
+    }
+
+    private static FutureTask<Void> start(Runnable task)
+    {
+        FutureTask<Void> future = new FutureTask<>(task, null);
+        new Thread(future).start();
+        return future;
+    }
+
+    private static void await(CountDownLatch latch)
+    {
+        try
+        {
+            assertTrue(latch.await(1, TimeUnit.MINUTES));
+        }
+        catch (InterruptedException e)
+        {
+            throw new AssertionError(e);
+        }
     }
 
     @Test

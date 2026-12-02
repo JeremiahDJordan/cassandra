@@ -19,17 +19,19 @@ package org.apache.cassandra.transport;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
+import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 import org.slf4j.Logger;
@@ -42,6 +44,7 @@ import org.apache.cassandra.cql3.functions.UDAggregate;
 import org.apache.cassandra.cql3.functions.UDFunction;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.UserType;
+import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -53,6 +56,7 @@ import org.apache.cassandra.service.NativeTransportService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.transport.messages.EventMessage;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
@@ -415,37 +419,47 @@ public class Server implements CassandraDaemon.Server
         }
     }
 
+    /**
+     * The last topology and status events sent to clients about an endpoint, and the events decided but not sent yet.
+     */
     private static class LatestEvent
     {
-        public final Event.StatusChange.Status status;
-        public final Event.TopologyChange.Change topology;
+        private Event.StatusChange.Status status;
+        private Event.TopologyChange.Change topology;
+        // joined, but not ready for clients yet: its NEW_NODE waits for its UP
+        private boolean joinPending;
+        private final Queue<Event.NodeEvent> unsent = new ArrayDeque<>();
+        private boolean sending;
 
-        private LatestEvent(Event.StatusChange.Status status, Event.TopologyChange.Change topology)
+        private void topologyChange(Event.TopologyChange event)
         {
-            this.status = status;
-            this.topology = topology;
+            if (logger.isTraceEnabled())
+                logger.trace("Topology changed event : {}, {}", event.nodeAddressAndPort(), event.change);
+            if (topology != event.change)
+            {
+                topology = event.change;
+                unsent.add(event);
+            }
+        }
+
+        private void statusChange(Event.StatusChange event)
+        {
+            if (logger.isTraceEnabled())
+                logger.trace("Status changed event : {}, {}", event.nodeAddressAndPort(), event.status);
+            if (status != event.status)
+            {
+                status = event.status;
+                unsent.add(event);
+                // a move or removal is sent again after a status change; the same join's NEW_NODE is not
+                if (topology != Event.TopologyChange.Change.NEW_NODE)
+                    topology = null;
+            }
         }
 
         @Override
         public String toString()
         {
             return String.format("Status %s, Topology %s", status, topology);
-        }
-
-        public static LatestEvent forStatusChange(Event.StatusChange.Status status, LatestEvent prev)
-        {
-            return new LatestEvent(status,
-                                   prev == null ?
-                                           null :
-                                           prev.topology);
-        }
-
-        public static LatestEvent forTopologyChange(Event.TopologyChange.Change change, LatestEvent prev)
-        {
-            return new LatestEvent(prev == null ?
-                                           null :
-                                           prev.status,
-                                           change);
         }
     }
 
@@ -454,11 +468,11 @@ public class Server implements CassandraDaemon.Server
         private ConnectionTracker connectionTracker;
 
         // We keep track of the latest status change events we have sent to avoid sending duplicates
-        // since StorageService may send duplicate notifications (CASSANDRA-7816, CASSANDRA-8236, CASSANDRA-9156)
-        private final Map<InetAddressAndPort, LatestEvent> latestEvents = new ConcurrentHashMap<>();
-        // We also want to delay delivering a NEW_NODE notification until the new node has set its RPC ready
-        // state. This tracks the endpoints which have joined, but not yet signalled they're ready for clients
-        private final Set<InetAddressAndPort> endpointsPendingJoinedNotification = ConcurrentHashMap.newKeySet();
+        // since StorageService may send duplicate notifications (CASSANDRA-7816, CASSANDRA-8236, CASSANDRA-9156).
+        // We also delay delivering a NEW_NODE notification until the new node has set its RPC ready state.
+        // An endpoint's events are decided under the lock of its record, from the record and the node's current
+        // readiness, then sent in that order, outside the lock, by one thread at a time.
+        private final ConcurrentHashMap<InetAddressAndPort, LatestEvent> latestEvents = new ConcurrentHashMap<>();
 
         private void registerConnectionTracker(ConnectionTracker connectionTracker)
         {
@@ -495,64 +509,104 @@ public class Server implements CassandraDaemon.Server
         @Override
         public void onJoinCluster(InetAddressAndPort endpoint)
         {
-            if (!StorageService.instance.isRpcReady(endpoint))
-                endpointsPendingJoinedNotification.add(endpoint);
-            else
-                onTopologyChange(endpoint, Event.TopologyChange.newNode(getNativeAddress(endpoint)));
+            Event.TopologyChange event = Event.TopologyChange.newNode(getNativeAddress(endpoint));
+            update(endpoint, latest -> {
+                if (StorageService.instance.isRpcReady(endpoint))
+                    latest.topologyChange(event);
+                else
+                    latest.joinPending = true;
+            });
         }
 
         @Override
         public void onLeaveCluster(InetAddressAndPort endpoint)
         {
-            onTopologyChange(endpoint, Event.TopologyChange.removedNode(getNativeAddress(endpoint)));
+            Event.TopologyChange event = Event.TopologyChange.removedNode(getNativeAddress(endpoint));
+            update(endpoint, latest -> {
+                latest.joinPending = false;
+                latest.topologyChange(event);
+            });
         }
 
         @Override
         public void onMove(InetAddressAndPort endpoint)
         {
-            onTopologyChange(endpoint, Event.TopologyChange.movedNode(getNativeAddress(endpoint)));
+            Event.TopologyChange event = Event.TopologyChange.movedNode(getNativeAddress(endpoint));
+            update(endpoint, latest -> latest.topologyChange(event));
         }
 
         @Override
         public void onUp(InetAddressAndPort endpoint)
         {
-            if (endpointsPendingJoinedNotification.remove(endpoint))
-                onJoinCluster(endpoint);
-
-            onStatusChange(endpoint, Event.StatusChange.nodeUp(getNativeAddress(endpoint)));
+            InetAddressAndPort address = getNativeAddress(endpoint);
+            update(endpoint, latest -> {
+                // the caller checked the readiness before; it may have been lost since
+                if (!StorageService.instance.isRpcReady(endpoint) || !Gossiper.instance.isAlive(endpoint))
+                    return;
+                if (latest.joinPending)
+                {
+                    latest.joinPending = false;
+                    latest.topologyChange(Event.TopologyChange.newNode(address));
+                }
+                latest.statusChange(Event.StatusChange.nodeUp(address));
+            });
         }
 
         @Override
         public void onDown(InetAddressAndPort endpoint)
         {
-            onStatusChange(endpoint, Event.StatusChange.nodeDown(getNativeAddress(endpoint)));
+            Event.StatusChange event = Event.StatusChange.nodeDown(getNativeAddress(endpoint));
+            update(endpoint, latest -> latest.statusChange(event));
         }
 
-        private void onTopologyChange(InetAddressAndPort endpoint, Event.TopologyChange event)
+        private void update(InetAddressAndPort endpoint, Consumer<LatestEvent> decide)
         {
-            if (logger.isTraceEnabled())
-                logger.trace("Topology changed event : {}, {}", endpoint, event.change);
-
-            LatestEvent prev = latestEvents.get(endpoint);
-            if (prev == null || prev.topology != event.change)
+            LatestEvent latest = latestEvents.computeIfAbsent(endpoint, e -> new LatestEvent());
+            synchronized (latest)
             {
-                LatestEvent ret = latestEvents.put(endpoint, LatestEvent.forTopologyChange(event.change, prev));
-                if (ret == prev)
-                    send(endpoint, event);
+                decide.accept(latest);
+                // the thread sending this endpoint's events sends these too, after the ones decided before
+                if (latest.sending)
+                    return;
+                latest.sending = true;
             }
-        }
-
-        private void onStatusChange(InetAddressAndPort endpoint, Event.StatusChange event)
-        {
-            if (logger.isTraceEnabled())
-                logger.trace("Status changed event : {}, {}", endpoint, event.status);
-
-            LatestEvent prev = latestEvents.get(endpoint);
-            if (prev == null || prev.status != event.status)
+            boolean drained = false;
+            try
             {
-                LatestEvent ret = latestEvents.put(endpoint, LatestEvent.forStatusChange(event.status, null));
-                if (ret == prev)
-                    send(endpoint, event);
+                while (true)
+                {
+                    Event.NodeEvent event;
+                    synchronized (latest)
+                    {
+                        event = latest.unsent.poll();
+                        if (event == null)
+                        {
+                            latest.sending = false;
+                            drained = true;
+                            return;
+                        }
+                    }
+                    try
+                    {
+                        send(endpoint, event);
+                    }
+                    catch (Throwable t)
+                    {
+                        JVMStabilityInspector.inspectThrowable(t);
+                        logger.warn("Failed to send {} to clients", event, t);
+                    }
+                }
+            }
+            finally
+            {
+                // if the stability inspector rethrows, the next callback for this endpoint drains what is left
+                if (!drained)
+                {
+                    synchronized (latest)
+                    {
+                        latest.sending = false;
+                    }
+                }
             }
         }
 
