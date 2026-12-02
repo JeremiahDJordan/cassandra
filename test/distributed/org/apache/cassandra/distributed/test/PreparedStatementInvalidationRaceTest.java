@@ -32,6 +32,7 @@ import net.bytebuddy.implementation.bind.annotation.SuperCall;
 
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QueryHandler;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.SelectStatement;
@@ -91,7 +92,10 @@ public class PreparedStatementInvalidationRaceTest extends TestBaseImpl
                     ResultMessage.Prepared stored = QueryProcessor.getStoredPreparedStatement(query, null);
                     assertNotNull(stored);
                     QueryHandler.Prepared ssp = QueryProcessor.instance.getPrepared(stored.statementId);
-                    assertEquals(tableMetadata.epoch, ((SelectStatement)ssp.statement).table.epoch);
+                    TableMetadata table = ((SelectStatement)ssp.statement).table;
+                    assertEquals(tableMetadata.epoch, table.epoch);
+                    // epochs are equal in gossip mode
+                    assertNotNull(table.getColumn(ColumnIdentifier.getInterned("x", false)));
                 });
             }
         }
