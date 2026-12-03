@@ -63,6 +63,7 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.github.jamm.Unmetered;
@@ -185,6 +186,8 @@ public class TableMetadata implements SchemaElement
 
     // performance hacks; TODO see if all are really necessary
     public final DataResource resource;
+    // built on first use, as the metadata is only validated after it is built
+    private Context sensorsContext;
 
     protected TableMetadata(Builder builder)
     {
@@ -223,6 +226,14 @@ public class TableMetadata implements SchemaElement
         comparator = new ClusteringComparator(transform(clusteringColumns, c -> c.type));
 
         resource = DataResource.table(keyspace, name);
+    }
+
+    public Context sensorsContext()
+    {
+        Context context = sensorsContext;
+        if (context == null)
+            sensorsContext = context = new Context(keyspace, name, id.toString());
+        return context;
     }
 
     public static Builder builder(String keyspace, String table)
