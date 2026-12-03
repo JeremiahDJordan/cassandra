@@ -33,12 +33,11 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.compress.ICompressor;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.SimpleCachedBufferPool;
 import org.apache.cassandra.security.EncryptionContext;
 import org.apache.cassandra.security.EncryptionUtils;
 import org.apache.cassandra.utils.Hex;
-
-import static org.apache.cassandra.security.EncryptionUtils.ENCRYPTED_BLOCK_HEADER_SIZE;
 
 /**
  * Writes encrypted segments to disk. Data is compressed before encrypting to (hopefully) reduce the size of the data into
@@ -128,20 +127,20 @@ public class EncryptedSegment extends FileDirectSegment
                 buffer = EncryptionUtils.encryptAndWrite(buffer, channel, true, cipher);
 
                 contentStart += nextBlockSize;
-                manager.addSize(buffer.limit() + ENCRYPTED_BLOCK_HEADER_SIZE);
             }
 
-            lastWrittenPos = channel.position();
+            long sectionEnd = channel.position();
 
             // rewind to the beginning of the section and write out the sync marker
             buffer.position(0).limit(ENCRYPTED_SECTION_HEADER_SIZE);
-            writeSyncMarker(id, buffer, 0, (int) syncMarkerPosition, (int) lastWrittenPos);
+            writeSyncMarker(id, buffer, 0, (int) syncMarkerPosition, (int) sectionEnd);
             buffer.putInt(SYNC_MARKER_SIZE, length);
             buffer.rewind();
-            manager.addSize(buffer.limit());
 
             channel.position(syncMarkerPosition);
-            channel.write(buffer);
+            FileUtils.writeFully(channel, buffer);
+            manager.addSize(sectionEnd - syncMarkerPosition);
+            lastWrittenPos = sectionEnd;
         }
         catch (Exception e)
         {
