@@ -210,6 +210,8 @@ Behaviour that differs from HCD 1.2:
     - With `commitlog_disk_access_mode: auto`, `disk_optimization_strategy: ssd` and an uncompressed, unencrypted
       commit log, the commit log is written with direct I/O where the file system supports it, so a node restarted
       with these settings can switch from mmap to direct I/O. Set `commitlog_disk_access_mode: mmap` to keep mmap.
+    - The commit log doesn't follow `disk_access_mode`. HCD 1.2 used buffered segments for an uncompressed commit
+      log when `disk_access_mode` was `standard`; set `commitlog_disk_access_mode: standard` to keep them.
 
 DIFFERENCES FROM APACHE CASSANDRA 5.0 (SAI AND VECTORS)
 =======================================================
