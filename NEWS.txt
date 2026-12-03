@@ -215,6 +215,9 @@ CONTAINS 2`, or two entries of one map) is filtered strictly by the HCD 2.0 repl
 matching elements were written to different replicas can be missing when every replica that holds a part of it is an
 HCD 2.0 node, until those replicas are repaired or upgraded. Restrictions on several columns are relaxed by HCD 2.0
 replicas too.
+With `commitlog_disk_access_mode: auto`, `disk_optimization_strategy: ssd` and an uncompressed, unencrypted commit log,
+HCD 2.0 releases older than 5.0.X write the commit log with mmap; this release writes it with direct I/O where the file
+system supports it. Set `commitlog_disk_access_mode: mmap` to keep mmap.
 
 DIFFERENCES FROM APACHE CASSANDRA 5.0 (SAI AND VECTORS)
 =======================================================
