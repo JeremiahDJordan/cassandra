@@ -31,11 +31,13 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.*;
 
 import org.apache.cassandra.transport.ClientResourceLimits.Overload;
 import com.google.common.util.concurrent.Uninterruptibles;
 import org.awaitility.Awaitility;
+import org.mockito.Mockito;
 import org.junit.Before;
 import org.junit.Test;
 import org.slf4j.Logger;
@@ -296,6 +298,36 @@ public class CQLConnectionTest
         ClientResourceLimits.Allocator next = ClientResourceLimits.getAllocatorForEndpoint(peer);
         next.release();
         assertNotSame(allocator, next);
+    }
+
+    @Test
+    public void errorFramePayloadIsHandedOffAndNotReleasedByHandler()
+    {
+        AtomicReference<FrameEncoder.Payload> captured = new AtomicReference<>();
+        FrameEncoder.PayloadAllocator spyingAllocator = (isSelfContained, capacity) -> {
+            FrameEncoder.Payload payload = Mockito.spy(FrameEncoderCrc.instance.allocator().allocate(isSelfContained, capacity));
+            captured.set(payload);
+            return payload;
+        };
+
+        StallingOutboundHandler stall = new StallingOutboundHandler();
+        EmbeddedChannel channel = new EmbeddedChannel()
+        {
+            @Override
+            protected SocketAddress remoteAddress0()
+            {
+                return new InetSocketAddress("127.0.0.1", 9042);
+            }
+        };
+        channel.pipeline()
+               .addLast(stall)
+               .addLast(ExceptionHandlers.postV5Handler(spyingAllocator, ProtocolVersion.V5))
+               .fireExceptionCaught(ProtocolException.toFatalException(new ProtocolException("boom")));
+
+        FrameEncoder.Payload payload = captured.get();
+        assertThat(payload).as("expected the handler to encode an error frame payload").isNotNull();
+        assertThat(stall.writePromise).as("expected the handler to write the error frame").isNotNull();
+        Mockito.verify(payload, Mockito.never()).release();
     }
 
     @Test
@@ -723,6 +755,19 @@ public class CQLConnectionTest
             written.add(envelope.header.type);
             envelope.release();
             promise.setFailure(new IOException("write failed"));
+        }
+    }
+
+    private static class StallingOutboundHandler extends ChannelOutboundHandlerAdapter
+    {
+        volatile ChannelPromise writePromise;
+
+        @Override
+        public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise)
+        {
+            // Capture the write but neither complete nor forward it: simulates a socket that cannot drain
+            // synchronously. The handler's own finally releases the payload, so we don't touch msg.
+            writePromise = promise;
         }
     }
 
