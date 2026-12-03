@@ -116,6 +116,34 @@ public abstract class Cell<V> extends ColumnData implements CellData<V, Cell<?>>
     public abstract int localDeletionTimeAsUnsignedInt();
 
     /**
+     * @return {@code Long.MIN_VALUE} for a tombstone, otherwise the local deletion time.
+     */
+    public long minDeletionTime()
+    {
+        return isTombstone() ? Long.MIN_VALUE : localDeletionTime();
+    }
+
+    // Overrides of the CellData defaults, so that the calls back into the cell are virtual calls on Cell instead of
+    // interface calls shared with the other CellData implementations.
+    @Override
+    public long localDeletionTime()
+    {
+        return CellData.deletionTimeUnsignedIntegerToLong(localDeletionTimeAsUnsignedInt());
+    }
+
+    @Override
+    public int valueSize()
+    {
+        return accessor().size(value());
+    }
+
+    @Override
+    public ByteBuffer buffer()
+    {
+        return accessor().toBuffer(value());
+    }
+
+    /**
      * Handle unsigned encoding and potentially invalid localDeletionTime.
      */
     public static long decodeLocalDeletionTime(long localDeletionTime, int ttl, DeserializationHelper helper)
