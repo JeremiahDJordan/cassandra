@@ -536,6 +536,8 @@ public class Mutation implements IMutation, Supplier<Mutation>
             // Retrieves the cached version, or build+cache it if it's not cached already.
             Serialization serialization = mutation.cachedSerializations[versionOrdinal];
             if (serialization == null)
+                serialization = serializeIfSmall(mutation, version);
+            if (serialization == null)
             {
                 serialization = new SizeOnlyCacheableSerialization();
                 long serializedSize = serialization.serializedSize(partitionUpdateSerializer, mutation, version);
@@ -568,6 +570,34 @@ public class Mutation implements IMutation, Supplier<Mutation>
         private static int cachedSerializationOrdinal(int version)
         {
             return MessagingService.getVersionOrdinal(MessagingService.serializationVersion(version));
+        }
+
+        /**
+         * Serializes and caches a mutation whose data is well below the caching limit, without computing its size
+         * first. Returns null for other mutations.
+         */
+        private Serialization serializeIfSmall(Mutation mutation, int version)
+        {
+            long dataSize = 0;
+            for (PartitionUpdate update : mutation.modifications.values())
+                dataSize += update.dataSize();
+            if (dataSize >= CACHEABLE_MUTATION_SIZE_LIMIT / 4)
+                return null;
+
+            Serialization serialization;
+            try (DataOutputBuffer dob = DataOutputBuffer.scratchBuffer.get())
+            {
+                serializeInternal(partitionUpdateSerializer, mutation, dob, version);
+                if (dob.getLength() >= CACHEABLE_MUTATION_SIZE_LIMIT)
+                    return null;
+                serialization = new CachedSerialization(dob.toByteArray());
+            }
+            catch (IOException e)
+            {
+                throw new RuntimeException(e);
+            }
+            mutation.cachedSerializations[cachedSerializationOrdinal(version)] = serialization;
+            return serialization;
         }
 
         static void serializeInternal(PartitionUpdate.PartitionUpdateSerializer serializer,
