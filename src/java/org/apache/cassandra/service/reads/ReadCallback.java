@@ -28,6 +28,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
@@ -141,6 +142,11 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
     public void accumulateExecutionTimeSensor(Context context, Type type, double value)
     {
         execTimeAccumulator.accumulate(context, type, value);
+    }
+
+    public ConsistencyLevel consistencyLevel()
+    {
+        return replicaPlan().consistencyLevel();
     }
 
     public boolean await(long commandTimeout, TimeUnit unit)
@@ -284,7 +290,6 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         if (!ReplicaResponseSizeMetrics.isMetricsEnabled())
             return;
 
-        // Only track remote responses (local responses have null from field)
         // check that we have a valid payload and serializer and the response type supports size tracking
         if (message != null && message.from() != null && message.payload != null
             && message.verb().serializer() != null && message.payload.supportsResponseSizeTracking())
