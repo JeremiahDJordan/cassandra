@@ -30,6 +30,7 @@ public class SensorsFactoryTest
     public void testDefaultRequestSensors()
     {
         SensorsFactory factory = SensorsFactory.instance;
+        assertThat(factory).isSameAs(SensorsFactory.NOOP_SENSORS_FACTORY);
         RequestSensors sensors = factory.createRequestSensors(Set.of("ks1", "ks2"));
 
         assertThat(sensors).isInstanceOf(NoOpRequestSensors.class);

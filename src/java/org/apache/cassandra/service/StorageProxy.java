@@ -132,6 +132,7 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.sensors.CostCalculator;
+import org.apache.cassandra.sensors.NoOpRequestSensors;
 import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.sensors.SensorsFactory;
@@ -1309,7 +1310,7 @@ public class StorageProxy implements StorageProxyMBean
         QueryInfoTracker.WriteTracker writeTracker = queryTracker().onWrite(state, false, mutations, consistencyLevel);
 
         // Request sensors are utilized to track usages from replicas serving a write request
-        RequestSensors sensors = SensorsFactory.instance.createRequestSensors(mutations.stream().map(IMutation::getKeyspaceName).collect(Collectors.toSet()));
+        RequestSensors sensors = createRequestSensors(mutations);
         RequestTracker.instance.set(sensors);
 
         List<AbstractWriteResponseHandler<IMutation>> responseHandlers = new ArrayList<>(mutations.size());
@@ -1406,6 +1407,13 @@ public class StorageProxy implements StorageProxyMBean
             updateCoordinatorWriteLatencyTableMetric(mutations, latency);
             CostCalculator.populateCostSensors(sensors);
         }
+    }
+
+    private static RequestSensors createRequestSensors(Collection<? extends IMutation> mutations)
+    {
+        if (SensorsFactory.instance == SensorsFactory.NOOP_SENSORS_FACTORY)
+            return NoOpRequestSensors.instance;
+        return SensorsFactory.instance.createRequestSensors(mutations.stream().map(IMutation::getKeyspaceName).collect(Collectors.toSet()));
     }
 
     /**
@@ -1642,7 +1650,7 @@ public class StorageProxy implements StorageProxyMBean
         // can accumulate replica sensor values back into it.
         // This mirrors the same pattern used in mutate() and cas() for consistency across all
         // coordinator write paths.
-        RequestSensors sensors = SensorsFactory.instance.createRequestSensors(mutations.stream().map(IMutation::getKeyspaceName).collect(Collectors.toSet()));
+        RequestSensors sensors = createRequestSensors(mutations);
         RequestTracker.instance.set(sensors);
         // Register sensors for each mutation partition before the mutator constructs WriteResponseHandlers.
         // AbstractWriteResponseHandler captures the sensors reference at construction time, so both
