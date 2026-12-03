@@ -25,6 +25,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterators;
 
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -45,6 +46,7 @@ import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -53,6 +55,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.Refs;
 
 @RunWith(Parameterized.class)
@@ -314,6 +317,41 @@ public class MemtableQuickTest extends CQLTester
         long nowInSec = FBUtilities.nowInSeconds() - 100;
         new Mutation(PartitionUpdate.fullPartitionDelete(cfs.metadata(), Util.dk(ByteBufferUtil.bytes(1)), FBUtilities.timestampMicros(), nowInSec)).apply();
         Assert.assertEquals(nowInSec, cfs.getCurrentMemtable().getMinLocalDeletionTime());
+    }
+
+    @Test
+    public void testRowsOutliveReadOrder() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k bigint, c bigint, s bigint static, v bigint, PRIMARY KEY (k, c)) WITH memtable = '" + memtableClass + "'");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        execute("INSERT INTO %s (k, s) VALUES (1, 10)");
+        execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 11) USING TIMESTAMP 1");
+        execute("DELETE FROM %s USING TIMESTAMP 2 WHERE k = 1 AND c = 1");
+        execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 12) USING TIMESTAMP 3");
+        ColumnMetadata s = cfs.metadata().getColumn(ByteBufferUtil.bytes("s"));
+        ColumnMetadata v = cfs.metadata().getColumn(ByteBufferUtil.bytes("v"));
+
+        AbstractAllocatorMemtable memtable = (AbstractAllocatorMemtable) cfs.getCurrentMemtable();
+        Assume.assumeTrue(memtable.shouldSwitch(ColumnFamilyStore.FlushReason.UNIT_TESTS));
+        Row staticRow, row, iteratedRow;
+        try (OpOrder.Group group = cfs.readOrdering.start())
+        {
+            Partition partition = memtable.getPartition(partitionKey(cfs, 1L));
+            staticRow = partition.staticRow();
+            row = partition.getRow(cfs.getComparator().make(1L));
+            try (UnfilteredRowIterator iterator = memtable.rowIterator(partitionKey(cfs, 1L)))
+            {
+                iteratedRow = (Row) iterator.next();
+            }
+
+            // Overwrite all data. Do this before we drop the opOrder to avoid races with normal cleanup.
+            Util.flush(cfs);
+            memtable.overwriteAllData();
+        }
+
+        Assert.assertEquals(10, LongType.instance.compose(staticRow.getCell(s).buffer()).longValue());
+        Assert.assertEquals(12, LongType.instance.compose(row.getCell(v).buffer()).longValue());
+        Assert.assertEquals(12, LongType.instance.compose(iteratedRow.getCell(v).buffer()).longValue());
     }
 
     private static DecoratedKey partitionKey(ColumnFamilyStore cfs, long i)
