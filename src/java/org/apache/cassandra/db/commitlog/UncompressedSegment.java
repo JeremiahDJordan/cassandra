@@ -67,12 +67,15 @@ public class UncompressedSegment extends FileDirectSegment
             ByteBuffer inputBuffer = buffer.duplicate();
             inputBuffer.limit(nextMarker).position(startMarker);
 
+            int size = inputBuffer.remaining();
+
             // Only one thread can be here at a given time.
             // Protected by synchronization on CommitLogSegment.sync().
-            manager.addSize(inputBuffer.remaining());
-            channel.write(inputBuffer);
+            // Buffer offsets are file offsets, so a retry after a failed write rewrites the same range.
+            while (inputBuffer.hasRemaining())
+                channel.write(inputBuffer, inputBuffer.position());
+            manager.addSize(size);
             lastWrittenPos = nextMarker;
-            assert channel.position() == nextMarker;
             SyncUtil.force(channel, true);
         }
         catch (Exception e)
