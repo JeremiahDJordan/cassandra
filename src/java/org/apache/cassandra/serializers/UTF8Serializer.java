@@ -75,7 +75,7 @@ public class UTF8Serializer extends AbstractTextSerializer
                 if (valueAsBuffer.hasArray())
                 {
                     byte[] valueAsArray = valueAsBuffer.array();
-                    int start = valueAsBuffer.position();
+                    int start = valueAsBuffer.arrayOffset() + valueAsBuffer.position();
                     int end = start + valueAsBuffer.remaining();
                     return validateByteArray(valueAsArray, start, end, value, accessor);
                 }
