@@ -580,6 +580,20 @@ public abstract class CommitLogTest
                      segments.size());
     }
 
+    @Test
+    public void testDirtyStringWithTableNotInSchema()
+    {
+        TableMetadata table = SchemaLoader.standardCFMD(KEYSPACE1, "NotInSchema", 0, AsciiType.instance, BytesType.instance).build();
+        Mutation m = new RowUpdateBuilder(table, 0, "k")
+                     .clustering("bytes")
+                     .add("val", ByteBuffer.allocate(4))
+                     .build();
+        CommitLog.instance.add(m);
+
+        String dirty = CommitLog.instance.getSegmentManager().allocatingFrom().dirtyString();
+        assertTrue(dirty, dirty.contains("<deleted> (" + table.id));
+    }
+
     private String getDirtyCFIds(Collection<CommitLogSegment> segments)
     {
         return "Dirty tableIds: <"
