@@ -158,6 +158,13 @@ public class CommitLogSegmentManagerCDC extends AbstractCommitLogSegmentManager
         super.shutdown();
     }
 
+    @Override
+    public boolean awaitTermination(long timeout, TimeUnit units) throws InterruptedException
+    {
+        boolean terminated = cdcSizeTracker.awaitTermination(timeout, units);
+        return super.awaitTermination(timeout, units) && terminated;
+    }
+
     /**
      * Reserve space in the current segment for the provided mutation or, if there isn't space available,
      * create a new segment. For CDC mutations, allocation is expected to throw WTE if the segment disallows CDC mutations.
@@ -389,7 +396,18 @@ public class CommitLogSegmentManagerCDC extends AbstractCommitLogSegmentManager
             try
             {
                 cdcSizeCalculationExecutor.submit(() -> {
-                    rateLimiter.acquire();
+                    // RateLimiter#acquire can't be interrupted, so wait in short steps that shutdown can stop
+                    while (!rateLimiter.tryAcquire(10, TimeUnit.MILLISECONDS))
+                    {
+                        try
+                        {
+                            Thread.sleep(10);
+                        }
+                        catch (InterruptedException e)
+                        {
+                            return;
+                        }
+                    }
                     calculateSize();
                 });
             }
@@ -424,8 +442,13 @@ public class CommitLogSegmentManagerCDC extends AbstractCommitLogSegmentManager
         {
             if (cdcSizeCalculationExecutor != null && !cdcSizeCalculationExecutor.isShutdown())
             {
-                cdcSizeCalculationExecutor.shutdown();
+                cdcSizeCalculationExecutor.shutdownNow();
             }
+        }
+
+        public boolean awaitTermination(long timeout, TimeUnit units) throws InterruptedException
+        {
+            return cdcSizeCalculationExecutor == null || cdcSizeCalculationExecutor.awaitTermination(timeout, units);
         }
 
         private void addSize(long toAdd)

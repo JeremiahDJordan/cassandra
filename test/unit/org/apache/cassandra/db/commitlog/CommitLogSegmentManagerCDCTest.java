@@ -123,6 +123,19 @@ public class CommitLogSegmentManagerCDCTest extends CQLTester
     }
 
     @Test
+    public void testRestartLeavesNoSizeCalculationThreads() throws Throwable
+    {
+        for (int i = 0; i < 10; i++)
+            CommitLog.instance.resetUnsafe(true);
+
+        long threads = Thread.getAllStackTraces().values().stream()
+                             .filter(stack -> Arrays.stream(stack).anyMatch(f -> f.getClassName().endsWith("$CDCSizeTracker")
+                                                                                 && f.getMethodName().startsWith("lambda$")))
+                             .count();
+        Assert.assertTrue("Threads running the CDC size calculation: " + threads, threads <= 1);
+    }
+
+    @Test
     public void testCDCWriteFailure() throws Throwable
     {
         testWithCDCSpaceInMb(32, () -> {
