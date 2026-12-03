@@ -24,6 +24,8 @@ import java.util.stream.Collectors;
 import org.junit.Before;
 import org.junit.Test;
 
+import com.google.common.collect.ImmutableList;
+
 import com.datastax.driver.core.Cluster;
 import com.datastax.driver.core.PreparedStatement;
 import com.datastax.driver.core.ResultSet;
@@ -34,11 +36,16 @@ import org.apache.cassandra.exceptions.PreparedQueryNotFoundException;
 import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.serializers.BooleanSerializer;
 import org.apache.cassandra.serializers.Int32Serializer;
+import org.apache.cassandra.serializers.UTF8Serializer;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.SimpleClient;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.MD5Digest;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -53,6 +60,39 @@ public class PreparedStatementsTest extends CQLTester
     public void setup()
     {
         requireNetwork();
+    }
+
+    @Test
+    public void testColumnSpecificationsOfPreparedStatement()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        CQLStatement statement = QueryProcessor.getStatement(formatQuery("INSERT INTO %s (k, v) VALUES (?, ?)"), ClientState.forInternalCalls());
+
+        QueryOptions options = QueryOptions.addColumnSpecifications(QueryOptions.DEFAULT, statement.getBindVariables());
+        assertTrue(options.hasColumnSpecifications());
+        ImmutableList<ColumnSpecification> specs = options.getColumnSpecifications();
+        assertEquals(statement.getBindVariables(), specs);
+        assertEquals(Arrays.asList("k", "v"), specs.stream().map(spec -> spec.name.toString()).collect(Collectors.toList()));
+        assertSame(specs, options.getColumnSpecifications());
+    }
+
+    @Test
+    public void testColumnSpecificationsOfPreparedStatementInBatch()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        String query = formatQuery("INSERT INTO %s (k, v) VALUES (?, ?)");
+        CQLStatement statement = QueryProcessor.getStatement(query, ClientState.forInternalCalls());
+        List<List<ByteBuffer>> values = Arrays.asList(Arrays.asList(Int32Serializer.instance.serialize(1), UTF8Serializer.instance.serialize("a")),
+                                                      Collections.emptyList());
+        List<Object> queryOrIds = Arrays.asList(MD5Digest.compute(query), formatQuery("INSERT INTO %s (k) VALUES (1)"));
+        BatchQueryOptions options = BatchQueryOptions.withPerStatementVariables(QueryOptions.DEFAULT, values, queryOrIds);
+
+        options.prepareStatement(0, statement.getBindVariables());
+        options.prepareStatement(1, Collections.emptyList());
+
+        assertTrue(options.forStatement(0).hasColumnSpecifications());
+        assertEquals(statement.getBindVariables(), options.forStatement(0).getColumnSpecifications());
+        assertFalse(options.forStatement(1).hasColumnSpecifications());
     }
 
     @Test
