@@ -25,6 +25,7 @@ import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
@@ -230,6 +231,19 @@ public class CommitLogSegmentManagerCDCTest extends CQLTester
                 directory.deleteRecursive();
             }
         }
+    }
+
+    @Test
+    public void testRestartLeavesNoSizeCalculationThreads() throws Throwable
+    {
+        for (int i = 0; i < 10; i++)
+            CommitLog.instance.resetUnsafe(true);
+
+        long threads = Thread.getAllStackTraces().values().stream()
+                             .filter(stack -> Arrays.stream(stack).anyMatch(f -> f.getClassName().endsWith("$CDCSizeTracker")
+                                                                                 && f.getMethodName().startsWith("lambda$")))
+                             .count();
+        Assert.assertTrue("Threads running the CDC size calculation: " + threads, threads <= 1);
     }
 
     @Test

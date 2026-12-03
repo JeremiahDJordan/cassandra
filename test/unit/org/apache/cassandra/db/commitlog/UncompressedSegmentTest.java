@@ -93,6 +93,19 @@ public class UncompressedSegmentTest
         assertThat(seg.onDiskSize()).isEqualTo(SEGMENT_SIZE);
     }
 
+    @Test
+    public void testShortHeaderWrite() throws IOException
+    {
+        ShortWriteChannel channel = new ShortWriteChannel(SEGMENT_SIZE, MAX_WRITE);
+        UncompressedSegment seg = segment(channel.channel);
+
+        seg.writeLogHeader();
+
+        assertThat(seg.onDiskSize()).isGreaterThan(MAX_WRITE);
+        assertThat(channel.file).isEqualTo(seg.buffer.array());
+        assertThat(size.get()).isEqualTo(seg.onDiskSize());
+    }
+
     private UncompressedSegment segment(FileChannel channel)
     {
         SimpleCachedBufferPool bufferPool = mock(SimpleCachedBufferPool.class);
