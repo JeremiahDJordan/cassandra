@@ -86,6 +86,12 @@ otherwise the node does not start ("Invalid yaml. Please remove properties [...]
       `memtable.configurations` and its `default` entry instead.
     - `commitlog_sync_batch_window_in_ms`, `commitlog_periodic_queue_size`, `concurrent_replicates` and
       `native_transport_max_negotiable_protocol_version`, removed in 5.0.
+Behaviour that differs from HCD 1.2:
+    - With `commitlog_disk_access_mode: auto`, `disk_optimization_strategy: ssd` and an uncompressed, unencrypted
+      commit log, the commit log is written with direct I/O where the file system supports it, so a node restarted
+      with these settings can switch from mmap to direct I/O. Set `commitlog_disk_access_mode: mmap` to keep mmap.
+    - The commit log doesn't follow `disk_access_mode`. HCD 1.2 used buffered segments for an uncompressed commit
+      log when `disk_access_mode` was `standard`; set `commitlog_disk_access_mode: standard` to keep them.
 
 5.0.9
 =====
