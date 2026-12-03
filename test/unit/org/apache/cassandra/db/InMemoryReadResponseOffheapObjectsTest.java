@@ -75,12 +75,16 @@ public class InMemoryReadResponseOffheapObjectsTest extends CQLTester
             execute("INSERT INTO %s (k, c, s, v, m) VALUES (1, ?, 'static', ?, {1: 'a', 2: 'b'})", c, "sstable" + c);
         flush();
 
+        // Values too long to be embedded in a trie cell, and empty values.
         for (int c = 3; c < 8; c++)
-            execute("INSERT INTO %s (k, c, v, m) VALUES (1, ?, ?, {3: 'c'})", c, "memtable" + c);
+            execute("INSERT INTO %s (k, c, v, m) VALUES (1, ?, ?, {3: 'c', 5: ''})", c, "a memtable value stored outside the trie cell " + c);
         execute("UPDATE %s SET s = 'static2', m = m + {4: 'd'} WHERE k = 1 AND c = 6");
         execute("DELETE FROM %s WHERE k = 1 AND c > 0 AND c < 3");
         execute("DELETE FROM %s WHERE k = 1 AND c = 5");
         execute("DELETE m FROM %s WHERE k = 1 AND c = 7");
+
+        assertRows(execute("SELECT v, m FROM %s WHERE k = 1 AND c = 4"),
+                   row("a memtable value stored outside the trie cell 4", map(3, "c", 5, "")));
 
         ReadCommand command = Util.cmd(cfs, 1).build();
         ReadResponse response = localResponse(command, true);
