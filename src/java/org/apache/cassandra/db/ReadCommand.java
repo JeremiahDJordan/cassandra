@@ -617,6 +617,19 @@ public abstract class ReadCommand extends AbstractReadQuery
                               !isDigestQuery() && isSinglePartitionRead() && hasUdtColumnsAsWritten());
     }
 
+    /**
+     * The response of the coordinator's own single partition data read, kept in memory while it is small, unless
+     * {@link #createLocalResponse} keeps the digest of its data as read.
+     */
+    public ReadResponse createLocalObjectResponse(UnfilteredPartitionIterator iterator, RepairedDataInfo rdi, boolean localReplicaOnly)
+    {
+        if (hasUdtColumnsAsWritten() || !ReadResponse.inMemoryLocalResponseEnabled(localReplicaOnly))
+            return createLocalResponse(iterator, rdi);
+        // validated as createResponse validates it
+        iterator = RTBoundValidator.validate(iterator, Stage.PROCESSED, true);
+        return ReadResponse.createInMemoryDataResponse(iterator, this, rdi, localReplicaOnly);
+    }
+
     private boolean hasUdtColumnsAsWritten()
     {
         if (!StorageCompatibilityMode.current().isDse6())
@@ -638,7 +651,6 @@ public abstract class ReadCommand extends AbstractReadQuery
         // validate that the sequence of RT markers is correct: open is followed by close, deletion times for both
         // ends equal, and there are no dangling RT bound in any partition.
         iterator = RTBoundValidator.validate(iterator, Stage.PROCESSED, true);
-
         if (isDigestQuery())
             return ReadResponse.createDigestResponse(iterator, this);
         return keepDigestAsRead
