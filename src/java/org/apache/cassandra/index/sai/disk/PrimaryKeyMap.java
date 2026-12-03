@@ -71,10 +71,11 @@ public interface PrimaryKeyMap extends Closeable
     PrimaryKey primaryKeyFromRowId(long sstableRowId);
 
     /**
-     * Returns a row ID for a {@link PrimaryKey}
+     * Returns the row ID of a {@link PrimaryKey}, or of the first {@link PrimaryKey} after it if it isn't in the map,
+     * or a negative value if there is none
      *
      * @param key the {@link PrimaryKey} to lookup
-     * @return the row ID associated with the {@link PrimaryKey}
+     * @return the row ID associated with the {@link PrimaryKey} or a negative value
      */
     long rowIdFromPrimaryKey(PrimaryKey key);
 
@@ -89,10 +90,10 @@ public interface PrimaryKeyMap extends Closeable
 
     /**
      * Returns the last row ID of the nearest {@link Token} less than or equal to the given {@link Token},
-     * or a negative value if the {@link Token} is at its minimum value
+     * or a negative value if not found
      *
      * @param token the {@link Token} to lookup
-     * @return the floor row ID associated with the {@link Token}
+     * @return the floor row ID associated with the {@link Token} or a negative value
      */
     long floor(Token token);
 

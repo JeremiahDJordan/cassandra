@@ -219,10 +219,7 @@ public class VectorIndexSegmentSearcher extends IndexSegmentSearcher
         if (right.isMinimum())
             return metadata.maxSSTableRowId;
 
-        long max = primaryKeyMap.floor(right.getToken());
-        if (max < 0)
-            return metadata.maxSSTableRowId;
-        return max;
+        return primaryKeyMap.floor(right.getToken());
     }
 
     private SparseFixedBitSet bitSetForSearch()
