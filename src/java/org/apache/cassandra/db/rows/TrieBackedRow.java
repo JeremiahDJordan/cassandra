@@ -50,6 +50,7 @@ import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.tries.BaseTrie;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
+import org.apache.cassandra.db.tries.InMemoryBaseTrie;
 import org.apache.cassandra.db.tries.InMemoryDeletionAwareTrie;
 import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.db.tries.Trie;
@@ -146,6 +147,117 @@ public class TrieBackedRow extends AbstractRow
         for (ColumnData cd : row)
             builder.addColumn(cd);
         return builder.build();
+    }
+
+    /// Put the given row into a partition trie under the given clustering path. The result is the same as applying the
+    /// trie of [#from], prefixed by the path, with the given mutator, but without building that trie.
+    ///
+    /// @param trie    partition trie, which must not contain anything at or below `rowPath` yet
+    /// @param mutator the trie's mutator, which must not apply deletions to existing or incoming data
+    /// @return true if the row has live data, i.e. liveness info or cells that its deletions don't delete
+    public static boolean putInPartitionTrie(InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                                             InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker>.Mutator<Object, TrieTombstoneMarker> mutator,
+                                             TableMetadata metadata,
+                                             ByteComparable rowPath,
+                                             Row row)
+    throws TrieSpaceExhaustedException
+    {
+        Clustering<?> clustering = row.clustering();
+        Columns columns = clustering == Clustering.STATIC_CLUSTERING ? metadata.staticColumns() : metadata.regularColumns();
+        Object2IntHashMap<ColumnIdentifier> columnIds = columnsMapCache.computeIfAbsent(columns, TrieBackedRow::makeColumnIdsMap);
+        // A key is the row path, a column id of at most 9 bytes and, for complex cells, the cell path key.
+        int depthLeft = MAX_RECURSIVE_LENGTH - 9 - encodedLength(rowPath.asComparableBytes(BYTE_COMPARABLE_VERSION), MAX_RECURSIVE_LENGTH);
+
+        // Deleted data is left out, so the row's deletions don't need to be applied to what is put.
+        DeletionTime rowDeletion = row.deletion().time();
+        LivenessInfo info = row.primaryKeyLivenessInfo();
+        boolean hasLiveness = !info.isEmpty() && !rowDeletion.deletes(info);
+        if (hasLiveness)
+            put(trie, rowPath, depthLeft >= 0, info, (x, y) -> y);
+        if (!rowDeletion.isLive())
+            mutator.delete(rowDeletionTrie(rowDeletion).prefixedBy(rowPath));
+
+        boolean hasCells = false;
+        for (ColumnData cd : row)
+        {
+            ColumnMetadata column = cd.column();
+            assert column.isStatic() == (clustering == Clustering.STATIC_CLUSTERING) : "Column is " + column + ", clustering = " + clustering;
+            if (column.isSimple())
+            {
+                hasCells |= putCellInPartitionTrie(trie, columnIds, rowPath, depthLeft, (Cell<?>) cd, rowDeletion, DeletionTime.LIVE);
+                continue;
+            }
+
+            ComplexColumnData ccd = (ComplexColumnData) cd;
+            DeletionTime complexDeletion = ccd.complexDeletion();
+            if (!complexDeletion.isLive())
+                mutator.delete(deletionTrie(columnKey(columnIds, column), complexDeletion, TrieTombstoneMarker.Kind.COLUMN).prefixedBy(rowPath));
+
+            boolean hasColumnCells = false;
+            for (Cell<?> cell : ccd)
+                hasColumnCells |= putCellInPartitionTrie(trie, columnIds, rowPath, depthLeft, cell, rowDeletion, complexDeletion);
+            if (hasColumnCells)
+                put(trie, concat(rowPath, columnKey(columnIds, column)), depthLeft >= 0, COMPLEX_COLUMN_MARKER, Builder::addIfNotPresent);
+            hasCells |= hasColumnCells;
+        }
+
+        if (hasCells && !hasLiveness)
+            put(trie, rowPath, depthLeft >= 0, LivenessInfo.EMPTY, Builder::addIfNotPresent);
+
+        return hasLiveness || hasCells;
+    }
+
+    /// Put a cell of a row in a partition trie, unless the row or complex column deletion of the row deletes it.
+    /// Returns true if the cell was added.
+    private static boolean putCellInPartitionTrie(InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                                                  Object2IntHashMap<ColumnIdentifier> columnIds,
+                                                  ByteComparable rowPath,
+                                                  int depthLeft,
+                                                  Cell<?> cell,
+                                                  DeletionTime rowDeletion,
+                                                  DeletionTime complexDeletion)
+    throws TrieSpaceExhaustedException
+    {
+        CellPath path = cell.path();
+        ByteComparable key = cellKey(columnIds, cell.column, path);
+        Preconditions.checkArgument(key != MISSING_COLUMN_KEY, "Column %s not present in row columns set.", cell.column);
+        if (rowDeletion.deletes(cell) || complexDeletion.deletes(cell))
+            return false;
+
+        boolean isShort = depthLeft >= 0 &&
+                          (path == null || encodedLength(cellPathKey(cell.column, path, BYTE_COMPARABLE_VERSION), depthLeft) <= depthLeft);
+        put(trie, concat(rowPath, key), isShort, cell, (x, y) -> Cells.reconcile((Cell<?>) x, (Cell<?>) y));
+        return true;
+    }
+
+    /// Returns the number of bytes in the given source, counting at most `limit + 1`.
+    private static int encodedLength(ByteSource src, int limit)
+    {
+        int length = 0;
+        while (length <= limit && src.next() != ByteSource.END_OF_STREAM)
+            ++length;
+        return length;
+    }
+
+    /// Put a value in a partition trie, recursively if the key is short, or else through a mutator to avoid a stack
+    /// overflow.
+    private static void put(InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                            ByteComparable key,
+                            boolean isShort,
+                            Object value,
+                            InMemoryBaseTrie.UpsertTransformer<Object, Object> transformer)
+    throws TrieSpaceExhaustedException
+    {
+        if (isShort)
+            trie.putRecursive(key, value, transformer);
+        else
+            trie.mutator(transformer, mergeTombstoneRanges(), noIncomingSelfDeletion(), noExistingSelfDeletion(), true, Predicates.alwaysFalse())
+                .apply(DeletionAwareTrie.singleton(key, BYTE_COMPARABLE_VERSION, value));
+    }
+
+    private static ByteComparable concat(ByteComparable prefix, ByteComparable key)
+    {
+        return v -> ByteSource.concat(prefix.asComparableBytes(v), key.asComparableBytes(v));
     }
 
     /// Returns false if the given object is a level marker with no meaning of its own. Used to drop unproductive
