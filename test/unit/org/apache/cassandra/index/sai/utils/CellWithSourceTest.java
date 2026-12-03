@@ -107,6 +107,12 @@ public class CellWithSourceTest
     }
 
     @Test
+    public void testMinDeletionTime()
+    {
+        assertEquals(wrappedCell.minDeletionTime(), cellWithSource.minDeletionTime());
+    }
+
+    @Test
     public void testIsTombstone()
     {
         assertEquals(wrappedCell.isTombstone(), cellWithSource.isTombstone());

@@ -437,6 +437,17 @@ public class CellTest
         Assert.assertNull(purged);
     }
 
+    @Test
+    public void testMinDeletionTime()
+    {
+        int now = 100;
+        Assert.assertEquals(Cell.NO_DELETION_TIME, regular(cfm, "val", "a", now).minDeletionTime());
+        Assert.assertEquals(now + 10, expiring(cfm, "val", "a", now, now + 10).minDeletionTime());
+        Assert.assertEquals(Long.MIN_VALUE, deleted(cfm, "val", now, now).minDeletionTime());
+        Assert.assertEquals(Cell.MAX_DELETION_TIME, expiring(cfm, "val", "a", now, Cell.MAX_DELETION_TIME).minDeletionTime());
+        Assert.assertEquals(Long.MIN_VALUE, deleted(cfm, "val", Cell.MAX_DELETION_TIME, now).minDeletionTime());
+    }
+
     private static ByteBuffer bb(int i)
     {
         return ByteBufferUtil.bytes(i);
