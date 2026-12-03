@@ -40,8 +40,10 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SENSORS_FA
  */
 public interface SensorsFactory
 {
+    SensorsFactory NOOP_SENSORS_FACTORY = new SensorsFactory() {};
+
     SensorsFactory instance = SENSORS_FACTORY.getString() == null ?
-                              new SensorsFactory() {} :
+                              NOOP_SENSORS_FACTORY :
                               FBUtilities.construct(CassandraRelevantProperties.SENSORS_FACTORY.getString(), "sensors factory");
 
     SensorEncoder NOOP_SENSOR_ENCODER = new SensorEncoder()
