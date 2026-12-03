@@ -90,6 +90,13 @@ public class CommitLogSegmentManagerCDC extends AbstractCommitLogSegmentManager
         super.shutdown();
     }
 
+    @Override
+    public void awaitTermination() throws InterruptedException
+    {
+        cdcSizeTracker.awaitTermination();
+        super.awaitTermination();
+    }
+
     /**
      * Reserve space in the current segment for the provided mutation or, if there isn't space available,
      * create a new segment. For CDC mutations, allocation is expected to throw WTE if the segment disallows CDC mutations.
@@ -291,7 +298,18 @@ public class CommitLogSegmentManagerCDC extends AbstractCommitLogSegmentManager
             try
             {
                 cdcSizeCalculationExecutor.submit(() -> {
-                    rateLimiter.acquire();
+                    // RateLimiter#acquire can't be interrupted, so wait in short steps that shutdown can stop
+                    while (!rateLimiter.tryAcquire(10, TimeUnit.MILLISECONDS))
+                    {
+                        try
+                        {
+                            Thread.sleep(10);
+                        }
+                        catch (InterruptedException e)
+                        {
+                            return;
+                        }
+                    }
                     calculateSize();
                 });
             }
@@ -333,8 +351,14 @@ public class CommitLogSegmentManagerCDC extends AbstractCommitLogSegmentManager
         {
             if (cdcSizeCalculationExecutor != null && !cdcSizeCalculationExecutor.isShutdown())
             {
-                cdcSizeCalculationExecutor.shutdown();
+                cdcSizeCalculationExecutor.shutdownNow();
             }
+        }
+
+        public void awaitTermination() throws InterruptedException
+        {
+            if (cdcSizeCalculationExecutor != null)
+                cdcSizeCalculationExecutor.awaitTermination(1, TimeUnit.MINUTES);
         }
 
         private void addSize(long toAdd)
