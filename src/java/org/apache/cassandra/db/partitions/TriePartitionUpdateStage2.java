@@ -326,6 +326,37 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
              + (deletionInfo().getPartitionDeletion().isLive() ? 0 : 1);
     }
 
+    @Override
+    public int affectedRowCount()
+    {
+        DeletionInfo deletionInfo = deletionInfo();
+        // If there is a partition-level deletion, we intend to delete at least one row.
+        if (!deletionInfo.getPartitionDeletion().isLive())
+            return 1;
+
+        return rowCountIncludingStatic + (deletionInfo.hasRanges() ? deletionInfo.rangeCount() : 0);
+    }
+
+    @Override
+    public int affectedColumnCount()
+    {
+        DeletionInfo deletionInfo = deletionInfo();
+        // If there is a partition-level deletion, we intend to delete at least the columns of one row.
+        if (!deletionInfo.getPartitionDeletion().isLive())
+            return metadata().regularAndStaticColumns().size();
+
+        int regularColumns = metadata().regularColumns().size();
+        int count = deletionInfo.hasRanges() ? deletionInfo.rangeCount() * regularColumns : 0;
+        for (Object content : trie.valuesUnordered())
+        {
+            if (!(content instanceof RowData))
+                continue;
+            RowData row = (RowData) content;
+            count += row.deletion.isLive() ? BTree.size(row.columnsBTree) : regularColumns;
+        }
+        return count;
+    }
+
     /**
      * The size of the data contained in this update.
      *

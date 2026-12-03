@@ -365,6 +365,39 @@ public class AffectedColumnCountTest
     }
 
     @Test
+    public void testAffectedColumnCountWithRowDeletion()
+    {
+        PartitionUpdate.Builder updateBuilder = partitionUpdateFactory.builder(metadata, partitionKey, metadata.regularAndStaticColumns(), 16);
+
+        Row.Builder staticBuilder = partitionUpdateFactory.rowBuilder(metadata.staticColumns(), false);
+        staticBuilder.newRow(Clustering.STATIC_CLUSTERING);
+        staticBuilder.addCell(BufferCell.live(s1, 1000, ByteBufferUtil.bytes(100)));
+        updateBuilder.add(staticBuilder.build());
+
+        Row.Builder deletedBuilder = partitionUpdateFactory.rowBuilder(metadata.regularColumns(), false);
+        deletedBuilder.newRow(Clustering.make(ByteBufferUtil.bytes(1)));
+        deletedBuilder.addRowDeletion(Row.Deletion.regular(DeletionTime.build(1000, FBUtilities.nowInSeconds())));
+        updateBuilder.add(deletedBuilder.build());
+
+        Row.Builder liveBuilder = partitionUpdateFactory.rowBuilder(metadata.regularColumns(), false);
+        liveBuilder.newRow(Clustering.make(ByteBufferUtil.bytes(2)));
+        liveBuilder.addCell(BufferCell.live(r1, 1000, ByteBufferUtil.bytes(100)));
+        updateBuilder.add(liveBuilder.build());
+
+        updateBuilder.add(new RangeTombstone(org.apache.cassandra.db.Slice.make(Clustering.make(ByteBufferUtil.bytes(5)),
+                                                                                 Clustering.make(ByteBufferUtil.bytes(10))),
+                                             DeletionTime.build(1000, FBUtilities.nowInSeconds())));
+        PartitionUpdate update = updateBuilder.build();
+
+        // 1 static column, all regular columns for the row deletion and for the range, 1 live column
+        int expected = 1 + 2 * metadata.regularColumns().size() + 1;
+        assertEquals(expected, update.affectedColumnCount());
+        // Stage 3 updates store a row deletion as a deletion marker, not as a row.
+        if (partitionUpdateFactory != TriePartitionUpdateStage3.FACTORY)
+            assertEquals(4, update.affectedRowCount());
+    }
+
+    @Test
     public void testAffectedColumnCountEmpty()
     {
         TriePartitionUpdate update = TriePartitionUpdate.emptyUpdate(metadata, partitionKey);
@@ -372,6 +405,10 @@ public class AffectedColumnCountTest
         // Empty update should have 0 affected columns
         assertEquals(0, update.affectedColumnCount());
         assertEquals(0, update.affectedRowCount());
+
+        PartitionUpdate built = partitionUpdateFactory.builder(metadata, partitionKey, metadata.regularAndStaticColumns(), 16).build();
+        assertEquals(0, built.affectedColumnCount());
+        assertEquals(0, built.affectedRowCount());
     }
 
     @Test
