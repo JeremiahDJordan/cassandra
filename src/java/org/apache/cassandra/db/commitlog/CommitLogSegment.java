@@ -94,6 +94,13 @@ public abstract class CommitLogSegment
     // No need to be volatile as writes are protected by appendOrder barrier.
     private int endOfBuffer;
 
+    // The end of a section whose write failed, or -1. The next sync writes that section first, so that the sync
+    // marker reserved for it is not left blank inside a later section.
+    private int unwrittenSectionEnd = -1;
+
+    // Set once sync has discarded the unused tail, so that a sync retried after a failure still closes the segment.
+    private boolean closing;
+
     // a signal for writers to wait on to confirm the log message they provided has been written to disk
     private final WaitQueue syncComplete = new WaitQueue();
 
@@ -296,8 +303,14 @@ public abstract class CommitLogSegment
             throw new IllegalStateException("commit log header has not been written");
         assert lastMarkerOffset >= lastSyncedOffset : String.format("commit log segment positions are incorrect: last marked = %d, last synced = %d",
                                                                     lastMarkerOffset, lastSyncedOffset);
+        if (unwrittenSectionEnd >= 0)
+        {
+            write(lastMarkerOffset, unwrittenSectionEnd);
+            lastMarkerOffset = unwrittenSectionEnd;
+            unwrittenSectionEnd = -1;
+        }
         // check we have more work to do
-        final boolean needToMarkData = allocatePosition.get() > lastMarkerOffset + SYNC_MARKER_SIZE;
+        final boolean needToMarkData = !closing && allocatePosition.get() > lastMarkerOffset + SYNC_MARKER_SIZE;
         final boolean hasDataToFlush = lastSyncedOffset != lastMarkerOffset;
         if (!(needToMarkData || hasDataToFlush))
             return;
@@ -307,7 +320,6 @@ public abstract class CommitLogSegment
         // succeeded in the previous sync.
         assert buffer != null;  // Only close once.
 
-        boolean close = false;
         int startMarker = lastMarkerOffset;
         int nextMarker, sectionEnd;
         if (needToMarkData)
@@ -319,7 +331,7 @@ public abstract class CommitLogSegment
             {
                 // Ensure no more of this CLS is writeable, and mark ourselves for closing.
                 discardUnusedTail();
-                close = true;
+                closing = true;
 
                 // We use the buffer size as the synced position after a close instead of the end of the actual data
                 // to make sure we only close the buffer once.
@@ -328,29 +340,31 @@ public abstract class CommitLogSegment
             }
             // Wait for mutations to complete as well as endOfBuffer to have been written.
             waitForModifications();
-            sectionEnd = close ? endOfBuffer : nextMarker;
+            sectionEnd = closing ? endOfBuffer : nextMarker;
 
             // Possibly perform compression or encryption and update the chained markers
+            unwrittenSectionEnd = sectionEnd;
             write(startMarker, sectionEnd);
             lastMarkerOffset = sectionEnd;
+            unwrittenSectionEnd = -1;
         }
         else
         {
             // note: we don't need to waitForModifications() as, once we get to this block, we are only doing the flush
             // and any mutations have already been fully written into the segment (as we wait for it in the previous block).
-            nextMarker = lastMarkerOffset;
-            sectionEnd = nextMarker;
+            nextMarker = closing ? buffer.capacity() : lastMarkerOffset;
+            sectionEnd = lastMarkerOffset;
         }
 
 
-        if (flush || close)
+        if (flush || closing)
         {
             flush(startMarker, sectionEnd);
             if (cdcState == CDCState.CONTAINS)
-                writeCDCIndexFile(descriptor, sectionEnd, close);
+                writeCDCIndexFile(descriptor, sectionEnd, closing);
             lastSyncedOffset = lastMarkerOffset = nextMarker;
 
-            if (close)
+            if (closing)
                 internalClose();
 
             syncComplete.signalAll();
