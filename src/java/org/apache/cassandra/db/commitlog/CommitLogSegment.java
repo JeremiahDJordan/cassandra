@@ -631,9 +631,10 @@ public abstract class CommitLogSegment
         for (TableId tableId : getDirtyTableIds())
         {
             TableMetadata m = Schema.instance.getTableMetadata(tableId);
-            sb.append(m == null ? "<deleted>" : m.name).append(" (").append(tableId)
-              .append(", keyspace: ").append(m.keyspace)
-              .append(", dirty: ").append(tableDirty.get(tableId))
+            sb.append(m == null ? "<deleted>" : m.name).append(" (").append(tableId);
+            if (m != null)
+                sb.append(", keyspace: ").append(m.keyspace);
+            sb.append(", dirty: ").append(tableDirty.get(tableId))
               .append(", clean: ").append(tableClean.get(tableId))
               .append("), ");
         }
