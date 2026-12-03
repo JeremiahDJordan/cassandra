@@ -1,4 +1,5 @@
 5.0.9
+ * Release error frame payload once in PostV5 exception handler (CASSANDRA-21929)
  * Fix SAI searches: leaked postings inputs of range, prefix and pattern searches, queries with empty bounds on
    non-literal indexes, DESC inet, varint and decimal clustering columns, true booleans other than 0x01 and zero-byte
    values of DESC clustering columns (CNDB-20803)
