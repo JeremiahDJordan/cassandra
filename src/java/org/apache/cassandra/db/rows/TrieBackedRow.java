@@ -69,6 +69,7 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 import org.apache.cassandra.utils.memory.Cloner;
+import org.apache.cassandra.utils.memory.HeapCloner;
 
 import static org.apache.cassandra.db.partitions.TrieBackedPartition.BYTE_COMPARABLE_VERSION;
 import static org.apache.cassandra.db.partitions.TrieBackedPartition.mergeTombstoneRanges;
@@ -1190,8 +1191,8 @@ public class TrieBackedRow extends AbstractRow
         return new TrieBackedRow(columns, columnIds, cloner.clone(clustering), livenessInfo, deletion, minLocalDeletionTime, newTrie);
     }
 
-    /// Materializes the given row branch of a trie (e.g. a memtable row) directly as a [BTreeRow], cloning every cell
-    /// with the given cloner.
+    /// Materializes the given row branch of a trie (e.g. a memtable row) directly as a [BTreeRow], copying every cell
+    /// to the heap.
     ///
     /// The result has the same content as `BTreeRow.asBTreeRow(TrieBackedRow.create(metadata, clustering, data).clone(cloner))`,
     /// but is made with a single walk over the cells and complex column deletions of the trie, without building an
@@ -1204,7 +1205,7 @@ public class TrieBackedRow extends AbstractRow
     public static BTreeRow toBTreeRow(TableMetadata metadata,
                                       Clustering<?> clustering,
                                       DeletionAwareTrie<Object, TrieTombstoneMarker> data,
-                                      Cloner cloner)
+                                      HeapCloner cloner)
     {
         Columns columns = metadata.regularAndStaticColumns().columns(clustering == Clustering.STATIC_CLUSTERING);
         return data.process(Direction.FORWARD, new BTreeRowCopier(columns, clustering, cloner));
@@ -1220,7 +1221,7 @@ public class TrieBackedRow extends AbstractRow
     {
         private final Columns columns;
         private final BTreeRow.Builder builder;
-        private final Cloner cloner;
+        private final HeapCloner cloner;
 
         private LivenessInfo livenessInfo = LivenessInfo.EMPTY;
         private TrieTombstoneMarker.Covering rowDeletionTime;
@@ -1232,7 +1233,7 @@ public class TrieBackedRow extends AbstractRow
         private int complexDeletionCount;
         private int complexDeletionsAdded;
 
-        BTreeRowCopier(Columns columns, Clustering<?> clustering, Cloner cloner)
+        BTreeRowCopier(Columns columns, Clustering<?> clustering, HeapCloner cloner)
         {
             this.columns = columns;
             this.builder = BTreeRow.sortedBuilder();
@@ -1290,10 +1291,21 @@ public class TrieBackedRow extends AbstractRow
             ByteSource.Peekable pathBytes = ByteSource.preencoded(bytes, 0, byteLength);
             int columnIndex = (int) ByteSourceInverse.getVariableLengthUnsignedInteger(pathBytes);
             addComplexDeletionsUpTo(columnIndex);
+            if (content instanceof Cell)
+            {
+                builder.addCell(((Cell<?>) content).clone(cloner));
+                return;
+            }
+
+            // Make the cell directly from the trie's cell data, copying its value once.
             ColumnMetadata column = columns.getSimple(columnIndex);
-            Cell<?> cell = content instanceof Cell ? (Cell<?>) content
-                                                   : ((CellData<?, ?>) content).toCell(column, column.isComplex() ? cellPath(column, pathBytes) : null);
-            builder.addCell(cell.clone(cloner));
+            CellData<?, ?> cellData = (CellData<?, ?>) content;
+            builder.addCell(new BufferCell(column,
+                                           cellData.timestamp(),
+                                           cellData.ttl(),
+                                           cellData.localDeletionTimeAsUnsignedInt(),
+                                           cloner.clone(cellData.buffer()),
+                                           column.isComplex() ? cellPath(column, pathBytes) : null));
         }
 
         private void startRow()
