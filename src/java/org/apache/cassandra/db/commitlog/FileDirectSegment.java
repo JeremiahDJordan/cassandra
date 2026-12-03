@@ -45,7 +45,9 @@ public abstract class FileDirectSegment extends CommitLogSegment
         super.writeLogHeader();
         try
         {
-            channel.write((ByteBuffer) buffer.duplicate().flip());
+            ByteBuffer header = (ByteBuffer) buffer.duplicate().flip();
+            while (header.hasRemaining())
+                channel.write(header);
             manager.addSize(lastWrittenPos = buffer.position());
         }
         catch (IOException e)

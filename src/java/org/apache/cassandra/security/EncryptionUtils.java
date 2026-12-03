@@ -97,7 +97,8 @@ public class EncryptionUtils
         ByteBuffer intBuf = ByteBuffer.allocate(ENCRYPTED_BLOCK_HEADER_SIZE);
         intBuf.putInt(0, encryptLength);
         intBuf.putInt(4, plainTextLength);
-        channel.write(intBuf);
+        while (intBuf.hasRemaining())
+            channel.write(intBuf);
 
         try
         {
@@ -109,7 +110,8 @@ public class EncryptionUtils
         }
 
         outputBuffer.position(0).limit(encryptLength);
-        channel.write(outputBuffer);
+        while (outputBuffer.hasRemaining())
+            channel.write(outputBuffer);
         outputBuffer.position(0).limit(encryptLength);
 
         return outputBuffer;
