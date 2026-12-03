@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.WritableByteChannel;
 import java.util.HashMap;
 import java.util.Random;
 import javax.crypto.BadPaddingException;
@@ -92,6 +93,51 @@ public class EncryptionUtilsTest
 
         // normally, we'd just call BB.array(), but that gives you the *entire* backing array, not with any of the offsets (position,limit) applied.
         // thus, just for this test, we copy the array and perform an array-level comparison with those offsets
+        decryptedBuffer.limit(buf.length);
+        byte[] b = new byte[buf.length];
+        System.arraycopy(decryptedBuffer.array(), 0, b, 0, buf.length);
+        Assert.assertArrayEquals(buf, b);
+    }
+
+    @Test
+    public void encryptShortWrites() throws IOException
+    {
+        byte[] buf = new byte[(1 << 12) - 7];
+        random.nextBytes(buf);
+
+        CipherFactory cipherFactory = new CipherFactory(tdeOptions);
+        Cipher encryptor = cipherFactory.getEncryptor(tdeOptions.cipher, tdeOptions.key_alias);
+
+        File f = FileUtils.createTempFile("commitlog-enc-utils-", ".tmp");
+        f.deleteOnExit();
+        try (FileChannel channel = new RandomAccessFile(f.toJavaIOFile(), "rw").getChannel())
+        {
+            // each write writes at most 7 bytes, less than the block header
+            WritableByteChannel shortWrites = new WritableByteChannel()
+            {
+                public int write(ByteBuffer src) throws IOException
+                {
+                    ByteBuffer part = src.duplicate();
+                    part.limit(Math.min(src.limit(), src.position() + 7));
+                    int written = channel.write(part);
+                    src.position(src.position() + written);
+                    return written;
+                }
+
+                public boolean isOpen()
+                {
+                    return channel.isOpen();
+                }
+
+                public void close()
+                {
+                }
+            };
+            EncryptionUtils.encryptAndWrite(ByteBuffer.wrap(buf), shortWrites, true, encryptor);
+        }
+
+        Cipher decryptor = cipherFactory.getDecryptor(tdeOptions.cipher, tdeOptions.key_alias, encryptor.getIV());
+        ByteBuffer decryptedBuffer = EncryptionUtils.decrypt(RandomAccessReader.open(f), ByteBuffer.allocate(0), true, decryptor);
         decryptedBuffer.limit(buf.length);
         byte[] b = new byte[buf.length];
         System.arraycopy(decryptedBuffer.array(), 0, b, 0, buf.length);
