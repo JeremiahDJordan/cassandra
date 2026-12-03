@@ -198,8 +198,8 @@ public abstract class CommitLogStressTest
         try
         {
             DatabaseDescriptor.setCommitLogLocation(location);
-            DatabaseDescriptor.initializeCommitLogDiskAccessMode();
             DatabaseDescriptor.getRawConfig().commitlog_directory = location.path();
+            DatabaseDescriptor.initializeCommitLogDiskAccessMode();
             CommitLog commitLog = new CommitLog(CommitLogArchiver.disabled()).start();
             testLog(commitLog);
             assert !failed;
@@ -207,8 +207,8 @@ public abstract class CommitLogStressTest
         finally
         {
             DatabaseDescriptor.setCommitLogLocation(originalDir);
-            DatabaseDescriptor.initializeCommitLogDiskAccessMode();
             DatabaseDescriptor.getRawConfig().commitlog_directory = originalDir.path();
+            DatabaseDescriptor.initializeCommitLogDiskAccessMode();
         }
     }
 
