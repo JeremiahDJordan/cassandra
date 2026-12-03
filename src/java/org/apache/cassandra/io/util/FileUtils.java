@@ -30,6 +30,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
+import java.nio.channels.WritableByteChannel;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryNotEmptyException;
@@ -286,6 +287,25 @@ public final class FileUtils
         {
             throw PathUtils.propagateUnchecked(e, file.toPath(), true);
         }
+    }
+
+    /**
+     * Writes the buffer's remaining bytes to the channel; one write can write only some of them.
+     */
+    public static void writeFully(WritableByteChannel channel, ByteBuffer buffer) throws IOException
+    {
+        while (buffer.hasRemaining())
+            channel.write(buffer);
+    }
+
+    /**
+     * Writes the buffer's remaining bytes to the channel at the given file position; one write can write only some of
+     * them.
+     */
+    public static void writeFully(FileChannel channel, ByteBuffer buffer, long position) throws IOException
+    {
+        while (buffer.hasRemaining())
+            position += channel.write(buffer, position);
     }
 
     public static void closeQuietly(Closeable c)
