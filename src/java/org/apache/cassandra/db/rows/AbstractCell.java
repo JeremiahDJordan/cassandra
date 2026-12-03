@@ -22,6 +22,7 @@ import java.util.Objects;
 
 import org.apache.cassandra.db.DeletionPurger;
 import org.apache.cassandra.db.Digest;
+import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CollectionType;
@@ -48,6 +49,48 @@ public abstract class AbstractCell<V> extends Cell<V>
     public boolean isCounterCell()
     {
         return !isTombstone() && column.isCounterColumn();
+    }
+
+    @Override
+    public boolean isTombstone()
+    {
+        return isTombstone(localDeletionTimeAsUnsignedInt());
+    }
+
+    @Override
+    public long minDeletionTime()
+    {
+        int localDeletionTimeUnsignedInteger = localDeletionTimeAsUnsignedInt();
+        return isTombstone(localDeletionTimeUnsignedInteger) ? Long.MIN_VALUE : CellData.deletionTimeUnsignedIntegerToLong(localDeletionTimeUnsignedInteger);
+    }
+
+    private boolean isTombstone(int localDeletionTimeUnsignedInteger)
+    {
+        return localDeletionTimeUnsignedInteger != NO_DELETION_TIME_UNSIGNED_INTEGER && ttl() == NO_TTL;
+    }
+
+    @Override
+    public boolean isExpiring()
+    {
+        return ttl() != NO_TTL;
+    }
+
+    @Override
+    public boolean isLive(long nowInSec)
+    {
+        int localDeletionTimeUnsignedInteger = localDeletionTimeAsUnsignedInt();
+        return localDeletionTimeUnsignedInteger == NO_DELETION_TIME_UNSIGNED_INTEGER
+               || (ttl() != NO_TTL && nowInSec < CellData.deletionTimeUnsignedIntegerToLong(localDeletionTimeUnsignedInteger));
+    }
+
+    @Override
+    public int dataSizeWithoutPath()
+    {
+        // NOTE: TypeSizes.sizeof(localDeletionTime()) - method call like this is not eliminated by JIT in case of a megamorphic call
+        return TypeSizes.LONG_SIZE // timestamp()
+               + TypeSizes.INT_SIZE // ttl()
+               + TypeSizes.LONG_SIZE // localDeletionTime()
+               + valueSize();
     }
 
     public Cell<?> markCounterLocalToBeCleared()
