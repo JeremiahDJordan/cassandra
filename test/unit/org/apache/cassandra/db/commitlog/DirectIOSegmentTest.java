@@ -24,6 +24,7 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -34,6 +35,7 @@ import org.junit.Test;
 import net.openhft.chronicle.core.util.ThrowingFunction;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.SimpleCachedBufferPool;
 import org.apache.cassandra.utils.Generators;
@@ -43,6 +45,7 @@ import sun.nio.ch.DirectBuffer;
 
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
@@ -93,6 +96,11 @@ public class DirectIOSegmentTest
                 List<ByteBuffer[]> writes = recordWrites(channel, () -> {});
                 seg.lastSyncedOffset = start;
                 seg.flush(start, end);
+                if (start == end && start % fsBlockSize == 0)
+                {
+                    assertThat(writes).isEmpty();
+                    return;
+                }
                 assertThat(writes).hasSize(1);
 
                 // the first buffer is a view of the segment buffer, so its position is the file position
@@ -187,6 +195,7 @@ public class DirectIOSegmentTest
         ThrowingFunction<Path, FileChannel, IOException> channelFactory = path -> channel;
         ArgumentCaptor<ByteBuffer> bufCap = ArgumentCaptor.forClass(ByteBuffer.class);
         DirectIOSegment seg = new DirectIOSegment(manager, channelFactory, fsBlockSize);
+        recordWrites(channel, () -> {});
 
         AtomicLong size = new AtomicLong();
         doAnswer(i -> size.addAndGet(i.getArgument(0, Long.class))).when(manager).addSize(anyLong());
@@ -200,6 +209,53 @@ public class DirectIOSegmentTest
         }
 
         assertThat(size.get()).isEqualTo(bufSize);
+    }
+
+    @Test
+    public void testShortWrites() throws IOException
+    {
+        int fsBlockSize = 32;
+        int flushLimit = 4 * fsBlockSize;
+        ShortWriteChannel channel = new ShortWriteChannel(5 * fsBlockSize, fsBlockSize);
+        AtomicLong size = new AtomicLong();
+        DirectIOSegment seg = segment(channel.channel, fsBlockSize, size);
+        for (int i = 0; i < seg.buffer.capacity(); i++)
+            seg.buffer.put(i, (byte) i);
+
+        // one flush that ends on a block boundary, one that ends inside a block
+        seg.lastSyncedOffset = 0;
+        seg.flush(0, 2 * fsBlockSize);
+        seg.lastSyncedOffset = 2 * fsBlockSize;
+        seg.flush(2 * fsBlockSize, flushLimit - fsBlockSize / 2);
+
+        assertThat(Arrays.copyOf(channel.file, flushLimit)).isEqualTo(Arrays.copyOf(seg.buffer.array(), flushLimit));
+        assertThat(size.get()).isEqualTo(flushLimit);
+        assertThat(seg.onDiskSize()).isEqualTo(flushLimit);
+    }
+
+    @Test
+    public void testRetryAfterFailedShortWrite() throws IOException
+    {
+        int fsBlockSize = 32;
+        int flushLimit = 4 * fsBlockSize;
+        ShortWriteChannel channel = new ShortWriteChannel(5 * fsBlockSize, fsBlockSize, 2);
+        AtomicLong size = new AtomicLong();
+        DirectIOSegment seg = segment(channel.channel, fsBlockSize, size);
+        for (int i = 0; i < seg.buffer.capacity(); i++)
+            seg.buffer.put(i, (byte) i);
+
+        // the previous flush ended on a block boundary
+        seg.lastSyncedOffset = fsBlockSize;
+        channel.channel.position(fsBlockSize);
+        int end = flushLimit - fsBlockSize / 2;
+        assertThatExceptionOfType(FSWriteError.class).isThrownBy(() -> seg.flush(fsBlockSize, end));
+        assertThat(size.get()).isZero();
+
+        seg.flush(fsBlockSize, end);
+
+        assertThat(Arrays.copyOfRange(channel.file, fsBlockSize, flushLimit))
+            .isEqualTo(Arrays.copyOfRange(seg.buffer.array(), fsBlockSize, flushLimit));
+        assertThat(size.get()).isEqualTo(flushLimit);
     }
 
     @Test
@@ -226,6 +282,19 @@ public class DirectIOSegmentTest
         {
             pool.releaseBuffer(buf);
         }
+    }
+
+    private static DirectIOSegment segment(FileChannel channel, int fsBlockSize, AtomicLong size)
+    {
+        SimpleCachedBufferPool bufferPool = mock(SimpleCachedBufferPool.class);
+        AbstractCommitLogSegmentManager manager = mock(AbstractCommitLogSegmentManager.class,
+                                                       new MockSettingsImpl<>().useConstructor(CommitLog.instance, DatabaseDescriptor.getCommitLogLocation()));
+        doReturn(bufferPool).when(manager).getBufferPool();
+        doCallRealMethod().when(manager).getConfiguration();
+        when(bufferPool.createBuffer()).thenReturn(ByteBuffer.allocate(5 * fsBlockSize));
+        doAnswer(i -> size.addAndGet(i.getArgument(0, Long.class))).when(manager).addSize(anyLong());
+        doReturn(currentTimeMillis()).when(manager).getNextId();
+        return new DirectIOSegment(manager, path -> channel, fsBlockSize);
     }
 
     /**
