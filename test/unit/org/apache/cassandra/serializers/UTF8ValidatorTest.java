@@ -149,10 +149,16 @@ public class UTF8ValidatorTest
         ByteBuffer directBufferValue = ByteBuffer.allocateDirect(byteArrayValue.length);
         directBufferValue.put(byteArrayValue);
         directBufferValue.rewind();
+        // a slice of a heap buffer, so the value starts at a non-zero array offset after ASCII bytes
+        ByteBuffer slicedBufferValue = ByteBuffer.allocate(byteArrayValue.length + 2 + 2);
+        slicedBufferValue.put((byte) 'a').put((byte) 'a').put(byteArrayValue).put((byte) 'a').put((byte) 'a');
+        slicedBufferValue.position(2).limit(2 + byteArrayValue.length);
+        slicedBufferValue = slicedBufferValue.slice();
 
         assertFalse(UTF8Serializer.UTF8Validator.validate(byteArrayValue, ByteArrayAccessor.instance));
         assertFalse(UTF8Serializer.UTF8Validator.validate(bufferValue, ByteBufferAccessor.instance));
         assertFalse(UTF8Serializer.UTF8Validator.validate(directBufferValue, ByteBufferAccessor.instance));
+        assertFalse(UTF8Serializer.UTF8Validator.validate(slicedBufferValue, ByteBufferAccessor.instance));
     }
 
     private static byte[] toByteArray(int... bytes)
