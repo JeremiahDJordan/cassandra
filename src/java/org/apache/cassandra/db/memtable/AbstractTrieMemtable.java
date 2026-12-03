@@ -245,6 +245,18 @@ public abstract class AbstractTrieMemtable extends AbstractShardedMemtable
     }
 
     @Override
+    @VisibleForTesting
+    public void overwriteAllData()
+    {
+        super.overwriteAllData();
+        for (AbstractMemtableShard<?, ?> shard : getShards())
+        {
+            shard.allocator.overwriteAllData();
+            shard.data.overwriteAllBuffers();
+        }
+    }
+
+    @Override
     public void addMemoryUsageTo(MemoryUsage stats)
     {
         super.addMemoryUsageTo(stats);
