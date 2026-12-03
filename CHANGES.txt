@@ -1,4 +1,5 @@
 5.0.10
+ * Avoid serialization and deserialization for coordinator-local single partition data read (CASSANDRA-21354)
  * Support for add and replace in IntervalTree (CASSANDRA-20513)
  * Add SSTableIntervalTree latency metric (CASSANDRA-20502)
  * Fix bloom filter metrics counting the shared per-table BloomFilterTracker once per sstable and ignoring in-flight bloom filter memory of tables without live sstables (CNDB-9370)

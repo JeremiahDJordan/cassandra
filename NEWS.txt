@@ -281,6 +281,18 @@ New features
       imported, and a full rebuild (nodetool rebuild_index) always rewrites them.
     - The virtual table system_views.sstable_index_segments, of SAI index segments, is also available under its
       Apache Cassandra name, system_views.sai_sstable_index_segments, with the same columns.
+    - Single partition data reads served by the coordinator's local replica no longer serialize and deserialize the
+      response when it is small enough. The rows are kept as an in-memory partition instead, which saves the CPU time
+      spent on serializing and deserializing them and avoids allocating the rows and cells twice. A response that
+      exceeds either per-request limit is serialized in full, as before. The limits are set by the system properties
+      cassandra.data_response_in_memory_max_rows (128) and cassandra.data_response_in_memory_max_size (16KiB); reads at
+      ONE/LOCAL_ONE use cassandra.data_response_in_memory_max_rows_cl_one (512) and
+      cassandra.data_response_in_memory_max_size_cl_one (64KiB). A limit is disabled by setting it to 0 (0B for the
+      sizes), and disabling both limits of a tier disables the in-memory path for that tier. The limits are not enforced
+      in the middle of a range tombstone span, so a response may exceed them in that case. The ReadResponse metrics
+      InMemoryResponses, InMemoryRowLimitHits and InMemorySizeLimitHits count the responses kept in memory and the ones
+      serialized because of each limit. Responses kept in memory are not counted in the ReplicaResponseSize metrics.
+      (CASSANDRA-21354)
 
 Upgrading
 ---------
