@@ -1989,8 +1989,7 @@ public class DatabaseDescriptor
                 if (conf.commitlog_directory == null)
                     throw new ConfigurationException("commitlog_directory must be specified", false);
 
-                File commitLogLocation = new File(conf.commitlog_directory);
-                PathUtils.createDirectoriesIfNotExists(commitLogLocation.toPath());
+                File commitLogLocation = StorageProvider.instance.createDirectory(conf.commitlog_directory, StorageProvider.DirectoryType.COMMITLOG);
                 directIOSupported = FileUtils.isDirectIOSupported(commitLogLocation);
             }
             catch (IOError | ConfigurationException ex)
@@ -2041,7 +2040,7 @@ public class DatabaseDescriptor
                 with = "encryption";
             throw new ConfigurationException("commitlog_disk_access_mode = " + accessModeDirectIoPair.left + " is not supported with " + with + ". Please use 'auto' when unsure.", false);
         }
-        else if (!compressOrEncrypt && accessModeDirectIoPair.left != DiskAccessMode.mmap && accessModeDirectIoPair.left != DiskAccessMode.direct)
+        else if (!compressOrEncrypt && accessModeDirectIoPair.left != DiskAccessMode.mmap && accessModeDirectIoPair.left != DiskAccessMode.direct && accessModeDirectIoPair.left != DiskAccessMode.standard)
         {
             throw new ConfigurationException("commitlog_disk_access_mode = " + accessModeDirectIoPair.left + " is not supported. Please use 'auto' when unsure.", false);
         }

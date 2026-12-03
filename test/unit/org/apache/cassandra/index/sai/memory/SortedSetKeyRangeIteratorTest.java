@@ -300,6 +300,37 @@ public class SortedSetKeyRangeIteratorTest
         assertFalse(iterator.hasNext());
     }
 
+    /**
+     * A STATIC key added below a WIDE minimum after the iterator read its bounds is not returned.
+     */
+    @Test
+    public void testStaticKeyAddedBelowMinimum()
+    {
+        PrimaryKey bLow = wide(b, 1);
+        PrimaryKeys set = keys(bLow);
+
+        TrieMemoryIndex.SortedSetKeyRangeIterator iterator = iterator(set);
+        set.addAndIncrementFrequency(staticKey(b));
+        assertNextIs(iterator, bLow);
+        assertFalse(iterator.hasNext());
+    }
+
+    /**
+     * A key added below the minimum after a skip below it is not returned.
+     */
+    @Test
+    public void testKeyAddedBelowMinimumAfterSkip()
+    {
+        PrimaryKey bLow = wide(b, 1);
+        PrimaryKeys set = keys(bLow);
+
+        TrieMemoryIndex.SortedSetKeyRangeIterator iterator = iterator(set);
+        iterator.skipTo(FACTORY.createTokenOnly(a.getToken()));
+        set.addAndIncrementFrequency(wide(a, 1));
+        assertNextIs(iterator, bLow);
+        assertFalse(iterator.hasNext());
+    }
+
     private static TrieMemoryIndex.SortedSetKeyRangeIterator iterator(PrimaryKeys set)
     {
         return iterator(set, true);
@@ -307,7 +338,7 @@ public class SortedSetKeyRangeIteratorTest
 
     private static TrieMemoryIndex.SortedSetKeyRangeIterator iterator(PrimaryKeys set, boolean mayHaveStaticKeys)
     {
-        return new TrieMemoryIndex.SortedSetKeyRangeIterator(set.keys(), mayHaveStaticKeys, FACTORY);
+        return TrieMemoryIndex.SortedSetKeyRangeIterator.create(set, mayHaveStaticKeys, FACTORY);
     }
 
     private static void assertNextIs(TrieMemoryIndex.SortedSetKeyRangeIterator iterator, PrimaryKey expected)
