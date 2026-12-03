@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.config;
 
+import java.io.IOError;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.RuntimeMXBean;
@@ -1631,7 +1632,15 @@ public class DatabaseDescriptor
         {
             try
             {
-                directIOSupported = FileUtils.getBlockSize(getCommitLogLocation()) > 0;
+                if (conf.commitlog_directory == null)
+                    throw new ConfigurationException("commitlog_directory must be specified", false);
+
+                File commitLogLocation = StorageProvider.instance.createDirectory(conf.commitlog_directory, StorageProvider.DirectoryType.COMMITLOG);
+                directIOSupported = FileUtils.getBlockSize(commitLogLocation) > 0;
+            }
+            catch (IOError | ConfigurationException ex)
+            {
+                throw ex;
             }
             catch (RuntimeException e)
             {
