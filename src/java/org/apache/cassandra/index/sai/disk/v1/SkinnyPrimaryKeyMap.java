@@ -155,11 +155,8 @@ public class SkinnyPrimaryKeyMap implements PrimaryKeyMap
     public long rowIdFromPrimaryKey(PrimaryKey primaryKey)
     {
         long rowId = rowIdToTokenArray.indexOf(primaryKey.token().getLongValue());
-        // If the key is token only, the token is out of range, we are at the end of our keys, or we have skipped a token
-        // we can return straight away.
-        if (primaryKey.kind() == PrimaryKey.Kind.TOKEN ||
-            rowId < 0 ||
-            rowId + 1 == rowIdToTokenArray.length() || rowIdToTokenArray.get(rowId) != primaryKey.token().getLongValue())
+        // If the key is token only, the token is out of range or we have skipped a token we can return straight away.
+        if (primaryKey.kind() == PrimaryKey.Kind.TOKEN || rowId < 0 || rowIdToTokenArray.get(rowId) != primaryKey.token().getLongValue())
             return rowId;
         // Otherwise we need to check for token collision.
         return tokenCollisionDetection(primaryKey, rowId);
@@ -177,7 +174,16 @@ public class SkinnyPrimaryKeyMap implements PrimaryKeyMap
         if (token.isMinimum())
             return Long.MIN_VALUE;
 
-        return rowIdToTokenArray.indexOf(token.getLongValue());
+        long rowId = rowIdToTokenArray.indexOf(token.getLongValue());
+        if (rowId < 0)
+            return rowIdToTokenArray.length() - 1;
+        if (rowIdToTokenArray.get(rowId) != token.getLongValue())
+            return rowId - 1;
+        // Move to the last row of the token
+        long nextRowId = nextPartition(rowId);
+        while (nextRowId < rowIdToTokenArray.length() && rowIdToTokenArray.get(nextRowId) == token.getLongValue())
+            nextRowId = nextPartition(nextRowId);
+        return nextRowId - 1;
     }
 
     @Override
@@ -186,21 +192,34 @@ public class SkinnyPrimaryKeyMap implements PrimaryKeyMap
         FileUtils.closeQuietly(Arrays.asList(partitionKeyCursor, rowIdToTokenArray, rowIdToPartitionIdArray));
     }
 
-    // Look for token collision by if the ajacent token in the token array matches the
-    // current token. If we find a collision we need to compare the partition key instead.
+    // The rows of a token are in partition key order. Starting from the first row of the token, look for the partition
+    // of the key or the first partition after it. If there is none, return the first row of the next token, or a
+    // negative value if this is the last token.
     protected long tokenCollisionDetection(PrimaryKey primaryKey, long rowId)
     {
-        // Look for collisions while we haven't reached the end of the tokens and the tokens don't collide
-        while (rowId + 1 < rowIdToTokenArray.length() && primaryKey.token().getLongValue() == rowIdToTokenArray.get(rowId + 1))
+        while (rowId < rowIdToTokenArray.length() && rowIdToTokenArray.get(rowId) == primaryKey.token().getLongValue())
         {
-            // If we had a collision then see if the partition key for this row is >= to the lookup partition key
-            if (readPartitionKey(rowId).compareTo(primaryKey.partitionKey()) >= 0)
+            int cmp = readPartitionKey(rowId).compareTo(primaryKey.partitionKey());
+            if (cmp == 0)
+                return rowIdInPartition(primaryKey, rowId);
+            if (cmp > 0)
                 return rowId;
 
-            rowId++;
+            rowId = nextPartition(rowId);
         }
-        // Note: We would normally expect to get here without going into the while loop
+        return rowId < rowIdToTokenArray.length() ? rowId : -1;
+    }
+
+    // Returns the row of the key, or of the first key after it, in its partition starting at the supplied rowId
+    protected long rowIdInPartition(PrimaryKey primaryKey, long rowId)
+    {
         return rowId;
+    }
+
+    // Returns the first row of the partition after the partition starting at the supplied rowId
+    protected long nextPartition(long rowId)
+    {
+        return rowId + 1;
     }
 
     protected DecoratedKey readPartitionKey(long sstableRowId)

@@ -122,6 +122,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Fix SAI lookups of partition keys that share a token (CASSANDRA-XXXXX)
  * Skip empty unified compaction shards at the start of local ranges with fewer tokens than shards (CASSANDRA-XXXXX)
  * Replay the other mutations of a logged batch when one of its tables was dropped (CASSANDRA-XXXXX)
  * CONTAINS and CONTAINS KEY on frozen collections compare elements with the element type (CASSANDRA-XXXXX)

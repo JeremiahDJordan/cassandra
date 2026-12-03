@@ -26,7 +26,6 @@ import javax.annotation.concurrent.ThreadSafe;
 
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
-import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
@@ -144,31 +143,6 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
     }
 
     @Override
-    public long rowIdFromPrimaryKey(PrimaryKey primaryKey)
-    {
-        long rowId = rowIdToTokenArray.indexOf(primaryKey.token().getLongValue());
-
-        // If the key only has a token (initial range skip in the query), the token is out of range,
-        // or we have skipped a token, return the rowId from the token array.
-        if (primaryKey.kind() == PrimaryKey.Kind.TOKEN || rowId < 0 || rowIdToTokenArray.get(rowId) != primaryKey.token().getLongValue())
-            return rowId;
-
-        rowId = tokenCollisionDetection(primaryKey, rowId);
-
-        // Search the key store for the key in the same partition
-        return clusteringKeyCursor.clusteredSeekToKey(clusteringComparator.asByteComparable(primaryKey.clustering()), rowId, startOfNextPartition(rowId));
-    }
-
-    @Override
-    public long floor(Token token)
-    {
-        if (token.isMinimum())
-            return Long.MIN_VALUE;
-        long rowId = rowIdToTokenArray.indexOf(token.getLongValue());
-        return rowId < 0 ? rowId : startOfNextPartition(rowId) - 1;
-    }
-
-    @Override
     public void close()
     {
         super.close();
@@ -178,6 +152,19 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
     private Clustering<?> readClusteringKey(long sstableRowId)
     {
         return primaryKeyFactory.clusteringFromByteComparable(clusteringKeyCursor.seekToPointId(sstableRowId));
+    }
+
+    @Override
+    protected long rowIdInPartition(PrimaryKey primaryKey, long rowId)
+    {
+        // Search the key store for the key in the same partition
+        return clusteringKeyCursor.clusteredSeekToKey(clusteringComparator.asByteComparable(primaryKey.clustering()), rowId, startOfNextPartition(rowId));
+    }
+
+    @Override
+    protected long nextPartition(long rowId)
+    {
+        return startOfNextPartition(rowId);
     }
 
     // Returns the rowId of the next partition or the number of rows if supplied rowId is in the last partition
