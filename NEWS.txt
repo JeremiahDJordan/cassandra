@@ -205,6 +205,9 @@ Behaviour that differs from HCD 1.2:
       doesn't stream entire SSTables) fdatasync the data file, and the partition and row index files when indexes are
       encrypted, every `trickle_fsync_interval` (10 MiB by default) of uncompressed data. HCD 1.2 ignored
       `trickle_fsync` for these files. Set `trickle_fsync: false` to turn it off.
+    - With `commitlog_disk_access_mode: auto`, `disk_optimization_strategy: ssd` and an uncompressed, unencrypted
+      commit log, the commit log is written with direct I/O where the file system supports it, so a node restarted
+      with these settings can switch from mmap to direct I/O. Set `commitlog_disk_access_mode: mmap` to keep mmap.
 
 DIFFERENCES FROM APACHE CASSANDRA 5.0 (SAI AND VECTORS)
 =======================================================
