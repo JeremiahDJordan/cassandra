@@ -294,12 +294,13 @@ public class MemtableQuickTest extends CQLTester
 
         AbstractAllocatorMemtable memtable = (AbstractAllocatorMemtable) cfs.getCurrentMemtable();
         Assume.assumeTrue(memtable.shouldSwitch(ColumnFamilyStore.FlushReason.UNIT_TESTS));
-        Row staticRow, row, iteratedRow;
+        Row staticRow, row, partitionRow, iteratedRow;
         try (OpOrder.Group group = cfs.readOrdering.start())
         {
             Partition partition = memtable.getPartition(partitionKey(cfs, 1L));
             staticRow = partition.staticRow();
             row = partition.getRow(cfs.getComparator().make(1L));
+            partitionRow = partition.rowIterator().next();
             try (UnfilteredRowIterator iterator = memtable.rowIterator(partitionKey(cfs, 1L)))
             {
                 iteratedRow = (Row) iterator.next();
@@ -312,6 +313,7 @@ public class MemtableQuickTest extends CQLTester
 
         Assert.assertEquals(10, LongType.instance.compose(staticRow.getCell(s).buffer()).longValue());
         Assert.assertEquals(12, LongType.instance.compose(row.getCell(v).buffer()).longValue());
+        Assert.assertEquals(12, LongType.instance.compose(partitionRow.getCell(v).buffer()).longValue());
         Assert.assertEquals(12, LongType.instance.compose(iteratedRow.getCell(v).buffer()).longValue());
     }
 
