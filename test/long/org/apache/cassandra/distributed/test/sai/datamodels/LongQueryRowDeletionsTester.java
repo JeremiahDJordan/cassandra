@@ -20,11 +20,11 @@ import org.junit.Test;
 
 import org.apache.cassandra.index.sai.cql.datamodels.IndexQuerySupport;
 
-public class LongQueryWriteLifecycleUpgradeTest extends LongMultiNodeQueryTester
+abstract class LongQueryRowDeletionsTester extends LongMultiNodeQueryTester
 {
     @Test
-    public void testWriteLifecycleAfterUpgrade() throws Throwable
+    public void testRowDeletions() throws Throwable
     {
-        IndexQuerySupport.writeLifecycleAfterUpgrade(executor, dataModel.get(), sets);
+        IndexQuerySupport.rowDeletions(executor, dataModel.get(), sets);
     }
 }

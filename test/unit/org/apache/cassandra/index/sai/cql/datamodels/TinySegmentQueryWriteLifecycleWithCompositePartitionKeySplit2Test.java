@@ -13,18 +13,17 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+package org.apache.cassandra.index.sai.cql.datamodels;
 
-package org.apache.cassandra.distributed.test.sai.datamodels;
+import java.util.List;
 
-import org.junit.Test;
+import org.junit.runners.Parameterized;
 
-import org.apache.cassandra.index.sai.cql.datamodels.IndexQuerySupport;
-
-public class LongQueryWriteLifecycleTest extends LongMultiNodeQueryTester
+public class TinySegmentQueryWriteLifecycleWithCompositePartitionKeySplit2Test extends TinySegmentQueryWriteLifecycleTester
 {
-    @Test
-    public void testWriteLifecycle() throws Throwable
+    @Parameterized.Parameters(name = "{0}")
+    public static List<Object[]> params()
     {
-        IndexQuerySupport.writeLifecycle(executor, dataModel.get(), sets);
+        return allIndexVersionsParams(SingleNodeQueryTester::compositePartitionKeyParams, 2, 3);
     }
 }

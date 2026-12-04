@@ -20,7 +20,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.index.sai.cql.datamodels.IndexQuerySupport;
 
-public class LongQueryTimeToLiveUpgradeTest extends LongMultiNodeQueryTester
+abstract class LongQueryTimeToLiveUpgradeTester extends LongMultiNodeQueryTester
 {
     @Test
     public void testTimeToLiveAfterUpgrade() throws Throwable

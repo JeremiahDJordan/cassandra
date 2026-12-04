@@ -19,11 +19,11 @@ import java.util.List;
 
 import org.junit.runners.Parameterized;
 
-public class LongQueryWriteLifecycleWithBaseModelTest extends QueryWriteLifecycleTester
+public class LongQueryTimeToLiveWithCompositePartitionKeySplit2Test extends QueryTimeToLiveTester
 {
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params()
     {
-        return allIndexVersionsParams(SingleNodeQueryTester::baseDataModelParamsLarge);
+        return allIndexVersionsParams(SingleNodeQueryTester::compositePartitionKeyParamsLarge, 2, 3);
     }
 }
