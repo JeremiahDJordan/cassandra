@@ -24,6 +24,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Random;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 
 import com.google.common.collect.ImmutableMap;
 
@@ -49,9 +50,20 @@ import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.schema.KeyspaceParams;
 
 /**
- * Since this test depends on byteman rules being setup during initialization, you shouldn't add tests to this class
+ * Since this test depends on byteman rules being setup during initialization, the daemon is initialized by the first
+ * test to run rather than in a {@code @BeforeClass}, and each test restarts the commit log.
  */
 @RunWith(BMUnitRunner.class)
+@BMRules(rules = {@BMRule(name = "Acquire Semaphore before sync",
+                          targetClass = "AbstractCommitLogService$SyncRunnable",
+                          targetMethod = "run",
+                          targetLocation = "AT INVOKE org.apache.cassandra.db.commitlog.CommitLog.sync(boolean)",
+                          action = "org.apache.cassandra.db.commitlog.CommitLogSegmentBackpressureTest.allowSync.acquire()"),
+                  @BMRule(name = "Release Semaphore after sync",
+                          targetClass = "AbstractCommitLogService$SyncRunnable",
+                          targetMethod = "run",
+                          targetLocation = "AFTER INVOKE org.apache.cassandra.db.commitlog.CommitLog.sync(boolean)",
+                          action = "org.apache.cassandra.db.commitlog.CommitLogSegmentBackpressureTest.allowSync.release()")})
 public class CommitLogSegmentBackpressureTest
 {
     //Block commit log service from syncing
@@ -63,45 +75,15 @@ public class CommitLogSegmentBackpressureTest
 
     private final static byte[] entropy = new byte[1024 * 256];
 
+    private static boolean initialized;
+
     @Test
-    @BMRules(rules = {@BMRule(name = "Acquire Semaphore before sync",
-                              targetClass = "AbstractCommitLogService$SyncRunnable",
-                              targetMethod = "run",
-                              targetLocation = "AT INVOKE org.apache.cassandra.db.commitlog.CommitLog.sync(boolean)",
-                              action = "org.apache.cassandra.db.commitlog.CommitLogSegmentBackpressureTest.allowSync.acquire()"),
-                      @BMRule(name = "Release Semaphore after sync",
-                              targetClass = "AbstractCommitLogService$SyncRunnable",
-                              targetMethod = "run",
-                              targetLocation = "AFTER INVOKE org.apache.cassandra.db.commitlog.CommitLog.sync(boolean)",
-                              action = "org.apache.cassandra.db.commitlog.CommitLogSegmentBackpressureTest.allowSync.release()")})
     public void testCompressedCommitLogBackpressure() throws Throwable
     {
-        // Perform all initialization before making CommitLog.Sync blocking
-        // Doing the initialization within the method guarantee that Byteman has performed its injections when we start
-        new Random().nextBytes(entropy);
-        DatabaseDescriptor.daemonInitialization();
-        DatabaseDescriptor.setCommitLogCompression(new ParameterizedClass("LZ4Compressor", ImmutableMap.of()));
-        DatabaseDescriptor.setCommitLogSegmentSize(1);
-        DatabaseDescriptor.setCommitLogSync(CommitLogSync.periodic);
-        DatabaseDescriptor.setCommitLogSyncPeriod(10 * 1000);
-        DatabaseDescriptor.setCommitLogMaxCompressionBuffersPerPool(3);
-        DatabaseDescriptor.initializeCommitLogDiskAccessMode();
-        SchemaLoader.prepareServer();
-        SchemaLoader.createKeyspace(KEYSPACE1,
-                                    KeyspaceParams.simple(1),
-                                    SchemaLoader.standardCFMD(KEYSPACE1, STANDARD1, 0, AsciiType.instance, BytesType.instance),
-                                    SchemaLoader.standardCFMD(KEYSPACE1, STANDARD2, 0, AsciiType.instance, BytesType.instance));
-
-        CompactionManager.instance.disableAutoCompaction();
-
-        ColumnFamilyStore cfs1 = Keyspace.open(KEYSPACE1).getColumnFamilyStore(STANDARD1);
-
-        final Mutation m = new RowUpdateBuilder(cfs1.metadata(), 0, "k").clustering("bytes")
-                                                                      .add("val", ByteBuffer.wrap(entropy))
-                                                                      .build();
+        Mutation m = initialize(5);
 
         Thread dummyThread = new Thread(() -> {
-            for (int i = 0; i < 20; i++)
+            for (int i = 0; i < 40; i++)
                 CommitLog.instance.add(m);
         });
 
@@ -114,19 +96,19 @@ public class CommitLogSegmentBackpressureTest
 
             AbstractCommitLogSegmentManager clsm = CommitLog.instance.segmentManager;
 
-            Util.spinAssertEquals(3, () -> clsm.getActiveSegments().size(), 5);
+            Util.spinAssertEquals(5, () -> clsm.getActiveSegments().size(), 5);
 
             Thread.sleep(1000);
 
-            // Should only be able to create 3 segments not 7 because it blocks waiting for truncation that never comes
-            Assert.assertEquals(3, clsm.getActiveSegments().size());
+            // Should only be able to create 5 segments not 14 because it blocks waiting for truncation that never comes
+            Assert.assertEquals(5, clsm.getActiveSegments().size());
 
             // Discard the currently active segments so allocation can continue.
             // Take snapshot of the list, otherwise this will also discard newly allocated segments.
             new ArrayList<>(clsm.getActiveSegments()).forEach( clsm::archiveAndDiscard );
 
             // The allocated count should reach the limit again.
-            Util.spinAssertEquals(3, () -> clsm.getActiveSegments().size(), 5);
+            Util.spinAssertEquals(5, () -> clsm.getActiveSegments().size(), 5);
         }
         finally
         {
@@ -142,5 +124,67 @@ public class CommitLogSegmentBackpressureTest
         {
             Thread.currentThread().interrupt();
         }
+    }
+
+    @Test
+    public void testCompressedCommitLogBelowBufferSpace() throws Throwable
+    {
+        Mutation m = initialize(16);
+
+        Thread dummyThread = new Thread(() -> {
+            for (int i = 0; i < 20; i++)
+                CommitLog.instance.add(m);
+        });
+
+        allowSync.acquire();
+        try
+        {
+            dummyThread.start();
+            dummyThread.join(TimeUnit.SECONDS.toMillis(10));
+
+            Assert.assertFalse(dummyThread.isAlive());
+            Assert.assertTrue(CommitLog.instance.segmentManager.getActiveSegments().size() > 3);
+        }
+        finally
+        {
+            allowSync.release();
+            dummyThread.join();
+        }
+    }
+
+    /**
+     * Restarts the commit log with 1MiB compressed segments, 3 buffers kept for reuse and the given buffer space, and
+     * returns a mutation of a quarter of a segment.
+     */
+    private static Mutation initialize(int bufferSpaceInMiB) throws Throwable
+    {
+        // Perform all initialization before making CommitLog.Sync blocking
+        // Doing the initialization within the method guarantee that Byteman has performed its injections when we start
+        if (!initialized)
+        {
+            new Random().nextBytes(entropy);
+            DatabaseDescriptor.daemonInitialization();
+            DatabaseDescriptor.setCommitLogCompression(new ParameterizedClass("LZ4Compressor", ImmutableMap.of()));
+            DatabaseDescriptor.setCommitLogSegmentSize(1);
+            DatabaseDescriptor.setCommitLogSync(CommitLogSync.periodic);
+            DatabaseDescriptor.setCommitLogSyncPeriod(10 * 1000);
+            DatabaseDescriptor.setCommitLogMaxCompressionBuffersPerPool(3);
+            DatabaseDescriptor.initializeCommitLogDiskAccessMode();
+            SchemaLoader.prepareServer();
+            SchemaLoader.createKeyspace(KEYSPACE1,
+                                        KeyspaceParams.simple(1),
+                                        SchemaLoader.standardCFMD(KEYSPACE1, STANDARD1, 0, AsciiType.instance, BytesType.instance),
+                                        SchemaLoader.standardCFMD(KEYSPACE1, STANDARD2, 0, AsciiType.instance, BytesType.instance));
+
+            CompactionManager.instance.disableAutoCompaction();
+            initialized = true;
+        }
+        DatabaseDescriptor.setCommitLogBufferSpace(bufferSpaceInMiB);
+        CommitLog.instance.resetUnsafe(true);
+
+        ColumnFamilyStore cfs1 = Keyspace.open(KEYSPACE1).getColumnFamilyStore(STANDARD1);
+        return new RowUpdateBuilder(cfs1.metadata(), 0, "k").clustering("bytes")
+                                                           .add("val", ByteBuffer.wrap(entropy))
+                                                           .build();
     }
 }
