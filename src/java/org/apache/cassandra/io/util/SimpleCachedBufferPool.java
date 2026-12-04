@@ -109,14 +109,11 @@ public class SimpleCachedBufferPool
     }
 
     /**
-     * Checks if the number of used buffers has exceeded the maximum number of cached buffers.
-     *
-     * @return {@code true} if the number of used buffers has exceeded the maximum number of cached buffers,
-     * {@code false} otherwise.
+     * @return the number of buffers created and not yet released.
      */
-    public boolean atLimit()
+    public int usedBuffers()
     {
-        return usedBuffers.get() >= maxBufferPoolSize;
+        return usedBuffers.get();
     }
 
     @Override

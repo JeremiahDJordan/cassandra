@@ -343,6 +343,12 @@ Upgrading
       -Dcassandra.trie_index_format_version must be a released bti version (aa, ac, ad, ba, bb, ca, cb, cc or da);
       other values fail startup.
       Snapshots and backups taken outside of the mode aren't rewritten.
+    - Commit logs written with direct or standard I/O, compression or encryption can use up to the new
+      `commitlog_buffer_space` (the smaller of 1GiB and 1/8 of the heap by default) for the buffers of segments that
+      are not yet synced, instead of `commitlog_max_compression_buffers_in_pool` (3) segments, so writes no longer wait
+      for a new segment whenever one sync takes longer than filling two segments. The buffers are on-heap with
+      encryption or a compressor that uses on-heap buffers, such as Deflate, and off-heap otherwise. Set
+      `commitlog_buffer_space: 0MiB` to keep the previous limit.
 
 5.0.9
 =====
