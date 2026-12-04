@@ -17,6 +17,8 @@
  */
 package org.apache.cassandra.net;
 
+import java.util.HashMap;
+import java.util.Map;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.io.IVersionedSerializer;
@@ -43,44 +45,47 @@ import static org.apache.cassandra.locator.InetAddressAndPort.FwdFrmSerializer.f
  */
 public enum ParamType
 {
-    FORWARD_TO                       (0,  ForwardingInfo.serializer),
-    RESPOND_TO                       (1,  fwdFrmSerializer),
+    FORWARD_TO                       (0,  "FWD_TO",          ForwardingInfo.serializer),
+    RESPOND_TO                       (1,  "FWD_FRM",         fwdFrmSerializer),
 
-    TRACE_SESSION                    (5,  TimeUUID.Serializer.instance),
-    TRACE_TYPE                       (6,  Tracing.traceTypeSerializer),
+    TRACE_SESSION                    (5,  "TraceSession",    TimeUUID.Serializer.instance),
+    TRACE_TYPE                       (6,  "TraceType",       Tracing.traceTypeSerializer),
 
-    TOMBSTONE_FAIL                   (8,  Int32Serializer.serializer),
-    TOMBSTONE_WARNING                (9,  Int32Serializer.serializer),
-    LOCAL_READ_SIZE_FAIL             (10, Int64Serializer.serializer),
-    LOCAL_READ_SIZE_WARN             (11, Int64Serializer.serializer),
-    ROW_INDEX_READ_SIZE_FAIL         (12, Int64Serializer.serializer),
-    ROW_INDEX_READ_SIZE_WARN         (13, Int64Serializer.serializer),
-    CUSTOM_MAP                       (14, CustomParamsSerializer.serializer),
-    SNAPSHOT_RANGES                  (15, RangesSerializer.serializer),
-    TOO_MANY_REFERENCED_INDEXES_WARN (16, Int32Serializer.serializer),
-    TOO_MANY_REFERENCED_INDEXES_FAIL (17, Int32Serializer.serializer),
+    TOMBSTONE_FAIL                   (8,  "TSF",             Int32Serializer.serializer),
+    TOMBSTONE_WARNING                (9,  "TSW",             Int32Serializer.serializer),
+    LOCAL_READ_SIZE_FAIL             (10, "LRSF",            Int64Serializer.serializer),
+    LOCAL_READ_SIZE_WARN             (11, "LRSW",            Int64Serializer.serializer),
+    ROW_INDEX_READ_SIZE_FAIL         (12, "RIRSF",           Int64Serializer.serializer),
+    ROW_INDEX_READ_SIZE_WARN         (13, "RIRSW",           Int64Serializer.serializer),
+    CUSTOM_MAP                       (14, "CUSTOM",          CustomParamsSerializer.serializer),
+    SNAPSHOT_RANGES                  (15, "SNAPSHOT_RANGES", RangesSerializer.serializer),
+    TOO_MANY_REFERENCED_INDEXES_WARN (16, "TMRIW",           Int32Serializer.serializer),
+    TOO_MANY_REFERENCED_INDEXES_FAIL (17, "TMRIF",           Int32Serializer.serializer),
     /**
      * Messages with tracing sessions are decorated with the traced keyspace.
      */
-    TRACE_KEYSPACE                   (18, StringSerializer.serializer),
+    TRACE_KEYSPACE                   (18, "TraceKeyspace",   StringSerializer.serializer),
     /**
      * Failure response messages contain verb name of the incoming message.
      */
-    REQUEST_VERB_NAME                (19, StringSerializer.serializer);
+    REQUEST_VERB_NAME                (19, "RequestVerbName", StringSerializer.serializer);
 
     final int id;
+    @Deprecated(since = "4.0") final String legacyAlias; // pre-4.0 we used to serialize entire param name string
     final IVersionedSerializer serializer;
 
-    ParamType(int id, IVersionedSerializer serializer)
+    ParamType(int id, String legacyAlias, IVersionedSerializer serializer)
     {
         if (id < 0)
             throw new IllegalArgumentException("ParamType id must be non-negative");
 
         this.id = id;
+        this.legacyAlias = legacyAlias;
         this.serializer = serializer;
     }
 
     private static final ParamType[] idToTypeMap;
+    private static final Map<String, ParamType> aliasToTypeMap;
 
     static
     {
@@ -91,6 +96,7 @@ public enum ParamType
             max = max(t.id, max);
 
         ParamType[] idMap = new ParamType[max + 1];
+        Map<String, ParamType> aliasMap = new HashMap<>();
 
         for (ParamType type : types)
         {
@@ -98,9 +104,12 @@ public enum ParamType
                 throw new RuntimeException("Two ParamType-s that map to the same id: " + type.id);
             idMap[type.id] = type;
 
+            if (aliasMap.put(type.legacyAlias, type) != null)
+                throw new RuntimeException("Two ParamType-s that map to the same legacy alias: " + type.legacyAlias);
         }
 
         idToTypeMap = idMap;
+        aliasToTypeMap = aliasMap;
     }
 
     @Nullable
@@ -112,4 +121,9 @@ public enum ParamType
         return id < idToTypeMap.length ? idToTypeMap[id] : null;
     }
 
+    @Nullable
+    static ParamType lookUpByAlias(String alias)
+    {
+        return aliasToTypeMap.get(alias);
+    }
 }

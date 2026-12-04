@@ -548,6 +548,40 @@ public class ColumnFilterTest
     private void testRoundTrips(ColumnFilter cf)
     {
         testRoundTrip(cf, MessagingService.VERSION_40);
+        testPre40RoundTrip(cf);
+    }
+
+    /**
+     * Before 4.0 fetching all regular columns meant fetching all static columns too: a filter that fetches only the
+     * queried static columns is read back as one that fetches all columns.
+     */
+    private void testPre40RoundTrip(ColumnFilter columnFilter)
+    {
+        try
+        {
+            int version = MessagingService.VERSION_3014;
+            DataOutputBuffer output = new DataOutputBuffer();
+            serializer.serialize(columnFilter, output, version);
+            Assert.assertEquals(serializer.serializedSize(columnFilter, version), output.position());
+            Assert.assertEquals(0, output.buffer().get(0) & 0x08);
+            DataInputPlus input = new DataInputBuffer(output.buffer(), false);
+            ColumnFilter deserialized = serializer.deserialize(input, version, metadata);
+
+            if (columnFilter.fetchesAllColumns(false) && !columnFilter.fetchesAllColumns(true))
+            {
+                Assert.assertTrue(deserialized.fetchesAllColumns(true));
+                Assert.assertEquals(columnFilter.queriedColumns(), deserialized.queriedColumns());
+                Assert.assertEquals(columnFilter.fetchedColumns(), deserialized.fetchedColumns());
+            }
+            else
+            {
+                Assert.assertEquals(columnFilter, deserialized);
+            }
+        }
+        catch (IOException e)
+        {
+            throw Throwables.cleaned(e);
+        }
     }
 
     private void testRoundTrip(ColumnFilter columnFilter, int version)

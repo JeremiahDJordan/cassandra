@@ -42,6 +42,8 @@ public class InetAddressAndPortSerializerTest
             testAddress(ipv4, version.value);
             testAddress(ipv6, version.value);
         }
+        testAddress(ipv4, MessagingService.VERSION_3014);
+        testAddress(ipv6, MessagingService.VERSION_3014);
     }
 
     private void testAddress(InetAddressAndPort address, int version) throws Exception

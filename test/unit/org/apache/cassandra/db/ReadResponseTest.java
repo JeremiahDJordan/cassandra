@@ -173,6 +173,8 @@ public class ReadResponseTest
         // check that roundtripping through ReadResponse.serializer behaves as expected
         for (MessagingService.Version version : MessagingService.Version.supportedVersions())
             roundTripSerialization(response, version.value);
+        // ReadResponses from pre-4.0 nodes never contain a repaired data digest: check that the defaults are applied
+        roundTripSerialization(response, MessagingService.VERSION_3014);
 
     }
 
@@ -185,10 +187,19 @@ public class ReadResponseTest
 
             DataInputBuffer in = new DataInputBuffer(out.buffer(), false);
             ReadResponse deser = ReadResponse.serializer.deserialize(in, version);
-            assertTrue(version >= MessagingService.VERSION_40);
-            assertTrue(deser.mayIncludeRepairedDigest());
-            assertEquals(response.repairedDataDigest(), deser.repairedDataDigest());
-            assertEquals(response.isRepairedDigestConclusive(), deser.isRepairedDigestConclusive());
+            if (version < MessagingService.VERSION_40)
+            {
+                assertFalse(deser.mayIncludeRepairedDigest());
+                // even though that means they should never be used, verify that the default values are present
+                assertEquals(ByteBufferUtil.EMPTY_BYTE_BUFFER, deser.repairedDataDigest());
+                assertTrue(deser.isRepairedDigestConclusive());
+            }
+            else
+            {
+                assertTrue(deser.mayIncludeRepairedDigest());
+                assertEquals(response.repairedDataDigest(), deser.repairedDataDigest());
+                assertEquals(response.isRepairedDigestConclusive(), deser.isRepairedDigestConclusive());
+            }
         }
         catch (IOException e)
         {

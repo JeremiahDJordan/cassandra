@@ -72,6 +72,8 @@ import org.apache.cassandra.utils.concurrent.Future;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;
+import static org.apache.cassandra.net.MessagingService.VERSION_30;
+import static org.apache.cassandra.net.MessagingService.VERSION_3014;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
@@ -497,6 +499,10 @@ public class CounterMutation implements IMutation
     {
         switch (version)
         {
+            case VERSION_30:
+            case VERSION_3014:
+                // the size of the mutation is cached
+                return (int) serializer.serializedSize(this, version);
             case VERSION_40:
                 if (serializedSize40 == 0)
                     serializedSize40 = (int) serializer.serializedSize(this, VERSION_40);

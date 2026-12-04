@@ -132,22 +132,22 @@ public enum RequestFailureReason
         @Override
         public void serialize(RequestFailureReason reason, DataOutputPlus out, int version) throws IOException
         {
-            assert version >= VERSION_40;
-            out.writeUnsignedVInt32(codeFor(reason, version));
+            if (version < VERSION_40)
+                out.writeShort(codeFor(reason, version));
+            else
+                out.writeUnsignedVInt32(codeFor(reason, version));
         }
 
         @Override
         public RequestFailureReason deserialize(DataInputPlus in, int version) throws IOException
         {
-            assert version >= VERSION_40;
-            return fromCode(in.readUnsignedVInt32());
+            return fromCode(version < VERSION_40 ? in.readUnsignedShort() : in.readUnsignedVInt32());
         }
 
         @Override
         public long serializedSize(RequestFailureReason reason, int version)
         {
-            assert version >= VERSION_40;
-            return VIntCoding.computeUnsignedVIntSize(codeFor(reason, version));
+            return version < VERSION_40 ? 2 : VIntCoding.computeUnsignedVIntSize(codeFor(reason, version));
         }
 
         /**
