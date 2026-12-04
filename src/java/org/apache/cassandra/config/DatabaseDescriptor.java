@@ -2966,7 +2966,7 @@ public class DatabaseDescriptor
      */
     public static long getDataFileDirectoriesMinTotalSpaceInGB()
     {
-        File[] dataDirectories = getAllDataFileLocations();
+        File[] dataDirectories = getNonLocalSystemKeyspacesDataFileLocations();
         if (dataDirectories.length == 0)
         {
             return 0L;
