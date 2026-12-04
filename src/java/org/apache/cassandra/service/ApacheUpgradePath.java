@@ -65,7 +65,10 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     /** The file of the metadata directory that holds the last compatibility mode the node started in. */
     public static final String FILE = "last_compatibility_mode";
 
-    /** The gossip state that holds the node's modes, a padding state that no release reads. */
+    /**
+     * The gossip state that holds the node's modes, a padding state that Apache Cassandra 5.0 ignores. Peers at
+     * messaging version 12 don't get it, as Apache Cassandra 4.0 and 4.1 can't deserialize it.
+     */
     public static final ApplicationState GOSSIP_STATE = ApplicationState.X10;
 
     /** The Apache Cassandra major release this line's path is compatible with. */
