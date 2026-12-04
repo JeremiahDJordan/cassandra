@@ -27,6 +27,7 @@ import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.upgrade.MixedModePaxosTestBase.FakePaxosHelper;
 
 import static java.lang.String.format;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
 
 public class MixedModePaxosTTLTest extends UpgradeTestBase
 {
@@ -62,6 +63,7 @@ public class MixedModePaxosTTLTest extends UpgradeTestBase
         .nodes(3)
         .nodesToUpgrade(1)
         .upgradesToCurrentFrom(v40)
+        .runBeforeNodeRestart((cluster, node) -> cluster.get(node).config().set("storage_compatibility_mode", CASSANDRA_4.toString()))
         .setup(cluster -> {
             cluster.schemaChange(format("CREATE KEYSPACE %s WITH REPLICATION={'class': 'SimpleStrategy', 'replication_factor': '2'}", keyspace));
             cluster.schemaChange(format("CREATE TABLE %s.%s (k int primary key, v int) " +

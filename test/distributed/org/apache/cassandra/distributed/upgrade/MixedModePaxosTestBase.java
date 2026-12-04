@@ -27,7 +27,6 @@ import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SimpleBuilders;
 import org.apache.cassandra.db.marshal.Int32Type;
@@ -44,6 +43,7 @@ import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static java.lang.String.format;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
 
 public abstract class MixedModePaxosTestBase extends UpgradeTestBase
 {
@@ -84,6 +84,7 @@ public abstract class MixedModePaxosTestBase extends UpgradeTestBase
         .nodes(2)
         .nodesToUpgrade(1)
         .upgradesToCurrentFrom(v40)
+        .runBeforeNodeRestart((cluster, node) -> cluster.get(node).config().set("storage_compatibility_mode", CASSANDRA_4.toString()))
         .setup(cluster -> {
             cluster.schemaChange(format("CREATE TABLE %s.%s (k int primary key, v int) " +
                                         "WITH gc_grace_seconds=%s", keyspace, table, gcGrace));
@@ -170,7 +171,7 @@ public abstract class MixedModePaxosTestBase extends UpgradeTestBase
 
             this.key = ByteBufferUtil.bytes(key);
             Row row = new SimpleBuilders.RowBuilder(metadata).add("v", (int) key).build();
-            DecoratedKey decoratedKey = DatabaseDescriptor.getPartitioner().decorateKey(this.key);
+            DecoratedKey decoratedKey = metadata.partitioner.decorateKey(this.key);
             this.update = PartitionUpdate.singleRowUpdate(metadata, decoratedKey, row);
 
 
