@@ -19,19 +19,21 @@ package org.apache.cassandra.db.commitlog;
 
 import java.util.concurrent.TimeUnit;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.utils.MonotonicClock;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.SYNC_LAG_FACTOR;
-
 class PeriodicCommitLogService extends AbstractCommitLogService
 {
-    private static final long blockWhenSyncLagsNanos = (long) (TimeUnit.MILLISECONDS.toNanos(DatabaseDescriptor.getCommitLogSyncPeriod()) * SYNC_LAG_FACTOR.getDouble());
+    @VisibleForTesting
+    final long blockWhenSyncLagsNanos;
 
     public PeriodicCommitLogService(final CommitLog commitLog, MonotonicClock clock)
     {
         super(commitLog, "PERIODIC-COMMIT-LOG-SYNCER", DatabaseDescriptor.getCommitLogSyncPeriod(), clock,
               !(commitLog.configuration.useCompression() || commitLog.configuration.useEncryption()));
+        blockWhenSyncLagsNanos = TimeUnit.MILLISECONDS.toNanos(DatabaseDescriptor.getPeriodicCommitLogSyncBlock());
     }
 
     protected void maybeWaitForSync(CommitLogSegment.Allocation alloc)
