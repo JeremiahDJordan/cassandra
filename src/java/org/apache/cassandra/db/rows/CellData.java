@@ -27,7 +27,9 @@ import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.marshal.ValueAccessor;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.CassandraUInt;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.memory.ByteBufferCloner;
 import org.apache.cassandra.utils.memory.Cloner;
 
@@ -56,7 +58,10 @@ public interface CellData<V, C extends CellData<?, ?>> extends IDataSize
 
     public static long getVersionedMaxDeletiontionTime()
     {
-        if (DatabaseDescriptor.getStorageCompatibilityModeForWrites().isBefore(5))
+        // Nodes of this release in HCD_1 and CASSANDRA_4 advertise the messaging version of UPGRADING, so in UPGRADING
+        // only a node that comes from CASSANDRA_5, beside peers from Apache Cassandra 5.0, can go by the cluster version.
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityModeForWrites();
+        if (mode.isBefore(5) || (mode == StorageCompatibilityMode.UPGRADING && !ApacheUpgradePath.isUpgradingAfterCassandra5()))
             return MAX_DELETION_TIME_2038_LEGACY_CAP;
 
         if (DatabaseDescriptor.getStorageCompatibilityMode().disabled())
