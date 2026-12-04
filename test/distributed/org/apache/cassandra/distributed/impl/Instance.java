@@ -896,7 +896,11 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 JVMStabilityInspector.removeShutdownHooks();
             }
 
-            error = parallelRun(error, executor, StorageService.instance::disableAutoCompaction);
+            error = parallelRun(error, executor, () -> {
+                // a start refused after loading the schema but before initializing the keyspaces can't open the distributed ones
+                if (Keyspace.isInitialized() || Schema.instance.distributedKeyspaces().isEmpty())
+                    StorageService.instance.disableAutoCompaction();
+            });
             while (CompactionManager.instance.hasOngoingOrPendingTasks() && !Thread.currentThread().isInterrupted())
             {
                 inInstancelogger.info("Waiting for compactions to finish");
