@@ -39,6 +39,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nonnull;
@@ -886,7 +887,7 @@ public class StorageProxy implements StorageProxyMBean
         if (shouldBlock)
         {
             AbstractReplicationStrategy rs = replicaPlan.replicationStrategy();
-            responseHandler = rs.getWriteResponseHandler(replicaPlan, null, WriteType.SIMPLE, proposal::makeMutation, requestTime);
+            responseHandler = rs.getWriteResponseHandler(replicaPlan, null, WriteType.SIMPLE, proposal, requestTime);
         }
 
         Message<Commit> message = Message.outWithFlag(PAXOS_COMMIT_REQ, proposal, MessageFlag.CALL_BACK_ON_FAILURE);
@@ -917,7 +918,7 @@ public class StorageProxy implements StorageProxyMBean
                 }
                 if (allowHints && shouldHint(replica))
                 {
-                    submitHint(proposal.makeMutation(), replica, null);
+                    submitHint(proposal, replica);
                 }
             }
         }
@@ -3344,6 +3345,17 @@ public class StorageProxy implements StorageProxyMBean
         return submitHint(mutation, EndpointsForToken.of(target.range().right, target), responseHandler);
     }
 
+    /**
+     * Hints a Paxos commit as created in its ballot's millisecond, so that hint replay drops it if the table was
+     * truncated in or after that millisecond, as it drops every hint created in the millisecond of a truncation.
+     */
+    public static Future<Void> submitHint(Commit commit, Replica target)
+    {
+        EndpointsForToken targets = EndpointsForToken.of(target.range().right, target);
+        Replicas.assertFull(targets);
+        return submitHint(commit.makeMutation(), targets.endpoints(), null, () -> commit.ballot.unix(MILLISECONDS));
+    }
+
     private static Future<Void> submitHint(Mutation mutation,
                                            EndpointsForToken targets,
                                            AbstractWriteResponseHandler<IMutation> responseHandler)
@@ -3359,6 +3371,25 @@ public class StorageProxy implements StorageProxyMBean
     private static Future<Void> submitHint(Mutation mutation,
                                           Set<InetAddressAndPort> targets,
                                           AbstractWriteResponseHandler<IMutation> responseHandler)
+    {
+        return submitHint(mutation, targets, responseHandler, () -> hintCreationTime(mutation, responseHandler));
+    }
+
+    private static long hintCreationTime(Mutation mutation, AbstractWriteResponseHandler<IMutation> responseHandler)
+    {
+        long creationTime = currentTimeMillis();
+        if (DatabaseDescriptor.isUseCreationTimeForHintTtl())
+        {
+            long mutationCreationTimeNanos = responseHandler != null ? responseHandler.getRequestTime().startedAtNanos() : mutation.getApproxCreatedAtNanos();
+            creationTime -= TimeUnit.MILLISECONDS.convert(Math.max(0, approxTime.now() - mutationCreationTimeNanos), NANOSECONDS);
+        }
+        return creationTime;
+    }
+
+    private static Future<Void> submitHint(Mutation mutation,
+                                          Set<InetAddressAndPort> targets,
+                                          AbstractWriteResponseHandler<IMutation> responseHandler,
+                                          LongSupplier creationTimeSupplier)
     {
         HintRunnable runnable = new HintRunnable(targets)
         {
@@ -3380,12 +3411,7 @@ public class StorageProxy implements StorageProxyMBean
                         logger.debug("Discarding hint for endpoint not part of ring: {}", target);
                 }
 
-                long creationTime = currentTimeMillis();
-                if (DatabaseDescriptor.isUseCreationTimeForHintTtl())
-                {
-                    long mutationCreationTimeNanos = responseHandler != null ? responseHandler.getRequestTime().startedAtNanos() : mutation.getApproxCreatedAtNanos();
-                    creationTime -= TimeUnit.MILLISECONDS.convert(Math.max(0, approxTime.now() - mutationCreationTimeNanos), NANOSECONDS);
-                }
+                long creationTime = creationTimeSupplier.getAsLong();
                 logger.trace("Adding hints for {} with creation time {} ms", validTargets, creationTime);
                 HintsService.instance.write(hostIds, Hint.create(mutation,  creationTime));
                 validTargets.forEach(HintsService.instance.metrics::incrCreatedHints);
