@@ -307,7 +307,13 @@ public abstract class AbstractCommitLogSegmentManager
 
     private boolean atSegmentBufferLimit()
     {
-        return bufferPool != null && bufferPool.atLimit();
+        SimpleCachedBufferPool pool = bufferPool;
+        if (pool == null)
+            return false;
+
+        long maxBuffers = Math.max(DatabaseDescriptor.getCommitLogMaxCompressionBuffersInPool(),
+                                   DatabaseDescriptor.getCommitLogBufferSpace() / DatabaseDescriptor.getCommitLogSegmentSize());
+        return pool.usedBuffers() >= maxBuffers;
     }
 
     private void maybeFlushToReclaim()
