@@ -50,10 +50,12 @@ import org.apache.cassandra.distributed.shared.ThrowingRunnable;
 import org.apache.cassandra.distributed.shared.Versions;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.SimpleGraph;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.distributed.shared.Versions.Version;
 import static org.apache.cassandra.distributed.shared.Versions.find;
 import static org.apache.cassandra.utils.SimpleGraph.sortedVertices;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
 
 public class UpgradeTestBase extends DistributedTestBase
 {
@@ -106,12 +108,22 @@ public class UpgradeTestBase extends DistributedTestBase
         final Version initial;
         final List<Version> upgrade;
         final List<Semver> upgradeVersions;
+        final List<StorageCompatibilityMode> modes;
 
         public TestVersions(Version initial, List<Version> upgrade)
         {
             this.initial = initial;
             this.upgrade = upgrade;
             this.upgradeVersions = upgrade.stream().map(v -> v.version).collect(Collectors.toList());
+            this.modes = upgrade.stream().map(v -> defaultMode(initial, v)).collect(Collectors.toList());
+        }
+
+        /**
+         * Nodes upgraded from Apache Cassandra 4.x to 5.0 run in CASSANDRA_4, the mode of that upgrade.
+         */
+        private static StorageCompatibilityMode defaultMode(Version initial, Version upgrade)
+        {
+            return initial.version.isLowerThan(v50) && !upgrade.version.isLowerThan(v50) ? CASSANDRA_4 : null;
         }
 
         @Override
@@ -120,13 +132,13 @@ public class UpgradeTestBase extends DistributedTestBase
             if (this == o) return true;
             if (o == null || getClass() != o.getClass()) return false;
             TestVersions that = (TestVersions) o;
-            return Objects.equals(initial.version, that.initial.version) && Objects.equals(upgradeVersions, that.upgradeVersions);
+            return Objects.equals(initial.version, that.initial.version) && Objects.equals(upgradeVersions, that.upgradeVersions) && Objects.equals(modes, that.modes);
         }
 
         @Override
         public int hashCode()
         {
-            return Objects.hash(initial.version, upgradeVersions);
+            return Objects.hash(initial.version, upgradeVersions, modes);
         }
 
         @Override
@@ -135,6 +147,8 @@ public class UpgradeTestBase extends DistributedTestBase
             StringBuilder sb = new StringBuilder();
             sb.append(initial.version).append(" -> ");
             sb.append(upgradeVersions);
+            if (modes.stream().anyMatch(Objects::nonNull))
+                sb.append(" in ").append(modes);
             return sb.toString();
         }
     }
@@ -332,13 +346,15 @@ public class UpgradeTestBase extends DistributedTestBase
             int offset = 0;
             for (TestVersions upgrade : this.upgrade)
             {
-                logger.info("testing upgrade from {} to {}", upgrade.initial.version, upgrade.upgradeVersions);
+                logger.info("testing upgrade {}", upgrade);
                 try (UpgradeableCluster cluster = init(UpgradeableCluster.create(nodeCount, upgrade.initial, configConsumer, builderConsumer)))
                 {
                     setup.run(cluster);
 
-                    for (Version nextVersion : upgrade.upgrade)
+                    for (int step = 0; step < upgrade.upgrade.size(); step++)
                     {
+                        Version nextVersion = upgrade.upgrade.get(step);
+                        StorageCompatibilityMode mode = upgrade.modes.get(step);
                         try
                         {
                             runBeforeClusterUpgrade.run(cluster);
@@ -348,6 +364,8 @@ public class UpgradeTestBase extends DistributedTestBase
                                 cluster.get(n).shutdown().get();
                                 triggerGC();
                                 cluster.get(n).setVersion(nextVersion);
+                                if (mode != null)
+                                    cluster.get(n).config().set("storage_compatibility_mode", mode.toString());
                                 runBeforeNodeRestart.run(cluster, n);
                                 cluster.get(n).startup();
                                 runAfterNodeUpgrade.run(cluster, n);
@@ -359,7 +377,7 @@ public class UpgradeTestBase extends DistributedTestBase
                         }
                         catch (Throwable t)
                         {
-                            throw new AssertionError(String.format("Error in test '%s' while upgrading to '%s'; successful upgrades %s", upgrade, nextVersion.version, this.upgrade.stream().limit(offset).collect(Collectors.toList())), t);
+                            throw new AssertionError(String.format("Error in test '%s' while upgrading to '%s'%s; successful upgrades %s", upgrade, nextVersion.version, mode == null ? "" : " in " + mode, this.upgrade.stream().limit(offset).collect(Collectors.toList())), t);
                         }
                     }
                 }
