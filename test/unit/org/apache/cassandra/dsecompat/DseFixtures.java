@@ -136,6 +136,44 @@ public final class DseFixtures
         return existing(ROOT.resolve("schema").resolve(DseVersion.DSE_6_8_65.dir).resolve("sstables"));
     }
 
+    /**
+     * The single DSE nodes, of cluster {@code dse_fixture}, DC {@code dc1}, rack {@code rack1} and one token, whose
+     * files {@link #nodeDirectory} holds, with the schema version each gossiped and kept in {@code nodes/local} when it
+     * was drained.
+     */
+    public enum DseNode
+    {
+        DSE_6_8_66("dse-6.8.66", "3f0179e5-7392-3511-b750-42d27289ad9a", "-6861081860080457808"),
+        DSE_6_9_26("dse-6.9.26", "3da32da5-2169-3944-a3b5-3d6fe59047a7", "7474621833036052821");
+
+        public final String dir;
+        public final UUID schemaVersion;
+        public final String token;
+
+        DseNode(String dir, String schemaVersion, String token)
+        {
+            this.dir = dir;
+            this.schemaVersion = UUID.fromString(schemaVersion);
+            this.token = token;
+        }
+    }
+
+    /**
+     * What a single DSE node left after a drain: the data directories of its {@code system_schema},
+     * {@code system_auth} and of the test keyspace {@code ks}, and {@code nodes/local} of its metadata directory. The
+     * schema has no view and no DSE Graph keyspace.
+     */
+    public static Path nodeDirectory(DseNode node)
+    {
+        return existing(ROOT.resolve("node").resolve(node.dir));
+    }
+
+    /** The data directory of a keyspace in {@link #nodeDirectory}. */
+    public static Path nodeKeyspaceDirectory(DseNode node, String keyspace)
+    {
+        return existing(nodeDirectory(node).resolve(keyspace));
+    }
+
     /** {@code system_auth.role_permissions}, in {@link #schemaDataDirectory()}. */
     public static final UUID ROLE_PERMISSIONS_TABLE_ID = UUID.fromString("3afbe79f-2194-31a7-add7-f5ab90d8ec9c");
 

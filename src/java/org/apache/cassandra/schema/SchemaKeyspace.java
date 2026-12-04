@@ -523,6 +523,83 @@ public final class SchemaKeyspace
                                                                                          AggregatesCassandra4,
                                                                                          Indexes);
 
+    // DSE 6.8 and 6.9's schema of the tables that have columns DSE doesn't have above (dse-db-all SchemaKeyspace); the
+    // other tables DSE hashes have the same columns as here
+    private static final TableMetadata TablesDse =
+        parse(TABLES,
+              "table definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "table_name text,"
+              + "bloom_filter_fp_chance double,"
+              + "caching frozen<map<text, text>>,"
+              + "cdc boolean,"
+              + "comment text,"
+              + "compaction frozen<map<text, text>>,"
+              + "compression frozen<map<text, text>>,"
+              + "crc_check_chance double,"
+              + "dclocal_read_repair_chance double,"
+              + "default_time_to_live int,"
+              + "extensions frozen<map<text, blob>>,"
+              + "flags frozen<set<text>>,"
+              + "gc_grace_seconds int,"
+              + "id uuid,"
+              + "max_index_interval int,"
+              + "memtable_flush_period_in_ms int,"
+              + "min_index_interval int,"
+              + "nodesync frozen<map<text, text>>,"
+              + "read_repair_chance double,"
+              + "additional_write_policy text,"
+              + "speculative_retry text,"
+              + "read_repair text,"
+              + "PRIMARY KEY ((keyspace_name), table_name))");
+
+    private static final TableMetadata ViewsDse =
+        parse(VIEWS,
+              "view definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "view_name text,"
+              + "base_table_id uuid,"
+              + "base_table_name text,"
+              + "where_clause text,"
+              + "bloom_filter_fp_chance double,"
+              + "caching frozen<map<text, text>>,"
+              + "cdc boolean,"
+              + "comment text,"
+              + "compaction frozen<map<text, text>>,"
+              + "compression frozen<map<text, text>>,"
+              + "crc_check_chance double,"
+              + "dclocal_read_repair_chance double,"
+              + "default_time_to_live int,"
+              + "extensions frozen<map<text, blob>>,"
+              + "gc_grace_seconds int,"
+              + "id uuid,"
+              + "include_all_columns boolean,"
+              + "max_index_interval int,"
+              + "memtable_flush_period_in_ms int,"
+              + "min_index_interval int,"
+              + "nodesync frozen<map<text, text>>,"
+              + "read_repair_chance double,"
+              + "additional_write_policy text,"
+              + "speculative_retry text,"
+              + "version int,"
+              + "read_repair text,"
+              + "PRIMARY KEY ((keyspace_name), view_name))");
+
+    // the tables DSE 6.8 and 6.9 hash for the schema version, in its order: without column_masks, which DSE doesn't
+    // have, and dropped_columns, which DSE skips; DSE's hidden_columns, vertices and edges are left out, as views and
+    // DSE Graph are removed before the upgrade
+    private static final List<TableMetadata> DSE_DIGEST_TABLE_METADATA = ImmutableList.of(Columns,
+                                                                                        Triggers,
+                                                                                        Types,
+                                                                                        Functions,
+                                                                                        Aggregates,
+                                                                                        Indexes,
+                                                                                        TablesDse,
+                                                                                        ViewsDse,
+                                                                                        Keyspaces);
+
     /**
      * Returns the list of schema table metadata based on current storage compatibility mode.
      */
@@ -740,30 +817,43 @@ public final class SchemaKeyspace
      * will be converted into UUID which would act as content-based version of the schema.
      * While this node uses Apache's schema columns (see {@link ApacheUpgradePath#usesApacheSchemaColumns()}), only the
      * columns of Apache Cassandra 5.0's schema tables are read, so that the digest equals the one Apache Cassandra 5.0
-     * nodes compute.
+     * nodes compute. While it uses DSE's (see {@link ApacheUpgradePath#mayHaveDseModeNodes()}), the tables DSE 6.8 and
+     * 6.9 hash are read in DSE's order over DSE's columns, so that the digest equals the one DSE nodes compute.
      */
     public static UUID calculateSchemaDigest()
     {
         Digest digest = Digest.forSchema();
+        if (ApacheUpgradePath.mayHaveDseModeNodes())
+        {
+            for (TableMetadata dseTable : DSE_DIGEST_TABLE_METADATA)
+                digest(getReadCommandForTableSchema(dseTable), digest);
+            return UUID.nameUUIDFromBytes(digest.digest());
+        }
+
         boolean cassandra5Columns = ApacheUpgradePath.usesApacheSchemaColumns();
         for (String table : ALL)
         {
             ReadCommand cmd = cassandra5Columns ? getCassandra5ColumnsReadCommandForTableSchema(table)
                                                 : getReadCommandForTableSchema(table);
-            try (ReadExecutionController executionController = cmd.executionController();
-                 PartitionIterator schema = cmd.executeInternal(executionController))
+            digest(cmd, digest);
+        }
+        return UUID.nameUUIDFromBytes(digest.digest());
+    }
+
+    private static void digest(ReadCommand cmd, Digest digest)
+    {
+        try (ReadExecutionController executionController = cmd.executionController();
+             PartitionIterator schema = cmd.executeInternal(executionController))
+        {
+            while (schema.hasNext())
             {
-                while (schema.hasNext())
+                try (RowIterator partition = schema.next())
                 {
-                    try (RowIterator partition = schema.next())
-                    {
-                        if (!isSystemKeyspaceSchemaPartition(partition.partitionKey()))
-                            RowIterators.digest(partition, digest);
-                    }
+                    if (!isSystemKeyspaceSchemaPartition(partition.partitionKey()))
+                        RowIterators.digest(partition, digest);
                 }
             }
         }
-        return UUID.nameUUIDFromBytes(digest.digest());
     }
 
     /**
@@ -787,13 +877,22 @@ public final class SchemaKeyspace
 
     private static ReadCommand getCassandra5ColumnsReadCommandForTableSchema(String schemaTableName)
     {
-        TableMetadata metadata = getSchemaCFS(schemaTableName).metadata();
         TableMetadata cassandra5Table = CASSANDRA_5_TABLE_METADATA.stream()
                                                                   .filter(table -> table.name.equals(schemaTableName))
                                                                   .findFirst()
                                                                   .orElseThrow(() -> new IllegalStateException("No Apache Cassandra 5.0 layout for " + schemaTableName));
+        return getReadCommandForTableSchema(cassandra5Table);
+    }
+
+    /**
+     * @param layout another release's layout of a schema table
+     * @return a read of the schema table over the columns of that layout
+     */
+    private static ReadCommand getReadCommandForTableSchema(TableMetadata layout)
+    {
+        TableMetadata metadata = getSchemaCFS(layout.name).metadata();
         RegularAndStaticColumns.Builder columns = RegularAndStaticColumns.builder();
-        for (ColumnMetadata column : cassandra5Table.regularAndStaticColumns())
+        for (ColumnMetadata column : layout.regularAndStaticColumns())
             columns.add(metadata.getColumn(column.name));
         return PartitionRangeReadCommand.create(metadata,
                                                 FBUtilities.nowInSeconds(),
