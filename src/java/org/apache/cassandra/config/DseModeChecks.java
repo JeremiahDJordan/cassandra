@@ -26,6 +26,8 @@ import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.IMMUTABLE_SAI_COMPONENTS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_CURRENT_VERSION;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VERSION_SELECTOR_CLASS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_CHECKSUM_TYPE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_COMPRESSION_SELECTOR_CLASS;
 
@@ -55,6 +57,11 @@ public final class DseModeChecks
             refused.add("flush_compression: " + conf.flush_compression);
         if (!SSTABLE_COMPRESSION_SELECTOR_CLASS.getDefaultValue().equals(SSTABLE_COMPRESSION_SELECTOR_CLASS.getString()))
             refused.add(String.format("-D%s=%s", SSTABLE_COMPRESSION_SELECTOR_CLASS.getKey(), SSTABLE_COMPRESSION_SELECTOR_CLASS.getString()));
+        // the SAI version of the mode is the one the DSE release reads
+        if (SAI_CURRENT_VERSION.isPresent())
+            refused.add(String.format("-D%s=%s", SAI_CURRENT_VERSION.getKey(), SAI_CURRENT_VERSION.getString()));
+        if (!SAI_VERSION_SELECTOR_CLASS.getString().isEmpty())
+            refused.add(String.format("-D%s=%s", SAI_VERSION_SELECTOR_CLASS.getKey(), SAI_VERSION_SELECTOR_CLASS.getString()));
         // SAI components named with a build generation, as DSE never names them
         if (IMMUTABLE_SAI_COMPONENTS.getBoolean())
             refused.add(String.format("-D%s=true", IMMUTABLE_SAI_COMPONENTS.getKey()));
