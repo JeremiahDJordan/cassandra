@@ -43,6 +43,7 @@ import org.junit.rules.TemporaryFolder;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.IEndpointSnitch;
@@ -121,6 +122,13 @@ public class DatabaseDescriptorTest
         assertEquals("ConfigurationLoader Test", config.cluster_name);
 
         System.clearProperty("cassandra.config.loader");
+    }
+
+    @Test
+    public void testSelectedSSTableFormatInRawConfig()
+    {
+        // system_views.settings shows the raw config
+        assertEquals(BtiFormat.NAME, DatabaseDescriptor.getRawConfig().sstable.selected_format);
     }
 
     public static class TestLoader implements ConfigurationLoader

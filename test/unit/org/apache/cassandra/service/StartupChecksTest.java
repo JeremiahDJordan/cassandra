@@ -73,6 +73,7 @@ import static org.apache.cassandra.service.DataResurrectionCheck.HEARTBEAT_FILE_
 import static org.apache.cassandra.service.StartupChecks.StartupCheckType.check_data_resurrection;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -515,6 +516,26 @@ public class StartupChecksTest
             DatabaseDescriptor.getGuardrailsConfig().setInSelectCartesianProductThreshold(DatabaseDescriptor.getGuardrailsConfig().getInSelectCartesianProductWarnThreshold(), in_select_cartesian_product_failure_threshold);
             DatabaseDescriptor.getGuardrailsConfig().setPartitionKeysInSelectThreshold(DatabaseDescriptor.getGuardrailsConfig().getPartitionKeysInSelectWarnThreshold(), partition_keys_in_select_failure_threshold);
             DatabaseDescriptor.getGuardrailsConfig().setWriteConsistencyLevelsDisallowed(write_consistency_levels_disallowed);
+        }
+    }
+
+    @Test
+    public void yamlConfigNoBtiWarnInCassandra4() throws Exception
+    {
+        SSTableFormat<?, ?> selectedSSTableType = DatabaseDescriptor.getSelectedSSTableFormat();
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+            DatabaseDescriptor.setSelectedSSTableFormat(BigFormat.getInstance());
+            startupChecks = startupChecks.withTest(StartupChecks.checkYamlConfig);
+            startupChecks.verify(options);
+            assertFalse(logged("Trie-based SSTables (bti)"));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            DatabaseDescriptor.setSelectedSSTableFormat(selectedSSTableType);
         }
     }
 
