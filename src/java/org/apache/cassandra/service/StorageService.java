@@ -6392,6 +6392,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     public void truncate(String keyspace, String table) throws TimeoutException, IOException
     {
         verifyKeyspaceIsValid(keyspace);
+        ApacheUpgradePath.refuseOnDsePath("TRUNCATE is");
 
         try
         {

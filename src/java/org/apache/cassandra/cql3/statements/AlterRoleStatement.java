@@ -25,6 +25,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.PasswordObfuscator;
 import org.apache.cassandra.cql3.RoleName;
 import org.apache.cassandra.exceptions.*;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.commons.lang3.builder.ToStringBuilder;
@@ -69,6 +70,7 @@ public class AlterRoleStatement extends AuthenticationStatement
 
         if (cidrPermissions != null)
         {
+            ApacheUpgradePath.refuseOnDsePath("ACCESS FROM CIDRS is");
             // Ensure input CIDR group names are valid, i.e, existing in CIDR groups mapping table
             cidrPermissions.validate();
         }
