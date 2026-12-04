@@ -79,6 +79,7 @@ public abstract class MixedModeTTLOverflowUpgradeTestBase extends UpgradeTestBas
                 .nodes(2)
                 .nodesToUpgradeOrdered(1, 2)
                 .upgradesToCurrentFrom(v40)
+                .withoutDataStax40()
                 .runBeforeNodeRestart((cluster, node) -> cluster.get(node).config().set("storage_compatibility_mode", StorageCompatibilityMode.CASSANDRA_4.toString()))
                 .setup(cluster -> {
                     createTables(cluster);
