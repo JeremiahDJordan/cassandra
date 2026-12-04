@@ -212,6 +212,9 @@ Behaviour that differs from HCD 1.2:
       with these settings can switch from mmap to direct I/O. Set `commitlog_disk_access_mode: mmap` to keep mmap.
     - The commit log doesn't follow `disk_access_mode`. HCD 1.2 used buffered segments for an uncompressed commit
       log when `disk_access_mode` was `standard`; set `commitlog_disk_access_mode: standard` to keep them.
+    - With `commitlog_disk_access_mode: standard` and an uncompressed commit log, a segment is fsynced only when a
+      sync flushes, as compressed and encrypted ones are, not each time a sync marker is written (about every 100 ms
+      in periodic mode), as HCD 1.2 did.
 
 DIFFERENCES FROM APACHE CASSANDRA 5.0 (SAI AND VECTORS)
 =======================================================
