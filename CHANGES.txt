@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Allow SAI vector indexes on nodes with several data directories (CASSANDRA-XXXXX)
  * Close and delete a commit log segment whose creation fails (CASSANDRA-XXXXX)
  * Limit commit log segment buffers by size with commitlog_buffer_space (CASSANDRA-XXXXX)
  * Fix CommitLogSegment.dirtyString for a table that is no longer in the schema (CASSANDRA-XXXXX)
@@ -124,6 +125,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Flush a table with an SAI vector index to a single SSTable on a node with several data directories (CASSANDRA-XXXXX)
  * Leave the SAI vector graph unchanged when an insert is interrupted (CASSANDRA-21727)
  * Don't discard the base table's commit log when an index table is flushed alone (CASSANDRA-XXXXX)
  * Discard only the SSTables of an index table whose scrub failed (CASSANDRA-XXXXX)

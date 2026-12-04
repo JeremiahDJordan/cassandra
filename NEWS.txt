@@ -100,6 +100,12 @@ New features
     non-generational ZGC with Apache Cassandra.
     - Amazon Corretto Crypto Provider is installed on macOS 15 or later on Apple silicon, as well as on Linux on
       x86_64 and aarch64. (CASSANDRA-21941)
+    - SAI vector indexes are allowed on nodes with several data directories. A flush of a table with such an index
+      writes a single SSTable, in one of the directories, and compaction moves its data to the directories that own
+      its token ranges. Until then, data and the tombstones that shadow it can be on different disks, so with
+      disk_failure_policy: best_effort, losing the disk that holds such an SSTable can bring back data it deleted.
+      Create such an index only once every node runs this version: an earlier node with several data directories
+      stops processing the metadata log when it applies the index.
     [The following is a placeholder, to be revised asap]
     - CEP-37 Auto Repair is a fully automated scheduler that provides repair orchestration within Apache Cassandra. This
     significantly reduces operational overhead by eliminating the need for operators to deploy external tools to submit
