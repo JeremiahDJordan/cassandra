@@ -1,0 +1,315 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.distributed.test;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.Collections;
+import java.util.UUID;
+import java.util.function.Consumer;
+
+import org.apache.commons.io.FileUtils;
+import org.junit.Test;
+
+import org.apache.cassandra.Util;
+import org.apache.cassandra.auth.AuthKeyspace;
+import org.apache.cassandra.auth.RoleResource;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.Constants;
+import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.api.IInstanceConfig;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.api.TokenSupplier;
+import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.dsecompat.DseFixtures;
+import org.apache.cassandra.dsecompat.DseFixtures.DseNode;
+import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.utils.FBUtilities;
+
+import static org.apache.cassandra.config.CassandraRelevantProperties.SUPERUSER_SETUP_DELAY_MS;
+import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
+import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * A node starts in storage_compatibility_mode DSE_6_8 or DSE_6_9 on the files a DSE node of that release left, with
+ * DSE's schema version, its system keyspaces and its data, then moves to UPGRADING and NONE; nodes in DSE_6_8 restarted
+ * one at a time to UPGRADING and NONE agree on the schema version.
+ */
+public class DseModeUpgradeTest extends TestBaseImpl
+{
+    @Test
+    public void testDse68() throws Throwable
+    {
+        testUpgrade(DseNode.DSE_6_8_66, "DSE_6_8");
+    }
+
+    @Test
+    public void testDse69() throws Throwable
+    {
+        testUpgrade(DseNode.DSE_6_9_26, "DSE_6_9");
+    }
+
+    /**
+     * Two nodes in DSE_6_8 restart one at a time to UPGRADING, then to NONE, and agree on the schema version after each
+     * restart: a node in UPGRADING computes it as DSE does while the other runs in DSE_6_8, and the auth tables a node
+     * in NONE adds reach the other. Both start without DSE files, which the fixtures hold for single nodes only.
+     */
+    @Test
+    public void testRollingRestarts() throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(2).withConfig(config -> config.with(NETWORK, GOSSIP).set("storage_compatibility_mode", "DSE_6_8")).start())
+        {
+            UUID dseVersion = assertAgreement(cluster);
+            restart(cluster.get(1), "UPGRADING");
+            assertThat(assertAgreement(cluster)).isEqualTo(dseVersion);
+            restart(cluster.get(2), "UPGRADING");
+            assertThat(assertAgreement(cluster)).isNotEqualTo(dseVersion);
+            restart(cluster.get(1), "NONE");
+            assertAgreement(cluster);
+            assertThat(cluster.get(2).callOnInstance(() -> Schema.instance.getTableMetadata(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.IDENTITY_TO_ROLES) != null))
+            .isTrue();
+            restart(cluster.get(2), "NONE");
+            assertAgreement(cluster);
+        }
+    }
+
+    /**
+     * Two nodes in DSE_6_8 whose role_permissions is DSE's restart one at a time to UPGRADING, then to NONE: each fills
+     * the reverse index of grants once it runs in NONE, the first while the other runs in UPGRADING, and the revocation
+     * of everything granted on a role removes the grant DSE made on it.
+     */
+    @Test
+    public void testResourceIndexFill() throws Throwable
+    {
+        try (WithProperties properties = new WithProperties().set(SUPERUSER_SETUP_DELAY_MS, 1000);
+             Cluster cluster = Cluster.build(2).withConfig(config -> config.with(NETWORK, GOSSIP)
+                                                                         .set("storage_compatibility_mode", "DSE_6_8")
+                                                                         .set("authenticator", "PasswordAuthenticator")
+                                                                         .set("authorizer", "CassandraAuthorizer")
+                                                                         .set("role_manager", "CassandraRoleManager")).start())
+        {
+            // the index table exists from the start, as the cluster starts without DSE's system_auth
+            cluster.get(1).runOnInstance(DseFixtures::addDseRolePermissionsColumns);
+            cluster.coordinator(1).execute("INSERT INTO system_auth.role_permissions (role, resource, permissions) VALUES ('dse_user', 'roles/granted', {'DESCRIBE'})",
+                                           ConsistencyLevel.ALL);
+            assertAgreement(cluster);
+
+            restart(cluster.get(1), "UPGRADING");
+            restart(cluster.get(2), "UPGRADING");
+            for (IInvokableInstance node : cluster)
+                assertThat(isResourceIndexFilled(node)).isFalse();
+            restart(cluster.get(1), "NONE");
+            Util.spinAssertEquals(true, () -> isResourceIndexFilled(cluster.get(1)), 60);
+            assertThat(isResourceIndexFilled(cluster.get(2))).isFalse();
+            assertRows(cluster.coordinator(1).execute("SELECT role FROM system_auth.resource_role_permissons_index WHERE resource = 'roles/granted'", ConsistencyLevel.ALL),
+                       row("dse_user"));
+            restart(cluster.get(2), "NONE");
+            Util.spinAssertEquals(true, () -> isResourceIndexFilled(cluster.get(2)), 60);
+
+            // as DROP ROLE does, which the coordinator can't run without a login
+            cluster.get(2).runOnInstance(() -> DatabaseDescriptor.getAuthorizer().revokeAllOn(RoleResource.role("granted")));
+            assertRows(cluster.coordinator(1).execute("SELECT role FROM system_auth.role_permissions WHERE role = 'dse_user' AND resource = 'roles/granted'", ConsistencyLevel.ALL));
+        }
+    }
+
+    /**
+     * A node on DSE 6.9's files whose schema has a drop of resource_role_permissons_index newer than the generation of
+     * system_auth's tables, which a DSE 6.9 cluster from DSE 5.1 that dropped the table has, adds the table again at
+     * its first start in NONE and fills it.
+     */
+    @Test
+    public void testResourceIndexDroppedOnDse() throws Throwable
+    {
+        try (Cluster cluster = cluster(DseNode.DSE_6_9_26, "DSE_6_9", config -> config.set("authenticator", "PasswordAuthenticator")
+                                                                                     .set("authorizer", "CassandraAuthorizer")
+                                                                                     .set("role_manager", "CassandraRoleManager")))
+        {
+            IInvokableInstance node = cluster.get(1);
+            node.startup();
+            for (String table : new String[]{ "tables", "columns" })
+                node.executeInternal("DELETE FROM system_schema." + table + " USING TIMESTAMP ? WHERE keyspace_name = ? AND table_name = ?",
+                                     FBUtilities.timestampMicros(), SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.RESOURCE_ROLE_INDEX);
+            node.executeInternal("INSERT INTO system_auth.role_permissions (role, resource, permissions) VALUES ('dse_user', 'roles/granted', {'DESCRIBE'})");
+
+            for (String mode : new String[]{ "UPGRADING", "NONE" })
+            {
+                node.shutdown().get();
+                node.config().set("storage_compatibility_mode", mode);
+                node.startup();
+            }
+            assertResourceIndex(node, true);
+            // stored newer than the drop, so that the schema tables have it too
+            assertRows(node.executeInternal("SELECT table_name FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?",
+                                            SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.RESOURCE_ROLE_INDEX),
+                       row(AuthKeyspace.RESOURCE_ROLE_INDEX));
+            Util.spinAssertEquals(true, () -> isResourceIndexFilled(node), 60);
+            assertRows(node.executeInternal("SELECT role FROM system_auth.resource_role_permissons_index WHERE resource = 'roles/granted'"),
+                       row("dse_user"));
+        }
+    }
+
+    private static boolean isResourceIndexFilled(IInvokableInstance node)
+    {
+        return node.callOnInstance(() -> SystemKeyspace.isIndexBuilt(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.RESOURCE_ROLE_INDEX));
+    }
+
+    private static void restart(IInvokableInstance node, String mode) throws Exception
+    {
+        node.shutdown().get();
+        node.config().set("storage_compatibility_mode", mode);
+        node.startup();
+    }
+
+    private static UUID assertAgreement(Cluster cluster)
+    {
+        // each node's version and the one it gossips, as the other sees it
+        Util.spinAssertEquals(true, () -> {
+            UUID version = cluster.get(1).callOnInstance(() -> Schema.instance.getVersion());
+            return version.equals(cluster.get(2).callOnInstance(() -> Schema.instance.getVersion()))
+                   && version.equals(gossipedVersion(cluster.get(2), cluster.get(1)))
+                   && version.equals(gossipedVersion(cluster.get(1), cluster.get(2)));
+        }, 60);
+        return cluster.get(1).callOnInstance(() -> Schema.instance.getVersion());
+    }
+
+    private static UUID gossipedVersion(IInvokableInstance observer, IInvokableInstance node)
+    {
+        InetSocketAddress address = node.broadcastAddress();
+        return observer.callOnInstance(() -> Gossiper.instance.getSchemaVersion(InetAddressAndPort.getByAddress(address)));
+    }
+
+    /**
+     * A node in a DSE mode doesn't start with a RESTRICT row recovered from the commit log.
+     */
+    @Test
+    public void testStartRefusals() throws Throwable
+    {
+        try (Cluster cluster = cluster(DseNode.DSE_6_8_66, "DSE_6_8", config -> {}))
+        {
+            IInvokableInstance node = cluster.get(1);
+            node.startup();
+            node.executeInternal("INSERT INTO system_auth.role_permissions (role, resource, permissions, restricted) VALUES ('r', 'data/ks/t', {'SELECT'}, {'MODIFY'})");
+            node.shutdown(false).get();
+            assertThatThrownBy(node::startup).hasMessageContaining("RESTRICT MODIFY on data/ks/t of role r");
+        }
+    }
+
+    private static void testUpgrade(DseNode dse, String mode) throws Throwable
+    {
+        try (Cluster cluster = cluster(dse, mode, config -> {}))
+        {
+            IInvokableInstance node = cluster.get(1);
+            node.startup();
+
+            assertThat(node.callOnInstance(() -> Schema.instance.getVersion())).isEqualTo(dse.schemaVersion);
+            assertDseData(node, dse);
+            assertResourceIndex(node, false);
+            assertSchemaChange(cluster, "storage_compatibility_mode " + mode);
+
+            node.shutdown().get();
+            node.config().set("storage_compatibility_mode", "UPGRADING");
+            node.startup();
+            assertDseData(node, dse);
+            assertResourceIndex(node, false);
+            assertSchemaChange(cluster, "storage_compatibility_mode UPGRADING after " + mode);
+
+            node.shutdown().get();
+            node.config().set("storage_compatibility_mode", "NONE");
+            node.startup();
+            assertDseData(node, dse);
+            assertResourceIndex(node, true);
+            assertSchemaChange(cluster, null);
+        }
+    }
+
+    /**
+     * A one-node cluster in {@code mode} whose node, not started, has the files of {@code dse}.
+     */
+    private static Cluster cluster(DseNode dse, String mode, Consumer<IInstanceConfig> config) throws IOException
+    {
+        Cluster cluster = Cluster.build(1)
+                                 .withTokenSupplier((TokenSupplier) nodeId -> Collections.singletonList(dse.token))
+                                 .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(1, "dc1", "rack1"))
+                                 .withConfig(c -> {
+                                     // close() shuts down a node whose start was refused
+                                     c.with(NETWORK, GOSSIP).set("cluster_name", "dse_fixture").set("storage_compatibility_mode", mode)
+                                      .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false);
+                                     config.accept(c);
+                                 })
+                                 .createWithoutStarting();
+        install(cluster.get(1), dse);
+        return cluster;
+    }
+
+    private static void assertDseData(IInvokableInstance node, DseNode dse)
+    {
+        assertRows(node.executeInternal("SELECT count(*) FROM ks.t"), row(20L));
+        assertRows(node.executeInternal("SELECT id FROM ks.t WHERE v = 'val5'"), row(5));
+        assertRows(node.executeInternal("SELECT c FROM ks.c WHERE k = 7"), row(7L));
+        // DSE 6.9's vector index: e = [k, 1.0, 0.5]
+        if (dse == DseNode.DSE_6_9_26)
+            assertRows(node.executeInternal("SELECT k FROM ks.vec ORDER BY e ANN OF [3.0, 1.0, 0.5] LIMIT 1"), row(3));
+    }
+
+    private static void assertResourceIndex(IInvokableInstance node, boolean exists)
+    {
+        assertThat(node.callOnInstance(() -> Schema.instance.getTableMetadata(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.RESOURCE_ROLE_INDEX) != null))
+        .isEqualTo(exists);
+    }
+
+    /**
+     * Asserts that a client's schema change is refused in {@code refusingMode}, or made when it is null.
+     */
+    private static void assertSchemaChange(Cluster cluster, String refusingMode)
+    {
+        String change = "CREATE TABLE ks.created (k int PRIMARY KEY)";
+        if (refusingMode == null)
+        {
+            cluster.coordinator(1).execute(change, ConsistencyLevel.ONE);
+            assertThat(cluster.get(1).callOnInstance(() -> Schema.instance.getTableMetadata("ks", "created") != null)).isTrue();
+        }
+        else
+        {
+            assertThatThrownBy(() -> cluster.coordinator(1).execute(change, ConsistencyLevel.ONE))
+            .hasMessage("Schema changes are refused in " + refusingMode + " until every node runs in storage_compatibility_mode NONE");
+        }
+    }
+
+    /**
+     * Copies the files of the DSE node into the data and metadata directories of {@code node}.
+     */
+    private static void install(IInvokableInstance node, DseNode dse) throws IOException
+    {
+        Path data = Paths.get(((String[]) node.config().get("data_file_directories"))[0]);
+        for (String keyspace : new String[]{ SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaConstants.AUTH_KEYSPACE_NAME, "ks" })
+            FileUtils.copyDirectory(DseFixtures.nodeKeyspaceDirectory(dse, keyspace).toFile(), data.resolve(keyspace).toFile());
+        FileUtils.copyDirectory(DseFixtures.nodeDirectory(dse).resolve("nodes").toFile(),
+                                Paths.get((String) node.config().get("metadata_directory")).resolve("nodes").toFile());
+    }
+}
