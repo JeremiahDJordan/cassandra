@@ -253,9 +253,6 @@ public class ReplicaPlans
         Predicate<InetAddressAndPort> endpointPredicate = snitch.filterByAffinityForWrites(keyspaceName);
         chosenEndpoints = chosenEndpoints.stream().filter(endpointPredicate).collect(Collectors.toSet());;
 
-        // Batchlog is hosted by either one node or two nodes from different racks.
-        ConsistencyLevel consistencyLevel = chosenEndpoints.size() == 1 ? ConsistencyLevel.ONE : ConsistencyLevel.TWO;
-
         if (chosenEndpoints.isEmpty())
         {
             if (isAny)
@@ -266,14 +263,17 @@ public class ReplicaPlans
             {
                 // New/changed since DSP-23003: we immediately throw an UnavailableException here instead
                 // of letting the batchlog write unnecessarily timeout.
-                throw new UnavailableException("Cannot achieve consistency level " + consistencyLevel
+                throw new UnavailableException("Cannot achieve consistency level " + ConsistencyLevel.TWO
                         + " for batchlog in local DC, required:" + REQUIRED_BATCHLOG_REPLICA_COUNT
                         + ", available:" + 0,
-                        consistencyLevel,
+                        ConsistencyLevel.TWO,
                         REQUIRED_BATCHLOG_REPLICA_COUNT,
                         0);
             }
         }
+
+        // Batchlog is hosted by either one node or two nodes from different racks.
+        ConsistencyLevel consistencyLevel = chosenEndpoints.size() == 1 ? ConsistencyLevel.ONE : ConsistencyLevel.TWO;
 
         Keyspace systemKeypsace = Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME);
         ReplicaLayout.ForTokenWrite liveAndDown = ReplicaLayout.forTokenWrite(
