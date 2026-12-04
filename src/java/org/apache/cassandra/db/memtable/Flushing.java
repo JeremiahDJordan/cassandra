@@ -39,6 +39,7 @@ import org.apache.cassandra.db.commitlog.IntervalSet;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
@@ -67,7 +68,9 @@ public class Flushing
         DiskBoundaries diskBoundaries = cfs.getDiskBoundaries();
         List<PartitionPosition> boundaries = diskBoundaries.positions;
         List<Directories.DataDirectory> locations = diskBoundaries.directories;
-        if (boundaries == null)
+        // a vector index writes the on-disk graph of the whole memtable, so it can't be split between several sstables
+        if (boundaries == null
+            || (boundaries.size() > 1 && !cfs.indexManager.listIndexGroups().stream().allMatch(Index.Group::supportsL0Shards)))
         {
             FlushRunnable runnable = flushRunnable(cfs, memtable, null, null, txn, null);
             return Collections.singletonList(runnable);
