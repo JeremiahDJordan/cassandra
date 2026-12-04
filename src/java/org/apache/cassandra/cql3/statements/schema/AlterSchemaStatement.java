@@ -135,6 +135,12 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
 
         validateKeyspaceName(keyspaceName, AlterSchemaStatement::ire);
 
+        List<InetAddressAndPort> missing = ApacheUpgradePath.membersMissingSchemaChanges();
+        if (!locally && !missing.isEmpty())
+            throw ire("Refused in %s while the members %s are down or of unknown version: DSE nodes don't answer the schema " +
+                      "pulls of the nodes of this release, which get a change they missed only from each other. Retry once " +
+                      "every node is up.", ApacheUpgradePath.dsePathDescription(), missing);
+
         if (!locally)
             ApacheUpgradePath.refuseOnDsePath("Schema changes are");
 

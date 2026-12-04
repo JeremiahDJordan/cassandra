@@ -30,6 +30,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -57,6 +58,7 @@ public class DseSchemaCompatibilityTest extends CQLTester
     {
         member = InetAddressAndPort.getByName("127.0.0.2");
         DatabaseDescriptor.setDynamicDataMaskingEnabled(true);
+        requireNetwork();
     }
 
     @After
@@ -175,6 +177,23 @@ public class DseSchemaCompatibilityTest extends CQLTester
                                                  StorageService.instance.valueFactory.compatibilityModes("mode=UPGRADING;compat=DSE_6_9"));
         start(UPGRADING);
         schemaChange(ucs);
+    }
+
+    @Test
+    public void testMemberOfUnknownVersion() throws Throwable
+    {
+        start(DSE_6_8);
+        addMember("mode=DSE_6_8;compat=DSE_6_8");
+        String change = "CREATE TABLE " + KEYSPACE + ".created (k int PRIMARY KEY)" + STCS;
+        String refusal = "Refused in storage_compatibility_mode DSE_6_8 while the members [" + member + "] are down or of unknown version";
+        assertThatThrownBy(() -> executeNet(change)).hasMessageContaining(refusal);
+        // or of a known version and down
+        MessagingService.instance().versions.set(member, MessagingService.VERSION_3014);
+        Gossiper.instance.getEndpointStateForEndpoint(member).markDead();
+        assertThatThrownBy(() -> executeNet(change)).hasMessageContaining(refusal);
+        MessagingService.instance().versions.reset(member);
+        // a change the node makes itself
+        schemaChange(change);
     }
 
     /**
