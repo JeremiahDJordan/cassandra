@@ -120,6 +120,7 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.nodes.DseTruncationRecords;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.MigrationCoordinator;
 import org.apache.cassandra.schema.Schema;
@@ -711,6 +712,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 RollbackEligibility.warnInCassandra5Mode();
 
                 Nodes.getInstance().reload();
+                DseTruncationRecords.mirror();
 
                 // Re-populate token metadata after commit log recover (new peers might be loaded onto system keyspace #10293)
                 StorageService.instance.populateTokenMetadata();
