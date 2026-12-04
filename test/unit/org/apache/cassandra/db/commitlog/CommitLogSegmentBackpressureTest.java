@@ -25,6 +25,8 @@ import java.util.ArrayList;
 import java.util.Random;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.google.common.collect.ImmutableMap;
 
@@ -34,6 +36,7 @@ import org.junit.runner.RunWith;
 
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.Config.CommitLogSync;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.ParameterizedClass;
@@ -45,6 +48,8 @@ import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.service.CassandraDaemon;
+import org.apache.cassandra.service.StorageService;
 import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMRules;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
@@ -74,6 +79,8 @@ public class CommitLogSegmentBackpressureTest
     private static final String STANDARD2 = "Standard2";
 
     private final static byte[] entropy = new byte[1024 * 256];
+
+    private static final AtomicInteger failedHeaderWrites = new AtomicInteger();
 
     private static boolean initialized;
 
@@ -149,6 +156,54 @@ public class CommitLogSegmentBackpressureTest
         {
             allowSync.release();
             dummyThread.join();
+        }
+    }
+
+    @Test
+    @BMRule(name = "Fail segment header writes",
+            targetClass = "CommitLogSegment",
+            targetMethod = "writeLogHeader",
+            targetLocation = "AT ENTRY",
+            condition = "org.apache.cassandra.db.commitlog.CommitLogSegmentBackpressureTest.failedHeaderWrites.getAndDecrement() > 0",
+            action = "throw new org.apache.cassandra.io.FSWriteError(new java.io.IOException(\"No space left on device\"))")
+    public void testFailedSegmentCreationReleasesBuffer() throws Throwable
+    {
+        Mutation m = initialize(3);
+
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        Thread dummyThread = new Thread(() -> {
+            try
+            {
+                for (int i = 0; i < 20; i++)
+                    CommitLog.instance.add(m);
+            }
+            catch (Throwable t)
+            {
+                error.set(t);
+            }
+        });
+
+        // A commit log error before the daemon has completed its setup kills the JVM
+        CassandraDaemon daemon = new CassandraDaemon();
+        daemon.completeSetup();
+        StorageService.instance.registerDaemon(daemon);
+        Config.CommitFailurePolicy policy = DatabaseDescriptor.getCommitFailurePolicy();
+        DatabaseDescriptor.setCommitFailurePolicy(Config.CommitFailurePolicy.ignore);
+        try
+        {
+            failedHeaderWrites.set(3);
+            dummyThread.start();
+            dummyThread.join(TimeUnit.SECONDS.toMillis(30));
+
+            Assert.assertFalse(dummyThread.isAlive());
+            Assert.assertNull(error.get());
+            // every header write decrements the count, so all three failures happened and a later segment was created
+            Assert.assertTrue(failedHeaderWrites.get() < 0);
+        }
+        finally
+        {
+            failedHeaderWrites.set(0);
+            DatabaseDescriptor.setCommitFailurePolicy(policy);
         }
     }
 
