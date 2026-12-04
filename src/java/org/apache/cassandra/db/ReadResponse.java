@@ -491,7 +491,7 @@ public abstract class ReadResponse
         // buffer in the intra-node partition format, so it can be read back like any other serialized DataResponse.
         private static ByteBuffer serialize(ReadCommand command, ImmutableBTreePartition prefix, UnfilteredRowIterator suffix)
         {
-            UnfilteredRowIterator prefixIter = unfilteredIteratorAsRead(prefix, command.columnFilter(), suffix.isReverseOrder());
+            UnfilteredRowIterator prefixIter = unfilteredIteratorAsRead(prefix, prefix.metadata(), command.columnFilter(), suffix.isReverseOrder());
             UnfilteredRowIterator combined = UnfilteredRowIterators.concat(prefixIter, suffix);
             UnfilteredPartitionIterator partitionIter = new SingletonUnfilteredPartitionIterator(combined);
             return LocalDataResponse.build(partitionIter, command.columnFilter());
@@ -672,13 +672,14 @@ public abstract class ReadResponse
             if (partition == null)
                 return EmptyIterators.unfilteredPartition(command.metadata());
 
-            UnfilteredRowIterator inMemoryIter = unfilteredIteratorAsRead(partition, command.columnFilter(), command.isReversed());
+            UnfilteredRowIterator inMemoryIter = unfilteredIteratorAsRead(partition, command.metadata(), command.columnFilter(), command.isReversed());
             return new SingletonUnfilteredPartitionIterator(inMemoryIter);
         }
 
         // Iterating an ImmutableBTreePartition partition does not give back the iterator the buffer deserialized read produced.
         // The method adjusts the iterator to produce results in the same way as the deserialized path, to avoid a digest mismatch.
-        private static UnfilteredRowIterator unfilteredIteratorAsRead(ImmutableBTreePartition partition, ColumnFilter columnFilter, boolean reversed)
+        // The deserialized path reports the command's metadata, which can be another version of the table than the read's sources.
+        private static UnfilteredRowIterator unfilteredIteratorAsRead(ImmutableBTreePartition partition, TableMetadata metadata, ColumnFilter columnFilter, boolean reversed)
         {
             UnfilteredRowIterator iter = partition.unfilteredIterator(columnFilter, Slices.ALL, reversed);
 
@@ -686,7 +687,7 @@ public abstract class ReadResponse
             if (iter.isEmpty())
             {
                 iter.close();
-                return EmptyIterators.unfilteredRow(partition.metadata(), partition.partitionKey(), reversed);
+                return EmptyIterators.unfilteredRow(metadata, partition.partitionKey(), reversed);
             }
 
             Row staticRow = iter.staticRow() == Rows.EMPTY_STATIC_ROW && partition.staticRow() != Rows.EMPTY_STATIC_ROW
@@ -697,7 +698,7 @@ public abstract class ReadResponse
                                               ? new RegularAndStaticColumns(Columns.NONE, partition.columns().regulars)
                                               : partition.columns();
 
-            if (staticRow == iter.staticRow() && columns.equals(iter.columns()))
+            if (metadata == iter.metadata() && staticRow == iter.staticRow() && columns.equals(iter.columns()))
                 return iter;
 
             return new WrappingUnfilteredRowIterator()
@@ -706,6 +707,12 @@ public abstract class ReadResponse
                 public UnfilteredRowIterator wrapped()
                 {
                     return iter;
+                }
+
+                @Override
+                public TableMetadata metadata()
+                {
+                    return metadata;
                 }
 
                 @Override

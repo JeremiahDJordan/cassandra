@@ -67,6 +67,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -382,6 +383,25 @@ public class ReadResponseTest
         assertEquals(columnsOf(command, localResponse), columnsOf(command, inMemoryResponse));
         assertEquals(ByteBufferUtil.bytesToHex(localResponse.digest(command)),
                      ByteBufferUtil.bytesToHex(inMemoryResponse.digest(command)));
+    }
+
+    @Test
+    public void inMemoryResponseHasTheMetadataOfTheCommand()
+    {
+        // The read's source reports another version of the table than the command, without a column added since
+        int key = key();
+        TableMetadata altered = metadata.unbuild().addRegularColumn("v2", Int32Type.instance).build();
+        ReadCommand command = command(key, altered);
+        StubRepairedDataInfo rdi = new StubRepairedDataInfo(ByteBufferUtil.EMPTY_BYTE_BUFFER, true);
+
+        DecoratedKey dk = metadata.partitioner.decorateKey(ByteBufferUtil.bytes(key));
+        PartitionUpdate update = PartitionUpdate.singleRowUpdate(metadata, dk, buildRow(metadata, dk));
+
+        ReadResponse localResponse = command.createResponse(singlePartitionIterator(update), rdi);
+        ReadResponse inMemoryResponse = ReadResponse.createInMemoryDataResponse(singlePartitionIterator(update), command, rdi, 0, 0);
+
+        assertSame(altered, metadataOf(command, localResponse));
+        assertSame(altered, metadataOf(command, inMemoryResponse));
     }
 
     @Test
@@ -1313,6 +1333,15 @@ public class ReadResponseTest
                 return endOfData();
             }
         });
+    }
+
+    private TableMetadata metadataOf(ReadCommand command, ReadResponse response)
+    {
+        try (UnfilteredPartitionIterator iter = response.makeIterator(command);
+             UnfilteredRowIterator partition = iter.next())
+        {
+            return partition.metadata();
+        }
     }
 
     private String columnsOf(ReadCommand command, ReadResponse response)
