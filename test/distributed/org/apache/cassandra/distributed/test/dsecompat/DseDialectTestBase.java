@@ -174,7 +174,9 @@ public abstract class DseDialectTestBase extends UpgradeTestBase
             throw new RuntimeException(e);
         }
         Versions versions = Versions.find();
-        return new Dse6TestCase(versions).nodes(nodes).singleUpgrade(hcd12, versions.getLatest(CURRENT));
+        return new Dse6TestCase(versions).nodes(nodes)
+                                         .singleUpgrade(hcd12, versions.getLatest(CURRENT))
+                                         .withoutDataStax40();
     }
 
     /**
