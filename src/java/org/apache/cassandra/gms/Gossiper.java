@@ -2077,6 +2077,15 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
             logger.trace("requestAll for {}", gDigest.getEndpoint());
     }
 
+    /**
+     * Whether a peer that asks about this node gets all of its states (CASSANDRA-19983). A DSE 6 node notifies a change
+     * for every state it receives, whatever its version, so it gets only the states newer than its own.
+     */
+    static boolean sendsAllLocalStates(InetAddressAndPort peer)
+    {
+        return MessagingService.instance().versions.get(peer) >= MessagingService.VERSION_40;
+    }
+
     /* Send all the data with version greater than maxRemoteVersion */
     private void sendAll(GossipDigest gDigest, Map<InetAddressAndPort, EndpointState> deltaEpStateMap, int maxRemoteVersion)
     {
@@ -2093,7 +2102,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
      * process also known as "empty", this is done for host replacement to be able to replace downed hosts that are
      * in the ring but have no state in gossip (see CASSANDRA-16213).
      *
-     * This method is different than {@link #examineGossiper(List, List, Map)} with respect to how "empty" states are
+     * This method is different than {@link #examineGossiper(InetAddressAndPort, List, List, Map)} with respect to how "empty" states are
      * dealt with; they are kept.
      */
     Map<InetAddressAndPort, EndpointState> examineShadowState()
@@ -2149,7 +2158,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
      *
      * When a {@link EndpointState} is "empty" then it is filtered out and not added to the delta state (see CASSANDRA-16213).
      */
-    void examineGossiper(List<GossipDigest> gDigestList, List<GossipDigest> deltaGossipDigestList, Map<InetAddressAndPort, EndpointState> deltaEpStateMap)
+    void examineGossiper(InetAddressAndPort from, List<GossipDigest> gDigestList, List<GossipDigest> deltaGossipDigestList, Map<InetAddressAndPort, EndpointState> deltaEpStateMap)
     {
         assert !gDigestList.isEmpty() : "examineGossiper called with empty digest list";
         for ( GossipDigest gDigest : gDigestList )
@@ -2176,7 +2185,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
                     /* we request everything from the gossiper */
                     requestAll(gDigest, deltaGossipDigestList, remoteGeneration);
                 }
-                else if (remoteGeneration < localGeneration || FBUtilities.getBroadcastAddressAndPort().equals(gDigest.getEndpoint()))
+                else if (remoteGeneration < localGeneration || (FBUtilities.getBroadcastAddressAndPort().equals(gDigest.getEndpoint()) && sendsAllLocalStates(from)))
                 {
                     /* send all data with generation = localgeneration and version > -1 */
                     sendAll(gDigest, deltaEpStateMap, HeartBeatState.EMPTY_VERSION);
