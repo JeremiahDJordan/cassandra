@@ -2089,6 +2089,36 @@ public final class SchemaKeyspace
         }
     }
 
+    /**
+     * The tables of {@code keyspace} that writing its definition at {@code timestamp} doesn't create whole, as a newer
+     * drop of the table shadows its row or the rows of some of its columns.
+     */
+    public static Tables tablesDroppedAfter(KeyspaceMetadata keyspace, long timestamp)
+    {
+        mergedRows.set(new MergedRows(Collections.singleton(makeCreateKeyspaceMutation(keyspace, timestamp).build()), false));
+        try
+        {
+            return keyspace.tables.filter(table -> !isWhole(table));
+        }
+        finally
+        {
+            mergedRows.remove();
+        }
+    }
+
+    private static boolean isWhole(TableMetadata table)
+    {
+        String tableQuery = format("SELECT table_name FROM %s.%s WHERE keyspace_name = ? AND table_name = ?", SchemaConstants.SCHEMA_KEYSPACE_NAME, TABLES);
+        if (query(tableQuery, table.keyspace, table.name).isEmpty())
+            return false;
+
+        String columnsQuery = format("SELECT column_name FROM %s.%s WHERE keyspace_name = ? AND table_name = ?", SchemaConstants.SCHEMA_KEYSPACE_NAME, COLUMNS);
+        Set<String> columns = new HashSet<>();
+        for (UntypedResultSet.Row row : query(columnsQuery, table.keyspace, table.name))
+            columns.add(row.getString("column_name"));
+        return Iterables.all(table.columns(), column -> columns.contains(column.name.toString()));
+    }
+
     static Keyspaces fetchKeyspaces(Set<String> toFetch)
     {
         /*

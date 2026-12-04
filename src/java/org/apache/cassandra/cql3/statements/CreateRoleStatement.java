@@ -99,7 +99,7 @@ public class CreateRoleStatement extends AuthenticationStatement
             DatabaseDescriptor.getNetworkAuthorizer().setRoleDatacenters(role, dcPermissions);
         }
 
-        if (cidrPermissions != null && !DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5))
+        if (cidrPermissions != null && AuthKeyspace.hasCassandra5Tables())
             DatabaseDescriptor.getCIDRAuthorizer().setCidrGroupsForRole(role, cidrPermissions);
 
         grantPermissionsToCreator(state);
