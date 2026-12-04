@@ -1526,9 +1526,9 @@ public class V11SerializationAuditTest extends CQLTester
      * The rows of {@code system.paxos} and {@code system.batches}, stored at 12, which DSE reads after a rollback in
      * place: the LIVE complex deletion of a row that also has a complex deletion has the form a 32-bit reader takes for
      * LIVE, in a Paxos proposal and commit and in a batch this node stores. In the DSE 6 modes also in one it receives
-     * at the current version (decoded and encoded again; one received at 12 is kept as it arrived). In the other modes
-     * ({@code DSE_5_1} and {@code HCD_1} here) a batch received at the current version is kept as it arrived and one
-     * received at 12 decoded, as before.
+     * at the current version (decoded and encoded again). In the other modes ({@code DSE_5_1} and {@code HCD_1} here) a
+     * batch received at the current version is stored with this mutation, of a table with two complex columns,
+     * serialized again at 12. One received at 12, their storage version, is kept as it arrived.
      */
     @Test
     public void paxosAndBatchRowsHaveTheLiveFormOfA32BitReader() throws Throwable
@@ -1559,7 +1559,8 @@ public class V11SerializationAuditTest extends CQLTester
             BatchlogManager.store(Batch.createLocal(id, FBUtilities.timestampMicros(), List.of(mutation)));
             assertEquals(mode.name(), expected, storedBatchDeletionTimes(metadata, update, id, storage));
 
-            // a batch received at the current version: decoded and encoded again in the DSE 6 modes only
+            // a batch received at the current version: decoded in the DSE 6 modes, its mutations serialized again one by
+            // one in the others
             Batch received = receivedBatch(mutation, MessagingService.current_version);
             assertEquals(mode.name(), dse6, received.isLocal());
             if (dse6)
@@ -1571,8 +1572,8 @@ public class V11SerializationAuditTest extends CQLTester
                 assertEquals(mode.name(), expected,
                              storedBatchDeletionTimes(metadata, update, receivedId, storage));
             }
-            // one received at 12 is kept as it arrived in the DSE 6 modes, and decoded in the others, as before
-            assertEquals(mode.name(), !dse6, receivedBatch(mutation, storage).isLocal());
+            // one received at 12 is kept as it arrived
+            assertFalse(mode.name(), receivedBatch(mutation, storage).isLocal());
 
             // a Paxos proposal and commit, as PaxosState saves them
             Ballot ballot = Ballot.atUnixMicrosWithLsb(FBUtilities.timestampMicros(), 0, Ballot.Flag.GLOBAL);
