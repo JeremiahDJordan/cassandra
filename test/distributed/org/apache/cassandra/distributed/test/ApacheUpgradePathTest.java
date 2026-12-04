@@ -26,6 +26,7 @@ import java.util.stream.Stream;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.Attributes;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy;
 import org.apache.cassandra.distributed.Cluster;
@@ -77,6 +78,9 @@ public class ApacheUpgradePathTest extends TestBaseImpl
             awaitSchemaAgreement(cluster);
             assertThatThrownBy(() -> cluster.coordinator(1).execute(or, ALL)).hasMessageContaining("OR operator is not supported");
             assertThatThrownBy(() -> cluster.coordinator(1).execute(deterministic, ALL)).hasMessageContaining("DETERMINISTIC");
+            // expirations after 2038 are accepted in UPGRADING after CASSANDRA_5
+            String maxTtl = withKeyspace("INSERT INTO %s.tbl (pk, a) VALUES (0, 0) USING TTL " + Attributes.MAX_TTL);
+            cluster.coordinator(1).execute(maxTtl, ALL);
 
             // a node in CASSANDRA_5 restarts beside a node in UPGRADING after CASSANDRA_5
             restart(cluster.get(2), "CASSANDRA_5");
@@ -87,6 +91,7 @@ public class ApacheUpgradePathTest extends TestBaseImpl
             awaitSchemaAgreement(cluster);
             assertThat(cluster.get(1).schemaVersion()).isNotEqualTo(apacheColumnsVersion);
             cluster.coordinator(1).execute(or, ALL);
+            cluster.coordinator(1).execute(maxTtl, ALL);
             cluster.schemaChange(deterministic, false, cluster.get(1));
             for (IInvokableInstance instance : cluster)
                 assertRows(instance.executeInternal(withKeyspace("SELECT deterministic FROM system_schema.functions WHERE keyspace_name = '%s' AND function_name = 'g'")), row(true));

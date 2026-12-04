@@ -126,8 +126,9 @@ public abstract class OfflineToolSSTableVersionTest
         assertThat(BigFormat.getInstance().getLatestVersion().version).isEqualTo(configured.isBefore(5) ? BigFormat.STORAGE_COMPATIBILITY_4_VERSION : "oa");
         assertThat(BigFormat.getInstance().getVersion("oa").isCompatible()).isEqualTo(configured != StorageCompatibilityMode.CASSANDRA_4);
         assertThat(BtiFormat.getInstance().getVersion("da").isCompatible()).isTrue();
-        if (configured != StorageCompatibilityMode.UPGRADING)
-            assertThat(CellData.getVersionedMaxDeletiontionTime()).isEqualTo(configured.isBefore(5) ? CellData.MAX_DELETION_TIME_2038_LEGACY_CAP : CellData.MAX_DELETION_TIME);
+        assertThat(CellData.getVersionedMaxDeletiontionTime()).isEqualTo(configured.isBefore(5) || configured == StorageCompatibilityMode.UPGRADING
+                                                                         ? CellData.MAX_DELETION_TIME_2038_LEGACY_CAP
+                                                                         : CellData.MAX_DELETION_TIME);
 
         Assume.assumeFalse(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent());
         assertThat(BtiFormat.getInstance().getLatestVersion().version).isEqualTo(configured == StorageCompatibilityMode.HCD_1 ? BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION : "da");
