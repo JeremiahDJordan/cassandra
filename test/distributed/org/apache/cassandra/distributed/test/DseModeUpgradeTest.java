@@ -417,6 +417,7 @@ public class DseModeUpgradeTest extends TestBaseImpl
             assertDseData(node, dse);
             assertResourceIndex(node, false);
             assertSchemaChange(cluster, "storage_compatibility_mode " + mode);
+            assertDefaultCompaction(node, "SizeTieredCompactionStrategy");
 
             node.shutdown().get();
             node.config().set("storage_compatibility_mode", "UPGRADING");
@@ -424,6 +425,7 @@ public class DseModeUpgradeTest extends TestBaseImpl
             assertDseData(node, dse);
             assertResourceIndex(node, false);
             assertSchemaChange(cluster, "storage_compatibility_mode UPGRADING after " + mode);
+            assertDefaultCompaction(node, "UnifiedCompactionStrategy");
 
             node.shutdown().get();
             node.config().set("storage_compatibility_mode", "NONE");
@@ -485,6 +487,17 @@ public class DseModeUpgradeTest extends TestBaseImpl
             assertThatThrownBy(() -> cluster.coordinator(1).execute(change, ConsistencyLevel.ONE))
             .hasMessage("Schema changes are refused in " + refusingMode + " until every node runs in storage_compatibility_mode NONE");
         }
+    }
+
+    /**
+     * Asserts that a table the node creates without a compaction gets {@code strategy}.
+     */
+    private static void assertDefaultCompaction(IInvokableInstance node, String strategy)
+    {
+        String table = "default_" + strategy.toLowerCase();
+        node.executeInternal("CREATE TABLE ks." + table + " (k int PRIMARY KEY)");
+        assertThat(node.callOnInstance(() -> Schema.instance.getTableMetadata("ks", table).params.compaction.klass().getSimpleName()))
+        .isEqualTo(strategy);
     }
 
     /**
