@@ -1093,6 +1093,8 @@ public class OutboundConnection
 
             // our connection settings, possibly updated on retry
             int messagingVersion = template.endpointToVersion().get(template.to);
+            // the version of the peer, null if unknown, when the current attempt began
+            Integer attemptedRawVersion;
             OutboundConnectionSettings settings;
 
             /**
@@ -1176,6 +1178,10 @@ public class OutboundConnection
                         // the messaging version we connected with was incorrect; try again with the one supplied by the remote host
                         messagingVersion = result.retry().withMessagingVersion;
                         settings.endpointToVersion.set(settings.to, messagingVersion);
+                        // a DSE 6 node answered: the other connections and the features gated on its version learn it too,
+                        // unless the node learnt another version since this attempt began
+                        if (messagingVersion < VERSION_40)
+                            MessagingService.instance().setVersionIfUnchanged(settings.to, attemptedRawVersion, messagingVersion);
 
                         initiate();
                         break;
@@ -1213,7 +1219,12 @@ public class OutboundConnection
                  * as a result of an inbound connection) and can result in the wrong outbound
                  * port being selected if configured with legacy_ssl_storage_port_enabled=true.
                  */
-                int knownMessagingVersion = messagingVersion();
+                // read first, so that a version recorded after it fails the check of a retry
+                attemptedRawVersion = MessagingService.instance().versions.getRawIfKnown(template.to);
+                // in the DSE modes a peer's version can cross 12 after this connection copied the versions
+                int knownMessagingVersion = DatabaseDescriptor.getStorageCompatibilityMode().isDse()
+                                            ? MessagingService.instance().versions.get(template.to)
+                                            : messagingVersion();
                 if (knownMessagingVersion != messagingVersion)
                 {
                     logger.trace("Endpoint version changed from {} to {} since connection initialized, updating.",

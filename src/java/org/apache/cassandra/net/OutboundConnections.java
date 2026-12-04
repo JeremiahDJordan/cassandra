@@ -130,6 +130,16 @@ public class OutboundConnections
     }
 
     /**
+     * Reconnect to the peer with a fresh copy of the template, keeping the messages queued in each channel.
+     */
+    synchronized Future<Void> reconnect()
+    {
+        return FutureCombiner.nettySuccessListener(
+            apply(c -> c.reconnectWith(template))
+        );
+    }
+
+    /**
      * Close the connections permanently
      *
      * @param flushQueues {@code true} if existing messages in the queue should be sent before closing.

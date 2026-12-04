@@ -25,12 +25,14 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.IntPredicate;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
@@ -296,6 +298,9 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public static final int current_version = currentVersion();
     // DSE 6.8 version for backward compatibility
     public static final int VERSION_DSE_68 = 168;
+    // DSE 6's versions in the handshake and in gossip, its relative version shifted left by 8: 1024 for DSE 6.8.1+,
+    // 1536 for DSE 6.9.7+. DSE 6 speaks the 3.0.14 dialect, VERSION_3014, to other nodes.
+    public static final int MIN_DSE_VERSION = 1 << 8;
     // DS Converged Cassandra 6.0, which this release doesn't speak but exchanges schema with
     public static final int VERSION_DS_30 = 120;
     static AcceptVersions accept_messaging;
@@ -317,6 +322,17 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         }
     }
     static Map<Integer, Integer> versionOrdinalMap = Arrays.stream(Version.values()).collect(Collectors.toMap(v -> v.value, Enum::ordinal));
+
+    /**
+     * The version a pre-4.0 handshake carries for {@code version}: in the DSE modes, 12 for {@link #VERSION_3014}, at
+     * which DSE 6 also carries repair messages and sends its column filters and failure reasons as at 12 (see
+     * {@link org.apache.cassandra.db.filter.ColumnFilter.Serializer}, {@link RequestFailureReason.Serializer}); every
+     * other message keeps the 3.0.14 layout.
+     */
+    static int pre40HandshakeVersion(int version)
+    {
+        return version == VERSION_3014 && DatabaseDescriptor.getStorageCompatibilityMode().isDse() ? VERSION_40 : version;
+    }
 
     private static int currentVersion()
     {
@@ -738,6 +754,37 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
             return messagingPool.reconnectWithNewIp(preferredAddress);
 
         return null;
+    }
+
+    /**
+     * Records the messaging version of a peer, as {@link #setVersion}, if the version recorded for it, or its absence, is
+     * still {@code expected}.
+     */
+    public synchronized void setVersionIfUnchanged(InetAddressAndPort endpoint, @Nullable Integer expected, int version)
+    {
+        if (Objects.equals(versions.getRawIfKnown(endpoint), expected))
+            setVersion(endpoint, version);
+    }
+
+    /**
+     * Records the messaging version of a peer. In the DSE modes, when the version crosses {@link #VERSION_40}, in either
+     * direction, the outbound connections to the peer are made again, keeping their queues, so that they use the
+     * handshake and dialect of the new version.
+     */
+    public synchronized void setVersion(InetAddressAndPort endpoint, int version)
+    {
+        // the connections to a peer of unknown version use the current one
+        int previous = versions.get(endpoint);
+        versions.set(endpoint, version);
+        if ((previous < VERSION_40) != (version < VERSION_40) && DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+        {
+            OutboundConnections connections = channelManagers.get(endpoint);
+            if (connections != null)
+            {
+                logger.info("Messaging version of {} changed from {} to {}; reconnecting", endpoint, previous, version);
+                connections.reconnect();
+            }
+        }
     }
 
     /**

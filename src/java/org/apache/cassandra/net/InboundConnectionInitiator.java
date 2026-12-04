@@ -385,7 +385,8 @@ public class InboundConnectionInitiator
                 int version = initiate.requestMessagingVersion;
                 logger.trace("Connection version {} from {}", version, ctx.channel().remoteAddress());
 
-                if (initiate.type.isStreaming() || version < VERSION_30 || version > VERSION_3014)
+                // DSE 6 requests 12 once it has recorded our gossiped version; with its own first message, its own version
+                if (initiate.type.isStreaming() || version < VERSION_30 || version > VERSION_40 && !initiate.fromDse)
                 {
                     logger.info("peer {} attempted a pre-4.0 {} connection with messaging version {}, which this node does not accept",
                                 ctx.channel().remoteAddress(), initiate.type, version);
@@ -393,9 +394,8 @@ public class InboundConnectionInitiator
                     return;
                 }
 
-                // if this version is < the MS version the other node is trying
-                // to connect with, the other node will disconnect
-                ByteBuf response = HandshakeProtocol.Accept.respondPre40(settings.acceptMessaging.max, ctx.alloc());
+                // DSE 6 continues at the version we answer if it knows it and it is lower than its request
+                ByteBuf response = HandshakeProtocol.Accept.respondPre40(MessagingService.pre40HandshakeVersion(VERSION_3014), ctx.alloc());
                 AsyncChannelPromise.writeAndFlush(ctx, response,
                       (ChannelFutureListener) future -> {
                            if (!future.isSuccess())
@@ -441,7 +441,7 @@ public class InboundConnectionInitiator
             logger.trace("Received third handshake message from peer {}, message = {}", ctx.channel().remoteAddress(), confirmOutboundPre40);
             if (!checkEncryption(ctx, confirmOutboundPre40.from))
                 return;
-            setupMessagingPipeline(confirmOutboundPre40.from, initiate.requestMessagingVersion, confirmOutboundPre40.maxMessagingVersion, ctx.pipeline());
+            setupMessagingPipeline(confirmOutboundPre40.from, min(initiate.requestMessagingVersion, VERSION_3014), VERSION_3014, ctx.pipeline());
         }
 
         @Override
@@ -541,8 +541,13 @@ public class InboundConnectionInitiator
         void setupMessagingPipeline(InetAddressAndPort from, int useMessagingVersion, int maxMessagingVersion, ChannelPipeline pipeline)
         {
             handshakeTimeout.cancel(true);
-            // record the "true" endpoint, i.e. the one the peer is identified with, as opposed to the socket it connected over
-            instance().versions.set(from, maxMessagingVersion);
+            // record the "true" endpoint, i.e. the one the peer is identified with, as opposed to the socket it connected over;
+            // a plain pre-4.0 first message may come from a node that has a stale version for us, so it only tells the
+            // version of a peer we know nothing of
+            if (initiate.acceptVersions != null || initiate.fromDse)
+                instance().setVersion(from, maxMessagingVersion);
+            else
+                instance().setVersionIfUnchanged(from, null, maxMessagingVersion);
 
             BufferPools.forNetworking().setRecycleWhenFreeForCurrentThread(false);
             BufferPoolAllocator allocator = GlobalBufferPoolAllocator.instance;
