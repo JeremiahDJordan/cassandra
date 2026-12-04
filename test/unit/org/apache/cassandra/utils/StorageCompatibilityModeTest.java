@@ -42,6 +42,8 @@ public class StorageCompatibilityModeTest
             switch (mode)
             {
                 case HCD_1:
+                case DSE_6_8:
+                case DSE_6_9:
                 case CASSANDRA_5:
                 case UPGRADING:
                 case NONE:
@@ -93,6 +95,8 @@ public class StorageCompatibilityModeTest
                 case CASSANDRA_5:
                     assertEquals("Mode " + mode + " should use VERSION_50 for storage", MessagingService.VERSION_50, version);
                     break;
+                case DSE_6_8:
+                case DSE_6_9:
                 case UPGRADING:
                 case NONE:
                     assertEquals("Mode " + mode + " should use the serialization version of current_version",
