@@ -215,6 +215,9 @@ Behaviour that differs from HCD 1.2:
     - With `commitlog_disk_access_mode: standard` and an uncompressed commit log, a segment is fsynced only when a
       sync flushes, as compressed and encrypted ones are, not each time a sync marker is written (about every 100 ms
       in periodic mode), as HCD 1.2 did.
+    - `periodic_commitlog_sync_lag_block` is honoured. HCD 1.2 ignored it and always blocked writes once the last sync
+      started more than `-Dcassandra.commitlog_sync_block_lag_factor` (1.5) times `commitlog_sync_period` ago, which
+      is still the default.
 
 DIFFERENCES FROM APACHE CASSANDRA 5.0 (SAI AND VECTORS)
 =======================================================

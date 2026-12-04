@@ -27,12 +27,15 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.db.commitlog.AbstractCommitLogService.SyncRunnable;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.utils.FreeRunningClock;
 import org.apache.cassandra.utils.MonotonicClock;
 
 import static org.apache.cassandra.concurrent.Interruptible.State.NORMAL;
 import static org.apache.cassandra.concurrent.Interruptible.State.SHUTTING_DOWN;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SYNC_LAG_FACTOR;
 import static org.apache.cassandra.db.commitlog.AbstractCommitLogService.DEFAULT_MARKER_INTERVAL_MILLIS;
 
 public class AbstractCommitLogServiceTest
@@ -43,6 +46,27 @@ public class AbstractCommitLogServiceTest
         DatabaseDescriptor.daemonInitialization();
         DatabaseDescriptor.setCommitLogSync(Config.CommitLogSync.periodic);
         DatabaseDescriptor.setCommitLogSyncPeriod(10 * 1000);
+    }
+
+    @Test
+    public void testPeriodicSyncBlock()
+    {
+        Config conf = DatabaseDescriptor.getRawConfig();
+        DurationSpec.IntMillisecondsBound syncBlock = conf.periodic_commitlog_sync_lag_block;
+        try (WithProperties properties = new WithProperties().set(SYNC_LAG_FACTOR, "2"))
+        {
+            conf.periodic_commitlog_sync_lag_block = null;
+            PeriodicCommitLogService service = new PeriodicCommitLogService(CommitLog.instance, new FreeRunningClock());
+            Assert.assertEquals(TimeUnit.SECONDS.toNanos(20), service.blockWhenSyncLagsNanos);
+
+            conf.periodic_commitlog_sync_lag_block = new DurationSpec.IntMillisecondsBound("5s");
+            service = new PeriodicCommitLogService(CommitLog.instance, new FreeRunningClock());
+            Assert.assertEquals(TimeUnit.SECONDS.toNanos(5), service.blockWhenSyncLagsNanos);
+        }
+        finally
+        {
+            conf.periodic_commitlog_sync_lag_block = syncBlock;
+        }
     }
 
     @Test
