@@ -66,7 +66,6 @@ public abstract class MixedModeTTLOverflowUpgradeTestBase extends UpgradeTestBas
     {
         NODE1_PREV_NODE2_PREV,
         NODE1_40_NODE2_PREV,
-        NODE1_UPGRADING_NODE2_PREV,
         NODE1_40_NODE2_40,
         NODE1_UPGRADING_NODE2_40,
         NODE1_UPGRADING_NODE2_UPGRADING,
@@ -82,6 +81,7 @@ public abstract class MixedModeTTLOverflowUpgradeTestBase extends UpgradeTestBas
                 .nodes(2)
                 .nodesToUpgradeOrdered(1, 2)
                 .upgradesToCurrentFrom(v40)
+                .runBeforeNodeRestart((cluster, node) -> cluster.get(node).config().set("storage_compatibility_mode", StorageCompatibilityMode.CASSANDRA_4.toString()))
                 .setup(cluster -> {
                     cluster.schemaChange(String.format("CREATE TABLE %s.%s (k int PRIMARY KEY, v1 int, v2 int)", KEYSPACE, T_REGULAR));
                     cluster.schemaChange(String.format("CREATE TABLE %s.%s (k int, c int, v1 int, v2 int, PRIMARY KEY (k, c))", KEYSPACE, T_CLUST));
