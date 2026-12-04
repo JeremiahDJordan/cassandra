@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -1059,7 +1060,7 @@ public class StorageProxy implements StorageProxyMBean
                 }
                 if (allowHints && shouldHint(replica))
                 {
-                    submitHint(proposal.makeMutation(), replica, null);
+                    submitHint(proposal, replica);
                 }
             }
         }
@@ -2971,9 +2972,26 @@ public class StorageProxy implements StorageProxyMBean
         return submitHint(mutation, EndpointsForToken.of(target.range().right, target), responseHandler);
     }
 
+    /**
+     * Hints a Paxos commit as created in its ballot's millisecond, so that hint replay drops it if the table was
+     * truncated in or after that millisecond, as it drops every hint created in the millisecond of a truncation.
+     */
+    public static Future<Void> submitHint(Commit commit, Replica target)
+    {
+        return submitHint(commit.makeMutation(), EndpointsForToken.of(target.range().right, target), null, () -> UUIDGen.unixTimestamp(commit.ballot));
+    }
+
     public static Future<Void> submitHint(Mutation mutation,
                                           EndpointsForToken targets,
                                           AbstractWriteResponseHandler<IMutation> responseHandler)
+    {
+        return submitHint(mutation, targets, responseHandler, System::currentTimeMillis);
+    }
+
+    private static Future<Void> submitHint(Mutation mutation,
+                                           EndpointsForToken targets,
+                                           AbstractWriteResponseHandler<IMutation> responseHandler,
+                                           LongSupplier creationTime)
     {
         Replicas.assertFull(targets); // hints should not be written for transient replicas
         HintRunnable runnable = new HintRunnable(targets)
@@ -2994,7 +3012,7 @@ public class StorageProxy implements StorageProxyMBean
                         logger.debug("Discarding hint for endpoint not part of ring: {}", target);
                 }
                 logger.trace("Adding hints for {}", validTargets);
-                HintsService.instance.write(hostIds, Hint.create(mutation, System.currentTimeMillis()));
+                HintsService.instance.write(hostIds, Hint.create(mutation, creationTime.getAsLong()));
                 validTargets.forEach(HintsService.instance.metrics::incrCreatedHints);
                 // Notify the handler only for CL == ANY
                 if (responseHandler != null && responseHandler.replicaPlan.consistencyLevel() == ConsistencyLevel.ANY)
