@@ -142,6 +142,35 @@ public class DynamicEndpointSnitchTest
     }
 
     @Test
+    public void testSubMillisecondLatencies() throws UnknownHostException
+    {
+        SimpleSnitch ss = new SimpleSnitch();
+        DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(ss, String.valueOf(ss.hashCode()));
+        dsnitch.setQuantizationToMillis(true);
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        InetAddressAndPort host1 = InetAddressAndPort.getByName("127.0.0.2");
+        InetAddressAndPort host2 = InetAddressAndPort.getByName("127.0.0.3");
+        InetAddressAndPort host3 = InetAddressAndPort.getByName("127.0.0.4");
+        InetAddressAndPort host4 = InetAddressAndPort.getByName("127.0.0.5");
+        for (int i = 0; i < 100; i++)
+        {
+            dsnitch.receiveTiming(self, 300, MICROSECONDS);
+            dsnitch.receiveTiming(host1, 1200, MICROSECONDS);
+            dsnitch.receiveTiming(host2, 900, MICROSECONDS);
+            dsnitch.receiveTiming(host3, 5, MILLISECONDS);
+        }
+        dsnitch.updateScores();
+
+        // latencies just under and just over a millisecond, and a replica without timings, keep the subsnitch order
+        EndpointsForRange order = full(host1, host2, self, host4);
+        Util.assertRCEquals(order, dsnitch.sortedByProximity(self, order));
+
+        // a slow replica is still sorted last
+        order = full(self, host1, host3);
+        Util.assertRCEquals(order, dsnitch.sortedByProximity(self, full(host3, host1, self)));
+    }
+
+    @Test
     public void testDynamicSnitchSetQuantizationToMillis()
     {
         // do this because SS needs to be initialized before DES can work properly.
