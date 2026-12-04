@@ -31,6 +31,7 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.db.*;
+import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
@@ -50,6 +51,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 /**
@@ -588,6 +590,21 @@ public class CassandraIndexTest extends CQLTester
         assertRows(execute(selectBuiltIndexesQuery));
     }
 
+    @Test
+    public void indexTableFlushKeepsBaseTableCommitLogDirty() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex("CREATE INDEX ON %s (v)");
+        execute("INSERT INTO %s (k, v) VALUES (0, 0)");
+
+        // an index build of new sstables, as after streaming, flushes the index table on its own
+        ColumnFamilyStore baseCfs = getCurrentColumnFamilyStore();
+        ColumnFamilyStore indexCfs = baseCfs.indexManager.getAllIndexColumnFamilyStores().iterator().next();
+        indexCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_COMPLETED);
+
+        assertTrue(CommitLog.instance.getSegmentManager().getActiveSegments().stream()
+                     .anyMatch(segment -> segment.getDirtyTableIds().contains(baseCfs.metadata.id)));
+    }
 
     // this is slightly annoying, but we cannot read rows from the methods in Util as
     // ReadCommand#executeLocally uses metadata retrieved via the tableId, which the index
