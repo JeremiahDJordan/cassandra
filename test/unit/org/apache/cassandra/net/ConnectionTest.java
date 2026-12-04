@@ -69,10 +69,12 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.apache.cassandra.net.MessagingService.VERSION_3014;
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
@@ -664,6 +666,53 @@ public class ConnectionTest
                            .error    (  0,  0)
                            .check();
         });
+    }
+
+    @Test
+    public void testPre40InDseMode() throws Throwable
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_9);
+        try
+        {
+            AcceptVersions pre40 = new AcceptVersions(VERSION_3014, VERSION_3014);
+            for (Settings settings : ImmutableList.of(Settings.SMALL, Settings.LARGE, Settings.SMALL.outbound(outbound -> outbound.withFraming(LZ4))))
+            {
+                MessagingService.instance().versions.set(FBUtilities.getBroadcastAddressAndPort(), VERSION_3014);
+                doTest(settings.inbound(inbound -> inbound.withAcceptMessaging(pre40)), (inbound, outbound, endpoint) -> {
+                    CountDownLatch done = new CountDownLatch(1);
+                    unsafeSetHandler(Verb._TEST_1, () -> msg -> done.countDown());
+                    outbound.enqueue(Message.out(Verb._TEST_1, noPayload));
+                    Assert.assertTrue(done.await(1, MINUTES));
+                    Assert.assertEquals(VERSION_3014, outbound.messagingVersion());
+                });
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            MessagingService.instance().versions.set(FBUtilities.getBroadcastAddressAndPort(), current_version);
+        }
+    }
+
+    @Test
+    public void testPre40VersionOutsideDseMode() throws Throwable
+    {
+        MessagingService.instance().versions.set(FBUtilities.getBroadcastAddressAndPort(), VERSION_3014);
+        try
+        {
+            doTest(Settings.SMALL, (inbound, outbound, endpoint) -> {
+                CountDownLatch done = new CountDownLatch(1);
+                unsafeSetHandler(Verb._TEST_1, () -> msg -> done.countDown());
+                outbound.enqueue(Message.out(Verb._TEST_1, noPayload));
+                Assert.assertTrue(done.await(1, MINUTES));
+                Assert.assertEquals(current_version, outbound.messagingVersion());
+            });
+        }
+        finally
+        {
+            MessagingService.instance().versions.set(FBUtilities.getBroadcastAddressAndPort(), current_version);
+        }
     }
 
     @Test

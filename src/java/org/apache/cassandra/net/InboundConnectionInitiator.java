@@ -279,6 +279,7 @@ public class InboundConnectionInitiator
         private final InboundConnectionSettings settings;
 
         private HandshakeProtocol.Initiate initiate;
+        private HandshakeProtocol.ConfirmOutboundPre40 confirmOutboundPre40;
 
         /**
          * A future the essentially places a timeout on how long we'll wait for the peer
@@ -317,60 +318,103 @@ public class InboundConnectionInitiator
         protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) throws Exception
         {
             if (initiate == null) initiate(ctx, in);
+            else if (initiate.acceptVersions == null && confirmOutboundPre40 == null)
+            {
+                // nothing more is read from a pre-4.0 peer whose first message was refused
+                if (ctx.channel().isActive())
+                    confirmPre40(ctx, in);
+                else
+                    in.skipBytes(in.readableBytes());
+            }
             else throw new IllegalStateException("Should no longer be on pipeline");
         }
 
         void initiate(ChannelHandlerContext ctx, ByteBuf in) throws IOException
         {
-            initiate = HandshakeProtocol.Initiate.maybeDecode(in);
+            initiate = HandshakeProtocol.Initiate.maybeDecode(in, DatabaseDescriptor.getStorageCompatibilityMode().isDse());
             if (initiate == null)
                 return;
 
             logger.trace("Received handshake initiation message from peer {}, message = {}", ctx.channel().remoteAddress(), initiate);
 
-            if (isEncryptionRequired(initiate.from) && !isChannelEncrypted(ctx))
-            {
-                logger.warn("peer {} attempted to establish an unencrypted connection (broadcast address {})",
-                            ctx.channel().remoteAddress(), initiate.from);
-                failHandshake(ctx);
+            // a pre-4.0 peer names itself in the third message
+            if (initiate.from != null && !checkEncryption(ctx, initiate.from))
                 return;
-            }
 
-            assert initiate.acceptVersions != null;
-            logger.trace("Connection version {} (min {}) from {}", initiate.acceptVersions.max, initiate.acceptVersions.min, initiate.from);
-
-            final AcceptVersions accept;
-
-            if (initiate.type.isStreaming())
-                accept = settings.acceptStreaming;
-            else
-                accept = settings.acceptMessaging;
-
-            int useMessagingVersion = max(accept.min, min(accept.max, initiate.acceptVersions.max));
-            ByteBuf flush = new HandshakeProtocol.Accept(useMessagingVersion, accept.max).encode(ctx.alloc());
-
-            AsyncChannelPromise.writeAndFlush(ctx, flush, (ChannelFutureListener) future -> {
-                if (!future.isSuccess())
-                    exceptionCaught(future.channel(), future.cause());
-            });
-
-            if (initiate.acceptVersions.min > accept.max)
+            if (initiate.acceptVersions != null)
             {
-                logger.info("peer {} only supports messaging versions higher ({}) than this node supports ({})", ctx.channel().remoteAddress(), initiate.acceptVersions.min, current_version);
-                failHandshake(ctx);
-            }
-            else if (initiate.acceptVersions.max < accept.min)
-            {
-                logger.info("peer {} only supports messaging versions lower ({}) than this node supports ({})", ctx.channel().remoteAddress(), initiate.acceptVersions.max, minimum_version);
-                failHandshake(ctx);
-            }
-            else
-            {
+                logger.trace("Connection version {} (min {}) from {}", initiate.acceptVersions.max, initiate.acceptVersions.min, initiate.from);
+
+                final AcceptVersions accept;
+
                 if (initiate.type.isStreaming())
-                    setupStreamingPipeline(initiate.from, useMessagingVersion, ctx);
+                    accept = settings.acceptStreaming;
                 else
-                    setupMessagingPipeline(initiate.from, useMessagingVersion, initiate.acceptVersions.max, ctx.pipeline());
+                    accept = settings.acceptMessaging;
+
+                int useMessagingVersion = max(accept.min, min(accept.max, initiate.acceptVersions.max));
+                ByteBuf flush = new HandshakeProtocol.Accept(useMessagingVersion, accept.max).encode(ctx.alloc());
+
+                AsyncChannelPromise.writeAndFlush(ctx, flush, (ChannelFutureListener) future -> {
+                    if (!future.isSuccess())
+                        exceptionCaught(future.channel(), future.cause());
+                });
+
+                if (initiate.acceptVersions.min > accept.max)
+                {
+                    logger.info("peer {} only supports messaging versions higher ({}) than this node supports ({})", ctx.channel().remoteAddress(), initiate.acceptVersions.min, current_version);
+                    failHandshake(ctx);
+                    return;
+                }
+                else if (initiate.acceptVersions.max < accept.min)
+                {
+                    logger.info("peer {} only supports messaging versions lower ({}) than this node supports ({})", ctx.channel().remoteAddress(), initiate.acceptVersions.max, minimum_version);
+                    failHandshake(ctx);
+                    return;
+                }
+                else
+                {
+                    if (initiate.type.isStreaming())
+                        setupStreamingPipeline(initiate.from, useMessagingVersion, ctx);
+                    else
+                        setupMessagingPipeline(initiate.from, useMessagingVersion, initiate.acceptVersions.max, ctx.pipeline());
+                }
             }
+            else
+            {
+                int version = initiate.requestMessagingVersion;
+                logger.trace("Connection version {} from {}", version, ctx.channel().remoteAddress());
+
+                if (initiate.type.isStreaming() || version < VERSION_30 || version > VERSION_3014)
+                {
+                    logger.info("peer {} attempted a pre-4.0 {} connection with messaging version {}, which this node does not accept",
+                                ctx.channel().remoteAddress(), initiate.type, version);
+                    failHandshake(ctx);
+                    return;
+                }
+
+                // if this version is < the MS version the other node is trying
+                // to connect with, the other node will disconnect
+                ByteBuf response = HandshakeProtocol.Accept.respondPre40(settings.acceptMessaging.max, ctx.alloc());
+                AsyncChannelPromise.writeAndFlush(ctx, response,
+                      (ChannelFutureListener) future -> {
+                           if (!future.isSuccess())
+                               exceptionCaught(future.channel(), future.cause());
+                });
+
+                // we don't setup the messaging pipeline here, as the legacy messaging handshake requires one more message to finish
+            }
+        }
+
+        private boolean checkEncryption(ChannelHandlerContext ctx, InetAddressAndPort from)
+        {
+            if (!isEncryptionRequired(from) || isChannelEncrypted(ctx))
+                return true;
+
+            logger.warn("peer {} attempted to establish an unencrypted connection (broadcast address {})",
+                        ctx.channel().remoteAddress(), from);
+            failHandshake(ctx);
+            return false;
         }
 
         private boolean isEncryptionRequired(InetAddressAndPort peer)
@@ -381,6 +425,23 @@ public class InboundConnectionInitiator
         private boolean isChannelEncrypted(ChannelHandlerContext ctx)
         {
             return ctx.pipeline().get(SslHandler.class) != null;
+        }
+
+        /**
+         * Handles the third (and last) message in the internode messaging handshake protocol for pre40 nodes.
+         * Grabs the protocol version and IP addr the peer wants to use.
+         */
+        @VisibleForTesting
+        void confirmPre40(ChannelHandlerContext ctx, ByteBuf in)
+        {
+            confirmOutboundPre40 = HandshakeProtocol.ConfirmOutboundPre40.maybeDecode(in);
+            if (confirmOutboundPre40 == null)
+                return;
+
+            logger.trace("Received third handshake message from peer {}, message = {}", ctx.channel().remoteAddress(), confirmOutboundPre40);
+            if (!checkEncryption(ctx, confirmOutboundPre40.from))
+                return;
+            setupMessagingPipeline(confirmOutboundPre40.from, initiate.requestMessagingVersion, confirmOutboundPre40.maxMessagingVersion, ctx.pipeline());
         }
 
         @Override
@@ -497,17 +558,26 @@ public class InboundConnectionInitiator
             {
                 case LZ4:
                 {
-                    frameDecoder = FrameDecoderLZ4.fast(allocator);
+                    if (useMessagingVersion >= VERSION_40)
+                        frameDecoder = FrameDecoderLZ4.fast(allocator);
+                    else
+                        frameDecoder = new FrameDecoderLegacyLZ4(allocator, useMessagingVersion);
                     break;
                 }
                 case CRC:
                 {
-                    frameDecoder = FrameDecoderCrc.create(allocator);
-                    break;
+                    if (useMessagingVersion >= VERSION_40)
+                    {
+                        frameDecoder = FrameDecoderCrc.create(allocator);
+                        break;
+                    }
                 }
                 case UNPROTECTED:
                 {
-                    frameDecoder = new FrameDecoderUnprotected(allocator);
+                    if (useMessagingVersion >= VERSION_40)
+                        frameDecoder = new FrameDecoderUnprotected(allocator);
+                    else
+                        frameDecoder = new FrameDecoderLegacy(allocator, useMessagingVersion);
                     break;
                 }
                 default:
