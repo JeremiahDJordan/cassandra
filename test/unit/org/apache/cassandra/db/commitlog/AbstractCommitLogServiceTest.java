@@ -25,9 +25,11 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.commitlog.AbstractCommitLogService.SyncRunnable;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.utils.FreeRunningClock;
 import org.apache.cassandra.utils.MonotonicClock;
 
@@ -41,6 +43,28 @@ public class AbstractCommitLogServiceTest
         DatabaseDescriptor.daemonInitialization();
         DatabaseDescriptor.setCommitLogSync(Config.CommitLogSync.periodic);
         DatabaseDescriptor.setCommitLogSyncPeriod(10 * 1000);
+    }
+
+    @Test
+    public void testPeriodicSyncBlock()
+    {
+        Config conf = DatabaseDescriptor.getRawConfig();
+        Integer syncBlock = conf.periodic_commitlog_sync_lag_block_in_ms;
+        try (WithProperties properties = new WithProperties())
+        {
+            properties.set(CassandraRelevantProperties.SYNC_LAG_FACTOR, "2");
+            conf.periodic_commitlog_sync_lag_block_in_ms = null;
+            PeriodicCommitLogService service = new PeriodicCommitLogService(CommitLog.instance, new FreeRunningClock());
+            Assert.assertEquals(TimeUnit.SECONDS.toNanos(20), service.blockWhenSyncLagsNanos);
+
+            conf.periodic_commitlog_sync_lag_block_in_ms = 5000;
+            service = new PeriodicCommitLogService(CommitLog.instance, new FreeRunningClock());
+            Assert.assertEquals(TimeUnit.SECONDS.toNanos(5), service.blockWhenSyncLagsNanos);
+        }
+        finally
+        {
+            conf.periodic_commitlog_sync_lag_block_in_ms = syncBlock;
+        }
     }
 
     @Test

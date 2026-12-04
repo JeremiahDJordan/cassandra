@@ -2529,7 +2529,7 @@ public class DatabaseDescriptor
     {
         Integer blockMillis = conf.periodic_commitlog_sync_lag_block_in_ms;
         return blockMillis == null
-               ? (long)(getCommitLogSyncPeriod() * 1.5)
+               ? (long) (getCommitLogSyncPeriod() * SYNC_LAG_FACTOR.getDouble())
                : blockMillis;
     }
 
