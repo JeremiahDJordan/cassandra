@@ -124,6 +124,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Discard only the SSTables of an index table whose scrub failed (CASSANDRA-XXXXX)
  * Compare a Paxos commit's ballot with the truncation time in milliseconds (CASSANDRA-XXXXX)
  * Fix SAI lookups of partition keys that share a token (CASSANDRA-XXXXX)
  * Skip empty unified compaction shards at the start of local ranges with fewer tokens than shards (CASSANDRA-XXXXX)
