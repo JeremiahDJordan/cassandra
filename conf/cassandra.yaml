@@ -1197,9 +1197,10 @@ snapshot_links_per_second: 0
 # loaded using the service loader mechanism. In this section, one can select
 # the format for created sstables and pass additional parameters for the formats
 # available on the classpath.
-# The default format is "big", the legacy SSTable format in use since Cassandra 3.0.
-# Cassandra versions 5.0 and later also support the trie-indexed "bti" format,
-# which offers better performance.
+# The default format is the trie-indexed "bti", which offers better performance
+# than "big", the legacy SSTable format in use since Cassandra 3.0. In
+# storage_compatibility_mode CASSANDRA_4 the default is "big", and "bti" is
+# refused, as Apache Cassandra 4.x can't read it.
 #sstable:
 #  selected_format: big
 
@@ -2395,6 +2396,8 @@ drop_compact_storage_enabled: false
 # Possible values are:
 #
 # ** HCD_1: Stays compatible with the 4.x line in features, formats and component versions.
+# ** CASSANDRA_4: Stays compatible with Apache Cassandra 4.x in features, formats and component versions. Use it to
+#                 upgrade from Apache Cassandra 4.0 or 4.1, then move to UPGRADING and NONE.
 # ** CASSANDRA_5: Writes only what Apache Cassandra 5.0 reads (sstables, commit logs, hints, batches, Paxos state,
 #                 schema and SAI index files) and talks to the other nodes as Apache Cassandra 5.0 does, so that
 #                 Apache Cassandra 5.0 nodes can run in the cluster and every node can go back to Apache Cassandra
@@ -2407,7 +2410,8 @@ drop_compact_storage_enabled: false
 #
 # A typical upgrade would be:
 #
-# . Do a rolling upgrade, starting all nodes in HCD_1 compatibility mode.
+# . Do a rolling upgrade, starting all nodes in HCD_1 compatibility mode (CASSANDRA_4 when upgrading from Apache
+#   Cassandra 4.x, CASSANDRA_5 from Apache Cassandra 5.0).
 # . Once the new binary is rendered stable, do a rolling restart with the UPGRADING mode. The cluster will keep new
 #   features disabled until all nodes are started in the UPGRADING mode; when that happens, new features controlled by
 #   the storage compatibility mode are enabled.
