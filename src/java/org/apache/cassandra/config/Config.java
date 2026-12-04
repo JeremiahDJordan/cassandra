@@ -495,6 +495,7 @@ public class Config
     public ParameterizedClass commitlog_compression;
     public FlushCompression flush_compression = FlushCompression.fast;
     public int commitlog_max_compression_buffers_in_pool = 3;
+    public DataStorageSpec.IntMebibytesBound commitlog_buffer_space;
     public DiskAccessMode commitlog_disk_access_mode = DiskAccessMode.legacy;
     public DiskAccessMode compaction_read_disk_access_mode = DiskAccessMode.auto;
     @Replaces(oldName = "periodic_commitlog_sync_lag_block_in_ms", converter = Converters.MILLIS_DURATION_INT, deprecated = true)

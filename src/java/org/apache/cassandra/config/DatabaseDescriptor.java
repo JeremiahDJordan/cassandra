@@ -733,6 +733,9 @@ public class DatabaseDescriptor
         if (conf.file_cache_size == null)
             conf.file_cache_size = new DataStorageSpec.IntMebibytesBound(Math.min(512, (int) (Runtime.getRuntime().maxMemory() / (4 * 1048576))));
 
+        if (conf.commitlog_buffer_space == null)
+            conf.commitlog_buffer_space = new DataStorageSpec.IntMebibytesBound(Math.min(1024, (int) (Runtime.getRuntime().maxMemory() / (8 * 1048576))));
+
         // round down for SSDs and round up for spinning disks
         if (conf.file_cache_round_up == null)
             conf.file_cache_round_up = conf.disk_optimization_strategy == Config.DiskOptimizationStrategy.spinning;
@@ -3384,9 +3387,9 @@ public class DatabaseDescriptor
     }
 
     /**
-     * Maximum number of buffers in the compression pool. The default value is 3, it should not be set lower than that
-     * (one segment in compression, one written to, one in reserve); delays in compression may cause the log to use
-     * more, depending on how soon the sync policy stops all writing threads.
+     * Number of commit log segment buffers kept for reuse. The default value is 3, it should not be set lower than that
+     * (one segment in compression, one written to, one in reserve). How many buffers may be in use is set by
+     * {@link #getCommitLogBufferSpace()}.
      */
     public static int getCommitLogMaxCompressionBuffersInPool()
     {
@@ -3396,6 +3399,21 @@ public class DatabaseDescriptor
     public static void setCommitLogMaxCompressionBuffersPerPool(int buffers)
     {
         conf.commitlog_max_compression_buffers_in_pool = buffers;
+    }
+
+    /**
+     * Space the buffers of commit log segments that are not yet written and synced may take. New segments wait while
+     * it is used up, but at least {@link #getCommitLogMaxCompressionBuffersInPool()} segments get a buffer.
+     */
+    public static long getCommitLogBufferSpace()
+    {
+        return conf.commitlog_buffer_space.toBytesInLong();
+    }
+
+    @VisibleForTesting
+    public static void setCommitLogBufferSpace(int sizeMebibytes)
+    {
+        conf.commitlog_buffer_space = new DataStorageSpec.IntMebibytesBound(sizeMebibytes);
     }
 
     public static int getMaxMutationSize()
