@@ -507,8 +507,8 @@ public abstract class CassandraIndex implements Index
 
             private LivenessInfo getPrimaryKeyIndexLiveness(Row row)
             {
-                long timestamp = row.primaryKeyLivenessInfo().timestamp();
-                int ttl = row.primaryKeyLivenessInfo().ttl();
+                LivenessInfo liveness = row.primaryKeyLivenessInfo();
+                long timestamp = liveness.timestamp();
                 for (Cell<?> cell : row.cells())
                 {
                     long cellTimestamp = cell.timestamp();
@@ -518,7 +518,11 @@ public abstract class CassandraIndex implements Index
                             timestamp = cellTimestamp;
                     }
                 }
-                return LivenessInfo.create(timestamp, ttl, nowInSec);
+                LivenessInfo indexLiveness = LivenessInfo.create(timestamp, liveness.ttl(), nowInSec);
+                // the row's expiration can be later than the limit of this node, if a node with a later limit set it
+                return indexLiveness.isExpiring() && liveness.localExpirationTime() > indexLiveness.localExpirationTime()
+                       ? LivenessInfo.withExpirationTime(timestamp, liveness.ttl(), liveness.localExpirationTime())
+                       : indexLiveness;
             }
         };
     }
