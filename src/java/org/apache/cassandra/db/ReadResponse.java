@@ -588,9 +588,8 @@ public abstract class ReadResponse
                     size += 1;
                 }
 
-                // In theory, we should deserialize/re-serialize if the version asked is different from the current
-                // version as the content could have a different serialization format. So far though, we haven't made
-                // change to partition iterators serialization since 3.0 so we skip this, except for a pre-4.0 peer.
+                // Sent as serialized at the current version, except to a pre-4.0 peer: at the other versions the only
+                // difference is the form of a LIVE complex deletion, which their row builders drop either way.
                 ByteBuffer data = pre40 ? ((DataResponse) response).pre40Data(version) : ((DataResponse) response).data;
                 size += ByteBufferUtil.serializedSizeWithVIntLength(data);
             }
