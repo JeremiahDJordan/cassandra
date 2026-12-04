@@ -24,13 +24,23 @@ import java.util.Collection;
 
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.net.MessagingService;
 
 public class SchemaMutationsSerializer implements IVersionedSerializer<Collection<Mutation>>
 {
     public static final SchemaMutationsSerializer instance = new SchemaMutationsSerializer();
+
+    // the schema changes of DSE 6 nodes, at versions below 4.0, also update DSE's own schema tables, which are read
+    // with DSE's definitions and left out
+    private static final Mutation.MutationSerializer dseMutationSerializer =
+        new Mutation.MutationSerializer(new PartitionUpdate.PartitionUpdateSerializer(id -> {
+            TableMetadata dseTable = SchemaKeyspace.DSE_ONLY_TABLES.get(id);
+            return dseTable != null ? dseTable : Schema.instance.getExistingTableMetadata(id);
+        }));
 
     @Override
     public void serialize(Collection<Mutation> schema, DataOutputPlus out, int version) throws IOException
@@ -47,7 +57,16 @@ public class SchemaMutationsSerializer implements IVersionedSerializer<Collectio
         Collection<Mutation> schema = new ArrayList<>(count);
 
         for (int i = 0; i < count; i++)
-            schema.add(Mutation.serializer.deserialize(in, version));
+        {
+            if (version >= MessagingService.VERSION_40)
+            {
+                schema.add(Mutation.serializer.deserialize(in, version));
+                continue;
+            }
+            Mutation mutation = dseMutationSerializer.deserialize(in, version).without(SchemaKeyspace.DSE_ONLY_TABLES.keySet());
+            if (!mutation.isEmpty())
+                schema.add(mutation);
+        }
 
         return schema;
     }
