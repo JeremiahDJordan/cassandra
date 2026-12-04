@@ -64,6 +64,7 @@ import static java.lang.Math.min;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.cassandra.net.InternodeConnectionUtils.isSSLError;
 import static org.apache.cassandra.net.MessagingService.current_version;
+import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.OutboundConnectionInitiator.*;
 import static org.apache.cassandra.net.OutboundConnections.LARGE_MESSAGE_THRESHOLD;
 import static org.apache.cassandra.net.ResourceLimits.*;
@@ -1237,7 +1238,10 @@ public class OutboundConnection
                 {
                     logger.info("ConnectionId {} is falling back to {} reconnect strategy for retry", id(), fallBackSslFallbackConnectionTypes[index]);
                 }
-                initiateMessaging(eventLoop, type, fallBackSslFallbackConnectionTypes[index], settings, result)
+                // the pre-4.0 handshake is only spoken in the DSE modes
+                int requestMessagingVersion = messagingVersion < VERSION_40 && !DatabaseDescriptor.getStorageCompatibilityMode().isDse()
+                                              ? VERSION_40 : messagingVersion;
+                initiateMessaging(eventLoop, type, fallBackSslFallbackConnectionTypes[index], settings, requestMessagingVersion, result)
                 .addListener(future -> {
                     if (future.isCancelled())
                         return;
