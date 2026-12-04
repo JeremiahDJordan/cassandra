@@ -70,7 +70,7 @@ public class AddIdentityStatement extends AuthenticationStatement
     @Override
     public void validate(ClientState state)
     {
-        ApacheUpgradePath.refuseOnDsePath("Changes of roles and permissions are");
+        ApacheUpgradePath.refuseOnDsePath("ADD IDENTITY is");
 
         state.ensureNotAnonymous();
 

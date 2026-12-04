@@ -65,6 +65,7 @@ public class AlterRoleStatement extends AuthenticationStatement
 
         if (dcPermissions != null)
         {
+            ApacheUpgradePath.refuseOnDsePath("ACCESS TO DATACENTERS is");
             dcPermissions.validate();
         }
 

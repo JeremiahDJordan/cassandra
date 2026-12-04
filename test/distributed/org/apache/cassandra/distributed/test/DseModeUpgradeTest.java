@@ -17,6 +17,7 @@
 package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -24,9 +25,13 @@ import java.util.Collections;
 import java.util.UUID;
 import java.util.function.Consumer;
 
+import com.google.common.collect.ImmutableSet;
 import org.apache.commons.io.FileUtils;
 import org.junit.Test;
 
+import com.datastax.driver.core.ProtocolVersion;
+import com.datastax.driver.core.Session;
+import com.datastax.driver.core.exceptions.UnauthorizedException;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.auth.AuthKeyspace;
 import org.apache.cassandra.auth.RoleResource;
@@ -38,8 +43,11 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.TokenSupplier;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.distributed.util.Auth;
+import org.apache.cassandra.distributed.util.SingleHostLoadBalancingPolicy;
 import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.DseFixtures.DseNode;
 import org.apache.cassandra.gms.Gossiper;
@@ -50,6 +58,7 @@ import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SUPERUSER_SETUP_DELAY_MS;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
+import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
@@ -59,7 +68,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * A node starts in storage_compatibility_mode DSE_6_8 or DSE_6_9 on the files a DSE node of that release left, with
  * DSE's schema version, its system keyspaces and its data, then moves to UPGRADING and NONE; nodes in DSE_6_8 restarted
- * one at a time to UPGRADING and NONE agree on the schema version.
+ * one at a time to UPGRADING and NONE agree on the schema version, and take changes of roles and permissions.
  */
 public class DseModeUpgradeTest extends TestBaseImpl
 {
@@ -177,6 +186,99 @@ public class DseModeUpgradeTest extends TestBaseImpl
     private static boolean isResourceIndexFilled(IInvokableInstance node)
     {
         return node.callOnInstance(() -> SystemKeyspace.isIndexBuilt(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.RESOURCE_ROLE_INDEX));
+    }
+
+    /**
+     * Two nodes on DSE 6.8's system_auth restart one at a time from DSE_6_8 to UPGRADING, then to NONE. The roles and
+     * grants made on either node meanwhile apply on both, and the grants on a table dropped in NONE go with it.
+     */
+    @Test
+    public void testAuthChangesDuringRollingRestarts() throws Throwable
+    {
+        DseNode dse = DseNode.DSE_6_8_66;
+        try (Cluster cluster = Cluster.build(2)
+                                      .withTokenSupplier((TokenSupplier) nodeId -> Collections.singletonList(nodeId == 1 ? dse.token : "0"))
+                                      .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(2, "dc1", "rack1"))
+                                      .withConfig(config -> config.with(NETWORK, GOSSIP, NATIVE_PROTOCOL)
+                                                                  .set("cluster_name", "dse_fixture")
+                                                                  .set("storage_compatibility_mode", "DSE_6_8")
+                                                                  .set("authenticator", "PasswordAuthenticator")
+                                                                  .set("authorizer", "CassandraAuthorizer")
+                                                                  .set("role_manager", "CassandraRoleManager")
+                                                                  .set("roles_validity", "0ms")
+                                                                  .set("permissions_validity", "0ms")
+                                                                  .set("credentials_validity", "0ms"))
+                                      .createWithoutStarting())
+        {
+            IInvokableInstance node1 = cluster.get(1);
+            IInvokableInstance node2 = cluster.get(2);
+            install(node1, dse);
+            FileUtils.copyDirectory(DseFixtures.nodeKeyspaceDirectory(dse, SchemaConstants.SCHEMA_KEYSPACE_NAME).toFile(),
+                                    Paths.get(((String[]) node2.config().get("data_file_directories"))[0]).resolve(SchemaConstants.SCHEMA_KEYSPACE_NAME).toFile());
+            cluster.startup();
+            Auth.waitForExistingRoles(node1);
+
+            execute(node1, "cassandra", "cassandra", "CREATE ROLE reader WITH LOGIN = true AND PASSWORD = 'reader'",
+                    "CREATE ROLE readers", "GRANT readers TO reader", "GRANT SELECT ON ks.t TO readers", "GRANT ALL ON ks.c TO reader");
+            execute(node2, "reader", "reader", "SELECT * FROM ks.t");
+            assertThatThrownBy(() -> execute(node2, "reader", "reader", "INSERT INTO ks.t (id, ck) VALUES (100, 'ck')")).isInstanceOf(UnauthorizedException.class);
+            assertRows(cluster.coordinator(1).execute("SELECT permissions FROM system_auth.role_permissions WHERE role = 'reader' AND resource = 'data/ks/c'", ConsistencyLevel.ONE),
+                       row(ImmutableSet.of("ALTER", "AUTHORIZE", "DROP", "MODIFY", "SELECT")));
+
+            restart(cluster, node1, "UPGRADING");
+            execute(node2, "cassandra", "cassandra", "GRANT MODIFY ON ks.t TO reader");
+            execute(node1, "reader", "reader", "INSERT INTO ks.t (id, ck) VALUES (100, 'ck')");
+            execute(node1, "cassandra", "cassandra", "REVOKE readers FROM reader", "CREATE ROLE dropped", "GRANT SELECT ON ks.t TO dropped", "DROP ROLE dropped");
+            assertThatThrownBy(() -> execute(node2, "reader", "reader", "SELECT * FROM ks.t")).isInstanceOf(UnauthorizedException.class);
+            assertRows(cluster.coordinator(2).execute("SELECT * FROM system_auth.role_permissions WHERE role = 'dropped'", ConsistencyLevel.ONE));
+
+            restart(cluster, node2, "UPGRADING");
+            restart(cluster, node1, "NONE");
+            assertResourceIndex(node1, true);
+            // node 1 fills the index once node 2, in UPGRADING, has it too; node 2 then writes its entries
+            Util.spinAssertEquals(true, () -> isResourceIndexFilled(node1), 60);
+            execute(node2, "cassandra", "cassandra", "GRANT SELECT ON ks.c TO readers");
+            assertRows(cluster.coordinator(1).execute("SELECT role FROM system_auth.resource_role_permissons_index WHERE resource = 'data/ks/c' AND role = 'readers'", ConsistencyLevel.ONE),
+                       row("readers"));
+            restart(cluster, node2, "NONE");
+            assertAgreement(cluster);
+            // the grants made before NONE, without index entries, are added by the fill and go with their table
+            Util.spinAssertEquals(true, () -> isResourceIndexFilled(node2), 60);
+            assertRows(cluster.coordinator(2).execute("SELECT role FROM system_auth.resource_role_permissons_index WHERE resource = 'data/ks/t'", ConsistencyLevel.ONE),
+                       row("reader"), row("readers"));
+            execute(node2, "cassandra", "cassandra", "DROP TABLE ks.c", "CREATE TABLE ks.c (k int PRIMARY KEY, c counter)");
+            for (String role : new String[]{ "reader", "readers" })
+                assertRows(cluster.coordinator(1).execute("SELECT * FROM system_auth.role_permissions WHERE role = ? AND resource = 'data/ks/c'", ConsistencyLevel.ONE, role));
+
+            execute(node2, "cassandra", "cassandra", "GRANT SELECT ON ks.c TO reader");
+            assertRows(cluster.coordinator(2).execute("SELECT role FROM system_auth.resource_role_permissons_index WHERE resource = 'data/ks/c' AND role = 'reader'", ConsistencyLevel.ONE),
+                       row("reader"));
+            execute(node2, "cassandra", "cassandra", "DROP ROLE reader");
+            assertRows(cluster.coordinator(2).execute("SELECT * FROM system_auth.role_permissions WHERE role = 'reader'", ConsistencyLevel.ONE));
+            assertRows(cluster.coordinator(2).execute("SELECT * FROM system_auth.resource_role_permissons_index WHERE resource = 'data/ks/c' AND role = 'reader'", ConsistencyLevel.ONE));
+        }
+    }
+
+    private static void execute(IInvokableInstance node, String user, String password, String... statements)
+    {
+        InetAddress address = node.broadcastAddress().getAddress();
+        try (com.datastax.driver.core.Cluster client = com.datastax.driver.core.Cluster.builder()
+                                                                                       .addContactPoints(address)
+                                                                                       .withLoadBalancingPolicy(new SingleHostLoadBalancingPolicy(address))
+                                                                                       .withProtocolVersion(ProtocolVersion.V4)
+                                                                                       .withCredentials(user, password)
+                                                                                       .build();
+             Session session = client.connect())
+        {
+            for (String statement : statements)
+                session.execute(statement);
+        }
+    }
+
+    private static void restart(Cluster cluster, IInvokableInstance node, String mode) throws Exception
+    {
+        restart(node, mode);
+        cluster.forEach(other -> ClusterUtils.awaitRingStatus(other, node, "Up"));
     }
 
     private static void restart(IInvokableInstance node, String mode) throws Exception
