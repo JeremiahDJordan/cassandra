@@ -43,7 +43,6 @@ import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static java.lang.String.format;
-import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
 
 public abstract class MixedModePaxosTestBase extends UpgradeTestBase
 {
@@ -84,7 +83,6 @@ public abstract class MixedModePaxosTestBase extends UpgradeTestBase
         .nodes(2)
         .nodesToUpgrade(1)
         .upgradesToCurrentFrom(v40)
-        .runBeforeNodeRestart((cluster, node) -> cluster.get(node).config().set("storage_compatibility_mode", CASSANDRA_4.toString()))
         .setup(cluster -> {
             cluster.schemaChange(format("CREATE TABLE %s.%s (k int primary key, v int) " +
                                         "WITH gc_grace_seconds=%s", keyspace, table, gcGrace));

@@ -37,7 +37,6 @@ import java.util.ArrayList;
 import static org.apache.cassandra.db.compaction.CompactionHistoryTabularData.COMPACTION_TYPE_PROPERTY;
 import static org.apache.cassandra.tools.ToolRunner.invokeNodetoolJvmDtest;
 import static org.apache.cassandra.tools.nodetool.CompactionHistoryTest.assertCompactionHistoryOutPut;
-import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
 
 @RunWith(Parameterized.class)
@@ -77,7 +76,6 @@ public class CompactionHistorySystemTableUpgradeTest extends UpgradeTestBase
             // force compact
             cluster.stream().forEach(node -> node.forceCompact(KEYSPACE, "tb"));
         })
-        .runBeforeNodeRestart((cluster, node) -> cluster.get(node).config().set("storage_compatibility_mode", CASSANDRA_4.toString()))
         .runAfterClusterUpgrade((cluster) -> {
             // disable auto compaction at start up
             cluster.stream().forEach(node -> node.nodetool("disableautocompaction"));

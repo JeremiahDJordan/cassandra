@@ -31,7 +31,6 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
-import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
 
 public class MixedModeRepairTest extends UpgradeTestBase
 {
@@ -53,7 +52,6 @@ public class MixedModeRepairTest extends UpgradeTestBase
         .nodesToUpgrade(UPGRADED_NODE)
         .upgradesToCurrentFrom(v40)
         .withConfig(config -> config.with(NETWORK, GOSSIP))
-        .runBeforeNodeRestart((cluster, node) -> cluster.get(node).config().set("storage_compatibility_mode", CASSANDRA_4.toString()))
         .setup(cluster -> {
             cluster.schemaChange(CREATE_TABLE);
             cluster.setUncaughtExceptionsFilter(throwable -> throwable instanceof RejectedExecutionException);
