@@ -43,15 +43,25 @@ public class MixedModeConsistencyTest extends UpgradeTestBase
     @Test
     public void testConsistency() throws Throwable
     {
+        testConsistency(new TestCase().upgradesToCurrentFrom(OLDEST));
+    }
+
+    @Test
+    public void testConsistencyFromDataStax40() throws Throwable
+    {
+        testConsistency(new TestCase().upgradesToCurrentFromDataStax40());
+    }
+
+    private void testConsistency(TestCase testCase) throws Throwable
+    {
         List<Tester> testers = new ArrayList<>();
         testers.addAll(Tester.create(1, ALL));
         testers.addAll(Tester.create(2, ALL, QUORUM));
         testers.addAll(Tester.create(3, ALL, QUORUM, ONE));
 
-        new TestCase()
+        testCase
         .nodes(3)
         .nodesToUpgrade(1)
-        .upgradesToCurrentFrom(OLDEST)
         .withConfig(config -> config.set("read_request_timeout_in_ms", SECONDS.toMillis(30))
                                     .set("write_request_timeout_in_ms", SECONDS.toMillis(30)))
         .setup(cluster -> {

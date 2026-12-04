@@ -47,10 +47,20 @@ public class MixedModeRepairTest extends UpgradeTestBase
     @Test
     public void testRepairDuringMajorUpgrade() throws Throwable
     {
-        new UpgradeTestBase.TestCase()
+        testRepairDuringMajorUpgrade(new TestCase().upgradesToCurrentFrom(v40));
+    }
+
+    @Test
+    public void testRepairDuringMajorUpgradeFromDataStax40() throws Throwable
+    {
+        testRepairDuringMajorUpgrade(new TestCase().upgradesToCurrentFromDataStax40());
+    }
+
+    private void testRepairDuringMajorUpgrade(TestCase testCase) throws Throwable
+    {
+        testCase
         .nodes(2)
         .nodesToUpgrade(UPGRADED_NODE)
-        .upgradesToCurrentFrom(v40)
         .withConfig(config -> config.with(NETWORK, GOSSIP))
         .setup(cluster -> {
             cluster.schemaChange(CREATE_TABLE);

@@ -32,7 +32,6 @@ import com.datastax.driver.core.Row;
 import com.datastax.driver.core.Session;
 import com.datastax.driver.core.SimpleStatement;
 import com.datastax.driver.core.Statement;
-import com.vdurmont.semver4j.Semver;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
@@ -45,10 +44,7 @@ import static org.junit.Assert.assertEquals;
  */
 public abstract class CompactStoragePagingWithProtocolTester extends UpgradeTestBase
 {
-    /**
-     * The initial version from which we are upgrading.
-     */
-    protected abstract Semver initialVersion();
+    protected abstract TestCase testCase();
 
     @Test
     public void testPagingWithCompactStorageSingleClustering() throws Throwable
@@ -58,10 +54,9 @@ public abstract class CompactStoragePagingWithProtocolTester extends UpgradeTest
         Object[] row3 = new Object[]{ "1", "01", "v" };
         Object[] row4 = new Object[]{ "1", "02", "v" };
 
-        new TestCase()
+        testCase()
         .nodes(2)
         .nodesToUpgrade(1)
-        .singleUpgradeToCurrentFrom(initialVersion())
         .withConfig(config -> config.with(GOSSIP, NETWORK, NATIVE_PROTOCOL))
         .setup(c -> {
             c.schemaChange(withKeyspace("CREATE TABLE %s.t (pk text, ck text, v text, " +
@@ -85,10 +80,9 @@ public abstract class CompactStoragePagingWithProtocolTester extends UpgradeTest
         Object[] row4 = new Object[]{ "0", "02", "20", "v" };
         Object[] row5 = new Object[]{ "1", "01", "10", "v" };
 
-        new TestCase()
+        testCase()
         .nodes(2)
         .nodesToUpgrade(1)
-        .singleUpgradeToCurrentFrom(initialVersion())
         .withConfig(config -> config.with(GOSSIP, NETWORK, NATIVE_PROTOCOL))
         .setup(c -> {
             c.schemaChange(withKeyspace("CREATE TABLE %s.t (pk text, ck1 text, ck2 text, v text, " +
@@ -111,10 +105,9 @@ public abstract class CompactStoragePagingWithProtocolTester extends UpgradeTest
         Object[] row2 = new Object[]{ "2", "v1", "v2" };
         Object[] row3 = new Object[]{ "3", "v1", "v2" };
 
-        new TestCase()
+        testCase()
         .nodes(2)
         .nodesToUpgrade(1)
-        .singleUpgradeToCurrentFrom(initialVersion())
         .withConfig(config -> config.with(GOSSIP, NETWORK, NATIVE_PROTOCOL))
         .setup(c -> {
             c.schemaChange(withKeyspace("CREATE TABLE %s.t (pk text PRIMARY KEY, v1 text, v2 text) WITH COMPACT STORAGE"));

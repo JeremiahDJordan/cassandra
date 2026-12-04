@@ -32,28 +32,38 @@ public class DropCompactStorageNullClusteringValuesTest extends UpgradeTestBase
     @Test
     public void testNullClusteringValues() throws Throwable
     {
-        new TestCase().nodes(1)
-                      .upgradesToCurrentFrom(OLDEST)
-                      .withConfig(config -> config.with(GOSSIP, NETWORK, NATIVE_PROTOCOL).set("enable_drop_compact_storage", true))
-                      .setup(cluster -> {
-                          String create = "CREATE TABLE %s.%s(k int, c1 int, c2 int, v int, PRIMARY KEY (k, c1, c2)) " +
-                                          "WITH compaction = { 'class':'LeveledCompactionStrategy', 'enabled':'false'} AND COMPACT STORAGE";
-                          cluster.schemaChange(String.format(create, KEYSPACE, TABLE_NAME));
+        testNullClusteringValues(new TestCase().upgradesToCurrentFrom(OLDEST));
+    }
 
-                          String insert = "INSERT INTO %s.%s(k, c1, v) values (?, ?, ?)";
-                          cluster.get(1).executeInternal(String.format(insert, KEYSPACE, TABLE_NAME), 1, 1, 1);
-                          cluster.get(1).flush(KEYSPACE);
+    @Test
+    public void testNullClusteringValuesFromDataStax40() throws Throwable
+    {
+        testNullClusteringValues(new TestCase().upgradesToCurrentFromDataStax40());
+    }
 
-                          cluster.get(1).executeInternal(String.format(insert, KEYSPACE, TABLE_NAME), 2, 2, 2);
-                          cluster.get(1).flush(KEYSPACE);
+    private void testNullClusteringValues(TestCase testCase) throws Throwable
+    {
+        testCase.nodes(1)
+                .withConfig(config -> config.with(GOSSIP, NETWORK, NATIVE_PROTOCOL).set("enable_drop_compact_storage", true))
+                .setup(cluster -> {
+                    String create = "CREATE TABLE %s.%s(k int, c1 int, c2 int, v int, PRIMARY KEY (k, c1, c2)) " +
+                                    "WITH compaction = { 'class':'LeveledCompactionStrategy', 'enabled':'false'} AND COMPACT STORAGE";
+                    cluster.schemaChange(String.format(create, KEYSPACE, TABLE_NAME));
 
-                          cluster.schemaChange(String.format("ALTER TABLE %s.%s DROP COMPACT STORAGE", KEYSPACE, TABLE_NAME));
-                      })
-                      .runAfterNodeUpgrade((cluster, node) -> {
-                          cluster.get(1).forceCompact(KEYSPACE, TABLE_NAME);
-                          Object[][] actual = cluster.get(1).executeInternal(String.format("SELECT * FROM %s.%s", KEYSPACE, TABLE_NAME));
-                          assertRows(actual, new Object[] {1, 1, null, 1}, new Object[] {2, 2, null, 2});
-                      })
-                      .run();
+                    String insert = "INSERT INTO %s.%s(k, c1, v) values (?, ?, ?)";
+                    cluster.get(1).executeInternal(String.format(insert, KEYSPACE, TABLE_NAME), 1, 1, 1);
+                    cluster.get(1).flush(KEYSPACE);
+
+                    cluster.get(1).executeInternal(String.format(insert, KEYSPACE, TABLE_NAME), 2, 2, 2);
+                    cluster.get(1).flush(KEYSPACE);
+
+                    cluster.schemaChange(String.format("ALTER TABLE %s.%s DROP COMPACT STORAGE", KEYSPACE, TABLE_NAME));
+                })
+                .runAfterNodeUpgrade((cluster, node) -> {
+                    cluster.get(1).forceCompact(KEYSPACE, TABLE_NAME);
+                    Object[][] actual = cluster.get(1).executeInternal(String.format("SELECT * FROM %s.%s", KEYSPACE, TABLE_NAME));
+                    assertRows(actual, new Object[] {1, 1, null, 1}, new Object[] {2, 2, null, 2});
+                })
+                .run();
     }
 }

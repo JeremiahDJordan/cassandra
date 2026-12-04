@@ -18,16 +18,14 @@
 
 package org.apache.cassandra.distributed.upgrade;
 
-import com.vdurmont.semver4j.Semver;
-
 /**
  * {@link CompactStoragePagingWithProtocolTester} for v41 -> CURRENT upgrade path.
  */
 public class CompactStoragePagingWithProtocolV41Test extends CompactStoragePagingWithProtocolTester
 {
     @Override
-    protected Semver initialVersion()
+    protected TestCase testCase()
     {
-        return v41;
+        return new TestCase().singleUpgradeToCurrentFrom(v41);
     }
 }

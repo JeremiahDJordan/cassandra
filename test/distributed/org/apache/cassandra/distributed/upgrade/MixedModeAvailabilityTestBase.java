@@ -58,10 +58,20 @@ public abstract class MixedModeAvailabilityTestBase extends UpgradeTestBase
     @Test
     public void testAvailability() throws Throwable
     {
-        new TestCase()
+        testAvailability(new TestCase().upgradesToCurrentFrom(OLDEST));
+    }
+
+    @Test
+    public void testAvailabilityFromDataStax40() throws Throwable
+    {
+        testAvailability(new TestCase().upgradesToCurrentFromDataStax40());
+    }
+
+    private void testAvailability(TestCase testCase) throws Throwable
+    {
+        testCase
         .nodes(NUM_NODES)
         .nodesToUpgrade(upgradedCoordinator() ? 1 : 2)
-        .upgradesToCurrentFrom(OLDEST)
         .withConfig(config -> config.with(GOSSIP, NETWORK, NATIVE_PROTOCOL)
                                     .set("request_timeout_in_ms", MINUTES.toMillis(10))
                                     .set("read_request_timeout_in_ms", MINUTES.toMillis(10))

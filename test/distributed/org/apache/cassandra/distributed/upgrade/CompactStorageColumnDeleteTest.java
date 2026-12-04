@@ -30,10 +30,20 @@ public class CompactStorageColumnDeleteTest extends UpgradeTestBase
     @Test
     public void testColumnDeleteWithCompactStorage() throws Throwable
     {
-        new TestCase()
+        testColumnDeleteWithCompactStorage(new TestCase().upgradesToCurrentFrom(v40));
+    }
+
+    @Test
+    public void testColumnDeleteWithCompactStorageFromDataStax40() throws Throwable
+    {
+        testColumnDeleteWithCompactStorage(new TestCase().upgradesToCurrentFromDataStax40());
+    }
+
+    private void testColumnDeleteWithCompactStorage(TestCase testCase) throws Throwable
+    {
+        testCase
         .nodes(2)
         .nodesToUpgrade(2)
-        .upgradesToCurrentFrom(v40)
         .setup((cluster) -> {
             cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH COMPACT STORAGE");
         })

@@ -30,10 +30,20 @@ public class CompactStorageHiddenColumnTest extends UpgradeTestBase
     @Test
     public void testHiddenColumnWithCompactStorage() throws Throwable
     {
-        new TestCase()
+        testHiddenColumnWithCompactStorage(new TestCase().upgradesToCurrentFrom(v40));
+    }
+
+    @Test
+    public void testHiddenColumnWithCompactStorageFromDataStax40() throws Throwable
+    {
+        testHiddenColumnWithCompactStorage(new TestCase().upgradesToCurrentFromDataStax40());
+    }
+
+    private void testHiddenColumnWithCompactStorage(TestCase testCase) throws Throwable
+    {
+        testCase
         .nodes(2)
         .nodesToUpgrade(2)
-        .upgradesToCurrentFrom(v40)
         .setup((cluster) -> {
             cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, ck int, PRIMARY KEY (pk, ck)) WITH COMPACT STORAGE");
         })

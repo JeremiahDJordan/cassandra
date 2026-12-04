@@ -39,11 +39,22 @@ public class MixedModeReadRepairWriteTest extends UpgradeTestBase
     @Test
     public void mixedModeReadRepairInsert() throws Throwable
     {
+        mixedModeReadRepairInsert(allUpgrades(2, 1));
+    }
+
+    @Test
+    public void mixedModeReadRepairInsertFromDataStax40() throws Throwable
+    {
+        mixedModeReadRepairInsert(allUpgradesFromDataStax40(2, 1));
+    }
+
+    private void mixedModeReadRepairInsert(TestCase testCase) throws Throwable
+    {
         // rows for columns (k, c, v)
         Object[] row1 = row(0, 1, 10);
         Object[] row2 = row(0, 2, 20);
 
-        allUpgrades(2, 1)
+        testCase
         .setup(c -> c.schemaChange(withKeyspace("CREATE TABLE %s.t (k int, c int, v int, PRIMARY KEY (k, c))")))
         .runBeforeClusterUpgrade(cluster -> cluster.coordinator(1).execute(withKeyspace("TRUNCATE %s.t"), ConsistencyLevel.ALL))
         .runAfterClusterUpgrade(cluster -> {
@@ -71,11 +82,22 @@ public class MixedModeReadRepairWriteTest extends UpgradeTestBase
     @Test
     public void mixedModeReadRepairUpdate() throws Throwable
     {
+        mixedModeReadRepairUpdate(allUpgrades(2, 1));
+    }
+
+    @Test
+    public void mixedModeReadRepairUpdateFromDataStax40() throws Throwable
+    {
+        mixedModeReadRepairUpdate(allUpgradesFromDataStax40(2, 1));
+    }
+
+    private void mixedModeReadRepairUpdate(TestCase testCase) throws Throwable
+    {
         // rows for columns (k, c, v)
         Object[] row1 = row(0, 1, 10);
         Object[] row2 = row(0, 2, 20);
 
-        allUpgrades(2, 1)
+        testCase
         .setup(cluster -> {
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int, c int, v int, PRIMARY KEY (k, c))"));
         })

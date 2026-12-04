@@ -50,13 +50,17 @@ public class MixedModeBatchTestBase extends UpgradeTestBase
 
     protected void testSimpleStrategy(Semver from, Semver to, boolean isLogged) throws Throwable
     {
+        testSimpleStrategy(new TestCase().upgrades(from, to), isLogged);
+    }
+
+    protected void testSimpleStrategy(TestCase testCase, boolean isLogged) throws Throwable
+    {
         String insert = "INSERT INTO test_simple.names (key, name) VALUES (%d, '%s')";
         String select = "SELECT * FROM test_simple.names WHERE key = ?";
 
-        new TestCase()
+        testCase
         .nodes(3)
         .nodesToUpgrade(1, 2)
-        .upgrades(from, to)
         .setup(cluster -> {
             cluster.schemaChange("CREATE KEYSPACE test_simple WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2};");
             cluster.schemaChange("CREATE TABLE test_simple.names (key int PRIMARY KEY, name text)");

@@ -33,13 +33,23 @@ public class MixedModeReplicationTest extends UpgradeTestBase
     @Test
     public void testSimpleStrategy() throws Throwable
     {
+        testSimpleStrategy(new TestCase().upgradesToCurrentFrom(OLDEST));
+    }
+
+    @Test
+    public void testSimpleStrategyFromDataStax40() throws Throwable
+    {
+        testSimpleStrategy(new TestCase().upgradesToCurrentFromDataStax40());
+    }
+
+    private void testSimpleStrategy(TestCase testCase) throws Throwable
+    {
         String insert = "INSERT INTO test_simple.names (key, name) VALUES (?, ?)";
         String select = "SELECT * FROM test_simple.names WHERE key = ?";
 
-        new TestCase()
+        testCase
         .nodes(3)
         .nodesToUpgrade(1, 2)
-        .upgradesToCurrentFrom(OLDEST)
         .setup(cluster -> {
             cluster.schemaChange("CREATE KEYSPACE test_simple WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2};");
             cluster.schemaChange("CREATE TABLE test_simple.names (key int PRIMARY KEY, name text)");

@@ -53,15 +53,25 @@ public class MixedModePaxosTTLTest extends UpgradeTestBase
     @Test
     public void legacyExpiredStateTest() throws Throwable
     {
+        legacyExpiredState(new TestCase().upgradesToCurrentFrom(v40));
+    }
+
+    @Test
+    public void legacyExpiredStateFromDataStax40Test() throws Throwable
+    {
+        legacyExpiredState(new TestCase().upgradesToCurrentFromDataStax40());
+    }
+
+    private void legacyExpiredState(TestCase testCase) throws Throwable
+    {
         String keyspace = "ks";
         String table = "tbl";
         int gcGrace = 60*60*24; // 1 day
         int key = 100;  // hashes to nodes 2 & 3 w/ murmur @ RF=2
-        new TestCase()
+        testCase
         .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK).set("cas_contention_timeout", "500ms"))
         .nodes(3)
         .nodesToUpgrade(1)
-        .upgradesToCurrentFrom(v40)
         .setup(cluster -> {
             cluster.schemaChange(format("CREATE KEYSPACE %s WITH REPLICATION={'class': 'SimpleStrategy', 'replication_factor': '2'}", keyspace));
             cluster.schemaChange(format("CREATE TABLE %s.%s (k int primary key, v int) " +

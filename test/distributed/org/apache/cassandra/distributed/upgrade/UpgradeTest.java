@@ -30,11 +30,21 @@ public class UpgradeTest extends UpgradeTestBase
     @Test
     public void simpleUpgradeWithNetworkAndGossipTest() throws Throwable
     {
-        new TestCase()
+        simpleUpgradeWithNetworkAndGossip(new TestCase().upgradesToCurrentFrom(OLDEST));
+    }
+
+    @Test
+    public void simpleUpgradeWithNetworkAndGossipFromDataStax40Test() throws Throwable
+    {
+        simpleUpgradeWithNetworkAndGossip(new TestCase().upgradesToCurrentFromDataStax40());
+    }
+
+    private void simpleUpgradeWithNetworkAndGossip(TestCase testCase) throws Throwable
+    {
+        testCase
         .nodes(2)
         .nodesToUpgrade(1)
         .withConfig((cfg) -> cfg.with(Feature.NETWORK, Feature.GOSSIP))
-        .upgradesToCurrentFrom(OLDEST)
         .setup((cluster) -> {
             cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
             cluster.coordinator(1).execute("INSERT INTO " + KEYSPACE + ".tbl (pk, ck, v) VALUES (1, 1, 1)", ConsistencyLevel.ALL);

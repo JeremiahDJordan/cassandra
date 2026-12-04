@@ -93,17 +93,27 @@ public class MixedModeMessageForwardTest extends UpgradeTestBase
     @Test
     public void checkWritesForwardedToOtherDcTest() throws Throwable
     {
+        checkWritesForwardedToOtherDc(new TestCase().upgradesToCurrentFrom(v40));
+    }
+
+    @Test
+    public void checkWritesForwardedToOtherDcFromDataStax40Test() throws Throwable
+    {
+        checkWritesForwardedToOtherDc(new TestCase().upgradesToCurrentFromDataStax40());
+    }
+
+    private void checkWritesForwardedToOtherDc(TestCase testCase) throws Throwable
+    {
         int numDCs = 2;
         int nodesPerDc = 2;
         String ntsArgs = IntStream.range(1, numDCs + 1)
                                   .mapToObj(dc -> String.format("'datacenter%d' : %d", dc, nodesPerDc))
                                   .collect(Collectors.joining(","));
 
-        new TestCase()
+        testCase
         .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK))
         .withBuilder(b -> b.withRacks(numDCs, 1, nodesPerDc))
         .nodes(numDCs * nodesPerDc)
-        .upgradesToCurrentFrom(v40)
         .setup(cluster -> {
             cluster.schemaChange("ALTER KEYSPACE " + KEYSPACE +
                 " WITH replication = {'class': 'NetworkTopologyStrategy', " + ntsArgs + " };");
