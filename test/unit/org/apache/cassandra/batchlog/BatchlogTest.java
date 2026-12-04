@@ -20,6 +20,8 @@ package org.apache.cassandra.batchlog;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 
@@ -27,11 +29,18 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.marshal.BytesType;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -42,16 +51,23 @@ import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 
+import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
+import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.setsRow;
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertThrows;
 
 public class BatchlogTest
 {
     private static final String KEYSPACE = "BatchRequestTest";
     private static final String CF_STANDARD = "Standard";
+    private static final String CF_SETS = "Sets";
+    private static final String CF_INTS = "Ints";
 
     @BeforeClass
     public static void defineSchema() throws ConfigurationException
@@ -59,7 +75,9 @@ public class BatchlogTest
         SchemaLoader.prepareServer();
         SchemaLoader.createKeyspace(KEYSPACE,
                                     KeyspaceParams.simple(1),
-                                    SchemaLoader.standardCFMD(KEYSPACE, CF_STANDARD, 1, BytesType.instance));
+                                    SchemaLoader.standardCFMD(KEYSPACE, CF_STANDARD, 1, BytesType.instance),
+                                    CreateTableStatement.parse("CREATE TABLE \"" + CF_SETS + "\" (k int PRIMARY KEY, a set<int>, b set<int>)", KEYSPACE),
+                                    CreateTableStatement.parse("CREATE TABLE \"" + CF_INTS + "\" (k int PRIMARY KEY, v int)", KEYSPACE));
     }
 
     @Test
@@ -105,6 +123,101 @@ public class BatchlogTest
             {
                 assertEquals(it1.next().toString(), Mutation.serializer.deserialize(in, version).toString());
             }
+        }
+    }
+
+    @Test
+    public void testStoreAtStorageVersion() throws IOException
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_1);
+        try
+        {
+            // a row with a LIVE complex deletion, which messaging versions with 32-bit deletion times write differently
+            TableMetadata sets = Keyspace.open(KEYSPACE).getColumnFamilyStore(CF_SETS).metadata();
+            Mutation mutation = new Mutation(PartitionUpdate.singleRowUpdate(sets, sets.partitioner.decorateKey(Int32Type.instance.decompose(0)), setsRow(sets)));
+            int storageVersion = StorageCompatibilityMode.current().storageMessagingVersion();
+            assertNotEquals(serialize(mutation, MessagingService.current_version), serialize(mutation, storageVersion));
+
+            DataOutputBuffer out = new DataOutputBuffer();
+            Batch.serializer.serialize(Batch.createLocal(nextTimeUUID(), FBUtilities.timestampMicros(), Collections.singletonList(mutation)), out, MessagingService.current_version);
+            Batch batch = Batch.serializer.deserialize(new DataInputBuffer(out.getData()), MessagingService.current_version);
+            BatchlogManager.store(batch);
+
+            UntypedResultSet.Row row = executeInternal("SELECT version, mutations FROM system.batches WHERE id = ?", batch.id).one();
+            assertEquals(storageVersion, row.getInt("version"));
+            assertEquals(serialize(mutation, storageVersion), row.getList("mutations", BytesType.instance).get(0));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
+    @Test
+    public void testStoreAsReceived() throws IOException
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_1);
+        try
+        {
+            // batches of a mutation of a table without two complex columns of the same kind, with a mutation of two
+            // tables, with a mutation of a table this node doesn't know, and with a mutation with a LIVE complex deletion
+            TableMetadata standard = Keyspace.open(KEYSPACE).getColumnFamilyStore(CF_STANDARD).metadata();
+            TableMetadata sets = Keyspace.open(KEYSPACE).getColumnFamilyStore(CF_SETS).metadata();
+            TableMetadata ints = Keyspace.open(KEYSPACE).getColumnFamilyStore(CF_INTS).metadata();
+            DecoratedKey key = sets.partitioner.decorateKey(Int32Type.instance.decompose(0));
+            PartitionUpdate setsUpdate = PartitionUpdate.singleRowUpdate(sets, key, setsRow(sets));
+            Mutation standardMutation = new RowUpdateBuilder(standard, FBUtilities.timestampMicros(), bytes(0)).clustering("name").add("val", "val").build();
+            Mutation setsMutation = new Mutation(setsUpdate);
+            Mutation intsAndSetsMutation = new Mutation.PartitionUpdateCollector(KEYSPACE, key)
+                                           .add(new RowUpdateBuilder(ints, FBUtilities.timestampMicros(), 0).add("v", 0).buildUpdate())
+                                           .add(setsUpdate)
+                                           .build();
+            Batch batch = receive(Collections.singletonList(standardMutation), MessagingService.current_version);
+            assertEquals(Collections.singletonList(serialize(standardMutation, MessagingService.current_version)), batch.getEncodedMutations());
+            assertEquals(Collections.emptyList(), batch.getDecodedMutations());
+
+            batch = receive(Arrays.asList(standardMutation, intsAndSetsMutation), MessagingService.current_version);
+            assertEquals(Collections.emptyList(), batch.getEncodedMutations());
+            assertEquals(2, batch.getDecodedMutations().size());
+
+            TableMetadata unknown = TableMetadata.builder(KEYSPACE, "Unknown")
+                                                 .addPartitionKeyColumn("k", Int32Type.instance)
+                                                 .addRegularColumn("v", Int32Type.instance)
+                                                 .build();
+            Mutation unknownMutation = new RowUpdateBuilder(unknown, FBUtilities.timestampMicros(), 0).add("v", 0).build();
+            assertThrows(UnknownTableException.class, () -> receive(Collections.singletonList(unknownMutation), MessagingService.current_version));
+
+            batch = receive(Arrays.asList(setsMutation, standardMutation), MessagingService.current_version);
+            assertEquals(Collections.emptyList(), batch.getEncodedMutations());
+            BatchlogManager.store(batch);
+
+            int storageVersion = StorageCompatibilityMode.current().storageMessagingVersion();
+            UntypedResultSet.Row row = executeInternal("SELECT version, mutations FROM system.batches WHERE id = ?", batch.id).one();
+            assertEquals(storageVersion, row.getInt("version"));
+            assertEquals(Arrays.asList(serialize(setsMutation, storageVersion), serialize(standardMutation, storageVersion)),
+                         row.getList("mutations", BytesType.instance));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
+    private static Batch receive(List<Mutation> mutations, int version) throws IOException
+    {
+        DataOutputBuffer out = new DataOutputBuffer();
+        Batch.serializer.serialize(Batch.createLocal(nextTimeUUID(), FBUtilities.timestampMicros(), mutations), out, version);
+        return Batch.serializer.deserialize(new DataInputBuffer(out.getData()), version);
+    }
+
+    private static ByteBuffer serialize(Mutation mutation, int version) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            Mutation.serializer.serialize(mutation, out, version);
+            return out.buffer();
         }
     }
 
