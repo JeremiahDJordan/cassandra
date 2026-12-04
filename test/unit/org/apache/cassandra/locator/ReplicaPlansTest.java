@@ -50,6 +50,7 @@ import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexStatusManager;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Tables;
@@ -76,6 +77,7 @@ import static org.apache.cassandra.locator.ReplicaUtils.R1;
 import static org.apache.cassandra.locator.ReplicaUtils.assertEquals;
 import static org.apache.cassandra.locator.ReplicaUtils.tk;
 import static org.apache.cassandra.locator.ReplicaUtils.trans;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertTrue;
 
@@ -94,7 +96,7 @@ public class ReplicaPlansTest
     @BeforeClass
     public static void setupClass()
     {
-        DatabaseDescriptor.daemonInitialization();
+        SchemaLoader.prepareServer();
     }
 
     @Before
@@ -384,5 +386,25 @@ public class ReplicaPlansTest
             DatabaseDescriptor.setDynamicBadnessThreshold(savedBadnessThreshold);
             tokenMetadata.clearUnsafe();
         }
+    }
+
+    @Test
+    public void testBatchlogWriteAtAnyWithoutOtherLiveNodes()
+    {
+        InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
+        TokenMetadata tokenMetadata = StorageService.instance.getTokenMetadata();
+        tokenMetadata.clearUnsafe();
+        tokenMetadata.updateNormalToken(tk(1), local);
+        // EP2 and EP3 are not alive
+        tokenMetadata.updateNormalToken(tk(2), EP2);
+        tokenMetadata.updateNormalToken(tk(3), EP3);
+
+        ReplicaPlan.ForWrite plan = ReplicaPlans.forBatchlogWrite(true, false, KEYSPACE1);
+        assertThat(plan.consistencyLevel()).isEqualTo(ConsistencyLevel.ONE);
+        assertThat(plan.contacts().endpoints()).containsExactly(local);
+
+        assertThatThrownBy(() -> ReplicaPlans.forBatchlogWrite(false, false, KEYSPACE1))
+            .isInstanceOf(UnavailableException.class)
+            .hasMessageContaining("Cannot achieve consistency level TWO");
     }
 }
