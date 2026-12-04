@@ -1799,13 +1799,14 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         if (!isIndex() || !SecondaryIndexManager.isIndexColumnFamilyStore(this))
             return false;
 
-        try
+        // all the sstables and only them are discarded: an index table shares its base table's id and views
+        Boolean discarded = runWithCompactionsDisabled(() -> {
+            discardSSTables(Long.MAX_VALUE);
+            return true;
+        }, OperationType.P0, true, false);
+        if (discarded == null)
         {
-            truncateBlocking();
-        }
-        catch (TruncateException e)
-        {
-            logger.warn("Unable to truncate {} to rebuild index after scrub failure", name, e);
+            logger.warn("Unable to stop compactions of {} to rebuild index after scrub failure", name);
             return false;
         }
 
