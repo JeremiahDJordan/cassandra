@@ -162,6 +162,15 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     }
 
     /**
+     * Whether a node in DSE_6_8 or DSE_6_9 may be in the ring: this node runs in one of them. While one may, this node
+     * computes its schema version over the schema tables and columns DSE 6.8 and 6.9 hash.
+     */
+    public static boolean mayHaveDseModeNodes()
+    {
+        return mode().isDse();
+    }
+
+    /**
      * Whether this node exchanges schema and repairs with {@code endpoint}, which speaks {@code version}, across
      * messaging versions 13 and 110 (see {@link #bridgesVersion}): at 13, the peer runs in CASSANDRA_5, or is an Apache
      * Cassandra 5.0 node, without modes in gossip and of a 5.x release; above 13, it runs in UPGRADING after

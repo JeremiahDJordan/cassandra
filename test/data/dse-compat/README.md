@@ -7,11 +7,13 @@ The tests of `storage_compatibility_mode` `DSE_6_8` and `DSE_6_9` read these fil
 |---|---|---|
 | `dse-6.8.65` | 6.8.65, the public release | `4.0.0.6865` |
 | `dse-6.9.26` | 6.9.26 (commit `0c77b67`) | `4.0.0.6926` |
+| `dse-6.8.66` | 6.8.66, the public release | `4.0.0.6866` |
 
 The 6.8.65 files come from a three-node test cluster `dse-lab` (192.168.57.11-13, DC `dc1`). The 6.9.26
 files come from three clusters: `nodes/dse-6.9.26/` from a two-node cluster on the loopback interface
 (127.0.0.1 and 127.0.0.2, DC `Cassandra`, cluster `Test Cluster`), `sstables/` and `paxos/` from the
-three-node cluster `dse-lab` at 192.168.57.11-13 running 6.9.26.
+three-node cluster `dse-lab` at 192.168.57.11-13 running 6.9.26. The `node/` files come from single nodes (see
+below).
 
 ## `nodes/<version>/`
 
@@ -68,6 +70,44 @@ sstables with numeric generations, no snapshot or backup. Taken on 2026-10-02 fr
 system_auth/role_permissions-3afbe79f219431a7add7f5ab90d8ec9c`; the `system_schema` it also copied is left
 out, as no test reads it. The grants are those DSE and the test setup made, among them the `PROXY.LOGIN`
 and `PROXY.EXECUTE` grants DSE gives the creator of a role (`cassandra` on `roles/dseadmin`).
+
+## `node/<version>/`
+
+What a single DSE node left after `nodetool drain`, for `dse-6.8.66` (`RELEASE_VERSION` `4.0.0.6866`) and
+`dse-6.9.26`: the `docker.io/datastax/dse-server` image of that release, started with `CLUSTER_NAME=dse_fixture`,
+`NUM_TOKENS=1`, `DC=dc1`, `RACK=rack1` and `GossipingPropertyFileSnitch`, on 2026-12-04. Copied: the data directories
+`system_schema`, `system_auth` and `ks` (snapshots left out), and `nodes/local` of the metadata directory. The schema, as
+run with the Python driver after the start:
+
+```
+CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};
+CREATE KEYSPACE ks_nts WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 1};
+CREATE TYPE ks.addr (street text, zip int);
+CREATE TABLE ks.t (id int, ck text, v text, n int, u frozen<addr>, l list<int>, m map<text, int>, s int static,
+    gone text, PRIMARY KEY (id, ck)) WITH comment = 'fixture';
+ALTER TABLE ks.t DROP gone;
+CREATE CUSTOM INDEX t_v ON ks.t (v) USING 'StorageAttachedIndex';
+CREATE INDEX t_n ON ks.t (n);
+CREATE TABLE ks.c (k int PRIMARY KEY, c counter);
+CREATE TABLE ks_nts.kv (k text PRIMARY KEY, v blob) WITH compaction = {'class': 'LeveledCompactionStrategy'}
+    AND gc_grace_seconds = 3600;
+-- 6.9.26 only
+CREATE TABLE ks.vec (k int PRIMARY KEY, e vector<float, 3>);
+CREATE CUSTOM INDEX vec_e ON ks.vec (e) USING 'StorageAttachedIndex';
+```
+
+then, for i in 1..20, `INSERT INTO ks.t (id, ck, v, n, u, l, m, s) VALUES (<i>, 'ck', 'val<i>', <i % 3>,
+{street: 'Street', zip: <10000 + i>}, [1, 2], {'a': 1}, <10 * i>)`, `UPDATE ks.c SET c = c + <i> WHERE k = <i>`,
+`INSERT INTO ks_nts.kv (k, v) VALUES ('k<i>', 0xcafe)` and, on 6.9.26, `INSERT INTO ks.vec (k, e) VALUES (<i>, [<i>, 1.0,
+0.5])`. The schema also holds DSE's own keyspaces. `system.local` then gave:
+
+| | 6.8.66 | 6.9.26 |
+|---|---|---|
+| `schema_version` | `3f0179e5-7392-3511-b750-42d27289ad9a` | `3da32da5-2169-3944-a3b5-3d6fe59047a7` |
+| `host_id` | `9d8ea0c7-0469-4272-accb-e13d9576d32b` | `a5f73bff-97c2-471c-8a96-1bf3c568bf67` |
+| `tokens` | `-6861081860080457808` | `7474621833036052821` |
+
+`nodetool describecluster` showed the same schema version.
 
 ## `paxos/dse-6.8.65/system-paxos.tsv`
 
