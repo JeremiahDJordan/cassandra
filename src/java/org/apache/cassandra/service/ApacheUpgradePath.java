@@ -57,7 +57,8 @@ import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
  * DataStax-only ones, so that every node agrees on it.
  * <p>
  * Each node records in {@link #FILE} of its metadata directory the last mode other than UPGRADING and NONE it
- * started in, keeps it in UPGRADING and removes it in NONE. It advertises its mode and that record in
+ * started in, keeps it in UPGRADING and removes it in NONE. A node in DSE_6_8 or DSE_6_9, or in UPGRADING after one of
+ * them, is on the DSE upgrade path (see {@link #isOnDsePath()}). It advertises its mode and that record in
  * {@link #GOSSIP_STATE} as {@code mode=<mode>;compat=<mode or none>}.
  */
 public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
@@ -159,6 +160,17 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     public static boolean usesApacheSchemaColumns()
     {
         return isActive() || instance.apachePeer;
+    }
+
+    /**
+     * Whether this node runs in DSE_6_8 or DSE_6_9, or in UPGRADING after one of them: until it runs in NONE, it keeps
+     * DSE's definitions of the replicated system keyspaces.
+     */
+    public static boolean isOnDsePath()
+    {
+        StorageCompatibilityMode mode = mode();
+        StorageCompatibilityMode last = instance.lastCompatibilityMode;
+        return mode.isDse() || (mode == UPGRADING && last != null && last.isDse());
     }
 
     /**

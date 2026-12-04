@@ -31,6 +31,7 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Tables;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.CassandraVersion;
 
 import static java.lang.String.format;
@@ -166,6 +167,16 @@ public final class AuthKeyspace
                                    .comment(description)
                                    .gcGraceSeconds((int) TimeUnit.DAYS.toSeconds(90))
                                    .build();
+    }
+
+    /**
+     * Whether system_auth has the tables Cassandra 5.0 added, cidr_permissions, cidr_groups and identity_to_role: in the
+     * modes of major version 5 or more, but on the DSE upgrade path only once the node runs in NONE (see
+     * {@link ApacheUpgradePath#isOnDsePath()}).
+     */
+    public static boolean hasCassandra5Tables()
+    {
+        return !DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major) && !ApacheUpgradePath.isOnDsePath();
     }
 
     public static KeyspaceMetadata metadata()
