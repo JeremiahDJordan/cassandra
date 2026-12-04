@@ -681,6 +681,8 @@ public class DsePaxosRowsTest extends CQLTester
         DatabaseDescriptor.setStorageCompatibilityMode(mode);
         DatabaseDescriptor.setPaxosVariant(variant);
         PaxosRow committed = firstRecentRow(r -> r.cfId.equals(DseFixtures.PAXOS_COLLECTION_TABLE_ID) && !isEmptyUpdate(r.mostRecentCommit, r.key()));
+        // the setup's TRUNCATE postdates the fixture's ballots, and a proposal from before a truncation isn't completed
+        SystemKeyspace.removeTruncationRecord(TableId.fromUUID(committed.cfId));
         DseFixtures.Statement proposal = committed.saveCommitAsAcceptedProposal(DseCompat.DSE_681_VERSION);
         QueryProcessor.executeInternal(proposal.cql, proposal.values);
         DecoratedKey key = decorate(committed);
