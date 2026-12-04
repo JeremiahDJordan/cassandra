@@ -137,7 +137,6 @@ public class StorageAttachedIndex implements Index
 
     public static final String VECTOR_NON_FLOAT_ERROR = "SAI ANN indexes are only allowed on vector columns with float elements";
     public static final String VECTOR_1_DIMENSION_COSINE_ERROR = "Cosine similarity is not supported for single-dimension vectors";
-    public static final String VECTOR_MULTIPLE_DATA_DIRECTORY_ERROR = "SAI ANN indexes are not allowed on multiple data directories";
 
     @VisibleForTesting
     public static final String ANALYSIS_ON_KEY_COLUMNS_MESSAGE = "Analysis options are not supported on primary key columns, but found ";
@@ -348,9 +347,6 @@ public class StorageAttachedIndex implements Index
 
             if (indexTermType.vectorDimension() == 1 && config.getSimilarityFunction() == VectorSimilarityFunction.COSINE)
                 throw new InvalidRequestException(VECTOR_1_DIMENSION_COSINE_ERROR);
-
-            if (DatabaseDescriptor.getRawConfig().data_file_directories.length > 1)
-                throw new InvalidRequestException(VECTOR_MULTIPLE_DATA_DIRECTORY_ERROR);
 
             ClientWarn.instance.warn(VECTOR_USAGE_WARNING);
         }

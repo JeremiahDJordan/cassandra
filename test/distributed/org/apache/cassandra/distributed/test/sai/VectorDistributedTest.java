@@ -97,7 +97,7 @@ public class VectorDistributedTest extends TestBaseImpl
 
         cluster = Cluster.build(NUM_REPLICAS)
                          .withTokenCount(1)
-                         .withDataDirCount(1) // VSTODO Vector memtable flush doesn't support multiple directories yet
+                         .withDataDirCount(3)
                          .withConfig(config -> config.with(GOSSIP)
                                                      .with(NETWORK)
                                                      .set("memtable_allocation_type", Config.MemtableAllocationType.heap_buffers)

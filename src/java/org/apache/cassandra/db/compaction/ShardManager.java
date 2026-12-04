@@ -135,6 +135,15 @@ public interface ShardManager
      */
     ShardTracker boundaries(int shardCount);
 
+    /**
+     * Construct a boundary/shard iterator with a single shard that covers all the local ranges, also when they are
+     * split between several disks.
+     */
+    default ShardTracker singleShardBoundaries()
+    {
+        return boundaries(1);
+    }
+
     static Range<Token> coveringRange(SSTableReader sstable)
     {
         return coveringRange(sstable.getFirst(), sstable.getLast());
