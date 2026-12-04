@@ -116,6 +116,25 @@ abstract class MultiNodeQueryTester extends TestBaseImpl
         return scenarios;
     }
 
+    /**
+     * Every {@code splits}-th data model, starting from the {@code split}-th, for a class split into {@code splits}
+     * classes to stay within the per-class test timeout.
+     */
+    protected static List<Object[]> params(int split, int splits) throws Throwable
+    {
+        return every(params(), split, splits);
+    }
+
+    protected static <T> List<T> every(List<T> all, int split, int splits)
+    {
+        List<T> selected = new LinkedList<>();
+
+        for (int i = split - 1; i < all.size(); i += splits)
+            selected.add(all.get(i));
+
+        return selected;
+    }
+
     @Shared
     protected static final class Counter
     {
