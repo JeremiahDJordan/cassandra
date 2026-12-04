@@ -80,7 +80,7 @@ public class DseModeChangesTest extends CQLTester
     public void testRefusedUntilNone() throws Throwable
     {
         useSuperUser();
-        String table = KEYSPACE + '.' + createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int)");
+        String table = KEYSPACE + '.' + createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
         executeNet("CREATE ROLE dse_role");
 
         for (StorageCompatibilityMode dseMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9 })

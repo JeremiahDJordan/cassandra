@@ -67,7 +67,8 @@ public class DseModeCommitLogTest extends CQLTester
         {
             DatabaseDescriptor.setStorageCompatibilityMode(dseMode);
             CommitLog.instance.resetUnsafe(true);
-            createTable("CREATE TABLE %s (k int, c int, v text, PRIMARY KEY (k, c))");
+            // the test configuration's default_compaction is UnifiedCompactionStrategy, which DSE doesn't load
+            createTable("CREATE TABLE %s (k int, c int, v text, PRIMARY KEY (k, c)) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
             for (int k = 0; k < 10; k++)
                 execute("INSERT INTO %s (k, c, v) VALUES (?, ?, ?)", k, k, "v" + k);
             execute("DELETE FROM %s WHERE k = 3");

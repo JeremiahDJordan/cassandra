@@ -141,6 +141,7 @@ public final class DseModeChecks
      * (this release can't read the hidden columns of DSE's views), a network or CIDR authorizer or a mutual TLS
      * authenticator (their tables are added in NONE), or ignores index classes it doesn't have (the indexes DSE maintains
      * would stop being maintained).
+     * It also refuses auto-repair scheduling, as schema changes would write its table option, which DSE doesn't have.
      */
     public static void validateStart()
     {
@@ -158,11 +159,13 @@ public final class DseModeChecks
             refused.add("authenticator " + DatabaseDescriptor.getAuthenticator().getClass().getName());
         if (INDEX_UNKNOWN_IGNORE.getBoolean())
             refused.add(String.format("-D%s=true", INDEX_UNKNOWN_IGNORE.getKey()));
+        if (DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
+            refused.add("auto_repair.enabled: true");
 
         if (!refused.isEmpty())
             throw new ConfigurationException(String.format("%s doesn't start with %s: drop views before the upgrade and create them " +
-                                                           "again, set these authorizers and authenticators, and ignore unknown index classes " +
-                                                           "only once every node runs in storage_compatibility_mode NONE",
+                                                           "again, set these authorizers and authenticators, ignore unknown index classes and " +
+                                                           "schedule auto-repair only once every node runs in storage_compatibility_mode NONE",
                                                            ApacheUpgradePath.dsePathDescription(), String.join("; ", refused)),
                                              false);
     }

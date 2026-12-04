@@ -54,6 +54,7 @@ import org.apache.cassandra.triggers.ITrigger;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.schema.SchemaCompatibility.Target.APACHE_5_0;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -263,7 +264,7 @@ public class SchemaCompatibilityTest extends CQLTester
     {
         CreateViewStatement statement = (CreateViewStatement) QueryProcessor.parseStatement(query).prepare(ClientState.forInternalCalls());
         Keyspaces before = Schema.instance.distributedKeyspaces();
-        return SchemaCompatibility.incompatibilities(before, statement.apply(before));
+        return SchemaCompatibility.incompatibilities(APACHE_5_0, before, statement.apply(before));
     }
 
     @Test
@@ -298,8 +299,8 @@ public class SchemaCompatibilityTest extends CQLTester
         KeyspaceMetadata keyspace = KeyspaceMetadata.create(KEYSPACE, KeyspaceParams.simple(1), Tables.of(table));
         KeyspaceMetadata commented = keyspace.withSwapped(keyspace.tables.withSwapped(table.withSwapped(table.params.unbuild().comment("c").build())));
 
-        assertThat(SchemaCompatibility.incompatibilities(Keyspaces.of(keyspace), Keyspaces.of(keyspace))).isEmpty();
-        assertThat(SchemaCompatibility.incompatibilities(Keyspaces.of(keyspace), Keyspaces.of(commented)))
+        assertThat(SchemaCompatibility.incompatibilities(APACHE_5_0, Keyspaces.of(keyspace), Keyspaces.of(keyspace))).isEmpty();
+        assertThat(SchemaCompatibility.incompatibilities(APACHE_5_0, Keyspaces.of(keyspace), Keyspaces.of(commented)))
         .containsExactly("table " + KEYSPACE + ".t: compaction option 'log' of SizeTieredCompactionStrategy");
     }
 
@@ -324,7 +325,7 @@ public class SchemaCompatibilityTest extends CQLTester
     {
         IndexMetadata index = IndexMetadata.fromSchemaMetadata("i", IndexMetadata.Kind.CUSTOM, Map.of(IndexTarget.CUSTOM_INDEX_OPTION_NAME, indexClass));
         KeyspaceMetadata keyspace = KeyspaceMetadata.create(KEYSPACE, KeyspaceParams.simple(1), Tables.of(table.withSwapped(Indexes.of(index))));
-        return SchemaCompatibility.incompatibilities(Keyspaces.none(), Keyspaces.of(keyspace));
+        return SchemaCompatibility.incompatibilities(APACHE_5_0, Keyspaces.none(), Keyspaces.of(keyspace));
     }
 
     @Test
@@ -334,7 +335,7 @@ public class SchemaCompatibilityTest extends CQLTester
         IndexMetadata index = IndexMetadata.fromSchemaMetadata("i", IndexMetadata.Kind.CUSTOM, Map.of(IndexTarget.CUSTOM_INDEX_OPTION_NAME, "com.example.Index"));
         KeyspaceMetadata keyspace = KeyspaceMetadata.create(KEYSPACE, KeyspaceParams.simple(1), Tables.of(table.withSwapped(Indexes.of(index))));
 
-        assertThat(SchemaCompatibility.incompatibilities(Keyspaces.none(), Keyspaces.of(keyspace))).isEmpty();
+        assertThat(SchemaCompatibility.incompatibilities(APACHE_5_0, Keyspaces.none(), Keyspaces.of(keyspace))).isEmpty();
     }
 
     @Test
