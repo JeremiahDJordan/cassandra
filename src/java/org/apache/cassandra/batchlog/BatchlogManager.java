@@ -216,11 +216,9 @@ public class BatchlogManager implements BatchlogManagerMBean
     {
         int storageVersion = StorageCompatibilityMode.current().storageMessagingVersion();
         List<ByteBuffer> mutations = new ArrayList<>(batch.encodedMutations.size() + batch.decodedMutations.size());
-        // The mutations of a received batch are stored as they arrived, under the storage version. In a DSE 6 mode
-        // they arrived at the storage version itself (Batch.serializer). Otherwise they arrived at the current
-        // version, at which the mutation serializer writes the same bytes as at the storage version (BatchlogTest
-        // checks it), except in DSE_5_1 for a LIVE complex deletion, whose two forms this node and DSE 5.1 both
-        // read as LIVE
+        // The mutations of a received batch are already at the storage version: Batch.deserialize keeps the bytes of
+        // those that serialize the same at the version they arrived at, and serializes the others again, but for those
+        // of a table or column this node doesn't know yet, kept as they arrived
         mutations.addAll(batch.encodedMutations);
 
         for (Mutation mutation : batch.decodedMutations)
