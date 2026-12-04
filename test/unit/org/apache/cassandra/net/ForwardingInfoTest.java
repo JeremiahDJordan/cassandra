@@ -43,6 +43,12 @@ public class ForwardingInfoTest
             testVersion(version.value);
     }
 
+    @Test
+    public void testPre40() throws Exception
+    {
+        testVersion(MessagingService.VERSION_3014);
+    }
+
     private void testVersion(int version) throws Exception
     {
         InetAddressAndPort.initializeDefaultPort(65532);

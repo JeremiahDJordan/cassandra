@@ -33,6 +33,7 @@ import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.CassandraVersion;
@@ -922,19 +923,20 @@ public abstract class ColumnFilter
         // to return static data for empty partitions
         private static final int FETCH_ALL_STATICS_MASK = 0x08;
 
-        private static int makeHeaderByte(ColumnFilter selection)
+        private static int makeHeaderByte(ColumnFilter selection, int version)
         {
+            // Prior to 4.0 there was no FETCH_ALL_STATICS flag, and FETCH_ALL meant fetch all regular and static columns
             return (selection.fetchesAllColumns(false) ? FETCH_ALL_REGULARS_MASK : 0)
                    | (!selection.isWildcard() ? HAS_QUERIED_MASK : 0)
                    | (selection.subSelections() != null ? HAS_SUB_SELECTIONS_MASK : 0)
-                   | (selection.fetchesAllColumns(true) ? FETCH_ALL_STATICS_MASK : 0);
+                   | (version >= MessagingService.VERSION_40 && selection.fetchesAllColumns(true) ? FETCH_ALL_STATICS_MASK : 0);
         }
 
         public void serialize(ColumnFilter selection, DataOutputPlus out, int version) throws IOException
         {
-            out.writeByte(makeHeaderByte(selection));
+            out.writeByte(makeHeaderByte(selection, version));
 
-            if (selection.fetchesAllColumns(false))
+            if (version >= MessagingService.VERSION_3014 && selection.fetchesAllColumns(false))
             {
                 serializeRegularAndStaticColumns(selection.fetchedColumns(), out);
             }
@@ -978,7 +980,7 @@ public abstract class ColumnFilter
             RegularAndStaticColumns queried = null;
 
             if (isFetchAllRegulars)
-                fetched = deserializeRegularAndStaticColumns(in, metadata);
+                fetched = version >= MessagingService.VERSION_3014 ? deserializeRegularAndStaticColumns(in, metadata) : metadata.regularAndStaticColumns();
 
             if (hasQueried)
                 queried = deserializeRegularAndStaticColumns(in, metadata);
@@ -992,7 +994,7 @@ public abstract class ColumnFilter
                 if (!hasQueried)
                     return new WildCardColumnFilter(fetched);
 
-                if (!isFetchAllStatics)
+                if (!isFetchAllStatics && version >= MessagingService.VERSION_40)
                     return new SelectionColumnFilter(FetchingStrategy.ALL_REGULARS_AND_QUERIED_STATICS_COLUMNS, queried, fetched, subSelections);
 
                 return new SelectionColumnFilter(FetchingStrategy.ALL_COLUMNS, queried, fetched, subSelections);
@@ -1027,7 +1029,7 @@ public abstract class ColumnFilter
         {
             long size = 1; // header byte
 
-            if (selection.fetchesAllColumns(false))
+            if (version >= MessagingService.VERSION_3014 && selection.fetchesAllColumns(false))
             {
                 size += regularAndStaticColumnsSerializedSize(selection.fetchedColumns());
             }
