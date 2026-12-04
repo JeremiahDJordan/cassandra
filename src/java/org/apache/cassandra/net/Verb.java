@@ -261,6 +261,8 @@ public class Verb
     public final Stage stage;
     public final Kind kind;
 
+    private static final int[] PRE40_REQUEST_IDS = { 0, 1, 2, 3, 5, 6, 9, 14, 15, 16, 18, 19, 20, 22, 24, 27, 28, 29, 31, 33, 34, 35 };
+
     /**
      * Messages we receive from peers have a Verb that tells us what kind of message it is.
      * Most of the time, this is enough to determine how to deserialize the message payload.
@@ -352,6 +354,15 @@ public class Verb
     public boolean isResponse()
     {
         return handler.get() == ResponseVerbHandler.instance;
+    }
+
+    /**
+     * Whether a node at a version before 4.0, a DSE 6 node, accepts this verb: every response, and the requests whose
+     * Cassandra 3.0 id DSE 6 maps to one of its own verbs (it closes the connection on the others).
+     */
+    public boolean existsInPre40Dialect()
+    {
+        return isResponse() || kind != CUSTOM && Arrays.binarySearch(PRE40_REQUEST_IDS, id) >= 0;
     }
 
     Verb toPre40Verb()

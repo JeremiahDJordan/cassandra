@@ -26,6 +26,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.SortedSetMultimap;
 import com.google.common.collect.TreeMultimap;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.*;
 import org.apache.cassandra.db.marshal.Redaction;
@@ -996,6 +997,13 @@ public abstract class ColumnFilter
 
                 if (!isFetchAllStatics && version >= MessagingService.VERSION_40)
                     return new SelectionColumnFilter(FetchingStrategy.ALL_REGULARS_AND_QUERIED_STATICS_COLUMNS, queried, fetched, subSelections);
+
+                // DSE 6 at 12 (see MessagingService#pre40HandshakeVersion) sends its filter as is, with all its static
+                // columns fetched, but reads only the queried ones; it converts it to the 3.0.14 form only at 11
+                if (version == MessagingService.VERSION_3014 && DatabaseDescriptor.getStorageCompatibilityMode().isDse()
+                    && !queried.statics.containsAll(fetched.statics))
+                    return new SelectionColumnFilter(FetchingStrategy.ALL_REGULARS_AND_QUERIED_STATICS_COLUMNS, queried,
+                                                     new RegularAndStaticColumns(queried.statics, fetched.regulars), subSelections);
 
                 return new SelectionColumnFilter(FetchingStrategy.ALL_COLUMNS, queried, fetched, subSelections);
             }

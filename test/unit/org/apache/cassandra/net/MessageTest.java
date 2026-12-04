@@ -350,7 +350,7 @@ public class MessageTest
             {
                 Message msgOut = serializer.deserialize(in, msg.from(), version);
                 assertEquals(0, in.available());
-                assertMessagesEqual(msg, msgOut);
+                assertMessagesEqual(msg, msgOut, version);
             }
 
             // extract header first, then deserialize the rest of the message and compare outcomes
@@ -360,12 +360,12 @@ public class MessageTest
                 Message.Header headerOut = serializer.extractHeader(buffer, msg.from(), approxTime.now(), version);
                 Message msgOut = serializer.deserialize(in, headerOut, version);
                 assertEquals(0, in.available());
-                assertMessagesEqual(msg, msgOut);
+                assertMessagesEqual(msg, msgOut, version);
             }
         }
     }
 
-    private static void assertMessagesEqual(Message msg1, Message msg2)
+    private static void assertMessagesEqual(Message msg1, Message msg2, int version)
     {
         assertEquals(msg1.id(),                msg2.id());
         assertEquals(msg1.verb(),              msg2.verb());
@@ -377,6 +377,9 @@ public class MessageTest
         assertEquals(msg1.forwardTo(),         msg2.forwardTo());
 
         Object payload1 = msg1.payload;
+        // before 4.0 the failure reasons are UNKNOWN and READ_TOO_MANY_TOMBSTONES only
+        if (version < VERSION_40 && payload1 instanceof RequestFailureReason && payload1 != RequestFailureReason.READ_TOO_MANY_TOMBSTONES)
+            payload1 = RequestFailureReason.UNKNOWN;
         Object payload2 = msg2.payload;
 
         if (null == payload1)

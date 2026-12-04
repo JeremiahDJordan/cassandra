@@ -106,6 +106,26 @@ public class DataLimitsTest
     }
 
     @Test
+    public void testPre40Kinds() throws IOException
+    {
+        TableMetadata metadata = SchemaLoader.standardCFMD("ks", "cf", 1, IntegerType.instance, IntegerType.instance, IntegerType.instance).build();
+        // DSE's ordinals, without THRIFT_LIMIT and SUPER_COLUMN_COUNTING_LIMIT
+        DataLimits[] limits = { cqlLimits, cqlLimitsForPagingInRowsWithLastRow, groupByLimits, groupByLimitsForPagingInRowsWithLastRow };
+        for (int ordinal = 0; ordinal < limits.length; ordinal++)
+        {
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                DataLimits.serializer.serialize(limits[ordinal], out, MessagingService.VERSION_3014, metadata.comparator);
+                assertThat(out.getData()[0]).isEqualTo((byte) ordinal);
+                try (DataInputBuffer in = new DataInputBuffer(out.getData()))
+                {
+                    assertThat(DataLimits.serializer.deserialize(in, MessagingService.VERSION_3014, metadata).kind()).isEqualTo(limits[ordinal].kind());
+                }
+            }
+        }
+    }
+
+    @Test
     public void toStringTest()
     {
         String lastRetKeyStr = String.format("lastReturnedKey=%s", ByteBufferUtil.bytesToHex(lastReturnedKey));

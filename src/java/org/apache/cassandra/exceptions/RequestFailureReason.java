@@ -21,6 +21,8 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 
+import com.google.common.collect.ImmutableBiMap;
+
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.index.IndexBuildInProgressException;
 import org.apache.cassandra.index.IndexNotAvailableException;
@@ -101,6 +103,13 @@ public enum RequestFailureReason
             throw new RuntimeException("A new RequestFailureReasons was probably added and you may need to update the exceptionToReasonMap");
     }
 
+    // the codes of DSE 6, which reads and, at messaging version 12, writes its own codes: 0 and 1 as here; its other
+    // codes have no reason here, and the other reasons no code there, so they are UNKNOWN
+    private static final ImmutableBiMap<Integer, RequestFailureReason> PRE40_CODES = ImmutableBiMap.of(1, READ_TOO_MANY_TOMBSTONES,
+                                                                                                         2, INDEX_NOT_AVAILABLE,
+                                                                                                         5, UNKNOWN_TABLE,
+                                                                                                         7, UNKNOWN_COLUMN);
+
     public static RequestFailureReason fromCode(int code)
     {
         if (code < 0)
@@ -141,7 +150,7 @@ public enum RequestFailureReason
         @Override
         public RequestFailureReason deserialize(DataInputPlus in, int version) throws IOException
         {
-            return fromCode(version < VERSION_40 ? in.readUnsignedShort() : in.readUnsignedVInt32());
+            return version < VERSION_40 ? PRE40_CODES.getOrDefault(in.readUnsignedShort(), UNKNOWN) : fromCode(in.readUnsignedVInt32());
         }
 
         @Override
@@ -153,9 +162,12 @@ public enum RequestFailureReason
         /**
          * Apache Cassandra nodes (messaging versions below {@code VERSION_DS_10}) don't know
          * {@link #UNKNOWN_COLUMN} and {@link #UNKNOWN_TABLE}, and report their exceptions as {@link #INCOMPATIBLE_SCHEMA}.
+         * Below {@code VERSION_40}, DSE 6's codes (see {@link #PRE40_CODES}).
          */
         private static int codeFor(RequestFailureReason reason, int version)
         {
+            if (version < VERSION_40)
+                return PRE40_CODES.inverse().getOrDefault(reason, UNKNOWN.code);
             if (version < VERSION_DS_10 && (reason == UNKNOWN_COLUMN || reason == UNKNOWN_TABLE))
                 return INCOMPATIBLE_SCHEMA.code;
             return reason.code;

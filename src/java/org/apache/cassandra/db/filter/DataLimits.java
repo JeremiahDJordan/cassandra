@@ -147,7 +147,7 @@ public abstract class DataLimits
         }
 
         /**
-         * Used with DSE compatibility protocol {@link org.apache.cassandra.net.MessagingService.Version#VERSION_30}.
+         * Used with DSE below {@link org.apache.cassandra.net.MessagingService.Version#VERSION_40}.
          * DSE doesn't know {@link #THRIFT_LIMIT} and {@link #SUPER_COLUMN_COUNTING_LIMIT}, so the compatibility
          * ordinals are shifted by 2.
          */
@@ -1669,9 +1669,10 @@ public abstract class DataLimits
     {
         public void serialize(DataLimits limits, DataOutputPlus out, int version, ClusteringComparator comparator) throws IOException
         {
-            // VERSION_30 is used for migration only (DSE <-> CC compatibility is required).
+            // Versions before 4.0 are spoken with DSE: VERSION_30 for migration (DSE <-> CC compatibility is required),
+            // VERSION_3014 with DSE 6 nodes in the DSE modes.
             // DSE doesn't know THRIFT_LIMIT(2) and SUPER_COLUMN_COUNTING_LIMIT(3), so DSE ordinals must be used here.
-            if (version == MessagingService.VERSION_30)
+            if (version < MessagingService.VERSION_40)
                 out.writeByte(limits.kind().dseCompatibilityOrdinal());
             else
                 out.writeByte(limits.kind().ordinal());
@@ -1729,7 +1730,7 @@ public abstract class DataLimits
         private DataLimits deserializeLimits(DataInputPlus in, int version, TableMetadata metadata) throws IOException
         {
             int ordinal = in.readUnsignedByte();
-            Kind kind = version == MessagingService.VERSION_30 ?
+            Kind kind = version < MessagingService.VERSION_40 ?
                         Kind.DSE_COMPATIBILITY_VALUES[ordinal] :
                         Kind.values()[ordinal];
 

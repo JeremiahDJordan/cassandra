@@ -185,7 +185,8 @@ public class BlockingPartitionRepair
 
     private static int msgVersionIdx(int version)
     {
-        return version - MessagingService.minimum_version;
+        // DSE 6 replicas are at VERSION_3014
+        return version - MessagingService.VERSION_30;
     }
 
     /**
