@@ -1,0 +1,207 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.schema;
+
+import java.net.UnknownHostException;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
+
+import com.google.common.collect.ImmutableMap;
+import org.junit.After;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.service.ApacheUpgradePath;
+import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+
+import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_6_8;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_6_9;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Schema changes in storage_compatibility_mode DSE_6_8 and DSE_6_9, and in UPGRADING after them beside a node in one
+ * of them: accepted when the DSE release loads the result, refused otherwise, and accepted in NONE.
+ */
+public class DseSchemaCompatibilityTest extends CQLTester
+{
+    // the test configuration's default_compaction is UnifiedCompactionStrategy, which DSE doesn't load
+    private static final String STCS = " WITH compaction = {'class': 'SizeTieredCompactionStrategy'}";
+
+    private static InetAddressAndPort member;
+
+    @BeforeClass
+    public static void setUpFixtures() throws UnknownHostException
+    {
+        member = InetAddressAndPort.getByName("127.0.0.2");
+        DatabaseDescriptor.setDynamicDataMaskingEnabled(true);
+    }
+
+    @After
+    public void restore()
+    {
+        StorageService.instance.getTokenMetadata().removeEndpoint(member);
+        Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.unsafeAnnulEndpoint(member));
+        start(NONE);
+    }
+
+    @Test
+    public void testAccepted() throws Throwable
+    {
+        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ DSE_6_8, DSE_6_9 })
+        {
+            start(mode);
+            createKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter1': 1}");
+            createKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'EverywhereStrategy'}");
+            String type = createType("CREATE TYPE %s (a int, b text)");
+            schemaChange("ALTER TYPE " + KEYSPACE + '.' + type + " ADD c int");
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'LeveledCompactionStrategy', 'sstable_size_in_mb': '64', 'fanout_size': '8'} " +
+                        "AND compression = {'class': 'DeflateCompressor'} AND speculative_retry = '50ms'");
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'compaction_window_unit': 'DAYS'} " +
+                        "AND compression = {'class': 'LZ4Compressor', 'lz4_compressor_type': 'high'} AND default_time_to_live = 60 AND speculative_retry = 'ALWAYS'");
+            String table = createTable("CREATE TABLE %s (k int, c int, v text, n int, b boolean, u " + type + ", d 'DateRangeType', p 'PointType', " +
+                                       "PRIMARY KEY (k, c))" + STCS + " AND speculative_retry = '99p' AND additional_write_policy = 'NONE'");
+            String name = KEYSPACE + '.' + table;
+            // DSE reads NEVER only as NONE
+            assertRows(execute("SELECT additional_write_policy FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?", KEYSPACE, table), row("NONE"));
+            schemaChange("ALTER TABLE " + name + " ADD x int");
+            schemaChange("ALTER TABLE " + name + " DROP u");
+            schemaChange("ALTER TABLE " + name + " WITH comment = 'dse'");
+            createIndex("CREATE INDEX ON %s (n) USING 'legacy_local_table'");
+            createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+            createIndex("CREATE CUSTOM INDEX ON %s (x) USING 'org.apache.cassandra.index.sai.StorageAttachedIndex'");
+            String function = createFunction(KEYSPACE, "int, int", "CREATE FUNCTION %s (a int, b int) CALLED ON NULL INPUT RETURNS int " +
+                                                                   "DETERMINISTIC LANGUAGE java AS 'return a == null || b == null ? null : a + b;'");
+            createAggregate(KEYSPACE, "int", "CREATE AGGREGATE %s (int) SFUNC " + shortFunctionName(function) + " STYPE int INITCOND 0 DETERMINISTIC");
+            schemaChange("DROP TABLE " + name);
+        }
+    }
+
+    @Test
+    public void testRefused() throws Throwable
+    {
+        String table = createTable("CREATE TABLE %s (k int PRIMARY KEY, v text, n int, o boolean, t frozen<tuple<int, int>>, mb map<text, boolean>)" + STCS);
+        String name = KEYSPACE + '.' + table;
+        Map<String, String> refusedByBoth = ImmutableMap.<String, String>builder()
+            .put("CREATE TABLE " + KEYSPACE + ".ucs (k int PRIMARY KEY) WITH compaction = {'class': 'UnifiedCompactionStrategy'}",
+                 "compaction strategy org.apache.cassandra.db.compaction.UnifiedCompactionStrategy")
+            .put("CREATE TABLE " + KEYSPACE + ".zstd (k int PRIMARY KEY)" + STCS + " AND compression = {'class': 'ZstdCompressor'}",
+                 "compressor org.apache.cassandra.io.compress.ZstdCompressor")
+            .put("CREATE TABLE " + KEYSPACE + ".noop (k int PRIMARY KEY)" + STCS + " AND compression = {'class': 'NoopCompressor'}",
+                 "compressor org.apache.cassandra.io.compress.NoopCompressor")
+            .put("CREATE TABLE " + KEYSPACE + ".memtable (k int PRIMARY KEY)" + STCS + " AND memtable = 'skiplist'", ": memtable")
+            .put("ALTER TABLE " + name + " WITH allow_auto_snapshot = false", ": allow_auto_snapshot")
+            .put("ALTER TABLE " + name + " WITH incremental_backups = false", ": incremental_backups")
+            .put("CREATE TABLE " + KEYSPACE + ".compact (k int PRIMARY KEY, v int)" + STCS + " AND COMPACT STORAGE", ": COMPACT STORAGE")
+            .put("ALTER TABLE " + name + " WITH additional_write_policy = 'MIN(99p,50ms)'", ": additional_write_policy 'MIN(")
+            .put("ALTER TABLE " + name + " ALTER v MASKED WITH DEFAULT", ": mask of column v")
+            .put("CREATE INDEX sai_alias ON " + name + " (v) USING 'sai'", ": index class 'sai'")
+            .put("CREATE CUSTOM INDEX custom ON " + name + " (v) USING 'org.apache.cassandra.index.StubIndex'", ": index class 'org.apache.cassandra.index.StubIndex'")
+            .put("CREATE INDEX equals ON " + name + " (v) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false', 'equals_behaviour_when_analyzed': 'MATCH'}",
+                 ": option 'equals_behaviour_when_analyzed'")
+            .put("CREATE MATERIALIZED VIEW " + KEYSPACE + ".mv AS SELECT * FROM " + name + " WHERE v IS NOT NULL AND k IS NOT NULL PRIMARY KEY (v, k)",
+                 ": materialized view")
+            .build();
+        Map<String, String> refusedBy68 = ImmutableMap.<String, String>builder()
+            .put("CREATE INDEX boolean_index ON " + name + " (o) USING 'StorageAttachedIndex'", "values of column o")
+            .put("CREATE INDEX tuple_index ON " + name + " (t) USING 'StorageAttachedIndex'", "values of column t")
+            .put("CREATE INDEX entries_index ON " + name + " (entries(mb)) USING 'StorageAttachedIndex'", "values of column mb")
+            .put("CREATE INDEX int_analyzed ON " + name + " (n) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'true'}", "analysis options on column n")
+            .put("CREATE INDEX segments ON " + name + " (v) USING 'StorageAttachedIndex' WITH OPTIONS = {'enable_segment_compaction': 'true'}",
+                 ": option 'enable_segment_compaction'")
+            .put("CREATE INDEX analyzed ON " + name + " (v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}", ": option 'index_analyzer'")
+            .put("CREATE TABLE " + KEYSPACE + ".vector (k int PRIMARY KEY, e vector<float, 2>)" + STCS, ": type vector<float, 2>")
+            .build();
+        String vectorTable = KEYSPACE + '.' + createTable("CREATE TABLE %s (k int PRIMARY KEY, e vector<float, 2>)" + STCS);
+        Map<String, String> refusedBy69 = ImmutableMap.of("CREATE INDEX connections ON " + vectorTable + " (e) USING 'StorageAttachedIndex' WITH OPTIONS = {'maximum_node_connections': '16'}",
+                                                          ": option 'maximum_node_connections'",
+                                                          "CREATE INDEX hierarchy ON " + vectorTable + " (e) USING 'StorageAttachedIndex' WITH OPTIONS = {'enable_hierarchy': 'true'}",
+                                                          ": option 'enable_hierarchy'");
+
+        start(DSE_6_8);
+        assertRefused("storage_compatibility_mode DSE_6_8", "DSE 6.8", refusedByBoth);
+        assertRefused("storage_compatibility_mode DSE_6_8", "DSE 6.8", refusedBy68);
+        start(DSE_6_9);
+        assertRefused("storage_compatibility_mode DSE_6_9", "DSE 6.9", refusedByBoth);
+        assertRefused("storage_compatibility_mode DSE_6_9", "DSE 6.9", refusedBy69);
+        schemaChange("CREATE INDEX boolean_index ON " + name + " (o) USING 'StorageAttachedIndex'");
+        schemaChange("CREATE INDEX tuple_index ON " + name + " (t) USING 'StorageAttachedIndex'");
+        schemaChange("CREATE INDEX entries_index ON " + name + " (entries(mb)) USING 'StorageAttachedIndex'");
+        schemaChange("CREATE INDEX int_analyzed ON " + name + " (n) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'true'}");
+
+        // a transient replication factor, with transient replication enabled
+        KeyspaceMetadata transientKeyspace = KeyspaceMetadata.create("dse_transient", KeyspaceParams.nts("datacenter1", "3/1"));
+        assertThat(SchemaCompatibility.incompatibilities(SchemaCompatibility.Target.DSE_6_9, Keyspaces.none(), Keyspaces.of(transientKeyspace)))
+        .containsExactly("keyspace dse_transient: transient replication");
+
+        start(NONE);
+        schemaChange(refusedBy69.keySet().iterator().next());
+        schemaChange("CREATE TABLE " + KEYSPACE + ".ucs (k int PRIMARY KEY) WITH compaction = {'class': 'UnifiedCompactionStrategy'}");
+        schemaChange("ALTER TABLE " + name + " WITH speculative_retry = 'NEVER' AND allow_auto_snapshot = false");
+    }
+
+    @Test
+    public void testUpgradingBesideNodeInDseMode() throws Throwable
+    {
+        String ucs = "CREATE TABLE " + KEYSPACE + ".ucs (k int PRIMARY KEY) WITH compaction = {'class': 'UnifiedCompactionStrategy'}";
+        start(DSE_6_9);
+        addMember("mode=DSE_6_9;compat=DSE_6_9");
+        start(UPGRADING);
+        assertRefused("storage_compatibility_mode UPGRADING after DSE_6_9", "DSE 6.9", ImmutableMap.of(ucs, "UnifiedCompactionStrategy"));
+
+        Gossiper.instance.injectApplicationState(member, ApacheUpgradePath.GOSSIP_STATE,
+                                                 StorageService.instance.valueFactory.compatibilityModes("mode=UPGRADING;compat=DSE_6_9"));
+        start(UPGRADING);
+        schemaChange(ucs);
+    }
+
+    /**
+     * Asserts that each statement is refused, naming what {@code release} doesn't support.
+     */
+    private static void assertRefused(String mode, String release, Map<String, String> statements)
+    {
+        statements.forEach((statement, refused) -> assertThatThrownBy(() -> schemaChange(statement)).as(statement)
+                                                                                                    .hasMessageStartingWith("Refused in " + mode + ", as " + release + " doesn't support: ")
+                                                                                                    .hasMessageContaining(refused));
+    }
+
+    /**
+     * Adds a ring member advertising {@code modes}, of which this node has no connection, so no messaging version.
+     */
+    private static void addMember(String modes)
+    {
+        UUID hostId = UUID.randomUUID();
+        Gossiper.instance.initializeNodeUnsafe(member, hostId, 1);
+        Gossiper.instance.injectApplicationState(member, ApacheUpgradePath.GOSSIP_STATE, StorageService.instance.valueFactory.compatibilityModes(modes));
+        StorageService.instance.getTokenMetadata().updateHostId(hostId, member);
+    }
+
+    private static void start(StorageCompatibilityMode mode)
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        ApacheUpgradePath.instance.initialize();
+        ApacheUpgradePath.instance.beforeGossipStart(new HashMap<>());
+    }
+}

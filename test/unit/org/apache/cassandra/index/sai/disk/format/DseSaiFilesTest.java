@@ -181,7 +181,7 @@ public class DseSaiFilesTest extends CQLTester
     private ColumnFamilyStore createLongTermsSchema()
     {
         schemaChange("CREATE KEYSPACE " + KEYSPACE_NAME + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
-        schemaChange("CREATE TABLE test_ks." + LONG_TERMS_TABLE + " (k int PRIMARY KEY, v text)");
+        schemaChange("CREATE TABLE test_ks." + LONG_TERMS_TABLE + " (k int PRIMARY KEY, v text) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
         schemaChange("CREATE CUSTOM INDEX " + LONG_TERMS_INDEX + " ON test_ks." + LONG_TERMS_TABLE + " (v) USING 'StorageAttachedIndex'");
         waitForIndexQueryable(KEYSPACE_NAME, LONG_TERMS_INDEX);
         ColumnFamilyStore cfs = Keyspace.open(KEYSPACE_NAME).getColumnFamilyStore(LONG_TERMS_TABLE);
@@ -288,7 +288,8 @@ public class DseSaiFilesTest extends CQLTester
         schemaChange("CREATE KEYSPACE " + KEYSPACE_NAME + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
         schemaChange("CREATE TYPE test_ks.addr (street text, zip int)");
         schemaChange("CREATE TABLE test_ks.t (id int, ck text, fu frozen<addr>, l list<int>, m map<text, int>, n bigint, s int static, " +
-                     "tp frozen<tuple<int, text>>, u addr, v text, PRIMARY KEY (id, ck)) WITH CLUSTERING ORDER BY (ck ASC)");
+                     "tp frozen<tuple<int, text>>, u addr, v text, PRIMARY KEY (id, ck)) WITH CLUSTERING ORDER BY (ck ASC) " +
+                     "AND compaction = {'class': 'SizeTieredCompactionStrategy'}");
         schemaChange("CREATE CUSTOM INDEX " + INDEX_NAME + " ON test_ks.t (v) USING 'StorageAttachedIndex'");
         waitForIndexQueryable(KEYSPACE_NAME, INDEX_NAME);
         ColumnFamilyStore cfs = Keyspace.open(KEYSPACE_NAME).getColumnFamilyStore(TABLE_NAME);

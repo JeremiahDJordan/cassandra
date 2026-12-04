@@ -38,6 +38,7 @@ import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.AUTOREPAIR_ENABLE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.INDEX_UNKNOWN_IGNORE;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -112,6 +113,20 @@ public class DseModeStartChecksTest extends CQLTester
         try (WithProperties properties = new WithProperties().set(INDEX_UNKNOWN_IGNORE, true))
         {
             assertStartRefused("-Dcassandra.index.unknown_custom_class.ignore=true");
+        }
+    }
+
+    @Test
+    public void testAutoRepair()
+    {
+        try (WithProperties properties = new WithProperties().set(AUTOREPAIR_ENABLE, true))
+        {
+            DatabaseDescriptor.getAutoRepairConfig().setAutoRepairSchedulingEnabled(true);
+            assertStartRefused("auto_repair.enabled: true");
+        }
+        finally
+        {
+            DatabaseDescriptor.getAutoRepairConfig().setAutoRepairSchedulingEnabled(false);
         }
     }
 

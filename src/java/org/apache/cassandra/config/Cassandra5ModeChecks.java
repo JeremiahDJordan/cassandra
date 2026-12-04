@@ -39,6 +39,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_CO
 import static org.apache.cassandra.config.CassandraRelevantProperties.SYSTEM_DISTRIBUTED_NTS_DC_OVERRIDE_PROPERTY;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SYSTEM_DISTRIBUTED_NTS_RF_OVERRIDE_PROPERTY;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
+import static org.apache.cassandra.schema.SchemaCompatibility.Target.APACHE_5_0;
 
 /**
  * Checks of a node in {@link StorageCompatibilityMode#CASSANDRA_5}, made before it writes anything: settings with
@@ -81,17 +82,17 @@ public final class Cassandra5ModeChecks
         if (!SSTABLE_COMPRESSION_SELECTOR_CLASS.getDefaultValue().equals(SSTABLE_COMPRESSION_SELECTOR_CLASS.getString()))
             refused.add(String.format("-D%s=%s", SSTABLE_COMPRESSION_SELECTOR_CLASS.getKey(), SSTABLE_COMPRESSION_SELECTOR_CLASS.getString()));
         if (conf.commitlog_compression != null)
-            refused.addAll(SchemaCompatibility.compressorIncompatibilities("commitlog_compression", conf.commitlog_compression));
+            refused.addAll(SchemaCompatibility.compressorIncompatibilities(APACHE_5_0, "commitlog_compression", conf.commitlog_compression));
         // unlike the commit log, hints don't treat a compressor without a class as no compression
         if (conf.hints_compression != null && (conf.hints_compression.class_name == null || conf.hints_compression.class_name.isEmpty()))
             refused.add("hints_compression: no compressor class");
         else if (conf.hints_compression != null)
-            refused.addAll(SchemaCompatibility.compressorIncompatibilities("hints_compression", conf.hints_compression));
+            refused.addAll(SchemaCompatibility.compressorIncompatibilities(APACHE_5_0, "hints_compression", conf.hints_compression));
         if (conf.default_compaction != null)
         {
             CompactionParams defaultCompaction = CompactionParams.create(CompactionParams.classFromName(conf.default_compaction.class_name),
                                                                          conf.default_compaction.parameters == null ? Collections.emptyMap() : conf.default_compaction.parameters);
-            refused.addAll(SchemaCompatibility.compactionIncompatibilities("default_compaction", defaultCompaction));
+            refused.addAll(SchemaCompatibility.compactionIncompatibilities(APACHE_5_0, "default_compaction", defaultCompaction));
         }
         if (SYSTEM_DISTRIBUTED_NTS_DC_OVERRIDE_PROPERTY.isPresent() || SYSTEM_DISTRIBUTED_NTS_RF_OVERRIDE_PROPERTY.isPresent())
             refused.add(String.format("-D%s and -D%s", SYSTEM_DISTRIBUTED_NTS_DC_OVERRIDE_PROPERTY.getKey(), SYSTEM_DISTRIBUTED_NTS_RF_OVERRIDE_PROPERTY.getKey()));

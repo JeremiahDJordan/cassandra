@@ -146,7 +146,11 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
                       "Cassandra node, or retry once these nodes advertise their mode.",
                       withoutModes, MessagingService.VERSION_50, StorageCompatibilityMode.CASSANDRA_5);
 
-        SchemaTransformation transformation = ApacheUpgradePath.checksSchemaChanges() ? compatibleWithApache() : this;
+        SchemaTransformation transformation = this;
+        if (ApacheUpgradePath.checksSchemaChanges())
+            transformation = compatibleWith(SchemaCompatibility.Target.APACHE_5_0, "while the Apache upgrade path is active");
+        else if (ApacheUpgradePath.mayHaveDseModeNodes())
+            transformation = compatibleWith(ApacheUpgradePath.dseSchemaTarget(), "in " + ApacheUpgradePath.dsePathDescription());
         SchemaTransformationResult result = Schema.instance.transform(transformation, locally);
 
         clientWarnings(result.diff).forEach(ClientWarn.instance::warn);
@@ -169,17 +173,17 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
     }
 
     /**
-     * This statement's transformation, refused when its result has elements Apache Cassandra 5.0 doesn't read or
-     * accept.
+     * This statement's transformation, refused when its result has elements {@code target} doesn't read or accept.
+     *
+     * @param when when the refusal applies, such as "while the Apache upgrade path is active"
      */
-    private SchemaTransformation compatibleWithApache()
+    private SchemaTransformation compatibleWith(SchemaCompatibility.Target target, String when)
     {
         return schema -> {
             Keyspaces after = apply(schema);
-            List<String> incompatibilities = SchemaCompatibility.incompatibilities(schema, after);
+            List<String> incompatibilities = SchemaCompatibility.incompatibilities(target, schema, after);
             if (!incompatibilities.isEmpty())
-                throw ire("Refused while the Apache upgrade path is active, as Apache Cassandra 5.0 doesn't support: %s",
-                          String.join("; ", incompatibilities));
+                throw ire("Refused %s, as %s doesn't support: %s", when, target, String.join("; ", incompatibilities));
             return after;
         };
     }

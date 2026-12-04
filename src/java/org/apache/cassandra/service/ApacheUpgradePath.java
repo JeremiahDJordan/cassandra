@@ -40,6 +40,7 @@ import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaCompatibility;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -215,11 +216,23 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
      * agrees with it as DSE 6.8 and 6.9 do: it computes its schema version over the schema tables and columns they
      * hash, digests frozen UDT values (see {@link org.apache.cassandra.db.marshal.UserType#padWithNullFields}) as
      * they do, and its memtable reads keep the cells of a not queried complex column that are older than their row's
-     * liveness info, as sstable reads do. It also writes no column masks, which DSE's schema tables don't have.
+     * liveness info, as sstable reads do. It also writes no column masks, which DSE's schema tables don't have, and
+     * checks schema changes against the DSE release that nodes in that mode can go back to (see
+     * {@link #dseSchemaTarget()}).
      */
     public static boolean mayHaveDseModeNodes()
     {
         return mode().isDse() || (isOnDsePath() && instance.dseOrUnknownPeer);
+    }
+
+    /**
+     * The DSE release schema changes are checked against while {@link #mayHaveDseModeNodes()}: that of this node's
+     * DSE mode, or of the one it ran in before UPGRADING.
+     */
+    public static SchemaCompatibility.Target dseSchemaTarget()
+    {
+        StorageCompatibilityMode mode = mode();
+        return SchemaCompatibility.Target.dse(mode.isDse() ? mode : instance.lastCompatibilityMode);
     }
 
     /**
