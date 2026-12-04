@@ -26,6 +26,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -327,6 +328,46 @@ public class CC4NodesFileReaderTest extends CQLTester
         assertThat(CC4NodesFileReader.hasCC4NodesDirectory()).isFalse();
         assertThat(Files.isDirectory(tempDir.resolve("nodes.migrated"))).isTrue();
         assertThat(Files.exists(tempDir.resolve("nodes.migrated").resolve("local"))).isTrue();
+    }
+
+    @Test
+    public void testAddressKeys() throws Exception
+    {
+        // IPv6, and the native address without its port key
+        Map<String, Object> local = new LinkedHashMap<>();
+        local.put("native_transport_address", InetAddress.getByName("2001:db8::1").getAddress());
+        local.put("broadcast_address", InetAddress.getByName("2001:db8::2").getAddress());
+        local.put("storage_port", 7000);
+        writeMsgpack(nodesDir.resolve("local"), local);
+        LocalInfo info = CC4NodesFileReader.tryReadLocalInfo();
+        assertThat(info.getNativeTransportAddressAndPort()).isEqualTo(InetAddressAndPort.getByNameOverrideDefaults("2001:db8::1", DatabaseDescriptor.getNativeTransportPort()));
+        assertThat(info.getBroadcastAddressAndPort()).isEqualTo(InetAddressAndPort.getByNameOverrideDefaults("2001:db8::2", 7000));
+
+        // rpc_address only when there is no native_transport_address
+        local.clear();
+        local.put("rpc_address", new byte[]{ 10, 0, 0, 3 });
+        local.put("native_transport_port", 9142);
+        writeMsgpack(nodesDir.resolve("local"), local);
+        assertThat(CC4NodesFileReader.tryReadLocalInfo().getNativeTransportAddressAndPort()).isEqualTo(InetAddressAndPort.getByNameOverrideDefaults("10.0.0.3", 9142));
+        local.put("native_transport_address", new byte[]{ 10, 0, 0, 4 });
+        writeMsgpack(nodesDir.resolve("local"), local);
+        assertThat(CC4NodesFileReader.tryReadLocalInfo().getNativeTransportAddressAndPort()).isEqualTo(InetAddressAndPort.getByNameOverrideDefaults("10.0.0.4", 9142));
+
+        // a DSE peer entry takes its storage_port, or the configured one without it
+        assertThat(DatabaseDescriptor.getStoragePort()).isNotEqualTo(7000);
+        Map<String, Object> peer = new LinkedHashMap<>();
+        peer.put("peer", new byte[]{ 10, 0, 0, 5 });
+        peer.put("preferred_ip", new byte[]{ 10, 1, 0, 5 });
+        peer.put("native_transport_address", new byte[]{ 10, 0, 0, 5 });
+        writeMsgpack(nodesDir.resolve("peers"), Collections.singletonList(peer));
+        PeerInfo read = CC4NodesFileReader.tryReadPeers().findFirst().get();
+        assertThat(read.getPeerAddressAndPort()).isEqualTo(InetAddressAndPort.getByNameOverrideDefaults("10.0.0.5", DatabaseDescriptor.getStoragePort()));
+        assertThat(read.getPreferredAddressAndPort()).isEqualTo(InetAddressAndPort.getByNameOverrideDefaults("10.1.0.5", DatabaseDescriptor.getStoragePort()));
+        peer.put("storage_port", 7000);
+        writeMsgpack(nodesDir.resolve("peers"), Collections.singletonList(peer));
+        read = CC4NodesFileReader.tryReadPeers().findFirst().get();
+        assertThat(read.getPeerAddressAndPort()).isEqualTo(InetAddressAndPort.getByNameOverrideDefaults("10.0.0.5", 7000));
+        assertThat(read.getPreferredAddressAndPort()).isEqualTo(InetAddressAndPort.getByNameOverrideDefaults("10.1.0.5", 7000));
     }
 
     // ---- Helpers to write CC4-format msgpack data ----
