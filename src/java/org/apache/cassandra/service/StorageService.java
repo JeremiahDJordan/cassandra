@@ -3006,7 +3006,11 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     {
         try
         {
-            MessagingService.instance().versions.set(endpoint, Integer.parseInt(value.value));
+            int version = Integer.parseInt(value.value);
+            // a DSE 6 node gossips its own version: it speaks the 3.0.14 dialect to us
+            if (version >= MessagingService.MIN_DSE_VERSION && DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+                version = MessagingService.VERSION_3014;
+            MessagingService.instance().setVersion(endpoint, version);
         }
         catch (NumberFormatException e)
         {

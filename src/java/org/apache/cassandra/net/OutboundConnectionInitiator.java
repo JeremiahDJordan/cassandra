@@ -53,6 +53,7 @@ import io.netty.handler.ssl.SslClosedEngineException;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslHandler;
 import io.netty.util.concurrent.ScheduledFuture;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.OutboundConnectionInitiator.Result.MessagingSuccess;
 import org.apache.cassandra.net.OutboundConnectionInitiator.Result.StreamingSuccess;
@@ -69,6 +70,8 @@ import static org.apache.cassandra.net.InternodeConnectionUtils.DISCARD_HANDLER_
 import static org.apache.cassandra.net.InternodeConnectionUtils.SSL_FACTORY_CONTEXT_DESCRIPTION;
 import static org.apache.cassandra.net.InternodeConnectionUtils.SSL_HANDLER_NAME;
 import static org.apache.cassandra.net.InternodeConnectionUtils.certificates;
+import static org.apache.cassandra.net.MessagingService.VERSION_3014;
+import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.HandshakeProtocol.*;
 import static org.apache.cassandra.net.ConnectionType.STREAMING;
 import static org.apache.cassandra.net.OutboundConnectionInitiator.Result.incompatible;
@@ -387,13 +390,20 @@ public class OutboundConnectionInitiator<SuccessType extends OutboundConnectionI
                         }
                     }
                 }
+                else if (requestMessagingVersion >= VERSION_40)
+                {
+                    // a DSE 6 node answered our 4.0 first message with its own version: it speaks the 3.0.14 dialect to us
+                    result = type.isMessaging() && DatabaseDescriptor.getStorageCompatibilityMode().isDse()
+                             ? retry(VERSION_3014)
+                             : incompatible(-1, peerMessagingVersion);
+                }
                 else
                 {
                     assert type.isMessaging();
 
-                    // pre40 handshake responses only (can be a post40 node)
-                    if (peerMessagingVersion == requestMessagingVersion
-                        || peerMessagingVersion > settings.acceptVersions.max) // this clause is for impersonating 3.0 node in testing only
+                    // pre40 handshake responses only (can be a post40 node); DSE 6.8 answers its own version
+                    if (peerMessagingVersion == MessagingService.pre40HandshakeVersion(requestMessagingVersion)
+                        || peerMessagingVersion > settings.acceptVersions.max)
                     {
                         switch (settings.framing)
                         {
@@ -415,7 +425,7 @@ public class OutboundConnectionInitiator<SuccessType extends OutboundConnectionI
 
                     if (result.isSuccess())
                     {
-                        ConfirmOutboundPre40 message = new ConfirmOutboundPre40(settings.acceptVersions.max, settings.from);
+                        ConfirmOutboundPre40 message = new ConfirmOutboundPre40(requestMessagingVersion, settings.from);
                         AsyncChannelPromise.writeAndFlush(ctx, message.encode());
                     }
                 }

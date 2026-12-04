@@ -132,7 +132,8 @@ public class HandshakeTest
 
             ByteBuf response = channel.readOutbound();
             assertEquals(4, response.readableBytes());
-            assertEquals(settings.acceptMessaging.max, response.readInt());
+            // 12, at which DSE 6 also carries repair (see MessagingService#pre40HandshakeVersion)
+            assertEquals(MessagingService.VERSION_40, response.readInt());
             response.release();
             assertTrue(channel.isOpen());
         }
