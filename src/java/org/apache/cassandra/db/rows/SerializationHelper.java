@@ -19,7 +19,9 @@
 package org.apache.cassandra.db.rows;
 
 import org.apache.cassandra.db.SerializationHeader;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.SearchIterator;
 import org.apache.cassandra.utils.btree.BTreeSearchIterator;
 
@@ -32,6 +34,18 @@ public class SerializationHelper
     public SerializationHelper(SerializationHeader header)
     {
         this.header = header;
+    }
+
+    /**
+     * Whether rows of {@code metadata} can serialize differently at the messaging versions {@code version} and
+     * {@code otherVersion}: only in the form of a LIVE deletion, which only rows with two complex columns of the same
+     * kind write (see {@link SerializationHeader#writeDeletionTime}).
+     */
+    public static boolean serializesDifferently(TableMetadata metadata, int version, int otherVersion)
+    {
+        return (metadata.regularColumns().complexColumnCount() > 1 || metadata.staticColumns().complexColumnCount() > 1)
+               && MessagingService.Version.supportsExtendedDeletionTime(version)
+                  != MessagingService.Version.supportsExtendedDeletionTime(otherVersion);
     }
 
     private BTreeSearchIterator<ColumnMetadata, ColumnMetadata> statics()
