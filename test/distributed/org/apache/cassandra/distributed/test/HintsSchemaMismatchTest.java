@@ -31,6 +31,7 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.net.Verb.MUTATION_REQ;
 import static org.apache.cassandra.net.Verb.SCHEMA_PULL_REQ;
+import static org.apache.cassandra.net.Verb.SCHEMA_PULL_RSP;
 import static org.apache.cassandra.net.Verb.SCHEMA_PUSH_REQ;
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
@@ -47,9 +48,11 @@ public class HintsSchemaMismatchTest extends TestBaseImpl
         {
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int PRIMARY KEY, v int)"));
 
-            IMessageFilters.Filter noSchema = cluster.filters().verbs(SCHEMA_PUSH_REQ.id, SCHEMA_PULL_REQ.id).drop();
+            IMessageFilters.Filter noSchema = cluster.filters()
+                                                     .verbs(SCHEMA_PUSH_REQ.id, SCHEMA_PULL_REQ.id, SCHEMA_PULL_RSP.id)
+                                                     .drop();
             cluster.coordinator(1).execute(withKeyspace("CREATE TABLE %s.other (pk int PRIMARY KEY)"), ConsistencyLevel.ONE);
-            IMessageFilters.Filter noWrites = cluster.filters().verbs(MUTATION_REQ.id).from(1).to(2).drop();
+            IMessageFilters.Filter noWrites = cluster.filters().outbound().verbs(MUTATION_REQ.id).from(1).to(2).drop();
             cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (pk, v) VALUES (1, 1)"), ConsistencyLevel.ONE);
             noWrites.off();
 
