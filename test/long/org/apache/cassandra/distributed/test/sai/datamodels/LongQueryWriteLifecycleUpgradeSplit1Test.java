@@ -16,15 +16,15 @@
 
 package org.apache.cassandra.distributed.test.sai.datamodels;
 
-import org.junit.Test;
+import java.util.List;
 
-import org.apache.cassandra.index.sai.cql.datamodels.IndexQuerySupport;
+import org.junit.runners.Parameterized;
 
-public class LongQueryRowDeletionsTest extends LongMultiNodeQueryTester
+public class LongQueryWriteLifecycleUpgradeSplit1Test extends LongQueryWriteLifecycleUpgradeTester
 {
-    @Test
-    public void testRowDeletions() throws Throwable
+    @Parameterized.Parameters(name = "{0}")
+    public static List<Object[]> params() throws Throwable
     {
-        IndexQuerySupport.rowDeletions(executor, dataModel.get(), sets);
+        return params(1, 4);
     }
 }
