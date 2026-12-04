@@ -224,16 +224,25 @@ public class SerializationHeader
         out.writeUnsignedVInt32(ttl - stats.minTTL);
     }
 
-    public void writeDeletionTime(DeletionTime dt, DataOutputPlus out) throws IOException
+    /**
+     * @param hasUIntDeletionTime whether the reader has unsigned int local deletion times; readers with signed int ones
+     *                            take a deletion as LIVE only if its local deletion time is {@code Integer.MAX_VALUE}
+     */
+    public void writeDeletionTime(DeletionTime dt, boolean hasUIntDeletionTime, DataOutputPlus out) throws IOException
     {
         writeTimestamp(dt.markedForDeleteAt(), out);
+        writeLocalDeletionTime(localDeletionTimeToWrite(dt, hasUIntDeletionTime), out);
+    }
+
+    private long localDeletionTimeToWrite(DeletionTime dt, boolean hasUIntDeletionTime)
+    {
+        if (!dt.isLive())
+            return dt.localDeletionTime();
         // LIVE DeletionTime has localDeletionTime=Long.MAX_VALUE which overflows the 32-bit delta encoding
-        // (Long.MAX_VALUE - minLocalDeletionTime doesn't fit in an int). Write a zero delta instead;
-        // the read side recognizes LIVE by markedForDeleteAt == Long.MIN_VALUE.
-        if (dt.isLive())
-            writeLocalDeletionTime(stats.minLocalDeletionTime, out);
-        else
-            writeLocalDeletionTime(dt.localDeletionTime(), out);
+        // (Long.MAX_VALUE - minLocalDeletionTime doesn't fit in an int). Readers with unsigned int deletion times
+        // recognize LIVE by markedForDeleteAt == Long.MIN_VALUE, so they get a zero delta; readers with signed int
+        // ones need Integer.MAX_VALUE.
+        return hasUIntDeletionTime ? stats.minLocalDeletionTime : Integer.MAX_VALUE;
     }
 
     public long readTimestamp(DataInputPlus in) throws IOException
@@ -278,10 +287,10 @@ public class SerializationHeader
         return TypeSizes.sizeofUnsignedVInt(ttl - stats.minTTL);
     }
 
-    public long deletionTimeSerializedSize(DeletionTime dt)
+    public long deletionTimeSerializedSize(DeletionTime dt, boolean hasUIntDeletionTime)
     {
         return timestampSerializedSize(dt.markedForDeleteAt())
-               + localDeletionTimeSerializedSize(dt.isLive() ? stats.minLocalDeletionTime : dt.localDeletionTime());
+               + localDeletionTimeSerializedSize(localDeletionTimeToWrite(dt, hasUIntDeletionTime));
     }
 
     public void skipTimestamp(DataInputPlus in) throws IOException

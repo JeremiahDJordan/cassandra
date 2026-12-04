@@ -369,9 +369,8 @@ public abstract class ReadResponse
                 size += ByteBufferUtil.serializedSizeWithVIntLength(response.repairedDataDigest());
                 size += 1;
 
-                // In theory, we should deserialize/re-serialize if the version asked is different from the current
-                // version as the content could have a different serialization format. So far though, we haven't made
-                // change to partition iterators serialization since 3.0 so we skip this.
+                // Sent as serialized at the current version: the only difference at older versions is the form of a
+                // LIVE complex deletion, which their row builders drop either way.
                 ByteBuffer data = ((DataResponse)response).data;
                 size += ByteBufferUtil.serializedSizeWithVIntLength(data);
             }
