@@ -257,9 +257,17 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
             return Collections.unmodifiableList(versions);
         }
 
+        // indexed by value, as values() copies the array
+        private static final Version[] byValue = new Version[256];
+        static
+        {
+            for (Version version : values())
+                byValue[version.value] = version;
+        }
+
         public static boolean supportsExtendedDeletionTime(int value)
         {
-            return  Version.values()[versionOrdinalMap.get(value)].supportsExtendedDeletionTime;
+            return byValue[value].supportsExtendedDeletionTime;
         }
     }
     // Maintance Note:

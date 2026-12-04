@@ -216,8 +216,8 @@ public class BigMeWriterTest extends CQLTester
     /**
      * A row whose list is appended to and whose other list is assigned has a complex deletion for the second only: the
      * first's is LIVE, and the flush writes it in {@code Data.db} as Cassandra 3.x writes it, the delta from the
-     * header's minimum local deletion time that a 32-bit reader adds to it to get {@code Integer.MAX_VALUE}, where the
-     * same rows written at nb carry the zero delta of this software; this software reads both back as LIVE.
+     * header's minimum local deletion time that a 32-bit reader adds to it to get {@code Integer.MAX_VALUE}, as do the
+     * same rows written at nb, whose deletion times are 32-bit too; this software reads both back as LIVE.
      */
     @Test
     public void aLiveComplexDeletionIsWrittenForA32BitReader() throws Throwable
@@ -246,18 +246,13 @@ public class BigMeWriterTest extends CQLTester
             rewrite(cfs, me, nbDescriptor, 1);
             byte[] meData = Files.readAllBytes(me.descriptor.fileFor(Components.DATA).toPath());
             byte[] nbData = Files.readAllBytes(nbDescriptor.fileFor(Components.DATA).toPath());
-            // the LIVE deletion time of l2: at me, the timestamp delta of LIVE followed by the local deletion time
-            // delta that a 32-bit reader adds to the minimum to get Integer.MAX_VALUE; at nb, followed by 0
+            // the LIVE deletion time of l2: the timestamp delta of LIVE followed by the local deletion time delta that
+            // a 32-bit reader adds to the minimum to get Integer.MAX_VALUE
             long minimum = me.header.stats().minLocalDeletionTime;
             long minTimestamp = me.header.stats().minTimestamp;
             byte[] live32 = vints(Long.MIN_VALUE - minTimestamp, Integer.MAX_VALUE - minimum);
-            byte[] liveZero = vints(Long.MIN_VALUE - minTimestamp, 0);
             assertThat(indexOf(meData, live32)).isNotNegative();
-            assertThat(indexOf(nbData, live32)).isNegative();
-            assertThat(indexOf(nbData, liveZero)).isNotNegative();
-            // the row is longer by the bytes of the delta, and its size, written before it, by one byte at most
-            int longer = live32.length - liveZero.length;
-            assertThat(meData.length).isBetween(nbData.length + longer, nbData.length + longer + 1);
+            assertThat(indexOf(nbData, live32)).isNotNegative();
             SSTableReader nb = SSTableReader.open(cfs, nbDescriptor, cfs.metadata);
             try
             {
