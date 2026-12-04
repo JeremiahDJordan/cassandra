@@ -28,6 +28,8 @@ import org.apache.cassandra.service.paxos.Paxos;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.IMMUTABLE_SAI_COMPONENTS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_CURRENT_VERSION;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VERSION_SELECTOR_CLASS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_CHECKSUM_TYPE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_COMPRESSION_SELECTOR_CLASS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -58,6 +60,8 @@ public class DseModeChecksTest
                       c -> c.paxos_variant = Config.PaxosVariant.v1_without_linearizable_reads_or_rejected_writes);
 
         assertRefused("-Dcassandra.sai.immutable_components=true", new WithProperties().set(IMMUTABLE_SAI_COMPONENTS, true));
+        assertRefused("-Dcassandra.sai.latest.version=ec", new WithProperties().set(SAI_CURRENT_VERSION, "ec"));
+        assertRefused("-Dcassandra.sai.version.selector.class=com.example.Selector", new WithProperties().set(SAI_VERSION_SELECTOR_CLASS, "com.example.Selector"));
         assertRefused("-Dcassandra.sstable.checksums.type=XXHASH64", new WithProperties().set(SSTABLE_CHECKSUM_TYPE, "XXHASH64"));
         assertRefused("-Dcassandra.sstable.compression.selector.class=com.example.Selector", new WithProperties().set(SSTABLE_COMPRESSION_SELECTOR_CLASS, "com.example.Selector"));
     }
