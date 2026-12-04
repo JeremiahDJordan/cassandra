@@ -142,6 +142,32 @@ public class TriePartitionUpdateConversionTest extends CQLTester
         assertEquals(1, direct.rowCountIncludingStatic);
     }
 
+    @Test
+    public void testKeysAroundRecursivePutLength()
+    {
+        createTable("CREATE TABLE %s (k int, c text, v int, m map<text, text>, PRIMARY KEY (k, c))");
+        TableMetadata metadata = currentTableMetadata();
+        DecoratedKey key = metadata.partitioner.decorateKey(Int32Type.instance.decompose(0));
+        // Row and cell paths whose encodings end below, at and above the longest key put recursively, including
+        // escaped zeros, whose encoding is longer than the value.
+        for (int clusteringLength = 100; clusteringLength <= 130; ++clusteringLength)
+        {
+            for (int pathLength = 0; pathLength <= 30; ++pathLength)
+            {
+                Row.Builder builder = TriePartitionUpdateStage2.FACTORY.rowBuilder(metadata.regularColumns(), false);
+                builder.newRow(Clustering.make(UTF8Type.instance.decompose("c".repeat(clusteringLength))));
+                builder.addCell(BufferCell.live(column(metadata, "v"), 100, Int32Type.instance.decompose(1)));
+                for (String path : Arrays.asList("p".repeat(pathLength), "q" + "\0".repeat(pathLength)))
+                    builder.addCell(BufferCell.live(column(metadata, "m"), 100, UTF8Type.instance.decompose("v"), CellPath.create(UTF8Type.instance.decompose(path))));
+                Row row = builder.build();
+
+                TriePartitionUpdate viaRowTrie = TriePartitionUpdate.singleRowUpdate(metadata, key, TrieBackedRow.from(metadata, row));
+                TriePartitionUpdate direct = TriePartitionUpdate.singleRowUpdate(metadata, key, row);
+                assertEquals(dump(viaRowTrie), dump(direct));
+            }
+        }
+    }
+
     private void testRandomUpdates(IntFunction<Clustering<?>> clusterings)
     {
         TableMetadata metadata = currentTableMetadata();
