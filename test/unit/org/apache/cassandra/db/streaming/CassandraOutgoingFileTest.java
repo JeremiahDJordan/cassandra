@@ -29,6 +29,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
@@ -46,6 +47,7 @@ import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -152,6 +154,31 @@ public class CassandraOutgoingFileTest
                 cof.releaseStreamRebuildStatus();
                 cof.getRef().release();
             }
+        }
+    }
+
+    /**
+     * In storage_compatibility_mode DSE_6_8 an sstable of a version DSE doesn't read is streamed by partitions.
+     */
+    @Test
+    public void testEntireNewerThanDseReads()
+    {
+        Assume.assumeTrue("the sstable is newer than bti bb", sstable.descriptor.version.version.compareTo("bb") > 0);
+        List<Range<Token>> requestedRanges = Arrays.asList(new Range<>(store.getPartitioner().getMinimumToken(), sstable.getLast().getToken()));
+        CassandraOutgoingFile cof = new CassandraOutgoingFile(StreamOperation.BOOTSTRAP, sstable.ref(), sstable.getPositionsForRanges(requestedRanges),
+                                                              requestedRanges, sstable.estimatedKeys(), CassandraOutgoingFile.BtiDaReceiver.ENTIRE);
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            assertTrue(cof.computeShouldStreamEntireSSTables());
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+            assertFalse(cof.computeShouldStreamEntireSSTables());
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            cof.releaseStreamRebuildStatus();
+            cof.getRef().release();
         }
     }
 

@@ -557,6 +557,8 @@ public class DatabaseDescriptor
 
         if (daemonInitialized && storageCompatibilityMode == StorageCompatibilityMode.CASSANDRA_5)
             Cassandra5ModeChecks.validateConfiguration(conf);
+        if (daemonInitialized && storageCompatibilityMode.isDse())
+            DseModeChecks.validateConfiguration(conf);
     }
 
     private static void applySimpleConfig()
@@ -1720,6 +1722,8 @@ public class DatabaseDescriptor
             throw new ConfigurationException(String.format("Selected sstable format '%s' is not available.", selectedFormatName));
 
         getStorageCompatibilityMode().validateSstableFormat(selectedFormat);
+        // clients run in NONE, but one whose configuration sets a DSE mode writes for it
+        getStorageCompatibilityModeForWrites().validateSstableFormat(selectedFormat);
 
         return selectedFormat;
     }
@@ -5342,7 +5346,8 @@ public class DatabaseDescriptor
 
     public static boolean isUUIDSSTableIdentifiersEnabled()
     {
-        return conf.uuid_sstable_identifiers_enabled;
+        // DSE reads only numeric sstable generations
+        return conf.uuid_sstable_identifiers_enabled && !getStorageCompatibilityModeForWrites().isDse();
     }
 
     public static DurationSpec.LongNanosecondsBound getRepairStateExpires()
@@ -5559,14 +5564,16 @@ public class DatabaseDescriptor
      * @return the storage compatibility mode that decides the sstable versions written by default and their expiration
      * limit. Clients run in {@link StorageCompatibilityMode#NONE}, as in Apache Cassandra, unless their configuration
      * sets {@link StorageCompatibilityMode#HCD_1} or no mode, which a node runs in by default: then they write for
-     * HCD_1. A client whose configuration sets {@link StorageCompatibilityMode#CASSANDRA_5} writes for it.
+     * HCD_1. A client whose configuration sets {@link StorageCompatibilityMode#CASSANDRA_5},
+     * {@link StorageCompatibilityMode#DSE_6_8} or {@link StorageCompatibilityMode#DSE_6_9} writes for it.
      */
     public static StorageCompatibilityMode getStorageCompatibilityModeForWrites()
     {
         if (!isClientInitialized())
             return storageCompatibilityMode;
-        if (configuredStorageCompatibilityMode == StorageCompatibilityMode.CASSANDRA_5)
-            return StorageCompatibilityMode.CASSANDRA_5;
+        if (configuredStorageCompatibilityMode == StorageCompatibilityMode.CASSANDRA_5
+            || configuredStorageCompatibilityMode != null && configuredStorageCompatibilityMode.isDse())
+            return configuredStorageCompatibilityMode;
         return configuredStorageCompatibilityMode == null || configuredStorageCompatibilityMode == StorageCompatibilityMode.HCD_1
                ? StorageCompatibilityMode.HCD_1
                : StorageCompatibilityMode.NONE;

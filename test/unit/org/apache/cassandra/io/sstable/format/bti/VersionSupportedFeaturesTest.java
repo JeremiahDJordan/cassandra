@@ -99,7 +99,7 @@ public class VersionSupportedFeaturesTest extends AbstractTestVersionSupportedFe
     {
         String expected = CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent()
                           ? CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getString()
-                          : DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1 ? "cc" : "da";
+                          : expectedVersion(DatabaseDescriptor.getStorageCompatibilityMode());
         assertThat(BtiFormat.getInstance().getLatestVersion().version).isEqualTo(expected);
     }
 
@@ -114,18 +114,27 @@ public class VersionSupportedFeaturesTest extends AbstractTestVersionSupportedFe
             {
                 DatabaseDescriptor.setStorageCompatibilityMode(compatibilityMode);
                 BtiFormat format = new BtiFormat(null);
-                // HCD_1 writes the version its releases read, the other modes that of Apache Cassandra
-                String expected = compatibilityMode == StorageCompatibilityMode.HCD_1 ? "cc" : "da";
+                String expected = expectedVersion(compatibilityMode);
                 assertThat(format.getLatestVersion().version).describedAs(compatibilityMode.toString()).isEqualTo(expected);
                 assertThat(format.getVersion(expected).isLatestVersion()).describedAs(compatibilityMode.toString()).isTrue();
                 assertThat(format.getVersion("da").isCompatible()).describedAs(compatibilityMode.toString()).isTrue();
-                assertThat(format.getVersion("da").isNewerThanStorageCompatibilityMode()).describedAs(compatibilityMode.toString()).isEqualTo(expected.equals("cc"));
+                assertThat(format.getVersion("da").isNewerThanStorageCompatibilityMode()).describedAs(compatibilityMode.toString()).isEqualTo(!expected.equals("da"));
+                assertThat(format.getVersion("cc").isNewerThanStorageCompatibilityMode()).describedAs(compatibilityMode.toString()).isEqualTo(expected.equals("bb"));
+                assertThat(format.getVersion("bb").isNewerThanStorageCompatibilityMode()).describedAs(compatibilityMode.toString()).isFalse();
             }
         }
         finally
         {
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
         }
+    }
+
+    // HCD_1 and the DSE modes write the version their releases read, the other modes that of Apache Cassandra
+    private static String expectedVersion(StorageCompatibilityMode mode)
+    {
+        if (mode == StorageCompatibilityMode.HCD_1)
+            return "cc";
+        return mode.isDse() ? "bb" : "da";
     }
 
     @Test
@@ -142,6 +151,14 @@ public class VersionSupportedFeaturesTest extends AbstractTestVersionSupportedFe
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
             properties.set(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION, "cc");
             assertThat(new BtiFormat(null).getLatestVersion().version).isEqualTo("cc");
+            // the node, tools and clients write bb in the DSE modes
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+            assertThatThrownBy(() -> new BtiFormat(null)).isInstanceOf(ConfigurationException.class)
+                                                         .hasMessage("-Dcassandra.trie_index_format_version=cc isn't allowed in storage_compatibility_mode DSE_6_8, " +
+                                                                     "which writes bti bb, the version DSE reads");
+            properties.set(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION, "bb");
+            assertThat(new BtiFormat(null).getLatestVersion().version).isEqualTo("bb");
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
 
             for (String version : new String[]{ "ea", "db", "cd", "ab", "a", "b", "d", "aaa", "zzz", "" })
             {
