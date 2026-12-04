@@ -42,11 +42,13 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Tables;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.reads.NeverSpeculativeRetryPolicy;
+import org.apache.cassandra.utils.FBUtilities;
 import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
@@ -62,6 +64,8 @@ import static org.apache.cassandra.locator.ReplicaUtils.R1;
 import static org.apache.cassandra.locator.ReplicaUtils.assertEquals;
 import static org.apache.cassandra.locator.ReplicaUtils.tk;
 import static org.apache.cassandra.locator.ReplicaUtils.trans;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertTrue;
 
 @RunWith(BMUnitRunner.class)
@@ -79,7 +83,7 @@ public class ReplicaPlansTest
     @BeforeClass
     public static void setupClass()
     {
-        DatabaseDescriptor.daemonInitialization();
+        SchemaLoader.prepareServer();
     }
 
     @Before
@@ -267,5 +271,25 @@ public class ReplicaPlansTest
             EndpointsForToken expectContacts = EndpointsForToken.of(token, full(EP1), full(EP2), full(EP4), full(EP5));
             assertEquals(expectContacts, plan.contacts());
         }
+    }
+
+    @Test
+    public void testBatchlogWriteAtAnyWithoutOtherLiveNodes()
+    {
+        InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
+        TokenMetadata tokenMetadata = StorageService.instance.getTokenMetadata();
+        tokenMetadata.clearUnsafe();
+        tokenMetadata.updateNormalToken(tk(1), local);
+        // EP2 and EP3 are not alive
+        tokenMetadata.updateNormalToken(tk(2), EP2);
+        tokenMetadata.updateNormalToken(tk(3), EP3);
+
+        ReplicaPlan.ForWrite plan = ReplicaPlans.forBatchlogWrite(true, false, KEYSPACE1);
+        assertThat(plan.consistencyLevel()).isEqualTo(ConsistencyLevel.ONE);
+        assertThat(plan.contacts().endpoints()).containsExactly(local);
+
+        assertThatThrownBy(() -> ReplicaPlans.forBatchlogWrite(false, false, KEYSPACE1))
+            .isInstanceOf(UnavailableException.class)
+            .hasMessageContaining("Cannot achieve consistency level TWO");
     }
 }
