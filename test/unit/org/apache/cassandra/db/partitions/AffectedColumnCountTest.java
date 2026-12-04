@@ -37,6 +37,7 @@ import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -362,6 +363,32 @@ public class AffectedColumnCountTest
         // Should count: 1 + 2 = 3 cells
         assertEquals(3, update.affectedColumnCount());
         assertEquals(2, update.affectedRowCount());
+    }
+
+    @Test
+    public void testAffectedColumnCountWithRowAddedTwice()
+    {
+        PartitionUpdate.Builder updateBuilder = partitionUpdateFactory.builder(metadata, partitionKey, metadata.regularAndStaticColumns(), 16);
+
+        Row.Builder builder1 = partitionUpdateFactory.rowBuilder(metadata.regularColumns(), false);
+        builder1.newRow(Clustering.make(ByteBufferUtil.bytes(1)));
+        builder1.addCell(BufferCell.live(r1, 1000, ByteBufferUtil.bytes(100)));
+        updateBuilder.add(builder1.build());
+
+        Row.Builder builder2 = partitionUpdateFactory.rowBuilder(metadata.regularColumns(), false);
+        builder2.newRow(Clustering.make(ByteBufferUtil.bytes(1)));
+        builder2.addCell(BufferCell.live(r1, 1001, ByteBufferUtil.bytes(101)));
+        builder2.addCell(BufferCell.live(r2, 1001, ByteBufferUtil.bytes(200)));
+        updateBuilder.add(builder2.build());
+
+        PartitionUpdate update = updateBuilder.build();
+
+        // r1 and r2 of the merged row
+        assertEquals(2, update.affectedColumnCount());
+        try (UnfilteredRowIterator iterator = update.unfilteredIterator())
+        {
+            assertEquals(2, partitionUpdateFactory.fromIterator(iterator).affectedColumnCount());
+        }
     }
 
     @Test
