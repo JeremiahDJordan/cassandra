@@ -63,6 +63,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.metrics.DefaultNameFactory;
 import org.apache.cassandra.net.StartupClusterConnectivityChecker;
+import org.apache.cassandra.nodes.DseTruncationRecords;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaCompatibility;
@@ -374,6 +375,8 @@ public class CassandraDaemon
         RollbackEligibility.warnInCassandra5Mode();
 
         Nodes.getInstance().reload();
+        // a truncation record saved without reaching DSE's file
+        DseTruncationRecords.mirror();
 
         // Re-populate token metadata after commit log recover (new peers might be loaded onto system keyspace #10293)
         StorageService.instance.populateTokenMetadata();
