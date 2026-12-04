@@ -79,7 +79,9 @@ public class EncryptedSegment extends FileDirectSegment
         }
         catch (IOException e)
         {
-            throw new FSWriteError(e, logFile);
+            FSWriteError error = new FSWriteError(e, logFile);
+            abortCreation(error);
+            throw error;
         }
         logger.debug("created a new encrypted commit log segment: {}", logFile);
     }
