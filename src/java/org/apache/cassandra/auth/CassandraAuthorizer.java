@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -44,6 +45,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Attributes;
 import org.apache.cassandra.cql3.BatchQueryOptions;
@@ -58,16 +60,20 @@ import org.apache.cassandra.cql3.statements.BatchStatement;
 import org.apache.cassandra.cql3.statements.ModificationStatement;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
+import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -97,6 +103,8 @@ public class CassandraAuthorizer implements IAuthorizer
     private static final Set<String> loggedDseNames = ConcurrentHashMap.newKeySet();
 
     private SelectStatement authorizeRoleStatement;
+    // whether this node filled resource_role_permissons_index with the grants of a system_auth from DSE
+    private volatile boolean dseResourceIndexFilled;
 
     public CassandraAuthorizer()
     {
@@ -214,11 +222,17 @@ public class CassandraAuthorizer implements IAuthorizer
         Set<RoleResource> affectedRoles = new HashSet<>();
         try
         {
-            UntypedResultSet rows = process(String.format("SELECT role FROM %s.%s WHERE resource = '%s'",
-                                                          SchemaConstants.AUTH_KEYSPACE_NAME,
-                                                          AuthKeyspace.RESOURCE_ROLE_INDEX,
-                                                          escape(droppedResource.getName())),
-                                            authReadConsistencyLevel());
+            // the index has none of the grants DSE made until this node filled it
+            String query = hasDseRows() && !dseResourceIndexFilled
+                           ? String.format("SELECT role FROM %s.%s WHERE resource = '%s' ALLOW FILTERING",
+                                           SchemaConstants.AUTH_KEYSPACE_NAME,
+                                           AuthKeyspace.ROLE_PERMISSIONS,
+                                           escape(droppedResource.getName()))
+                           : String.format("SELECT role FROM %s.%s WHERE resource = '%s'",
+                                           SchemaConstants.AUTH_KEYSPACE_NAME,
+                                           AuthKeyspace.RESOURCE_ROLE_INDEX,
+                                           escape(droppedResource.getName()));
+            UntypedResultSet rows = process(query, authReadConsistencyLevel());
 
             List<CQLStatement> statements = new ArrayList<>();
             for (UntypedResultSet.Row row : rows)
@@ -446,6 +460,73 @@ public class CassandraAuthorizer implements IAuthorizer
     public void setup()
     {
         authorizeRoleStatement = prepare(ROLE, AuthKeyspace.ROLE_PERMISSIONS);
+        if (fillsDseResourceIndex())
+        {
+            dseResourceIndexFilled = SystemKeyspace.isIndexBuilt(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.RESOURCE_ROLE_INDEX);
+            if (!dseResourceIndexFilled)
+                scheduleDseResourceIndexFill();
+        }
+    }
+
+    /**
+     * Whether this node fills resource_role_permissons_index with the grants of a system_auth that came from DSE (see
+     * {@link #hasDseRows()}), once it runs in NONE: DSE doesn't maintain the index, which this release adds in NONE.
+     */
+    @VisibleForTesting
+    static boolean fillsDseResourceIndex()
+    {
+        return hasDseRows() && !ApacheUpgradePath.isOnDsePath();
+    }
+
+    private void scheduleDseResourceIndexFill()
+    {
+        // as CassandraRoleManager#scheduleSetupTask: the delay gives the node a chance to see its peers
+        ScheduledExecutors.optionalTasks.scheduleSelfRecurring(() -> {
+            try
+            {
+                // every live node has the index once they agree on the schema
+                if (StorageProxy.isSafeToPerformRead() && Gossiper.instance.waitForSchemaAgreement(0, TimeUnit.MILLISECONDS, () -> true))
+                {
+                    fillDseResourceIndex();
+                    return;
+                }
+                logger.debug("Filling {}.{} waits for the live nodes to agree on the schema, rescheduling",
+                             SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.RESOURCE_ROLE_INDEX);
+            }
+            catch (Exception e)
+            {
+                logger.info("Filling {}.{} failed, rescheduling", SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.RESOURCE_ROLE_INDEX, e);
+            }
+            scheduleDseResourceIndexFill();
+        }, AuthKeyspace.SUPERUSER_SETUP_DELAY, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Adds an entry to resource_role_permissons_index for each row of role_permissions, and records in this node's
+     * built indexes that it did, so that it is done once per node. The entries are written again if it is interrupted,
+     * and by each node: grants made meanwhile on nodes in NONE add their own entries, and an entry left by a REVOKE
+     * or a DROP made meanwhile only names a role that no longer has a grant on the resource.
+     */
+    @VisibleForTesting
+    void fillDseResourceIndex()
+    {
+        UntypedResultSet rows = process(String.format("SELECT role, resource FROM %s.%s",
+                                                      SchemaConstants.AUTH_KEYSPACE_NAME,
+                                                      AuthKeyspace.ROLE_PERMISSIONS),
+                                        authReadConsistencyLevel());
+        for (UntypedResultSet.Row row : rows)
+        {
+            process(String.format("INSERT INTO %s.%s (resource, role) VALUES ('%s','%s')",
+                                  SchemaConstants.AUTH_KEYSPACE_NAME,
+                                  AuthKeyspace.RESOURCE_ROLE_INDEX,
+                                  escape(row.getString(RESOURCE)),
+                                  escape(row.getString(ROLE))),
+                    authWriteConsistencyLevel());
+        }
+        SystemKeyspace.setIndexBuilt(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.RESOURCE_ROLE_INDEX);
+        dseResourceIndexFilled = true;
+        logger.info("Filled {}.{} with the {} rows of {}.{}", SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.RESOURCE_ROLE_INDEX,
+                    rows.size(), SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
     }
 
     private SelectStatement prepare(String entityname, String permissionsTable)
