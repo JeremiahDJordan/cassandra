@@ -28,6 +28,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.messages.ResultMessage;
 
@@ -49,6 +50,8 @@ public class DropIdentityStatement extends AuthenticationStatement
     @Override
     public void authorize(ClientState state)
     {
+        // before the lookup, which reads identity_to_role
+        ApacheUpgradePath.refuseOnDsePath("Changes of roles and permissions are");
         String roleForIdentity = DatabaseDescriptor.getRoleManager().roleForIdentity(identity);
 
         if (roleForIdentity == null)
@@ -75,6 +78,8 @@ public class DropIdentityStatement extends AuthenticationStatement
     @Override
     public void validate(ClientState state)
     {
+        ApacheUpgradePath.refuseOnDsePath("Changes of roles and permissions are");
+
         state.ensureNotAnonymous();
 
         if (!ifExists && !DatabaseDescriptor.getRoleManager().isExistingIdentity(identity))

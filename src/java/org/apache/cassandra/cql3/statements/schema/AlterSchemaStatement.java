@@ -135,6 +135,9 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
 
         validateKeyspaceName(keyspaceName, AlterSchemaStatement::ire);
 
+        if (!locally)
+            ApacheUpgradePath.refuseOnDsePath("Schema changes are");
+
         List<InetAddressAndPort> withoutModes = ApacheUpgradePath.membersWithoutModes();
         if (!withoutModes.isEmpty())
             throw ire("Refused while the Apache upgrade path is active, as the members %s don't advertise their " +

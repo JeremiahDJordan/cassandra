@@ -25,6 +25,7 @@ import org.apache.cassandra.cql3.RoleName;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.ClientState;
 
 import org.apache.commons.lang3.builder.ToStringBuilder;
@@ -46,6 +47,8 @@ public abstract class PermissionsManagementStatement extends AuthorizationStatem
     @Override
     public void validate(ClientState state) throws RequestValidationException
     {
+        ApacheUpgradePath.refuseOnDsePath("Changes of roles and permissions are");
+
         // validate login here before authorize to avoid leaking user existence to anonymous users.
         state.ensureNotAnonymous();
 

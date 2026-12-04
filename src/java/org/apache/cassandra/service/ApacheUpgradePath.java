@@ -28,6 +28,7 @@ import com.google.common.annotations.VisibleForTesting;
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
@@ -174,6 +175,29 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
         StorageCompatibilityMode mode = mode();
         StorageCompatibilityMode last = instance.lastCompatibilityMode;
         return mode.isDse() || (mode == UPGRADING && last != null && last.isDse());
+    }
+
+    /**
+     * Throws if this node is on the DSE upgrade path (see {@link #isOnDsePath()}): DSE nodes, and DSE after a rollback,
+     * can't take schema changes, truncations and changes of roles and permissions made on this release.
+     *
+     * @param changes what is refused, such as "Schema changes are"
+     */
+    public static void refuseOnDsePath(String changes)
+    {
+        if (isOnDsePath())
+            throw new InvalidRequestException(String.format("%s refused in %s until every node runs in storage_compatibility_mode %s",
+                                                            changes, dsePathDescription(), NONE));
+    }
+
+    /**
+     * The mode of a node on the DSE upgrade path: "storage_compatibility_mode DSE_6_8", or
+     * "storage_compatibility_mode UPGRADING after DSE_6_8".
+     */
+    public static String dsePathDescription()
+    {
+        StorageCompatibilityMode mode = mode();
+        return "storage_compatibility_mode " + mode + (mode.isDse() ? "" : " after " + instance.lastCompatibilityMode);
     }
 
     /**
