@@ -86,8 +86,11 @@ public class SerializationHeader
     @Nullable
     private final Map<ByteBuffer, ColumnMetadata> udtColumnsAsWritten;
 
-    /** LIVE is written as Cassandra 3.x writes it, for an sstable of a 3.x version ({@link #forSSTableVersion}). */
-    private final boolean pre40LiveDeletionTime;
+    /**
+     * LIVE is written as readers with 32-bit local deletion times write it, for an sstable of a version that has them
+     * ({@link #forSSTableVersion}).
+     */
+    private final boolean signedLiveDeletionTime;
 
     private SerializationHeader(boolean isForSSTable,
                                 AbstractType<?> keyType,
@@ -106,7 +109,7 @@ public class SerializationHeader
                                 EncodingStats stats,
                                 Map<ByteBuffer, AbstractType<?>> typeMap,
                                 @Nullable Map<ByteBuffer, ColumnMetadata> udtColumnsAsWritten,
-                                boolean pre40LiveDeletionTime)
+                                boolean signedLiveDeletionTime)
     {
         this.isForSSTable = isForSSTable;
         this.keyType = keyType;
@@ -115,7 +118,7 @@ public class SerializationHeader
         this.stats = stats;
         this.typeMap = typeMap;
         this.udtColumnsAsWritten = udtColumnsAsWritten;
-        this.pre40LiveDeletionTime = pre40LiveDeletionTime;
+        this.signedLiveDeletionTime = signedLiveDeletionTime;
     }
 
     public static SerializationHeader makeWithoutStats(TableMetadata metadata)
@@ -221,17 +224,18 @@ public class SerializationHeader
     }
 
     /**
-     * This header for the rows of an sstable of {@code version}: for a 3.x version (big {@code me}, DSE 5.1), one
-     * that writes LIVE with the local deletion time {@code Integer.MAX_VALUE} its 32-bit readers take for LIVE.
+     * This header for the rows of an sstable of {@code version}: for a version with 32-bit local deletion times (big
+     * {@code nb} and earlier, bti {@code cc} and earlier), one that writes LIVE with the local deletion time
+     * {@code Integer.MAX_VALUE} their readers take for LIVE.
      */
     public SerializationHeader forSSTableVersion(Version version)
     {
         // a header of another version's writer (a scrub, a stream) does not carry its encoding over
-        boolean pre40 = isForSSTable && version.hasPre40Encoding();
-        if (pre40 == pre40LiveDeletionTime)
+        boolean signed = isForSSTable && !version.hasUIntDeletionTime();
+        if (signed == signedLiveDeletionTime)
             return this;
         return new SerializationHeader(isForSSTable, keyType, clusteringTypes, columns, stats, typeMap,
-                                       udtColumnsAsWritten, pre40);
+                                       udtColumnsAsWritten, signed);
     }
 
     public boolean hasStatic()
@@ -347,7 +351,7 @@ public class SerializationHeader
         // the read side recognizes LIVE by markedForDeleteAt == Long.MIN_VALUE.
         if (dt.isLive())
         {
-            if (pre40LiveDeletionTime)
+            if (signedLiveDeletionTime)
                 out.writeUnsignedVInt32(pre40LiveLocalDeletionTimeDelta());
             else
                 writeLocalDeletionTime(stats.minLocalDeletionTime, out);
@@ -360,19 +364,15 @@ public class SerializationHeader
 
     /**
      * Writes {@code dt} as {@link #writeDeletionTime(DeletionTime, DataOutputPlus)} does, but for a LIVE deletion
-     * time that DSE 6 may read: sent to a pre-4.0 peer (a DSE 6 node, in DSE 6 compatibility mode), or written in an
-     * sstable while sstables are written for DSE 6 ({@link DseCompat#writesForDse6()}), which reads
-     * them after a rollback. DSE 6, like Cassandra 3.x, reads the local deletion time as a 32-bit delta from the
-     * header's minimum and takes a deletion time for LIVE only when that time is {@code Integer.MAX_VALUE}: LIVE is
-     * written with the delta that decodes to it, as Cassandra 3.x writes it. With the zero delta of the default
-     * encoding DSE 6 would read LIVE as a deletion, and the row layout writes one for every complex column of a row as
-     * soon as one of them has a complex deletion: its digests would no longer match those of the data DSE 6 wrote.
-     * This software reads both encodings as LIVE ({@link #readDeletionTime}). In every DSE mode, {@code DSE_5_1}
-     * included, the versions from 4.0 on without extended deletion times (12, the storage version of the rows of
-     * system.paxos and system.batches, which DSE reads after a rollback in place) take the same form: there DSE 5.1
-     * reads the zero delta as a complex deletion at {@code Long.MIN_VALUE}, which its row builder drops, so the form
-     * only makes the stored bytes those DSE 5.1 writes. The other messages from 4.0 on, and sstables and messages
-     * without the mode, keep the default encoding.
+     * time that a reader with 32-bit local deletion times may read ({@link #isFor32BitReader}): DataStax and Apache
+     * Cassandra 4.0 and 4.1, DSE 5.1, 6.8 and 6.9, and their sstables. Like Cassandra 3.x, such a reader reads the
+     * local deletion time as a 32-bit delta from the header's minimum and takes a deletion time for LIVE only when
+     * that time is {@code Integer.MAX_VALUE}: LIVE is written with the delta that decodes to it, as those releases
+     * write it. With the zero delta of the default encoding it reads LIVE as a deletion at {@code Long.MIN_VALUE},
+     * which its row builder drops, but the row layout writes one for every complex column of a row as soon as one of
+     * them has a complex deletion, so the bytes and digests would no longer match those of the data it writes. This
+     * software reads both encodings as LIVE ({@link #readDeletionTime}). Readers with unsigned int deletion times
+     * keep the default encoding.
      *
      * @param version the messaging version {@code dt} is serialized at
      */
@@ -390,22 +390,20 @@ public class SerializationHeader
     }
 
     /**
-     * True for a header for messaging serialized in a DSE mode at a version without extended deletion times: a pre-4.0
-     * version, which only the DSE modes use, or one from 4.0 on (12, the storage version of the rows of
-     * {@code system.paxos} and {@code system.batches}, which DSE reads after a rollback in place; HCD 1.x's and DSE
-     * 6.8's, which only the DSE 6 modes use); and for an sstable written for DSE 6.
+     * True for a messaging version without extended deletion times, and for an sstable written for DSE 6. The header
+     * of an sstable with 32-bit deletion times writes LIVE so too (see {@link #forSSTableVersion}).
      */
     private boolean isFor32BitReader(int version)
     {
         if (isForSSTable)
             return DseCompat.writesForDse6();
-        return DseCompat.enabled() && !MessagingService.Version.supportsExtendedDeletionTime(version);
+        return !MessagingService.Version.supportsExtendedDeletionTime(version);
     }
 
     /**
      * The delta a 32-bit reader adds to the header's minimum local deletion time to get {@code Integer.MAX_VALUE}, in
-     * 32-bit arithmetic as Cassandra 3.x computes it. The minimum fits in 32 bits, since no deletion time past 2038 is
-     * serialized or written in a DSE compatibility mode, which caps them; a minimum past 2038 is refused as such a
+     * 32-bit arithmetic as Cassandra 3.x computes it. The minimum fits in 32 bits, since the modes that write for such
+     * readers cap deletion times at 2038; in a DSE compatibility mode a minimum past 2038 is refused as such a
      * deletion time is ({@link UnfilteredSerializer#checkPre40DeletionTime}, and for an sstable
      * {@link #checkDse6SSTableDeletionTime}), whether or not assertions are enabled. The minimum is never
      * {@link Cell#NO_DELETION_TIME}, which those checks let through: {@link EncodingStats} stores its epoch instead.
@@ -413,14 +411,19 @@ public class SerializationHeader
     private int pre40LiveLocalDeletionTimeDelta(int version)
     {
         if (isForSSTable)
-            checkDse6SSTableDeletionTime(stats.minLocalDeletionTime);
-        else
+        {
+            if (DseCompat.writesForDse6())
+                checkDse6SSTableDeletionTime(stats.minLocalDeletionTime);
+        }
+        else if (DseCompat.enabled())
+        {
             UnfilteredSerializer.checkPre40DeletionTime(stats.minLocalDeletionTime, version);
+        }
         return pre40LiveLocalDeletionTimeDelta();
     }
 
     /**
-     * For big {@code me}: computed in 32 bits as its reader adds it, so a minimum outside
+     * Computed in 32 bits as a 32-bit reader adds it, so a minimum outside
      * {@code [0, Integer.MAX_VALUE]} (CASSANDRA-14092 data) wraps as the reader's sum does.
      */
     private int pre40LiveLocalDeletionTimeDelta()
@@ -485,7 +488,7 @@ public class SerializationHeader
 
     public long deletionTimeSerializedSize(DeletionTime dt)
     {
-        if (pre40LiveDeletionTime && dt.isLive())
+        if (signedLiveDeletionTime && dt.isLive())
             return timestampSerializedSize(dt.markedForDeleteAt())
                    + TypeSizes.sizeofUnsignedVInt(pre40LiveLocalDeletionTimeDelta());
         return timestampSerializedSize(dt.markedForDeleteAt())
