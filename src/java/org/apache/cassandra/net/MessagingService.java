@@ -376,6 +376,41 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
+     * The messaging version to decode a mutation stored in system.batches or system.paxos with {@code storedVersion}.
+     * DSE 6 stores its own messaging versions, whose rows outlive any storage compatibility mode: 256 and 512 (DSE 6.0)
+     * with the layout of {@link #VERSION_40}, 768, 1024, 1280 and 1536 (DSE 6.8 and 6.9) with that of
+     * {@link #VERSION_DSE_68}. A version below 256 is returned as it is.
+     *
+     * @throws IllegalArgumentException for another version of 256 or more
+     */
+    public static int storedDecodingVersion(int storedVersion)
+    {
+        if (storedVersion < 256)
+            return storedVersion;
+        if (!isDseStoredVersion(storedVersion))
+            throw new IllegalArgumentException(String.format("Messaging version %d is not one of DSE 6 (256, 512, 768, 1024, 1280 or 1536)",
+                                                             storedVersion));
+        return storedVersion < 768 ? VERSION_40 : VERSION_DSE_68;
+    }
+
+    /** Whether {@code storedVersion} is one of the messaging versions DSE 6 stores with its mutations. */
+    public static boolean isDseStoredVersion(int storedVersion)
+    {
+        switch (storedVersion)
+        {
+            case 256:
+            case 512:
+            case 768:
+            case 1024:
+            case 1280:
+            case 1536:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
      * Whether the given messaging version is {@link #VERSION_DS_21} (the messaging version of 5.0.10) or a later
      * DataStax version, whose nodes support what needs DataStax 5.0.10 or later.
      */

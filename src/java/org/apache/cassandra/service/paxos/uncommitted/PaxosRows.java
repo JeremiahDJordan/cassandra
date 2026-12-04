@@ -147,7 +147,16 @@ public class PaxosRows
         if (cell == null)
             throw new IllegalStateException();
 
-        return PartitionUpdate.fromBytes(cell.buffer(), version);
+        int decodingVersion;
+        try
+        {
+            decodingVersion = MessagingService.storedDecodingVersion(version);
+        }
+        catch (IllegalArgumentException e)
+        {
+            throw new IllegalStateException(String.format("Cannot decode system.paxos.%s of table %s: %s", cmeta.name, getTableUuid(row), e.getMessage()));
+        }
+        return PartitionUpdate.fromBytes(cell.buffer(), decodingVersion);
     }
 
     private static Ballot getBallot(Row row, ColumnMetadata cmeta)
@@ -182,7 +191,17 @@ public class PaxosRows
             if (!proposalValue.hasRemaining())
                 return true;
 
-            return isEmpty(proposalValue, DeserializationHelper.Flag.LOCAL, key);
+            int decodingVersion;
+            try
+            {
+                decodingVersion = MessagingService.storedDecodingVersion(proposalVersion);
+            }
+            catch (IllegalArgumentException e)
+            {
+                // in progress, so that reading the proposal fails with the error of getUpdate
+                return false;
+            }
+            return isEmpty(proposalValue, DeserializationHelper.Flag.LOCAL, key, decodingVersion);
         }
         catch (IOException e)
         {
