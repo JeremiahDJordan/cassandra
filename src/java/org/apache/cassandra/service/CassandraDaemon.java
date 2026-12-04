@@ -369,6 +369,7 @@ public class CassandraDaemon
             throw new RuntimeException(e);
         }
 
+        DseModeChecks.validateAccessControls();
         SchemaCompatibility.reportStoredSchemaInCassandra5Mode();
         RollbackEligibility.warnInCassandra5Mode();
 

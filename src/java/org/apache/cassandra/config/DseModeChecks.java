@@ -21,14 +21,22 @@ import java.util.List;
 
 import org.apache.cassandra.auth.AllowAllCIDRAuthorizer;
 import org.apache.cassandra.auth.AllowAllNetworkAuthorizer;
+import org.apache.cassandra.auth.AuthKeyspace;
 import org.apache.cassandra.auth.MutualTlsAuthenticator;
 import org.apache.cassandra.auth.MutualTlsWithPasswordFallbackAuthenticator;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.PageSize;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -47,6 +55,11 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_CO
  */
 public final class DseModeChecks
 {
+    // what DSE's RESTRICT, row-level grants and RESTRICT ROWS leave in system_auth and the schema
+    private static final String DSE_RESTRICTED = "restricted";
+    private static final String DSE_ROWS_RESOURCE = "rows/";
+    private static final String DSE_ROW_LEVEL_ACCESS_CONTROL = "DSE_RLACA";
+
     private DseModeChecks()
     {
     }
@@ -122,6 +135,49 @@ public final class DseModeChecks
                                                            "again, set these authorizers and authenticators, and ignore unknown index classes " +
                                                            "only once every node runs in storage_compatibility_mode NONE",
                                                            ApacheUpgradePath.dsePathDescription(), String.join("; ", refused)),
+                                             false);
+    }
+
+    /**
+     * Throws, naming each, if a node in a DSE mode starting after its commit log replay finds DSE access restrictions in
+     * its replica of system_auth or in its schema, which this release doesn't enforce: a RESTRICT, a row-level grant or
+     * a table restricted to rows.
+     */
+    public static void validateAccessControls()
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (!mode.isDse())
+            return;
+
+        List<String> found = new ArrayList<>();
+        TableMetadata permissions = Schema.instance.getTableMetadata(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
+        if (permissions != null && permissions.getColumn(ColumnIdentifier.getInterned(DSE_RESTRICTED, true)) != null)
+        {
+            String query = String.format("SELECT role, resource, permissions, %s FROM %s.%s",
+                                         DSE_RESTRICTED, SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
+            for (UntypedResultSet.Row row : QueryProcessor.executeInternalWithPaging(query, PageSize.inRows(1000)))
+            {
+                String grant = " on " + row.getString("resource") + " of role " + row.getString("role");
+                if (row.has(DSE_RESTRICTED) && !row.getSet(DSE_RESTRICTED, UTF8Type.instance).isEmpty())
+                    found.add("RESTRICT " + String.join(", ", row.getSet(DSE_RESTRICTED, UTF8Type.instance)) + grant);
+                if (row.getString("resource").startsWith(DSE_ROWS_RESOURCE) && row.has("permissions") && !row.getSet("permissions", UTF8Type.instance).isEmpty())
+                    found.add("row-level grant of " + String.join(", ", row.getSet("permissions", UTF8Type.instance)) + grant);
+            }
+        }
+        for (KeyspaceMetadata keyspace : Schema.instance.distributedKeyspaces())
+        {
+            for (TableMetadata table : keyspace.tables)
+            {
+                if (table.params.extensions.containsKey(DSE_ROW_LEVEL_ACCESS_CONTROL))
+                    found.add("RESTRICT ROWS on " + table);
+            }
+        }
+
+        if (!found.isEmpty())
+            throw new ConfigurationException(String.format("storage_compatibility_mode %s doesn't start while DSE access restrictions, which this release " +
+                                                           "doesn't enforce, are in system_auth or the schema: remove them on DSE with UNRESTRICT, " +
+                                                           "REVOKE ... ROWS and UNRESTRICT ROWS before the upgrade: %s",
+                                                           mode, String.join("; ", found)),
                                              false);
     }
 

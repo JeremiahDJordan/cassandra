@@ -706,6 +706,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                     throw new RuntimeException(e);
                 }
 
+                DseModeChecks.validateAccessControls();
                 SchemaCompatibility.reportStoredSchemaInCassandra5Mode();
                 RollbackEligibility.warnInCassandra5Mode();
 
