@@ -701,6 +701,24 @@ public class CassandraIndexTest extends CQLTester
         assertRows(execute(selectBuiltIndexesQuery), row("system", "PaxosUncommittedIndex", null));
     }
 
+    @Test
+    public void rebuildOnFailedScrubKeepsBaseTableViewAndTruncationRecord() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
+        String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
+                                 "WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)");
+        execute("INSERT INTO %s (k, v) VALUES (1, 1)");
+        flush();
+
+        ColumnFamilyStore baseCfs = getCurrentColumnFamilyStore();
+        ColumnFamilyStore indexCfs = baseCfs.indexManager.getAllIndexColumnFamilyStores().iterator().next();
+        assertTrue(indexCfs.rebuildOnFailedScrub(new RuntimeException("scrub failure")));
+
+        assertRows(execute("SELECT k FROM %s WHERE v = 1"), row(1));
+        assertRows(execute("SELECT k FROM " + KEYSPACE + '.' + view), row(1));
+        assertEquals(Long.MIN_VALUE, SystemKeyspace.getTruncatedAt(baseCfs.metadata.id));
+    }
 
     // this is slightly annoying, but we cannot read rows from the methods in Util as
     // ReadCommand#executeLocally uses metadata retrieved via the tableId, which the index
