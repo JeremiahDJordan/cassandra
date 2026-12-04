@@ -74,6 +74,8 @@ public class DynamicEndpointSnitch extends AbstractEndpointSnitch implements Lat
     private boolean registered = false;
 
     private volatile HashMap<InetAddressAndPort, Double> scores = new HashMap<>();
+    // the score of a latency of one unit (a millisecond when quantized)
+    private volatile double unitScore = 1;
     private final ConcurrentHashMap<InetAddressAndPort, ExponentiallyDecayingReservoir> samples = new ConcurrentHashMap<>();
 
     public final IEndpointSnitch subsnitch;
@@ -223,10 +225,16 @@ public class DynamicEndpointSnitch extends AbstractEndpointSnitch implements Lat
 
         // only calculate this once b/c its volatile and shouldn't be modified during the loop either
         double badnessThreshold = 1.0 + dynamicBadnessThreshold;
+        // a replica under one unit, or without timings, scores 0; compare with at least one unit so the
+        // threshold, a ratio, doesn't make every other replica look infinitely worse (negative scores are kept)
+        double unitScore = this.unitScore;
         Iterator<Double> sortedScoreIterator = sortedScores.iterator();
         for (Double subsnitchScore : subsnitchOrderedScores)
         {
-            if (subsnitchScore > (sortedScoreIterator.next() * badnessThreshold))
+            double sortedScore = sortedScoreIterator.next();
+            if (sortedScore >= 0)
+                sortedScore = Math.max(sortedScore, unitScore);
+            if (subsnitchScore > (sortedScore * badnessThreshold))
             {
                 return sortedByProximityWithScore(address, replicas);
             }
@@ -323,6 +331,7 @@ public class DynamicEndpointSnitch extends AbstractEndpointSnitch implements Lat
             // lowest score (least amount of badness) wins.
             newScores.put(entry.getKey(), score);
         }
+        unitScore = 1 / maxLatency;
         scores = newScores;
     }
 
