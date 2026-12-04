@@ -486,6 +486,16 @@ public class OutboundConnection
     }
 
     /**
+     * Refuses a request queued before the connection was made at a version before 4.0, to a DSE 6 node, which closes
+     * the connection on a verb it doesn't map.
+     */
+    private static void checkVerbExists(Message<?> message, int messagingVersion)
+    {
+        if (messagingVersion < VERSION_40 && !message.verb().existsInPre40Dialect())
+            throw new IncompatibleMessagingVersionException(String.format("%s doesn't exist at messaging version %d", message.verb(), messagingVersion));
+    }
+
+    /**
      * Take any necessary cleanup action after a message has been selected to be discarded from the queue.
      *
      * Only to be invoked by the delivery thread
@@ -823,6 +833,7 @@ public class OutboundConnection
                         }
 
                         Tracing.instance.traceOutgoingMessage(next, messageSize, settings.connectTo);
+                        checkVerbExists(next, messagingVersion);
                         Message.serializer.serialize(next, out, messagingVersion);
 
                         if (sending.length() != sendingBytes + messageSize)
@@ -990,6 +1001,7 @@ public class OutboundConnection
                     throw new Message.OversizedMessageException(messageSize);
 
                 Tracing.instance.traceOutgoingMessage(send, messageSize, established.settings.connectTo);
+                checkVerbExists(send, established.messagingVersion);
                 Message.serializer.serialize(send, out, established.messagingVersion);
 
                 if (out.position() != messageSize)

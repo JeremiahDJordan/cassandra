@@ -681,10 +681,15 @@ public class ConnectionTest
                 MessagingService.instance().versions.set(FBUtilities.getBroadcastAddressAndPort(), VERSION_3014);
                 doTest(settings.inbound(inbound -> inbound.withAcceptMessaging(pre40)), (inbound, outbound, endpoint) -> {
                     CountDownLatch done = new CountDownLatch(1);
-                    unsafeSetHandler(Verb._TEST_1, () -> msg -> done.countDown());
-                    outbound.enqueue(Message.out(Verb._TEST_1, noPayload));
+                    AtomicInteger pings = new AtomicInteger();
+                    unsafeSetHandler(Verb.PING_REQ, () -> msg -> pings.incrementAndGet());
+                    unsafeSetHandler(Verb.ECHO_REQ, () -> msg -> done.countDown());
+                    // DSE 6 has no ping: it isn't sent at 11, and the connection goes on
+                    outbound.enqueue(Message.out(Verb.PING_REQ, PingRequest.forSmall));
+                    outbound.enqueue(Message.out(Verb.ECHO_REQ, noPayload));
                     Assert.assertTrue(done.await(1, MINUTES));
                     Assert.assertEquals(VERSION_3014, outbound.messagingVersion());
+                    Assert.assertEquals(0, pings.get());
                 });
             }
         }

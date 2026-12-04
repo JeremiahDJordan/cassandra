@@ -2000,6 +2000,9 @@ public class RowFilter
              */
             private static void checkSerializable(Expression expression, int version)
             {
+                // DSE 6 nodes, below 4.0, have neither ANN nor this software's user expressions
+                if (version < MessagingService.VERSION_40 && (expression.operator == Operator.ANN || expression.kind() == Kind.USER))
+                    throw incompatibleVersion(version, expression.kind() == Kind.USER ? "A user expression" : "The ANN operator");
                 if (version >= MessagingService.VERSION_DS_10)
                     return;
 

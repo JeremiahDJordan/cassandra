@@ -45,6 +45,7 @@ import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
@@ -54,6 +55,7 @@ import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
@@ -350,11 +352,14 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
-     * The messaging version whose features this node uses for its own requests: {@link #VERSION_50} while the Apache
-     * upgrade path is active, as Apache Cassandra 5.0 nodes may share the cluster, {@link #current_version} otherwise.
+     * The messaging version whose features this node uses for its own requests: {@link #VERSION_3014} in the DSE modes,
+     * as DSE 6 nodes may share the cluster, {@link #VERSION_50} while the Apache upgrade path is active, as Apache
+     * Cassandra 5.0 nodes may share the cluster, {@link #current_version} otherwise.
      */
     public static int featureVersion()
     {
+        if (DatabaseDescriptor.getStorageCompatibilityMode() != null && DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+            return VERSION_3014;
         return ApacheUpgradePath.isActive() ? VERSION_50 : current_version;
     }
 
@@ -653,6 +658,18 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
 
     private void doSend(Message message, InetAddressAndPort to, ConnectionType specifyConnection)
     {
+        if (DatabaseDescriptor.getStorageCompatibilityMode().isDse() && !message.verb().existsInPre40Dialect())
+        {
+            int version = versions.get(to);
+            if (version < VERSION_40)
+            {
+                String error = String.format("Not sending %s to %s: a node at messaging version %d does not know it", message.verb(), to, version);
+                NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, MINUTES, error);
+                callbacks.onFailedSerialize(message, to, version, 0, new IncompatibleMessagingVersionException(error));
+                return;
+            }
+        }
+
         // expire the callback if the message failed to enqueue (failed to establish a connection or exceeded queue capacity)
         while (true)
         {
