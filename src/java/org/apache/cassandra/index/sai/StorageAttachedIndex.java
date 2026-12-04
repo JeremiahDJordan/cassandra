@@ -42,6 +42,7 @@ import java.util.stream.Collectors;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Predicates;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import org.slf4j.Logger;
@@ -838,8 +839,27 @@ public class StorageAttachedIndex implements Index
             return;
 
         DecoratedKey key = update.partitionKey();
-        for (Row row : update.rows())
-            indexContext.validate(key, row);
+        ColumnMetadata column = indexContext.getDefinition();
+        if (column.isPartitionKey())
+        {
+            // the same term for every row, and indexed with the static row too, if it has live data
+            Row row = Iterables.getFirst(update.rows(), null);
+            if (row == null && update.staticRow().hasLiveData(FBUtilities.nowInSeconds(), false))
+                row = update.staticRow();
+            if (row != null)
+                indexContext.validate(key, row);
+        }
+        else if (column.isStatic())
+        {
+            Row staticRow = update.staticRow();
+            if (!staticRow.isEmpty())
+                indexContext.validate(key, staticRow);
+        }
+        else
+        {
+            for (Row row : update.rows())
+                indexContext.validate(key, row);
+        }
     }
 
 
