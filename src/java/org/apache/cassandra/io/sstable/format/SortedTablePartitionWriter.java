@@ -76,7 +76,7 @@ public abstract class SortedTablePartitionWriter implements AutoCloseable
         this.header = header;
         this.writer = writer;
         this.unfilteredSerializer = UnfilteredSerializer.serializer;
-        this.helper = new SerializationHelper(header);
+        this.helper = new SerializationHelper(header, version);
         this.version = version;
     }
 

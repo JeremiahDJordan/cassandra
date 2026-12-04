@@ -350,7 +350,7 @@ public class RowIndexEntryTest extends CQLTester
             {
                 this.iterator = iterator;
                 this.writer = writer;
-                this.helper = new SerializationHelper(header);
+                this.helper = new SerializationHelper(header, version);
                 this.header = header;
                 this.version = version;
                 this.observers = observers == null ? Collections.emptyList() : observers;

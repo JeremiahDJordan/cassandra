@@ -907,7 +907,7 @@ public class AbstractTypeTest
         SerializationHeader rightHeader = new SerializationHeader(false, rightTable, rightTable.regularAndStaticColumns(), EncodingStats.NO_STATS);
 
         DeserializationHelper leftHelper = new DeserializationHelper(leftTable, MessagingService.current_version, DeserializationHelper.Flag.LOCAL, ColumnFilter.all(leftTable));
-        SerializationHelper rightHelper = new SerializationHelper(rightHeader);
+        SerializationHelper rightHelper = new SerializationHelper(rightHeader, MessagingService.current_version);
 
         assertions.assertThatCode(() -> {
             qt().withExamples(10).forAll(rightGen).checkAssert(v -> {
