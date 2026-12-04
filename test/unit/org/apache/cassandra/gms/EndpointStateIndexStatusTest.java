@@ -245,7 +245,7 @@ public class EndpointStateIndexStatusTest
         return roundTrip(new EndpointState(new HeartBeatState(1, 2), states), version);
     }
 
-    private static EndpointState roundTrip(EndpointState state, int version) throws IOException
+    static EndpointState roundTrip(EndpointState state, int version) throws IOException
     {
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
