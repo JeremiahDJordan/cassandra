@@ -145,6 +145,14 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     }
 
     /**
+     * Whether this node runs in UPGRADING after CASSANDRA_5.
+     */
+    public static boolean isUpgradingAfterCassandra5()
+    {
+        return mode() == UPGRADING && instance.lastCompatibilityMode == CASSANDRA_5;
+    }
+
+    /**
      * Whether this node computes its schema version over Apache's schema columns and writes none of the DataStax-only
      * ones: it is on the path, or a ring member runs Apache Cassandra 5.0 or CASSANDRA_5 at messaging version 13.
      */
