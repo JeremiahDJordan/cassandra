@@ -1,5 +1,5 @@
 /*
- * Copyright DataStax, Inc.
+ * Copyright IBM Corp.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -13,17 +13,18 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.cassandra.index.sai.cql.datamodels;
+
+package org.apache.cassandra.distributed.test.sai.datamodels;
 
 import java.util.List;
 
 import org.junit.runners.Parameterized;
 
-public class TinySegmentQueryWriteLifecycleWithCompositePartitionKeyTest extends TinySegmentQueryWriteLifecycleTester
+public class LongQueryWriteLifecycleSplit1Test extends LongQueryWriteLifecycleTester
 {
     @Parameterized.Parameters(name = "{0}")
-    public static List<Object[]> params()
+    public static List<Object[]> params() throws Throwable
     {
-        return allIndexVersionsParams(SingleNodeQueryTester::compositePartitionKeyParams);
+        return params(1, 4);
     }
 }
