@@ -39,6 +39,7 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.exceptions.SyntaxException;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspaceTables;
 import org.apache.cassandra.service.ClientWarn;
@@ -134,6 +135,29 @@ public class ViewTest extends ViewAbstractTest
         assertInvalid("SELECT sval from mv_static");
     }
 
+
+    @Test
+    public void testRebuildOnFailedIndexScrubKeepsViewAndTruncationRecord() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex("CREATE INDEX ON %s (v)");
+
+        execute("USE " + keyspace());
+        executeNet("USE " + keyspace());
+
+        createView("mv", "CREATE MATERIALIZED VIEW %s AS SELECT * FROM %%s WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)");
+        Awaitility.await().atMost(1, TimeUnit.MINUTES).until(() -> SystemKeyspace.isViewBuilt(keyspace(), "mv"));
+        updateView("INSERT INTO %s (k, v) VALUES (1, 1)");
+        flush();
+
+        ColumnFamilyStore baseCfs = getCurrentColumnFamilyStore();
+        ColumnFamilyStore indexCfs = baseCfs.indexManager.getAllIndexColumnFamilyStores().iterator().next();
+        assertTrue(indexCfs.rebuildOnFailedScrub(new RuntimeException("scrub failure")));
+
+        assertRows(execute("SELECT k FROM %s WHERE v = 1"), row(1));
+        assertRows(execute("SELECT k FROM mv"), row(1));
+        assertEquals(Long.MIN_VALUE, Nodes.local().getTruncatedAt(baseCfs.metadata.id));
+    }
 
     @Test
     public void testOldTimestamps() throws Throwable
