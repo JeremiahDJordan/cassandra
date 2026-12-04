@@ -31,6 +31,7 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.IEndpointStateChangeSubscriber;
 import org.apache.cassandra.gms.PeerCheckCache;
@@ -233,6 +234,26 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     {
         StorageCompatibilityMode mode = mode();
         return SchemaCompatibility.Target.dse(mode.isDse() ? mode : instance.lastCompatibilityMode);
+    }
+
+    /**
+     * The ring members that are down or whose messaging version this node doesn't know, if it runs in DSE_6_8 or
+     * DSE_6_9: DSE nodes never answer the schema pulls of a node of this release, so one that misses a schema change
+     * gets it only from another node of this release.
+     */
+    public static List<InetAddressAndPort> membersMissingSchemaChanges()
+    {
+        if (!mode().isDse())
+            return Collections.emptyList();
+
+        List<InetAddressAndPort> members = new ArrayList<>();
+        InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
+        for (InetAddressAndPort endpoint : StorageService.instance.getTokenMetadata().getAllEndpoints())
+        {
+            if (!endpoint.equals(local) && (!FailureDetector.instance.isAlive(endpoint) || !MessagingService.instance().versions.knows(endpoint)))
+                members.add(endpoint);
+        }
+        return members;
     }
 
     /**
