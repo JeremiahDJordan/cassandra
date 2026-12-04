@@ -28,6 +28,14 @@ import java.util.List;
 import java.util.UUID;
 import java.util.stream.Stream;
 
+import org.apache.cassandra.auth.AuthKeyspace;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.db.marshal.SetType;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.utils.Hex;
 
@@ -172,6 +180,25 @@ public final class DseFixtures
     public static Path nodeKeyspaceDirectory(DseNode node, String keyspace)
     {
         return existing(nodeDirectory(node).resolve(keyspace));
+    }
+
+    /**
+     * Gives {@code system_auth.role_permissions} the columns DSE's has, {@code restricted} and {@code grantables}, as
+     * on a node that loaded DSE's schema.
+     */
+    public static void addDseRolePermissionsColumns()
+    {
+        TableMetadata table = Schema.instance.getTableMetadata(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
+        if (table.getColumn(ColumnIdentifier.getInterned("grantables", true)) != null)
+            return;
+        TableMetadata dse = table.unbuild()
+                                 .addRegularColumn("restricted", SetType.getInstance(UTF8Type.instance, true))
+                                 .addRegularColumn("grantables", SetType.getInstance(UTF8Type.instance, true))
+                                 .build();
+        Schema.instance.transform(schema -> {
+            KeyspaceMetadata keyspace = schema.getNullable(SchemaConstants.AUTH_KEYSPACE_NAME);
+            return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.tables.withSwapped(dse)));
+        });
     }
 
     /** {@code system_auth.role_permissions}, in {@link #schemaDataDirectory()}. */

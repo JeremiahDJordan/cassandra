@@ -51,6 +51,7 @@ import org.apache.cassandra.cql3.functions.UserFunction;
 import org.apache.cassandra.cql3.functions.masking.ColumnMask;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.*;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
@@ -59,6 +60,7 @@ import org.apache.cassandra.db.marshal.*;
 import org.apache.cassandra.db.partitions.*;
 import org.apache.cassandra.db.rows.*;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
@@ -110,6 +112,9 @@ public final class SchemaKeyspace
     private static final Logger logger = LoggerFactory.getLogger(SchemaKeyspace.class);
 
     private static final boolean IGNORE_CORRUPTED_SCHEMA_TABLES_PROPERTY_VALUE = IGNORE_CORRUPTED_SCHEMA_TABLES.getBoolean();
+
+    @VisibleForTesting
+    static final String DSE_STORAGE_ATTACHED_INDEX = "com.datastax.bdp.index.StorageAttachedIndex";
 
     /**
      * The tables to which we added the cdc column. This is used in {@link #makeUpdateForSchema} below to make sure we skip that
@@ -1803,6 +1808,12 @@ public final class SchemaKeyspace
         String name = row.getString("index_name");
         IndexMetadata.Kind type = IndexMetadata.Kind.valueOf(row.getString("kind"));
         Map<String, String> options = row.getFrozenTextMap("options");
+        // DSE takes this other name of SAI in CREATE INDEX and may have stored it as typed
+        if (DSE_STORAGE_ATTACHED_INDEX.equalsIgnoreCase(options.get(IndexTarget.CUSTOM_INDEX_OPTION_NAME)))
+        {
+            options = new HashMap<>(options);
+            options.put(IndexTarget.CUSTOM_INDEX_OPTION_NAME, StorageAttachedIndex.class.getCanonicalName());
+        }
         return IndexMetadata.fromSchemaMetadata(name, type, options);
     }
 

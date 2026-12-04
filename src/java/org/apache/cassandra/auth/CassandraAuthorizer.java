@@ -25,11 +25,15 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
+import javax.annotation.Nullable;
+
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Enums;
 import com.google.common.collect.HashBasedTable;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
@@ -44,6 +48,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Attributes;
 import org.apache.cassandra.cql3.BatchQueryOptions;
 import org.apache.cassandra.cql3.CQLStatement;
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -58,7 +63,9 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.Dispatcher;
@@ -78,6 +85,16 @@ public class CassandraAuthorizer implements IAuthorizer
     private static final String ROLE = "role";
     private static final String RESOURCE = "resource";
     private static final String PERMISSIONS = "permissions";
+
+    // a column only DSE's role_permissions has, which stays after the upgrade: its rows may have permissions and
+    // resources this release doesn't have
+    private static final ColumnIdentifier DSE_GRANTABLES = ColumnIdentifier.getInterned("grantables", true);
+    // DSE writes both for GRANT ALL and the permissions of a resource's creator, on data resources; they grant what
+    // MODIFY does
+    private static final String DSE_UPDATE = "UPDATE";
+    private static final String DSE_TRUNCATE = "TRUNCATE";
+    // the names of DSE's permissions and resource types already logged as ignored
+    private static final Set<String> loggedDseNames = ConcurrentHashMap.newKeySet();
 
     private SelectStatement authorizeRoleStatement;
 
@@ -119,7 +136,7 @@ public class CassandraAuthorizer implements IAuthorizer
 
         if (!nonExistingPermissions.isEmpty())
         {
-            modifyRolePermissions(nonExistingPermissions, resource, grantee, "+");
+            modifyRolePermissions(nonExistingPermissions.stream().map(Permission::name).collect(Collectors.toList()), resource, grantee, "+");
             addLookupEntry(resource, grantee);
         }
 
@@ -135,7 +152,11 @@ public class CassandraAuthorizer implements IAuthorizer
 
         if (!existingPermissions.isEmpty())
         {
-            modifyRolePermissions(existingPermissions, resource, revokee, "-");
+            List<String> names = existingPermissions.stream().map(Permission::name).collect(Collectors.toList());
+            // DSE's pair, which granted MODIFY
+            if (existingPermissions.contains(Permission.MODIFY) && resource instanceof DataResource && hasDseRows())
+                Collections.addAll(names, DSE_UPDATE, DSE_TRUNCATE);
+            modifyRolePermissions(names, resource, revokee, "-");
             removeLookupEntry(resource, revokee);
         }
 
@@ -256,9 +277,8 @@ public class CassandraAuthorizer implements IAuthorizer
             return Collections.emptySet();
 
         Set<Permission> existingPermissions = Sets.newHashSetWithExpectedSize(expectedPermissions.size());
-        for (String permissionName : one.getSet("permissions", UTF8Type.instance))
+        for (Permission permission : permissions(roleName, resourceName, one.getSet("permissions", UTF8Type.instance)))
         {
-            Permission permission = Permission.valueOf(permissionName);
             if (expectedPermissions.contains(permission))
                 existingPermissions.add(permission);
         }
@@ -280,25 +300,21 @@ public class CassandraAuthorizer implements IAuthorizer
     private void addPermissionsForRole(Set<Permission> permissions, IResource resource, RoleResource role)
     throws RequestExecutionException, RequestValidationException
     {
+        String resourceName = resource.getName();
         QueryOptions options = QueryOptions.forInternalCalls(authReadConsistencyLevel(),
                                                              Lists.newArrayList(ByteBufferUtil.bytes(role.getRoleName()),
-                                                                                ByteBufferUtil.bytes(resource.getName())));
+                                                                                ByteBufferUtil.bytes(resourceName)));
 
         ResultMessage.Rows rows = select(authorizeRoleStatement, options);
 
         UntypedResultSet result = UntypedResultSet.create(rows.result);
 
         if (!result.isEmpty() && result.one().has(PERMISSIONS))
-        {
-            for (String perm : result.one().getSet(PERMISSIONS, UTF8Type.instance))
-            {
-                permissions.add(Permission.valueOf(perm));
-            }
-        }
+            permissions.addAll(permissions(role.getRoleName(), resourceName, result.one().getSet(PERMISSIONS, UTF8Type.instance)));
     }
 
-    // Adds or removes permissions from a role_permissions table (adds if op is "+", removes if op is "-")
-    private void modifyRolePermissions(Set<Permission> permissions, IResource resource, RoleResource role, String op)
+    // Adds or removes permissions, by name, from a role_permissions table (adds if op is "+", removes if op is "-")
+    private void modifyRolePermissions(List<String> permissions, IResource resource, RoleResource role, String op)
             throws RequestExecutionException
     {
         process(String.format("UPDATE %s.%s SET permissions = permissions %s {%s} WHERE role = '%s' AND resource = '%s'",
@@ -372,13 +388,17 @@ public class CassandraAuthorizer implements IAuthorizer
         {
             if (row.has(PERMISSIONS))
             {
-                for (String p : row.getSet(PERMISSIONS, UTF8Type.instance))
+                String rowRole = row.getString(ROLE);
+                IResource rowResource = null;
+                for (Permission permission : permissions(rowRole, row.getString(RESOURCE), row.getSet(PERMISSIONS, UTF8Type.instance)))
                 {
-                    Permission permission = Permission.valueOf(p);
-                    if (permissions.contains(permission))
-                        details.add(new PermissionDetails(row.getString(ROLE),
-                                                          Resources.fromName(row.getString(RESOURCE)),
-                                                          permission));
+                    if (!permissions.contains(permission))
+                        continue;
+                    if (rowResource == null)
+                        rowResource = resource(rowRole, row.getString(RESOURCE));
+                    if (rowResource == null)
+                        break;
+                    details.add(new PermissionDetails(rowRole, rowResource, permission));
                 }
             }
         }
@@ -498,9 +518,10 @@ public class CassandraAuthorizer implements IAuthorizer
             results.forEach(row -> {
                 if (row.has(PERMISSIONS))
                 {
-                    individualRolePermissions.put(row.getString(ROLE),
-                                                  Resources.fromName(row.getString(RESOURCE)),
-                                                  permissions(row.getSet(PERMISSIONS, UTF8Type.instance)));
+                    String role = row.getString(ROLE);
+                    IResource resource = resource(role, row.getString(RESOURCE));
+                    if (resource != null)
+                        individualRolePermissions.put(role, resource, permissions(role, row.getString(RESOURCE), row.getSet(PERMISSIONS, UTF8Type.instance)));
                 }
             });
 
@@ -541,9 +562,68 @@ public class CassandraAuthorizer implements IAuthorizer
         return (resource, permissions) -> accumulator.computeIfAbsent(resource, k -> new ImmutableSet.Builder<>()).addAll(permissions);
     }
 
-    private static Set<Permission> permissions(Set<String> permissionNames)
+    /**
+     * The permissions of a role_permissions row. In a system_auth that came from DSE (see {@link #hasDseRows()}), the
+     * names this release doesn't have are ignored, and logged once each, except DSE's {@code UPDATE} and
+     * {@code TRUNCATE} on a data resource: together they are read as {@code MODIFY}, which grants what they grant, and
+     * one alone, which grants less than {@code MODIFY}, is ignored.
+     */
+    private static Set<Permission> permissions(String role, String resource, Set<String> permissionNames)
     {
-        return permissionNames.stream().map(Permission::valueOf).collect(Collectors.toSet());
+        if (!hasDseRows())
+            return permissionNames.stream().map(Permission::valueOf).collect(Collectors.toSet());
+
+        Set<Permission> permissions = EnumSet.noneOf(Permission.class);
+        boolean dataResource = resource.startsWith(DataResource.root().getName());
+        for (String name : permissionNames)
+        {
+            Permission permission = Enums.getIfPresent(Permission.class, name).orNull();
+            if (permission != null)
+                permissions.add(permission);
+            else if (!(dataResource && (DSE_UPDATE.equals(name) || DSE_TRUNCATE.equals(name))) && loggedDseNames.add(name))
+                logger.warn("Ignoring the permission {} of role {} on {} in {}.{}, which DSE granted and this release doesn't have (logged once per permission)",
+                            name, role, resource, SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
+        }
+        if (dataResource && permissionNames.contains(DSE_UPDATE) && permissionNames.contains(DSE_TRUNCATE))
+            permissions.add(Permission.MODIFY);
+        else if (dataResource && (permissionNames.contains(DSE_UPDATE) || permissionNames.contains(DSE_TRUNCATE)) && !permissions.contains(Permission.MODIFY)
+                 && loggedDseNames.add(DSE_UPDATE + '|' + DSE_TRUNCATE))
+            logger.warn("Ignoring DSE's permission {} of role {} on {} in {}.{}, granted without {}: grant MODIFY instead (logged once)",
+                        permissionNames.contains(DSE_UPDATE) ? DSE_UPDATE : DSE_TRUNCATE, role, resource, SchemaConstants.AUTH_KEYSPACE_NAME,
+                        AuthKeyspace.ROLE_PERMISSIONS, permissionNames.contains(DSE_UPDATE) ? DSE_TRUNCATE : DSE_UPDATE);
+        return permissions;
+    }
+
+    /**
+     * The resource of a role_permissions row; null, logged once per resource type, for a resource of a system_auth
+     * that came from DSE that this release doesn't have or can't parse, such as a function of a type it doesn't have.
+     */
+    @Nullable
+    private static IResource resource(String role, String name)
+    {
+        try
+        {
+            return Resources.fromName(name);
+        }
+        catch (RuntimeException e)
+        {
+            if (!hasDseRows())
+                throw e;
+            String type = name.contains("/") ? name.substring(0, name.indexOf('/')) : name;
+            if (loggedDseNames.add(type + '/'))
+                logger.warn("Ignoring the permissions of role {} on {} in {}.{}, which DSE granted on a resource this release doesn't have " +
+                            "(logged once per resource type)", role, name, SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
+            return null;
+        }
+    }
+
+    /**
+     * Whether role_permissions has DSE's grantables column: system_auth came from DSE.
+     */
+    private static boolean hasDseRows()
+    {
+        TableMetadata table = Schema.instance.getTableMetadata(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
+        return table != null && table.getColumn(DSE_GRANTABLES) != null;
     }
 
     private static Pair<AuthenticatedUser, IResource> cacheKey(RoleResource role, IResource resource)
