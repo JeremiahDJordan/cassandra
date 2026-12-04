@@ -592,6 +592,46 @@ public final class SchemaKeyspace
               + "read_repair text,"
               + "PRIMARY KEY ((keyspace_name), view_name))");
 
+    // DSE's schema tables of the hidden columns of views and of DSE Graph's vertex and edge labels (DSE 6.8.66 and
+    // 6.9.26), whose updates DSE nodes also send in their schema changes, as when they drop a keyspace
+    private static final List<TableMetadata> DSE_ONLY_TABLE_METADATA =
+        ImmutableList.of(parse("hidden_columns",
+                               "hidden column definitions",
+                               "CREATE TABLE %s ("
+                               + "keyspace_name text,"
+                               + "table_name text,"
+                               + "column_name text,"
+                               + "clustering_order text,"
+                               + "column_name_bytes blob,"
+                               + "kind text,"
+                               + "position int,"
+                               + "type text,"
+                               + "required_for_liveness boolean,"
+                               + "PRIMARY KEY ((keyspace_name), table_name, column_name))"),
+                         parse("vertices",
+                               "vertex label definitions",
+                               "CREATE TABLE %s ("
+                               + "keyspace_name text,"
+                               + "table_name text,"
+                               + "label_name text,"
+                               + "PRIMARY KEY ((keyspace_name), table_name, label_name))"),
+                         parse("edges",
+                               "edge label definitions",
+                               "CREATE TABLE %s ("
+                               + "keyspace_name text,"
+                               + "table_name text,"
+                               + "label_name text,"
+                               + "from_table text,"
+                               + "from_partition_key_columns frozen<list<text>>,"
+                               + "from_clustering_columns frozen<list<text>>,"
+                               + "to_table text,"
+                               + "to_partition_key_columns frozen<list<text>>,"
+                               + "to_clustering_columns frozen<list<text>>,"
+                               + "PRIMARY KEY ((keyspace_name), table_name, label_name))"));
+
+    /** DSE's schema tables this release doesn't have by id, to read the updates of them that DSE nodes send. */
+    static final Map<TableId, TableMetadata> DSE_ONLY_TABLES = Maps.uniqueIndex(DSE_ONLY_TABLE_METADATA, table -> table.id);
+
     // the tables DSE 6.8 and 6.9 hash for the schema version, in its order: without column_masks, which DSE doesn't
     // have, and dropped_columns, which DSE skips; DSE's hidden_columns, vertices and edges are left out, as views and
     // DSE Graph are removed before the upgrade
@@ -912,7 +952,10 @@ public final class SchemaKeyspace
         Map<DecoratedKey, Mutation.PartitionUpdateCollector> mutationMap = new HashMap<>();
 
         for (String table : ALL)
-            convertSchemaToMutations(mutationMap, table);
+        {
+            if (!table.equals(COLUMN_MASKS) || !ApacheUpgradePath.mayHaveDseModeNodes())
+                convertSchemaToMutations(mutationMap, table);
+        }
 
         return mutationMap.values().stream().map(Mutation.PartitionUpdateCollector::build).collect(Collectors.toList());
     }
@@ -1012,7 +1055,10 @@ public final class SchemaKeyspace
                                                  .timestamp(timestamp);
 
         for (TableMetadata schemaTable : allTableMetadata())
-            builder.update(schemaTable).delete();
+        {
+            if (schemaTable != ColumnMasks || !ApacheUpgradePath.mayHaveDseModeNodes())
+                builder.update(schemaTable).delete();
+        }
 
         return builder;
     }
@@ -1081,8 +1127,8 @@ public final class SchemaKeyspace
                .add("memtable_flush_period_in_ms", params.memtableFlushPeriodInMs)
                .add("min_index_interval", params.minIndexInterval)
                .add("read_repair_chance", 0.0) // no longer used, left for drivers' sake
-               .add("speculative_retry", params.speculativeRetry.toString())
-               .add("additional_write_policy", params.additionalWritePolicy.toString())
+               .add("speculative_retry", speculativeRetryText(params.speculativeRetry))
+               .add("additional_write_policy", speculativeRetryText(params.additionalWritePolicy))
                .add("crc_check_chance", params.crcCheckChance)
                .add("caching", params.caching.asMap())
                .add("compaction", params.compaction.asMap())
@@ -1126,6 +1172,15 @@ public final class SchemaKeyspace
         {
             builder.add("auto_repair", params.autoRepair.asMap());
         }
+    }
+
+    /**
+     * A speculative retry policy as it is written to the schema tables: NEVER as NONE while this node uses DSE's schema
+     * columns (see {@link ApacheUpgradePath#mayHaveDseModeNodes()}), as DSE reads only that name of it.
+     */
+    private static String speculativeRetryText(SpeculativeRetryPolicy policy)
+    {
+        return policy.kind() == SpeculativeRetryPolicy.Kind.NEVER && ApacheUpgradePath.mayHaveDseModeNodes() ? "NONE" : policy.toString();
     }
 
     private static void addAlterTableToSchemaMutation(TableMetadata oldTable, TableMetadata newTable, Mutation.SimpleBuilder builder)
@@ -1252,7 +1307,7 @@ public final class SchemaKeyspace
             // since those won't know what to do with the mask mutations. Thus, we don't support DDM on those keyspaces.
             assert mask == null : "Dynamic data masking shouldn't be used on system distributed keyspaces";
         }
-        else
+        else if (!ApacheUpgradePath.mayHaveDseModeNodes())
         {
             Row.SimpleBuilder maskBuilder = builder.update(ColumnMasks).row(table.name, column.name.toString());
 

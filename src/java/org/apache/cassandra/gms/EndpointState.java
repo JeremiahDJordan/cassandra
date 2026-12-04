@@ -655,8 +655,10 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
         Map<Integer, VersionedValue> dseStates = new HashMap<>();
         // the state of a DSE node, whose address and port states we derived from the ones it gave us
         boolean dseNode = false;
+        // nodes in the DSE modes also advertise DSE's schema compatibility version, the last of DSE's own states
         for (Map.Entry<ApplicationState, VersionedValue> state : states)
-            dseNode |= state.getKey() == ApplicationState.X_11_PADDING || Arrays.asList(DSE_ONLY_STATES).contains(state.getKey());
+            dseNode |= state.getKey() == ApplicationState.X_11_PADDING
+                       || (Arrays.asList(DSE_ONLY_STATES).contains(state.getKey()) && state.getKey() != ApplicationState.X6);
 
         // our own states first, then DSE-format ones, which take precedence unless older than ours
         for (Map.Entry<ApplicationState, VersionedValue> state : states)

@@ -60,7 +60,9 @@ import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
  * Each node records in {@link #FILE} of its metadata directory the last mode other than UPGRADING and NONE it
  * started in, keeps it in UPGRADING and removes it in NONE. A node in DSE_6_8 or DSE_6_9, or in UPGRADING after one of
  * them, is on the DSE upgrade path (see {@link #isOnDsePath()}). It advertises its mode and that record in
- * {@link #GOSSIP_STATE} as {@code mode=<mode>;compat=<mode or none>}.
+ * {@link #GOSSIP_STATE} as {@code mode=<mode>;compat=<mode or none>}. In DSE_6_8 and DSE_6_9 it also advertises DSE's
+ * schema compatibility version in {@link #DSE_SCHEMA_COMPATIBILITY_STATE}, without which DSE nodes neither take its
+ * schema pushes nor push theirs to it.
  */
 public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
 {
@@ -72,6 +74,12 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
      * messaging version 12 don't get it, as Apache Cassandra 4.0 and 4.1 can't deserialize it.
      */
     public static final ApplicationState GOSSIP_STATE = ApplicationState.X10;
+
+    /** The padding state that carries DSE 6's SCHEMA_COMPATIBILITY_VERSION (its state 20) to and from DSE nodes. */
+    public static final ApplicationState DSE_SCHEMA_COMPATIBILITY_STATE = ApplicationState.X6;
+
+    // the schema compatibility version of DSE 6.8 and 6.9 (SchemaManager#isSchemaCompatibleWith)
+    private static final String DSE_SCHEMA_COMPATIBILITY_VERSION = "2";
 
     /** The Apache Cassandra major release this line's path is compatible with. */
     private static final String TARGET = "5";
@@ -207,7 +215,7 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
      * agrees with it as DSE 6.8 and 6.9 do: it computes its schema version over the schema tables and columns they
      * hash, digests frozen UDT values (see {@link org.apache.cassandra.db.marshal.UserType#padWithNullFields}) as
      * they do, and its memtable reads keep the cells of a not queried complex column that are older than their row's
-     * liveness info, as sstable reads do.
+     * liveness info, as sstable reads do. It also writes no column masks, which DSE's schema tables don't have.
      */
     public static boolean mayHaveDseModeNodes()
     {
@@ -405,8 +413,9 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     }
 
     /**
-     * Writes the record of the last compatibility mode, once the start refusals have passed, adds this node's modes to
-     * the gossip states it starts with, and decides the path from the ring it has loaded.
+     * Writes the record of the last compatibility mode, once the start refusals have passed, adds this node's modes,
+     * and in the DSE modes DSE's schema compatibility version, to the gossip states it starts with, and decides the path
+     * from the ring it has loaded.
      */
     public void beforeGossipStart(Map<ApplicationState, VersionedValue> states)
     {
@@ -421,6 +430,8 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
         }
         Modes modes = new Modes(mode().name(), compat == null ? NO_MODE : compat.name());
         states.put(GOSSIP_STATE, StorageService.instance.valueFactory.compatibilityModes(modes.value()));
+        if (mode().isDse())
+            states.put(DSE_SCHEMA_COMPATIBILITY_STATE, StorageService.instance.valueFactory.dseSchemaCompatibilityVersion(DSE_SCHEMA_COMPATIBILITY_VERSION));
         refresh(null);
     }
 
