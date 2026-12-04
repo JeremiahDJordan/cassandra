@@ -1035,11 +1035,25 @@ public class DatabaseDescriptorTest
     @Test
     public void testDataFileDirectoriesMinTotalSpaceInGB() throws IOException
     {
-        DatabaseDescriptor.setDataDirectories(new File[] {});
-        assertEquals(0L, DatabaseDescriptor.getDataFileDirectoriesMinTotalSpaceInGB());
+        File[] dataDirectories = DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations();
+        File localSystemDataDirectory = DatabaseDescriptor.useSpecificLocationForLocalSystemData()
+                                        ? DatabaseDescriptor.getLocalSystemKeyspacesDataFileLocations()[0]
+                                        : null;
+        try
+        {
+            // the local system keyspaces directory doesn't count
+            DatabaseDescriptor.setSpecificLocationForLocalSystemData(new File(temporaryFolder.newFolder("system")));
+            DatabaseDescriptor.setDataDirectories(new File[] {});
+            assertEquals(0L, DatabaseDescriptor.getDataFileDirectoriesMinTotalSpaceInGB());
 
-        DatabaseDescriptor.setDataDirectories(new File[] { new File(temporaryFolder.newFolder("data"))});
-        assertTrue(DatabaseDescriptor.getDataFileDirectoriesMinTotalSpaceInGB() > 0);
+            DatabaseDescriptor.setDataDirectories(new File[] { new File(temporaryFolder.newFolder("data"))});
+            assertTrue(DatabaseDescriptor.getDataFileDirectoriesMinTotalSpaceInGB() > 0);
+        }
+        finally
+        {
+            DatabaseDescriptor.setSpecificLocationForLocalSystemData(localSystemDataDirectory);
+            DatabaseDescriptor.setDataDirectories(dataDirectories);
+        }
 
         Multiset<FileStore> fileStoreMultiset = HashMultiset.create();
 
