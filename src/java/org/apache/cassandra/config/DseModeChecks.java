@@ -33,8 +33,8 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_CO
 
 /**
  * Checks of a node in {@link StorageCompatibilityMode#DSE_6_8} or {@link StorageCompatibilityMode#DSE_6_9}, made
- * before it writes anything: settings with which it would write sstables DSE doesn't read, and a Paxos variant other
- * than the one DSE runs.
+ * before it writes anything: settings with which it would write sstables DSE doesn't read, run a Paxos variant other
+ * than the one DSE runs or encrypt internode connections as DSE 6 nodes don't accept.
  */
 public final class DseModeChecks
 {
@@ -43,11 +43,13 @@ public final class DseModeChecks
     }
 
     /**
-     * Throws, naming each setting, if the configuration makes the node write sstables DSE doesn't read or run another
-     * Paxos variant than v1.
+     * Throws if the configuration encrypts internode connections as DSE 6 nodes don't accept or, naming each setting,
+     * if it makes the node write sstables DSE doesn't read or run another Paxos variant than v1.
      */
     static void validateConfiguration(Config conf)
     {
+        validateInternodeEncryption(conf.server_encryption_options);
+
         List<String> refused = new ArrayList<>();
 
         if (!"CRC32".equalsIgnoreCase(SSTABLE_CHECKSUM_TYPE.getString()))
@@ -79,6 +81,21 @@ public final class DseModeChecks
             throw new ConfigurationException(String.format("storage_compatibility_mode %s doesn't allow settings with which this node would " +
                                                            "write sstables DSE can't read or run another Paxos variant than DSE's v1: %s",
                                                            DatabaseDescriptor.getStorageCompatibilityMode(), String.join("; ", refused)),
+                                             false);
+    }
+
+    /**
+     * Every encrypted outbound connection dials ssl_storage_port, where DSE 6.8 accepts TLS and DSE 6.9 connects, and
+     * never falls back to plain text, which DSE 6 nodes refuse there.
+     */
+    private static void validateInternodeEncryption(EncryptionOptions.ServerEncryptionOptions encryption)
+    {
+        if (encryption.internode_encryption == EncryptionOptions.ServerEncryptionOptions.InternodeEncryption.none)
+            return;
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (encryption.isExplicitlyOptional())
+            throw new ConfigurationException(String.format("server_encryption_options.optional isn't allowed in storage_compatibility_mode %s: DSE 6 nodes accept no plain text on ssl_storage_port",
+                                                           mode),
                                              false);
     }
 

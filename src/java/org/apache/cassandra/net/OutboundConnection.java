@@ -1248,6 +1248,8 @@ public class OutboundConnection
                 if (messagingVersion > settings.acceptVersions.max)
                     messagingVersion = settings.acceptVersions.max;
 
+                settings = settings.withLegacyPortIfNecessary();
+
                 // In mixed mode operation, some nodes might be configured to use SSL for internode connections and
                 // others might be configured to not use SSL. When a node is configured in optional SSL mode, It should
                 // be able to handle SSL and Non-SSL internode connections. We take care of this when accepting NON-SSL
@@ -1255,7 +1257,9 @@ public class OutboundConnection
                 // For outbound connections, if the authentication fails, we should fall back to other SSL strategies
                 // while talking to older nodes in the cluster which are configured to make NON-SSL connections
                 SslFallbackConnectionType[] fallBackSslFallbackConnectionTypes = SslFallbackConnectionType.values();
-                int index = sslFallbackEnabled && settings.withEncryption() && settings.encryption.getOptional() ?
+                // DSE 6 nodes accept no plain text where they expect TLS
+                int index = sslFallbackEnabled && settings.withEncryption() && settings.encryption.getOptional()
+                            && !DatabaseDescriptor.getStorageCompatibilityMode().isDse() ?
                             (int) (connectionAttempts - 1) % fallBackSslFallbackConnectionTypes.length : 0;
                 if (fallBackSslFallbackConnectionTypes[index] != SslFallbackConnectionType.SERVER_CONFIG)
                 {
