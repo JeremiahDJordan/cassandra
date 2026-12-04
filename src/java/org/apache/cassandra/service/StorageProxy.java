@@ -54,6 +54,7 @@ import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DseModeChecks;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.CounterMutation;
@@ -3914,7 +3915,9 @@ public class StorageProxy implements StorageProxyMBean
     public void setPaxosVariant(String variant)
     {
         Preconditions.checkNotNull(variant);
-        Paxos.setPaxosVariant(Config.PaxosVariant.valueOf(variant));
+        Config.PaxosVariant paxosVariant = Config.PaxosVariant.valueOf(variant);
+        DseModeChecks.validatePaxosVariant(paxosVariant);
+        Paxos.setPaxosVariant(paxosVariant);
     }
 
     @Override

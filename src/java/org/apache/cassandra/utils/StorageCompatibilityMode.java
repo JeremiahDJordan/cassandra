@@ -21,6 +21,7 @@ package org.apache.cassandra.utils;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.net.MessagingService;
 
@@ -48,18 +49,18 @@ public enum StorageCompatibilityMode
      *       {@link #UPGRADING} or {@link #NONE}, and warns that a downgrade isn't possible while they exist.</li>
      * </ul>
      */
-    HCD_1(4),
+    HCD_1(4, BigFormat.STORAGE_COMPATIBILITY_4_VERSION, BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION),
 
     /**
-     * Write only what DSE 6.8 reads, so that a cluster upgraded in place from DSE 6.8 can go back to it. Use it to
-     * upgrade from DSE 6.8, then move to {@link #UPGRADING} and {@link #NONE}.
+     * Write the sstables and system tables DSE 6.8 reads, so that a cluster upgraded in place from DSE 6.8 can go back
+     * to it as NEWS.txt describes. Use it to upgrade from DSE 6.8, then move to {@link #UPGRADING} and {@link #NONE}.
      */
-    DSE_6_8(4),
+    DSE_6_8(4, BigFormat.STORAGE_COMPATIBILITY_DSE_VERSION, BtiFormat.STORAGE_COMPATIBILITY_DSE_VERSION),
 
     /**
      * As {@link #DSE_6_8}, for a cluster upgraded in place from DSE 6.9.
      */
-    DSE_6_9(4),
+    DSE_6_9(4, BigFormat.STORAGE_COMPATIBILITY_DSE_VERSION, BtiFormat.STORAGE_COMPATIBILITY_DSE_VERSION),
 
     /**
      * Write only what Apache Cassandra 5.0 reads, and talk to the other nodes as Apache Cassandra 5.0 does, so that
@@ -85,9 +86,22 @@ public enum StorageCompatibilityMode
 
     public final int major;
 
+    /**
+     * The newest big and bti sstable versions the releases of HCD_1 or a DSE mode read.
+     */
+    public final String newestBigVersion;
+    public final String newestBtiVersion;
+
     StorageCompatibilityMode(int major)
     {
+        this(major, null, null);
+    }
+
+    StorageCompatibilityMode(int major, String newestBigVersion, String newestBtiVersion)
+    {
         this.major = major;
+        this.newestBigVersion = newestBigVersion;
+        this.newestBtiVersion = newestBtiVersion;
     }
 
     public static StorageCompatibilityMode current()
@@ -127,7 +141,9 @@ public enum StorageCompatibilityMode
 
     public void validateSstableFormat(SSTableFormat<?, ?> selectedFormat)
     {
-        if (selectedFormat.name().equals(BtiFormat.NAME) && this == StorageCompatibilityMode.CASSANDRA_4)
+        boolean bti = selectedFormat.name().equals(BtiFormat.NAME);
+        // DSE writes and reads bti bb, and reads big only up to m*
+        if (bti && this == StorageCompatibilityMode.CASSANDRA_4 || !bti && isDse())
             throw new ConfigurationException(String.format("Selected sstable format '%s' is not available when in storage compatibility mode '%s'.",
                                                            selectedFormat.name(),
                                                            this));
@@ -146,6 +162,8 @@ public enum StorageCompatibilityMode
         {
             case CASSANDRA_4:
             case HCD_1:
+            case DSE_6_8:
+            case DSE_6_9:
                 return MessagingService.VERSION_40;
             case CASSANDRA_5:
                 return MessagingService.VERSION_50;

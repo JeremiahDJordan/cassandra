@@ -679,8 +679,8 @@ public class StartupChecks
                             "NEWS.txt for how to rewrite them",
                             newerThanCompatibilityMode.size(),
                             DatabaseDescriptor.getStorageCompatibilityMode(),
-                            BigFormat.STORAGE_COMPATIBILITY_4_VERSION,
-                            BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION,
+                            BigFormat.newestVersionOfStorageCompatibilityMode(),
+                            BtiFormat.newestVersionOfStorageCompatibilityMode(),
                             newerThanCompatibilityMode.stream().map(d -> d.ksname + '.' + d.cfname).distinct().sorted().collect(Collectors.joining(", ")));
 
             Version btiVersion = BtiFormat.getInstance().getLatestVersion();
@@ -691,7 +691,7 @@ public class StartupChecks
                             CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getKey(),
                             btiVersion,
                             DatabaseDescriptor.getStorageCompatibilityMode(),
-                            BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION);
+                            BtiFormat.newestVersionOfStorageCompatibilityMode());
 
             if (!withIllegalGenId.isEmpty())
                 throw new StartupException(StartupException.ERR_WRONG_CONFIG,
