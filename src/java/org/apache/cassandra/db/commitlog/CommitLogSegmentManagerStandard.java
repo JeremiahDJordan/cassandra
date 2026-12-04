@@ -64,7 +64,15 @@ public class CommitLogSegmentManagerStandard extends AbstractCommitLogSegmentMan
     public CommitLogSegment createSegment()
     {
         CommitLogSegment segment = super.createSegment();
-        segment.writeLogHeader();
+        try
+        {
+            segment.writeLogHeader();
+        }
+        catch (Throwable t)
+        {
+            segment.abortCreation(t);
+            throw t;
+        }
         return segment;
     }
 }
