@@ -106,7 +106,8 @@ It is tested against Apache Cassandra 5.0.9 and the latest 5.0.x at release time
       A node in CASSANDRA_5 doesn't start beside a node at messaging version 12 (Apache 4.x, or 5.0 in CASSANDRA_4).
     - The path: roll the Apache nodes to DataStax in CASSANDRA_5, then to UPGRADING, then to NONE. While any node still
       runs Apache or CASSANDRA_5, start new and replacement nodes in CASSANDRA_5. Upgrading directly from Apache to
-      UPGRADING has no rollback, and needs a DDL freeze until every node runs UPGRADING.
+      UPGRADING has no rollback, needs a DDL freeze until every node runs UPGRADING, and limits expirations to 2038
+      until NONE.
     - The path ends when the last node at messaging version 13 leaves it. DataStax-only features, DDL and schema columns
       then turn on cluster-wide, and a node no longer starts in CASSANDRA_5. A node in CASSANDRA_5 also doesn't start
       beside a DataStax peer above messaging version 13 that isn't in UPGRADING after CASSANDRA_5.
@@ -447,10 +448,12 @@ Upgrading
     offheap_buffers or offheap_objects. Set a positive memtable_offheap_space, or an allocation
     type that does not allocate off-heap. See CASSANDRA-21019.
     - In storage_compatibility_mode UPGRADING, expirations stay limited to 2038-01-19T03:14:06Z, as in HCD_1,
-      CASSANDRA_4, DSE_6_8 and DSE_6_9; only a node in NONE accepts them up to 2106. Earlier releases lifted the limit
-      in UPGRADING once every node ran 5.0, although the nodes still in HCD_1 or CASSANDRA_4 stored such expirations in
-      formats that read them back as invalid, expiring on 2106-02-07. Clients such as CQLSSTableWriter and the offline
-      tools apply the limit of their configured mode too (see below).
+      CASSANDRA_4 and the DSE modes; only a node in NONE accepts them up to 2106, or, once every node supports them,
+      a node in CASSANDRA_5 or in UPGRADING after CASSANDRA_5, as before. Earlier releases lifted the limit in UPGRADING
+      once every node ran 5.0, although the nodes still in HCD_1 or CASSANDRA_4 stored such expirations in formats that
+      read them back as invalid, expiring on 2106-02-07. Apache Cassandra 5.0 lifts it in UPGRADING once no node runs in
+      CASSANDRA_4. Clients such as CQLSSTableWriter and the offline tools apply the limit of their configured mode too
+      (see below).
     - A node refuses to start on the data of a DataStax Enterprise 5.1, 6.8 or 6.9 node in any other
       storage_compatibility_mode than the one of its DSE release: DSE_5_1, DSE_6_8 or DSE_6_9. This holds for HCD_1, the
       mode of the shipped cassandra.yaml, and for UPGRADING and NONE too, and for a single node: it can no longer go
