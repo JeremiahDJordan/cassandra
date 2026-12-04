@@ -25,6 +25,7 @@ import java.util.UUID;
 
 import com.clearspring.analytics.stream.cardinality.HyperLogLogPlus;
 import com.clearspring.analytics.stream.cardinality.ICardinality;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.ClusteringBoundOrBoundary;
@@ -57,8 +58,14 @@ public class MetadataCollector implements PartitionStatisticsCollector
 
     private long currentPartitionCells = 0;
 
+    // DSE 6 writes the bucket count before CASSANDRA-15164, and fails to add up histograms of different lengths
+    static final int DSE_CELL_COUNT_BUCKETS = 114;
+
     static EstimatedHistogram defaultCellPerPartitionCountHistogram()
     {
+        // EH of 114 can track a max value of 1996099046
+        if (DatabaseDescriptor.getStorageCompatibilityModeForWrites().isDse())
+            return new EstimatedHistogram(DSE_CELL_COUNT_BUCKETS);
         // EH of 118 can track a max value of 4139110981, i.e., > 4B cells
         return new EstimatedHistogram(118);
     }
