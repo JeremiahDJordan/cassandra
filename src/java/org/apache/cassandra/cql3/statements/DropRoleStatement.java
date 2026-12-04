@@ -23,7 +23,6 @@ import org.apache.cassandra.auth.*;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.RoleName;
 import org.apache.cassandra.exceptions.*;
-import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.commons.lang3.builder.ToStringBuilder;
@@ -55,8 +54,6 @@ public class DropRoleStatement extends AuthenticationStatement
     @Override
     public void validate(ClientState state) throws RequestValidationException
     {
-        ApacheUpgradePath.refuseOnDsePath("Changes of roles and permissions are");
-
         // validate login here before authorize to avoid leaking user existence to anonymous users.
         state.ensureNotAnonymous();
 

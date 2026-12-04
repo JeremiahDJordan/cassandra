@@ -17,7 +17,10 @@
  */
 package org.apache.cassandra.cql3.statements;
 
+import java.util.Collections;
 import java.util.Set;
+
+import com.google.common.collect.Sets;
 
 import org.apache.cassandra.auth.*;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -25,7 +28,6 @@ import org.apache.cassandra.cql3.RoleName;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
-import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.ClientState;
 
 import org.apache.commons.lang3.builder.ToStringBuilder;
@@ -33,6 +35,9 @@ import org.apache.commons.lang3.builder.ToStringStyle;
 
 public abstract class PermissionsManagementStatement extends AuthorizationStatement
 {
+    // DSE doesn't have them, and doesn't authorize a role granted one
+    static final Set<Permission> NOT_IN_DSE = Sets.immutableEnumSet(Permission.UNMASK, Permission.SELECT_MASKED);
+
     protected final Set<Permission> permissions;
     protected IResource resource;
     protected final RoleResource grantee;
@@ -44,11 +49,17 @@ public abstract class PermissionsManagementStatement extends AuthorizationStatem
         this.grantee = RoleResource.role(grantee.getName());
     }
 
+    /**
+     * The permissions that ALL leaves out: in DSE_6_8 and DSE_6_9, UNMASK and SELECT_MASKED.
+     */
+    public static Set<Permission> notInAll()
+    {
+        return DatabaseDescriptor.getStorageCompatibilityMode().isDse() ? NOT_IN_DSE : Collections.emptySet();
+    }
+
     @Override
     public void validate(ClientState state) throws RequestValidationException
     {
-        ApacheUpgradePath.refuseOnDsePath("Changes of roles and permissions are");
-
         // validate login here before authorize to avoid leaking user existence to anonymous users.
         state.ensureNotAnonymous();
 

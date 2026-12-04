@@ -130,11 +130,11 @@ DSE 6.9, after the restart that <<going-back-69>> describes):
 
 * Repair of any kind: turn off the OpsCenter Repair Service and scheduled `nodetool repair`, and let running repairs
 finish. Finish the upgrade within `gc_grace_seconds`.
-* Schema changes, TRUNCATE (also over JMX), GRANT, REVOKE, CREATE and DROP of roles and users, ADD and DROP IDENTITY
-and ALTER ROLE ... ACCESS FROM CIDRS, on DSE nodes too. Nodes in a DSE mode, or in `UPGRADING` after one, refuse those
-that clients request; a node in `NONE` takes them.
-* Other role and permission changes, such as ALTER ROLE ... WITH PASSWORD: upgraded nodes take them, but DSE doesn't
-invalidate the auth caches of upgraded nodes when roles or permissions change.
+* Schema changes, TRUNCATE (also over JMX), ADD and DROP IDENTITY, and ACCESS TO DATACENTERS and ACCESS FROM CIDRS in
+CREATE and ALTER ROLE, on DSE nodes too. Nodes in a DSE mode, or in `UPGRADING` after one, refuse those that clients
+request; a node in `NONE` takes them.
+* RESTRICT, row-level grants, GRANT AUTHORIZE FOR and grants of DSE's own permissions on DSE nodes. Upgraded nodes
+ignore them, so a restriction made there doesn't apply on them.
 
 While any node runs in a DSE mode, also don't stream, bootstrap, decommission, move, remove or replace a node, and
 don't run `nodetool import`, `refresh` or `resetlocalschema`: DSE has no definition of the repair, streaming and
@@ -174,6 +174,24 @@ without the port columns.
 
 <<operations>> lists the operations to stop, and until when.
 
+=== Roles and permissions
+
+GRANT, REVOKE and CREATE, ALTER and DROP of roles and users work on DSE nodes and upgraded nodes in every mode. What
+they write on a node in a DSE mode stays readable by DSE after going back.
+
+* In a DSE mode, GRANT ALL and REVOKE ALL leave out UNMASK and SELECT_MASKED, and granting them is refused: DSE doesn't
+let a role granted one log in.
+* A change made on an upgraded node applies on DSE nodes once their cache entries expire (`roles_validity_in_ms` and
+`permissions_validity_in_ms`, 2 minutes by default), and a change made anywhere applies on upgraded nodes after
+`roles_validity`, `permissions_validity` and `credentials_validity`.
+* REVOKE on an upgraded node leaves the grants only DSE has, which DSE nodes keep honouring: PROXY.LOGIN, PROXY.EXECUTE,
+GRANT AUTHORIZE FOR, and UPDATE or TRUNCATE granted without the other. Revoke them on a DSE node.
+* DROP ROLE on an upgraded node leaves the OPTIONS DSE stored for the role in `dse_security.role_options`, which a role
+of that name created again on DSE gets back.
+* Keep `auth_write_consistency_level` and `auth_read_consistency_level` at their defaults, EACH_QUORUM and LOCAL_QUORUM,
+until every node has filled `system_auth.resource_role_permissons_index` (<<finishing>>), so that a fill reads every
+grant an upgraded node made before it.
+
 [#finishing]
 == Finishing the upgrade
 
@@ -184,9 +202,12 @@ In `UPGRADING` and `NONE`, a fully qualified statement prepared on a connection 
 the hash of the query without the keyspace. A driver that prepares it again on a node that doesn't have it can fail
 that request with an ID mismatch, once on each such node.
 
-Once the live nodes agree on the schema, a node in `NONE` adds the grants DSE made to
-`system_auth.resource_role_permissons_index`, once; until then it finds the grants on a dropped resource by reading all
-of `system_auth.role_permissions`.
+Once the live nodes agree on the schema, a node in `NONE` adds the grants of `system_auth.role_permissions` to
+`system_auth.resource_role_permissons_index`, which DSE doesn't have, once; until then it finds the grants on a dropped
+resource by reading all of `system_auth.role_permissions`. A node in `UPGRADING` that was down while the others filled
+the index can grant permissions, also those a CREATE grants its creator, before it learns of the index, and dropping
+the resource then leaves them: make no such change on that node until `nodetool describecluster` shows it with the
+schema version of the others.
 
 Once every node runs in `NONE` and `nodetool describecluster` shows one schema version for all of them, repair. The
 operations in <<operations>> can then resume, materialized views can be created again, and

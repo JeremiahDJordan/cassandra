@@ -179,7 +179,8 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
 
     /**
      * Throws if this node is on the DSE upgrade path (see {@link #isOnDsePath()}): DSE nodes, and DSE after a rollback,
-     * can't take schema changes, truncations and changes of roles and permissions made on this release.
+     * can't take schema changes and truncations made on this release, and the identities and network and CIDR
+     * restrictions of roles have their tables only in NONE.
      *
      * @param changes what is refused, such as "Schema changes are"
      */

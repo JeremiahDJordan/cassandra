@@ -66,8 +66,6 @@ public class CreateRoleStatement extends AuthenticationStatement
     @Override
     public void validate(ClientState state) throws RequestValidationException
     {
-        ApacheUpgradePath.refuseOnDsePath("Changes of roles and permissions are");
-
         opts.validate();
 
         if (role.getRoleName().isEmpty())
@@ -75,11 +73,15 @@ public class CreateRoleStatement extends AuthenticationStatement
 
         if (dcPermissions != null)
         {
+            if (dcPermissions.restrictsAccess())
+                ApacheUpgradePath.refuseOnDsePath("ACCESS TO DATACENTERS is");
             dcPermissions.validate();
         }
 
         if (cidrPermissions != null)
         {
+            if (cidrPermissions.restrictsAccess())
+                ApacheUpgradePath.refuseOnDsePath("ACCESS FROM CIDRS is");
             cidrPermissions.validate();
         }
 

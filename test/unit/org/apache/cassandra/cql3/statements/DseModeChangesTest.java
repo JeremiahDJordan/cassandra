@@ -19,11 +19,14 @@ package org.apache.cassandra.cql3.statements;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Set;
 
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+
+import com.google.common.collect.ImmutableSet;
 
 import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.apache.cassandra.ServerTestUtils;
@@ -36,8 +39,10 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Schema changes, TRUNCATE and changes of roles and permissions that clients request are refused in
- * storage_compatibility_mode DSE_6_8 and DSE_6_9, and in UPGRADING after them, and accepted in the other modes.
+ * Schema changes, TRUNCATE, identities and the datacenter and CIDR restrictions of roles that clients request are
+ * refused in storage_compatibility_mode DSE_6_8 and DSE_6_9, and in UPGRADING after them, and accepted in the other
+ * modes. The other changes of roles and permissions are accepted in every mode; in DSE_6_8 and DSE_6_9 they grant
+ * neither UNMASK nor SELECT_MASKED.
  */
 public class DseModeChangesTest extends CQLTester
 {
@@ -68,6 +73,7 @@ public class DseModeChangesTest extends CQLTester
         useSuperUser();
         executeNet("DROP ROLE IF EXISTS dse_role");
         executeNet("DROP ROLE IF EXISTS dse_other_role");
+        executeNet("DROP ROLE IF EXISTS dse_admin");
     }
 
     @Test
@@ -108,23 +114,77 @@ public class DseModeChangesTest extends CQLTester
         }
     }
 
+    @Test
+    public void testMaskingPermissions() throws Throwable
+    {
+        useSuperUser();
+        String name = createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int)");
+        String table = KEYSPACE + '.' + name;
+        executeNet("CREATE ROLE dse_role");
+        executeNet("CREATE ROLE dse_admin WITH LOGIN = true AND PASSWORD = 'secret'");
+        Set<String> withoutMasking = ImmutableSet.of("ALTER", "AUTHORIZE", "DROP", "MODIFY", "SELECT");
+        Set<String> all = ImmutableSet.<String>builder().addAll(withoutMasking).add("UNMASK", "SELECT_MASKED").build();
+
+        for (StorageCompatibilityMode dseMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9 })
+        {
+            start(dseMode);
+            for (String grant : Arrays.asList("GRANT UNMASK ON " + table + " TO dse_role",
+                                              "GRANT SELECT, SELECT_MASKED ON " + table + " TO dse_role",
+                                              "GRANT ALTER, DROP, SELECT, MODIFY, AUTHORIZE, UNMASK, SELECT_MASKED ON " + table + " TO dse_role"))
+                assertThatThrownBy(() -> executeNet(grant)).isInstanceOf(InvalidQueryException.class)
+                                                           .hasMessage("Granting UNMASK and SELECT_MASKED is refused in storage_compatibility_mode " +
+                                                                       dseMode + ", as DSE doesn't have them");
+            assertGrantAll(table, name, withoutMasking);
+            // by a role granted ALL on the table, which can't be granted UNMASK and SELECT_MASKED
+            executeNet("GRANT ALL ON " + table + " TO dse_admin");
+            useUser("dse_admin", "secret");
+            assertGrantAll(table, name, withoutMasking);
+            useSuperUser();
+            executeNet("REVOKE ALL ON " + table + " FROM dse_admin");
+            start(StorageCompatibilityMode.UPGRADING);
+            assertGrantAll(table, name, all);
+            start(StorageCompatibilityMode.NONE);
+        }
+
+        start(mode);
+        assertGrantAll(table, name, all);
+    }
+
+    private void assertGrantAll(String table, String name, Set<String> granted) throws Throwable
+    {
+        executeNet("GRANT ALL ON " + table + " TO dse_role");
+        assertRows(execute("SELECT permissions FROM system_auth.role_permissions WHERE role = 'dse_role' AND resource = ?", "data/" + KEYSPACE + '/' + name),
+                   row(granted));
+        executeNet("REVOKE ALL ON " + table + " FROM dse_role");
+        assertEmpty(execute("SELECT permissions FROM system_auth.role_permissions WHERE role = 'dse_role' AND resource = ?", "data/" + KEYSPACE + '/' + name));
+    }
+
     private void assertRefused(String mode, String table) throws Throwable
     {
         for (String change : changes(table))
         {
-            String refused = change.startsWith("TRUNCATE") ? "TRUNCATE is"
-                             : change.contains("ROLE") || change.startsWith("GRANT") || change.startsWith("REVOKE")
-                               ? "Changes of roles and permissions are"
-                               : "Schema changes are";
+            if (change.contains("ROLE") || change.startsWith("GRANT") || change.startsWith("REVOKE"))
+            {
+                executeNet(change);
+                continue;
+            }
+            String refused = change.startsWith("TRUNCATE") ? "TRUNCATE is" : "Schema changes are";
             assertThatThrownBy(() -> executeNet(change)).isInstanceOf(InvalidQueryException.class)
                                                         .hasMessage(refusal(refused, mode));
         }
         // statements on tables that DSE's system_auth doesn't have, and a truncation over JMX
-        for (String change : Arrays.asList("ADD IDENTITY 'spiffe://dse' TO ROLE 'dse_role'", "DROP IDENTITY 'spiffe://dse'"))
+        assertThatThrownBy(() -> executeNet("ADD IDENTITY 'spiffe://dse' TO ROLE 'dse_role'")).isInstanceOf(InvalidQueryException.class)
+                                                                                               .hasMessage(refusal("ADD IDENTITY is", mode));
+        assertThatThrownBy(() -> executeNet("DROP IDENTITY 'spiffe://dse'")).isInstanceOf(InvalidQueryException.class)
+                                                                             .hasMessage(refusal("DROP IDENTITY is", mode));
+        for (String change : Arrays.asList("CREATE ROLE dse_other_role WITH ACCESS FROM CIDRS {'region1'}", "ALTER ROLE dse_role WITH ACCESS FROM CIDRS {'region1'}"))
             assertThatThrownBy(() -> executeNet(change)).isInstanceOf(InvalidQueryException.class)
-                                                        .hasMessage(refusal("Changes of roles and permissions are", mode));
-        assertThatThrownBy(() -> executeNet("ALTER ROLE dse_role WITH ACCESS FROM CIDRS {'region1'}")).isInstanceOf(InvalidQueryException.class)
-                                                                                                      .hasMessage(refusal("ACCESS FROM CIDRS is", mode));
+                                                        .hasMessage(refusal("ACCESS FROM CIDRS is", mode));
+        for (String change : Arrays.asList("CREATE ROLE dse_other_role WITH ACCESS TO DATACENTERS {'datacenter1'}", "ALTER ROLE dse_role WITH ACCESS TO DATACENTERS {'datacenter1'}"))
+            assertThatThrownBy(() -> executeNet(change)).isInstanceOf(InvalidQueryException.class)
+                                                        .hasMessage(refusal("ACCESS TO DATACENTERS is", mode));
+        executeNet("CREATE ROLE dse_other_role WITH ACCESS TO ALL DATACENTERS AND ACCESS FROM ALL CIDRS");
+        executeNet("DROP ROLE dse_other_role");
         String[] name = table.split("\\.");
         assertThatThrownBy(() -> StorageService.instance.truncate(name[0], name[1])).hasMessage(refusal("TRUNCATE is", mode));
 
