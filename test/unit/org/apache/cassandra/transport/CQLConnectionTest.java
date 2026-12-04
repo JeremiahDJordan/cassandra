@@ -859,6 +859,40 @@ public class CQLConnectionTest
     }
 
     @Test
+    public void testWholeEnvelopeInFirstFrameOfRefusedLargeMessage()
+    {
+        // an envelope larger than the maximum message size, then a valid one, each making up the whole of a frame that
+        // isn't self-contained
+        TestConsumer consumer = new TestConsumer(new ResultMessage.Void(), Codec.crc(alloc).encoder);
+        AllocationObserver observer = new AllocationObserver(false);
+        ServerConfigurator configurator = ServerConfigurator.builder()
+                                                            .withConsumer(consumer)
+                                                            .withAllocationObserver(observer)
+                                                            .withDecoder(new FixedDecoder())
+                                                            .build();
+        int maxBodySize = 1024;
+        IntFunction<Envelope> envelopeProvider = i -> i == 0 ? randomEnvelope(i, Message.Type.OPTIONS, maxBodySize + 1, maxBodySize + 1)
+                                                             : randomEnvelope(i, Message.Type.OPTIONS);
+        BiConsumer<Client, List<Envelope>> sender = (client, envelopes) -> {
+            client.sendFramePerEnvelopeInOneWrite(envelopes, false);
+        };
+        Set<Integer> answered = new HashSet<>();
+        Predicate<Envelope.Header> responseMatcher = h -> answered.add(h.streamId)
+                                                          && h.type == (h.streamId == 0 ? Message.Type.ERROR : Message.Type.RESULT);
+        long maxMessageSize = DatabaseDescriptor.getNativeTransportMaxMessageSizeInBytes();
+        try
+        {
+            DatabaseDescriptor.setNativeTransportMaxMessageSizeInBytes(maxBodySize);
+            runTest(configurator, Codec.crc(alloc), 2, envelopeProvider, sender, responseMatcher, observer.verifier());
+            assertThat(answered).containsExactlyInAnyOrder(0, 1);
+        }
+        finally
+        {
+            DatabaseDescriptor.setNativeTransportMaxMessageSizeInBytes(maxMessageSize);
+        }
+    }
+
+    @Test
     public void testEnvelopeBodyShorterThanFirstFrameOfLargeMessage()
     {
         // the envelope ends within the first of its two frames
