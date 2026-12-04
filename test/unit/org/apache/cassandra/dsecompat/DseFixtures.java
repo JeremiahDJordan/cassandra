@@ -225,6 +225,18 @@ public final class DseFixtures
     /** The id of {@code clh.t} in the files of {@link #copyKilledNodeFiles}. */
     public static final UUID KILLED_NODE_TABLE_ID = UUID.fromString("5a1e0000-0000-4000-8000-000000000001");
 
+    /**
+     * Removes {@code system_auth.resource_role_permissons_index}, which DSE doesn't have, as on a node that loaded DSE's
+     * schema and doesn't run in NONE yet.
+     */
+    public static void dropResourceRoleIndex()
+    {
+        Schema.instance.transform(schema -> {
+            KeyspaceMetadata keyspace = schema.getNullable(SchemaConstants.AUTH_KEYSPACE_NAME);
+            return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.tables.without(AuthKeyspace.RESOURCE_ROLE_INDEX)));
+        });
+    }
+
     /** {@code system_auth.role_permissions}, in {@link #schemaDataDirectory()}. */
     public static final UUID ROLE_PERMISSIONS_TABLE_ID = UUID.fromString("3afbe79f-2194-31a7-add7-f5ab90d8ec9c");
 
