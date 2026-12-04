@@ -92,6 +92,11 @@ public class CassandraAuthorizerDseTest extends CQLTester
                    row(ImmutableSet.of("SELECT", "BACKUP")));
         assertThat(authorizer.authorize(user, DataResource.table(KEYSPACE, table))).containsExactly(SELECT);
 
+        // the grants on a dropped table, which DSE made without an entry in the index, don't come back with the table
+        executeNet("DROP TABLE " + KEYSPACE + '.' + other);
+        executeNet("CREATE TABLE " + KEYSPACE + '.' + other + " (k int PRIMARY KEY, v int)");
+        assertThat(authorizer.authorize(user, DataResource.table(KEYSPACE, other))).isEmpty();
+
         // the creator's permissions and the proxy grants DSE 6.8.65 wrote
         executeNet("CREATE ROLE dseadmin");
         String fixture = DseFixtures.schemaDataDirectory().resolve(SchemaConstants.AUTH_KEYSPACE_NAME)
