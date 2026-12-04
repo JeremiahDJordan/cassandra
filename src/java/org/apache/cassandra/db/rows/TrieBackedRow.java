@@ -47,6 +47,7 @@ import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.MultiCellCapableType;
+import org.apache.cassandra.db.memtable.TrieCellData;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.tries.BaseTrie;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
@@ -1349,8 +1350,13 @@ public class TrieBackedRow extends AbstractRow
                                            cellData.timestamp(),
                                            cellData.ttl(),
                                            cellData.localDeletionTimeAsUnsignedInt(),
-                                           cloner != null ? cloner.clone(cellData.buffer()) : cellData.buffer(),
+                                           cloner != null ? copyValue(cellData, cloner) : cellData.buffer(),
                                            column.isComplex() ? cellPath(column, pathBytes) : null));
+        }
+
+        private static ByteBuffer copyValue(CellData<?, ?> cellData, HeapCloner cloner)
+        {
+            return cellData instanceof TrieCellData ? ((TrieCellData) cellData).copyValueToHeap() : cloner.clone(cellData.buffer());
         }
 
         private void startRow()
