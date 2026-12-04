@@ -23,6 +23,7 @@ package org.apache.cassandra.service.paxos;
 
 import java.io.IOException;
 import java.util.function.BiFunction;
+import java.util.function.Supplier;
 
 import javax.annotation.Nullable;
 
@@ -46,7 +47,7 @@ import static org.apache.cassandra.service.paxos.Commit.CompareResult.SAME;
 import static org.apache.cassandra.service.paxos.Commit.CompareResult.WAS_REPROPOSED_BY;
 import static org.apache.cassandra.utils.FBUtilities.nowInSeconds;
 
-public class Commit
+public class Commit implements Supplier<Mutation>
 {
     enum CompareResult { SAME, BEFORE, AFTER, IS_REPROPOSAL, WAS_REPROPOSED_BY}
 
@@ -317,6 +318,12 @@ public class Commit
     public Mutation makeMutation()
     {
         return new Mutation(update, PotentialTxnConflicts.ALLOW);
+    }
+
+    @Override
+    public Mutation get()
+    {
+        return makeMutation();
     }
 
     @Override

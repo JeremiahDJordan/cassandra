@@ -49,6 +49,7 @@ import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.ReplicaPlan.ForWrite;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.RequestCallback;
+import org.apache.cassandra.service.paxos.Commit;
 import org.apache.cassandra.service.writes.thresholds.CoordinatorWriteWarnings;
 import org.apache.cassandra.service.writes.thresholds.WriteWarningContext;
 import org.apache.cassandra.service.writes.thresholds.WriteWarningsSnapshot;
@@ -394,7 +395,10 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
             }
             else
             {
-                StorageProxy.submitHint(hintOnFailure.get(), replicaPlan.lookup(from), null);
+                if (hintOnFailure instanceof Commit)
+                    StorageProxy.submitHint((Commit) hintOnFailure, replicaPlan.lookup(from));
+                else
+                    StorageProxy.submitHint(hintOnFailure.get(), replicaPlan.lookup(from), null);
             }
         }
     }

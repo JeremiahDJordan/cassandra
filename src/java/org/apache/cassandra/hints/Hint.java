@@ -103,8 +103,14 @@ public final class Hint
             // filter out partition update for tables that have been truncated since hint's creation
             Mutation filtered = mutation;
             for (TableId id : mutation.getTableIds())
+            {
                 if (creationTime <= SystemKeyspace.getTruncatedAt(id))
+                {
                     filtered = filtered.without(id);
+                    if (filtered == null)
+                        return ImmediateFuture.success(null);
+                }
+            }
 
             if (!filtered.isEmpty())
                 return filtered.applyFuture();
