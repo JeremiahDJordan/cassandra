@@ -236,7 +236,7 @@ public class UnfilteredSerializer
             header.writeLocalDeletionTime(pkLiveness.localExpirationTime(), out);
         }
         if ((flags & HAS_DELETION) != 0)
-            header.writeDeletionTime(deletion.time(), out);
+            header.writeDeletionTime(deletion.time(), helper.hasUIntDeletionTime, out);
 
         if ((flags & HAS_ALL_COLUMNS) == 0)
             Columns.serializer.serializeSubset(row.columns(), headerColumns, out);
@@ -259,7 +259,7 @@ public class UnfilteredSerializer
                     if (cd.column.isSimple())
                         Cell.serializer.serialize((Cell<?>) cd, column, out, pkLiveness, header);
                     else
-                        writeComplexColumn((ComplexColumnData) cd, column, (flags & HAS_COMPLEX_DELETION) != 0, pkLiveness, header, out);
+                        writeComplexColumn((ComplexColumnData) cd, column, (flags & HAS_COMPLEX_DELETION) != 0, pkLiveness, helper, out);
                 }
                 catch (IOException e)
                 {
@@ -276,11 +276,12 @@ public class UnfilteredSerializer
         }
     }
 
-    private void writeComplexColumn(ComplexColumnData data, ColumnMetadata column, boolean hasComplexDeletion, LivenessInfo rowLiveness, SerializationHeader header, DataOutputPlus out)
+    private void writeComplexColumn(ComplexColumnData data, ColumnMetadata column, boolean hasComplexDeletion, LivenessInfo rowLiveness, SerializationHelper helper, DataOutputPlus out)
     throws IOException
     {
+        SerializationHeader header = helper.header;
         if (hasComplexDeletion)
-            header.writeDeletionTime(data.complexDeletion(), out);
+            header.writeDeletionTime(data.complexDeletion(), helper.hasUIntDeletionTime, out);
 
         out.writeUnsignedVInt32(data.cellsCount());
         for (Cell<?> cell : data)
@@ -296,19 +297,19 @@ public class UnfilteredSerializer
 
         if (header.isForSSTable())
         {
-            out.writeUnsignedVInt(serializedMarkerBodySize(marker, header, previousUnfilteredSize, version));
+            out.writeUnsignedVInt(serializedMarkerBodySize(marker, helper, previousUnfilteredSize, version));
             out.writeUnsignedVInt(previousUnfilteredSize);
         }
 
         if (marker.isBoundary())
         {
             RangeTombstoneBoundaryMarker bm = (RangeTombstoneBoundaryMarker)marker;
-            header.writeDeletionTime(bm.endDeletionTime(), out);
-            header.writeDeletionTime(bm.startDeletionTime(), out);
+            header.writeDeletionTime(bm.endDeletionTime(), helper.hasUIntDeletionTime, out);
+            header.writeDeletionTime(bm.startDeletionTime(), helper.hasUIntDeletionTime, out);
         }
         else
         {
-            header.writeDeletionTime(((RangeTombstoneBoundMarker)marker).deletionTime(), out);
+            header.writeDeletionTime(((RangeTombstoneBoundMarker)marker).deletionTime(), helper.hasUIntDeletionTime, out);
         }
     }
 
@@ -360,7 +361,7 @@ public class UnfilteredSerializer
             size += header.localDeletionTimeSerializedSize(pkLiveness.localExpirationTime());
         }
         if (!deletion.isLive())
-            size += header.deletionTimeSerializedSize(deletion.time());
+            size += header.deletionTimeSerializedSize(deletion.time(), helper.hasUIntDeletionTime);
 
         if (!hasAllColumns)
             size += Columns.serializer.serializedSubsetSize(row.columns(), header.columns(isStatic));
@@ -373,16 +374,17 @@ public class UnfilteredSerializer
             if (data.column.isSimple())
                 return v + Cell.serializer.serializedSize((Cell<?>) data, column, pkLiveness, header);
             else
-                return v + sizeOfComplexColumn((ComplexColumnData) data, column, hasComplexDeletion, pkLiveness, header);
+                return v + sizeOfComplexColumn((ComplexColumnData) data, column, hasComplexDeletion, pkLiveness, helper);
         }, size);
     }
 
-    private long sizeOfComplexColumn(ComplexColumnData data, ColumnMetadata column, boolean hasComplexDeletion, LivenessInfo rowLiveness, SerializationHeader header)
+    private long sizeOfComplexColumn(ComplexColumnData data, ColumnMetadata column, boolean hasComplexDeletion, LivenessInfo rowLiveness, SerializationHelper helper)
     {
+        SerializationHeader header = helper.header;
         long size = 0;
 
         if (hasComplexDeletion)
-            size += header.deletionTimeSerializedSize(data.complexDeletion());
+            size += header.deletionTimeSerializedSize(data.complexDeletion(), helper.hasUIntDeletionTime);
 
         size += TypeSizes.sizeofUnsignedVInt(data.cellsCount());
         for (Cell<?> cell : data)
@@ -396,11 +398,12 @@ public class UnfilteredSerializer
         assert !helper.header.isForSSTable();
         return 1 // flags
              + ClusteringBoundOrBoundary.serializer.serializedSize(marker.clustering(), version, helper.header.clusteringTypes())
-             + serializedMarkerBodySize(marker, helper.header, previousUnfilteredSize, version);
+             + serializedMarkerBodySize(marker, helper, previousUnfilteredSize, version);
     }
 
-    private long serializedMarkerBodySize(RangeTombstoneMarker marker, SerializationHeader header, long previousUnfilteredSize, int version)
+    private long serializedMarkerBodySize(RangeTombstoneMarker marker, SerializationHelper helper, long previousUnfilteredSize, int version)
     {
+        SerializationHeader header = helper.header;
         long size = 0;
         if (header.isForSSTable())
             size += TypeSizes.sizeofUnsignedVInt(previousUnfilteredSize);
@@ -408,12 +411,12 @@ public class UnfilteredSerializer
         if (marker.isBoundary())
         {
             RangeTombstoneBoundaryMarker bm = (RangeTombstoneBoundaryMarker)marker;
-            size += header.deletionTimeSerializedSize(bm.endDeletionTime());
-            size += header.deletionTimeSerializedSize(bm.startDeletionTime());
+            size += header.deletionTimeSerializedSize(bm.endDeletionTime(), helper.hasUIntDeletionTime);
+            size += header.deletionTimeSerializedSize(bm.startDeletionTime(), helper.hasUIntDeletionTime);
         }
         else
         {
-           size += header.deletionTimeSerializedSize(((RangeTombstoneBoundMarker)marker).deletionTime());
+           size += header.deletionTimeSerializedSize(((RangeTombstoneBoundMarker)marker).deletionTime(), helper.hasUIntDeletionTime);
         }
         return size;
     }
