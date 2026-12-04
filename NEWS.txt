@@ -209,6 +209,9 @@ Behaviour that differs from HCD 1.2:
       with these settings can switch from mmap to direct I/O. Set `commitlog_disk_access_mode: mmap` to keep mmap.
     - The commit log doesn't follow `disk_access_mode`. HCD 1.2 used buffered segments for an uncompressed commit
       log when `disk_access_mode` was `standard`; set `commitlog_disk_access_mode: standard` to keep them.
+    - With `commitlog_disk_access_mode: standard` and an uncompressed commit log, a segment is fsynced only when a
+      sync flushes, as compressed and encrypted ones are, not each time a sync marker is written (about every 100 ms
+      in periodic mode), as HCD 1.2 did.
     - When a memtable flush of a table in a keyspace being replayed, of one of its indexes or of the batchlog, fails
       during commit log replay at startup and startup continues (under disk_failure_policy best_effort or ignore, or
       under any policy when the failure isn't a disk error), the replayed commit log segments are moved into the

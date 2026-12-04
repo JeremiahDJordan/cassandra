@@ -29,6 +29,8 @@ import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.SimpleCachedBufferPool;
+import org.apache.cassandra.utils.SyncUtil;
+import org.mockito.MockedStatic;
 import org.mockito.internal.creation.MockSettingsImpl;
 
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
@@ -39,6 +41,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
 public class UncompressedSegmentTest
@@ -104,6 +107,22 @@ public class UncompressedSegmentTest
         assertThat(channel.file).isEqualTo(seg.buffer.array());
         assertThat(size.get()).isEqualTo(SEGMENT_SIZE);
         assertThat(seg.onDiskSize()).isEqualTo(SEGMENT_SIZE);
+    }
+
+    @Test
+    public void testOnlyFlushSyncs() throws IOException
+    {
+        ShortWriteChannel channel = new ShortWriteChannel(SEGMENT_SIZE, SEGMENT_SIZE);
+        UncompressedSegment seg = segment(channel.channel);
+
+        try (MockedStatic<SyncUtil> syncUtil = mockStatic(SyncUtil.class))
+        {
+            seg.write(0, SEGMENT_SIZE);
+            syncUtil.verifyNoInteractions();
+
+            seg.flush(0, SEGMENT_SIZE);
+            syncUtil.verify(() -> SyncUtil.force(channel.channel, true));
+        }
     }
 
     private UncompressedSegment segment(FileChannel channel)
