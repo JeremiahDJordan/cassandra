@@ -131,6 +131,9 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     // whether a ring member runs Apache Cassandra 5.0 or CASSANDRA_5 at 13, or has an unknown version
     private volatile boolean apacheOrUnknownPeer;
 
+    // whether a ring member runs in DSE_6_8 or DSE_6_9, or doesn't advertise its mode
+    private volatile boolean dseOrUnknownPeer;
+
     private ApacheUpgradePath()
     {
     }
@@ -174,12 +177,13 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     }
 
     /**
-     * Whether a node in DSE_6_8 or DSE_6_9 may be in the ring: this node runs in one of them. While one may, this node
-     * computes its schema version over the schema tables and columns DSE 6.8 and 6.9 hash.
+     * Whether a node in DSE_6_8 or DSE_6_9 may be in the ring: this node runs in one of them, or in UPGRADING after one
+     * of them beside a ring member that runs in one of them or doesn't advertise its mode. While one may, this node
+     * computes its schema version over the schema tables and columns DSE 6.8 and 6.9 hash, so that it agrees with it.
      */
     public static boolean mayHaveDseModeNodes()
     {
-        return mode().isDse();
+        return mode().isDse() || (isOnDsePath() && instance.dseOrUnknownPeer);
     }
 
     /**
@@ -298,8 +302,9 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
         lastCompatibilityMode = recordAfterStart(mode, previous);
         recordChanged = lastCompatibilityMode != previous || (lastCompatibilityMode == null && file.exists());
         // the versions of the ring members are unknown until gossip starts, so a node in UPGRADING after CASSANDRA_5
-        // loads its schema with Apache's schema columns
+        // loads its schema with Apache's schema columns, and one after DSE_6_8 or DSE_6_9 with DSE's
         apacheOrUnknownPeer = true;
+        dseOrUnknownPeer = true;
     }
 
     private static File file()
@@ -407,6 +412,11 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
             case STATUS:
             case STATUS_WITH_PORT:
                 refresh(null);
+                break;
+            default:
+                // the modes of the members decide the schema columns on the DSE upgrade path
+                if (state == GOSSIP_STATE && isOnDsePath())
+                    refresh(null);
         }
     }
 
@@ -425,21 +435,25 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     {
         boolean wasActive = isActive();
         boolean usedApacheSchemaColumns = usesApacheSchemaColumns();
+        boolean hadDseModeNodes = mayHaveDseModeNodes();
         decide(removed);
         if (wasActive != isActive())
             PeerCheckCache.peersChanged();
-        if (usedApacheSchemaColumns != usesApacheSchemaColumns())
+        if (usedApacheSchemaColumns != usesApacheSchemaColumns() || hadDseModeNodes != mayHaveDseModeNodes())
             Stage.MIGRATION.execute(Schema.instance::reloadSchemaAndAnnounceVersion);
     }
 
     /**
      * Decides, from the versions of the ring members other than {@code removed}, whether a member runs Apache
-     * Cassandra 5.0 or CASSANDRA_5 at messaging version 13, and whether one does or has an unknown version.
+     * Cassandra 5.0 or CASSANDRA_5 at messaging version 13, and whether one does or has an unknown version; and, from
+     * their modes, whether one runs in DSE_6_8 or DSE_6_9 or doesn't advertise its mode.
      */
     private void decide(@Nullable InetAddressAndPort removed)
     {
         boolean apache = false;
         boolean unknown = false;
+        boolean dse = false;
+        boolean onDsePath = isOnDsePath();
         InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
         for (InetAddressAndPort endpoint : StorageService.instance.getTokenMetadata().getAllEndpoints())
         {
@@ -453,9 +467,21 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
                 unknown = true;
             else if (version == MessagingService.VERSION_50 && isApacheAt13(peer))
                 apache = true;
+
+            if (onDsePath && !dse)
+            {
+                Modes modes = peer == null ? null : Modes.parse(value(peer, GOSSIP_STATE));
+                dse = modes == null || modes.mode == null || isDseMode(modes.mode);
+            }
         }
         apachePeer = apache;
         apacheOrUnknownPeer = apache || unknown;
+        dseOrUnknownPeer = dse;
+    }
+
+    private static boolean isDseMode(String mode)
+    {
+        return StorageCompatibilityMode.DSE_6_8.name().equals(mode) || StorageCompatibilityMode.DSE_6_9.name().equals(mode);
     }
 
     /**
