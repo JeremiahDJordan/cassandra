@@ -55,4 +55,13 @@ abstract class LongMultiNodeQueryTester extends MultiNodeQueryTester
 
         return scenarios;
     }
+
+    /**
+     * Every {@code splits}-th data model, starting from the {@code split}-th, for a class split into {@code splits}
+     * classes to stay within the per-class test timeout.
+     */
+    protected static List<Object[]> params(int split, int splits) throws Throwable
+    {
+        return splitParams(params(), split, splits);
+    }
 }
