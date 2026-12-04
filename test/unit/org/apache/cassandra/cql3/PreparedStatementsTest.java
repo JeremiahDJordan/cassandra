@@ -49,8 +49,10 @@ import org.apache.cassandra.serializers.Int32Serializer;
 import org.apache.cassandra.serializers.UTF8Serializer;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
+import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.SimpleClient;
 import org.apache.cassandra.transport.messages.ResultMessage;
@@ -751,6 +753,21 @@ public class PreparedStatementsTest extends CQLTester
         assertRowsNet(rs,
                       row(false, 20, 200, 300, null));
         assertEquals(rs.getColumnDefinitions().size(), 5);
+    }
+
+    @Test
+    public void testNotAppliedLwtPreparedBeforeAddColumn()
+    {
+        // Executed after the ALTER, the statement reads the table version it was prepared with
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v1 int)");
+        execute("INSERT INTO %s (pk, v1) VALUES (0, 0)");
+        CQLStatement statement = QueryProcessor.parseStatement(formatQuery("INSERT INTO %s (pk, v1) VALUES (0, 1) IF NOT EXISTS"), ClientState.forInternalCalls());
+        alterTable("ALTER TABLE %s ADD v2 int");
+
+        ResultMessage.Rows rows = (ResultMessage.Rows) statement.execute(QueryState.forInternalCalls(),
+                                                                         QueryOptions.forInternalCalls(ConsistencyLevel.QUORUM, Collections.emptyList()),
+                                                                         Dispatcher.RequestTime.forImmediateExecution());
+        assertEquals("[applied], pk, v1", rows.result.metadata.names.stream().map(c -> c.name.toString()).collect(Collectors.joining(", ")));
     }
 
     @Test
