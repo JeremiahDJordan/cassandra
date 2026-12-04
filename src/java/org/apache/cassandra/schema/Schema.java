@@ -18,6 +18,7 @@
 package org.apache.cassandra.schema;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -91,7 +92,13 @@ public class Schema implements SchemaProvider
 
     public static final Schema instance = new Schema();
 
+    // the suffix of the LocalStrategy keyspace DSE creates for a classic graph, beside the graph's other keyspaces
+    private static final String DSE_GRAPH_PRIVATE_SUFFIX = "_pvt";
+
     private volatile Keyspaces distributedKeyspaces = Keyspaces.none();
+    // distributedKeyspaces without LocalStrategy (the same object when none has it), see getNonLocalStrategyKeyspaces();
+    // written only by setDistributedKeyspaces, under the Schema monitor, after distributedKeyspaces
+    private volatile Keyspaces nonLocalStrategyKeyspaces = Keyspaces.none();
 
     private final Keyspaces localKeyspaces;
 
@@ -173,7 +180,7 @@ public class Schema implements SchemaProvider
         else
             reload(previous, ksm);
 
-        distributedKeyspaces = distributedKeyspaces.withAddedOrUpdated(ksm);
+        setDistributedKeyspaces(distributedKeyspaces.withAddedOrUpdated(ksm));
     }
 
     private synchronized void loadNew(KeyspaceMetadata ksm)
@@ -268,6 +275,26 @@ public class Schema implements SchemaProvider
     }
 
     /**
+     * The {@link #distributedKeyspaces()} whose replication strategy is not {@link LocalStrategy}: the keyspaces
+     * that own token ranges, all but DSE's local keyspaces outside tests.
+     */
+    public Keyspaces getNonLocalStrategyKeyspaces()
+    {
+        return nonLocalStrategyKeyspaces;
+    }
+
+    private synchronized void setDistributedKeyspaces(Keyspaces keyspaces)
+    {
+        // distributedKeyspaces first, so that a reader that finds a newly added keyspace in the filtered list also
+        // finds its metadata; while a keyspace is dropped, the filtered list may name it a moment longer, as any
+        // snapshot of the keyspace names taken before the drop does
+        distributedKeyspaces = keyspaces;
+        nonLocalStrategyKeyspaces = keyspaces.stream().anyMatch(ksm -> ksm.params.replication.klass == LocalStrategy.class)
+                                    ? keyspaces.filter(ksm -> ksm.params.replication.klass != LocalStrategy.class)
+                                    : keyspaces;
+    }
+
+    /**
      * Compute the largest gc grace seconds amongst all the tables
      * @return the largest gcgs.
      */
@@ -287,7 +314,7 @@ public class Schema implements SchemaProvider
      */
     private synchronized void unload(KeyspaceMetadata ksm)
     {
-        distributedKeyspaces = distributedKeyspaces.without(ksm.name);
+        setDistributedKeyspaces(distributedKeyspaces.without(ksm.name));
 
         this.tableMetadataRefCache = tableMetadataRefCache.withRemovedRefs(ksm);
 
@@ -605,8 +632,19 @@ public class Schema implements SchemaProvider
     public synchronized void mergeAndUpdateVersion(SchemaTransformationResult result, boolean dropData)
     {
         result = localDiff(result);
-        assert CassandraRelevantProperties.TEST_ALLOW_LOCAL_STRATEGY.getBoolean()
-               || result.after.getKeyspaces().stream().noneMatch(ksm -> ksm.params.replication.klass == LocalStrategy.class) : "LocalStrategy should not be used";
+        if (!CassandraRelevantProperties.TEST_ALLOW_LOCAL_STRATEGY.getBoolean())
+        {
+            List<String> refused = new ArrayList<>();
+            for (KeyspaceMetadata keyspace : result.after.getKeyspaces())
+            {
+                if (isRefusedLocalStrategyKeyspace(keyspace))
+                    refused.add(keyspace.name);
+            }
+            if (!refused.isEmpty())
+                throw new ConfigurationException(format("LocalStrategy isn't taken for keyspace %s: only DSE's local keyspaces and the private keyspace " +
+                                                        "of a classic DSE graph, without tables, use it. Drop it on DSE before the upgrade, " +
+                                                        "with its classic graph if it belongs to one", String.join(", ", refused)));
+        }
         schemaChangeNotifier.notifyPreChanges(result);
         merge(result.diff, dropData);
         updateVersion(result.after.getVersion());
@@ -800,6 +838,18 @@ public class Schema implements SchemaProvider
         return updateHandler instanceof DefaultSchemaUpdateHandler
                ? ((DefaultSchemaUpdateHandler) updateHandler).getOutstandingSchemaVersions()
                : Collections.emptyMap();
+    }
+
+    /**
+     * The distributed schema refuses {@link LocalStrategy}, except for
+     * {@link SchemaConstants#DSE_LOCAL_STRATEGY_KEYSPACE_NAMES} and the keyspace {@code <g>_pvt}, without tables, that
+     * DSE creates for a classic graph {@code <g>}, also once the graph's other keyspaces are dropped.
+     */
+    private static boolean isRefusedLocalStrategyKeyspace(KeyspaceMetadata ksm)
+    {
+        return ksm.params.replication.klass == LocalStrategy.class
+               && !SchemaConstants.isDseLocalStrategyKeyspace(ksm.name)
+               && !(ksm.name.endsWith(DSE_GRAPH_PRIVATE_SUFFIX) && ksm.tables.size() == 0);
     }
 
     /**

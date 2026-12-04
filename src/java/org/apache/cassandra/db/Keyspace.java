@@ -838,7 +838,18 @@ public class Keyspace
         return Schema.instance.getKeyspaces().stream().map(Schema.instance::getKeyspaceInstance).filter(Objects::nonNull);
     }
 
+    /**
+     * @return the distributed keyspaces that own token ranges, see {@link Schema#getNonLocalStrategyKeyspaces()}
+     */
     public static Iterable<Keyspace> nonLocalStrategy()
+    {
+        return Iterables.transform(Schema.instance.getNonLocalStrategyKeyspaces().names(), Keyspace::open);
+    }
+
+    /**
+     * @return every distributed keyspace, {@link Schema#getNonLocalStrategyKeyspaces()} and DSE 6's local ones
+     */
+    public static Iterable<Keyspace> distributed()
     {
         return Iterables.transform(Schema.instance.distributedKeyspaces().names(), Keyspace::open);
     }
