@@ -20,6 +20,7 @@ package org.apache.cassandra.db;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Collections;
 import java.util.Random;
 
 import org.junit.Before;
@@ -31,8 +32,13 @@ import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.partitions.SingletonUnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
@@ -40,6 +46,10 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.INT_DELETION_TIME_ROW;
+import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.UINT_DELETION_TIME_ROW;
+import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.setsRow;
+import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.setsTable;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -167,6 +177,68 @@ public class ReadResponseTest
         ReadResponse response2 = command1.createResponse(EmptyIterators.unfilteredPartition(metadata), rdi2);
 
         assertEquals(response1.digest(command1), response2.digest(command2));
+    }
+
+    @Test
+    public void testLiveComplexDeletionForPeerVersions() throws IOException
+    {
+        TableMetadata sets = setsTable();
+        Row row = setsRow(sets);
+        PartitionUpdate update = PartitionUpdate.singleRowUpdate(sets, sets.partitioner.decorateKey(Int32Type.instance.decompose(0)), row);
+        ReadCommand command = command(0, sets);
+        PartitionRangeReadCommand rangeCommand = PartitionRangeReadCommand.allDataRead(sets, FBUtilities.nowInSeconds());
+        MultiRangeReadCommand multiRangeCommand = MultiRangeReadCommand.create(rangeCommand, Collections.singletonList(rangeCommand.dataRange().keyRange()), true);
+
+        // responses created for a peer at one version and sent at each version
+        for (int peerVersion : new int[]{ MessagingService.VERSION_3014, MessagingService.VERSION_40, MessagingService.VERSION_DS_12, MessagingService.current_version })
+        {
+            ReadResponse response = command.createResponse(new SingletonUnfilteredPartitionIterator(update.unfilteredIterator()),
+                                                           new StubRepairedDataInfo(ByteBufferUtil.EMPTY_BYTE_BUFFER, true),
+                                                           peerVersion);
+            ReadResponse multiRangeResponse = multiRangeCommand.createResponse(new SingletonUnfilteredPartitionIterator(update.unfilteredIterator()), null, peerVersion);
+            assertEquals(peerVersion, ((ReadResponse.DataResponse) response).dataSerializationVersion);
+            assertEquals(peerVersion, ((MultiRangeReadResponse.DataResponse) multiRangeResponse).dataSerializationVersion);
+            assertRow(response, command, row);
+            assertRow(multiRangeResponse, multiRangeCommand, row);
+
+            for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_11,
+                                          MessagingService.VERSION_DS_12, MessagingService.VERSION_DSE_68 })
+            {
+                assertResponseRow(ReadResponse.serializer, response, command, version, INT_DELETION_TIME_ROW, row);
+                assertResponseRow(MultiRangeReadResponse.serializer, multiRangeResponse, multiRangeCommand, version, INT_DELETION_TIME_ROW, row);
+            }
+            for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_20 })
+            {
+                assertResponseRow(ReadResponse.serializer, response, command, version, UINT_DELETION_TIME_ROW, row);
+                assertResponseRow(MultiRangeReadResponse.serializer, multiRangeResponse, multiRangeCommand, version, UINT_DELETION_TIME_ROW, row);
+            }
+        }
+    }
+
+    private static void assertResponseRow(IVersionedSerializer<ReadResponse> serializer, ReadResponse response, ReadCommand command,
+                                          int version, String expectedRow, Row row) throws IOException
+    {
+        long size = serializer.serializedSize(response, version);
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            serializer.serialize(response, out, version);
+            assertEquals(size, out.getLength());
+            assertTrue("version " + version, ByteBufferUtil.bytesToHex(out.buffer()).contains(expectedRow));
+
+            try (DataInputBuffer in = new DataInputBuffer(out.buffer(), false))
+            {
+                assertRow(serializer.deserialize(in, version), command, row);
+            }
+        }
+    }
+
+    private static void assertRow(ReadResponse response, ReadCommand command, Row row)
+    {
+        try (UnfilteredPartitionIterator partitions = response.makeIterator(command);
+             UnfilteredRowIterator partition = partitions.next())
+        {
+            assertEquals(row, partition.next());
+        }
     }
 
     private void verifySerDe(ReadResponse response) {

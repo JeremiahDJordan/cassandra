@@ -44,6 +44,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.metrics.TableMetrics;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
@@ -148,7 +149,7 @@ public class MultiRangeReadCommand extends ReadCommand implements MultiPartition
 
         return isDigestQuery()
                ? ReadResponse.createDigestResponse(iterator, this)
-               : MultiRangeReadResponse.createDataResponse(iterator, this);
+               : MultiRangeReadResponse.createDataResponse(iterator, this, MessagingService.current_version);
     }
 
     @Override
@@ -256,10 +257,10 @@ public class MultiRangeReadCommand extends ReadCommand implements MultiPartition
     }
 
     @Override
-    public ReadResponse createResponse(UnfilteredPartitionIterator iterator, RepairedDataInfo rdi)
+    public ReadResponse createResponse(UnfilteredPartitionIterator iterator, RepairedDataInfo rdi, int version)
     {
         assert !isDigestQuery();
-        return MultiRangeReadResponse.createDataResponse(iterator, this);
+        return MultiRangeReadResponse.createDataResponse(iterator, this, version);
     }
 
     @Override
