@@ -38,9 +38,12 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.format.Version;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileOutputStreamPlus;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.mockito.Mockito;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -272,5 +275,28 @@ public class SSTableFormatTest
         // Selected sstable format '%s' is not available
         assertThatExceptionOfType(ConfigurationException.class).isThrownBy(() -> configure(expected1, factory("bbb", Format1.class)))
                                                                .withMessageContainingAll("Selected sstable format", "aaa", "is not available");
+    }
+
+    @Test
+    public void testDefaultFormatPerStorageCompatibilityMode()
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            ImmutableMap.of(StorageCompatibilityMode.CASSANDRA_4, BigFormat.NAME,
+                            StorageCompatibilityMode.HCD_1, BtiFormat.NAME,
+                            StorageCompatibilityMode.CASSANDRA_5, BtiFormat.NAME,
+                            StorageCompatibilityMode.UPGRADING, BtiFormat.NAME,
+                            StorageCompatibilityMode.NONE, BtiFormat.NAME)
+                        .forEach((m, expected) -> {
+                            DatabaseDescriptor.setStorageCompatibilityMode(m);
+                            configure(expected0, factory(BigFormat.NAME, Format1.class), factory(BtiFormat.NAME, Format2.class));
+                            verifySelectedFormat(expected);
+                        });
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 }
