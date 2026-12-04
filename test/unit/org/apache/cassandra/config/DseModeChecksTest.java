@@ -21,6 +21,8 @@ import java.util.function.Consumer;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.EncryptionOptions.ServerEncryptionOptions;
+import org.apache.cassandra.config.EncryptionOptions.ServerEncryptionOptions.InternodeEncryption;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.service.StorageProxy;
@@ -47,9 +49,7 @@ public class DseModeChecksTest
     @Test
     public void testConfiguration()
     {
-        Config config = new Config();
-        config.flush_compression = Config.FlushCompression.table;
-        assertThatCode(() -> DseModeChecks.validateConfiguration(config)).doesNotThrowAnyException();
+        assertAccepted(c -> {});
 
         assertRefused("flush_compression: adaptive", c -> c.flush_compression = Config.FlushCompression.adaptive);
         assertRefused("flush_compression: none", c -> c.flush_compression = Config.FlushCompression.none);
@@ -64,6 +64,29 @@ public class DseModeChecksTest
         assertRefused("-Dcassandra.sai.version.selector.class=com.example.Selector", new WithProperties().set(SAI_VERSION_SELECTOR_CLASS, "com.example.Selector"));
         assertRefused("-Dcassandra.sstable.checksums.type=XXHASH64", new WithProperties().set(SSTABLE_CHECKSUM_TYPE, "XXHASH64"));
         assertRefused("-Dcassandra.sstable.compression.selector.class=com.example.Selector", new WithProperties().set(SSTABLE_COMPRESSION_SELECTOR_CLASS, "com.example.Selector"));
+    }
+
+    @Test
+    public void testInternodeEncryption()
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+            for (InternodeEncryption encryption : new InternodeEncryption[]{ InternodeEncryption.all, InternodeEncryption.dc, InternodeEncryption.rack })
+            {
+                ServerEncryptionOptions options = new ServerEncryptionOptions().withInternodeEncryption(encryption).withLegacySslStoragePort(true);
+                assertAccepted(c -> c.server_encryption_options = options);
+                assertAccepted(c -> c.server_encryption_options = options.withOptional(false));
+                assertRefused("server_encryption_options.optional isn't allowed in storage_compatibility_mode DSE_6_8",
+                              c -> c.server_encryption_options = options.withOptional(true));
+                assertAccepted(c -> c.server_encryption_options = options.withLegacySslStoragePort(false));
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 
     @Test
@@ -89,6 +112,14 @@ public class DseModeChecksTest
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             Paxos.setPaxosVariant(variant);
         }
+    }
+
+    private static void assertAccepted(Consumer<Config> change)
+    {
+        Config config = new Config();
+        config.flush_compression = Config.FlushCompression.table;
+        change.accept(config);
+        assertThatCode(() -> DseModeChecks.validateConfiguration(config)).doesNotThrowAnyException();
     }
 
     private static void assertRefused(String refusal, Consumer<Config> change)
