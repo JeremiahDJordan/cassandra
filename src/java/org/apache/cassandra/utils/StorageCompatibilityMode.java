@@ -51,6 +51,17 @@ public enum StorageCompatibilityMode
     HCD_1(4),
 
     /**
+     * Write only what DSE 6.8 reads, so that a cluster upgraded in place from DSE 6.8 can go back to it. Use it to
+     * upgrade from DSE 6.8, then move to {@link #UPGRADING} and {@link #NONE}.
+     */
+    DSE_6_8(4),
+
+    /**
+     * As {@link #DSE_6_8}, for a cluster upgraded in place from DSE 6.9.
+     */
+    DSE_6_9(4),
+
+    /**
      * Write only what Apache Cassandra 5.0 reads, and talk to the other nodes as Apache Cassandra 5.0 does, so that
      * Apache Cassandra 5.0 nodes can share the cluster and every node can go back to Apache Cassandra 5.0: messaging
      * version {@link MessagingService#VERSION_50} for storage and internode connections, and Apache Cassandra 5.0's
@@ -92,6 +103,14 @@ public enum StorageCompatibilityMode
     public boolean isBefore(int major)
     {
         return this.major < major;
+    }
+
+    /**
+     * Whether this is the mode of a cluster upgraded from DSE: {@link #DSE_6_8} or {@link #DSE_6_9}.
+     */
+    public boolean isDse()
+    {
+        return this == DSE_6_8 || this == DSE_6_9;
     }
 
     /**
