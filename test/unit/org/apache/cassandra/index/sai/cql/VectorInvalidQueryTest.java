@@ -200,6 +200,17 @@ public class VectorInvalidQueryTest extends SAITester
     }
 
     @Test
+    public void disallowZeroStaticVectorsWithCosineSimilarity()
+    {
+        createTable(KEYSPACE, "CREATE TABLE %s (pk int, ck int, value vector<float, 2> static, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(value) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'cosine'}");
+
+        assertThatThrownBy(() -> execute("INSERT INTO %s (pk, value) VALUES (0, [0.0, 0.0])")).isInstanceOf(InvalidRequestException.class);
+        assertThatThrownBy(() -> execute("INSERT INTO %s (pk, ck, value) VALUES (0, 0, ?)", vectorOf(1, Float.NaN))).isInstanceOf(InvalidRequestException.class);
+        assertEmpty(execute("SELECT * FROM %s"));
+    }
+
+    @Test
     public void disallowZeroVectorsWithDefaultSimilarity()
     {
         createTable(KEYSPACE, "CREATE TABLE %s (pk int primary key, value vector<float, 2>)");
