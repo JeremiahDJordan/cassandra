@@ -86,7 +86,6 @@ import org.apache.cassandra.utils.memory.BufferPools;
 import static org.apache.cassandra.config.EncryptionOptions.TlsEncryptionPolicy.UNENCRYPTED;
 import static org.apache.cassandra.net.FramingTest.randomishBytes;
 import static org.apache.cassandra.transport.Flusher.MAX_FRAMED_PAYLOAD_SIZE;
-import static org.apache.cassandra.utils.concurrent.NonBlockingRateLimiter.NO_OP_LIMITER;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -1022,6 +1021,33 @@ public class CQLConnectionTest
     }
 
     @Test
+    public void testLargeMessageOverloadedOnRequestsReleasesItsBodySizeOnce() throws Throwable
+    {
+        boolean rateLimitingEnabled = DatabaseDescriptor.getNativeTransportRateLimitingEnabled();
+        try
+        {
+            DatabaseDescriptor.setNativeTransportRateLimitingEnabled(true);
+            Consumer<AllocationObserver> overload = observer -> observer.rejectRequests = true;
+
+            List<ErrorMessage> errors = sendLargeMessageWhileHoldingRequest(new HoldingConsumer(), true, overload, null);
+            assertThat(errors).hasSize(1);
+            assertThat(errors.get(0).error).isInstanceOf(OverloadedException.class);
+
+            // the last frame is corrupt
+            errors = sendLargeMessageWhileHoldingRequest(new HoldingConsumer(), true, overload, corruptByteAt(MAX_FRAMED_PAYLOAD_SIZE + 1000));
+            assertCrcErrorOnly(errors);
+
+            // the connection closes before the last frame
+            HoldingConsumer consumer = new HoldingConsumer();
+            sendLargeMessageWhileHoldingRequest(consumer, true, overload, closeAt(MAX_FRAMED_PAYLOAD_SIZE + 1000, consumer));
+        }
+        finally
+        {
+            DatabaseDescriptor.setNativeTransportRateLimitingEnabled(rateLimitingEnabled);
+        }
+    }
+
+    @Test
     public void testTooBigLargeMessageIsRejected() throws Throwable
     {
         long maxMessageSize = DatabaseDescriptor.getNativeTransportMaxMessageSizeInBytes();
@@ -1853,7 +1879,7 @@ public class CQLConnectionTest
                 @Override
                 public NonBlockingRateLimiter requestRateLimiter()
                 {
-                    return NO_OP_LIMITER;
+                    return allocationObserver.requestRateLimiter;
                 }
                 
                 public void release()
@@ -1875,6 +1901,21 @@ public class CQLConnectionTest
         volatile InstrumentedLimit endpoint;
         volatile InstrumentedLimit global;
         final CountDownLatch handlerClosed = new CountDownLatch(1);
+        volatile boolean rejectRequests;
+        final NonBlockingRateLimiter requestRateLimiter = new NonBlockingRateLimiter(1)
+        {
+            @Override
+            public long reserveAndGetDelay(TimeUnit delayUnit)
+            {
+                return 0;
+            }
+
+            @Override
+            public boolean tryReserve()
+            {
+                return !rejectRequests;
+            }
+        };
 
         final boolean strict;
 
