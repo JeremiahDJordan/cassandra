@@ -91,15 +91,26 @@ abstract class SingleNodeQueryTester extends SAITester
 
     protected static List<Object[]> allIndexVersionsParams(Function<Version, Object[]> params)
     {
+        return allIndexVersionsParams(params, 1, 1);
+    }
+
+    /**
+     * Every {@code splits}-th version, starting from the {@code split}-th, for a class split into {@code splits}
+     * classes to stay within the per-class test timeout.
+     */
+    protected static List<Object[]> allIndexVersionsParams(Function<Version, Object[]> params, int split, int splits)
+    {
         List<Object[]> scenarios = new LinkedList<>();
 
+        int i = 0;
         for (Version version : Version.ALL)
         {
             // Excluding BA from the version matrix as files written at BA do not exist in production anywhere
             if (version.equals(Version.BA))
                 continue;
 
-            scenarios.add(params.apply(version));
+            if (i++ % splits == split - 1)
+                scenarios.add(params.apply(version));
         }
 
         return scenarios;
