@@ -66,7 +66,20 @@ public class ByteBufferAccessor implements ValueAccessor<ByteBuffer>
     @Override
     public void write(ByteBuffer value, ByteBuffer out)
     {
-        out.put(value.duplicate());
+        int size = value.remaining();
+        if (value.isDirect() && !out.isReadOnly() && size <= out.remaining())
+        {
+            FastByteOperations.copy(value, value.position(), out, out.position(), size);
+            out.position(out.position() + size);
+        }
+        else if (value.hasArray())
+        {
+            out.put(value.array(), value.arrayOffset() + value.position(), size);
+        }
+        else
+        {
+            out.put(value.duplicate());
+        }
     }
 
     @Override
