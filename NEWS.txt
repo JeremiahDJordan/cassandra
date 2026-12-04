@@ -165,6 +165,12 @@ New features
       A limit is disabled by setting it to 0, and setting both limits of a tier to 0 disables the in-memory path for that tier.
       Note that the limits are not enforced in the middle of a range tombstone span, so a response may exceed them in that case.
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
+    - SAI vector indexes are allowed on nodes with several data directories. A flush of a table with such an index
+      writes a single SSTable, in one of the directories, and compaction moves its data to the directories that own
+      its token ranges. Until then, data and the tombstones that shadow it can be on different disks, so with
+      disk_failure_policy: best_effort, losing the disk that holds such an SSTable can bring back data it deleted.
+      Create such an index only once every node runs this version: an earlier node with several data directories
+      stops processing the metadata log when it applies the index.
 Upgrading
 ---------
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs

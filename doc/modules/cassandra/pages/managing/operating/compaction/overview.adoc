@@ -127,7 +127,10 @@ to realize that losing an SSTable might lead to data becoming live again
 - the most common way of losing SSTables is to have a hard drive break
 down. To avoid making data live tombstones and actual data are always in
 the same data directory. This way, if a disk is lost, all versions of a
-partition are lost and no data can get undeleted. To achieve this a
+partition are lost and no data can get undeleted. A flush of a table
+with an SAI vector index is the exception: it writes a single SSTable,
+in one of the data directories, until compaction moves its data to the
+directories that own its token ranges. To achieve this a
 compaction strategy instance per data directory is run in addition to
 the compaction strategy instances containing repaired/unrepaired data,
 this means that if you have 4 data directories there will be 8
@@ -137,7 +140,9 @@ just avoiding data getting undeleted:
 * It is possible to run more compactions in parallel - leveled
 compaction will have several totally separate levelings and each one can
 run compactions independently from the others.
-* Users can backup and restore a single data directory.
+* Users can backup and restore a single data directory, except for the
+flushed data of tables with an SAI vector index that compaction hasn't
+moved yet.
 * Note though that currently all data directories are considered equal,
 so if you have a tiny disk and a big disk backing two data directories,
 the big one will be limited the by the small one. One work around to
