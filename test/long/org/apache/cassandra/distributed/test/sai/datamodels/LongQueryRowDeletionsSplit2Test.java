@@ -1,4 +1,3 @@
-
 /*
  * Copyright IBM Corp.
  *
@@ -14,18 +13,18 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.cassandra.index.sai.cql.datamodels;
+
+package org.apache.cassandra.distributed.test.sai.datamodels;
 
 import java.util.List;
 
 import org.junit.runners.Parameterized;
 
-public class LongQueryTimeToLiveWithCompositePartitionKeyTest extends QueryTimeToLiveTester
+public class LongQueryRowDeletionsSplit2Test extends LongQueryRowDeletionsTester
 {
     @Parameterized.Parameters(name = "{0}")
-    public static List<Object[]> params()
+    public static List<Object[]> params() throws Throwable
     {
-        return allIndexVersionsParams(SingleNodeQueryTester::compositePartitionKeyParamsLarge);
+        return params(2, 2);
     }
 }
-
