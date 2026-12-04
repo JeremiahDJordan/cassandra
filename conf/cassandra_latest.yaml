@@ -678,6 +678,16 @@ commitlog_segment_size: 32MiB
 #     parameters:
 #         -
 
+# Memory that the buffers of commit log segments not yet written and synced to disk may take, when
+# the commit log uses direct or standard I/O, compression or encryption. While it is used up, writes
+# wait for a new segment, which happens when syncs fall behind the writes. The buffers are off-heap
+# (counted against -XX:MaxDirectMemorySize), or on-heap with encryption or a compressor that uses
+# on-heap buffers, such as Deflate. At least commitlog_max_compression_buffers_in_pool (3) segments
+# get a buffer.
+# The default is the smaller of 1GiB and 1/8 of the heap.
+# Min unit: MiB
+# commitlog_buffer_space: 1024MiB
+
 # Set the disk access mode for writing commitlog segments. The allowed values are:
 # - auto: version dependent optimal setting
 # - legacy: the default mode as used in Cassandra 4.x and earlier (standard I/O when the commitlog is either
