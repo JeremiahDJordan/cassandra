@@ -74,17 +74,6 @@ public abstract class CommitLogSegment
     }
     final Object cdcStateLock = new Object();
 
-    private final static AtomicInteger nextId = new AtomicInteger(1);
-    static
-    {
-        long maxId = Long.MIN_VALUE;
-        for (File file : DatabaseDescriptor.getCommitLogLocation().tryList())
-        {
-            if (CommitLogDescriptor.isValid(file.name()))
-                maxId = Math.max(CommitLogDescriptor.fromFileName(file.name()).id, maxId);
-        }
-    }
-
     // The commit log entry overhead in bytes (int: length + int: head checksum + int: tail checksum)
     public static final int ENTRY_OVERHEAD_SIZE = 4 + 4 + 4;
 
