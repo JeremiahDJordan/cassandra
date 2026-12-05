@@ -27,6 +27,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.statements.schema.CreateIndexStatement;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.ApacheUpgradePath;
@@ -36,9 +37,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * The SASI and ConfigOnlyIndex indexes DSE created load as indexes that maintain nothing, a query that needs one is
- * refused, and CREATE INDEX refuses them. SASIIndex, which has the name of Apache Cassandra's SASI index, is found only
- * with dse_table_features_enabled.
+ * The SASI, ConfigOnlyIndex and DSE Search indexes DSE created load as indexes that maintain nothing, a query that needs
+ * one is refused, and CREATE INDEX refuses the SASI and ConfigOnlyIndex ones. SASIIndex, which has the name of Apache
+ * Cassandra's SASI index, is found only with dse_table_features_enabled.
  */
 public class DseStandInIndexTest extends CQLTester
 {
@@ -110,6 +111,27 @@ public class DseStandInIndexTest extends CQLTester
 
         assertThatThrownBy(() -> createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'com.datastax.bdp.util.ConfigOnlyIndex'"))
         .hasStackTraceContaining("com.datastax.bdp.util.ConfigOnlyIndex is only for the indexes DSE 6.8 and 6.9 created with it");
+    }
+
+    @Test
+    public void testSearch() throws Throwable
+    {
+        for (String className : CreateIndexStatement.DSE_INDEXES)
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v text, solr_query text)");
+            execute("INSERT INTO system_schema.indexes (keyspace_name, table_name, index_name, kind, options) VALUES (?, ?, 'dse_index', 'CUSTOM', ?)",
+                    KEYSPACE, currentTable(), ImmutableMap.of("class_name", className, "target", "solr_query"));
+            Schema.instance.reloadSchemaAndAnnounceVersion();
+            assertThat(getCurrentColumnFamilyStore().indexManager.getIndexByName("dse_index")).isInstanceOf(NoopIndex.class);
+
+            execute("INSERT INTO %s (k, v) VALUES (1, 'one')");
+            assertRows(execute("SELECT k, v FROM %s"), row(1, "one"));
+            String message = "DSE Search index " + KEYSPACE + ".dse_index isn't supported by this release";
+            assertThatThrownBy(() -> execute("SELECT k FROM %s WHERE solr_query = 'v:one'")).hasMessageContaining(message);
+            assertEmpty(execute("SELECT k FROM %s WHERE solr_query = 'v:one' ALLOW FILTERING"));
+            execute("DROP INDEX " + KEYSPACE + ".dse_index");
+            assertThat(getCurrentColumnFamilyStore().indexManager.getIndexByName("dse_index")).isNull();
+        }
     }
 
     private void indexFromDse(String className) throws Throwable
