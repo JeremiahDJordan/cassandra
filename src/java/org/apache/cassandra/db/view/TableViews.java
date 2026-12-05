@@ -29,7 +29,9 @@ import java.util.NavigableSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Iterators;
@@ -71,6 +73,7 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.FBUtilities;
@@ -195,16 +198,17 @@ public class TableViews extends AbstractCollection<View>
         ColumnFamilyStore cfs = Keyspace.openAndGetStore(update.metadata());
         long start = nanoTime();
         Collection<Mutation> mutations;
+        Collection<Mutation> allReplicaMutations = new ArrayList<>();
         try (ReadExecutionController orderGroup = command.executionController();
              UnfilteredRowIterator existings = UnfilteredPartitionIterators.getOnlyElement(command.executeLocally(orderGroup), command);
              UnfilteredRowIterator updates = update.unfilteredIterator())
         {
-            mutations = Iterators.getOnlyElement(generateViewUpdates(views, updates, existings, nowInSec, false));
+            mutations = Iterators.getOnlyElement(generateViewUpdates(views, updates, existings, nowInSec, false, writeOptions.usePairedViewReplication, allReplicaMutations));
         }
         Keyspace.openAndGetStore(update.metadata()).metric.viewReadTime.update(nanoTime() - start, TimeUnit.NANOSECONDS);
 
-        if (!mutations.isEmpty())
-            StorageProxy.mutateMV(update.partitionKey().getKey(), mutations, writeOptions, baseComplete, requestTime);
+        if (!mutations.isEmpty() || !allReplicaMutations.isEmpty())
+            StorageProxy.mutateMV(update.partitionKey().getKey(), mutations, allReplicaMutations, writeOptions, baseComplete, requestTime);
     }
 
 
@@ -229,11 +233,35 @@ public class TableViews extends AbstractCollection<View>
                                                               long nowInSec,
                                                               boolean separateUpdates)
     {
+        return generateViewUpdates(views, updates, existings, nowInSec, separateUpdates, true, null);
+    }
+
+    /**
+     * As {@link #generateViewUpdates(Collection, UnfilteredRowIterator, UnfilteredRowIterator, long, boolean)}, with
+     * the mutations that go to every replica of the view, as DSE sends them, in {@code allReplicaMutations}: for views
+     * in DSE's format, and for every view on the DSE upgrade path, the deletions of old entries, and every update when
+     * the base write doesn't use paired view replication. Without {@code allReplicaMutations} they are with the
+     * others.
+     */
+    private Iterator<Collection<Mutation>> generateViewUpdates(Collection<View> views,
+                                                               UnfilteredRowIterator updates,
+                                                               UnfilteredRowIterator existings,
+                                                               long nowInSec,
+                                                               boolean separateUpdates,
+                                                               boolean usePairedViewReplication,
+                                                               @Nullable Collection<Mutation> allReplicaMutations)
+    {
         assert updates.metadata().id.equals(baseTableMetadata.id);
 
         List<ViewUpdateGenerator> generators = new ArrayList<>(views.size());
+        boolean onDsePath = ApacheUpgradePath.isOnDsePath();
+        boolean anyToAllReplicas = false;
         for (View view : views)
-            generators.add(new ViewUpdateGenerator(view, updates.partitionKey(), nowInSec));
+        {
+            boolean toAllReplicas = allReplicaMutations != null && (onDsePath || view.getDefinition().isDseFormat());
+            anyToAllReplicas |= toAllReplicas;
+            generators.add(new ViewUpdateGenerator(view, updates.partitionKey(), nowInSec, toAllReplicas, toAllReplicas && !usePairedViewReplication));
+        }
 
         DeletionTracker existingsDeletion = new DeletionTracker(existings.partitionLevelDeletion());
         DeletionTracker updatesDeletion = new DeletionTracker(updates.partitionLevelDeletion());
@@ -390,6 +418,8 @@ public class TableViews extends AbstractCollection<View>
                                           generators);
             }
 
+            if (anyToAllReplicas)
+                allReplicaMutations.addAll(buildMutations(baseTableMetadata.get(), generators, ViewUpdateGenerator::generateAllReplicaUpdates));
             return Iterators.singletonIterator(buildMutations(baseTableMetadata.get(), generators));
         }
     }
@@ -554,23 +584,30 @@ public class TableViews extends AbstractCollection<View>
      */
     private Collection<Mutation> buildMutations(TableMetadata baseTableMetadata, List<ViewUpdateGenerator> generators)
     {
+        Collection<Mutation> mutations = buildMutations(baseTableMetadata, generators, ViewUpdateGenerator::generateViewUpdates);
+        for (ViewUpdateGenerator generator : generators)
+            generator.clear();
+        return mutations;
+    }
+
+    private Collection<Mutation> buildMutations(TableMetadata baseTableMetadata,
+                                                List<ViewUpdateGenerator> generators,
+                                                Function<ViewUpdateGenerator, Collection<PartitionUpdate>> updatesOf)
+    {
         // One view is probably common enough and we can optimize a bit easily
         if (generators.size() == 1)
         {
-            ViewUpdateGenerator generator = generators.get(0);
-            Collection<PartitionUpdate> updates = generator.generateViewUpdates();
+            Collection<PartitionUpdate> updates = updatesOf.apply(generators.get(0));
             List<Mutation> mutations = new ArrayList<>(updates.size());
             for (PartitionUpdate update : updates)
                 mutations.add(new Mutation(update));
-
-            generator.clear();
             return mutations;
         }
 
         Map<DecoratedKey, Mutation.PartitionUpdateCollector> mutations = new HashMap<>();
         for (ViewUpdateGenerator generator : generators)
         {
-            for (PartitionUpdate update : generator.generateViewUpdates())
+            for (PartitionUpdate update : updatesOf.apply(generator))
             {
                 DecoratedKey key = update.partitionKey();
                 Mutation.PartitionUpdateCollector collector = mutations.get(key);
@@ -581,7 +618,6 @@ public class TableViews extends AbstractCollection<View>
                 }
                 collector.add(update);
             }
-            generator.clear();
         }
         return mutations.values().stream().map(Mutation.PartitionUpdateCollector::build).collect(Collectors.toList());
     }
