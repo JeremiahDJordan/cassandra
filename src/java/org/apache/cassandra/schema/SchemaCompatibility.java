@@ -178,6 +178,7 @@ public final class SchemaCompatibility
                                         "overlap_inclusion_method"));
 
     private static final String UNIFIED_COMPACTION_STRATEGY = "org.apache.cassandra.db.compaction.UnifiedCompactionStrategy";
+    private static final String TIME_WINDOW_COMPACTION_STRATEGY = "org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy";
 
     // unified/Controller and utils/Overlaps; the default target size is that of a node without
     // -Dunified_compaction.target_sstable_size (cassandra-5.0.9)
@@ -239,12 +240,15 @@ public final class SchemaCompatibility
                                                                            "max_window_size_seconds",
                                                                            "expired_sstable_check_frequency_seconds");
 
-    // the options of DSE's strategies are Apache's, and those of DSE's DateTieredCompactionStrategy and
-    // MemoryOnlyStrategy; DSE loads UnifiedCompactionStrategy only with -Ddse.ucs.enabled=true (DSE 6.8.66 and 6.9.26
-    // CompactionParams#classFromName and the strategies' validateOptions)
+    // the options of DSE's strategies are Apache's, with split_during_flush of TimeWindowCompactionStrategy, and those
+    // of DSE's DateTieredCompactionStrategy and MemoryOnlyStrategy; DSE loads UnifiedCompactionStrategy only with
+    // -Ddse.ucs.enabled=true (DSE 6.8.66 and 6.9.26 CompactionParams#classFromName and the strategies' validateOptions)
     private static final Map<String, Set<String>> DSE_COMPACTION_STRATEGY_OPTIONS =
         ImmutableMap.<String, Set<String>>builder()
-                    .putAll(Maps.filterKeys(COMPACTION_STRATEGY_OPTIONS, strategy -> !strategy.equals(UNIFIED_COMPACTION_STRATEGY)))
+                    .putAll(Maps.transformEntries(Maps.filterKeys(COMPACTION_STRATEGY_OPTIONS, strategy -> !strategy.equals(UNIFIED_COMPACTION_STRATEGY)),
+                                                  (strategy, options) -> strategy.equals(TIME_WINDOW_COMPACTION_STRATEGY)
+                                                                         ? Sets.union(options, ImmutableSet.of("split_during_flush"))
+                                                                         : options))
                     .put("org.apache.cassandra.db.compaction.DateTieredCompactionStrategy",
                          ImmutableSet.<String>builder().addAll(DATE_TIERED_OPTIONS)
                                                        .addAll(THRESHOLD_OPTIONS)

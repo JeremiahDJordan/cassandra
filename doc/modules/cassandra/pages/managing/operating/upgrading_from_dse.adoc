@@ -60,9 +60,9 @@ rows that match either side. A node in a DSE mode, or in `UPGRADING` after one, 
 builds of the other views finish: such a node doesn't start while one of its views isn't built (`nodetool
 viewbuildstatus` shows every view built on every node). The other views keep working (<<materialized-views>>).
 * Compaction strategies this release doesn't have: ALTER TieredCompactionStrategy and NoopCompactionStrategy tables to
-another strategy. Also remove the compaction options it doesn't have: `split_during_flush` of
-TimeWindowCompactionStrategy, and `adaptive_starting_w`, `adaptive_min_w`, `adaptive_max_w` and `adaptive_gain` of
-UnifiedCompactionStrategy. After altering a TieredCompactionStrategy table, restart each DSE node and run
+another strategy. Also remove the options `adaptive_starting_w`, `adaptive_min_w`, `adaptive_max_w` and `adaptive_gain`
+of UnifiedCompactionStrategy, which it doesn't have. It ignores `split_during_flush` of TimeWindowCompactionStrategy in
+the tables DSE created with it. After altering a TieredCompactionStrategy table, restart each DSE node and run
 `nodetool upgradesstables -a <keyspace> <table>` on it, which writes the table's sstables into its data directories, and
 check that the tier directories of `tiered_storage_options` hold none of them: this release doesn't read those
 directories, and a node starts in a DSE mode without the sstables left there.

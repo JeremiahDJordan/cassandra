@@ -45,6 +45,8 @@ public final class TimeWindowCompactionStrategyOptions
     public static final String COMPACTION_WINDOW_SIZE_KEY = "compaction_window_size";
     public static final String EXPIRED_SSTABLE_CHECK_FREQUENCY_SECONDS_KEY = "expired_sstable_check_frequency_seconds";
     public static final String UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_KEY = "unsafe_aggressive_sstable_expiration";
+    // DSE's option to split flushes by window, which this release ignores in the tables DSE created with it
+    public static final String SPLIT_DURING_FLUSH_KEY = "split_during_flush";
 
     static final boolean UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_ENABLED = ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION.getBoolean();
 
@@ -164,6 +166,7 @@ public final class TimeWindowCompactionStrategyOptions
         uncheckedOptions.remove(TIMESTAMP_RESOLUTION_KEY);
         uncheckedOptions.remove(EXPIRED_SSTABLE_CHECK_FREQUENCY_SECONDS_KEY);
         uncheckedOptions.remove(UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_KEY);
+        uncheckedOptions.remove(SPLIT_DURING_FLUSH_KEY);
 
         uncheckedOptions = SizeTieredCompactionStrategyOptions.validateOptions(options, uncheckedOptions);
 

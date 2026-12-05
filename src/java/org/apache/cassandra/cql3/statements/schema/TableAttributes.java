@@ -32,6 +32,7 @@ import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.functions.types.utils.Bytes;
 import org.apache.cassandra.cql3.statements.PropertyDefinitions;
+import org.apache.cassandra.db.compaction.TimeWindowCompactionStrategyOptions;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
@@ -134,12 +135,18 @@ public final class TableAttributes extends PropertyDefinitions
 
     /**
      * Throws if these attributes name a compaction strategy that only the tables DSE created with it use, unless
-     * {@code current}, the table's compaction or null for a new table, is that strategy.
+     * {@code current}, the table's compaction or null for a new table, is that strategy, or DSE's split_during_flush
+     * option in a compaction this release doesn't replace with the default.
      */
     void checkNoNewDseStrategy(CompactionParams current)
     {
-        if (hasOption(Option.COMPACTION))
-            CompactionParams.checkNoNewDseStrategy(getMap(Option.COMPACTION).get(CompactionParams.Option.CLASS.toString()), current);
+        if (!hasOption(Option.COMPACTION) || hasUnsupportedDseCompaction())
+            return;
+        Map<String, String> compaction = getMap(Option.COMPACTION);
+        if (compaction.containsKey(TimeWindowCompactionStrategyOptions.SPLIT_DURING_FLUSH_KEY))
+            throw new ConfigurationException(String.format("%s is a DSE option, which this release ignores in the tables DSE created with it",
+                                                           TimeWindowCompactionStrategyOptions.SPLIT_DURING_FLUSH_KEY));
+        CompactionParams.checkNoNewDseStrategy(compaction.get(CompactionParams.Option.CLASS.toString()), current);
     }
 
     public TableId getId() throws ConfigurationException
