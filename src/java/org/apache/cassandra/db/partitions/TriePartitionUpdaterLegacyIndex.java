@@ -120,12 +120,12 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
     }
 
     @Override
-    public void mergeUpdate(DeletionAwareTrie<Object, TrieTombstoneMarker> update) throws TrieSpaceExhaustedException
+    public void mergeUpdate(DeletionAwareTrie<Object, TrieTombstoneMarker> update, long minTimestamp) throws TrieSpaceExhaustedException
     {
         this.update = update;
         try
         {
-            super.mergeUpdate(update);
+            super.mergeUpdate(update, minTimestamp);
             finishMergedRow();
         }
         finally
