@@ -19,9 +19,13 @@
 package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.function.BiConsumer;
 
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.Assert;
 import org.junit.Ignore;
@@ -38,12 +42,19 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICoordinator;
 import org.apache.cassandra.distributed.api.IInstance;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.impl.Instance;
+import org.apache.cassandra.hints.HintsService;
+import org.apache.cassandra.metrics.HintsServiceMetrics;
+import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.UUIDGen;
 
+import static java.util.concurrent.TimeUnit.MINUTES;
+import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
+import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.fail;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
@@ -51,6 +62,7 @@ import static org.apache.cassandra.net.Verb.PAXOS_COMMIT_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS_PREPARE_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS_PROPOSE_REQ;
 import static org.apache.cassandra.net.Verb.READ_REQ;
+import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -162,6 +174,79 @@ public class CASTest extends TestBaseImpl
             cluster.coordinator(1).execute("UPDATE " + KEYSPACE + ".tbl SET v = 2 WHERE pk = 1 and ck = 1 IF v = 1", ConsistencyLevel.QUORUM);
             assertRows(cluster.coordinator(1).execute("SELECT * FROM " + KEYSPACE + ".tbl WHERE pk = 1", ConsistencyLevel.SERIAL),
                     row(1, 1, 2));
+        }
+    }
+
+    @Test
+    public void incompleteProposeBeforeTruncate() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.create(3, config -> config.set("write_request_timeout_in_ms", REQUEST_TIMEOUT)
+                                                                      .set("cas_contention_timeout_in_ms", CONTENTION_TIMEOUT))))
+        {
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+
+            IMessageFilters.Filter drop1 = cluster.filters().verbs(PAXOS_PROPOSE_REQ.id).from(1).to(2, 3).drop();
+            try
+            {
+                cluster.coordinator(1).execute("INSERT INTO " + KEYSPACE + ".tbl (pk, ck, v) VALUES (1, 1, 1) IF NOT EXISTS", ConsistencyLevel.QUORUM);
+                Assert.fail();
+            }
+            catch (RuntimeException e)
+            {
+                Assert.assertEquals("CAS operation timed out - encountered contentions: 0", e.getMessage());
+            }
+            drop1.off();
+            cluster.coordinator(1).execute("TRUNCATE " + KEYSPACE + ".tbl", ConsistencyLevel.ALL);
+
+            // the proposal accepted before the truncation is not completed
+            cluster.filters().verbs(PAXOS_PREPARE_REQ.id).from(1).to(2).drop();
+            cluster.coordinator(1).execute("UPDATE " + KEYSPACE + ".tbl SET v = 2 WHERE pk = 1 and ck = 1 IF v = 1", ConsistencyLevel.QUORUM);
+            assertRows(cluster.coordinator(1).execute("SELECT * FROM " + KEYSPACE + ".tbl WHERE pk = 1", ConsistencyLevel.SERIAL));
+        }
+    }
+
+    @Test
+    public void testPaxosCommitHintAfterTruncate() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withConfig(config -> config.with(NETWORK, GOSSIP)
+                                                                       .set("hinted_handoff_enabled", true)
+                                                                       .set("write_request_timeout_in_ms", 5000L)
+                                                                       .set("cas_contention_timeout_in_ms", 10000L))
+                                           .start()))
+        {
+            IInvokableInstance node1 = cluster.get(1);
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int PRIMARY KEY, v int)");
+
+            // hold the proposal until the table is truncated, and drop the commit to node 3 so that it times out and
+            // is hinted after the truncation
+            CountDownLatch proposing = new CountDownLatch(1);
+            CountDownLatch truncated = new CountDownLatch(1);
+            cluster.filters().verbs(PAXOS_PROPOSE_REQ.id).from(1).messagesMatching((from, to, message) -> {
+                proposing.countDown();
+                Uninterruptibles.awaitUninterruptibly(truncated);
+                return false;
+            }).drop();
+            cluster.filters().verbs(PAXOS_COMMIT_REQ.id).from(1).to(3).drop();
+            CompletableFuture<Object[][]> insert = CompletableFuture.supplyAsync(() -> cluster.coordinator(1).execute("INSERT INTO " + KEYSPACE + ".tbl (pk, v) VALUES (1, 1) IF NOT EXISTS", ConsistencyLevel.QUORUM));
+            try
+            {
+                Assert.assertTrue(proposing.await(1, MINUTES));
+                cluster.coordinator(2).execute("TRUNCATE " + KEYSPACE + ".tbl", ConsistencyLevel.ALL);
+            }
+            finally
+            {
+                truncated.countDown();
+            }
+            assertRows(insert.get(1, MINUTES), row(true));
+
+            await().atMost(1, MINUTES).until(() -> node1.callOnInstance(() -> StorageMetrics.totalHints.getCount()) > 0);
+            cluster.filters().reset();
+            UUID node3HostId = cluster.get(3).config().hostId();
+            node1.runOnInstance(() -> HintsService.instance.flushAndFsyncBlockingly(Collections.singleton(node3HostId)));
+            await().atMost(1, MINUTES).until(() -> node1.callOnInstance(() -> HintsServiceMetrics.hintsSucceeded.getCount()) > 0);
+
+            assertRows(cluster.get(3).executeInternal("SELECT * FROM " + KEYSPACE + ".tbl WHERE pk = 1"));
         }
     }
 

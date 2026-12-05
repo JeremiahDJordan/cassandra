@@ -196,8 +196,10 @@ public class RequestCallbacks implements OutboundMessageCallbacks
         if (info.shouldHint())
         {
             WriteCallbackInfo writeCallbackInfo = ((WriteCallbackInfo) info);
-            Mutation mutation = writeCallbackInfo.mutation();
-            StorageProxy.submitHint(mutation, writeCallbackInfo.getReplica(), null);
+            if (writeCallbackInfo.mutation instanceof Commit)
+                StorageProxy.submitHint((Commit) writeCallbackInfo.mutation, writeCallbackInfo.getReplica());
+            else
+                StorageProxy.submitHint(writeCallbackInfo.mutation(), writeCallbackInfo.getReplica(), null);
         }
     }
 

@@ -82,7 +82,7 @@ public class PaxosState
                 {
                     Tracing.trace("Promising ballot {}", toPrepare.ballot);
                     SystemKeyspace.savePaxosPromise(toPrepare);
-                    return new PrepareResponse(true, state.accepted, state.mostRecentCommit);
+                    return new PrepareResponse(true, acceptedSinceTruncation(state.accepted), state.mostRecentCommit);
                 }
                 else
                 {
@@ -167,6 +167,18 @@ public class PaxosState
         {
             Keyspace.open(proposal.update.metadata().keyspace).getColumnFamilyStore(proposal.update.metadata().id).metric.casCommit.addNano(System.nanoTime() - start);
         }
+    }
+
+    /**
+     * A proposal accepted before the table's last truncation is not committed (see {@link #commit}), and re-proposing
+     * it under a newer ballot would apply it, so it is reported with an empty update. Its ballot is kept, so that an
+     * older proposal accepted by another replica isn't re-proposed in its place.
+     */
+    private static Commit acceptedSinceTruncation(Commit accepted)
+    {
+        if (!accepted.update.isEmpty() && UUIDGen.unixTimestamp(accepted.ballot) < Nodes.local().getTruncatedAt(accepted.update.metadata().id))
+            return new Commit(accepted.ballot, PartitionUpdate.emptyUpdate(accepted.update.metadata(), accepted.update.partitionKey()));
+        return accepted;
     }
 
     private static int lockStripe(PartitionUpdate update)

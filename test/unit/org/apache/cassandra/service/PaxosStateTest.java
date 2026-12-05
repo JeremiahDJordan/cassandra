@@ -38,6 +38,7 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.service.paxos.Commit;
 import org.apache.cassandra.service.paxos.PaxosState;
+import org.apache.cassandra.service.paxos.PrepareResponse;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.UUIDGen;
@@ -93,6 +94,25 @@ public class PaxosStateTest
         PaxosState.commit(afterTruncate, ignored -> committed.set(true));
         assertDataPresent(cfs, Util.dk(key), "val", value);
         assertTrue(committed.getAndSet(false));
+    }
+
+    @Test
+    public void testPrepareAfterTruncation() throws Exception
+    {
+        ColumnFamilyStore cfs = Keyspace.open("PaxosStateTestKeyspace1").getColumnFamilyStore("Standard2");
+        String key = "key" + System.nanoTime();
+        RowUpdateBuilder builder = new RowUpdateBuilder(cfs.metadata(), FBUtilities.timestampMicros(), key);
+        builder.clustering("a").add("val", ByteBufferUtil.bytes(0));
+        PartitionUpdate update = Iterables.getOnlyElement(builder.build().getPartitionUpdates());
+
+        Commit beforeTruncate = newProposal(System.currentTimeMillis() - 1000, update);
+        assertTrue(PaxosState.propose(beforeTruncate));
+        cfs.truncateBlocking();
+
+        PrepareResponse response = PaxosState.prepare(Commit.newPrepare(Util.dk(key), cfs.metadata(), UUIDGen.getTimeUUID()));
+        assertTrue(response.promised);
+        assertEquals(beforeTruncate.ballot, response.inProgressCommit.ballot);
+        assertTrue(response.inProgressCommit.update.isEmpty());
     }
 
     private Commit newProposal(long ballotMillis, PartitionUpdate update)
