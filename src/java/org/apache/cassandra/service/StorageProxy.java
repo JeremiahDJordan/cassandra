@@ -1149,7 +1149,7 @@ public class StorageProxy implements StorageProxyMBean
                 BatchlogCleanup cleanup = new BatchlogCleanup(mutations.size(),
                                                               () -> asyncRemoveFromBatchlog(localReplicaPlan, batchUUID, requestTime));
 
-                // add a handler for each mutation - includes checking availability, but doesn't initiate any writes, yet
+                // add a handler for each mutation, but don't initiate any writes yet
                 for (Mutation mutation : mutations)
                 {
                     String keyspaceName = mutation.getKeyspaceName();
@@ -1201,7 +1201,7 @@ public class StorageProxy implements StorageProxyMBean
                                                                pending.get());
                         };
 
-                        ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forWrite(metadata, Keyspace.open(keyspaceName), consistencyLevel, computeReplicas, ReplicaPlans.writeAll);
+                        ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forViewWrite(metadata, Keyspace.open(keyspaceName), consistencyLevel, computeReplicas);
 
                         wrappers.add(wrapViewBatchResponseHandler(mutation,
                                                                   consistencyLevel,
@@ -1820,7 +1820,7 @@ public class StorageProxy implements StorageProxyMBean
     }
 
     /**
-     * Same as performWrites except does not initiate writes (but does perform availability checks).
+     * Same as performWrites except does not initiate writes.
      * Keeps track of ViewWriteMetrics
      */
     private static WriteResponseHandlerWrapper wrapViewBatchResponseHandler(Mutation mutation,
@@ -1836,7 +1836,7 @@ public class StorageProxy implements StorageProxyMBean
             long delay = Math.max(0, currentTimeMillis() - baseComplete.get());
             viewWriteMetrics.viewWriteLatency.update(delay, MILLISECONDS);
         }, writeType, mutation, requestTime);
-        BatchlogResponseHandler<IMutation> batchHandler = new ViewWriteMetricsWrapped(writeHandler, batchConsistencyLevel.blockFor(replicationStrategy), cleanup, requestTime);
+        BatchlogResponseHandler<IMutation> batchHandler = new ViewWriteMetricsWrapped(writeHandler, batchConsistencyLevel.blockForWrite(replicationStrategy, replicaPlan.pending()), cleanup, requestTime);
         return new WriteResponseHandlerWrapper(batchHandler, mutation);
     }
 
