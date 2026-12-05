@@ -204,8 +204,9 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
      * Whether a node in DSE_6_8 or DSE_6_9 may be in the ring: this node runs in one of them, or in UPGRADING after one
      * of them beside a ring member that runs in one of them or doesn't advertise its mode. While one may, this node
      * agrees with it as DSE 6.8 and 6.9 do: it computes its schema version over the schema tables and columns they
-     * hash, and digests frozen UDT values (see {@link org.apache.cassandra.db.marshal.UserType#padWithNullFields}) as
-     * they do.
+     * hash, digests frozen UDT values (see {@link org.apache.cassandra.db.marshal.UserType#padWithNullFields}) as
+     * they do, and its memtable reads keep the cells of a not queried complex column that are older than their row's
+     * liveness info, as sstable reads do.
      */
     public static boolean mayHaveDseModeNodes()
     {
