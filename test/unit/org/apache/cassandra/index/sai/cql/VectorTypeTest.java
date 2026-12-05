@@ -641,6 +641,32 @@ public class VectorTypeTest extends VectorTester
     }
 
     @Test
+    public void testNegatedPredicates() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, x int, s set<int>, m map<int, int>, e map<int, text>, v vector<float, 2>, PRIMARY KEY(pk))");
+        createIndex("CREATE CUSTOM INDEX ON %s(x) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(KEYS(m)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(ENTRIES(e)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+
+        for (int i = 0; i < 20; i++)
+            execute("INSERT INTO %s (pk, x, s, m, e, v) VALUES (?, ?, ?, ?, ?, ?)",
+                    i, i, set(i), map(i, i), map(1, i % 2 == 0 ? "a" : "b", 2, "c"), vector((float) i, (float) i));
+
+        // the rows nearest to [5.1, 5.1] are 5, 6, 4, 7, 3, 8
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk FROM %s WHERE x != 5 ORDER BY v ANN OF [5.1, 5.1] LIMIT 1 ALLOW FILTERING"), row(6));
+            assertRows(execute("SELECT pk FROM %s WHERE x != 5 ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"), row(6), row(4), row(7));
+            assertRows(execute("SELECT pk FROM %s WHERE x NOT IN (5, 6) ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"), row(4), row(7), row(3));
+            assertRows(execute("SELECT pk FROM %s WHERE s NOT CONTAINS 5 ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"), row(6), row(4), row(7));
+            assertRows(execute("SELECT pk FROM %s WHERE m NOT CONTAINS KEY 5 ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"), row(6), row(4), row(7));
+            assertRows(execute("SELECT pk FROM %s WHERE e[1] != 'b' ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"), row(6), row(4), row(8));
+            assertRows(execute("SELECT pk FROM %s WHERE x > 3 AND x != 5 ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"), row(6), row(4), row(7));
+        });
+    }
+
+    @Test
     public void testMultipleVectorsInMemoryWithPredicate()
     {
         createTable(KEYSPACE, "CREATE TABLE %s (pk int, val text, vec vector<float, 2>, PRIMARY KEY(pk))");
