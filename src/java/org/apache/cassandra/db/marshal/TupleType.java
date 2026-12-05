@@ -291,7 +291,7 @@ public class TupleType extends MultiCellCapableType<ByteBuffer>
             // size < 0 means null value
             if (size >= 0)
             {
-                if (position + size > length)
+                if (size > length - position)
                     throw new MarshalException(String.format("Not enough bytes to read %dth component", i));
 
                 components[i] = accessor.slice(value, position, size);

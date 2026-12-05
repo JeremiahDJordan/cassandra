@@ -19,6 +19,7 @@ package org.apache.cassandra.db.marshal;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -138,6 +139,24 @@ public class UserType extends TupleType implements SchemaElement
     public boolean isUDT()
     {
         return true;
+    }
+
+    /**
+     * {@code value} with null fields for the fields of this type it lacks, as DSE 6.8 and 6.9 digest a frozen value
+     * written before fields were added; {@code value} itself if it has them all or doesn't split.
+     */
+    public <V> V padWithNullFields(V value, ValueAccessor<V> accessor)
+    {
+        V[] fields;
+        try
+        {
+            fields = split(accessor, value);
+        }
+        catch (MarshalException e)
+        {
+            return value;
+        }
+        return fields.length < size() ? buildValue(accessor, Arrays.copyOf(fields, size())) : value;
     }
 
     public boolean isTuple()
