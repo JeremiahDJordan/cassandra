@@ -41,6 +41,7 @@ import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.RowPurger;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.io.util.DataInputBuffer;
@@ -160,7 +161,7 @@ public class DataLimitsTest
         PartitionUpdate.Builder update = PartitionUpdate.builder(ROWS, ByteBufferUtil.bytes(0), ROWS.regularAndStaticColumns(), 3);
         for (int ck = 0; ck < 3; ck++)
             update.add(row(ck, now, DeletionTime.LIVE));
-        DataLimits.Counter counter = limits.newCounter(now, false, true, false);
+        DataLimits.Counter counter = limits.newCounter(now, false, true, RowPurger.PURGE_EMPTY_ROWS);
         try (UnfilteredRowIterator rows = counter.applyTo(update.build().unfilteredIterator()))
         {
             while (rows.hasNext())

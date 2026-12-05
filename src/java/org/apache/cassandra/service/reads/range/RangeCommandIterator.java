@@ -31,6 +31,7 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.db.rows.RowPurger;
 import org.apache.cassandra.exceptions.ReadAbortException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
@@ -62,7 +63,7 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
     final CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlans;
     final int totalRangeCount;
     final PartitionRangeReadCommand command;
-    final boolean enforceStrictLiveness;
+    final RowPurger rowPurger;
 
     protected DataLimits.Counter counter;
     private PartitionIterator sentQueryIterator;
@@ -118,7 +119,7 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
         this.requestTime = requestTime;
         this.readTracker = readTracker;
 
-        enforceStrictLiveness = command.metadata().enforceStrictLiveness();
+        rowPurger = command.metadata().rowPurger();
     }
 
     @Override
