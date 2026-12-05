@@ -2783,6 +2783,7 @@ public class StorageProxy implements StorageProxyMBean
         private final ReadCommand command;
         private final ReadCallback handler;
         private final boolean trackRepairedStatus;
+        private final long createdAtNanos;
 
         public LocalReadRunnable(ReadCommand command, ReadCallback handler, Dispatcher.RequestTime requestTime)
         {
@@ -2795,6 +2796,7 @@ public class StorageProxy implements StorageProxyMBean
             this.command = command;
             this.handler = handler;
             this.trackRepairedStatus = trackRepairedStatus;
+            this.createdAtNanos = MonotonicClock.Global.preciseTime.now();
         }
 
         protected void runMayThrow()
@@ -2846,8 +2848,8 @@ public class StorageProxy implements StorageProxyMBean
                 }
 
                 if (!readRejected)
-                    // We track latency based on request processing time
-                    MessagingService.instance().latencySubscribers.add(FBUtilities.getBroadcastAddressAndPort(), MonotonicClock.Global.preciseTime.now() - requestTime.startedAtNanos(), NANOSECONDS);
+                    // like a remote replica, timed from when its read was issued
+                    MessagingService.instance().latencySubscribers.add(FBUtilities.getBroadcastAddressAndPort(), MonotonicClock.Global.preciseTime.now() - createdAtNanos, NANOSECONDS);
             }
             catch (Throwable t)
             {
