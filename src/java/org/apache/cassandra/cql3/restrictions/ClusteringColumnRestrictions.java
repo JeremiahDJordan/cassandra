@@ -35,6 +35,7 @@ import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -189,6 +190,32 @@ final class ClusteringColumnRestrictions extends RestrictionSetWrapper
         for (SingleRestriction restriction : restrictions)
         {
             if (handleInFilter(restriction, position))
+                return true;
+
+            if (!restriction.isSlice())
+                position = restriction.lastColumn().position() + 1;
+        }
+        return false;
+    }
+
+    @Override
+    public boolean needsFiltering(Index.Group indexGroup, IndexHints indexHints)
+    {
+        int position = 0;
+
+        for (SingleRestriction restriction : restrictions)
+        {
+            if (handleInFilter(restriction, position))
+            {
+                if (restriction.needsFiltering(indexGroup, indexHints))
+                    return true;
+                continue;
+            }
+
+            // the slices apply a merged restriction, so an index only has to serve one of its parts
+            if (restriction instanceof MergedRestriction
+                ? restriction.findSupportingIndex(indexGroup.getIndexes(), indexHints) == null
+                : restriction.needsFiltering(indexGroup, indexHints))
                 return true;
 
             if (!restriction.isSlice())

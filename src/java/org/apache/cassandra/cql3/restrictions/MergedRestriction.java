@@ -293,6 +293,12 @@ public final class MergedRestriction implements SingleRestriction
     @Override
     public boolean needsFiltering(Index.Group indexGroup, IndexHints indexHints)
     {
+        for (int i = 0, m = restrictions.size(); i < m; i++)
+        {
+            if (restrictions.get(i).needsFiltering(indexGroup, indexHints))
+                return true;
+        }
+
         // multiple contains might require filtering on some indexes, since that is equivalent to a disjunction (or)
         boolean hasMultipleContains = containsCount > 1;
 
