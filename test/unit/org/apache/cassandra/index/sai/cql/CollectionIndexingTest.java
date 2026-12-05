@@ -348,6 +348,63 @@ public class CollectionIndexingTest extends SAITester
     }
 
     @Test
+    public void testFrozenMapEntriesIndexOnlyServesMapEntryEquality() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, frozen_map frozen<map<int, text>>)");
+
+        execute("INSERT INTO %s (pk, frozen_map) VALUES (1, ?)", ImmutableMap.of(1, "v1"));
+        execute("INSERT INTO %s (pk, frozen_map) VALUES (2, ?)", ImmutableMap.of(1, "v2", 2, "v2"));
+
+        createIndex("CREATE INDEX ON %s(ENTRIES(frozen_map)) USING 'sai'");
+
+        beforeAndAfterFlush(() -> {
+            assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
+                                 "SELECT pk FROM %s WHERE frozen_map = ?", ImmutableMap.of(1, "v1"));
+            assertRows(execute("SELECT pk FROM %s WHERE frozen_map = ? ALLOW FILTERING", ImmutableMap.of(1, "v1")), row(1));
+
+            assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
+                                 "SELECT pk FROM %s WHERE frozen_map[1] != 'v1'");
+            assertRows(execute("SELECT pk FROM %s WHERE frozen_map[1] != 'v1' ALLOW FILTERING"), row(2));
+        });
+    }
+
+    @Test
+    public void testFrozenMapFullIndexMapEntryWithEntriesIndexOnAnotherColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, m frozen<map<int, text>>, n frozen<map<int, text>>)");
+
+        execute("INSERT INTO %s (pk, m, n) VALUES (1, {1: 'a'}, {1: 'a'})");
+        execute("INSERT INTO %s (pk, m, n) VALUES (2, {1: 'b', 2: 'c'}, {1: 'b'})");
+        execute("INSERT INTO %s (pk, m, n) VALUES (3, {1: 'c'}, {1: 'b'})");
+
+        createIndex("CREATE INDEX ON %s(FULL(m)) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(ENTRIES(n)) USING 'sai'");
+
+        beforeAndAfterFlush(() -> {
+            assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
+                                 "SELECT pk FROM %s WHERE m[1] = 'a'");
+            assertRows(execute("SELECT pk FROM %s WHERE m[1] = 'b' AND n[1] = 'b' ALLOW FILTERING"), row(2));
+        });
+    }
+
+    @Test
+    public void testFrozenMapEntriesAndFullIndexes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, frozen_map frozen<map<int, text>>)");
+
+        execute("INSERT INTO %s (pk, frozen_map) VALUES (1, ?)", ImmutableMap.of(1, "v1"));
+        execute("INSERT INTO %s (pk, frozen_map) VALUES (2, ?)", ImmutableMap.of(1, "v1", 2, "v2"));
+
+        createIndex("CREATE INDEX ON %s(ENTRIES(frozen_map)) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(FULL(frozen_map)) USING 'sai'");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk FROM %s WHERE frozen_map = ?", ImmutableMap.of(1, "v1")), row(1));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE frozen_map[1] = 'v1'"), row(1), row(2));
+        });
+    }
+
+    @Test
     public void testFrozenMapValuesIndex() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, frozen_map frozen<map<text, text>>)");
