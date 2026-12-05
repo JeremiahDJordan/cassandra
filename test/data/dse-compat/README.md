@@ -231,3 +231,6 @@ views are legacy, has them): `SET v = 2 WHERE k = 10`, `DELETE v ... WHERE k = 1
 `AssertionError` ("Expect view v.tadd_all to be new but got legacy schema"), so `tadd` has no `st` and the update of
 `st` in `writes-after.cql` failed. Last, a keyspace `vb` got a view whose build was stopped with `nodetool stop
 VIEW_BUILD` (it had rows in `system.view_builds_in_progress` and none in `system.built_views`), and was dropped.
+
+`dse-6.8.66-rows.txt`, `dse-6.9.26-rows.txt`: what `cqlsh` printed for `SELECT * FROM v.<view>` of the views the tests
+read, on the `dse-*` node after the last of these CQL files and before the drain.

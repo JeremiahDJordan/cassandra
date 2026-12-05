@@ -47,21 +47,27 @@ node with a replica of its lease upgrades.
 * NodeSync and the backup service, in the rolling restart described in <<dse-settings>>.
 * Transparent data encryption. After turning `system_info_encryption` off, restart and drain each DSE node, so that no
 commit log segment or hints file it encrypted is left.
-* Materialized views. Create them again once every node runs in `NONE` with one schema version. A node in a DSE mode,
-or in `UPGRADING` after one, doesn't start while a view exists.
+* Legacy materialized views (`system_schema.views.version` 0 or null) with more than one regular base column in their
+primary key, and materialized views of either format that filter with LIKE or OR, which this release doesn't maintain:
+DSE evaluates OR in a view's filter as AND, this release as OR. Create them again once every node runs in `NONE` with
+one schema version, without LIKE, which this release doesn't take in a view; a view created again with OR selects the
+rows that match either side. A node in a DSE mode, or in `UPGRADING` after one, doesn't start while one exists. Let the
+builds of the other views finish: such a node doesn't start while one of its views isn't built (`nodetool
+viewbuildstatus` shows every view built on every node). The other views keep working (<<materialized-views>>).
 * DateTieredCompactionStrategy, TieredCompactionStrategy and MemoryOnlyStrategy: ALTER the tables that use them to
 another compaction strategy.
 
 === Access restrictions and permissions
 
 This release doesn't enforce DSE access restrictions. Remove them: UNRESTRICT the roles, REVOKE the row-level grants and
-UNRESTRICT ROWS the tables. These queries find them: a permission with `restricted` set or a resource that starts with
-`rows/`, and a table with a `DSE_RLACA` extension.
+UNRESTRICT ROWS the tables and views. These queries find them: a permission with `restricted` set or a resource that
+starts with `rows/`, and a table or view with a `DSE_RLACA` extension.
 
 [source,cql]
 ----
 SELECT role, resource, permissions, restricted FROM system_auth.role_permissions;
 SELECT keyspace_name, table_name, extensions FROM system_schema.tables;
+SELECT keyspace_name, view_name, extensions FROM system_schema.views;
 ----
 
 A node in a DSE mode doesn't start while its replica of `system_auth` or its schema has any.
@@ -197,6 +203,7 @@ TRUNCATE works on DSE nodes and upgraded nodes alike, with every node up. A node
 truncation records into DSE's `nodes/local` file in the metadata directory, so that once back on DSE it skips the
 commit log writes, hints, stored batches and Paxos commits from before a truncation.
 
+[#schema-changes]
 === Schema changes
 
 A node in a DSE mode, or in `UPGRADING` after one while a node runs in one, takes a schema change only if the DSE
@@ -215,6 +222,11 @@ answer this release's schema pulls, so a node of this release that missed a chan
 this release; DSE nodes pull a missed change from any node. Wait for one schema version in `nodetool describecluster`
 before the next schema change or restart.
 
+Don't create, alter or drop materialized views, alter or drop their base tables, drop their keyspaces, or alter the
+types they use, on any node, DSE nodes and nodes already in `NONE` included, until every node runs in `NONE` and
+`nodetool describecluster` shows one schema version for all of them. DSE applies its own rules to these changes, and a
+node in a DSE mode, or in `UPGRADING` after one, refuses them.
+
 A table changed on a node of this release loses its NodeSync options, and DSE takes its default for it. Keep NodeSync
 off on every DSE node while the nodes are mixed (<<dse-settings>>).
 
@@ -223,6 +235,65 @@ forwarding (`-Ddse.schema_change_forwarding.enabled`). A change this release can
 transparent data encryption or a DSE-only replication strategy, is refused by the nodes of this release and splits the
 schema versions until it is reverted. Java function bodies compile on DSE at Java 8's source level, and a trigger class
 must load on both releases.
+
+[#materialized-views]
+== Materialized views
+
+Materialized views keep working through the upgrade and after it, with no rebuild, also after going back. Views DSE 6.7
+and later created (`system_schema.views.version` 1, with hidden columns in `system_schema.hidden_columns`) keep DSE's
+format and rules in every mode; views of DSE's legacy format follow Apache Cassandra's, but in the DSE modes and in
+`UPGRADING` the deletions of their old entries, and the view updates of base writes from read repair, hints, the
+batchlog, the commit log and streaming, go to every replica of the view, as DSE sends them. <<schema-changes>> says
+which changes of views wait for the end of the upgrade.
+
+In every mode, as on DSE, a view with a regular base column in its key, or a view of DSE's format with a filter on a
+non-key column, can bring back on a node an older value of a row deleted and written again, after a compaction once
+`gc_grace_seconds` has passed; a repair restores the newer value only from a replica that still has it. This isn't
+fixed yet.
+
+=== Views of DSE's format
+
+A view of DSE's format keeps DSE's behaviour in `NONE` too:
+
+* A base row is live in the view while the cells of its view key columns and filtered columns are, or, without such
+columns, while any of its cells or its row marker is.
+* `ALTER TABLE ADD` of a regular column adds a hidden column to such a view without such columns. `ALTER TABLE DROP` of
+a column none of the base table's views needs for the liveness of its rows drops it from them too when they all have
+DSE's format, and is refused otherwise.
+* The deletions of old view entries, and the view updates of base writes from read repair, hints, the batchlog, the
+commit log and streaming, go to every replica of the view.
+* Filters on non-key columns and several regular base columns in the key keep working. A base row without a value for
+one of these columns has no entry in the view (<<views-several-key-columns>>).
+* `SELECT *`, `DESCRIBE` and the drivers' schema metadata don't show the hidden columns. Creating the view again from
+its `DESCRIBE` output gives a view of this release's format, into which the view's sstables can't be loaded, and
+`sstableloader` doesn't load the sstables of a view of DSE's format.
+
+In the DSE modes and in `UPGRADING`, as on DSE, a compaction can drop a fragment a view read repair wrote to such a view
+once a TTL in it has passed, bringing back a deleted value or losing an update on that node until the view is repaired.
+From `NONE` on, it doesn't.
+
+[#views-several-key-columns]
+=== Views with several regular base columns in their key
+
+DSE can fail an update that would create or delete the view row of a base row without one of the regular base columns of
+a view's key, after writing it to its commit log; at DSE's next start, the replay of such a write either stops the start
+or drops the write, which is then lost on that node until the repair in `NONE`. DSE replicas fail its read repairs and
+hints too: reads above consistency level ONE that compare such a row can time out, and a hint of it for a DSE node is
+never delivered and holds up the later hints for that node, so that a wait for hints in <<upgrading-each-node>> or
+<<going-back>> doesn't end (`nodetool truncatehints` drops them undelivered). This release applies such an update; as a
+DSE coordinator does, it fails the write (WriteFailure, code 1500) when enough replicas are DSE nodes, and at
+consistency level ANY acknowledges it without the DSE replicas ever applying it.
+
+Until no DSE node is left, before setting or deleting one of these columns of a base row that lacks a value for another
+of them, or deleting such a row (by a row, range or partition deletion), set those it lacks to null in a separate write
+at consistency level ALL, no more than `gc_grace_seconds` earlier.
+
+* A DSE node that doesn't start because its commit log holds such a write (its log shows a NullPointerException from
+`CommitLogReplayer.blockForWrites`) can be started on this release in its DSE mode, as in <<upgrading-each-node>> from
+the install on: the node replays the write without loss. Then go back to DSE (<<going-back>>), or keep the node
+upgraded.
+* A node of this release killed in a DSE mode can hold such a write in a commit log segment, which DSE can't replay:
+before going back, start the node in the DSE mode again and drain it.
 
 [#finishing]
 == Finishing the upgrade
@@ -242,7 +313,7 @@ the resource then leaves them: make no such change on that node until `nodetool 
 schema version of the others.
 
 Once every node runs in `NONE` and `nodetool describecluster` shows one schema version for all of them, repair. The
-operations in <<operations>> can then resume, materialized views can be created again, and
+operations in <<operations>> can then resume, materialized views can be created, altered and dropped again, and
 `partition_denylist_enabled` and `-Dcassandra.autorepair.enable` turned on.
 
 [#going-back]

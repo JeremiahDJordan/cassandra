@@ -219,6 +219,23 @@ public final class DseFixtures
     }
 
     /**
+     * The writes the DSE nodes with views made to {@code v.t1} and {@code v.lt}, as statements on {@code table}:
+     * a {@code -- flush} line flushes keyspace {@code v}, a {@code -- sleep <seconds>} line waits.
+     */
+    public static List<String> viewsWrites(String table) throws IOException
+    {
+        List<String> lines = new ArrayList<>();
+        for (String line : Files.readAllLines(existing(ROOT.resolve("views").resolve("writes.cql"))))
+        {
+            if (line.equals("-- flush") || line.startsWith("-- sleep "))
+                lines.add(line);
+            else if (!line.isEmpty() && !line.startsWith("--"))
+                lines.add(line.replace("v.t1 ", "v." + table + ' '));
+        }
+        return lines;
+    }
+
+    /**
      * Gives {@code system_auth.role_permissions} the columns DSE's has, {@code restricted} and {@code grantables}, as
      * on a node that loaded DSE's schema.
      */
