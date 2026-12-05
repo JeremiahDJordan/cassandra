@@ -169,6 +169,16 @@ public class VectorInvalidQueryTest extends SAITester
     }
 
     @Test
+    public void cannotFilterOnVectorClusteringColumnWithAnnOrderingOnIt() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, c0 int, ck vector<float, 2>, PRIMARY KEY(pk, c0, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(ck) USING 'StorageAttachedIndex'");
+
+        assertInvalidMessage("ck cannot be restricted by more than one relation in an ANN ordering",
+                             "SELECT * FROM %s WHERE ck = [1.0, 2.0] ORDER BY ck ANN OF [3.0, 4.0] LIMIT 1 ALLOW FILTERING");
+    }
+
+    @Test
     public void cannotOrderWithAnnOnNonVectorColumn() throws Throwable
     {
         createTable("CREATE TABLE %s (k int, v int, primary key(k))");
