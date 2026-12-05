@@ -396,6 +396,36 @@ public class TrieBackedRowTest
         return ccd != null && ccd.complexDeletion().supersedes(rowDeletion) ? ccd.complexDeletion() : rowDeletion;
     }
 
+    @Test
+    public void testPurgeOfEveryCellOfComplexColumnLeavesNoEmptyColumn()
+    {
+        long nowInSec = FBUtilities.nowInSeconds();
+        Row.Builder builder = new TrieBackedRow.Builder(complexMetadata.regularColumns());
+        builder.newRow(Util.clustering(complexMetadata.comparator, 1));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(10, nowInSec));
+        builder.addCell(BufferCell.live(vMetadata, 10, ByteBufferUtil.bytes(1)));
+        builder.addCell(BufferCell.tombstone(mMetadata, 10, nowInSec - 7200, CellPath.create(ByteBufferUtil.bytes(1))));
+        Row purged = builder.build().purge((timestamp, localDeletionTime) -> localDeletionTime < nowInSec - 3600, nowInSec, false);
+        assertEquals(1, purged.columnCount());
+        assertEquals(List.of(vMetadata), Lists.newArrayList(purged.columns()));
+    }
+
+    @Test
+    public void testPurgeOfEveryCellOfComplexColumnKeepsItsDeletion()
+    {
+        long nowInSec = FBUtilities.nowInSeconds();
+        Row.Builder builder = new TrieBackedRow.Builder(complexMetadata.regularColumns());
+        builder.newRow(Util.clustering(complexMetadata.comparator, 1));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(10, nowInSec));
+        builder.addCell(BufferCell.live(vMetadata, 10, ByteBufferUtil.bytes(1)));
+        builder.addComplexDeletion(mMetadata, DeletionTime.build(5, nowInSec));
+        builder.addCell(BufferCell.tombstone(mMetadata, 10, nowInSec - 7200, CellPath.create(ByteBufferUtil.bytes(1))));
+        Row purged = builder.build().purge((timestamp, localDeletionTime) -> localDeletionTime < nowInSec - 3600, nowInSec, false);
+        assertEquals(2, purged.columnCount());
+        assertEquals(List.of(vMetadata, mMetadata), Lists.newArrayList(purged.columns()));
+        assertEquals(DeletionTime.build(5, nowInSec), purged.getComplexColumnData(mMetadata).complexDeletion());
+    }
+
     private static List<Cell<?>> cells(ComplexColumnData ccd)
     {
         return ccd != null ? Lists.newArrayList(ccd) : List.of();
