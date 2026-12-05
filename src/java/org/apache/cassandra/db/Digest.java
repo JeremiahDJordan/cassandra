@@ -35,6 +35,8 @@ public class Digest
     private final Hasher hasher;
     // whether frozen UDT values are digested as DSE 6.8 and 6.9 do (see UserType#padWithNullFields)
     private final boolean padsUdtValues;
+    // whether partitions are digested as DSE 6.8 and 6.9 do (see UnfilteredRowIterators#digestBeforeRows)
+    private final boolean digestsAsDse;
     private long inputBytes = 0;
 
     @SuppressWarnings("deprecation")
@@ -45,7 +47,8 @@ public class Digest
 
     public static Digest forReadResponse()
     {
-        return new Digest(md5(), ApacheUpgradePath.mayHaveDseModeNodes());
+        boolean dse = ApacheUpgradePath.mayHaveDseModeNodes();
+        return new Digest(md5(), dse, dse);
     }
 
     /**
@@ -53,7 +56,7 @@ public class Digest
      */
     public static Digest forReadResponseWithoutUdtPadding()
     {
-        return new Digest(md5(), false);
+        return new Digest(md5(), false, ApacheUpgradePath.mayHaveDseModeNodes());
     }
 
     public static Digest forSchema()
@@ -95,18 +98,24 @@ public class Digest
 
     Digest(Hasher hasher)
     {
-        this(hasher, false);
+        this(hasher, false, false);
     }
 
-    private Digest(Hasher hasher, boolean padsUdtValues)
+    private Digest(Hasher hasher, boolean padsUdtValues, boolean digestsAsDse)
     {
         this.hasher = hasher;
         this.padsUdtValues = padsUdtValues;
+        this.digestsAsDse = digestsAsDse;
     }
 
     public boolean padsUdtValues()
     {
         return padsUdtValues;
+    }
+
+    public boolean digestsAsDse()
+    {
+        return digestsAsDse;
     }
 
     public Digest update(byte[] input, int offset, int len)
