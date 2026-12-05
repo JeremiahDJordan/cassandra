@@ -967,6 +967,9 @@ public class TrieBackedRow extends AbstractRow
     @Override
     public Row purge(DeletionPurger purger, long nowInSec, RowPurger rowPurger)
     {
+        if (rowPurger.shouldPurgeRow(purger, this, nowInSec))
+            return null;
+
         // TODO: evaluate need/performance effect
         if (!hasDeletion(nowInSec))
             return this;
@@ -982,9 +985,46 @@ public class TrieBackedRow extends AbstractRow
                 return null;
         }
 
-        return transformAndFilter(primaryKeyLivenessInfo -> purger.shouldPurge(primaryKeyLivenessInfo, nowInSec) ? LivenessInfo.EMPTY : primaryKeyLivenessInfo,
-                                  cell -> cell.purge(purger, nowInSec),
-                                  deletion -> purger.shouldPurge(deletion) ? null : deletion);
+        // the trie is mapped lazily into a new row even when nothing is purged: DSE's rule must know beforehand
+        if (rowPurger.purgesOnlyChangedRows() && !purgeChanges(purger, nowInSec))
+            return this;
+
+        Row purged = transformAndFilter(primaryKeyLivenessInfo -> purger.shouldPurge(primaryKeyLivenessInfo, nowInSec) ? LivenessInfo.EMPTY : primaryKeyLivenessInfo,
+                                        cell -> cell.purge(purger, nowInSec),
+                                        deletion -> purger.shouldPurge(deletion) ? null : deletion);
+        return purged != null ? rowPurger.purgeChangedRow(this, purged) : purged;
+    }
+
+    /**
+     * Whether a purge changes this row: purges its primary key liveness, a deletion or a cell, or turns an expired
+     * cell into a tombstone.
+     */
+    private boolean purgeChanges(DeletionPurger purger, long nowInSec)
+    {
+        LivenessInfo liveness = primaryKeyLivenessInfo();
+        if (!liveness.isEmpty() && purger.shouldPurge(liveness, nowInSec))
+            return true;
+        if (!deletion().isLive() && purger.shouldPurge(deletion().time()))
+            return true;
+        for (ColumnData data : this)
+        {
+            if (data.column().isComplex())
+            {
+                ComplexColumnData complex = (ComplexColumnData) data;
+                if (!complex.complexDeletion().isLive() && purger.shouldPurge(complex.complexDeletion()))
+                    return true;
+                for (Cell<?> cell : complex)
+                {
+                    if (cell.purge(purger, nowInSec) != cell)
+                        return true;
+                }
+            }
+            else if (((Cell<?>) data).purge(purger, nowInSec) != data)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     public Row purgeDataOlderThan(long timestamp, boolean enforceStrictLiveness)
