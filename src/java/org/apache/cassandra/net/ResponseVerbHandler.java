@@ -58,9 +58,7 @@ public class ResponseVerbHandler implements IVerbHandler
             return;
         }
 
-        // Use the precise clock: createdAtNanos may come from a precise-clock RequestTime (see Message.outWithFlags),
-        // and approxTime can lag behind it, which would yield a negative latency.
-        long latencyNanos = preciseTime.now() - callbackInfo.createdAtNanos;
+        long latencyNanos = preciseTime.now() - callbackInfo.sentAtNanos;
         Tracing.trace("Processing response from {}", message.from());
 
         RequestCallback<?> cb = callbackInfo.callback;
