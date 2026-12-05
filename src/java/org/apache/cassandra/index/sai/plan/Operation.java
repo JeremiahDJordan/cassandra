@@ -347,8 +347,13 @@ public class Operation
      */
     static CloseableIterator<PrimaryKeyWithScore> buildIteratorForOrder(QueryController controller, QueryViewBuilder.QueryExpressionView view)
     {
-        if (controller.indexFilter().getExpressions().size() == 1)
-            // If we only have one expression, we just use the ANN index to order and limit.
+        boolean hasIndexedExpression = controller.indexFilter()
+                                                 .getExpressions()
+                                                 .stream()
+                                                 .anyMatch(e -> e.operator() != Operator.ANN && controller.indexFor(e) != null);
+        if (!hasIndexedExpression)
+            // If no other expression is served by an index, we order by the ANN index alone, and the filter tree
+            // applies the other expressions before the limit.
             return controller.getTopKRows(view);
 
         // Otherwise, we need to search first, then order.

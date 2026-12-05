@@ -26,6 +26,7 @@ import javax.annotation.Nullable;
 import com.google.common.collect.ImmutableSet;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.filter.RowFilter;
@@ -40,6 +41,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
 {
     public static final String UNSUPPORTED_NON_STRICT_OPERATOR =
             "Operator %s is only supported in intersections for reads that do not require replica reconciliation.";
+    public static final String UNSUPPORTED_ANN_OPERATOR = "Operator %s is not supported together with ANN ordering.";
 
     private final ColumnFamilyStore cfs;
     private final TableQueryMetrics queryMetrics;
@@ -72,6 +74,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
 
         RowFilter preIndexFilter = filter;
         RowFilter postIndexFilter = filter;
+        boolean isAnn = filter.getExpressions().stream().anyMatch(e -> e.operator() == Operator.ANN);
 
         for (RowFilter.Expression expression : filter)
         {
@@ -92,6 +95,11 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
                     preIndexFilter = preIndexFilter.without(expression);
                 continue;
             }
+
+            // An ANN query applies its other expressions in the filter tree before the limit, and the filter tree
+            // can't evaluate an operator SAI doesn't support.
+            if (isAnn && !Expression.supportsOperator(expression.operator()))
+                throw new InvalidRequestException(String.format(UNSUPPORTED_ANN_OPERATOR, expression.operator()));
 
             if (postIndexFilter.getExpressions().contains(expression))
                 postIndexFilter = postIndexFilter.without(expression);
