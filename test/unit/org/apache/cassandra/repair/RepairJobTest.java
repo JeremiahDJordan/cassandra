@@ -46,7 +46,6 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
-import org.apache.cassandra.concurrent.DebuggableThreadPoolExecutor;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.ByteOrderedPartitioner;
 import org.apache.cassandra.dht.IPartitioner;
@@ -82,7 +81,6 @@ import static org.junit.Assert.assertTrue;
 public class RepairJobTest
 {
     private static final long TEST_TIMEOUT_S = 10;
-    private static final long THREAD_TIMEOUT_MILLIS = 100;
     private static final IPartitioner PARTITIONER = ByteOrderedPartitioner.instance;
     private static final IPartitioner MURMUR3_PARTITIONER = Murmur3Partitioner.instance;
     private static final String KEYSPACE = "RepairJobTest";
@@ -104,8 +102,6 @@ public class RepairJobTest
     private RepairJob job;
     private RepairJobDesc sessionJobDesc;
 
-    // So that threads actually get recycled and we can have accurate memory accounting while testing
-    // memory retention from CASSANDRA-14096
     private static class MeasureableRepairSession extends RepairSession
     {
         private final List<Callable<?>> syncCompleteCallbacks = new ArrayList<>();
@@ -119,13 +115,6 @@ public class RepairJobTest
                       buildOptions(parallelismDegree, isIncremental, pullRepair, optimiseStreams),
                       org.apache.cassandra.dht.Murmur3Partitioner.instance),
                   isIncremental, cfnames);
-        }
-
-        protected DebuggableThreadPoolExecutor createExecutor()
-        {
-            DebuggableThreadPoolExecutor executor = super.createExecutor();
-            executor.setKeepAliveTime(THREAD_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
-            return executor;
         }
 
         @Override
@@ -202,6 +191,7 @@ public class RepairJobTest
     @After
     public void reset()
     {
+        session.taskExecutor.shutdownNow();
         ActiveRepairService.instance.terminateSessions();
         MessagingService.instance().outboundSink.clear();
         MessagingService.instance().inboundSink.clear();
@@ -259,6 +249,9 @@ public class RepairJobTest
 
         long singleTreeSize = ObjectSizes.measureDeep(mockTrees.get(addr1));
 
+        for (MerkleTrees trees : mockTrees.values())
+            assertThat(trees.ranges()).isNotEmpty();
+
         // Use addr4 instead of one of the provided trees to force everything to be remote sync tasks as
         // LocalSyncTasks try to reach over the network.
         List<SyncTask> syncTasks = RepairJob.createStandardSyncTasks(sessionJobDesc, mockTreeResponses,
@@ -269,31 +262,27 @@ public class RepairJobTest
                                                                      session.pullRepair,
                                                                      session.previewKind);
 
+        // creating the sync tasks releases the trees
+        for (MerkleTrees trees : mockTrees.values())
+            assertThat(trees.ranges()).isEmpty();
+
         // SyncTasks themselves should not contain significant memory
         SyncTaskListAssert.assertThat(syncTasks).hasSizeLessThan(0.2 * singleTreeSize);
 
-        // block syncComplete execution until test has verified session still retains the trees
+        // block syncComplete execution until test has verified session tracks the sync tasks
         CompletableFuture<?> future = new CompletableFuture<>();
         session.registerSyncCompleteCallback(future::get);
         ListenableFuture<List<SyncStat>> syncResults = job.executeTasks(syncTasks);
 
-        // Immediately following execution the internal execution queue should still retain the trees
-        assertThat(ObjectSizes.measureDeep(session)).isGreaterThan(singleTreeSize);
-        // unblock syncComplete callback, session should remove trees
-        future.complete(null);
-
-        // The session retains memory in the contained executor until the threads expire, so we wait for the threads
-        // that ran the Tree -> SyncTask conversions to die and release the memory
-        long millisUntilFreed;
-        for (millisUntilFreed = 0; millisUntilFreed < TEST_TIMEOUT_S * 1000; millisUntilFreed += THREAD_TIMEOUT_MILLIS)
+        try
         {
-            // The measured size of the syncingTasks, and result of the computation should be much smaller
-            TimeUnit.MILLISECONDS.sleep(THREAD_TIMEOUT_MILLIS);
-            if (ObjectSizes.measureDeep(session) < 0.8 * singleTreeSize)
-                break;
+            assertThat(session.getSyncingTasks()).hasSize(syncTasks.size());
         }
-
-        assertThat(millisUntilFreed).isLessThan(TEST_TIMEOUT_S * 1000);
+        finally
+        {
+            // unblock syncComplete callback, session should remove the sync tasks
+            future.complete(null);
+        }
 
         List<SyncStat> results = syncResults.get(TEST_TIMEOUT_S, TimeUnit.SECONDS);
 
