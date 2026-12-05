@@ -40,6 +40,7 @@ import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.*;
 import org.apache.cassandra.db.partitions.PartitionStatisticsCollector;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -653,5 +654,30 @@ public class RowsTest
                         liveCell(b, 2),
                         liveCell(b, 1),
                         liveCell(a));
+    }
+
+    @Test
+    public void withOnlyQueriedDataKeepsQueriedCellsOfComplexColumn()
+    {
+        Row.Builder builder = BTreeRow.unsortedBuilder();
+        builder.newRow(c1);
+        builder.addCell(BufferCell.live(v, 1, BB1));
+        builder.addComplexDeletion(m, new DeletionTime(0, FBUtilities.nowInSeconds()));
+        builder.addCell(BufferCell.live(m, 1, BB1, CellPath.create(BB1)));
+        builder.addCell(BufferCell.live(m, 1, BB2, CellPath.create(BB2)));
+        Row row = builder.build();
+
+        Row queried = row.withOnlyQueriedData(ColumnFilter.allRegularColumnsBuilder(kcvm, false).add(m).build());
+        Assert.assertNull(queried.getCell(v));
+        Assert.assertEquals(2, queried.getComplexColumnData(m).cellsCount());
+
+        queried = row.withOnlyQueriedData(ColumnFilter.allRegularColumnsBuilder(kcvm, false).select(m, CellPath.create(BB1)).build());
+        Assert.assertNull(queried.getCell(v));
+        Assert.assertEquals(1, queried.getComplexColumnData(m).cellsCount());
+        Assert.assertNotNull(queried.getCell(m, CellPath.create(BB1)));
+
+        queried = row.withOnlyQueriedData(ColumnFilter.allRegularColumnsBuilder(kcvm, false).add(v).build());
+        Assert.assertNotNull(queried.getCell(v));
+        Assert.assertNull(queried.getComplexColumnData(m));
     }
 }

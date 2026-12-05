@@ -414,10 +414,12 @@ public class BTreeRow extends AbstractRow
         return transformAndFilter(primaryKeyLivenessInfo, deletion, (cd) -> {
 
             ColumnMetadata column = cd.column();
+            if (!filter.fetchedColumnIsQueried(column))
+                return null;
             if (column.isComplex())
                 return ((ComplexColumnData)cd).withOnlyQueriedData(filter);
 
-            return filter.fetchedColumnIsQueried(column) ? cd : null;
+            return cd;
         });
     }
 
