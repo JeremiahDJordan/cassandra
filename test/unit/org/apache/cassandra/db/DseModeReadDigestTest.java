@@ -17,6 +17,11 @@
 package org.apache.cassandra.db;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 import org.junit.After;
 import org.junit.Before;
@@ -25,13 +30,18 @@ import org.junit.Test;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_6_8;
@@ -39,13 +49,18 @@ import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_6_9;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Read digests in the DSE modes of a frozen UDT value with fewer fields than its type: a cell read from an sstable is
- * digested with the type its header records, a cell from a memtable and data sent by another replica with the schema's,
- * and a coordinator also compares the latter as stored.
+ * Read digests in the DSE modes: of a frozen UDT value with fewer fields than its type, which a cell read from an
+ * sstable digests with the type its header records, a cell from a memtable and data sent by another replica with the
+ * schema's, and a coordinator also compares as stored; and of the cells of a not queried collection older than their
+ * row's liveness info, kept wherever the cells are stored.
  */
 public class DseModeReadDigestTest extends CQLTester
 {
     private static final ByteBuffer TWO_FIELDS = TupleType.buildValue(ByteBufferUtil.bytes(1), ByteBufferUtil.bytes(2));
+
+    // with a frozen UDT column, whose tables' local data is digested as it is read
+    private static final String TABLE = "CREATE TABLE %s (k int PRIMARY KEY, a int, c int, s set<int>, m map<int, int>, u frozen<%s>) WITH memtable = '%s'";
+    private static final String[] MEMTABLES = { "default", "skiplist", "trie_stage1", "trie_stage2", "trie_stage3", "persistent_memory" };
 
     private StorageCompatibilityMode mode;
     private String type;
@@ -192,5 +207,68 @@ public class DseModeReadDigestTest extends CQLTester
                 return ReadResponse.serializer.deserialize(in, MessagingService.current_version);
             }
         }
+    }
+
+    /**
+     * For every memtable, with the older cells and the marker in a memtable or in an sstable, the digests of the query
+     * in DSE_6_8 are the same everywhere, and those of the row written without the older not queried simple cell.
+     */
+    @Test
+    public void testNotQueriedCellsOlderThanRowMarker() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (x int, y int)");
+        // The digests include the local deletion and expiration times, so every write is done at the same time.
+        long nowInSec = FBUtilities.nowInSeconds();
+        List<String[]> tables = new ArrayList<>();
+        for (String memtable : MEMTABLES)
+        {
+            for (boolean flush : new boolean[]{ false, true })
+            {
+                String table = createTable(String.format(TABLE, "%s", type, memtable));
+                String without = createTable(String.format(TABLE, "%s", type, memtable));
+                for (String t : new String[]{ table, without })
+                {
+                    disableCompaction(KEYSPACE, t);
+                    writeAt(nowInSec, t, t.equals(table) ? "UPDATE %s USING TIMESTAMP 1 SET a = 1, s = {1}, m = {1: 1} WHERE k = 0"
+                                                         : "UPDATE %s USING TIMESTAMP 1 SET s = {1}, m = {1: 1} WHERE k = 0");
+                    writeAt(nowInSec, t, "INSERT INTO %s (k, c) VALUES (0, 3) USING TIMESTAMP 2");
+                    if (flush)
+                        flush(KEYSPACE, t);
+                }
+                tables.add(new String[]{ memtable + (flush ? ", sstable" : ", memtable"), table, without });
+            }
+        }
+        DatabaseDescriptor.setStorageCompatibilityMode(DSE_6_8);
+        Map<String, String> digests = new LinkedHashMap<>();
+        for (String[] table : tables)
+        {
+            String digest = digests(String.format("SELECT c FROM %s WHERE k = 0", KEYSPACE + '.' + table[1]), nowInSec);
+            assertThat(digest).as(table[0]).isEqualTo(digests(String.format("SELECT c FROM %s WHERE k = 0", KEYSPACE + '.' + table[2]), nowInSec));
+            digests.put(table[0], digest);
+        }
+        assertThat(new HashSet<>(digests.values())).as(digests.toString()).hasSize(1);
+    }
+
+    /**
+     * The digest of the read as a digest read, which its data read locally and its data sent by another replica have.
+     */
+    private static String digests(String query, long nowInSec) throws Throwable
+    {
+        ReadCommand command = readCommand(query, nowInSec);
+        String digest = ByteBufferUtil.bytesToHex(response(command.copyAsDigestQuery()).digest(command));
+        assertThat(ByteBufferUtil.bytesToHex(response(command).digest(command))).as("local data").isEqualTo(digest);
+        assertThat(ByteBufferUtil.bytesToHex(remoteResponse(command).digest(command))).as("remote data").isEqualTo(digest);
+        return digest;
+    }
+
+    private static ReadCommand readCommand(String query, long nowInSec)
+    {
+        SelectStatement statement = (SelectStatement) QueryProcessor.parseStatement(query).prepare(ClientState.forInternalCalls());
+        return (ReadCommand) ((SinglePartitionReadQuery.Group<?>) statement.getQuery(QueryOptions.DEFAULT, nowInSec)).queries.get(0);
+    }
+
+    private static void writeAt(long nowInSec, String table, String write)
+    {
+        QueryProcessor.executeInternalWithNowInSec(String.format(write, KEYSPACE + '.' + table), nowInSec);
     }
 }

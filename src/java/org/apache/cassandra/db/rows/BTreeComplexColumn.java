@@ -32,6 +32,7 @@ import org.apache.cassandra.db.marshal.ByteType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.BiLongAccumulator;
 import org.apache.cassandra.utils.LongAccumulator;
 import org.apache.cassandra.utils.ObjectSizes;
@@ -202,6 +203,8 @@ public class BTreeComplexColumn extends ComplexColumnData
         // that is not newer than the drop of the column.
         boolean isDroppedDeletion = dropped != null && complexDeletion.markedForDeleteAt() <= dropped.droppedTime;
         DeletionTime newDeletion = isDroppedDeletion || activeDeletion.supersedes(complexDeletion) ? DeletionTime.LIVE : complexDeletion;
+        // DSE 6.8 and 6.9 keep the older cells of a not queried complex column, as sstable reads do
+        boolean dropsOlderCells = isQueriedColumn || !ApacheUpgradePath.mayHaveDseModeNodes();
         return transformAndFilter(newDeletion, (cell) ->
         {
             CellPath path = cell.path();
@@ -209,7 +212,7 @@ public class BTreeComplexColumn extends ComplexColumnData
             boolean isShadowed = activeDeletion.deletes(cell);
             boolean isFetchedCell = cellTester == null || cellTester.fetches(path);
             boolean isQueriedCell = isQueriedColumn && isFetchedCell && (cellTester == null || cellTester.fetchedCellIsQueried(path));
-            boolean isSkippableCell = !isFetchedCell || (!isQueriedCell && cell.timestamp() < rowLiveness.timestamp());
+            boolean isSkippableCell = !isFetchedCell || (!isQueriedCell && dropsOlderCells && cell.timestamp() < rowLiveness.timestamp());
             if (isForDropped || isShadowed || isSkippableCell)
                 return null;
             // We should apply the same "optimization" as in Cell.deserialize to avoid discrepances
