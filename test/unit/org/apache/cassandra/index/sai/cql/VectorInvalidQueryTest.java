@@ -161,6 +161,16 @@ public class VectorInvalidQueryTest extends SAITester
     }
 
     @Test
+    public void testVectorEqualityWithAnnOrderingOnSameColumnIsNotAllowed() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, val vector<float, 3>, PRIMARY KEY(pk))");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+
+        assertInvalidMessage("val cannot be restricted by both ANN and EQ([2.5, 3.5, 4.5])",
+                             "SELECT * FROM %s WHERE val = [2.5, 3.5, 4.5] ORDER BY val ann of [2.5, 3.5, 4.5] LIMIT 1 ALLOW FILTERING");
+    }
+
+    @Test
     public void annOrderingMustHaveLimit()
     {
         createTable("CREATE TABLE %s (pk int, ck int, val vector<float, 3>, PRIMARY KEY(pk, ck))");
