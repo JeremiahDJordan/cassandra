@@ -125,6 +125,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Keep the resource_role_permissons_index entry of a role that keeps permissions on the resource after a partial REVOKE (CASSANDRA-XXXXX)
  * Flush a table with an SAI vector index to a single SSTable on a node with several data directories (CASSANDRA-XXXXX)
  * Leave the SAI vector graph unchanged when an insert is interrupted (CASSANDRA-21727)
  * Don't discard the base table's commit log when an index table is flushed alone (CASSANDRA-XXXXX)
