@@ -100,7 +100,8 @@ public class ProtocolErrorTest {
         try {
             dec.decode(null, buf, results);
             Assert.fail("Expected protocol error");
-        } catch (ProtocolException e) {
+        } catch (ErrorMessage.WrappedException e) {
+            Assert.assertEquals(0x01, e.getStreamId());
             Assert.assertTrue(e.getMessage().contains("Invalid or unsupported protocol version"));
         }
     }
@@ -109,9 +110,9 @@ public class ProtocolErrorTest {
     public void testIncompleteHeaderWithInvalidProtocolVersion() throws Exception
     {
         // CASSANDRA-21508: when fewer than a full header's worth of bytes have arrived AND the protocol
-        // version is unsupported, decode cannot trust/recover a stream id. It defers the protocol error and
-        // wraps it with Message.UNSET_STREAM_ID, so the channel-level exception handler closes the connection
-        // rather than emit an unroutable error frame. Exercises Envelope.Decoder.decode() lines 387-398.
+        // version is unsupported, decode cannot recover a stream id. It throws the protocol error unwrapped,
+        // so the channel-level exception handler closes the connection rather than emit an unroutable error
+        // frame.
         Envelope.Decoder dec = new Envelope.Decoder();
 
         List<Object> results = new ArrayList<>();
@@ -120,6 +121,29 @@ public class ProtocolErrorTest {
                 (byte) REQUEST.addToVersion(ProtocolVersion.CURRENT.asInt() + 2),  // direction & unsupported version
                 0x00,        // flags
                 0x00, 0x2a,  // partial header, truncated before the length field
+        };
+        ByteBuf buf = Unpooled.wrappedBuffer(bytes);
+        try {
+            dec.decode(null, buf, results);
+            Assert.fail("Expected protocol error");
+        } catch (ProtocolException e) {
+            Assert.assertTrue(e.getMessage().contains("Invalid or unsupported protocol version"));
+        }
+    }
+
+    @Test
+    public void testIncompleteHeaderWithProtocolVersionZero() throws Exception
+    {
+        // Only versions 1 and 2 have an 8-byte header, so 8 bytes of version 0 are still an incomplete header.
+        Envelope.Decoder dec = new Envelope.Decoder();
+
+        List<Object> results = new ArrayList<>();
+        byte[] bytes = new byte[] {
+                (byte) REQUEST.addToVersion(0),  // direction & version
+                0x00,  // flags
+                0x01,  // stream ID
+                0x05,  // opcode
+                0x00, 0x00, 0x00, 0x00,  // body length
         };
         ByteBuf buf = Unpooled.wrappedBuffer(bytes);
         try {
@@ -184,15 +208,14 @@ public class ProtocolErrorTest {
 
         int streamId = 0x07;
         List<Object> results = new ArrayList<>();
-        // A full (>= Header.LENGTH bytes) v1 frame so decode reaches the stream-id recovery, not the
-        // incomplete-header path: single-byte stream id, STARTUP opcode, and one body byte.
+        // A v1 frame: single-byte stream id, STARTUP opcode, and one body byte.
         byte[] bytes = new byte[] {
                 (byte) REQUEST.addToVersion(1),  // unsupported v1
                 0x00,                            // flags
                 (byte) streamId,                 // v1/v2 single-byte stream id
                 0x01,                            // opcode = STARTUP (would be spliced in as the low byte)
                 0x00, 0x00, 0x00, 0x01,          // body length = 1
-                0x00                             // 1 body byte, so readableBytes == Header.LENGTH
+                0x00                             // 1 body byte
         };
         ByteBuf buf = Unpooled.wrappedBuffer(bytes);
         try {
