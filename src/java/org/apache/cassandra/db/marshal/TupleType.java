@@ -32,6 +32,7 @@ import org.apache.cassandra.cql3.Term;
 import org.apache.cassandra.cql3.Tuples;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.serializers.CollectionSerializer;
@@ -122,10 +123,7 @@ public class TupleType extends MultiCellCapableType<ByteBuffer>
     {
         if (isMultiCell())
         {
-            ByteBuffer path = cell.path().get(0);
-            nameComparator().validate(path);
-            Short fieldPosition = nameComparator().getSerializer().deserialize(path);
-            type(fieldPosition).validate(cell.value(), cell.accessor());
+            type(fieldPosition(cell.path())).validate(cell.value(), cell.accessor());
         }
         else
         {
@@ -141,6 +139,21 @@ public class TupleType extends MultiCellCapableType<ByteBuffer>
     public boolean isTuple()
     {
         return true;
+    }
+
+    /**
+     * The field index that the path of a cell of a column of this multi-cell type holds.
+     */
+    public short fieldPosition(CellPath path) throws MarshalException
+    {
+        if (path == null)
+            throw new MarshalException("A cell of " + asCQL3Type() + " should have a path");
+        ByteBuffer position = path.get(0);
+        nameComparator().validate(position);
+        short fieldPosition = nameComparator().getSerializer().deserialize(position);
+        if (fieldPosition < 0 || fieldPosition >= size())
+            throw new MarshalException(String.format("Field position %d is out of range for %s", fieldPosition, asCQL3Type()));
+        return fieldPosition;
     }
 
     public <VL, VR> int compareCustom(VL left, ValueAccessor<VL> accessorL, VR right, ValueAccessor<VR> accessorR)
