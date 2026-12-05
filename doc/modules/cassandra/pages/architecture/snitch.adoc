@@ -28,7 +28,8 @@ control how much worse the pinned host has to be before the dynamic
 snitch will prefer other replicas over it. This is expressed as a double
 which represents a percentage. Thus, a value of 0.2 means Cassandra
 would continue to prefer the static snitch values until the pinned host
-was 20% worse than the fastest.
+was 20% worse than the fastest. Replicas that the static snitch ranks
+equal, such as nodes in other racks, are ordered by their latency.
 
 == Snitch classes
 
