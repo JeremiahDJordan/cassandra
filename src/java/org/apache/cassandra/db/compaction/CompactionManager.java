@@ -2100,6 +2100,9 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         return viewBuildExecutor.submitIfRunning(() -> {
             try(Closeable c = activeCompactions.onOperationStart(task))
             {
+                // forceShutdown stops only the operations it finds running, so a task it left queued stops itself
+                if (viewBuildExecutor.isShutdown())
+                    task.stop(TableOperation.StopTrigger.SHUTDOWN);
                 return task.call();
             }
         }, "view build");
