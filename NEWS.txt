@@ -274,6 +274,12 @@ Upgrading
       default when available), TLS 1.3 now prefers the hybrid post-quantum key exchange group X25519MLKEM768
       before x25519 when supported by both peers. Pass -Djdk.tls.namedGroups at startup to override the
       enabled named groups. (CASSANDRA-21941)
+    - Legacy secondary indexes on the values of a static list or map keep an index entry per element holding the value
+      in storage_compatibility_mode NONE, as for a list or map that isn't static. The other modes keep one entry per
+      partition and value, as earlier releases write and read it: removing any of the elements holding the value can
+      delete the entry, and the partition is then missing from index queries for the value. Once every node runs in
+      NONE, rebuild such indexes on each node (nodetool rebuild_index), also when queries still look right: an entry
+      written before NONE stays shared, and can expire while another element still holds the value. (CASSANDRA-XXXXX)
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first

@@ -19,6 +19,7 @@ package org.apache.cassandra.index.internal.composites;
 
 import java.nio.ByteBuffer;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.CBuilder;
 import org.apache.cassandra.db.Clustering;
@@ -70,12 +71,22 @@ public class CollectionValueIndex extends CassandraIndex
         for (int i = 0; i < prefix.size(); i++)
             builder.add(prefix.get(i), prefix.accessor());
 
-        // When indexing a static column, prefix will be empty but only the
-        // partition key is needed at query time.
-        // In the non-static case, cell will be present during indexing but
-        // not when searching (CASSANDRA-7525).
-        if (prefix.size() == baseCfs.metadata().clusteringColumns().size() && path != null)
+        // The cell will be present during indexing but not when searching (CASSANDRA-7525).
+        // When indexing a static column, prefix will be empty and the clustering columns are left null. Its cell path
+        // is only added in storage compatibility mode NONE: the other modes keep one entry per partition and value, as
+        // earlier releases write it, since those return a partition once per entry.
+        if (path != null)
+        {
+            if (getIndexedColumn().isStatic())
+            {
+                if (!DatabaseDescriptor.getStorageCompatibilityMode().disabled())
+                    return builder;
+
+                for (int i = 0; i < baseCfs.metadata().clusteringColumns().size(); i++)
+                    builder.add((ByteBuffer) null);
+            }
             builder.add(path.get(0));
+        }
 
         return builder;
     }
