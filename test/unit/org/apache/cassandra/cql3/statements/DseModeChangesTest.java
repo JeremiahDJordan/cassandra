@@ -39,10 +39,10 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Schema changes, identities and the datacenter and CIDR restrictions of roles that clients request are refused in
- * storage_compatibility_mode DSE_6_8 and DSE_6_9, and in UPGRADING after them, and accepted in the other modes. TRUNCATE
- * and the other changes of roles and permissions are accepted in every mode; in DSE_6_8 and DSE_6_9 the latter grant
- * neither UNMASK nor SELECT_MASKED.
+ * Identities and the datacenter and CIDR restrictions of roles that clients request are refused in
+ * storage_compatibility_mode DSE_6_8 and DSE_6_9, and in UPGRADING after them, and accepted in the other modes. Schema
+ * changes, TRUNCATE and the other changes of roles and permissions are accepted in every mode; in DSE_6_8 and DSE_6_9
+ * grants leave out UNMASK and SELECT_MASKED.
  */
 public class DseModeChangesTest extends CQLTester
 {
@@ -87,6 +87,11 @@ public class DseModeChangesTest extends CQLTester
         {
             start(dseMode);
             assertRefused("storage_compatibility_mode " + dseMode, table);
+            // without UNMASK and SELECT_MASKED, which DSE doesn't authorize
+            executeNet("CREATE TABLE " + KEYSPACE + ".dse_created (pk int PRIMARY KEY) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
+            assertRows(execute("SELECT permissions FROM system_auth.role_permissions WHERE role = 'cassandra' AND resource = ?", "data/" + KEYSPACE + "/dse_created"),
+                       row(set("ALTER", "DROP", "SELECT", "MODIFY", "AUTHORIZE")));
+            executeNet("DROP TABLE " + KEYSPACE + ".dse_created");
             start(StorageCompatibilityMode.UPGRADING);
             assertRefused("storage_compatibility_mode UPGRADING after " + dseMode, table);
             start(StorageCompatibilityMode.NONE);
@@ -163,15 +168,7 @@ public class DseModeChangesTest extends CQLTester
     private void assertRefused(String mode, String table) throws Throwable
     {
         for (String change : changes(table))
-        {
-            if (change.contains("ROLE") || change.startsWith("GRANT") || change.startsWith("REVOKE"))
-            {
-                executeNet(change);
-                continue;
-            }
-            assertThatThrownBy(() -> executeNet(change)).isInstanceOf(InvalidQueryException.class)
-                                                        .hasMessage(refusal("Schema changes are", mode));
-        }
+            executeNet(change);
         // statements on tables that DSE's system_auth doesn't have
         assertThatThrownBy(() -> executeNet("ADD IDENTITY 'spiffe://dse' TO ROLE 'dse_role'")).isInstanceOf(InvalidQueryException.class)
                                                                                                .hasMessage(refusal("ADD IDENTITY is", mode));
@@ -214,7 +211,7 @@ public class DseModeChangesTest extends CQLTester
 
     private static List<String> changes(String table)
     {
-        return Arrays.asList("CREATE TABLE " + KEYSPACE + ".dse_new (pk int PRIMARY KEY)",
+        return Arrays.asList("CREATE TABLE " + KEYSPACE + ".dse_new (pk int PRIMARY KEY) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}",
                              "DROP TABLE IF EXISTS " + KEYSPACE + ".dse_new",
                              "ALTER TABLE " + table + " WITH comment = 'dse'",
                              "CREATE KEYSPACE IF NOT EXISTS " + KEYSPACE + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}",

@@ -130,9 +130,8 @@ DSE 6.9, after the restart that <<going-back-69>> describes):
 
 * Repair of any kind: turn off the OpsCenter Repair Service and scheduled `nodetool repair`, and let running repairs
 finish. Finish the upgrade within `gc_grace_seconds`.
-* Schema changes, ADD and DROP IDENTITY, and ACCESS TO DATACENTERS and ACCESS FROM CIDRS in CREATE and ALTER ROLE, on
-DSE nodes too. Nodes in a DSE mode, or in `UPGRADING` after one, refuse those that clients request; a node in `NONE`
-takes them.
+* ADD and DROP IDENTITY, and ACCESS TO DATACENTERS and ACCESS FROM CIDRS in CREATE and ALTER ROLE, whose tables and
+authorizers come in `NONE`. Nodes in a DSE mode, or in `UPGRADING` after one, refuse them; a node in `NONE` takes them.
 * RESTRICT, row-level grants, GRANT AUTHORIZE FOR and grants of DSE's own permissions on DSE nodes. Upgraded nodes
 ignore them, so a restriction made there doesn't apply on them.
 
@@ -197,6 +196,33 @@ grant an upgraded node made before it.
 TRUNCATE works on DSE nodes and upgraded nodes alike, with every node up. A node in a DSE mode also writes its
 truncation records into DSE's `nodes/local` file in the metadata directory, so that once back on DSE it skips the
 commit log writes, hints, stored batches and Paxos commits from before a truncation.
+
+=== Schema changes
+
+A node in a DSE mode, or in `UPGRADING` after one while a node runs in one, takes a schema change only if the DSE
+release of that mode loads the result, and names what it refuses: views, COMPACT STORAGE, indexes other than SAI and
+legacy secondary indexes, UnifiedCompactionStrategy (DSE loads it only with `-Ddse.ucs.enabled=true`), the Zstd and
+Noop compressors, transient replication, the `memtable`, `allow_auto_snapshot` and `incremental_backups` table options,
+the speculative retry policies MIN and MAX, column masks, vector columns in `DSE_6_8`, and the SAI types and options of
+this release the DSE release lacks. A table created without a compaction gets SizeTieredCompactionStrategy, DSE's
+default, unless `default_compaction` is set. Once no node runs in a DSE mode, schema changes aren't checked.
+
+A CREATE INDEX without USING gets the class `default_secondary_index` names. DSE has no `sai` alias, so with `sai`, as
+in `cassandra_latest.yaml`, it is refused: set `StorageAttachedIndex` instead, or give that class with USING.
+
+A node in a DSE mode also refuses a schema change while a ring member is down or of unknown version: DSE nodes never
+answer this release's schema pulls, so a node of this release that missed a change gets it only from another node of
+this release; DSE nodes pull a missed change from any node. Wait for one schema version in `nodetool describecluster`
+before the next schema change or restart.
+
+A table changed on a node of this release loses its NodeSync options, and DSE takes its default for it. Keep NodeSync
+off on every DSE node while the nodes are mixed (<<dse-settings>>).
+
+Make schema changes on DSE nodes only while every node is up, of the kinds above, and without DSE's schema change
+forwarding (`-Ddse.schema_change_forwarding.enabled`). A change this release can't load, such as a DSE Search index,
+transparent data encryption or a DSE-only replication strategy, is refused by the nodes of this release and splits the
+schema versions until it is reverted. Java function bodies compile on DSE at Java 8's source level, and a trigger class
+must load on both releases.
 
 [#finishing]
 == Finishing the upgrade

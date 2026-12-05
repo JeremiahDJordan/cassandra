@@ -23,12 +23,15 @@ import java.util.Set;
 import java.util.function.Function;
 
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 
 import org.apache.cassandra.auth.AuthenticatedUser;
 import org.apache.cassandra.auth.IResource;
+import org.apache.cassandra.auth.Permission;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.statements.PermissionsManagementStatement;
 import org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -141,9 +144,6 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
                       "pulls of the nodes of this release, which get a change they missed only from each other. Retry once " +
                       "every node is up.", ApacheUpgradePath.dsePathDescription(), missing);
 
-        if (!locally)
-            ApacheUpgradePath.refuseOnDsePath("Schema changes are");
-
         List<InetAddressAndPort> withoutModes = ApacheUpgradePath.membersWithoutModes();
         if (!withoutModes.isEmpty())
             throw ire("Refused while the Apache upgrade path is active, as the members %s don't advertise their " +
@@ -204,11 +204,13 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
 
     private void grantPermissionsOnResource(IResource resource, AuthenticatedUser user)
     {
+        // as GRANT ALL
+        Set<Permission> permissions = Sets.difference(resource.applicablePermissions(), PermissionsManagementStatement.notInAll());
         try
         {
             DatabaseDescriptor.getAuthorizer()
                               .grant(AuthenticatedUser.SYSTEM_USER,
-                                     resource.applicablePermissions(),
+                                     permissions,
                                      resource,
                                      user.getPrimaryRole());
         }
