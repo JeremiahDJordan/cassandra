@@ -28,8 +28,12 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
@@ -42,8 +46,10 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.ViewMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -123,6 +129,69 @@ public class DseFormatViewTest extends ViewAbstractTest
     }
 
     /**
+     * A view row that a read repair left without its required cell, with a tombstone and a cell with a TTL, compacted
+     * with the sstable of the full row once the TTL has passed, keeps the tombstone, in a DSE mode and in NONE.
+     */
+    @Test
+    public void testFragmentCompactedWithFullRow() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, a int, b int, PRIMARY KEY (k, c))");
+        String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT k, c, v, a, b FROM %s WHERE k IS NOT NULL AND c IS NOT NULL AND v IS NOT NULL PRIMARY KEY (k, c, v)");
+        DseFormatViews.toDseFormat(KEYSPACE, view);
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(view);
+        cfs.disableAutoCompaction();
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        // the history table has DSE's columns in the DSE modes
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.COMPACTION_HISTORY_ENABLED, false))
+        {
+            int k = 0;
+            for (StorageCompatibilityMode purgeMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.NONE })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+                k++;
+                execute("INSERT INTO %s (k, c, v, a, b) VALUES (?, 1, 1, 1, 1)", k);
+                flush(KEYSPACE, view);
+                writeFragment(cfs, k);
+                flush(KEYSPACE, view);
+
+                Thread.sleep(4000);
+                DatabaseDescriptor.setStorageCompatibilityMode(purgeMode);
+                CompactionManager.instance.submitUserDefined(cfs, cfs.getLiveSSTables().stream().map(sstable -> sstable.descriptor).collect(Collectors.toList()),
+                                                             cfs.gcBefore(FBUtilities.nowInSeconds())).get();
+                assertRows(execute("SELECT a, b FROM " + KEYSPACE + '.' + view + " WHERE k = ?", k), row(null, null));
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
+    /**
+     * The view builder gives a view in DSE's format the hidden cells of base columns it doesn't select, also those
+     * older than the base row's marker.
+     */
+    @Test
+    public void testBuildHiddenCellOlderThanRowMarker() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, a int, b int, PRIMARY KEY (k, c))");
+        execute("INSERT INTO %s (k, c, a) VALUES (1, 1, 1) USING TIMESTAMP 10");
+        execute("UPDATE %s USING TIMESTAMP 5 SET b = 1 WHERE k = 1 AND c = 1");
+        flush();
+        String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT k, c, a FROM %s WHERE k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (c, k)");
+        DseFormatViews.toDseFormat(KEYSPACE, view);
+
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ColumnFamilyStore viewCfs = keyspace.getColumnFamilyStore(view);
+        viewCfs.truncateBlocking();
+        SystemKeyspace.setViewRemoved(KEYSPACE, view);
+        keyspace.viewManager.getByName(view).build();
+        waitForViewBuild(view);
+        Row row = Util.getOnlyRowUnfiltered(Util.cmd(viewCfs, 1).build());
+        assertThat(row.getCell(viewCfs.metadata().getColumn(ColumnIdentifier.getInterned(".b", true)))).isNotNull();
+    }
+
+    /**
      * A row of a view in DSE's format with live cells and without its required cell, as a read repair writes it, once
      * the rest of its row is gone: reads in NONE leave it out; DSE, and this release in a DSE mode, return it.
      */
@@ -150,6 +219,92 @@ public class DseFormatViewTest extends ViewAbstractTest
         {
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
         }
+    }
+
+    /**
+     * A view of DSE's format with two regular base columns in its key, in either order, has an entry for a base row
+     * with both and none for a row without one of them, whatever the writes that led there.
+     */
+    @Test
+    public void testTwoRegularColumnsInKey() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, a int, b int, PRIMARY KEY (k, c))");
+        String va = createTwoKeyView("v", "a");
+        String av = createTwoKeyView("a", "v");
+
+        execute("INSERT INTO %s (k, c, v, a) VALUES (1, 1, 1, 1)");
+        execute("INSERT INTO %s (k, c, v) VALUES (2, 1, 1)");
+        execute("INSERT INTO %s (k, c, b) VALUES (3, 1, 1)");
+        execute("INSERT INTO %s (k, c, v) VALUES (4, 1, 1)");
+        execute("UPDATE %s SET v = 2 WHERE k = 4 AND c = 1");
+        execute("INSERT INTO %s (k, c, a) VALUES (5, 1, 1)");
+        execute("UPDATE %s SET a = 2 WHERE k = 5 AND c = 1");
+        execute("INSERT INTO %s (k, c, v) VALUES (6, 1, 1)");
+        execute("DELETE v FROM %s WHERE k = 6 AND c = 1");
+        execute("INSERT INTO %s (k, c, a) VALUES (7, 1, 1)");
+        execute("DELETE a FROM %s WHERE k = 7 AND c = 1");
+        execute("INSERT INTO %s (k, c, v, a) VALUES (8, 1, 1, 1)");
+        execute("DELETE a FROM %s WHERE k = 8 AND c = 1");
+        execute("INSERT INTO %s (k, c, v, a) VALUES (9, 1, 1, 1)");
+        execute("UPDATE %s SET v = 2 WHERE k = 9 AND c = 1");
+        execute("INSERT INTO %s (k, c, v, a) VALUES (10, 1, 1, 1)");
+        execute("UPDATE %s SET v = 2, a = null WHERE k = 10 AND c = 1");
+        execute("INSERT INTO %s (k, c, v, a) VALUES (11, 1, 1, 1)");
+        execute("UPDATE %s SET a = 2, v = null WHERE k = 11 AND c = 1");
+        execute("INSERT INTO %s (k, c, v) VALUES (12, 1, 1)");
+        execute("UPDATE %s SET a = 5, v = null WHERE k = 12 AND c = 1");
+        execute("INSERT INTO %s (k, c, v) VALUES (13, 1, 1)");
+        execute("UPDATE %s SET a = 5 WHERE k = 13 AND c = 1");
+        execute("INSERT INTO %s (k, c, v) VALUES (14, 1, 1)");
+        execute("UPDATE %s SET v = 2, a = 5 WHERE k = 14 AND c = 1");
+        execute("INSERT INTO %s (k, c, v) VALUES (15, 1, 1)");
+        execute("DELETE FROM %s WHERE k = 15 AND c = 1");
+        execute("INSERT INTO %s (k, c, a) VALUES (16, 1, 1)");
+        execute("DELETE FROM %s WHERE k = 16 AND c = 1");
+        waitForViewMutations();
+
+        assertRowsIgnoringOrder(execute("SELECT k, v, a FROM %s"),
+                                row(1, 1, 1), row(2, 1, null), row(3, null, null), row(4, 2, null), row(5, null, 2),
+                                row(6, null, null), row(7, null, null), row(8, 1, null), row(9, 2, 1), row(10, 2, null),
+                                row(11, null, 2), row(12, null, 5), row(13, 1, 5), row(14, 2, 5));
+        for (String view : Arrays.asList(va, av))
+            assertRowsIgnoringOrder(execute("SELECT k, v, a FROM " + KEYSPACE + '.' + view),
+                                    row(1, 1, 1), row(9, 2, 1), row(13, 1, 5), row(14, 2, 5));
+    }
+
+    // CQL doesn't create views with several regular base columns in their key
+    private String createTwoKeyView(String first, String second) throws Throwable
+    {
+        String view = createViewName();
+        TableMetadata base = currentTableMetadata();
+        TableMetadata metadata = TableMetadata.builder(KEYSPACE, view)
+                                              .kind(TableMetadata.Kind.VIEW)
+                                              .addPartitionKeyColumn("k", Int32Type.instance)
+                                              .addClusteringColumn("c", Int32Type.instance)
+                                              .addClusteringColumn(first, Int32Type.instance)
+                                              .addClusteringColumn(second, Int32Type.instance)
+                                              .build();
+        WhereClause where = WhereClause.parse("k IS NOT NULL AND c IS NOT NULL AND v IS NOT NULL AND a IS NOT NULL");
+        ViewMetadata dse = DseFormatViews.dseFormat(base, new ViewMetadata(base.id, base.name, false, where, metadata));
+        Schema.instance.transform(schema -> {
+            KeyspaceMetadata keyspace = schema.getNullable(KEYSPACE);
+            return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.views.with(dse)));
+        });
+        waitForViewBuild(view);
+        return view;
+    }
+
+    // what a read repair writes when the replica missed a deletion of a and an update of b with a TTL of 3 seconds
+    private static void writeFragment(ColumnFamilyStore cfs, int k)
+    {
+        TableMetadata metadata = cfs.metadata();
+        long timestamp = FBUtilities.timestampMicros();
+        long now = FBUtilities.nowInSeconds();
+        Row.Builder fragment = BTreeRow.unsortedBuilder();
+        fragment.newRow(Clustering.make(Int32Type.instance.decompose(1), Int32Type.instance.decompose(1)));
+        fragment.addCell(BufferCell.tombstone(metadata.getColumn(ColumnIdentifier.getInterned("a", false)), timestamp, now));
+        fragment.addCell(BufferCell.expiring(metadata.getColumn(ColumnIdentifier.getInterned("b", false)), timestamp, 3, now, Int32Type.instance.decompose(2)));
+        new Mutation(PartitionUpdate.singleRowUpdate(metadata, metadata.partitioner.decorateKey(Int32Type.instance.decompose(k)), fragment.build())).apply();
     }
 
     private static Set<String> queried(String query, String view)

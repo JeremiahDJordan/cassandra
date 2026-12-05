@@ -37,10 +37,12 @@ import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.ReadQuery;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.schema.ViewMetadata;
 import org.apache.cassandra.service.ClientState;
@@ -63,10 +65,14 @@ public class View
     private final ColumnFamilyStore baseCfs;
 
     public volatile List<ColumnMetadata> baseNonPKColumnsInViewPK;
+    // the roles of the base columns of a view in DSE's format, null for other views
+    private volatile ViewColumns columns;
     private ViewBuilder builder;
 
-    private SelectStatement select;
-    private ReadQuery query;
+    private volatile SelectStatement select;
+    private volatile ReadQuery query;
+    // guards the preparation of select and query against their reset; build() holds the view's monitor while it flushes
+    private final Object statementLock = new Object();
 
     public View(ViewMetadata definition, ColumnFamilyStore baseCfs)
     {
@@ -95,6 +101,53 @@ public class View
                 nonPKDefPartOfViewPK.add(baseColumn);
         }
         this.baseNonPKColumnsInViewPK = nonPKDefPartOfViewPK;
+        if (definition.isDseFormat())
+        {
+            // the definition of a view in DSE's format changes with that of its base, as when the base gets a column
+            this.columns = ViewColumns.create(baseCfs.metadata.get(), definition);
+            synchronized (statementLock)
+            {
+                this.select = null;
+                this.query = null;
+            }
+        }
+    }
+
+    /**
+     * The roles of the base columns of this view, which must be in DSE's format.
+     */
+    ViewColumns columns()
+    {
+        assert definition.isDseFormat() : this.name + " isn't a view in DSE's format";
+        return columns;
+    }
+
+    /**
+     * The column of a view in DSE's format, of the given metadata, that a cell of the base column goes to: its hidden
+     * column if it has one, otherwise the column of the same name if it selects the base column, otherwise null.
+     */
+    @Nullable
+    static ColumnMetadata getPhysicalColumn(TableMetadata metadata, ColumnMetadata baseColumn)
+    {
+        ColumnMetadata hidden = metadata.getColumn(ViewColumns.hiddenColumnName(baseColumn.name));
+        if (hidden != null && hidden.isHidden())
+            return hidden;
+        ColumnMetadata column = metadata.getColumn(baseColumn.name);
+        return column == null || column.isHidden() ? null : column;
+    }
+
+    /**
+     * The expressions of the filter of this view on a base column outside its primary key.
+     */
+    List<RowFilter.Expression> getFilteredExpressions(ColumnMetadata baseColumn)
+    {
+        List<RowFilter.Expression> expressions = new ArrayList<>();
+        for (RowFilter.Expression expression : getSelectStatement().rowFilterForInternalCalls().expressions())
+        {
+            if (expression.column().equals(baseColumn))
+                expressions.add(expression);
+        }
+        return expressions;
     }
 
     /**
@@ -166,8 +219,17 @@ public class View
      */
     SelectStatement getSelectStatement()
     {
-        if (null == select)
+        SelectStatement select = this.select;
+        if (null != select)
+            return select;
+
+        // prepared under the lock that resets it, so that a statement of an older definition isn't kept
+        synchronized (statementLock)
         {
+            select = this.select;
+            if (null != select)
+                return select;
+
             SelectStatement.Parameters parameters =
                 new SelectStatement.Parameters(Collections.emptyList(),
                                                Collections.emptyList(),
@@ -188,6 +250,7 @@ public class View
             rawSelect.setBindVariables(Collections.emptyList());
 
             select = rawSelect.prepare(ClientState.forInternalCalls(), true, Constants.IDENTITY_STRING_MAPPER);
+            this.select = select;
         }
 
         return select;
@@ -211,10 +274,20 @@ public class View
      */
     ReadQuery getReadQuery()
     {
-        if (query == null)
-            query = getSelectStatement().getQuery(QueryOptions.forInternalCalls(Collections.emptyList()), FBUtilities.nowInSeconds());
+        ReadQuery query = this.query;
+        if (query != null)
+            return query;
 
-        return query;
+        synchronized (statementLock)
+        {
+            query = this.query;
+            if (query == null)
+            {
+                query = getSelectStatement().getQuery(QueryOptions.forInternalCalls(Collections.emptyList()), FBUtilities.nowInSeconds());
+                this.query = query;
+            }
+            return query;
+        }
     }
 
     public synchronized void build()
