@@ -103,8 +103,8 @@ public class SSTableCursorReaderCorruptCellCountTest extends CQLTester
      * Drives a raw cursor up to {@code CELL_HEADER_START} for the row's sole column and returns
      * the file offset there. With no row-level complex deletion (guaranteed by the scenario
      * above), that offset is exactly where the cell-count vint of the complex column starts:
-     * {@code readRowHeader} sets {@code unfilteredCellsStart} to this position right after the
-     * column-presence bitmap and before any per-column data.
+     * {@code readRowHeader} leaves the reader right after the column-presence bitmap and before
+     * any per-column data.
      */
     private static long findCellCountOffset(SSTableReader sstable) throws Exception
     {

@@ -45,4 +45,13 @@ public interface DeletionPurger
     {
         return !liveness.isLive(nowInSec) && shouldPurge(liveness.timestamp(), liveness.localDeletionTime());
     }
+
+    /**
+     * Whether no data of the partition is left outside what this purger purges, so that it purges even a deletion newer
+     * than any data.
+     */
+    default boolean seesWholePartition()
+    {
+        return shouldPurge(Long.MAX_VALUE, Long.MIN_VALUE);
+    }
 }
