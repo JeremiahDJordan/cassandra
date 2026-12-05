@@ -368,24 +368,8 @@ public class CursorCompactor extends CompactionInfo.Holder
     private final boolean[] sstableCursorsEqualsNext;
     private final boolean hasStaticColumns;
     private final boolean enforceStrictLiveness;
-
-    /**
-     * Scratch for {@link #anyMergedCellDeadAtNow}, which walks a row's cells and then puts the
-     * cursors back. The arrays hold the cursor ORDER and the equals-next flags that its sorts
-     * overwrite, and the per-cursor state that tells it which cursors to rewind. All three are
-     * null unless the table enforces strict liveness.
-     */
-    private final StatefulCursor[] probeCursorOrder;
-    private final boolean[] probeEqualsNext;
-    private final int[] probeCursorState;
-    // Scratch space for the complex-deletion test in anyMergedCellDeadAtNow. Same reason as above.
-    private final DeletionTime.ReusableDeletionTime probeComplexDeletion;
-    /**
-     * The complex column the probe last folded. All cells of one complex column share a single fold
-     * result, so it is computed again only when the lead cursor moves to a new column.
-     * {@link #mergeCells} caches {@link #mergedComplexDeletion} the same way.
-     */
-    private ColumnMetadata probeComplexColumn;
+    // whether the row being merged keeps only its deletions
+    private boolean deletionsOnly;
 
     // Keep targetDirectory for compactions, needed for `nodetool compactionstats`
     private volatile String targetDirectory;
@@ -516,10 +500,6 @@ public class CursorCompactor extends CompactionInfo.Holder
         this.sstableCursors = convertScannersToCursors(scanners, sstables, DatabaseDescriptor.getCompactionReadDiskAccessMode());
         this.sstableCursorsEqualsNext = new boolean[sstables.size()];
         this.enforceStrictLiveness = controller.cfs.metadata.get().enforceStrictLiveness();
-        this.probeCursorOrder = enforceStrictLiveness ? new StatefulCursor[sstableCursors.length] : null;
-        this.probeEqualsNext = enforceStrictLiveness ? new boolean[sstableCursors.length] : null;
-        this.probeCursorState = enforceStrictLiveness ? new int[sstableCursors.length] : null;
-        this.probeComplexDeletion = enforceStrictLiveness ? DeletionTime.ReusableDeletionTime.live() : null;
 
         purger = new Purger(type, controller);
 
@@ -812,24 +792,11 @@ public class CursorCompactor extends CompactionInfo.Holder
             lateStartRow(mergedRow.info, mergedRow.deletion, mergedRow.shadowable, isStatic);
         }
 
-        /**
-         * Strict liveness ({@link org.apache.cassandra.schema.TableMetadata#enforceStrictLiveness})
-         * drops a row with no primary-key liveness and no row deletion. {@link BTreeRow#purge} reaches
-         * that drop only past its opening {@code if (!hasDeletion(nowInSec)) return this;}, so the
-         * cursor applies the same precondition. Without it the cursor deletes rows the iterator
-         * returns untouched, cells included.
-         */
-        if (isRowDropped && enforceStrictLiveness
-            && (mergedRow.hasDeletionAtNow || anyMergedCellDeadAtNow(rowMergeLimit, rowActiveDeletion, isStatic)))
-        {
-            skipRowsOnStrictLiveness(rowMergeLimit, isStatic);
-        }
-        else
-        {
-            isRowDropped = mergeRowCells(rowMergeLimit, rowActiveDeletion, isRowDropped, isStatic);
-            if (!isRowDropped)
-                ssTableCursorWriter.writeRowEnd(sstableCursors[0].unfiltered(), isFirstUnfiltered);
-        }
+        // a strict-liveness row whose own liveness info was purged keeps only its deletions, as in BTreeRow#purge
+        deletionsOnly = enforceStrictLiveness && isRowDropped && mergedRow.purgedLiveness;
+        isRowDropped = mergeRowCells(rowMergeLimit, rowActiveDeletion, isRowDropped, isStatic);
+        if (!isRowDropped)
+            ssTableCursorWriter.writeRowEnd(sstableCursors[0].unfiltered(), isFirstUnfiltered);
         if (isRowDropped && isStatic &&
             isPartitionStarted())
             // if the partition write has not started, keep delaying it, might be an empty partition (purged+no data)
@@ -853,12 +820,8 @@ public class CursorCompactor extends CompactionInfo.Holder
          * deletion wins.
          */
         boolean shadowable;
-        /**
-         * Whether BTreeRow.purge's hasDeletion(nowInSec) guard would be open for reasons OTHER than
-         * the row's cells. See the strict-liveness branch in {@link #mergeRows} for why only the
-         * purger's two clearances count.
-         */
-        boolean hasDeletionAtNow;
+        /** Whether the purger removed the row's own liveness info. */
+        boolean purgedLiveness;
     }
 
     private final MergedRow mergedRow = new MergedRow();
@@ -909,7 +872,7 @@ public class CursorCompactor extends CompactionInfo.Holder
     private DeletionTime applyRowPurge(DeletionTime partitionActiveDeletion)
     {
         DeletionTime rowActiveDeletion = partitionActiveDeletion;
-        mergedRow.hasDeletionAtNow = false;
+        mergedRow.purgedLiveness = false;
         if (mergedRow.deletion.supersedes(rowActiveDeletion))
         {
             rowActiveDeletion = mergedRow.deletion; // deletion is in effect before purge takes effect
@@ -917,7 +880,6 @@ public class CursorCompactor extends CompactionInfo.Holder
             {
                 mergedRow.deletion = DeletionTime.LIVE;
                 mergedRow.shadowable = false; // a live deletion is never shadowable
-                mergedRow.hasDeletionAtNow = true;
             }
         }
         else
@@ -927,17 +889,13 @@ public class CursorCompactor extends CompactionInfo.Holder
             mergedRow.shadowable = false; // a live deletion is never shadowable
         }
 
-        // Only the purger arm records a clearance: BTreeRow.purge computes minLocalDeletionTime
-        // after the active deletion empties the liveness, and before the purger runs.
         if (rowActiveDeletion.deletes(mergedRow.info))
         {
             mergedRow.info = LivenessInfo.EMPTY;
         }
         else if (purger.shouldPurge(mergedRow.info, nowInSec))
         {
-            // shouldPurge requires localDeletionTime < gcBefore, and gcBefore <= nowInSec here, so
-            // the reference term is at or below nowInSec.
-            mergedRow.hasDeletionAtNow |= !mergedRow.info.isEmpty();
+            mergedRow.purgedLiveness = !mergedRow.info.isEmpty();
             mergedRow.info = LivenessInfo.EMPTY;
         }
         return rowActiveDeletion;
@@ -966,147 +924,6 @@ public class CursorCompactor extends CompactionInfo.Holder
         }
     }
 
-    private void skipRowsOnStrictLiveness(int rowMergeLimit, boolean isStatic) throws IOException
-    {
-        for (int i = 0; i < rowMergeLimit; i++)
-        {
-            if (sstableCursors[i].state() != UNFILTERED_END){
-                if (isStatic)
-                    sstableCursors[i].skipStaticRow();
-                else
-                    sstableCursors[i].skipUnfiltered();
-            }
-        }
-    }
-
-    /**
-     * True if the merged row has a cell that is not live at {@code nowInSec}. Such a cell is either
-     * a cell tombstone or an expiring cell that is past its expiry time.
-     *
-     * This is the cells' part of the {@code hasDeletion(nowInSec)} guard in {@link BTreeRow#purge}.
-     * {@code Cell.minDeletionTime()} gives {@code Long.MIN_VALUE} for a tombstone,
-     * {@code Cell.NO_DELETION_TIME} for a live cell, and the local deletion time in all other
-     * cases. Thus "at or below {@code nowInSec}" and "not live at {@code nowInSec}" select the same
-     * cells.
-     *
-     * Only the merge winner of each column counts. Only the winner goes into the reference merged
-     * row, and only if it survives the active deletion, which the reference applies before it
-     * reconciles. This method picks the winner first and then tests the active deletion, which
-     * gives the same answer: the winner has the highest timestamp, so if the active deletion
-     * deletes the winner, it deletes every cell of that column.
-     *
-     * {@link CellLivenessInfo#resolve} alone selects the winner. Its {@code COMPARE} result never
-     * leaves the two cells in disagreement about liveness. {@code resolve} returns
-     * {@code COMPARE} in two cases only:
-     * <ul>
-     *   <li>both cells hold {@code Cell.NO_DELETION_TIME}, so both are live;</li>
-     *   <li>both cells hold the same timestamp, deletion time and TTL.</li>
-     * </ul>
-     * Therefore the cell-value comparison that this method skips cannot change the answer.
-     *
-     * A complex column also has its own deletion, which is a second and independent term.
-     * {@link BTreeRow#minDeletionTime(org.apache.cassandra.db.rows.ComplexColumnData)} always folds
-     * a non-live complex deletion in as {@code Long.MIN_VALUE}, whatever the cells below it
-     * contribute. A column can hold a dead deletion and a live cell together, and the deletion
-     * alone still opens the guard. {@link #foldAndClampComplexDeletion} computes the same merged
-     * deletion that {@link #mergeCells} uses to shadow older cells, before the purge.
-     *
-     * This method walks the row's cells and then rewinds every cursor it moved. The caller's cell
-     * loop therefore runs against the state it would see if the probe had not run. The rewind also
-     * restores the cursor order and the equals-next flags, which the cell sorts overwrite. That
-     * restore is a safety measure: the real loop sorts the whole group again in any case.
-     */
-    private boolean anyMergedCellDeadAtNow(int rowMergeLimit, DeletionTime rowActiveDeletion, boolean isStatic)
-    {
-        System.arraycopy(sstableCursors, 0, probeCursorOrder, 0, rowMergeLimit);
-        System.arraycopy(sstableCursorsEqualsNext, 0, probeEqualsNext, 0, rowMergeLimit);
-        for (int i = 0; i < rowMergeLimit; i++)
-            probeCursorState[i] = sstableCursors[i].state();
-
-        boolean anyDead = false;
-        int cellMergeLimit = rowMergeLimit;
-        probeComplexColumn = null;
-        while (!anyDead)
-        {
-            for (int i = 0; i < cellMergeLimit; i++)
-            {
-                if (sstableCursors[i].state() == CELL_HEADER_START)
-                    sstableCursors[i].readCellHeader();
-            }
-            cellMergeLimit = prepareAndSortCellsForMerge(rowMergeLimit, cellMergeLimit);
-            if (cellMergeLimit == 0)
-                break;
-
-            anyDead = probeGroupHasDeadCell(rowMergeLimit, cellMergeLimit, rowActiveDeletion);
-
-            for (int i = 0; i < cellMergeLimit; i++)
-            {
-                if (sstableCursors[i].state() == CELL_VALUE_START)
-                    sstableCursors[i].skipCellValue();
-            }
-            continueReadingAfterMerge(cellMergeLimit, CELL_END);
-        }
-
-        restoreCursorsAfterProbe(rowMergeLimit, isStatic);
-        return anyDead;
-    }
-
-    /**
-     * True if the current cell group contributes a cell that is not live at {@code nowInSec}, or a
-     * non-live complex deletion.
-     *
-     * <p>BTreeRow.minDeletionTime(ComplexColumnData) always folds in the column's own deletion,
-     * above what its cells contribute. A non-live complex deletion gives Long.MIN_VALUE even when
-     * the cells below it are live, so that test decides the group on its own and needs no cell
-     * state. It is also the only safe test when the position produced no cell.
-     */
-    private boolean probeGroupHasDeadCell(int rowMergeLimit, int cellMergeLimit, DeletionTime rowActiveDeletion)
-    {
-        SSTableCursorReader.CellCursor leadCellCursor = sstableCursors[0].cellCursor();
-        if (leadCellCursor.cellColumn.isComplex())
-        {
-            if (!ColumnMetadata.sameName(probeComplexColumn, leadCellCursor.cellColumn))
-            {
-                probeComplexColumn = leadCellCursor.cellColumn;
-                foldAndClampComplexDeletion(rowMergeLimit, probeComplexColumn, rowActiveDeletion, probeComplexDeletion);
-            }
-            if (!probeComplexDeletion.isLive())
-                return true;
-        }
-        // The producedCell test guards the read below: a deletion-only position (see mergeCells) has
-        // no valid cell fields, because cellLiveness still holds the values of an earlier cell. A
-        // live complex deletion above zero cells has nothing left to decide.
-        if (!leadCellCursor.producedCell)
-            return false;
-
-        // The column is simple, or it is complex with a live deletion. Its cells alone decide it.
-        ReusableCellLivenessInfo winner = leadCellCursor.cellLiveness;
-        for (int i = 1; i < cellMergeLimit; i++)
-        {
-            ReusableCellLivenessInfo challenger = sstableCursors[i].cellCursor().cellLiveness;
-            if (CellLivenessInfo.resolve(winner, challenger) == RIGHT)
-                winner = challenger;
-        }
-        return !rowActiveDeletion.deletesCellAt(winner.timestamp()) && !winner.isLive(nowInSec);
-    }
-
-    /** Puts every cursor the probe moved back where the caller's cell loop expects it. */
-    private void restoreCursorsAfterProbe(int rowMergeLimit, boolean isStatic)
-    {
-        System.arraycopy(probeCursorOrder, 0, sstableCursors, 0, rowMergeLimit);
-        System.arraycopy(probeEqualsNext, 0, sstableCursorsEqualsNext, 0, rowMergeLimit);
-        for (int i = 0; i < rowMergeLimit; i++)
-        {
-            // rewindRowCells restores the walk to the row's FIRST cell, so a cursor recorded mid-row
-            // would re-present its earlier cells to the merge.
-            int recordedState = probeCursorState[i];
-            assert recordedState == CELL_HEADER_START || recordedState == UNFILTERED_END
-                 : "unexpected merge-group state before the strict-liveness probe: " + sstableCursors[i];
-            if (recordedState == CELL_HEADER_START)
-                sstableCursors[i].rewindRowCells(isStatic);
-        }
-    }
-
     // current output complex column state (reset per row)
     private ColumnMetadata currentComplexColumn;
     private boolean complexColumnStarted;
@@ -1128,16 +945,8 @@ public class CursorCompactor extends CompactionInfo.Holder
      * clamps the result to {@code activeDeletion}. The result goes into {@code scratch}.
      *
      * {@link #mergeCells} calls this before it uses the result to shadow the column's older cells.
-     * {@link #anyMergedCellDeadAtNow} calls it to ask the same question: does the merged row hold
-     * a non-live complex deletion for this column? One method computes the fold for both callers,
-     * so the two answers cannot disagree.
-     *
-     * This method does not purge the result. Both callers need the un-purged value:
-     * <ul>
-     *   <li>a deletion that the output drops as purged must still shadow an older cell;</li>
-     *   <li>the strict-liveness guard asks about the row as {@link Row.Merger#merge} leaves it,
-     *       which is after the clamp and before the purge.</li>
-     * </ul>
+     * This method does not purge the result: a deletion that the output drops as purged must still
+     * shadow an older cell.
      */
     private void foldAndClampComplexDeletion(int rowMergeLimit, ColumnMetadata column, DeletionTime activeDeletion,
                                              DeletionTime.ReusableDeletionTime scratch)
@@ -1262,7 +1071,8 @@ public class CursorCompactor extends CompactionInfo.Holder
         int cellFlags = applyExpiredTtl(cellWinner.cursor.cellFlags);
 
         if (effectiveDeletion.deletesCellAt(cellWinner.liveness.timestamp())
-            || purger.shouldPurge(cellWinner.liveness, nowInSec))
+            || purger.shouldPurge(cellWinner.liveness, nowInSec)
+            || (deletionsOnly && cellWinner.liveness.isLive(nowInSec)))
         {
             if (Cell.Serializer.hasValue(cellFlags))
                 discardWinnerValue();

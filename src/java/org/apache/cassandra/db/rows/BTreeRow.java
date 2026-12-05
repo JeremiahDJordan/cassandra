@@ -495,17 +495,34 @@ public class BTreeRow extends AbstractRow
 
     public Row purge(DeletionPurger purger, long nowInSec, boolean enforceStrictLiveness)
     {
+        // when enforceStrictLiveness is set, a row is considered dead when it's PK liveness info is not present;
+        // PURGE_ALL is only used on complete rows, so it drops such a row
+        if (enforceStrictLiveness && purger == DeletionPurger.PURGE_ALL && primaryKeyLivenessInfo.isEmpty())
+            return null;
+
         if (!hasDeletion(nowInSec))
             return this;
 
         LivenessInfo newInfo = purger.shouldPurge(primaryKeyLivenessInfo, nowInSec) ? LivenessInfo.EMPTY : primaryKeyLivenessInfo;
         Deletion newDeletion = purger.shouldPurge(deletion.time()) ? Deletion.LIVE : deletion;
 
-        // when enforceStrictLiveness is set, a row is considered dead when it's PK liveness info is not present
-        if (enforceStrictLiveness && newDeletion.isLive() && newInfo.isEmpty())
-            return null;
+        // other purges can see a part of a row whose liveness info is in another sstable, so they only drop the live
+        // data of a row whose own liveness info they purged, and keep its remaining deletions
+        boolean purgedLiveness = enforceStrictLiveness && newDeletion.isLive() && newInfo.isEmpty()
+                                 && !primaryKeyLivenessInfo.isEmpty();
+        if (purgedLiveness)
+            return transformAndFilter(newInfo, newDeletion, (cd) -> deletionsOnly(cd.purge(purger, nowInSec)));
 
         return transformAndFilter(newInfo, newDeletion, (cd) -> cd.purge(purger, nowInSec));
+    }
+
+    private static ColumnData deletionsOnly(ColumnData cd)
+    {
+        if (cd == null || cd.column().isSimple())
+            return cd == null || ((Cell<?>) cd).isTombstone() ? cd : null;
+
+        ComplexColumnData complex = (ComplexColumnData) cd;
+        return complex.transformAndFilter(complex.complexDeletion(), (cell) -> cell.isTombstone() ? cell : null);
     }
 
     public Row purgeDataOlderThan(long timestamp, boolean enforceStrictLiveness)
