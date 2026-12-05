@@ -404,16 +404,20 @@ public class Envelope
                 protocolException = e;
             }
 
-            // Wait until we have the complete header
-            if (readableBytes < Header.LENGTH)
+            // Wait until we have the complete header. A refused version is read with that version's header
+            // layout, which is one byte shorter for v1 and v2.
+            boolean shortHeader = protocolException != null
+                                  && versionNum >= ProtocolVersion.V1.asInt()
+                                  && versionNum < ProtocolVersion.V3.asInt();
+            if (readableBytes < (shortHeader ? Header.LENGTH - 1 : Header.LENGTH))
             {
                 if (protocolException != null)
                 {
                     // Skip the remaining useless bytes. Otherwise the channel closing logic may try to decode again.
                     buffer.skipBytes(readableBytes);
-                    // The header is incomplete, so there is no stream id to recover. Wrap with the unset
-                    // sentinel; the channel-level exception handler sees it has no routable stream id and
-                    // closes the connection rather than emit an unroutable error frame.
+                    // The header is incomplete, so there is no stream id to recover: the exception goes out
+                    // unwrapped, and the channel-level exception handler closes the connection rather than
+                    // emit an unroutable error frame.
                     throw protocolException;
                 }
                 return null;
