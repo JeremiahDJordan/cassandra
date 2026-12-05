@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Predicates;
 import com.google.common.collect.Iterators;
 import com.google.common.primitives.Ints;
@@ -34,6 +35,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import net.openhft.chronicle.values.NotNull;
+import org.agrona.collections.Object2IntHashMap;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionInfo;
@@ -59,6 +63,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.InMemoryDeletionAwareTrie;
+import org.apache.cassandra.db.tries.SortedEntriesCursor;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -204,10 +209,250 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         if (update instanceof TriePartitionUpdate)
             return new Mergable(((TriePartitionUpdate) update).trie.prefixedBy(update.partitionKey()), Long.MIN_VALUE);
 
+        Mergable mergable = UpdateCursor.mergable(update);
+        if (mergable == null)
+            return convertToMergable(update);
+
+        if (compareUpdateCursorWithConversion)
+            compareWithConversion(update, mergable);
+        return mergable;
+    }
+
+    private static Mergable convertToMergable(PartitionUpdate update)
+    {
         try (UnfilteredRowIterator iterator = update.unfilteredIterator())
         {
             MinTimestampBuilder builder = build(iterator, new MinTimestampBuilder(iterator));
             return new Mergable(builder.trie().prefixedBy(update.partitionKey()), builder.minTimestamp);
+        }
+    }
+
+    /// Makes [#asMergable] check that the update's cursor gives the same content and bound as the conversion.
+    @VisibleForTesting
+    public static volatile boolean compareUpdateCursorWithConversion = false;
+
+    private static void compareWithConversion(PartitionUpdate update, Mergable mergable)
+    {
+        Mergable converted = convertToMergable(update);
+        String expected = dump(converted.trie);
+        String actual = dump(mergable.trie);
+        if (!expected.equals(actual) || converted.minTimestamp != mergable.minTimestamp)
+            throw new AssertionError(String.format("Update cursor differs from conversion for %s:%nconverted (min %d):%n%s%ncursor (min %d):%n%s",
+                                                   update, converted.minTimestamp, expected, mergable.minTimestamp, actual));
+    }
+
+    private static String dump(DeletionAwareTrie<Object, TrieTombstoneMarker> trie)
+    {
+        return trie.dump(o -> o.getClass().getSimpleName() + '@' + System.identityHashCode(o) + ' ' + o);
+    }
+
+    /// Walks a stage 2 update as the trie that [#convertToMergable] would build, so that it can be merged into a trie
+    /// without building that trie. Updates with a partition deletion or range tombstones, and updates of tables with
+    /// dropped columns, are converted instead.
+    private static class UpdateCursor extends SortedEntriesCursor<Object, TrieTombstoneMarker>
+    {
+        private enum State { PARTITION, ROW, COLUMN, CELL, DONE }
+
+        private final PartitionUpdate update;
+        private final TableMetadata metadata;
+        private final DeletionAwareTrie<Object, TrieTombstoneMarker> deletions;
+        private final Iterator<Row> rows;
+        private State state = State.PARTITION;
+        private int partitionKeyLength;
+
+        private Row row;
+        private Object2IntHashMap<ColumnIdentifier> columnIds;
+        private DeletionTime rowDeletion;
+        private int rowPathLength;
+        private Iterator<ColumnData> columns;
+
+        private ComplexColumnData complexColumn;
+        private int columnPathLength;
+        private Iterator<Cell<?>> cells;
+
+        /// Returns the update as a [Mergable] walked by this cursor, or null if it must be converted.
+        static Mergable mergable(PartitionUpdate update)
+        {
+            // The conversion reads the update through its iterator, which also leaves out data of dropped columns.
+            if (!update.partitionLevelDeletion().isLive() || update.deletionInfo().hasRanges() || !update.metadata().droppedColumns.isEmpty())
+                return null;
+
+            long minTimestamp = Long.MAX_VALUE;
+            boolean hasDeletions = false;
+            Row staticRow = update.staticRow();
+            if (!staticRow.isEmpty())
+            {
+                if (staticRow instanceof TrieBackedRow)
+                    return null;
+                minTimestamp = MinTimestampBuilder.minTimestamp(staticRow, minTimestamp);
+                hasDeletions = hasDeletions(staticRow);
+            }
+            for (Row row : update.rows())
+            {
+                if (row instanceof TrieBackedRow)
+                    return null;
+                minTimestamp = MinTimestampBuilder.minTimestamp(row, minTimestamp);
+                hasDeletions |= hasDeletions(row);
+            }
+
+            DeletionAwareTrie<Object, TrieTombstoneMarker> deletions = hasDeletions ? deletionsTrie(update) : null;
+            return new Mergable(direction -> {
+                assert direction == Direction.FORWARD;
+                return new UpdateCursor(update, deletions);
+            }, minTimestamp);
+        }
+
+        private static boolean hasDeletions(Row row)
+        {
+            return !row.deletion().isLive() || row.hasComplexDeletion();
+        }
+
+        private static DeletionAwareTrie<Object, TrieTombstoneMarker> deletionsTrie(PartitionUpdate update)
+        {
+            TableMetadata metadata = update.metadata();
+            InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> trie = TrieBackedRow.newTrie();
+            InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker>.Mutator<Object, TrieTombstoneMarker> mutator = makeNoConflictMutator(trie);
+            try
+            {
+                Row staticRow = update.staticRow();
+                if (!staticRow.isEmpty() && hasDeletions(staticRow))
+                    putDeletions(mutator, metadata, staticRow);
+                for (Row row : update.rows())
+                {
+                    if (hasDeletions(row))
+                        putDeletions(mutator, metadata, row);
+                }
+            }
+            catch (TrieSpaceExhaustedException e)
+            {
+                throw new AssertionError(e);
+            }
+            return trie;
+        }
+
+        private static void putDeletions(InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker>.Mutator<Object, TrieTombstoneMarker> mutator,
+                                         TableMetadata metadata,
+                                         Row row)
+        throws TrieSpaceExhaustedException
+        {
+            TrieBackedRow.putDeletionsInPartitionTrie(mutator,
+                                                      TrieBackedRow.columnIds(metadata, row.clustering()),
+                                                      metadata.comparator.asByteComparable(row.clustering()),
+                                                      row);
+        }
+
+        private UpdateCursor(PartitionUpdate update, DeletionAwareTrie<Object, TrieTombstoneMarker> deletions)
+        {
+            super(BYTE_COMPARABLE_VERSION);
+            this.update = update;
+            this.metadata = update.metadata();
+            this.deletions = deletions;
+            Row staticRow = update.staticRow();
+            this.rows = staticRow.isEmpty() ? update.rowIterator() : Iterators.concat(Iterators.singletonIterator(staticRow), update.rowIterator());
+            start();
+        }
+
+        @Override
+        protected Object nextEntry()
+        {
+            while (true)
+            {
+                switch (state)
+                {
+                    case PARTITION:
+                        partitionKeyLength = append(0, update.partitionKey().asComparableBytes(BYTE_COMPARABLE_VERSION));
+                        nextKeyLength = partitionKeyLength;
+                        nextDeletions = deletions;
+                        state = State.ROW;
+                        return PARTITION_MARKER;
+                    case ROW:
+                    {
+                        if (!rows.hasNext())
+                        {
+                            state = State.DONE;
+                            return null;
+                        }
+                        row = rows.next();
+                        Clustering<?> clustering = row.clustering();
+                        columnIds = TrieBackedRow.columnIds(metadata, clustering);
+                        rowDeletion = row.deletion().time();
+                        rowPathLength = append(partitionKeyLength, metadata.comparator.asByteComparable(clustering).asComparableBytes(BYTE_COMPARABLE_VERSION));
+                        columns = row.iterator();
+                        state = State.COLUMN;
+                        nextKeyLength = rowPathLength;
+                        // Deleted data is left out, so the row's deletions don't need to be applied to what is walked.
+                        LivenessInfo info = row.primaryKeyLivenessInfo();
+                        if (!info.isEmpty() && !rowDeletion.deletes(info))
+                            return info;
+                        if (hasLiveCells(row))
+                            return LivenessInfo.EMPTY;
+                        state = State.ROW;
+                        break;
+                    }
+                    case COLUMN:
+                    {
+                        if (!columns.hasNext())
+                        {
+                            state = State.ROW;
+                            break;
+                        }
+                        ColumnData cd = columns.next();
+                        ColumnMetadata column = cd.column();
+                        assert column.isStatic() == (row.clustering() == Clustering.STATIC_CLUSTERING) : "Column is " + column + ", clustering = " + row.clustering();
+                        columnPathLength = append(rowPathLength, TrieBackedRow.columnPath(columnIds, column));
+                        if (column.isSimple())
+                        {
+                            if (rowDeletion.deletes((Cell<?>) cd))
+                                break;
+                            nextKeyLength = columnPathLength;
+                            return cd;
+                        }
+                        complexColumn = (ComplexColumnData) cd;
+                        if (!hasLiveCells(complexColumn))
+                            break;
+                        cells = complexColumn.iterator();
+                        state = State.CELL;
+                        nextKeyLength = columnPathLength;
+                        return TrieBackedRow.COMPLEX_COLUMN_MARKER;
+                    }
+                    case CELL:
+                    {
+                        if (!cells.hasNext())
+                        {
+                            state = State.COLUMN;
+                            break;
+                        }
+                        Cell<?> cell = cells.next();
+                        if (rowDeletion.deletes(cell) || complexColumn.complexDeletion().deletes(cell))
+                            break;
+                        nextKeyLength = append(columnPathLength, TrieBackedRow.cellPathKey(cell.column(), cell.path(), BYTE_COMPARABLE_VERSION));
+                        return cell;
+                    }
+                    case DONE:
+                        return null;
+                }
+            }
+        }
+
+        private boolean hasLiveCells(Row row)
+        {
+            for (ColumnData cd : row)
+            {
+                if (cd.column().isSimple() ? !rowDeletion.deletes((Cell<?>) cd) : hasLiveCells((ComplexColumnData) cd))
+                    return true;
+            }
+            return false;
+        }
+
+        private boolean hasLiveCells(ComplexColumnData column)
+        {
+            DeletionTime complexDeletion = column.complexDeletion();
+            for (Cell<?> cell : column)
+            {
+                if (!rowDeletion.deletes(cell) && !complexDeletion.deletes(cell))
+                    return true;
+            }
+            return false;
         }
     }
 
@@ -238,13 +483,17 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         @Override
         public ContentBuilder addRow(Row row)
         {
-            long min = minTimestamp;
+            minTimestamp = minTimestamp(row, minTimestamp);
+            return super.addRow(row);
+        }
+
+        static long minTimestamp(Row row, long min)
+        {
             if (!row.primaryKeyLivenessInfo().isEmpty())
                 min = Math.min(min, row.primaryKeyLivenessInfo().timestamp());
             if (!row.deletion().isLive())
                 min = Math.min(min, row.deletion().time().markedForDeleteAt());
-            minTimestamp = row.accumulate(MinTimestampBuilder::minColumnTimestamp, min);
-            return super.addRow(row);
+            return row.accumulate(MinTimestampBuilder::minColumnTimestamp, min);
         }
 
         private static long minColumnTimestamp(ColumnData data, long min)
