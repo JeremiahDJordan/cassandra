@@ -1474,6 +1474,12 @@ public class Config
     public StorageCompatibilityMode storage_compatibility_mode;
 
     /**
+     * Whether DSE's table features load: its MemoryOnlyStrategy in CREATE and ALTER TABLE, which otherwise gets the
+     * default compaction. A cluster upgraded from DSE keeps it on.
+     */
+    public boolean dse_table_features_enabled = false;
+
+    /**
      * Which timestamp should be used to represent a base for replica-side timeouts.
      * Client-side timeout is always based on the QUEUE, and is controlled by native_transport_timeout.
      */

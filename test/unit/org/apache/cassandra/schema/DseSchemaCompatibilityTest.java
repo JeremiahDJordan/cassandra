@@ -29,6 +29,7 @@ import org.junit.Test;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.compaction.DateTieredCompactionStrategy;
+import org.apache.cassandra.db.compaction.MemoryOnlyStrategy;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.gms.Gossiper;
@@ -202,9 +203,12 @@ public class DseSchemaCompatibilityTest extends CQLTester
     {
         // as DSE stores them
         assertDseIncompatibilities(table().compaction(CompactionParams.create(DateTieredCompactionStrategy.class, ImmutableMap.of("max_window_size_seconds", "3600"))));
+        assertDseIncompatibilities(table().compaction(CompactionParams.create(MemoryOnlyStrategy.class, ImmutableMap.of("mos_min_threshold", "4"))));
         // options of this release that DSE doesn't have
         assertDseIncompatibilities(table().compaction(CompactionParams.create(DateTieredCompactionStrategy.class, ImmutableMap.of("log", "all"))),
                                    "table dse_settings.t: compaction option 'log' of DateTieredCompactionStrategy");
+        assertDseIncompatibilities(table().compaction(CompactionParams.create(MemoryOnlyStrategy.class, ImmutableMap.of("log", "all"))),
+                                   "table dse_settings.t: compaction option 'log' of MemoryOnlyStrategy");
     }
 
     /**

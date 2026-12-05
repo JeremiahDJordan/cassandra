@@ -239,9 +239,9 @@ public final class SchemaCompatibility
                                                                            "max_window_size_seconds",
                                                                            "expired_sstable_check_frequency_seconds");
 
-    // the options of DSE's strategies are Apache's, and those of DSE's DateTieredCompactionStrategy; DSE loads
-    // UnifiedCompactionStrategy only with -Ddse.ucs.enabled=true (DSE 6.8.66 and 6.9.26 CompactionParams#classFromName
-    // and the strategies' validateOptions)
+    // the options of DSE's strategies are Apache's, and those of DSE's DateTieredCompactionStrategy and
+    // MemoryOnlyStrategy; DSE loads UnifiedCompactionStrategy only with -Ddse.ucs.enabled=true (DSE 6.8.66 and 6.9.26
+    // CompactionParams#classFromName and the strategies' validateOptions)
     private static final Map<String, Set<String>> DSE_COMPACTION_STRATEGY_OPTIONS =
         ImmutableMap.<String, Set<String>>builder()
                     .putAll(Maps.filterKeys(COMPACTION_STRATEGY_OPTIONS, strategy -> !strategy.equals(UNIFIED_COMPACTION_STRATEGY)))
@@ -250,6 +250,8 @@ public final class SchemaCompatibility
                                                        .addAll(THRESHOLD_OPTIONS)
                                                        .addAll(SIZE_TIERED_OPTIONS)
                                                        .build())
+                    .put("org.apache.cassandra.db.compaction.MemoryOnlyStrategy",
+                         ImmutableSet.of("mos_min_threshold", "mos_max_threshold", "mos_max_active_compactions"))
                     .build();
 
     // io/compress (DSE 6.8.66 and 6.9.26), apart from DSE's encrypting compressors
