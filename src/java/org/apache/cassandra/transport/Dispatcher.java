@@ -538,7 +538,8 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
 
     public static void shutdown()
     {
-        authExecutor.shutdown();
+        // the event loops are shut down by now, so queued requests could not be answered
+        authExecutor.shutdownNow();
     }
 
     /**
