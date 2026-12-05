@@ -79,12 +79,11 @@ public class TermIterator extends RangeIterator<Long, Token>
         this.referencedIndexes = referencedIndexes;
     }
 
-    public static TermIterator build(final Expression e, Set<SSTableIndex> perSSTableIndexes)
+    public static TermIterator build(final Expression e, RangeIterator<Long, Token> memtableIterator, Set<SSTableIndex> perSSTableIndexes)
     {
         final List<RangeIterator<Long, Token>> tokens = new CopyOnWriteArrayList<>();
         final AtomicLong tokenCount = new AtomicLong(0);
 
-        RangeIterator<Long, Token> memtableIterator = e.index.searchMemtable(e);
         if (memtableIterator != null)
         {
             tokens.add(memtableIterator);

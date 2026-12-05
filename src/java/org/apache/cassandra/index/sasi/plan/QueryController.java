@@ -149,12 +149,21 @@ public class QueryController
                                                 ? RangeUnionIterator.<Long, Token>builder()
                                                 : RangeIntersectionIterator.<Long, Token>builder();
 
+        // search the memtables before taking the SSTable view, so a row that a flush moves out of a memtable
+        // in between is in the view
+        Map<Expression, RangeIterator<Long, Token>> memtableIterators = new HashMap<>();
+        for (Expression e : expressions)
+        {
+            if (isSearchedInIndex(e))
+                memtableIterators.put(e, e.index.searchMemtable(e));
+        }
+
         Set<Map.Entry<Expression, Set<SSTableIndex>>> view = getView(op, expressions).entrySet();
         List<RangeIterator<Long, Token>> perIndexUnions = new ArrayList<>(view.size());
 
         for (Map.Entry<Expression, Set<SSTableIndex>> e : view)
         {
-            RangeIterator<Long, Token> index = TermIterator.build(e.getKey(), e.getValue());
+            RangeIterator<Long, Token> index = TermIterator.build(e.getKey(), memtableIterators.get(e.getKey()), e.getValue());
 
             builder.add(index);
             perIndexUnions.add(index);
@@ -202,9 +211,7 @@ public class QueryController
         Map<Expression, Set<SSTableIndex>> indexes = new HashMap<>();
         for (Expression e : expressions)
         {
-            // NO_EQ and non-index column query should only act as FILTER BY for satisfiedBy(Row) method
-            // because otherwise it likely to go through the whole index.
-            if (!e.isIndexed() || e.getOp() == Expression.Op.NOT_EQ)
+            if (!isSearchedInIndex(e))
                 continue;
 
             // primary expression, we'll have to add as is
@@ -233,6 +240,13 @@ public class QueryController
         }
 
         return indexes;
+    }
+
+    private static boolean isSearchedInIndex(Expression e)
+    {
+        // NOT_EQ and non-index column query should only act as FILTER BY for satisfiedBy(Row) method
+        // because otherwise it likely to go through the whole index.
+        return e.isIndexed() && e.getOp() != Expression.Op.NOT_EQ;
     }
 
     private Pair<Expression, Set<SSTableIndex>> calculatePrimary(Collection<Expression> expressions)
