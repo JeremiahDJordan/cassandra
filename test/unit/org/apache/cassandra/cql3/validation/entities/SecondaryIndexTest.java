@@ -1899,6 +1899,30 @@ public class SecondaryIndexTest extends CQLTester
         assertRows(execute("SELECT * FROM %s WHERE v=3"), row(1, 2, 3));
     }
 
+    @Test
+    public void testIndexOnCollectionValuesWithSeveralEntriesPerRow()
+    {
+        createTable("CREATE TABLE %s (k int, v int, l list<int>, m map<text, int>, PRIMARY KEY (k, v))");
+        createIndex("CREATE INDEX ON %s (l)");
+        createIndex("CREATE INDEX ON %s (m)");
+
+        // several elements of a row hold the value
+        execute("INSERT INTO %s (k, v, l, m) VALUES (0, 0, [1, 1], {'a' : 1, 'b' : 1})");
+        execute("INSERT INTO %s (k, v, l, m) VALUES (0, 1, [1], {'a' : 1})");
+        assertRows(execute("SELECT k, v FROM %s WHERE k = 0 AND l CONTAINS 1"), row(0, 0), row(0, 1));
+        assertRows(execute("SELECT k, v FROM %s WHERE k = 0 AND m CONTAINS 1"), row(0, 0), row(0, 1));
+        execute("DELETE l[0], m['a'] FROM %s WHERE k = 0 AND v = 0");
+        assertRows(execute("SELECT k, v FROM %s WHERE k = 0 AND l CONTAINS 1"), row(0, 0), row(0, 1));
+        assertRows(execute("SELECT k, v FROM %s WHERE k = 0 AND m CONTAINS 1"), row(0, 0), row(0, 1));
+
+        // the entries of the deleted partition are still there when its rows are written again
+        execute("DELETE FROM %s WHERE k = 0");
+        execute("INSERT INTO %s (k, v, l) VALUES (0, 0, [1])");
+        execute("INSERT INTO %s (k, v, l) VALUES (0, 1, [1])");
+        assertRows(execute("SELECT k, v FROM %s WHERE l CONTAINS 1"), row(0, 0), row(0, 1));
+        assertRows(execute("SELECT k, v FROM %s WHERE l CONTAINS 1"), row(0, 0), row(0, 1));
+    }
+
     private ResultMessage.Prepared prepareStatement(String cql)
     {
         return QueryProcessor.instance.prepare(format(cql, KEYSPACE, currentTable()),

@@ -255,15 +255,20 @@ public class CompositesSearcher extends CassandraIndexSearcher
                 @Override
                 public Row applyToRow(Row row)
                 {
-                    IndexEntry entry = findEntry(row.clustering());
+                    int first = findEntries(row.clustering());
                     if (!index.isStale(row, indexValue, nowInSec))
                         return row;
 
-                    staleEntries.add(entry);
+                    staleEntries.addAll(entries.subList(first, entriesIdx));
                     return null;
                 }
 
-                private IndexEntry findEntry(Clustering<?> clustering)
+                /**
+                 * Returns the position of the first entry of the row with {@code clustering} and moves past the
+                 * entries of that row. A row has several entries in a collection value index when several elements
+                 * hold the value, or when the entries of shadowed elements haven't been deleted yet.
+                 */
+                private int findEntries(Clustering<?> clustering)
                 {
                     assert entriesIdx < entries.size();
                     while (entriesIdx < entries.size())
@@ -279,7 +284,13 @@ public class CompositesSearcher extends CassandraIndexSearcher
                         int cmp = comparator.compare(indexedEntryClustering, clustering);
                         assert cmp <= 0; // this would means entries are not in clustering order, which shouldn't happen
                         if (cmp == 0)
-                            return entry;
+                        {
+                            int first = entriesIdx - 1;
+                            while (entriesIdx < entries.size()
+                                   && comparator.compare(entries.get(entriesIdx).indexedEntryClustering, clustering) == 0)
+                                entriesIdx++;
+                            return first;
+                        }
 
                         // COMPACT COMPOSITE tables support null values in there clustering key but
                         // those tables do not support static columns. By consequence if a table
