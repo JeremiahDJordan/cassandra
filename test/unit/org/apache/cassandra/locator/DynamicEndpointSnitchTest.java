@@ -21,6 +21,8 @@ package org.apache.cassandra.locator;
 import java.io.IOException;
 import java.util.*;
 
+import com.google.common.collect.ImmutableMap;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -165,6 +167,55 @@ public class DynamicEndpointSnitchTest
 
             // equal scores keep the subsnitch order, which puts the local replica first
             Util.assertRCEquals(full(self, host1, host2), dsnitch.sortedByProximity(self, full(host1, self, host2)));
+        }
+        finally
+        {
+            DatabaseDescriptor.setDynamicBadnessThreshold(badnessThreshold);
+        }
+    }
+
+    @Test
+    public void testSubsnitchTies() throws IOException
+    {
+        double badnessThreshold = DatabaseDescriptor.getDynamicBadnessThreshold();
+        DatabaseDescriptor.setDynamicBadnessThreshold(0.2);
+        try
+        {
+            InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+            InetAddressAndPort host1 = InetAddressAndPort.getByName("127.0.0.2");
+            InetAddressAndPort host2 = InetAddressAndPort.getByName("127.0.0.3");
+            InetAddressAndPort host3 = InetAddressAndPort.getByName("127.0.0.4");
+            InetAddressAndPort host4 = InetAddressAndPort.getByName("127.0.0.5");
+            Map<InetAddressAndPort, String> racks = ImmutableMap.of(self, "rack1", host1, "rack1", host2, "rack2", host3, "rack3", host4, "rack1");
+            AbstractNetworkTopologySnitch subsnitch = new AbstractNetworkTopologySnitch()
+            {
+                public String getRack(InetAddressAndPort endpoint)
+                {
+                    return racks.get(endpoint);
+                }
+
+                public String getDatacenter(InetAddressAndPort endpoint)
+                {
+                    return "dc1";
+                }
+            };
+            DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(subsnitch, String.valueOf(subsnitch.hashCode()));
+            for (int i = 0; i < 10; i++)
+            {
+                dsnitch.receiveTiming(self, 10, MILLISECONDS);
+                dsnitch.receiveTiming(host1, 11, MILLISECONDS);
+                dsnitch.receiveTiming(host2, 20, MILLISECONDS);
+                dsnitch.receiveTiming(host3, 10, MILLISECONDS);
+            }
+            dsnitch.updateScores();
+
+            // the replicas in other racks tie in the subsnitch, so they are in score order, after those in the local rack
+            Util.assertRCEquals(full(self, host1, host3, host2), dsnitch.sortedByProximity(self, full(host1, host2, host3, self)));
+
+            // a replica without timings scores 0, so it goes first and gets timed, in score order
+            Util.assertRCEquals(full(host4, self, host3, host1, host2), dsnitch.sortedByProximity(self, full(host1, host2, host3, host4, self)));
+            // and among the replicas that the subsnitch ranks equal
+            Util.assertRCEquals(full(host4, host1, host3), dsnitch.sortedByProximity(self, full(host1, host4, host3)));
         }
         finally
         {

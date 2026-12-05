@@ -1595,6 +1595,8 @@ dynamic_snitch_reset_interval: 600000ms
 # expressed as a double which represents a percentage.  Thus, a value of
 # 0.2 means Cassandra would continue to prefer the static snitch values
 # until the pinned host was 20% worse than the fastest.
+# Replicas that the static snitch ranks equal, such as nodes in other racks,
+# are ordered by their latency.
 dynamic_snitch_badness_threshold: 1.0
 
 # Paxos variant for lightweight transactions (LWTs)

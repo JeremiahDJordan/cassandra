@@ -88,6 +88,8 @@ Upgrading
     - SimpleSnitch now puts the local node first when it sorts replicas by proximity, as the other snitches do, and
       keeps the others in Strategy order. Unless the dynamic snitch reorders them by latency, a coordinator that is a
       replica reads from itself first rather than from the first replicas in ring order. (CASSANDRA-XXXXX)
+    - The dynamic snitch orders the replicas that the subsnitch ranks equal, such as nodes in other racks of the local
+      datacenter, by latency, even while the badness threshold keeps the subsnitch order. (CASSANDRA-XXXXX)
 
 5.0.9
 =====
