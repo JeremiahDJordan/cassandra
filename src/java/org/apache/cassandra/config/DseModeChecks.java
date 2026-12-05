@@ -19,9 +19,12 @@ package org.apache.cassandra.config;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
+
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.auth.AllowAllCIDRAuthorizer;
 import org.apache.cassandra.auth.AllowAllNetworkAuthorizer;
@@ -32,7 +35,10 @@ import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.cql3.WhereClause.ExpressionElement;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.view.ViewColumns;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.compress.DeflateCompressor;
 import org.apache.cassandra.io.compress.LZ4Compressor;
@@ -45,6 +51,7 @@ import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.ViewMetadata;
 import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -137,10 +144,10 @@ public final class DseModeChecks
 
     /**
      * Throws, naming each, if a node on the DSE upgrade path (see {@link ApacheUpgradePath#isOnDsePath()}) starting
-     * after its schema has loaded, before it opens its tables and replays its commit log, has a materialized view
-     * (this release can't read the hidden columns of DSE's views), a network or CIDR authorizer or a mutual TLS
-     * authenticator (their tables are added in NONE), or ignores index classes it doesn't have (the indexes DSE maintains
-     * would stop being maintained).
+     * after its schema has loaded, before it opens its tables and replays its commit log, has a materialized view it
+     * can't maintain as DSE does or that this node hasn't finished building, a network or CIDR authorizer or a mutual
+     * TLS authenticator (their tables are added in NONE), or ignores index classes it doesn't have (the indexes DSE
+     * maintains would stop being maintained).
      * It also refuses auto-repair scheduling, as schema changes would write its table option, which DSE doesn't have.
      */
     public static void validateStart()
@@ -150,7 +157,14 @@ public final class DseModeChecks
 
         List<String> refused = new ArrayList<>();
         for (KeyspaceMetadata keyspace : Schema.instance.distributedKeyspaces())
-            keyspace.views.forEach(view -> refused.add("materialized view " + keyspace.name + '.' + view.name()));
+        {
+            for (ViewMetadata view : keyspace.views)
+            {
+                String problem = viewProblem(keyspace, view);
+                if (problem != null)
+                    refused.add("materialized view " + keyspace.name + '.' + view.name() + ' ' + problem);
+            }
+        }
         if (!(DatabaseDescriptor.getNetworkAuthorizer() instanceof AllowAllNetworkAuthorizer))
             refused.add("network_authorizer " + DatabaseDescriptor.getNetworkAuthorizer().getClass().getName());
         if (!(DatabaseDescriptor.getCIDRAuthorizer() instanceof AllowAllCIDRAuthorizer))
@@ -163,17 +177,58 @@ public final class DseModeChecks
             refused.add("auto_repair.enabled: true");
 
         if (!refused.isEmpty())
-            throw new ConfigurationException(String.format("%s doesn't start with %s: drop views before the upgrade and create them " +
-                                                           "again, set these authorizers and authenticators, ignore unknown index classes and " +
-                                                           "schedule auto-repair only once every node runs in storage_compatibility_mode NONE",
+            throw new ConfigurationException(String.format("%s doesn't start with %s: let views finish building before the upgrade and drop " +
+                                                           "those this release can't maintain, set these authorizers and authenticators, " +
+                                                           "ignore unknown index classes and schedule auto-repair only once every node runs in " +
+                                                           "storage_compatibility_mode NONE",
                                                            ApacheUpgradePath.dsePathDescription(), String.join("; ", refused)),
                                              false);
     }
 
     /**
+     * Why this node can't keep maintaining a view as DSE did, or null if it can. It maintains the views of DSE's legacy
+     * format, which DSE 6.0 and earlier created, as Apache Cassandra does, and those of DSE 6.7's format as DSE does,
+     * when their stored hidden and required columns are those DSE derives from the view's definition, but not legacy
+     * views DSE created with more than one regular base column in their primary key, nor views that filter with LIKE
+     * or OR. It doesn't start building a view either.
+     */
+    @Nullable
+    private static String viewProblem(KeyspaceMetadata keyspace, ViewMetadata view)
+    {
+        if (!SystemKeyspace.isViewBuilt(keyspace.name, view.name()))
+            return "isn't built on this node";
+        if (!SystemKeyspace.getViewBuildStatus(keyspace.name, view.name()).isEmpty())
+            return "is being built on this node";
+
+        TableMetadata base = keyspace.tables.getNullable(view.baseTableId);
+        if (base == null)
+            return "has no base table of id " + view.baseTableId;
+        // DSE takes LIKE in a view's filter with a SASI index, and this release can't evaluate it there
+        if (anyElement(view.whereClause.root(), element -> element.relations().stream().anyMatch(relation -> relation.operator().isLike())))
+            return "filters with LIKE";
+        // DSE evaluates OR in a view's filter as AND, and this release as OR
+        if (anyElement(view.whereClause.root(), ExpressionElement::isDisjunction))
+            return "filters with OR";
+        ViewColumns columns = ViewColumns.create(base, view);
+        if (view.isDseFormat())
+        {
+            List<String> problems = columns.storedColumnProblems();
+            return problems.isEmpty() ? null : "doesn't have the columns DSE derives for it: " + String.join(", ", problems);
+        }
+        if (columns.regularBaseColumnsInViewPrimaryKey().size() > 1)
+            return "has more than one regular base column in its primary key";
+        return null;
+    }
+
+    private static boolean anyElement(ExpressionElement element, Predicate<ExpressionElement> predicate)
+    {
+        return predicate.test(element) || element.operations().stream().anyMatch(child -> anyElement(child, predicate));
+    }
+
+    /**
      * Throws, naming each, if a node in a DSE mode starting after its commit log replay finds DSE access restrictions in
      * its replica of system_auth or in its schema, which this release doesn't enforce: a RESTRICT, a row-level grant or
-     * a table restricted to rows.
+     * a table or view restricted to rows.
      */
     public static void validateAccessControls()
     {
@@ -198,7 +253,7 @@ public final class DseModeChecks
         }
         for (KeyspaceMetadata keyspace : Schema.instance.distributedKeyspaces())
         {
-            for (TableMetadata table : keyspace.tables)
+            for (TableMetadata table : keyspace.tablesAndViews())
             {
                 if (table.params.extensions.containsKey(DSE_ROW_LEVEL_ACCESS_CONTROL))
                     found.add("RESTRICT ROWS on " + table);
