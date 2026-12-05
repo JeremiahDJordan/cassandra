@@ -550,9 +550,10 @@ public class StartupChecks
                     throw new StartupException(StartupException.ERR_WRONG_DISK_STATE,
                             "Insufficient permissions on directory " + dir);
             }
-            if (DatabaseDescriptor.getAllDataFileLocations().length > 1)
+            int dataDirectories = DatabaseDescriptor.getAllDataFileLocations().length - DatabaseDescriptor.getExtraDataFileLocations().length;
+            if (dataDirectories > 1)
                 logger.warn("Multiple {} data_dir configured.  Best practice is to use a (striped) LVM. {}",
-                            DatabaseDescriptor.getAllDataFileLocations().length, WARN_SUFFIX);
+                            dataDirectories, WARN_SUFFIX);
         }
     };
 

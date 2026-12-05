@@ -208,6 +208,7 @@ public class DatabaseDescriptor
     private static long preparedStatementsCacheSizeInMiB;
     
     private static File[] dataDirectories = new File[0];
+    private static File[] extraDataDirectories = new File[0];
     private static File localSystemDataFileDirectory;
     private static File commitlogDirectory;
     private static File hintsDirectory;
@@ -2986,16 +2987,60 @@ public class DatabaseDescriptor
      */
     public static File[] getAllDataFileLocations()
     {
+        return ArrayUtils.addAll(getDataFileLocations(), extraDataDirectories);
+    }
+
+    private static File[] getDataFileLocations()
+    {
         if (!useSpecificLocationForLocalSystemData())
             return dataDirectories;
 
         return ArrayUtils.addFirst(dataDirectories, localSystemDataFileDirectory);
     }
 
+    /**
+     * Returns the directories, other than the data directories, where the compaction strategies of some tables put
+     * their data files. Every table reads data files there, but nothing else writes there.
+     */
+    public static File[] getExtraDataFileLocations()
+    {
+        return extraDataDirectories;
+    }
+
     @VisibleForTesting
     public static void setDataDirectories(File[] newDataDirectories)
     {
         dataDirectories = newDataDirectories;
+    }
+
+    /**
+     * Sets the extra data file locations, leaving out duplicates and those that are data directories. Refuses one that
+     * contains or is in a data directory or another extra location, or is, contains or is in another directory of the
+     * node.
+     */
+    public static void setExtraDataFileLocations(File[] directories)
+    {
+        Set<File> dataLocations = Arrays.stream(dataDirectories).map(File::toCanonical).collect(Collectors.toSet());
+        List<File> others = Arrays.stream(getDataFileLocations()).map(File::toCanonical).collect(Collectors.toCollection(ArrayList::new));
+        for (File other : new File[]{ commitlogDirectory, hintsDirectory, savedCachesDirectory, metadataDirectory, cdcRawDirectory })
+        {
+            if (other != null)
+                others.add(other.toCanonical());
+        }
+        List<File> extras = new ArrayList<>();
+        for (File directory : Arrays.stream(directories).map(File::toCanonical).distinct().toArray(File[]::new))
+        {
+            if (dataLocations.contains(directory))
+                continue;
+            for (File other : others)
+            {
+                if (directory.toPath().startsWith(other.toPath()) || other.toPath().startsWith(directory.toPath()))
+                    throw new ConfigurationException(String.format("The data location %s can't be, contain or be in %s", directory, other), false);
+            }
+            extras.add(directory);
+            others.add(directory);
+        }
+        extraDataDirectories = extras.toArray(new File[0]);
     }
 
     /**
