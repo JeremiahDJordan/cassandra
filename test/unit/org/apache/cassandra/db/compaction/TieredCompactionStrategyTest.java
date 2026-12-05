@@ -18,6 +18,7 @@ package org.apache.cassandra.db.compaction;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -25,6 +26,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableList;
@@ -47,13 +49,18 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.DisallowedDirectories;
+import org.apache.cassandra.db.streaming.CassandraOutgoingFile;
 import org.apache.cassandra.dht.BootStrapper;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.snapshot.TableSnapshot;
+import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NonThrowingCloseable;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -65,7 +72,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Tables on TieredCompactionStrategy, with two tiers and two data directories: flush and compaction put each row in
  * the tier of its age, sstables outside the tiers are rewritten into them, a table whose tier set this node lacks
- * writes to the data directories, and CREATE and ALTER refuse the strategy in HCD_1.
+ * writes to the data directories, CREATE and ALTER refuse the strategy in HCD_1, and their sstables aren't streamed
+ * entire.
  */
 public class TieredCompactionStrategyTest extends CQLTester
 {
@@ -124,6 +132,7 @@ public class TieredCompactionStrategyTest extends CQLTester
         assertTiersByAge(now);
         assertRowCount(execute("SELECT * FROM %s"), 21);
         assertRows(execute("SELECT c, v FROM %s WHERE k = 10"), row(0, 0));
+        assertThat(getCurrentColumnFamilyStore().hasMisplacedSSTables()).isFalse();
         // only the task that ran owned the transaction
         assertThat(CompactionManager.instance.active.getScheduledTasks()).noneMatch(task -> task.affectsAny(getCurrentColumnFamilyStore(), sstable -> true));
 
@@ -485,18 +494,25 @@ public class TieredCompactionStrategyTest extends CQLTester
     @Test
     public void testSnapshot() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = " + String.format(TCS, "strategy1"));
+        // the sstable written before the table is altered to the strategy stays in a data directory until compacted
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        disableCompaction();
+        execute("INSERT INTO %s (k, v) VALUES (2, 2)");
+        flush();
+        execute("ALTER TABLE %s WITH compaction = " + String.format(TCS, "strategy1"));
         disableCompaction();
         long now = TimeUnit.MILLISECONDS.toMicros(System.currentTimeMillis());
         execute("INSERT INTO %s (k, v) VALUES (0, 0) USING TIMESTAMP ?", now);
         execute("INSERT INTO %s (k, v) VALUES (1, 1) USING TIMESTAMP ?", now - TimeUnit.HOURS.toMicros(2));
         flush();
-        assertTiersByAge(now);
+        assertThat(tiers()).containsOnly("data", "t0", "t1");
 
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        cfs.snapshot("tiers");
+        TableSnapshot snapshot = cfs.snapshot("tiers");
         for (SSTableReader sstable : cfs.getLiveSSTables())
             assertThat(new File(Directories.getSnapshotDirectory(sstable.descriptor, "tiers"), sstable.descriptor.fileFor(Components.DATA).name()).exists()).isTrue();
+        assertInDataDirectory(snapshot, Directories::getSnapshotManifestFile);
+        assertInDataDirectory(snapshot, Directories::getSnapshotSchemaFile);
         assertThat(cfs.listSnapshots()).containsKey("tiers");
         cfs.clearSnapshot("tiers");
         assertThat(cfs.listSnapshots()).doesNotContainKey("tiers");
@@ -552,6 +568,75 @@ public class TieredCompactionStrategyTest extends CQLTester
         createTable("CREATE TABLE %s (k int PRIMARY KEY)");
         execute("ALTER TABLE %s WITH compaction = " + String.format(TCS, "strategy1"));
         assertThat(getCurrentColumnFamilyStore().metadata().params.compaction.klass()).isEqualTo(TieredCompactionStrategy.class);
+    }
+
+    @Test
+    public void testNotStreamedEntire() throws Throwable
+    {
+        for (String compaction : new String[]{ "{'class': 'SizeTieredCompactionStrategy'}", String.format(TCS, "strategy1") })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = " + compaction);
+            execute("INSERT INTO %s (k, v) VALUES (0, 0)");
+            flush();
+            SSTableReader sstable = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+            List<Range<Token>> ranges = Collections.singletonList(new Range<>(sstable.getPartitioner().getMinimumToken(), sstable.getPartitioner().getMinimumToken()));
+            CassandraOutgoingFile file = new CassandraOutgoingFile(StreamOperation.BOOTSTRAP, sstable.ref(), sstable.getPositionsForRanges(ranges), ranges, sstable.estimatedKeys());
+            try
+            {
+                assertThat(file.computeShouldStreamEntireSSTables()).isEqualTo(compaction.contains("SizeTiered"));
+            }
+            finally
+            {
+                file.releaseStreamRebuildStatus();
+                file.getRef().release();
+            }
+        }
+    }
+
+    @Test
+    public void testFlushWithoutDataDirectorySpace() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = " + String.format(TCS, "strategy1"));
+        disableCompaction();
+        long now = TimeUnit.MILLISECONDS.toMicros(System.currentTimeMillis());
+        execute("INSERT INTO %s (k, v) VALUES (0, 0) USING TIMESTAMP ?", now);
+        execute("INSERT INTO %s (k, v) VALUES (1, 1) USING TIMESTAMP ?", now - TimeUnit.HOURS.toMicros(2));
+        long minFreeSpace = DatabaseDescriptor.getMinFreeSpacePerDriveInMebibytes();
+        DatabaseDescriptor.setMinFreeSpacePerDriveInMebibytes(Integer.MAX_VALUE - 1);
+        try
+        {
+            flushWithoutTokens();
+        }
+        finally
+        {
+            DatabaseDescriptor.setMinFreeSpacePerDriveInMebibytes(minFreeSpace);
+        }
+        assertTiersByAge(now);
+    }
+
+    // without tokens, a flush writes one sstable over the keys of both data directories, as DSE does and as when an
+    // index can't split the flush
+    private void flushWithoutTokens()
+    {
+        TokenMetadata metadata = StorageService.instance.getTokenMetadata();
+        Collection<Token> tokens = metadata.getTokens(FBUtilities.getBroadcastAddressAndPort());
+        metadata.clearUnsafe();
+        try
+        {
+            flush();
+        }
+        finally
+        {
+            metadata.updateNormalTokens(tokens, FBUtilities.getBroadcastAddressAndPort());
+        }
+    }
+
+    // the manifest and the schema of a snapshot are each in a data directory, picked as for a new sstable
+    private static void assertInDataDirectory(TableSnapshot snapshot, Function<File, File> metadataFile)
+    {
+        assertThat(snapshot.getDirectories().stream().filter(dir -> metadataFile.apply(dir).exists()))
+        .singleElement()
+        .satisfies(dir -> assertThat(dir.parent().parent().parent().parent().name()).isIn("data", "data2"));
     }
 
     // the sstables of tier t0 hold only data of the last hour, and those of t1 only older data

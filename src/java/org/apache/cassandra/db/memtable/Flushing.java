@@ -139,12 +139,14 @@ public class Flushing
         Descriptor descriptor;
         if (flushLocation == null)
         {
-            descriptor = cfs.newSSTableDescriptor(cfs.getDirectories().getWriteableLocationAsFile(estimatedSize), format);
+            // a strategy that writes elsewhere checks the space there
+            long writeSize = cfs.getCompactionStrategyContainer().choosesSSTableLocations() ? -1 : estimatedSize;
+            descriptor = cfs.newSSTableDescriptor(cfs.getDirectories().getWriteableLocationAsFile(writeSize), format);
         }
         else
         {
-            // exclude directory if its total writeSize does not fit to data directory
-            if (flushLocation.getAvailableSpace() < estimatedSize)
+            // exclude directory if its total writeSize does not fit to data directory, unless the strategy writes elsewhere
+            if (flushLocation.getAvailableSpace() < estimatedSize && !cfs.getCompactionStrategyContainer().choosesSSTableLocations())
                 throw new FSDiskFullWriteError(cfs.metadata.keyspace, estimatedSize);
 
             descriptor = cfs.newSSTableDescriptor(cfs.getDirectories().getLocationForDisk(flushLocation), format);

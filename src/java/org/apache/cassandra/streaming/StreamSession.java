@@ -945,7 +945,8 @@ public class StreamSession
         for (Map.Entry<TableId, Long> entry : perTableIdIncomingBytes.entrySet())
         {
             ColumnFamilyStore cfs = cfsGetter.apply(entry.getKey());
-            if (cfs == null || perTableIdIncomingBytes.get(entry.getKey()) == 0)
+            // a strategy that writes elsewhere than the data directories checks the space there
+            if (cfs == null || perTableIdIncomingBytes.get(entry.getKey()) == 0 || cfs.getCompactionStrategyContainer().choosesSSTableLocations())
                 continue;
 
             Set<FileStore> allWriteableFileStores = cfs.getDirectories().allFileStores(fileStoreMapper);

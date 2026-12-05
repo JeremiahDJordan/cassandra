@@ -137,6 +137,7 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
     @SuppressWarnings("thread-safe")
     private volatile CompactionParams metadataParams;
     private volatile boolean supportsEarlyOpen;
+    private volatile boolean choosesSSTableLocations;
     private volatile int fanout;
     private volatile long maxSSTableSizeBytes;
     private volatile String name;
@@ -318,6 +319,7 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
             }
             holders.forEach(AbstractStrategyHolder::startup);
             supportsEarlyOpen = repaired.first().supportsEarlyOpen();
+            choosesSSTableLocations = repaired.first().choosesSSTableLocations();
             maxSSTableSizeBytes = repaired.first().getMaxSSTableBytes();
             name = repaired.first().getName();
         }
@@ -1240,6 +1242,12 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
     public boolean supportsEarlyOpen()
     {
         return supportsEarlyOpen;
+    }
+
+    @Override
+    public boolean choosesSSTableLocations()
+    {
+        return choosesSSTableLocations;
     }
 
     @Override
