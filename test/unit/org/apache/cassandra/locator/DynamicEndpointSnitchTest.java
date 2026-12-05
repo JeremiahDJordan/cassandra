@@ -30,6 +30,7 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static java.util.concurrent.TimeUnit.MICROSECONDS;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 public class DynamicEndpointSnitchTest
@@ -39,6 +40,8 @@ public class DynamicEndpointSnitchTest
     public static void setupDD()
     {
         DatabaseDescriptor.daemonInitialization();
+        // do this because SS needs to be initialized before DES can work properly.
+        StorageService.instance.unsafeInitialize();
     }
 
     private static void setScores(DynamicEndpointSnitch dsnitch, int rounds, List<InetAddressAndPort> hosts, Integer... scores) throws InterruptedException
@@ -64,9 +67,7 @@ public class DynamicEndpointSnitchTest
     @Test
     public void testSnitch() throws InterruptedException, IOException, ConfigurationException
     {
-        // do this because SS needs to be initialized before DES can work properly.
         DatabaseDescriptor.setDynamicBadnessThreshold(0.1);
-        StorageService.instance.unsafeInitialize();
         SimpleSnitch ss = new SimpleSnitch();
         DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(ss, String.valueOf(ss.hashCode()));
         InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
@@ -115,5 +116,59 @@ public class DynamicEndpointSnitchTest
         setScores(dsnitch, 20, hosts, 10, 10, 10);
         order = full(host4, host1, host2, host3);
         Util.assertRCEquals(order, dsnitch.sortedByProximity(self, full(host1, host2, host3, host4)));
+    }
+
+    @Test
+    public void testSubMillisecondLatencies() throws IOException
+    {
+        SimpleSnitch ss = new SimpleSnitch();
+        // scores are only updated by the test
+        int updateInterval = DatabaseDescriptor.getDynamicUpdateInterval();
+        DatabaseDescriptor.setDynamicUpdateInterval(1000000);
+        DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(ss, String.valueOf(ss.hashCode()));
+        DatabaseDescriptor.setDynamicUpdateInterval(updateInterval);
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        InetAddressAndPort host1 = InetAddressAndPort.getByName("127.0.0.2");
+        InetAddressAndPort host2 = InetAddressAndPort.getByName("127.0.0.3");
+        InetAddressAndPort host3 = InetAddressAndPort.getByName("127.0.0.4");
+        for (int i = 0; i < 100; i++)
+        {
+            dsnitch.receiveTiming(self, 300, MICROSECONDS);
+            dsnitch.receiveTiming(host1, 1200, MICROSECONDS);
+            dsnitch.receiveTiming(host2, 900, MICROSECONDS);
+            dsnitch.receiveTiming(host3, 5, MILLISECONDS);
+        }
+        dsnitch.updateScores();
+
+        // latencies just under and just over a millisecond keep the subsnitch order, which puts the local replica first
+        EndpointsForRange order = full(self, host1, host2);
+        Util.assertRCEquals(order, dsnitch.sortedByProximity(self, full(host1, host2, self)));
+
+        // a slow replica is still sorted last
+        order = full(self, host1, host3);
+        Util.assertRCEquals(order, dsnitch.sortedByProximity(self, full(host3, host1, self)));
+    }
+
+    @Test
+    public void testScoreTies() throws InterruptedException, IOException
+    {
+        double badnessThreshold = DatabaseDescriptor.getDynamicBadnessThreshold();
+        DatabaseDescriptor.setDynamicBadnessThreshold(0);
+        try
+        {
+            SimpleSnitch ss = new SimpleSnitch();
+            DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(ss, String.valueOf(ss.hashCode()));
+            InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+            InetAddressAndPort host1 = InetAddressAndPort.getByName("127.0.0.2");
+            InetAddressAndPort host2 = InetAddressAndPort.getByName("127.0.0.3");
+            setScores(dsnitch, 1, Arrays.asList(self, host1, host2), 10, 10, 10);
+
+            // equal scores keep the subsnitch order, which puts the local replica first
+            Util.assertRCEquals(full(self, host1, host2), dsnitch.sortedByProximity(self, full(host1, self, host2)));
+        }
+        finally
+        {
+            DatabaseDescriptor.setDynamicBadnessThreshold(badnessThreshold);
+        }
     }
 }
