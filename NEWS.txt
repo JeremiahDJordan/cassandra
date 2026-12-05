@@ -343,6 +343,14 @@ Upgrading
       -Dcassandra.trie_index_format_version must be a released bti version (aa, ac, ad, ba, bb, ca, cb, cc or da);
       other values fail startup.
       Snapshots and backups taken outside of the mode aren't rewritten.
+    - Legacy secondary indexes on the values of a static list or map keep an index entry per element holding the value
+      in storage_compatibility_mode NONE, as for a list or map that isn't static. The other modes keep one entry per
+      partition and value, as earlier releases write and read it: removing any of the elements holding the value can
+      delete the entry, and the partition is then missing from index queries for the value. Once every node runs in
+      NONE, rebuild such indexes on each node (nodetool rebuild_index), also when queries still look right: an entry
+      written before NONE stays shared, and can expire while another element still holds the value. An element whose key
+      is an empty int, uuid, timestamp or similar value (blobAsInt(0x)) keeps sharing the entry written before NONE,
+      with its limitation.
     - Commit logs written with direct or standard I/O, compression or encryption can use up to the new
       `commitlog_buffer_space` (the smaller of 1GiB and 1/8 of the heap by default) for the buffers of segments that
       are not yet synced, instead of `commitlog_max_compression_buffers_in_pool` (3) segments, so writes no longer wait
