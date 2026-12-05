@@ -60,6 +60,14 @@ Upgrading
       communicate with AWS IMDS of version 2. This change is transparent, there does not need 
       to be done anything upon upgrade. Furthermore, IMDS of version 2 can be configured to be required in AWS EC2 console.
       Consult cassandra-rackdc.properties for more details. (CASSANDRA-16555)
+    - Legacy secondary indexes on the values of a static list or map keep an index entry per element holding the value,
+      as for a list or map that isn't static. They kept one entry per partition and value: removing any of the elements
+      holding the value could delete the entry, and the partition was then missing from index queries for the value.
+      Once every node runs this release, rebuild such indexes on each node (nodetool rebuild_index), also when queries
+      still look right: an entry written by an earlier release stays shared, and can expire while another element still
+      holds the value. Earlier releases return a partition once per entry of such an index. An element whose key is an
+      empty int, uuid, timestamp or similar value (blobAsInt(0x)) keeps sharing the entry written by earlier releases,
+      with its limitation.
 
 Deprecation
 ---------
