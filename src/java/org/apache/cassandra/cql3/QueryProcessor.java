@@ -798,10 +798,15 @@ public class QueryProcessor implements QueryHandler
      * - Once fully upgraded we start returning hash 2/3, this will cause a prepared statement id mismatch for existing
      *   clients, but they will be able to continue using the old prepared statement id after that exception since we
      *   store the query both with and without keyspace.
+     * <p>
+     * In storage_compatibility_mode DSE_6_8 and DSE_6_9 we return hash 1/3 (2 without a keyspace) whatever the versions
+     * of the other nodes, as DSE 6.8 and 6.9 compute only these; with pre-4.0.2 instances we would return hash 4 for a
+     * new unqualified statement.
      */
     public ResultMessage.Prepared prepare(String queryString, ClientState clientState)
     {
-        boolean useNewPreparedStatementBehaviour = useNewPreparedStatementBehaviour();
+        boolean dseIds = DatabaseDescriptor.getStorageCompatibilityMode().isDse();
+        boolean useNewPreparedStatementBehaviour = !dseIds && useNewPreparedStatementBehaviour();
         MD5Digest hashWithoutKeyspace = computeId(queryString, null);
         MD5Digest hashWithKeyspace = computeId(queryString, clientState.getRawKeyspace());
         Prepared cachedWithoutKeyspace = preparedStatements.getIfPresent(hashWithoutKeyspace);
@@ -820,7 +825,8 @@ public class QueryProcessor implements QueryHandler
                     return createResultMessage(hashWithKeyspace, cachedWithKeyspace);
 
             }
-            else // legacy caches, pre-CASSANDRA-15252 behaviour
+            // legacy caches, pre-CASSANDRA-15252 behaviour; DSE refuses an unqualified statement without a keyspace
+            else if (!dseIds || clientState.getRawKeyspace() != null || cachedWithKeyspace.fullyQualified)
             {
                 return createResultMessage(hashWithKeyspace, cachedWithKeyspace);
             }
@@ -850,7 +856,7 @@ public class QueryProcessor implements QueryHandler
 
             ResultMessage.Prepared nonQualifiedWithKeyspace = storePreparedStatement(queryString, clientState.getRawKeyspace(), prepared);
             ResultMessage.Prepared nonQualifiedWithNullKeyspace = storePreparedStatement(queryString, null, prepared);
-            if (!useNewPreparedStatementBehaviour)
+            if (!useNewPreparedStatementBehaviour && !dseIds)
                 return nonQualifiedWithNullKeyspace;
 
             return nonQualifiedWithKeyspace;

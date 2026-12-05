@@ -221,7 +221,9 @@ aren't guarded.
     - When every node runs in a DSE mode, do a rolling restart to UPGRADING, then one to NONE. There is no going back to
       DSE once a node has run in UPGRADING. Keep legacy_ssl_storage_port_enabled until every node runs in NONE. Repair
       once every node runs in NONE and `nodetool describecluster` shows one schema version for all of them, and finish
-      the upgrade within gc_grace_seconds.
+      the upgrade within gc_grace_seconds. In UPGRADING and NONE a fully qualified statement prepared on a connection
+      with a keyspace (USE) gets another ID, the hash of the query without the keyspace: a driver that prepares it
+      again on a node that doesn't have it can fail that request with an ID mismatch, once on each such node.
     - Nodes in a DSE mode, or in UPGRADING after one, refuse the schema changes, TRUNCATE (also over JMX), GRANT,
       REVOKE, CREATE and DROP of roles and users, ADD and DROP IDENTITY and ALTER ROLE ... ACCESS FROM CIDRS that
       clients request; a node in NONE takes them. Make none of them, on DSE nodes either, until every node runs in NONE
