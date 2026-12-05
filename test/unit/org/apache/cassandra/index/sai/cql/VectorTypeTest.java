@@ -667,6 +667,33 @@ public class VectorTypeTest extends VectorTester
     }
 
     @Test
+    public void testFrozenMapRestrictionsWithAnn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, full_map frozen<map<int, text>>, entries_map frozen<map<int, text>>, " +
+                    "both_map frozen<map<int, text>>, v vector<float, 2>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(FULL(full_map)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(ENTRIES(entries_map)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(FULL(both_map)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(ENTRIES(both_map)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+
+        execute("INSERT INTO %s (pk, full_map, entries_map, both_map, v) VALUES (0, {1: 'b'}, {1: 'b'}, {1: 'b'}, [1, 2])");
+        execute("INSERT INTO %s (pk, full_map, entries_map, both_map, v) VALUES (1, {1: 'c'}, {1: 'c'}, {1: 'c'}, [1, 2.1])");
+        execute("INSERT INTO %s (pk, full_map, entries_map, both_map, v) VALUES (2, {1: 'b', 2: 'd'}, {1: 'b', 2: 'd'}, {1: 'b', 2: 'd'}, [1, 2.2])");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk FROM %s WHERE full_map[1] = 'b' ORDER BY v ANN OF [1, 2] LIMIT 3 ALLOW FILTERING"),
+                       row(0), row(2));
+            assertRows(execute("SELECT pk FROM %s WHERE entries_map = {1: 'b'} ORDER BY v ANN OF [1, 2] LIMIT 3 ALLOW FILTERING"),
+                       row(0));
+            assertRows(execute("SELECT pk FROM %s WHERE both_map[1] = 'b' ORDER BY v ANN OF [1, 2] LIMIT 3"),
+                       row(0), row(2));
+            assertRows(execute("SELECT pk FROM %s WHERE both_map = {1: 'b'} ORDER BY v ANN OF [1, 2] LIMIT 3"),
+                       row(0));
+        });
+    }
+
+    @Test
     public void testMultipleVectorsInMemoryWithPredicate()
     {
         createTable(KEYSPACE, "CREATE TABLE %s (pk int, val text, vec vector<float, 2>, PRIMARY KEY(pk))");

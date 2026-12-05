@@ -722,12 +722,10 @@ public class IndexTermType
             if (indexTargetType == IndexTarget.Type.KEYS)
                 return indexOperator == Expression.IndexOperator.CONTAINS_KEY;
 
-            if (indexTargetType == IndexTarget.Type.KEYS_AND_VALUES)
-                return indexOperator == Expression.IndexOperator.EQ;
-
             if (indexTargetType == IndexTarget.Type.FULL)
                 return indexOperator == Expression.IndexOperator.EQ;
 
+            // An entries index only serves map element restrictions, see StorageAttachedIndex#supportsMapElementExpression
             return false;
         }
 
