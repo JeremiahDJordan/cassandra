@@ -62,6 +62,7 @@ import org.apache.cassandra.nodes.TruncationRecord;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.msgpack.jackson.dataformat.MessagePackFactory;
 
@@ -77,8 +78,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * A node starts in storage_compatibility_mode DSE_6_8 or DSE_6_9 on the files a DSE node of that release left, with
  * DSE's schema version, its system keyspaces and its data, then moves to UPGRADING and NONE; nodes in DSE_6_8 restarted
- * one at a time to UPGRADING and NONE agree on the schema version, and take TRUNCATE and changes of roles and
- * permissions.
+ * one at a time to UPGRADING and NONE agree on the schema version, take schema changes the DSE release loads while
+ * a node runs in DSE_6_8, and take TRUNCATE and changes of roles and permissions.
  */
 public class DseModeUpgradeTest extends TestBaseImpl
 {
@@ -97,22 +98,28 @@ public class DseModeUpgradeTest extends TestBaseImpl
     /**
      * Two nodes in DSE_6_8 restart one at a time to UPGRADING, then to NONE, and agree on the schema version after each
      * restart: a node in UPGRADING computes it as DSE does while the other runs in DSE_6_8, and the auth tables a node
-     * in NONE adds reach the other. Both start without DSE files, which the fixtures hold for single nodes only. Both
-     * coordinators take TRUNCATE throughout.
+     * in NONE adds reach the other. Both start without DSE files, which the fixtures hold for single nodes only. Schema
+     * changes are checked against DSE 6.8 while a node runs in DSE_6_8, and both coordinators take TRUNCATE throughout.
      */
     @Test
     public void testRollingRestarts() throws Throwable
     {
         try (Cluster cluster = Cluster.build(2).withConfig(config -> config.with(NETWORK, GOSSIP).set("storage_compatibility_mode", "DSE_6_8")).start())
         {
+            cluster.schemaChange("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
+            assertSchemaChecked(cluster, 1, "storage_compatibility_mode DSE_6_8", "DSE 6.8");
             UUID dseVersion = assertAgreement(cluster);
             assertTruncates(cluster);
             restart(cluster.get(1), "UPGRADING");
             assertThat(assertAgreement(cluster)).isEqualTo(dseVersion);
             assertTruncates(cluster);
+            assertSchemaChecked(cluster, 1, "storage_compatibility_mode UPGRADING after DSE_6_8", "DSE 6.8");
+            dseVersion = assertAgreement(cluster);
             restart(cluster.get(2), "UPGRADING");
             assertThat(assertAgreement(cluster)).isNotEqualTo(dseVersion);
             assertTruncates(cluster);
+            assertSchemaUnchecked(cluster, 2);
+            assertAgreement(cluster);
             restart(cluster.get(1), "NONE");
             assertAgreement(cluster);
             assertThat(cluster.get(2).callOnInstance(() -> Schema.instance.getTableMetadata(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.IDENTITY_TO_ROLES) != null))
@@ -296,7 +303,7 @@ public class DseModeUpgradeTest extends TestBaseImpl
         cluster.forEach(other -> ClusterUtils.awaitRingStatus(other, node, "Up"));
     }
 
-    // system_traces.sessions is on both nodes, as clients can't create a table before NONE
+    // system_traces.sessions, which both nodes have from the start
     private static void assertTruncates(Cluster cluster)
     {
         for (int coordinator = 1; coordinator <= 2; coordinator++)
@@ -372,6 +379,38 @@ public class DseModeUpgradeTest extends TestBaseImpl
         node.startup();
     }
 
+    /**
+     * Asserts that schema changes through node {@code coordinator} are checked against {@code release}.
+     */
+    private static void assertSchemaChecked(Cluster cluster, int coordinator, String mode, String release)
+    {
+        String table = "ks.checked_" + coordinator + '_' + mode.replaceAll("\\W", "_").toLowerCase();
+        cluster.coordinator(coordinator).execute("CREATE TABLE " + table + " (k int PRIMARY KEY, v text)", ConsistencyLevel.ONE);
+        cluster.coordinator(coordinator).execute("CREATE INDEX ON " + table + " (v) USING 'StorageAttachedIndex'", ConsistencyLevel.ONE);
+        assertCompaction(cluster, table, "SizeTieredCompactionStrategy");
+        assertThatThrownBy(() -> cluster.coordinator(coordinator).execute("ALTER TABLE " + table + " WITH compaction = {'class': 'UnifiedCompactionStrategy'}", ConsistencyLevel.ONE))
+        .hasMessage("Refused in " + mode + ", as " + release + " doesn't support: table " + table + ": compaction strategy org.apache.cassandra.db.compaction.UnifiedCompactionStrategy");
+    }
+
+    /**
+     * Asserts that a table created through node {@code coordinator} without a compaction gets this release's default.
+     */
+    private static void assertSchemaUnchecked(Cluster cluster, int coordinator)
+    {
+        String table = "ks.unchecked_" + coordinator;
+        cluster.coordinator(coordinator).execute("CREATE TABLE " + table + " (k int PRIMARY KEY)", ConsistencyLevel.ONE);
+        assertCompaction(cluster, table, "UnifiedCompactionStrategy");
+    }
+
+    private static void assertCompaction(Cluster cluster, String table, String strategy)
+    {
+        String[] name = table.split("\\.");
+        cluster.forEach(node -> Util.spinAssertEquals(strategy, () -> node.callOnInstance(() -> {
+            TableMetadata metadata = Schema.instance.getTableMetadata(name[0], name[1]);
+            return metadata == null ? null : metadata.params.compaction.klass().getSimpleName();
+        }), 60));
+    }
+
     private static UUID assertAgreement(Cluster cluster)
     {
         // each node's version and the one it gossips, as the other sees it
@@ -416,23 +455,20 @@ public class DseModeUpgradeTest extends TestBaseImpl
             assertThat(node.callOnInstance(() -> Schema.instance.getVersion())).isEqualTo(dse.schemaVersion);
             assertDseData(node, dse);
             assertResourceIndex(node, false);
-            assertSchemaChange(cluster, "storage_compatibility_mode " + mode);
-            assertDefaultCompaction(node, "SizeTieredCompactionStrategy");
+            assertSchemaChecked(cluster, 1, "storage_compatibility_mode " + mode, mode.equals("DSE_6_8") ? "DSE 6.8" : "DSE 6.9");
 
             node.shutdown().get();
             node.config().set("storage_compatibility_mode", "UPGRADING");
             node.startup();
             assertDseData(node, dse);
             assertResourceIndex(node, false);
-            assertSchemaChange(cluster, "storage_compatibility_mode UPGRADING after " + mode);
-            assertDefaultCompaction(node, "UnifiedCompactionStrategy");
+            assertSchemaUnchecked(cluster, 1);
 
             node.shutdown().get();
             node.config().set("storage_compatibility_mode", "NONE");
             node.startup();
             assertDseData(node, dse);
             assertResourceIndex(node, true);
-            assertSchemaChange(cluster, null);
         }
     }
 
@@ -469,35 +505,6 @@ public class DseModeUpgradeTest extends TestBaseImpl
     {
         assertThat(node.callOnInstance(() -> Schema.instance.getTableMetadata(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.RESOURCE_ROLE_INDEX) != null))
         .isEqualTo(exists);
-    }
-
-    /**
-     * Asserts that a client's schema change is refused in {@code refusingMode}, or made when it is null.
-     */
-    private static void assertSchemaChange(Cluster cluster, String refusingMode)
-    {
-        String change = "CREATE TABLE ks.created (k int PRIMARY KEY)";
-        if (refusingMode == null)
-        {
-            cluster.coordinator(1).execute(change, ConsistencyLevel.ONE);
-            assertThat(cluster.get(1).callOnInstance(() -> Schema.instance.getTableMetadata("ks", "created") != null)).isTrue();
-        }
-        else
-        {
-            assertThatThrownBy(() -> cluster.coordinator(1).execute(change, ConsistencyLevel.ONE))
-            .hasMessage("Schema changes are refused in " + refusingMode + " until every node runs in storage_compatibility_mode NONE");
-        }
-    }
-
-    /**
-     * Asserts that a table the node creates without a compaction gets {@code strategy}.
-     */
-    private static void assertDefaultCompaction(IInvokableInstance node, String strategy)
-    {
-        String table = "default_" + strategy.toLowerCase();
-        node.executeInternal("CREATE TABLE ks." + table + " (k int PRIMARY KEY)");
-        assertThat(node.callOnInstance(() -> Schema.instance.getTableMetadata("ks", table).params.compaction.klass().getSimpleName()))
-        .isEqualTo(strategy);
     }
 
     /**
