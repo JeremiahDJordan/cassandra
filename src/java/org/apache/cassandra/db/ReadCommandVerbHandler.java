@@ -119,11 +119,12 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
             command.trackWarnings();
 
         ReadResponse response;
+        int version = MessagingService.instance().versions.get(message.from());
         long readStartNanos = Clock.Global.nanoTime();
         try (ReadExecutionController controller = command.executionController(message.trackRepairedData());
              UnfilteredPartitionIterator iterator = command.executeLocally(controller))
         {
-            response = command.createResponse(iterator, controller.getRepairedDataInfo());
+            response = command.createResponse(iterator, controller.getRepairedDataInfo(), version);
         }
         catch (RejectException e)
         {
@@ -161,7 +162,7 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
             requestSensors.incrementSensor(context, Type.READ_EXECUTION_TIME, readElapsedNanos);
 
             Message.Builder<ReadResponse> replyBuilder = message.responseWithBuilder(response);
-            int size = replyBuilder.currentPayloadSize(MessagingService.current_version);
+            int size = replyBuilder.currentPayloadSize(version);
             requestSensors.incrementSensor(context, Type.INTERNODE_BYTES, size);
             requestSensors.syncAllSensors();
             SensorsCustomParams.addSensorsToInternodeResponse(requestSensors, replyBuilder);

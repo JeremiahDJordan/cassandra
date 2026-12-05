@@ -33,6 +33,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.Pair;
 
 public abstract class ReadResponse
 {
@@ -45,7 +46,15 @@ public abstract class ReadResponse
 
     public static ReadResponse createDataResponse(UnfilteredPartitionIterator data, ReadCommand command, RepairedDataInfo rdi)
     {
-        return new LocalDataResponse(data, command, rdi);
+        return createDataResponse(data, command, rdi, MessagingService.current_version);
+    }
+
+    /**
+     * @param version the messaging version of the peer the response is sent to
+     */
+    public static ReadResponse createDataResponse(UnfilteredPartitionIterator data, ReadCommand command, RepairedDataInfo rdi, int version)
+    {
+        return new LocalDataResponse(data, command, rdi, version);
     }
 
     public static ReadResponse createSimpleDataResponse(UnfilteredPartitionIterator data, ColumnFilter selection)
@@ -60,7 +69,7 @@ public abstract class ReadResponse
                                                         ReadCommand command,
                                                         int version)
     {
-        return new RemoteDataResponse(LocalDataResponse.build(data, command.columnFilter()),
+        return new RemoteDataResponse(LocalDataResponse.build(data, command.columnFilter(), MessagingService.current_version),
                                       repairedDataDigest,
                                       isRepairedDigestConclusive,
                                       version);
@@ -70,6 +79,39 @@ public abstract class ReadResponse
     public static ReadResponse createDigestResponse(UnfilteredPartitionIterator data, ReadCommand command)
     {
         return new DigestResponse(makeDigest(data, command));
+    }
+
+    /**
+     * The messaging version to serialize data of {@code metadata} at for a peer at {@code version}: the peer's version
+     * if the rows serialize differently at it (see {@link SerializationHelper#serializesDifferently}), so that they
+     * aren't serialized again when sent, {@link MessagingService#current_version} otherwise.
+     */
+    static int dataVersionFor(int version, TableMetadata metadata)
+    {
+        return SerializationHelper.serializesDifferently(metadata, version, MessagingService.current_version) ? version : MessagingService.current_version;
+    }
+
+    /**
+     * Serializes again {@code data}, which this node serialized at {@code dataVersion}, for a peer at {@code version}.
+     */
+    static ByteBuffer serializeForVersion(ByteBuffer data, int dataVersion, int version, TableMetadata metadata, ColumnFilter selection)
+    {
+        try (DataInputBuffer in = new DataInputBuffer(data, true);
+             UnfilteredPartitionIterator iterator = UnfilteredPartitionIterators.serializerForIntraNode().deserialize(in,
+                                                                                                                      dataVersion,
+                                                                                                                      metadata,
+                                                                                                                      selection,
+                                                                                                                      DeserializationHelper.Flag.LOCAL);
+             DataOutputBuffer out = new DataOutputBuffer())
+        {
+            UnfilteredPartitionIterators.serializerForIntraNode().serialize(iterator, selection, out, version);
+            return out.buffer();
+        }
+        catch (IOException e)
+        {
+            // We're serializing in memory so this shouldn't happen
+            throw new RuntimeException(e);
+        }
     }
 
     public abstract UnfilteredPartitionIterator makeIterator(ReadCommand command);
@@ -193,24 +235,50 @@ public abstract class ReadResponse
     // built on the owning node responding to a query
     private static class LocalDataResponse extends DataResponse
     {
-        private LocalDataResponse(UnfilteredPartitionIterator iter, ReadCommand command, RepairedDataInfo rdi)
+        private final TableMetadata metadata;
+        private final ColumnFilter selection;
+        private volatile Pair<Integer, ByteBuffer> dataForPeer;
+
+        private LocalDataResponse(UnfilteredPartitionIterator iter, ReadCommand command, RepairedDataInfo rdi, int version)
         {
-            super(build(iter, command.columnFilter()),
+            this(iter, command.columnFilter(), rdi, dataVersionFor(version, iter.metadata()));
+        }
+
+        private LocalDataResponse(UnfilteredPartitionIterator iter, ColumnFilter selection, RepairedDataInfo rdi, int dataVersion)
+        {
+            // the repaired data digest is made as the rows are read, so after build
+            super(build(iter, selection, dataVersion),
                   rdi.getDigest(), rdi.isConclusive(),
-                  MessagingService.current_version,
+                  dataVersion,
                   DeserializationHelper.Flag.LOCAL);
+            this.metadata = iter.metadata();
+            this.selection = selection;
         }
 
         private LocalDataResponse(UnfilteredPartitionIterator iter, ColumnFilter selection)
         {
-            super(build(iter, selection), null, false, MessagingService.current_version, DeserializationHelper.Flag.LOCAL);
+            super(build(iter, selection, MessagingService.current_version), null, false, MessagingService.current_version, DeserializationHelper.Flag.LOCAL);
+            this.metadata = iter.metadata();
+            this.selection = selection;
         }
 
-        private static ByteBuffer build(UnfilteredPartitionIterator iter, ColumnFilter selection)
+        @Override
+        ByteBuffer data(int version)
+        {
+            if (!SerializationHelper.serializesDifferently(metadata, version, dataSerializationVersion))
+                return super.data(version);
+
+            Pair<Integer, ByteBuffer> data = dataForPeer;
+            if (data == null || data.left != version)
+                dataForPeer = data = Pair.create(version, serializeForVersion(super.data(version), dataSerializationVersion, version, metadata, selection));
+            return data.right;
+        }
+
+        private static ByteBuffer build(UnfilteredPartitionIterator iter, ColumnFilter selection, int version)
         {
             try (DataOutputBuffer buffer = new DataOutputBuffer())
             {
-                UnfilteredPartitionIterators.serializerForIntraNode().serialize(iter, selection, buffer, MessagingService.current_version);
+                UnfilteredPartitionIterators.serializerForIntraNode().serialize(iter, selection, buffer, version);
                 return buffer.buffer();
             }
             catch (IOException e)
@@ -236,11 +304,11 @@ public abstract class ReadResponse
     static abstract class DataResponse extends ReadResponse
     {
         // TODO: can the digest be calculated over the raw bytes now?
-        // The response, serialized in the current messaging version
+        // The response, serialized at dataSerializationVersion
         private final ByteBuffer data;
         private final ByteBuffer repairedDataDigest;
         private final boolean isRepairedDigestConclusive;
-        private final int dataSerializationVersion;
+        final int dataSerializationVersion;
         private final DeserializationHelper.Flag flag;
 
         protected DataResponse(ByteBuffer data,
@@ -255,6 +323,14 @@ public abstract class ReadResponse
             this.isRepairedDigestConclusive = isRepairedDigestConclusive;
             this.dataSerializationVersion = dataSerializationVersion;
             this.flag = flag;
+        }
+
+        /**
+         * The data to send to a peer at {@code version}.
+         */
+        ByteBuffer data(int version)
+        {
+            return data;
         }
 
         public UnfilteredPartitionIterator makeIterator(ReadCommand command)
@@ -328,7 +404,7 @@ public abstract class ReadResponse
                 ByteBufferUtil.writeWithVIntLength(response.repairedDataDigest(), out);
                 out.writeBoolean(response.isRepairedDigestConclusive());
 
-                ByteBuffer data = ((DataResponse)response).data;
+                ByteBuffer data = ((DataResponse)response).data(version);
                 ByteBufferUtil.writeWithVIntLength(data, out);
             }
         }
@@ -365,10 +441,7 @@ public abstract class ReadResponse
                 size += ByteBufferUtil.serializedSizeWithVIntLength(response.repairedDataDigest());
                 size += 1;
 
-                // In theory, we should deserialize/re-serialize if the version asked is different from the current
-                // version as the content could have a different serialization format. So far though, we haven't made
-                // change to partition iterators serialization since 3.0 so we skip this.
-                ByteBuffer data = ((DataResponse)response).data;
+                ByteBuffer data = ((DataResponse)response).data(version);
                 size += ByteBufferUtil.serializedSizeWithVIntLength(data);
             }
             return size;

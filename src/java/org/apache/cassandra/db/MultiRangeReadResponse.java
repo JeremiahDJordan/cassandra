@@ -30,6 +30,7 @@ import org.apache.cassandra.db.partitions.AbstractUnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
 import org.apache.cassandra.db.rows.DeserializationHelper;
+import org.apache.cassandra.db.rows.SerializationHelper;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.io.IVersionedSerializer;
@@ -40,6 +41,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.Pair;
 
 /**
  * It's used to store response of multi-range read request from a given endpoint,
@@ -58,11 +60,12 @@ public abstract class MultiRangeReadResponse extends ReadResponse
     /**
      * @param data results of multiple ranges
      * @param command current multi-range read command
+     * @param version the messaging version of the peer the response is sent to
      * @return multi-range read response
      */
-    static ReadResponse createDataResponse(UnfilteredPartitionIterator data, MultiRangeReadCommand command)
+    static ReadResponse createDataResponse(UnfilteredPartitionIterator data, MultiRangeReadCommand command, int version)
     {
-        return new LocalDataResponse(data, command);
+        return new LocalDataResponse(data, command, ReadResponse.dataVersionFor(version, command.metadata()));
     }
 
     /**
@@ -255,16 +258,34 @@ public abstract class MultiRangeReadResponse extends ReadResponse
      */
     private static class LocalDataResponse extends DataResponse
     {
-        private LocalDataResponse(UnfilteredPartitionIterator iterator, MultiRangeReadCommand command)
+        private final TableMetadata metadata;
+        private final ColumnFilter selection;
+        private volatile Pair<Integer, ByteBuffer> dataForPeer;
+
+        private LocalDataResponse(UnfilteredPartitionIterator iterator, MultiRangeReadCommand command, int dataVersion)
         {
-            super(build(iterator, command.columnFilter()), MessagingService.current_version, DeserializationHelper.Flag.FROM_REMOTE);
+            super(build(iterator, command.columnFilter(), dataVersion), dataVersion, DeserializationHelper.Flag.FROM_REMOTE);
+            this.metadata = command.metadata();
+            this.selection = command.columnFilter();
         }
 
-        private static ByteBuffer build(UnfilteredPartitionIterator iterator, ColumnFilter selection)
+        @Override
+        ByteBuffer data(int version)
+        {
+            if (!SerializationHelper.serializesDifferently(metadata, version, dataSerializationVersion))
+                return super.data(version);
+
+            Pair<Integer, ByteBuffer> data = dataForPeer;
+            if (data == null || data.left != version)
+                dataForPeer = data = Pair.create(version, ReadResponse.serializeForVersion(super.data(version), dataSerializationVersion, version, metadata, selection));
+            return data.right;
+        }
+
+        private static ByteBuffer build(UnfilteredPartitionIterator iterator, ColumnFilter selection, int version)
         {
             try (DataOutputBuffer buffer = new DataOutputBuffer())
             {
-                UnfilteredPartitionIterators.serializerForIntraNode().serialize(iterator, selection, buffer, MessagingService.current_version);
+                UnfilteredPartitionIterators.serializerForIntraNode().serialize(iterator, selection, buffer, version);
                 return buffer.buffer();
             }
             catch (IOException e)
@@ -293,9 +314,9 @@ public abstract class MultiRangeReadResponse extends ReadResponse
      */
     static abstract class DataResponse extends MultiRangeReadResponse
     {
-        // The response, serialized in the current messaging version
+        // The response, serialized at dataSerializationVersion
         private final ByteBuffer data;
-        private final int dataSerializationVersion;
+        final int dataSerializationVersion;
         private final DeserializationHelper.Flag flag;
 
         private MultiRangeReadResponse.LocalResponse cached;
@@ -307,6 +328,14 @@ public abstract class MultiRangeReadResponse extends ReadResponse
             this.data = data;
             this.dataSerializationVersion = dataSerializationVersion;
             this.flag = flag;
+        }
+
+        /**
+         * The data to send to a peer at {@code version}.
+         */
+        ByteBuffer data(int version)
+        {
+            return data;
         }
 
         public UnfilteredPartitionIterator makeIterator(ReadCommand command)
@@ -386,7 +415,7 @@ public abstract class MultiRangeReadResponse extends ReadResponse
                 ByteBufferUtil.writeWithVIntLength(response.repairedDataDigest(), out);
                 out.writeBoolean(response.isRepairedDigestConclusive());
             }
-            ByteBuffer data = ((DataResponse)response).data;
+            ByteBuffer data = ((DataResponse)response).data(version);
             ByteBufferUtil.writeWithVIntLength(data, out);
         }
 
@@ -415,7 +444,7 @@ public abstract class MultiRangeReadResponse extends ReadResponse
                 size += 1;
             }
             assert version >= MessagingService.VERSION_30;
-            ByteBuffer data = ((DataResponse)response).data;
+            ByteBuffer data = ((DataResponse)response).data(version);
             size += ByteBufferUtil.serializedSizeWithVIntLength(data);
             return size;
         }
