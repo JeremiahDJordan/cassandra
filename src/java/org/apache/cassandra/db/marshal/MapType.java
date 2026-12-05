@@ -299,7 +299,7 @@ public class MapType<K, V> extends CollectionType<Map<K, V>>
                     "Expected a map, but got a %s: %s", parsed.getClass().getSimpleName(), parsed));
 
         Map<?, ?> map = (Map<?, ?>) parsed;
-        Map<Term, Term> terms = new HashMap<>(map.size());
+        Map<Term, Term> terms = new LinkedHashMap<>(map.size());
         AbstractType<K> keys = getKeysType();
         AbstractType<V> values = getValuesType();
         for (Map.Entry<?, ?> entry : map.entrySet())

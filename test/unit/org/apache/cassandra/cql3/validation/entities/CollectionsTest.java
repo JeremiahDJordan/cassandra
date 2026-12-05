@@ -2106,4 +2106,21 @@ public class CollectionsTest extends CQLTester
         assertRows(execute("SELECT c['t3'..] FROM %s"), row(set("t3", "t4")));
         assertRows(execute("SELECT c[..'t5'] FROM %s"), row(set("t1", "t2", "t3", "t4")));
     }
+
+    @Test
+    public void testMapLiteralWithRepeatedKey() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, m map<text, text>)");
+
+        // A repeated key keeps its last value, whichever statement text is prepared.
+        for (int k = 0; k < 20; k++)
+        {
+            execute("INSERT INTO %s (k, m) VALUES (" + k + ", {'a': 'x', 'a': 'y'})");
+            execute("UPDATE %s SET m = m + {'b': 'x', 'b': 'y'} WHERE k = " + k);
+            assertRows(execute("SELECT m FROM %s WHERE k = ?", k), row(map("a", "y", "b", "y")));
+
+            execute("UPDATE %s SET m = {'c': 'x', 'c': 'y'} WHERE k = " + k);
+            assertRows(execute("SELECT m FROM %s WHERE k = ?", k), row(map("c", "y")));
+        }
+    }
 }
