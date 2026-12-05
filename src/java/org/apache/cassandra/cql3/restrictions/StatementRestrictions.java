@@ -363,7 +363,7 @@ public final class StatementRestrictions
                                                                                  .stream()
                                                                                  .filter(c -> c.type.isVector())
                                                                                  .findFirst();
-                if (vectorColumn.isPresent() && indexRegistry.listIndexes().stream().anyMatch(i -> i.dependsOn(vectorColumn.get())))
+                if (vectorColumn.isPresent() && indexRegistry != null && indexRegistry.listIndexes().stream().anyMatch(i -> i.dependsOn(vectorColumn.get())))
                     throw invalidRequest(StatementRestrictions.VECTOR_INDEXES_ANN_ONLY_MESSAGE);
             }
 
