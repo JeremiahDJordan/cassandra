@@ -602,7 +602,7 @@ public class SSTableCursorReader implements AutoCloseable
     private static final long NO_UNFILTERED_END = -1;
     private long unfilteredEnd = NO_UNFILTERED_END;
 
-    // The first cell of the unfiltered being read; see rewindRowCells. The descriptor cannot
+    // The first cell of the unfiltered being read. The descriptor cannot
     // give it: dataStart() is the row BODY, ahead of previousUnfilteredSize, the liveness, the
     // deletion and the missing-columns subset.
     private long unfilteredCellsStart = NO_UNFILTERED_END;
@@ -1415,34 +1415,6 @@ public class SSTableCursorReader implements AutoCloseable
         {
             return corruptSSTable(e);
         }
-    }
-
-    /**
-     * Re-positions the cell walk of the row (or static row) that {@code unfilteredDescriptor} describes
-     * back to its FIRST cell, so the same cells can be walked a second time.
-     *
-     * The position comes from {@link #unfilteredCellsStart}, not from the descriptor's
-     * {@code dataStart()}, which is the start of the row BODY.
-     *
-     * {@link #basicUnfilteredFlags} and {@link #extendedFlags} are NOT restored. A caller that ends the
-     * second walk without re-reading those bytes must restore them itself.
-     *
-     * @param isStatic which of the two cell cursors this row's cells are walked with
-     */
-    protected int rewindRowCells(UnfilteredDescriptor unfilteredDescriptor, boolean isStatic)
-    {
-        dataReader.seek(unfilteredCellsStart);
-        unfilteredEnd = unfilteredDescriptor.dataStart() + unfilteredDescriptor.size();
-        CellCursor rewound = isStatic ? staticRowCellCursor : rowCellCursor;
-        rewound.init(unfilteredDescriptor.rowColumns(), unfilteredDescriptor.missingColumnsMask(),
-                     unfilteredDescriptor.presentColumnsWords(),
-                     unfilteredDescriptor.hasComplexDeletion(),
-                     unfilteredDescriptor.livenessInfo());
-        cellCursor = rewound;
-        // Callers only rewind a cursor that WAS in a cell state, which is exactly the state the row
-        // header loaders leave when the row has a present column.
-        assert rewound.hasNext() : "rewound a row whose columns are all absent: " + unfilteredDescriptor;
-        return state = State.CELL_HEADER_START;
     }
 
     public int continueReading() {

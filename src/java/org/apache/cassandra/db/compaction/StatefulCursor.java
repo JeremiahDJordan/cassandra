@@ -234,12 +234,6 @@ class StatefulCursor extends SSTableCursorReader
         return super.skipStaticRow(false);
     }
 
-    /** @see SSTableCursorReader#rewindRowCells(UnfilteredDescriptor, boolean) */
-    public int rewindRowCells(boolean isStatic)
-    {
-        return super.rewindRowCells(unfiltered, isStatic);
-    }
-
     @Override
     public String toString()
     {
