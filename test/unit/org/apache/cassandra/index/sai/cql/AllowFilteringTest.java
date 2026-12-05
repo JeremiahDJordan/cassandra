@@ -311,6 +311,45 @@ public class AllowFilteringTest extends SAITester
     }
 
     @Test
+    public void testAllowFilteringOnRestrictionsMergedOnOneColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, s set<int>, m map<int, int>)");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(s) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(ENTRIES(m)) USING 'sai'");
+
+        // every restriction served by the index
+        test("SELECT * FROM %s WHERE v>0 AND v<2", false);
+        test("SELECT * FROM %s WHERE s CONTAINS 0 AND s CONTAINS 1", false);
+        test("SELECT * FROM %s WHERE m[0]=0 AND m[1]=1", false);
+
+        // one restriction only filtered
+        test("SELECT * FROM %s WHERE v>0 AND v!=1", true);
+        test("SELECT * FROM %s WHERE v>0 AND v NOT IN (1)", true);
+        test("SELECT * FROM %s WHERE s CONTAINS 0 AND s NOT CONTAINS 1", true);
+        test("SELECT * FROM %s WHERE m[0]=0 AND m[1]!=1", true);
+        test("SELECT * FROM %s WHERE m[0]=0 AND m NOT CONTAINS 1", true);
+        test("SELECT * FROM %s WHERE m[0]=0 AND m CONTAINS 1", true);
+
+        // the clustering slices apply both restrictions on c1, but not those on c2 after a gap or on a frozen set
+        createTable("CREATE TABLE %s (k int, c1 int, c2 int, c3 frozen<set<int>>, PRIMARY KEY (k, c1, c2, c3))");
+        createIndex("CREATE INDEX ON %s(c1) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(c2) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(VALUES(c3)) USING 'sai'");
+        test("SELECT * FROM %s WHERE c1>0 AND c1!=1", false);
+        test("SELECT * FROM %s WHERE c2>0 AND c2!=1", true);
+        test("SELECT * FROM %s WHERE k=0 AND c2>0 AND c2!=1", true);
+        test("SELECT * FROM %s WHERE c3 CONTAINS 0 AND c3 NOT CONTAINS 1", true);
+        test("SELECT * FROM %s WHERE c1=0 AND c2=0 AND c3 CONTAINS 0 AND c3 NOT CONTAINS 1", true);
+
+        // partition key columns are not sliced
+        createTable("CREATE TABLE %s (k1 int, k2 int, PRIMARY KEY ((k1, k2)))");
+        createIndex("CREATE INDEX ON %s(k1) USING 'sai'");
+        test("SELECT * FROM %s WHERE k1>0 AND k1<2", false);
+        test("SELECT * FROM %s WHERE k1>0 AND k1!=1", true);
+    }
+
+    @Test
     public void testAllowFilteringTextWithINClause ()
     {
         createTable("CREATE TABLE %S (k1 TEXT, k2 TEXT, k3 TEXT, PRIMARY KEY(k1))");
