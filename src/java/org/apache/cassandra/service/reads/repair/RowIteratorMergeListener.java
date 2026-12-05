@@ -67,6 +67,9 @@ public class RowIteratorMergeListener<E extends Endpoints<E>>
     /** the repairs we will send to each source, suffixed by a complete repair of all differences, if {@link #buildFullDiff} */
     private final PartitionUpdate.Builder[] repairs;
     private final Row.Builder[] currentRows;
+    // With strict liveness, the sources whose missing or expiring primary key liveness gets replaced for the current
+    // row (set before the row's cells are diffed); null otherwise
+    private final boolean[] newLiveness;
     private final RowDiffListener diffListener;
     private final ReplicaPlan.ForRead<E> readPlan;
     private final ReplicaPlan.ForTokenWrite writePlan;
@@ -110,6 +113,7 @@ public class RowIteratorMergeListener<E extends Endpoints<E>>
         this.buildFullDiff = Iterables.any(writePlan.contacts().endpoints(), e -> !readPlan.contacts().endpoints().contains(e));
         this.repairs = new PartitionUpdate.Builder[size + (buildFullDiff ? 1 : 0)];
         this.currentRows = new Row.Builder[size];
+        this.newLiveness = command.metadata().enforceStrictLiveness() ? new boolean[size] : null;
         this.sourceDeletionTime = new DeletionTime[size];
         this.markerToRepair = new ClusteringBound<?>[size];
         this.command = command;
@@ -120,7 +124,11 @@ public class RowIteratorMergeListener<E extends Endpoints<E>>
             public void onPrimaryKeyLivenessInfo(int i, Clustering<?> clustering, LivenessInfo merged, LivenessInfo original)
             {
                 if (merged != null && !merged.equals(original))
+                {
                     currentRow(i, clustering).addPrimaryKeyLivenessInfo(merged);
+                    if (newLiveness != null && (original == null || original.isExpiring()))
+                        newLiveness[i] = true;
+                }
             }
 
             public void onDeletion(int i, Clustering<?> clustering, Row.Deletion merged, Row.Deletion original)
@@ -131,13 +139,18 @@ public class RowIteratorMergeListener<E extends Endpoints<E>>
 
             public void onComplexDeletion(int i, Clustering<?> clustering, ColumnMetadata column, DeletionTime merged, DeletionTime original)
             {
-                if (merged != null && !merged.equals(original))
+                if (merged != null && (!merged.equals(original) || (newLiveness != null && newLiveness[i])))
                     currentRow(i, clustering).addComplexDeletion(column, merged);
             }
 
             public void onCell(int i, Clustering<?> clustering, Cell<?> merged, Cell<?> original)
             {
-                if (merged != null && !merged.equals(original) && isQueried(merged))
+                if (merged == null || !isQueried(merged))
+                    return;
+                // compaction can drop the cells of a row without a strict liveness or next to one it purges, so a
+                // source whose missing or expiring one gets replaced gets all the queried cells and complex deletions
+                // of the row with it, not only those it lacks
+                if (!merged.equals(original) || (newLiveness != null && newLiveness[i]))
                     currentRow(i, clustering).addCell(merged);
             }
 
@@ -222,6 +235,8 @@ public class RowIteratorMergeListener<E extends Endpoints<E>>
             }
         }
         Arrays.fill(currentRows, null);
+        if (newLiveness != null)
+            Arrays.fill(newLiveness, false);
 
         return merged;
     }
