@@ -5344,6 +5344,17 @@ public class DatabaseDescriptor
         }
     }
 
+    public static boolean isDseTableFeaturesEnabled()
+    {
+        return conf.dse_table_features_enabled;
+    }
+
+    @VisibleForTesting
+    public static void setDseTableFeaturesEnabled(boolean enabled)
+    {
+        conf.dse_table_features_enabled = enabled;
+    }
+
     public static boolean isUUIDSSTableIdentifiersEnabled()
     {
         // DSE reads only numeric sstable generations

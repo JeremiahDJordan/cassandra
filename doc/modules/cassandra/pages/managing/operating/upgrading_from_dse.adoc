@@ -59,12 +59,12 @@ one schema version, without LIKE, which this release doesn't take in a view; a v
 rows that match either side. A node in a DSE mode, or in `UPGRADING` after one, doesn't start while one exists. Let the
 builds of the other views finish: such a node doesn't start while one of its views isn't built (`nodetool
 viewbuildstatus` shows every view built on every node). The other views keep working (<<materialized-views>>).
-* Compaction strategies this release doesn't have: ALTER TieredCompactionStrategy, MemoryOnlyStrategy and
-NoopCompactionStrategy tables to another strategy. Also remove the compaction options it doesn't have:
-`split_during_flush` of TimeWindowCompactionStrategy, and `adaptive_starting_w`, `adaptive_min_w`, `adaptive_max_w` and
-`adaptive_gain` of UnifiedCompactionStrategy. After altering a TieredCompactionStrategy table, restart each DSE node and
-run `nodetool upgradesstables -a <keyspace> <table>` on it, which writes the table's sstables into its data directories,
-and check that the tier directories of `tiered_storage_options` hold none of them: this release doesn't read those
+* Compaction strategies this release doesn't have: ALTER TieredCompactionStrategy and NoopCompactionStrategy tables to
+another strategy. Also remove the compaction options it doesn't have: `split_during_flush` of
+TimeWindowCompactionStrategy, and `adaptive_starting_w`, `adaptive_min_w`, `adaptive_max_w` and `adaptive_gain` of
+UnifiedCompactionStrategy. After altering a TieredCompactionStrategy table, restart each DSE node and run
+`nodetool upgradesstables -a <keyspace> <table>` on it, which writes the table's sstables into its data directories, and
+check that the tier directories of `tiered_storage_options` hold none of them: this release doesn't read those
 directories, and a node starts in a DSE mode without the sstables left there.
 
 === Access restrictions and permissions
@@ -118,6 +118,11 @@ the node can compact the older windows that hold several sstables, so leave disk
 doesn't start while such a table has a `max_window_size_seconds` of 0 or too large for a window, or a
 `timestamp_resolution` other than SECONDS, MILLISECONDS, MICROSECONDS or NANOSECONDS, and names it. Once every node runs
 in `NONE`, ALTER the table to TimeWindowCompactionStrategy.
+
+=== Tables on MemoryOnlyStrategy
+
+An upgraded node compacts a table on MemoryOnlyStrategy as DSE does, with its `mos_min_threshold`, `mos_max_threshold`
+and `mos_max_active_compactions`, but doesn't lock its sstables in memory: reads go to disk, through the caches.
 
 === Clients
 
