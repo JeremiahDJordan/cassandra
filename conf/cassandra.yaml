@@ -2870,7 +2870,8 @@ max_security_label_length: 48
 # . Do a rolling upgrade, starting all nodes in CASSANDRA_X compatibility mode.
 # . Once the new binary is rendered stable, do a rolling restart with the UPGRADING mode. The cluster will keep new
 #   features disabled until all nodes are started in the UPGRADING mode; when that happens, new features controlled by
-#   the storage compatibility mode are enabled.
+#   the storage compatibility mode are enabled. In UPGRADING, legacy indexes on the values of a static list or map still
+#   write their entries as the earlier modes do.
 # . Do a rolling restart with all nodes starting with the NONE mode. This eliminates the cost of checking node versions
 #   and ensures stability. If Cassandra was started at the previous version by accident, a node with disabled
 #   compatibility mode would no longer toggle behaviors as when it was running in the UPGRADING mode.
