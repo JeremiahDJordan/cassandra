@@ -209,12 +209,10 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
                 if (status != RETURNED_WORK_PERMIT)
                     assigned.returnWorkPermit();
 
+                // shutdown() may have run after we checked shuttingDown, while we still held our work permit
+                assigned.maybeSignalTermination();
                 if (shutdown)
-                {
-                    if (assigned.getActiveTaskCount() == 0)
-                        assigned.shutdown.signalAll();
                     return;
-                }
                 assigned = null;
 
 
@@ -237,7 +235,10 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
                     break;
             }
             if (assigned != null)
+            {
                 assigned.returnWorkPermit();
+                assigned.maybeSignalTermination();
+            }
             if (task != null)
             {
                 logger.error("Failed to execute task, unexpected exception killed worker", t);

@@ -226,6 +226,8 @@ public class SEPExecutor implements LocalAwareExecutorPlus, SEPExecutorMBean
                 // in this case in particular we are not processing the rest of the queue anyway, and so
                 // the work permit may go wasted if we don't immediately attempt to spawn another worker
                 maybeSchedule();
+                // shutdown() may have run while this task held its work permit
+                maybeSignalTermination();
             }
         }
     }
@@ -300,12 +302,24 @@ public class SEPExecutor implements LocalAwareExecutorPlus, SEPExecutorMBean
             return;
         shuttingDown = true;
         pool.executors.remove(this);
-        if (getActiveTaskCount() == 0)
-            shutdown.signalAll();
+        maybeSignalTermination();
 
         // release metrics
         metrics.release();
         MBeanWrapper.instance.unregisterMBean(mbeanName);
+    }
+
+    void maybeSignalTermination()
+    {
+        if (!shuttingDown)
+            return;
+
+        // serialised with shutdown() and setMaximumPoolSize(), which change what getActiveTaskCount() reads
+        synchronized (this)
+        {
+            if (getActiveTaskCount() == 0)
+                shutdown.signalAll();
+        }
     }
 
     public synchronized List<Runnable> shutdownNow()
