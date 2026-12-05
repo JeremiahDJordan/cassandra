@@ -45,9 +45,8 @@ GossipingPropertyFileSnitch::
   If `cassandra-topology.properties` exists, it is used as a fallback,
   allowing migration from the PropertyFileSnitch.
 SimpleSnitch::
-  Treats Strategy order as proximity. This can improve cache locality
-  when disabling read repair. Only appropriate for single-datacenter
-  deployments.
+  Puts the local node first and keeps the other nodes in Strategy order.
+  Only appropriate for single-datacenter deployments.
 PropertyFileSnitch::
   Proximity is determined by rack and data center, which are explicitly
   configured in `cassandra-topology.properties`.
