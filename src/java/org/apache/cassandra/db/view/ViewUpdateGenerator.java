@@ -24,6 +24,7 @@ import java.util.stream.Collectors;
 import com.google.common.collect.Iterators;
 import com.google.common.collect.PeekingIterator;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -34,6 +35,7 @@ import org.apache.cassandra.db.partitions.*;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 /**
  * Creates the updates to apply to a view given the existing rows in the base
@@ -57,6 +59,9 @@ public class ViewUpdateGenerator
     private final RowPurger baseRowPurger;
     // whether the view is in DSE's format, which gets its updates as DSE 6.7 and later generate them
     private final boolean dseFormat;
+    // in NONE, a dead cell of a view key column counts as missing, as for views of this release's format; DSE compares
+    // its value, and a new empty value over it can then update the view row with only the changed cells
+    private final boolean deadKeyCellsMissing;
     // for a view in DSE's format, the view column of each base column, null when none, and the view's filter on it
     private final Map<ColumnMetadata, ColumnMetadata> physicalColumns;
     private final Map<ColumnMetadata, List<RowFilter.Expression>> filteredExpressions;
@@ -110,6 +115,7 @@ public class ViewUpdateGenerator
 
         this.viewMetadata = Schema.instance.getTableMetadata(view.getDefinition().metadata.id);
         this.dseFormat = view.getDefinition().isDseFormat();
+        this.deadKeyCellsMissing = dseFormat && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.NONE;
         this.physicalColumns = dseFormat ? new HashMap<>() : null;
         this.filteredExpressions = dseFormat ? new HashMap<>() : null;
         this.allReplicaUpdates = oldEntryDeletionsToAllReplicas ? new HashMap<>() : null;
@@ -253,7 +259,8 @@ public class ViewUpdateGenerator
 
     /**
      * The update action of a view in DSE's format with regular base columns in its primary key, as DSE decides it: from
-     * these columns, in the view's order, the first that changes deciding.
+     * these columns, in the view's order, the first that changes deciding; in NONE, a dead cell of such a column counts
+     * as missing.
      */
     private UpdateAction dseFormatUpdateAction(Row existingBaseRow, Row mergedBaseRow)
     {
@@ -265,7 +272,7 @@ public class ViewUpdateGenerator
             Cell<?> after = mergedBaseRow.getCell(baseColumn);
             if (!isLive(after))
                 return isLive(before) ? UpdateAction.DELETE_OLD : UpdateAction.NONE;
-            if (before == null)
+            if (before == null || (deadKeyCellsMissing && !isLive(before)))
             {
                 existed = false;
                 continue;
