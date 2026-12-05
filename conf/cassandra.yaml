@@ -1541,9 +1541,8 @@ slow_query_log_timeout: 500ms
 # Out of the box, Cassandra provides:
 #
 # SimpleSnitch:
-#    Treats Strategy order as proximity. This can improve cache
-#    locality when disabling read repair.  Only appropriate for
-#    single-datacenter deployments.
+#    Puts the local node first and keeps the other nodes in Strategy
+#    order.  Only appropriate for single-datacenter deployments.
 #
 # GossipingPropertyFileSnitch
 #    This should be your go-to snitch for production use.  The rack
