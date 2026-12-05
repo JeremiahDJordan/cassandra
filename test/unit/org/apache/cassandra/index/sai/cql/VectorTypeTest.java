@@ -30,6 +30,7 @@ import org.junit.Test;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
@@ -673,6 +674,62 @@ public class VectorTypeTest extends VectorTester
         assertThatThrownBy(() -> execute("SELECT pk FROM %s WHERE str LIKE 'b%%' ORDER BY v ANN OF [1, 2] LIMIT 1 ALLOW FILTERING"))
         .isInstanceOf(InvalidRequestException.class)
         .hasMessage(String.format(StorageAttachedIndexQueryPlan.UNSUPPORTED_ANN_OPERATOR, Operator.LIKE_PREFIX));
+    }
+
+    @Test
+    public void testFilteringOnVectorEqualityWithAnn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, x int, v vector<float, 2>, v2 vector<float, 2>, PRIMARY KEY(pk))");
+        createIndex("CREATE CUSTOM INDEX ON %s(x) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(v2) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+
+        for (int i = 0; i < 10; i++)
+            execute("INSERT INTO %s (pk, x, v, v2) VALUES (?, ?, ?, ?)",
+                    i, i % 2, vector((float) i, (float) i), vector((float) (i % 3), (float) (i % 3)));
+
+        // The index on v2 only serves ANN ordering, so equality on v2 is applied by filtering.
+        beforeAndAfterFlush(() -> {
+            assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
+                                 "SELECT pk FROM %s WHERE v2 = [1, 1] ORDER BY v ANN OF [5.1, 5.1] LIMIT 2");
+            assertRows(execute("SELECT pk FROM %s WHERE v2 = [1, 1] ORDER BY v ANN OF [5.1, 5.1] LIMIT 2 ALLOW FILTERING"),
+                       row(4), row(7));
+            assertRows(execute("SELECT pk FROM %s WHERE x = 1 AND v2 = [1, 1] ORDER BY v ANN OF [5.1, 5.1] LIMIT 2 ALLOW FILTERING"),
+                       row(7), row(1));
+        });
+    }
+
+    @Test
+    public void testFilteringOnIndexedVectorClusteringColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck vector<float, 2>, v vector<float, 2>, PRIMARY KEY(pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(ck) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, [1, 2], [1, 2])");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (2, [1, 3], [1, 3])");
+
+        beforeAndAfterFlush(() -> {
+            assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
+                                 "SELECT pk FROM %s WHERE ck = [1, 2]");
+            assertRows(execute("SELECT pk FROM %s WHERE ck = [1, 2] ALLOW FILTERING"), row(1));
+            assertRows(execute("SELECT pk FROM %s WHERE ck = [1, 2] ORDER BY v ANN OF [1, 2] LIMIT 5 ALLOW FILTERING"), row(1));
+        });
+    }
+
+    @Test
+    public void testAnnOnVectorClusteringColumnWithFilteringOnLaterColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck vector<float, 2>, c0 int, c1 int, PRIMARY KEY(pk, ck, c0, c1))");
+        createIndex("CREATE CUSTOM INDEX ON %s(ck) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(c1) USING 'StorageAttachedIndex'");
+
+        execute("INSERT INTO %s (pk, ck, c0, c1) VALUES (1, [1, 2], 0, 7)");
+        execute("INSERT INTO %s (pk, ck, c0, c1) VALUES (1, [3, 4], 0, 7)");
+        execute("INSERT INTO %s (pk, ck, c0, c1) VALUES (1, [1, 2], 1, 8)");
+
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT c0 FROM %s WHERE pk = 1 AND ck = [1, 2] AND c1 = 7 ORDER BY ck ANN OF [3, 4] LIMIT 5 ALLOW FILTERING"),
+                                             row(0)));
     }
 
     @Test

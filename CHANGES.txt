@@ -1,4 +1,5 @@
 5.0.10
+ * Fix SAI vector search failing with an equality on another vector column that has a vector index (CASSANDRA-XXXXX)
  * Fix SAI vector search returning no rows when no restriction other than the ANN ordering is served by an index (CASSANDRA-XXXXX)
  * Various fixes for local SAI query path post-filtering and SSTable reference bookkeeping (CASSANDRA-21926)
  * ADD IDENTITY should check inherited superuser status of the target role (CASSANDRA-21922)

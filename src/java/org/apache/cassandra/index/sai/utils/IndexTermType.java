@@ -598,6 +598,8 @@ public class IndexTermType
         // ANN is only supported against vectors, and vector indexes only support ANN
         if (operator == Operator.ANN)
             return isVector();
+        if (isVector())
+            return false;
 
         Expression.IndexOperator indexOperator = Expression.IndexOperator.valueOf(operator);
 
