@@ -28,6 +28,7 @@ import java.util.stream.Collectors;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.IPartitioner;
@@ -36,6 +37,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.plan.QueryController;
+import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.service.ClientWarn;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -638,6 +640,39 @@ public class VectorTypeTest extends VectorTester
         // Choose a vector closer to b = 0 to ensure that b's restriction is applied.
         assertRows(execute("SELECT pk FROM %s WHERE b > 2 ORDER BY v ANN OF [1,2,3] LIMIT 2 ALLOW FILTERING;"),
                    row(2), row(3));
+    }
+
+    @Test
+    public void testFilteringOnOperatorNotSupportedByIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, str text, v vector<float, 2>, v2 vector<float, 2>, PRIMARY KEY(pk))");
+        createIndex("CREATE CUSTOM INDEX ON %s(str) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(v2) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+
+        for (int i = 0; i < 10; i++)
+            execute("INSERT INTO %s (pk, str, v, v2) VALUES (?, ?, ?, ?)",
+                    i, i % 2 == 0 ? "a" : "b", vector((float) i, (float) i), vector((float) i, (float) i));
+
+        // The indexes on str and v2 don't support range restrictions, so they are applied by filtering.
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk FROM %s WHERE str > 'a' ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"),
+                       row(5), row(7), row(3));
+            assertRows(execute("SELECT pk FROM %s WHERE v2 > [4, 4] ORDER BY v ANN OF [0, 0] LIMIT 3 ALLOW FILTERING"),
+                       row(5), row(6), row(7));
+        });
+    }
+
+    @Test
+    public void testOperatorNotSupportedBySAIWithAnn()
+    {
+        createTable("CREATE TABLE %s (pk int, str text, v vector<float, 2>, PRIMARY KEY(pk))");
+        createIndex("CREATE CUSTOM INDEX ON %s(str) USING 'org.apache.cassandra.index.sasi.SASIIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+
+        assertThatThrownBy(() -> execute("SELECT pk FROM %s WHERE str LIKE 'b%%' ORDER BY v ANN OF [1, 2] LIMIT 1 ALLOW FILTERING"))
+        .isInstanceOf(InvalidRequestException.class)
+        .hasMessage(String.format(StorageAttachedIndexQueryPlan.UNSUPPORTED_ANN_OPERATOR, Operator.LIKE_PREFIX));
     }
 
     @Test
