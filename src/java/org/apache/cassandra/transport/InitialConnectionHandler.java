@@ -25,7 +25,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import com.google.common.base.Predicate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -169,10 +168,8 @@ public class InitialConnectionHandler extends ByteToMessageDecoder
                         else
                         {
                             JVMStabilityInspector.inspectThrowable(error);
-                            Predicate<Throwable> handler = ExceptionHandlers.getUnexpectedExceptionHandler(ctx.channel(), true);
-                            ErrorMessage message = ErrorMessage.fromExceptionNoStreamId(error, handler);
-                            Envelope encoded = message.encode(version, streamId);
-                            ctx.writeAndFlush(encoded);
+                            // the exception handler answers on the STARTUP's stream, and counts and logs the error
+                            ctx.fireExceptionCaught(ErrorMessage.wrap(error, streamId));
                         }
                     });
                     break;
