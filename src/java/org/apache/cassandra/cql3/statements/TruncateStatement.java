@@ -41,7 +41,6 @@ import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageProxy;
@@ -94,13 +93,9 @@ public class TruncateStatement implements CQLStatement, CQLStatement.SingleKeysp
     @Override
     public ResultMessage execute(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime) throws InvalidRequestException, TruncateException
     {
-        TableMetadata metaData = Schema.instance.getTableMetadata(keyspace(), name());
-        // DSE doesn't read the truncation records of this release
-        if (metaData != null && !metaData.isVirtual())
-            ApacheUpgradePath.refuseOnDsePath("TRUNCATE is");
-
         try
         {
+            TableMetadata metaData = Schema.instance.getTableMetadata(keyspace(), name());
             if (metaData == null)
                 throw new InvalidRequestException(String.format("Unknown keyspace/table %s.%s", keyspace(), name()));
 

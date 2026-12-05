@@ -2408,9 +2408,9 @@ drop_compact_storage_enabled: false
 # ** DSE_6_8, DSE_6_9: Write the sstables, system tables, commit log segments and hints DSE 6.8 or DSE 6.9 reads and
 #                      compute the schema version as it does, so that a node in the mode can go back to that release
 #                      as NEWS.txt describes. Use it to upgrade from DSE 6.8 or 6.9, then move to UPGRADING and NONE.
-#                      In these modes and in UPGRADING after one, schema changes, TRUNCATE and identities are refused;
-#                      in the mode, ALL in GRANT and REVOKE leaves out UNMASK and SELECT_MASKED. With SAI indexes, every
-#                      DSE node needs
+#                      In these modes and in UPGRADING after one, schema changes and identities are refused; in the
+#                      mode, ALL in GRANT and REVOKE leaves out UNMASK and SELECT_MASKED. With SAI indexes, every DSE
+#                      node needs
 #                      -Ddse.disable_endpoint_group_range_reads=true before the first node moves (see NEWS.txt).
 # ** UPGRADING:   The cluster monitors the version of each node during this interim stage. This has a cost but ensures
 #                all new features, formats, versions, etc. are enabled safely.

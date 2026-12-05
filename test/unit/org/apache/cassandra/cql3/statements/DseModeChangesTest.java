@@ -39,9 +39,9 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Schema changes, TRUNCATE, identities and the datacenter and CIDR restrictions of roles that clients request are
- * refused in storage_compatibility_mode DSE_6_8 and DSE_6_9, and in UPGRADING after them, and accepted in the other
- * modes. The other changes of roles and permissions are accepted in every mode; in DSE_6_8 and DSE_6_9 they grant
+ * Schema changes, identities and the datacenter and CIDR restrictions of roles that clients request are refused in
+ * storage_compatibility_mode DSE_6_8 and DSE_6_9, and in UPGRADING after them, and accepted in the other modes. TRUNCATE
+ * and the other changes of roles and permissions are accepted in every mode; in DSE_6_8 and DSE_6_9 the latter grant
  * neither UNMASK nor SELECT_MASKED.
  */
 public class DseModeChangesTest extends CQLTester
@@ -103,6 +103,7 @@ public class DseModeChangesTest extends CQLTester
         start(mode);
         for (String change : changes(table))
             executeNet(change);
+        assertTruncates(table);
     }
 
     private void executeChangesExceptRoles(String table) throws Throwable
@@ -168,11 +169,10 @@ public class DseModeChangesTest extends CQLTester
                 executeNet(change);
                 continue;
             }
-            String refused = change.startsWith("TRUNCATE") ? "TRUNCATE is" : "Schema changes are";
             assertThatThrownBy(() -> executeNet(change)).isInstanceOf(InvalidQueryException.class)
-                                                        .hasMessage(refusal(refused, mode));
+                                                        .hasMessage(refusal("Schema changes are", mode));
         }
-        // statements on tables that DSE's system_auth doesn't have, and a truncation over JMX
+        // statements on tables that DSE's system_auth doesn't have
         assertThatThrownBy(() -> executeNet("ADD IDENTITY 'spiffe://dse' TO ROLE 'dse_role'")).isInstanceOf(InvalidQueryException.class)
                                                                                                .hasMessage(refusal("ADD IDENTITY is", mode));
         assertThatThrownBy(() -> executeNet("DROP IDENTITY 'spiffe://dse'")).isInstanceOf(InvalidQueryException.class)
@@ -185,17 +185,26 @@ public class DseModeChangesTest extends CQLTester
                                                         .hasMessage(refusal("ACCESS TO DATACENTERS is", mode));
         executeNet("CREATE ROLE dse_other_role WITH ACCESS TO ALL DATACENTERS AND ACCESS FROM ALL CIDRS");
         executeNet("DROP ROLE dse_other_role");
-        String[] name = table.split("\\.");
-        assertThatThrownBy(() -> StorageService.instance.truncate(name[0], name[1])).hasMessage(refusal("TRUNCATE is", mode));
 
         // the node's own statements
         schemaChange("ALTER TABLE " + table + " WITH comment = 'local'");
-        execute("TRUNCATE " + table);
 
+        assertTruncates(table);
         executeNet("INSERT INTO " + table + " (pk, v) VALUES (1, 1)");
         executeNet("SELECT * FROM " + table);
         executeNet("ALTER ROLE dse_role WITH LOGIN = false");
         executeNet("LIST ALL PERMISSIONS OF dse_role");
+    }
+
+    private void assertTruncates(String table) throws Throwable
+    {
+        executeNet("INSERT INTO " + table + " (pk, v) VALUES (1, 1)");
+        executeNet("TRUNCATE " + table);
+        assertRowsNet(executeNet("SELECT * FROM " + table));
+        execute("INSERT INTO " + table + " (pk, v) VALUES (1, 1)");
+        String[] name = table.split("\\.");
+        StorageService.instance.truncate(name[0], name[1]);
+        assertEmpty(execute("SELECT * FROM " + table));
     }
 
     private static String refusal(String refused, String mode)
@@ -209,7 +218,6 @@ public class DseModeChangesTest extends CQLTester
                              "DROP TABLE IF EXISTS " + KEYSPACE + ".dse_new",
                              "ALTER TABLE " + table + " WITH comment = 'dse'",
                              "CREATE KEYSPACE IF NOT EXISTS " + KEYSPACE + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}",
-                             "TRUNCATE " + table,
                              "CREATE ROLE IF NOT EXISTS dse_other_role",
                              "GRANT SELECT ON " + table + " TO dse_role",
                              "REVOKE SELECT ON " + table + " FROM dse_role",

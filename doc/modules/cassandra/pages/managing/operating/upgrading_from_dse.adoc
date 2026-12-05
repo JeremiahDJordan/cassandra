@@ -130,9 +130,9 @@ DSE 6.9, after the restart that <<going-back-69>> describes):
 
 * Repair of any kind: turn off the OpsCenter Repair Service and scheduled `nodetool repair`, and let running repairs
 finish. Finish the upgrade within `gc_grace_seconds`.
-* Schema changes, TRUNCATE (also over JMX), ADD and DROP IDENTITY, and ACCESS TO DATACENTERS and ACCESS FROM CIDRS in
-CREATE and ALTER ROLE, on DSE nodes too. Nodes in a DSE mode, or in `UPGRADING` after one, refuse those that clients
-request; a node in `NONE` takes them.
+* Schema changes, ADD and DROP IDENTITY, and ACCESS TO DATACENTERS and ACCESS FROM CIDRS in CREATE and ALTER ROLE, on
+DSE nodes too. Nodes in a DSE mode, or in `UPGRADING` after one, refuse those that clients request; a node in `NONE`
+takes them.
 * RESTRICT, row-level grants, GRANT AUTHORIZE FOR and grants of DSE's own permissions on DSE nodes. Upgraded nodes
 ignore them, so a restriction made there doesn't apply on them.
 
@@ -192,6 +192,12 @@ of that name created again on DSE gets back.
 until every node has filled `system_auth.resource_role_permissons_index` (<<finishing>>), so that a fill reads every
 grant an upgraded node made before it.
 
+=== TRUNCATE
+
+TRUNCATE works on DSE nodes and upgraded nodes alike, with every node up. A node in a DSE mode also writes its
+truncation records into DSE's `nodes/local` file in the metadata directory, so that once back on DSE it skips the
+commit log writes, hints, stored batches and Paxos commits from before a truncation.
+
 [#finishing]
 == Finishing the upgrade
 
@@ -222,8 +228,10 @@ Only a node in a DSE mode can go back, to the DSE release it came from, and only
 . `nodetool disablebinary`, and wait for the requests in flight.
 . Wait until the node holds no hints for any node.
 . `nodetool drain`, which also waits for sstable deletions in the DSE modes, and stop the node.
-. Check that no `+*_txn_*.log+` file is left in a data directory. If one is, start the node again in the mode with
-`start_native_transport: false`, drain it and stop it.
+. Check that no `+*_txn_*.log+` file is left in a data directory, that the drain, if one ran, ended with `DRAINED` in the
+log, and that no TRUNCATE failed or timed out when the node stopped. If not, fix what the log reports, start the node
+again in the mode with `start_native_transport: false`, drain it and stop it: at the start it also writes its
+truncation records into DSE's `nodes/local` file.
 . Delete this release's `+*-controller-config.JSON+` files and saved caches.
 . Install the DSE release the node came from, with its configuration as prepared for the upgrade
 (GossipingPropertyFileSnitch where it ran DseSimpleSnitch, and Analytics and Graph still off), and start it at least one
