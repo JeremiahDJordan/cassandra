@@ -105,15 +105,17 @@ public class ColumnIndex
         return getCurrentMemtable().index(key, getValueOf(column, row, FBUtilities.nowInSeconds()));
     }
 
-    public void switchMemtable()
+    public synchronized void switchMemtable()
     {
         // discard current memtable with all of it's data, useful on truncate
         memtable.set(new IndexMemtable(this));
     }
 
-    public void switchMemtable(Memtable parent)
+    public synchronized void switchMemtable(Memtable parent)
     {
-        pendingFlush.putIfAbsent(parent, memtable.getAndSet(new IndexMemtable(this)));
+        // add the index to pendingFlush before replacing it, so that searchMemtable finds it until it is discarded
+        pendingFlush.putIfAbsent(parent, memtable.get());
+        memtable.set(new IndexMemtable(this));
     }
 
     public void discardMemtable(Memtable parent)
