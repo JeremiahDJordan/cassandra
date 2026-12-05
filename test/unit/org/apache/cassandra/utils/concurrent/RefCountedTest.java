@@ -39,7 +39,6 @@ import org.awaitility.Awaitility;
 
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
-import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.Ref.Visitor;
 
@@ -139,12 +138,9 @@ public class RefCountedTest
     {
         Tidier tidier = new Tidier();
         Ref<Object> ref = new Ref(null, tidier);
-        long initialSize = ObjectSizes.measureDeep(ref);
         for (int i = 0 ; i < 1000 ; i++)
             ref.ref().release();
-        long finalSize = ObjectSizes.measureDeep(ref);
-        if (finalSize > initialSize * 2)
-            throw new AssertionError();
+        Assert.assertEquals(1, ref.state.globalState.locallyExtantCount());
         ref.release();
     }
 
