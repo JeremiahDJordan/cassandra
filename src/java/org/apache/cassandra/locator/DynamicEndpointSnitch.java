@@ -260,7 +260,8 @@ public class DynamicEndpointSnitch implements NodeProximity, LatencySubscribers.
             if (sample == null)
                 sample = maybeNewSample;
         }
-        sample.update(unit.toMillis(latency));
+        // at least a millisecond: against a score of 0, every other replica would exceed the badness threshold
+        sample.update(Math.max(unit.toMillis(latency), 1));
     }
 
     @VisibleForTesting

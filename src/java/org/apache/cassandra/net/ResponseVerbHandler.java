@@ -35,7 +35,7 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.exceptions.RequestFailureReason.COORDINATOR_BEHIND;
 import static org.apache.cassandra.exceptions.RequestFailureReason.INVALID_ROUTING;
 import static org.apache.cassandra.exceptions.RequestFailureReason.RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM;
-import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
+import static org.apache.cassandra.utils.MonotonicClock.Global.preciseTime;
 
 class ResponseVerbHandler implements IVerbHandler
 {
@@ -72,7 +72,7 @@ class ResponseVerbHandler implements IVerbHandler
             return;
         }
 
-        long latencyNanos = approxTime.now() - callbackInfo.createdAtNanos;
+        long latencyNanos = preciseTime.now() - callbackInfo.sentAtNanos;
         Tracing.trace("Processing response from {}", message.from());
         maybeFetchLogs(message);
         RequestCallback cb = callbackInfo.callback;

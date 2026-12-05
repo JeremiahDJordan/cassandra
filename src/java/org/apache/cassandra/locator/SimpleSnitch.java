@@ -22,9 +22,8 @@ import java.util.Comparator;
 import org.apache.cassandra.utils.Sortable;
 
 /**
- * A simple endpoint snitch implementation that treats Strategy order as proximity,
- * allowing non-read-repaired reads to prefer a single endpoint, which improves
- * cache locality.
+ * A simple endpoint snitch implementation that puts the local node first and keeps
+ * the other nodes in Strategy order.
  * @deprecated See CASSANDRA-19488
  */
 @Deprecated(since = "CEP-21")

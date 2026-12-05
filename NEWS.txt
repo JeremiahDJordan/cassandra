@@ -209,6 +209,9 @@ Upgrading
       their bytes, as filtering without an index does. Range restrictions on a column that holds both IPv4 and IPv6
       addresses used to miss rows. The index files don't change and need no rebuild. Until every replica runs this
       release, the replicas of an earlier release still select rows as before. (CASSANDRA-XXXXX)
+    - SimpleSnitch and NoOpProximity now put the local node first when they sort replicas by proximity, as the others do, and
+      keep the others in Strategy order. Unless the dynamic snitch reorders them by latency, a coordinator that is a
+      replica reads from itself first rather than from the first replicas in ring order. (CASSANDRA-XXXXX)
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first
