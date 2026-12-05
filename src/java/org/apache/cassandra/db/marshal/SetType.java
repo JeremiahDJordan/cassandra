@@ -20,8 +20,8 @@ package org.apache.cassandra.db.marshal;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -146,7 +146,7 @@ public class SetType<T> extends CollectionType<Set<T>>
                     "Expected a list (representing a set), but got a %s: %s", parsed.getClass().getSimpleName(), parsed));
 
         List<?> list = (List<?>) parsed;
-        Set<Term> terms = new HashSet<>(list.size());
+        Set<Term> terms = new LinkedHashSet<>(list.size());
         for (Object element : list)
         {
             if (element == null)
