@@ -652,6 +652,25 @@ public class ViewTest extends ViewAbstractTest
         assertRows(executeView("SELECT * FROM %s"));
     }
 
+    /**
+     * Tests that a view is built when its build can't be marked as started in system_distributed, as when no replica
+     * of its view_build_status partition is alive.
+     */
+    @Test
+    @BMRule(name = "Fail to mark the view build as started",
+    targetClass = "SystemDistributedKeyspace",
+    targetMethod = "startViewBuild",
+    action = "throw new org.apache.cassandra.exceptions.UnavailableException" +
+             "(\"Cannot achieve consistency level ONE\", org.apache.cassandra.db.ConsistencyLevel.ONE, 1, 0);")
+    public void testBuildWhenStartedStatusFails() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        execute("INSERT INTO %s (k, v) VALUES (0, 1)");
+        createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
+                   "WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)");
+        assertRows(executeView("SELECT * FROM %s"), row(1, 0));
+    }
+
     private static int runningViewBuilds()
     {
         return Metrics.getThreadPoolMetrics("ViewBuildExecutor")
