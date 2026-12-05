@@ -68,7 +68,8 @@ Cassandra 4.0.21.
       outside the mode aren't supported: finish their move to NONE.
     - The path: roll the Apache nodes to DataStax in CASSANDRA_4, then to UPGRADING, then to NONE. While any node still
       runs Apache or CASSANDRA_4, start new and replacement nodes in CASSANDRA_4 and don't start a node in NONE. On a
-      node that hasn't run in CASSANDRA_4, UPGRADING acts as NONE.
+      node that hasn't run in CASSANDRA_4, UPGRADING acts as NONE. In UPGRADING, legacy indexes on the values of a
+      static list or map always write their entries as in CASSANDRA_4.
     - The path ends when no node runs Apache or CASSANDRA_4 any more and every member's version is known.
       DataStax-only features, DDL and schema columns then turn on cluster-wide, new sstables take the format of
       -Dcassandra.sstable.format.default (BTI by default), tables created without a compaction take default_compaction
@@ -292,6 +293,15 @@ Upgrading
       the replicas return the same groups, no such request is made, except for queries with a PER PARTITION LIMIT.
     - The rows of the short read protection requests above add to the rows that replica filtering protection caches,
       so GROUP BY queries with a filter can now reach the cached_rows_fail_threshold of replica_filtering_protection.
+    - Legacy secondary indexes on the values of a static list or map keep an index entry per element holding the value
+      in storage_compatibility_mode NONE, as for a list or map that isn't static. CASSANDRA_4 and UPGRADING keep one
+      entry per partition and value, as Apache Cassandra 4.0 and earlier releases write and read it: removing any of
+      the elements holding the value deletes the entry, and the partition is then missing from index queries for the
+      value. Once all nodes run this release in NONE, rebuild such indexes on each node (`nodetool rebuild_index`), also
+      when queries still look right: an entry written by an earlier release or before NONE stays shared, and can expire
+      while another element still holds the value. Earlier releases return a partition once per entry of
+      such an index. An element whose key is an empty int, uuid, timestamp or similar value (blobAsInt(0x)) keeps
+      sharing the entry written before NONE, with its limitation.
 
 4.0.20
 ======

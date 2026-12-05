@@ -27,6 +27,7 @@ import com.google.common.collect.ImmutableSet;
 import org.apache.commons.lang3.StringUtils;
 import org.junit.Test;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ListType;
@@ -42,11 +43,17 @@ import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
+import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.index.IndexBuildInProgressException;
 import org.apache.cassandra.index.IndexNotAvailableException;
@@ -57,8 +64,10 @@ import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MD5Digest;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 
@@ -1457,6 +1466,132 @@ public class SecondaryIndexTest extends CQLTester
                    row(1, 1, 9, 1),
                    row(1, 2, 9, 2),
                    row(2, null, 9, null));
+    }
+
+    @Test
+    public void testIndexOnStaticCollectionValuesWithSeveralEntriesPerPartition() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, l list<int> static, m map<text, int> static, PRIMARY KEY (k, c))");
+        createIndex("CREATE INDEX ON %s (l)");
+        createIndex("CREATE INDEX ON %s (m)");
+
+        execute("INSERT INTO %s (k, c, l, m) VALUES (0, 0, [1, 1], {'a' : 1, 'b' : 1})");
+        execute("INSERT INTO %s (k, c) VALUES (0, 1)");
+        execute("INSERT INTO %s (k, c, l, m) VALUES (1, 0, [1, 1], {'a' : 1, 'b' : 1})");
+        assertRows(execute("SELECT k, c FROM %s WHERE l CONTAINS 1"), row(1, 0), row(0, 0), row(0, 1));
+        assertRows(execute("SELECT k, c FROM %s WHERE m CONTAINS 1"), row(1, 0), row(0, 0), row(0, 1));
+
+        execute("DELETE l[0], m['a'] FROM %s WHERE k = 0");
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT k, c FROM %s WHERE l CONTAINS 1"), row(1, 0), row(0, 0), row(0, 1));
+            assertRows(execute("SELECT k, c FROM %s WHERE m CONTAINS 1"), row(1, 0), row(0, 0), row(0, 1));
+            assertRows(execute("SELECT k, c FROM %s WHERE k = 0 AND l CONTAINS 1"), row(0, 0), row(0, 1));
+        });
+
+        // an element removed by a compaction
+        execute("UPDATE %s SET l = l + [1] WHERE k = 0");
+        flush();
+        execute("DELETE l[1] FROM %s WHERE k = 0");
+        flush();
+        compact();
+        assertRows(execute("SELECT k, c FROM %s WHERE l CONTAINS 1"), row(1, 0), row(0, 0), row(0, 1));
+
+        execute("DELETE l[0], m['b'] FROM %s WHERE k = 0");
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT k, c FROM %s WHERE l CONTAINS 1"), row(1, 0));
+            assertRows(execute("SELECT k, c FROM %s WHERE m CONTAINS 1"), row(1, 0));
+        });
+    }
+
+    @Test
+    public void testIndexOnStaticCollectionValuesWithEntryWithoutCellPath() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, m map<int, int> static, PRIMARY KEY (k, c))");
+        String index = createIndex("CREATE INDEX ON %s (m)");
+        ColumnFamilyStore indexCfs = getCurrentColumnFamilyStore().indexManager.getIndexByName(index).getBackingTable().get();
+
+        // an empty int key has no byte-comparable form, so its entry has no cell path
+        execute("UPDATE %s SET m[blobAsInt(0x)] = 2, m[1] = 2 WHERE k = 1");
+        List<Clustering<?>> clusterings = indexClusterings(indexCfs);
+        assertEquals(2, clusterings.size());
+        assertNull(clusterings.get(0).bufferAt(2));
+        assertEquals(bytes(1), clusterings.get(1).bufferAt(2));
+
+        // an index entry without cell path, as written before storage compatibility mode NONE
+        executeInMode(StorageCompatibilityMode.CASSANDRA_4, "INSERT INTO %s (k, m) VALUES (0, {1 : 1, 2 : 1})");
+        execute("INSERT INTO %s (k, c) VALUES (0, 0)");
+        execute("DELETE m[1] FROM %s WHERE k = 0");
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT k, c FROM %s WHERE m CONTAINS 1"), row(0, 0)));
+
+        execute("UPDATE %s SET m[3] = 1 WHERE k = 0");
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT k, c FROM %s WHERE m CONTAINS 1"), row(0, 0)));
+
+        execute("DELETE m[2], m[3] FROM %s WHERE k = 0");
+        beforeAndAfterFlush(() -> assertEmpty(execute("SELECT k, c FROM %s WHERE m CONTAINS 1")));
+    }
+
+    @Test
+    public void testIndexOnStaticCollectionValuesInStorageCompatibilityModes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, l list<int> static, PRIMARY KEY (k, c))");
+        String index = createIndex("CREATE INDEX ON %s (l)");
+        ColumnFamilyStore indexCfs = getCurrentColumnFamilyStore().indexManager.getIndexByName(index).getBackingTable().get();
+
+        // one entry per partition and value without cell path before NONE, an entry per element in NONE
+        executeInMode(StorageCompatibilityMode.CASSANDRA_4, "INSERT INTO %s (k, c, l) VALUES (0, 0, [1, 1])");
+        executeInMode(StorageCompatibilityMode.UPGRADING, "INSERT INTO %s (k, c, l) VALUES (1, 0, [1, 1])");
+        execute("INSERT INTO %s (k, c, l) VALUES (2, 0, [1, 1])");
+        List<Clustering<?>> clusterings = indexClusterings(indexCfs);
+        assertEquals(4, clusterings.size());
+        for (Clustering<?> clustering : clusterings)
+            assertEquals(Int32Type.instance.compose(clustering.bufferAt(0)) == 2, clustering.bufferAt(2) != null);
+        beforeAndAfterFlush(() -> assertRowsIgnoringOrder(execute("SELECT k, c FROM %s WHERE l CONTAINS 1"),
+                                                          row(0, 0), row(1, 0), row(2, 0)));
+
+        // a partition with both kinds of entries
+        execute("UPDATE %s SET l = l + [1] WHERE k = 0");
+        execute("DELETE l[0] FROM %s WHERE k = 0");
+        beforeAndAfterFlush(() -> {
+            assertRowsIgnoringOrder(execute("SELECT k, c FROM %s WHERE l CONTAINS 1"), row(0, 0), row(1, 0), row(2, 0));
+            assertRowsNet(executeNetWithPaging("SELECT k, c FROM %s WHERE l CONTAINS 1", 1),
+                          row(1, 0), row(0, 0), row(2, 0));
+        });
+        execute("UPDATE %s SET l = [] WHERE k = 0");
+        beforeAndAfterFlush(() -> assertRowsIgnoringOrder(execute("SELECT k, c FROM %s WHERE l CONTAINS 1"),
+                                                          row(1, 0), row(2, 0)));
+    }
+
+    private void executeInMode(StorageCompatibilityMode mode, String query)
+    {
+        StorageCompatibilityMode current = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        try
+        {
+            execute(query);
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(current);
+        }
+    }
+
+    private static List<Clustering<?>> indexClusterings(ColumnFamilyStore indexCfs)
+    {
+        List<Clustering<?>> clusterings = new ArrayList<>();
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) Util.cmd(indexCfs).build();
+        try (ReadExecutionController controller = command.executionController();
+             PartitionIterator partitions = UnfilteredPartitionIterators.filter(Util.executeLocally(command, indexCfs, controller),
+                                                                                FBUtilities.nowInSeconds()))
+        {
+            while (partitions.hasNext())
+            {
+                try (RowIterator rows = partitions.next())
+                {
+                    rows.forEachRemaining(row -> clusterings.add(row.clustering()));
+                }
+            }
+        }
+        return clusterings;
     }
 
     @Test

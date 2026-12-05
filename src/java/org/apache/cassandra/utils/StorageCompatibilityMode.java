@@ -38,8 +38,9 @@ public enum StorageCompatibilityMode
     /**
      * After {@link #CASSANDRA_4}, use the messaging version of this release, but keep the sstable format, default
      * compaction, schema and features of Apache Cassandra 4.0 while Apache Cassandra 4.0 or {@link #CASSANDRA_4} nodes,
-     * or nodes of unknown version, remain in the cluster, then use the formats and features of this release. On a node that hasn't run in
-     * {@link #CASSANDRA_4} it acts as {@link #NONE}.
+     * or nodes of unknown version, remain in the cluster, then use the formats and features of this release. On a node
+     * that hasn't run in {@link #CASSANDRA_4} it acts as {@link #NONE}. Legacy indexes on the values of a static
+     * list or map always write their entries as in {@link #CASSANDRA_4}.
      */
     UPGRADING,
 
