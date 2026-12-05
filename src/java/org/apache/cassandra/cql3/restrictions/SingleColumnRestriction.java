@@ -1438,7 +1438,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                 throw invalidRequest("%s cannot be restricted by multiple ANN restrictions", columnDef.name);
 
             if (!otherRestriction.isBoundedAnn())
-                throw invalidRequest("%s cannot be restricted by both BOUNDED_ANN and %s", columnDef.name, otherRestriction.toString());
+                throw invalidRequest("%s cannot be restricted by both ANN and %s", columnDef.name, otherRestriction.toString());
 
             if (boundedAnnRestriction == null)
                 return new AnnRestriction(columnDef, value, (BoundedAnnRestriction) otherRestriction);
