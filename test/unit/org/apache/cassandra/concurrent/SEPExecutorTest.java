@@ -30,6 +30,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import com.google.common.util.concurrent.Uninterruptibles;
+
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -318,4 +320,84 @@ public class SEPExecutorTest
         }
     }
 
+    @Test
+    public void testTerminationAfterInlineTaskReturnsLastWorkPermit() throws InterruptedException, TimeoutException
+    {
+        // without a spinning worker the queued task stays unclaimed, so maybeExecuteImmediately runs on the calling thread
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool")
+        {
+            @Override
+            void maybeStartSpinningWorker()
+            {
+            }
+        };
+        CountDownLatch release = new CountDownLatch(1);
+        try
+        {
+            SEPExecutor executor = (SEPExecutor) sharedPool.newExecutor(2, "TEST", "InlineTermination");
+            CountDownLatch queuedTaskRan = new CountDownLatch(1);
+            CountDownLatch started = new CountDownLatch(1);
+            executor.execute(queuedTaskRan::countDown);
+            Thread caller = new Thread(() -> executor.maybeExecuteImmediately(() -> {
+                started.countDown();
+                Uninterruptibles.awaitUninterruptibly(release);
+            }));
+            caller.start();
+            assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+            executor.maybeSchedule();
+            assertThat(queuedTaskRan.await(10, TimeUnit.SECONDS)).isTrue();
+            Util.spinAssertEquals(1, executor::getActiveTaskCount, 10);
+
+            // the inline task holds the only work permit in use when shutdown() runs
+            executor.shutdown();
+            release.countDown();
+            caller.join(TimeUnit.SECONDS.toMillis(10));
+
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+        finally
+        {
+            release.countDown();
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testTerminationAfterWorkerReturnsLastWorkPermit() throws InterruptedException, TimeoutException
+    {
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool");
+        CountDownLatch held = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean hold = new AtomicBoolean(true);
+        SEPExecutor executor = new SEPExecutor(sharedPool, 1, i -> {}, "TEST", "WorkerTermination")
+        {
+            @Override
+            TakeTaskPermitResult takeTaskPermit(boolean checkForWorkPermitOvercommit)
+            {
+                // the worker calls this after its task, once it has checked shuttingDown and before it returns its work permit
+                if (hold.compareAndSet(true, false))
+                {
+                    held.countDown();
+                    Uninterruptibles.awaitUninterruptibly(release);
+                }
+                return super.takeTaskPermit(checkForWorkPermitOvercommit);
+            }
+        };
+        sharedPool.executors.add(executor);
+        try
+        {
+            executor.execute(() -> {});
+            assertThat(held.await(10, TimeUnit.SECONDS)).isTrue();
+
+            executor.shutdown();
+            release.countDown();
+
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+        finally
+        {
+            release.countDown();
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
 }
