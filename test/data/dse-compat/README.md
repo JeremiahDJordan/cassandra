@@ -126,6 +126,35 @@ then, for i in 1..20, `INSERT INTO ks.t (id, ck, v, n, u, l, m, s) VALUES (<i>, 
 
 `nodetool describecluster` showed the same schema version.
 
+## `killed/<version>/`
+
+What node 1 of a two-node DSE cluster left in its commit log and hints directories when it was killed (`kill -9`, no
+drain), for `dse-6.8.66` and `dse-6.9.26`: the `docker.io/datastax/dse-server` image of that release, two nodes on
+127.0.0.1 and 127.0.0.2 in one container, `GossipingPropertyFileSnitch` (`dc1`, `rack1`), one token each, hinted handoff
+on and 1 MB commit log segments, on 2026-12-05. The schema and the writes, through node 1 with `cqlsh`:
+
+```
+CREATE KEYSPACE clh WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2};
+CREATE TABLE clh.t (k int, c int, v text, l list<int>, PRIMARY KEY (k, c)) WITH ID = 5a1e0000-0000-4000-8000-000000000001
+    AND gc_grace_seconds = 2000000000;
+CREATE TABLE clh.u (k int PRIMARY KEY, v text) WITH ID = 5a1e0000-0000-4000-8000-000000000002
+    AND gc_grace_seconds = 2000000000;
+-- at ALL, then nodetool flush on both nodes
+INSERT INTO clh.t (k, c, v) VALUES (0, 0, 'both');
+-- node 2 killed; at ONE, for k in 1..5:
+INSERT INTO clh.t (k, c, v, l) VALUES (<k>, 1, 'v<k>', [<k>, <k>]); INSERT INTO clh.t (k, c, v) VALUES (<k>, 2, 'w<k>');
+DELETE FROM clh.t WHERE k = 2 AND c = 1; DELETE FROM clh.t WHERE k = 3;
+UPDATE clh.t USING TTL 340000000 SET v = 'ttl' WHERE k = 4 AND c = 1;
+INSERT INTO clh.u (k, v) VALUES (1, 'u1'); INSERT INTO clh.u (k, v) VALUES (2, 'u2');
+```
+
+then, 30 seconds later, node 1 was killed. `commitlog/` holds node 1's two segments of version 680: the one written
+since its start, with DSE's own writes and every write above, and an empty one. `hints/` holds node 1's hints file for
+node 2, `<host id of node 2>-<timestamp>-v1.hints` (descriptor version -1, no `.crc32` file, as DSE writes it only
+when it closes the file), with the 13 writes to `clh.t` and the 2 to `clh.u` above, and in 6.8.66 hints of DSE's
+`system_distributed.nodesync_status`. `clh.t` then held the 8 rows (0, 0), (1, 1), (1, 2), (2, 2), (4, 1), (4, 2),
+(5, 1) and (5, 2). The large `gc_grace_seconds` keeps the hints live, and the TTL keeps (4, 1) until 2037.
+
 ## `paxos/dse-6.8.65/system-paxos.tsv`
 
 Paxos state DSE 6.8.65 left in `system.paxos`: one row of each kind among the 118 rows tagged with
