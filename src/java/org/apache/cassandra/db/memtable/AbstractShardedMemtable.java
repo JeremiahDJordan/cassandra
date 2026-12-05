@@ -44,13 +44,11 @@ public abstract class AbstractShardedMemtable extends AbstractAllocatorMemtable
         MBeanWrapper.instance.registerMBean(SHARDED_MEMTABLE_CONFIG, SHARDED_MEMTABLE_CONFIG_OBJECT_NAME, MBeanWrapper.OnException.LOG);
     }
 
-    // default shard count, used when a specific number of shards is not specified in the options
-    private static volatile int defaultShardCount = MEMTABLE_SHARD_COUNT.getInt(autoShardCount());
+    // shard count used when a specific number of shards is not specified in the options, or null for a multiple of
+    // the available processors that depends on the memtable
+    private static volatile Integer configuredShardCount = MEMTABLE_SHARD_COUNT.isPresent() ? MEMTABLE_SHARD_COUNT.getInt() : null;
 
-    private static int autoShardCount()
-    {
-        return 4 * FBUtilities.getAvailableProcessors();
-    }
+    private static final int AUTO_SHARDS_PER_PROCESSOR = 4;
 
     /// Aborts the index transaction of an update that failed with `cause`, which the caller is about to rethrow. A
     /// failure of the abort is added to `cause` as suppressed, so that it does not replace it.
@@ -80,7 +78,7 @@ public abstract class AbstractShardedMemtable extends AbstractAllocatorMemtable
                             Integer shardCountOption)
     {
         super(commitLogLowerBound, metadataRef, owner);
-        int shardCount = shardCountOption != null ? shardCountOption : defaultShardCount;
+        int shardCount = shardCountOption != null ? shardCountOption : getDefaultShardCount();
         this.boundaries = owner.localRangeSplits(shardCount);
     }
 
@@ -91,13 +89,13 @@ public abstract class AbstractShardedMemtable extends AbstractAllocatorMemtable
         {
             if ("auto".equalsIgnoreCase(shardCount))
             {
-                defaultShardCount = autoShardCount();
+                configuredShardCount = null;
             }
             else
             {
                 try
                 {
-                    defaultShardCount = Integer.parseInt(shardCount);
+                    configuredShardCount = Integer.parseInt(shardCount);
                 }
                 catch (NumberFormatException ex)
                 {
@@ -105,18 +103,26 @@ public abstract class AbstractShardedMemtable extends AbstractAllocatorMemtable
                     return;
                 }
             }
-            logger.info("Requested setting shard count to {}; set to: {}", shardCount, defaultShardCount);
+            logger.info("Requested setting shard count to {}; set to: {}", shardCount, configuredShardCount != null ? configuredShardCount : "auto");
         }
 
         @Override
         public String getDefaultShardCount()
         {
-            return Integer.toString(defaultShardCount);
+            return Integer.toString(AbstractShardedMemtable.getDefaultShardCount());
         }
     }
 
     public static int getDefaultShardCount()
     {
-        return defaultShardCount;
+        return defaultShardCount(AUTO_SHARDS_PER_PROCESSOR);
+    }
+
+    /// The shard count used when a specific number of shards is not specified in the options, for a memtable that
+    /// otherwise uses the given number of shards per available processor.
+    static int defaultShardCount(int autoShardsPerProcessor)
+    {
+        Integer shardCount = configuredShardCount;
+        return shardCount != null ? shardCount : autoShardsPerProcessor * FBUtilities.getAvailableProcessors();
     }
 }
