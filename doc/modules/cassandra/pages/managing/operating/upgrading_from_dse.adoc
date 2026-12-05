@@ -45,8 +45,13 @@ performance service (`enabled: false` under `cluster_summary_stats_options` and 
 master and the summary statistics run under DSE leases, which upgraded nodes don't serve: the Spark master stops when a
 node with a replica of its lease upgrades.
 * NodeSync and the backup service, in the rolling restart described in <<dse-settings>>.
-* Transparent data encryption. After turning `system_info_encryption` off, restart and drain each DSE node, so that no
-commit log segment or hints file it encrypted is left.
+* Transparent data encryption. Turn `system_info_encryption` off with a restart of each DSE node, with DSE's
+`system_key_directory` left in place. Once every node runs with it off, run
+`nodetool upgradesstables -a system batches paxos` and `nodetool upgradesstables -a system_backups` on each node, and
+wait until no node's hints directory holds a hints file older than that restart, other than a `-Statistics.hints`
+file, so that no sstable, commit log segment or hints file it encrypted is left. After altering a table off an
+encrypting compressor, run `nodetool upgradesstables -a <keyspace> <table>` on each DSE node: its sstables stay
+encrypted until rewritten, and this release can't read them.
 * Legacy materialized views (`system_schema.views.version` 0 or null) with more than one regular base column in their
 primary key, and materialized views of either format that filter with LIKE or OR, which this release doesn't maintain:
 DSE evaluates OR in a view's filter as AND, this release as OR. Create them again once every node runs in `NONE` with
@@ -54,8 +59,14 @@ one schema version, without LIKE, which this release doesn't take in a view; a v
 rows that match either side. A node in a DSE mode, or in `UPGRADING` after one, doesn't start while one exists. Let the
 builds of the other views finish: such a node doesn't start while one of its views isn't built (`nodetool
 viewbuildstatus` shows every view built on every node). The other views keep working (<<materialized-views>>).
-* DateTieredCompactionStrategy, TieredCompactionStrategy and MemoryOnlyStrategy: ALTER the tables that use them to
-another compaction strategy.
+* Compaction strategies this release doesn't have: ALTER DateTieredCompactionStrategy tables to
+TimeWindowCompactionStrategy, and TieredCompactionStrategy, MemoryOnlyStrategy and NoopCompactionStrategy tables to
+another strategy. Also remove the compaction options it doesn't have: `split_during_flush` of
+TimeWindowCompactionStrategy, and `adaptive_starting_w`, `adaptive_min_w`, `adaptive_max_w` and `adaptive_gain` of
+UnifiedCompactionStrategy. After altering a TieredCompactionStrategy table, restart each DSE node and run
+`nodetool upgradesstables -a <keyspace> <table>` on it, which writes the table's sstables into its data directories,
+and check that the tier directories of `tiered_storage_options` hold none of them: this release doesn't read those
+directories, and a node starts in a DSE mode without the sstables left there.
 
 === Access restrictions and permissions
 
@@ -388,6 +399,9 @@ the mode's
 
 A node in a DSE mode, or in `UPGRADING` after one, doesn't start with a network or CIDR authorizer, a mutual TLS
 authenticator or `-Dcassandra.index.unknown_custom_class.ignore=true`.
+
+A node in a DSE mode doesn't start while a table has a compaction or compression this release doesn't have, and names
+the first.
 
 === storage_compatibility_mode values
 
