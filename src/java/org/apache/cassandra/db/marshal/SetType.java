@@ -196,7 +196,7 @@ public class SetType<T> extends CollectionType<Set<T>>
                     "Expected a list (representing a set), but got a %s: %s", parsed.getClass().getSimpleName(), parsed));
 
         List list = (List) parsed;
-        Set<Term> terms = new HashSet<>(list.size());
+        Set<Term> terms = new LinkedHashSet<>(list.size());
         for (Object element : list)
         {
             if (element == null)
