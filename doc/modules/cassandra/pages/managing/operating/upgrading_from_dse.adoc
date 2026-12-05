@@ -272,6 +272,10 @@ In the DSE modes and in `UPGRADING`, as on DSE, a compaction can drop a fragment
 once a TTL in it has passed, bringing back a deleted value or losing an update on that node until the view is repaired.
 From `NONE` on, it doesn't.
 
+In the DSE modes and in `UPGRADING`, as on DSE, a view row whose key column is set to an empty value over its deleted
+or expired value can read its other columns as null or as older values until they are written again; from `NONE` on, it
+doesn't, and replicas can differ on it until the repair in `NONE` (<<finishing>>).
+
 [#views-several-key-columns]
 === Views with several regular base columns in their key
 
