@@ -93,7 +93,15 @@ class ViewBuilder
         }
         else
         {
-            SystemDistributedKeyspace.startViewBuild(ksName, view.name, localHostId);
+            try
+            {
+                SystemDistributedKeyspace.startViewBuild(ksName, view.name, localHostId);
+            }
+            catch (Exception e)
+            {
+                logger.warn("Failed to update the distributed status of view({}.{}) to started, building it anyway",
+                            ksName, view.name, e);
+            }
 
             logger.debug("Starting build of view({}.{}). Flushing base table {}.{}",
                          ksName, view.name, ksName, baseCfs.name);
