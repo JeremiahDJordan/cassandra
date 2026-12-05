@@ -80,17 +80,11 @@ fi
 java_ver_output=`"${JAVA:-java}" -version 2>&1`
 jvmver=`echo "$java_ver_output" | grep '[openjdk|java] version' | awk -F'"' 'NR==1 {print $2}' | cut -d\- -f1`
 JVM_VERSION=${jvmver%_*}
-short=$(echo "${jvmver}" | cut -c1-2)
 
-JAVA_VERSION=22
-
+JAVA_VERSION=${JVM_VERSION%%.*}
 if [ "$JVM_VERSION" \< "11" ] ; then
     echo "Cassandra 4.0 requires either Java 11 or newer."
     exit 1;
-elif [ "$short" = "11" ] ; then
-     JAVA_VERSION=11
-elif [ "$JVM_VERSION" \< "22" ] ; then
-    echo "Cassandra requires Java 11 or Java 22(or newer)."
 fi
 
 jvm=`echo "$java_ver_output" | grep -A 1 '[openjdk|java] version' | awk 'NR==2 {print $1}'`
