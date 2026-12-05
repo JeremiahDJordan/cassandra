@@ -30,6 +30,7 @@ import com.google.common.base.Preconditions;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.ApplicationState;
@@ -238,6 +239,11 @@ public class CassandraOutgoingFile implements OutgoingStream
         if (!DatabaseDescriptor.streamEntireSSTables() ||
             ref.get().getSSTableMetadata().hasLegacyCounterShards ||
             ref.get().descriptor.version.hasOldBfFormat())
+            return false;
+
+        // a table whose strategy places its sstables itself gets them by partition, through that strategy's writer
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(ref.get().metadata().id);
+        if (cfs != null && cfs.getCompactionStrategyContainer().choosesSSTableLocations())
             return false;
 
         // an sstable of a version newer than the one written is streamed by partitions, so the receiver writes the

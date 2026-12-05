@@ -296,6 +296,12 @@ public class TieredCompactionStrategy extends LegacyAbstractCompactionStrategy
     }
 
     @Override
+    public boolean choosesSSTableLocations()
+    {
+        return true;
+    }
+
+    @Override
     public boolean supportsCursorCompaction()
     {
         return false;

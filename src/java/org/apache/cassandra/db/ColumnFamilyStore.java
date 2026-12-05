@@ -4244,7 +4244,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     @Override
     public boolean hasMisplacedSSTables()
     {
-        if (!getPartitioner().splitter().isPresent())
+        if (!getPartitioner().splitter().isPresent() || getCompactionStrategyContainer().choosesSSTableLocations())
             return false;
 
         final DiskBoundaries diskBoundaries = getDiskBoundaries();

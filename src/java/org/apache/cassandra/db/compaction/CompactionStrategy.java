@@ -221,6 +221,15 @@ public interface CompactionStrategy extends CompactionObserver
     boolean supportsEarlyOpen();
 
     /**
+     * Whether this strategy puts the table's sstables in locations of its own, rather than in the data directories by
+     * disk boundaries, so that the table only gets them through its writers: entire sstables aren't streamed to it.
+     */
+    default boolean choosesSSTableLocations()
+    {
+        return false;
+    }
+
+    /**
      * Return whether this strategy can be used with cursor compaction.
      * Currently we report true for all strategies.
      */
