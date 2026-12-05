@@ -38,7 +38,7 @@ out of the replicas the keyspaces have in its old DC.
 
 Remove or turn off:
 
-* DSE Search indexes, DSE Graph and Advanced Replication.
+* DSE Graph and Advanced Replication.
 * On DSE 6.8, SASI indexes: replace them with SAI indexes. An upgraded node keeps a SASI index but doesn't maintain it,
 and refuses a query that needs it, as DSE 6.9 does; a DSE 6.8 node also fails such a query when an upgraded node is a
 replica. After going back to DSE 6.8, DSE builds the SASI index of the sstables the node wrote: wait for that build
@@ -129,6 +129,14 @@ in `NONE`, ALTER the table to TimeWindowCompactionStrategy.
 
 An upgraded node compacts a table on MemoryOnlyStrategy as DSE does, with its `mos_min_threshold`, `mos_max_threshold`
 and `mos_max_active_compactions`, but doesn't lock its sstables in memory: reads go to disk, through the caches.
+
+=== Tables with DSE Search indexes
+
+An upgraded node keeps a table's DSE Search index but doesn't maintain it, and refuses a query that needs it, such as
+one with `solr_query`; with ALLOW FILTERING, such a query returns no rows. After going back to DSE, the node's index
+misses the writes it took while it ran this release:
+rebuild it on that node with `REBUILD SEARCH INDEX ON <keyspace>.<table> WITH OPTIONS { deleteAll : true }` before
+querying through it. Once every node runs in `NONE`, drop the index with `DROP INDEX`.
 
 === Clients
 
@@ -262,10 +270,10 @@ A table changed on a node of this release loses its NodeSync options, and DSE ta
 off on every DSE node while the nodes are mixed (<<dse-settings>>).
 
 Make schema changes on DSE nodes only while every node is up, of the kinds above, and without DSE's schema change
-forwarding (`-Ddse.schema_change_forwarding.enabled`). A change this release can't load, such as a DSE Search index,
-transparent data encryption or a DSE-only replication strategy, is refused by the nodes of this release and splits the
-schema versions until it is reverted. Java function bodies compile on DSE at Java 8's source level, and a trigger class
-must load on both releases.
+forwarding (`-Ddse.schema_change_forwarding.enabled`). A change this release can't load, such as transparent data
+encryption or a DSE-only replication strategy, is refused by the nodes of this release and splits the schema versions
+until it is reverted. Java function bodies compile on DSE at Java 8's source level, and a trigger class must load on
+both releases.
 
 [#materialized-views]
 == Materialized views

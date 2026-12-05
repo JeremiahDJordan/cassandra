@@ -207,7 +207,8 @@ public class DseSchemaCompatibilityTest extends CQLTester
         assertDseIncompatibilities(table().compaction(CompactionParams.create(MemoryOnlyStrategy.class, ImmutableMap.of("mos_min_threshold", "4"))));
         assertDseIncompatibilities(table().compaction(CompactionParams.twcs(ImmutableMap.of("split_during_flush", "true"))));
         assertDseIncompatibilities(table().indexes(Indexes.of(customIndex("sasi", ImmutableMap.of("class_name", NoopIndex.DSE_SASI_INDEX, "target", "v")),
-                                                              customIndex("config", ImmutableMap.of("class_name", NoopIndex.DSE_CONFIG_ONLY_INDEX)))));
+                                                              customIndex("config", ImmutableMap.of("class_name", NoopIndex.DSE_CONFIG_ONLY_INDEX)),
+                                                              customIndex("search", ImmutableMap.of("class_name", "com.datastax.bdp.search.solr.Cql3SolrSecondaryIndex", "target", "v")))));
         // options of this release that DSE doesn't have
         assertDseIncompatibilities(table().compaction(CompactionParams.create(DateTieredCompactionStrategy.class, ImmutableMap.of("log", "all"))),
                                    "table dse_settings.t: compaction option 'log' of DateTieredCompactionStrategy");

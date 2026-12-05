@@ -28,6 +28,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.statements.schema.CreateIndexStatement;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
@@ -65,8 +66,8 @@ public final class NoopIndex implements Index, INotificationConsumer
 
     private static final Logger logger = LoggerFactory.getLogger(NoopIndex.class);
 
-    // the indexes of DSE 6.8 and 6.9 that nodes upgraded from DSE load as this index: SASIIndex has the name of Apache
-    // Cassandra's SASI index
+    // the indexes of DSE 6.8 and 6.9 that nodes upgraded from DSE load as this index, with DSE Search's
+    // (CreateIndexStatement.DSE_INDEXES): SASIIndex has the name of Apache Cassandra's SASI index
     public static final String DSE_SASI_INDEX = "org.apache.cassandra.index.sasi.SASIIndex";
     public static final String DSE_CONFIG_ONLY_INDEX = "com.datastax.bdp.util.ConfigOnlyIndex";
 
@@ -89,7 +90,7 @@ public final class NoopIndex implements Index, INotificationConsumer
      */
     public static boolean isDseStandIn(String className)
     {
-        return DSE_SASI_INDEX.equals(className) || DSE_CONFIG_ONLY_INDEX.equals(className);
+        return DSE_SASI_INDEX.equals(className) || DSE_CONFIG_ONLY_INDEX.equals(className) || CreateIndexStatement.DSE_INDEXES.contains(className);
     }
 
     // a SASI index loads as this index for DSE only with dse_table_features_enabled, otherwise as an unknown index
@@ -106,6 +107,9 @@ public final class NoopIndex implements Index, INotificationConsumer
                                  "Use a Storage Attached Index (SAI) instead.", keyspace, config.name);
         if (DSE_CONFIG_ONLY_INDEX.equals(className))
             return String.format("Index %s.%s is DSE's ConfigOnlyIndex, which supports no query", keyspace, config.name);
+        if (CreateIndexStatement.DSE_INDEXES.contains(className))
+            return String.format("DSE Search index %s.%s isn't supported by this release, which doesn't maintain it and doesn't query with it",
+                                 keyspace, config.name);
         return String.format(UNSUPPORTED_MESSAGE, keyspace, config.name, className, column == null ? null : column.name);
     }
 
@@ -120,7 +124,7 @@ public final class NoopIndex implements Index, INotificationConsumer
     {
         registry.registerIndex(this);
         String className = config.getIndexClassName();
-        if (isDseSasiStandIn(className))
+        if (isDseSasiStandIn(className) || CreateIndexStatement.DSE_INDEXES.contains(className))
             logger.warn(getUnsupportedMessage());
         else if (!DSE_CONFIG_ONLY_INDEX.equals(className))
             logger.error(getUnsupportedMessage());
