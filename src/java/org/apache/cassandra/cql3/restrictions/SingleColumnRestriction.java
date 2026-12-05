@@ -542,6 +542,11 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public boolean needsFiltering(Index.Group indexGroup)
         {
+            if ((numberOfValues() > 0 && !isSupportedBy(indexGroup, Operator.CONTAINS))
+                || (numberOfKeys() > 0 && !isSupportedBy(indexGroup, Operator.CONTAINS_KEY))
+                || (numberOfEntries() > 0 && !isSupportedBy(indexGroup, Operator.EQ)))
+                return true;
+
             // multiple contains might require filtering on some indexes, since that is equivalent to a disjunction (or)
             boolean hasMultipleContains = (numberOfValues() + numberOfKeys() + numberOfEntries()) > 1;
 
@@ -552,6 +557,16 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             }
 
             return true;
+        }
+
+        private boolean isSupportedBy(Index.Group indexGroup, Operator operator)
+        {
+            for (Index index : indexGroup.getIndexes())
+            {
+                if (index.supportsExpression(columnDef, operator))
+                    return true;
+            }
+            return false;
         }
 
         public int numberOfValues()
