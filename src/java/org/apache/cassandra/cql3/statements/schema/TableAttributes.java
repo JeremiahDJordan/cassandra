@@ -117,7 +117,18 @@ public final class TableAttributes extends PropertyDefinitions
     {
         if (getId() != null)
             throw new ConfigurationException("Cannot alter table id.");
+        checkNoNewDseStrategy(previous.compaction);
         return build(previous.unbuild());
+    }
+
+    /**
+     * Throws if these attributes name a compaction strategy that only the tables DSE created with it use, unless
+     * {@code current}, the table's compaction or null for a new table, is that strategy.
+     */
+    void checkNoNewDseStrategy(CompactionParams current)
+    {
+        if (hasOption(Option.COMPACTION))
+            CompactionParams.checkNoNewDseStrategy(getMap(Option.COMPACTION).get(CompactionParams.Option.CLASS.toString()), current);
     }
 
     public TableId getId() throws ConfigurationException

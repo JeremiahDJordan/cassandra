@@ -59,12 +59,11 @@ one schema version, without LIKE, which this release doesn't take in a view; a v
 rows that match either side. A node in a DSE mode, or in `UPGRADING` after one, doesn't start while one exists. Let the
 builds of the other views finish: such a node doesn't start while one of its views isn't built (`nodetool
 viewbuildstatus` shows every view built on every node). The other views keep working (<<materialized-views>>).
-* Compaction strategies this release doesn't have: ALTER DateTieredCompactionStrategy tables to
-TimeWindowCompactionStrategy, and TieredCompactionStrategy, MemoryOnlyStrategy and NoopCompactionStrategy tables to
-another strategy. Also remove the compaction options it doesn't have: `split_during_flush` of
-TimeWindowCompactionStrategy, and `adaptive_starting_w`, `adaptive_min_w`, `adaptive_max_w` and `adaptive_gain` of
-UnifiedCompactionStrategy. After altering a TieredCompactionStrategy table, restart each DSE node and run
-`nodetool upgradesstables -a <keyspace> <table>` on it, which writes the table's sstables into its data directories,
+* Compaction strategies this release doesn't have: ALTER TieredCompactionStrategy, MemoryOnlyStrategy and
+NoopCompactionStrategy tables to another strategy. Also remove the compaction options it doesn't have:
+`split_during_flush` of TimeWindowCompactionStrategy, and `adaptive_starting_w`, `adaptive_min_w`, `adaptive_max_w` and
+`adaptive_gain` of UnifiedCompactionStrategy. After altering a TieredCompactionStrategy table, restart each DSE node and
+run `nodetool upgradesstables -a <keyspace> <table>` on it, which writes the table's sstables into its data directories,
 and check that the tier directories of `tiered_storage_options` hold none of them: this release doesn't read those
 directories, and a node starts in a DSE mode without the sstables left there.
 
@@ -109,6 +108,16 @@ queries that a DSE node coordinates time out when an upgraded node is a replica.
 off, as in DSE before 6.8.2: SAI range reads that a DSE node coordinates are slower, as it reads the token ranges one
 at a time. Keep it while DSE nodes remain. Remove it once every node has left DSE, or, once every node runs DSE again
 after going back, at the next restart of each node (on DSE 6.9, the restart that <<going-back-69>> describes).
+
+=== Tables on DateTieredCompactionStrategy
+
+Apache Cassandra removed DateTieredCompactionStrategy. An upgraded node compacts a table that uses it as
+TimeWindowCompactionStrategy with windows of `max_window_size_seconds`, rounded up to whole minutes, and keeps the
+table's options as DSE stored them. `base_time_seconds` and `max_sstable_age_days` have no effect. At its first start
+the node can compact the older windows that hold several sstables, so leave disk space for that. A node in a DSE mode
+doesn't start while such a table has a `max_window_size_seconds` of 0 or too large for a window, or a
+`timestamp_resolution` other than SECONDS, MILLISECONDS, MICROSECONDS or NANOSECONDS, and names it. Once every node runs
+in `NONE`, ALTER the table to TimeWindowCompactionStrategy.
 
 === Clients
 

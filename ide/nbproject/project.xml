@@ -23,6 +23,12 @@
                     <encoding>UTF-8</encoding>
                 </source-folder>
                 <source-folder>
+                    <label>src/dse/java</label>
+                    <type>java</type>
+                    <location>${project.dir}/src/dse/java</location>
+                    <encoding>UTF-8</encoding>
+                </source-folder>
+                <source-folder>
                     <label>src/anttasks</label>
                     <type>java</type>
                     <location>${project.dir}/test/anttasks</location>
@@ -204,6 +210,10 @@
                         <location>${project.dir}/src/java</location>
                     </source-folder>
                     <source-folder style="packages">
+                        <label>src/dse/java</label>
+                        <location>${project.dir}/src/dse/java</location>
+                    </source-folder>
+                    <source-folder style="packages">
                         <label>src/fqltool</label>
                         <location>${project.dir}/tools/fqltool/src</location>
                     </source-folder>
@@ -276,6 +286,7 @@
             <compilation-unit>
                 <package-root>${project.dir}/src/gen-java</package-root>
                 <package-root>${project.dir}/src/java</package-root>
+                <package-root>${project.dir}/src/dse/java</package-root>
                 <classpath mode="compile">${cassandra.classpath.jars}</classpath>
                 <built-to>${project.dir}/build/classes/main</built-to>
             </compilation-unit>

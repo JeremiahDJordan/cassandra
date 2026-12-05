@@ -142,8 +142,10 @@ public class DseModeStartChecksTest extends CQLTester
     {
         String table = createTable("CREATE TABLE %s (k int PRIMARY KEY)");
         // as DSE leaves them in the schema
-        assertLoadRefused(table, ImmutableMap.of("class", "org.apache.cassandra.db.compaction.DateTieredCompactionStrategy"), null,
-                          "Unable to find compaction strategy class 'org.apache.cassandra.db.compaction.DateTieredCompactionStrategy'");
+        assertLoadRefused(table, ImmutableMap.of("class", "org.apache.cassandra.db.compaction.NoopCompactionStrategy"), null,
+                          "Unable to find compaction strategy class 'org.apache.cassandra.db.compaction.NoopCompactionStrategy'");
+        assertLoadRefused(table, ImmutableMap.of("class", "org.apache.cassandra.db.compaction.DateTieredCompactionStrategy", "max_window_size_seconds", "0"), null,
+                          "max_window_size_seconds 0 can't be a TimeWindowCompactionStrategy window");
         assertLoadRefused(table, null, ImmutableMap.of("class", "org.apache.cassandra.io.compress.EncryptingLZ4Compressor", "chunk_length_in_kb", "64"),
                           "Could not create Compression for type org.apache.cassandra.io.compress.EncryptingLZ4Compressor");
         assertLoadRefused(table, ImmutableMap.of("class", "org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy", "split_during_flush", "true"), null,

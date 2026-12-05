@@ -51,6 +51,7 @@
     <property name="build.helpers.dir" value="${basedir}/.build"/>
     <property name="build.src" value="${basedir}/src"/>
     <property name="build.src.java" value="${basedir}/src/java"/>
+    <property name="build.src.dse" value="${basedir}/src/dse/java"/>
     <property name="build.src.antlr" value="${basedir}/src/antlr"/>
     <property name="build.src.resources" value="${basedir}/src/resources"/>
     <property name="build.src.gen-java" value="${basedir}/src/gen-java"/>
@@ -160,8 +161,9 @@
          Reports only cover ${build.classes.main}, so instrumenting dependencies such as jvector only slows
          tests down: it made the SAI vector tests run several times slower under jacoco-run.
          PreparedStatementHelper is the one class in src/java outside org.apache.cassandra; it is named exactly
-         because com.datastax.driver.core.* would also match the whole Java driver. -->
-    <property name="jacoco.agent.includes" value="org.apache.cassandra.*:com.datastax.driver.core.PreparedStatementHelper" />
+         because com.datastax.driver.core.* would also match the whole Java driver. src/dse/java adds the classes
+         named after DSE's, in com.datastax.bdp. -->
+    <property name="jacoco.agent.includes" value="org.apache.cassandra.*:com.datastax.driver.core.PreparedStatementHelper:com.datastax.bdp.*" />
 
     <condition property="isMac" value="true">
         <os family="mac"/>
@@ -695,6 +697,7 @@
                debug="true" debuglevel="${debuglevel}" encoding="utf-8"
                destdir="${build.classes.main}" includeantruntime="false" source="${ant.java.version}" target="${ant.java.version}">
             <src path="${build.src.java}"/>
+            <src path="${build.src.dse}"/>
             <src path="${build.src.gen-java}"/>
             <compilerarg value="-XDignore.symbol.file"/>
             <compilerarg line="${jdk11plus-javac-exports}"/>
@@ -1025,6 +1028,10 @@
       <jar jarfile="${build.dir}/${final.name}-sources.jar">
         <fileset dir="${build.src.java}" defaultexcludes="yes">
           <include name="org/apache/**/*.java"/>
+        </fileset>
+        <fileset dir="${build.src.dse}" defaultexcludes="yes">
+          <include name="org/apache/**/*.java"/>
+          <include name="com/datastax/bdp/**/*.java"/>
         </fileset>
         <fileset dir="${build.src.gen-java}" defaultexcludes="yes">
           <include name="org/apache/**/*.java"/>
@@ -2080,6 +2087,7 @@
         <sourcefiles encoding="UTF-8">
           <dirset dir="${build.src}">
             <include name="java"/>
+            <include name="dse/java"/>
             <include name="gen-java"/>
           </dirset>
         </sourcefiles>
@@ -2101,6 +2109,10 @@
       <filesets>
         <fileset dir="${build.src.java}" defaultexcludes="yes">
           <include name="org/apache/**/*.java"/>
+        </fileset>
+        <fileset dir="${build.src.dse}" defaultexcludes="yes">
+          <include name="org/apache/**/*.java"/>
+          <include name="com/datastax/bdp/**/*.java"/>
         </fileset>
       </filesets>
     </create-javadoc>
@@ -2482,6 +2494,7 @@
     <echo file=".classpath"><![CDATA[<?xml version="1.0" encoding="UTF-8"?>
 <classpath>
   <classpathentry kind="src" path="src/java"/>
+  <classpathentry kind="src" path="src/dse/java"/>
   <classpathentry kind="src" path="src/resources"/>
   <classpathentry kind="src" path="src/gen-java"/>
   <classpathentry kind="src" path="conf" including="hotspot_compiler"/>

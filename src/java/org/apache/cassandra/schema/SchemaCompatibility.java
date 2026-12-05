@@ -232,10 +232,25 @@ public final class SchemaCompatibility
                                                                                          .add("org.apache.cassandra.locator.EverywhereStrategy")
                                                                                          .build();
 
-    // the options of DSE's strategies are Apache's; DSE loads UnifiedCompactionStrategy only with -Ddse.ucs.enabled=true
-    // (DSE 6.8.66 and 6.9.26 CompactionParams#classFromName)
+    // cassandra-3.11 DateTieredCompactionStrategyOptions, which DSE 6.8.66 and 6.9.26 have
+    private static final Set<String> DATE_TIERED_OPTIONS = ImmutableSet.of("timestamp_resolution",
+                                                                           "base_time_seconds",
+                                                                           "max_sstable_age_days",
+                                                                           "max_window_size_seconds",
+                                                                           "expired_sstable_check_frequency_seconds");
+
+    // the options of DSE's strategies are Apache's, and those of DSE's DateTieredCompactionStrategy; DSE loads
+    // UnifiedCompactionStrategy only with -Ddse.ucs.enabled=true (DSE 6.8.66 and 6.9.26 CompactionParams#classFromName
+    // and the strategies' validateOptions)
     private static final Map<String, Set<String>> DSE_COMPACTION_STRATEGY_OPTIONS =
-        ImmutableMap.copyOf(Maps.filterKeys(COMPACTION_STRATEGY_OPTIONS, strategy -> !strategy.equals(UNIFIED_COMPACTION_STRATEGY)));
+        ImmutableMap.<String, Set<String>>builder()
+                    .putAll(Maps.filterKeys(COMPACTION_STRATEGY_OPTIONS, strategy -> !strategy.equals(UNIFIED_COMPACTION_STRATEGY)))
+                    .put("org.apache.cassandra.db.compaction.DateTieredCompactionStrategy",
+                         ImmutableSet.<String>builder().addAll(DATE_TIERED_OPTIONS)
+                                                       .addAll(THRESHOLD_OPTIONS)
+                                                       .addAll(SIZE_TIERED_OPTIONS)
+                                                       .build())
+                    .build();
 
     // io/compress (DSE 6.8.66 and 6.9.26), apart from DSE's encrypting compressors
     private static final Map<String, Set<String>> DSE_COMPRESSOR_OPTIONS =
