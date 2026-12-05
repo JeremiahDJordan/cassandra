@@ -1476,4 +1476,17 @@ public class JsonTest extends CQLTester
         assertEquals(json, res.one().getString("[json]"));
 
     }
+
+    @Test
+    public void testInsertJsonWithEqualKeysAndElements() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, m frozen<map<decimal, text>>, s frozen<set<decimal>>)");
+
+        // Equal map keys keep the first form and the last value; equal set elements keep the first form.
+        for (int k = 0; k < 20; k++)
+        {
+            execute("INSERT INTO %s JSON '{\"k\": " + k + ", \"m\": {\"1.1\": \"x\", \"1.10\": \"y\"}, \"s\": [\"1.1\", \"1.10\"]}'");
+            assertRows(execute("SELECT m, s FROM %s WHERE k = ?", k), row(map(new BigDecimal("1.1"), "y"), set(new BigDecimal("1.1"))));
+        }
+    }
 }
