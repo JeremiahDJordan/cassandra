@@ -60,6 +60,8 @@ import org.apache.cassandra.index.sasi.conf.ColumnIndex;
 import org.apache.cassandra.index.sasi.conf.IndexMode;
 import org.apache.cassandra.index.sasi.disk.OnDiskIndexBuilder.Mode;
 import org.apache.cassandra.index.sasi.disk.PerSSTableIndexWriter;
+import org.apache.cassandra.index.sasi.plan.Expression;
+import org.apache.cassandra.index.sasi.plan.QueryController;
 import org.apache.cassandra.index.sasi.plan.SASIIndexSearcher;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -256,7 +258,13 @@ public class SASIIndex implements Index, INotificationConsumer
 
     public RowFilter getPostIndexQueryFilter(RowFilter filter)
     {
-        return filter.withoutExpressions();
+        RowFilter postIndexFilter = filter;
+        for (RowFilter.Expression expression : filter)
+        {
+            if (Expression.isAppliedBySASI(expression, QueryController.getIndex(baseCfs, expression)) && postIndexFilter.getExpressions().contains(expression))
+                postIndexFilter = postIndexFilter.without(expression);
+        }
+        return postIndexFilter;
     }
 
     public long getEstimatedResultRows()

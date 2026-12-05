@@ -94,6 +94,12 @@ public class QueryController
     @Nullable
     public ColumnIndex getIndex(RowFilter.Expression expression)
     {
+        return getIndex(cfs, expression);
+    }
+
+    @Nullable
+    public static ColumnIndex getIndex(ColumnFamilyStore cfs, RowFilter.Expression expression)
+    {
         return cfs.indexManager.getBestIndexFor(expression, SASIIndex.class).map(SASIIndex::getIndex).orElse(null);
     }
 

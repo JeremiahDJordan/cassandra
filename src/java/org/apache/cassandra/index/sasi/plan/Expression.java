@@ -22,8 +22,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
+import javax.annotation.Nullable;
+
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.index.sasi.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sasi.conf.ColumnIndex;
 import org.apache.cassandra.index.sasi.disk.OnDiskIndex;
@@ -47,17 +50,17 @@ public class Expression
 
     public enum Op
     {
-        EQ, MATCH, PREFIX, SUFFIX, CONTAINS, NOT_EQ, RANGE, IN;
+        EQ, MATCH, PREFIX, SUFFIX, CONTAINS, NOT_EQ, RANGE;
 
+        /**
+         * @return the SASI operator for {@code operator}, or null if SASI doesn't evaluate it
+         */
         public static Op valueOf(Operator operator)
         {
             switch (operator)
             {
                 case EQ:
                     return EQ;
-
-                case IN:
-                    return IN;
 
                 case NEQ:
                     return NOT_EQ;
@@ -81,9 +84,23 @@ public class Expression
                     return MATCH;
 
                 default:
-                    throw new IllegalArgumentException("unknown operator: " + operator);
+                    return null;
             }
         }
+    }
+
+    /**
+     * @param index the SASI index that serves {@code expression}, if any
+     * @return whether SASI applies {@code expression} itself; the post-index filter applies the others
+     */
+    public static boolean isAppliedBySASI(RowFilter.Expression expression, @Nullable ColumnIndex index)
+    {
+        Op op = Op.valueOf(expression.operator());
+        return expression instanceof RowFilter.SimpleExpression
+               && op != null
+               && !expression.column().isPartitionKey()
+               // SASI matches literal values only as strings, see validateStringValue
+               && !(op == Op.RANGE && index == null && ColumnIndex.isLiteral(expression.column().cellValueType().unwrap()));
     }
 
     private final QueryController controller;

@@ -20,6 +20,7 @@ package org.apache.cassandra.index.sasi.plan;
 import java.util.*;
 
 import org.apache.cassandra.db.*;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.*;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -61,7 +62,11 @@ public class SASIIndexSearcher implements Index.Searcher
         try
         {
             Operation.Builder and = new Operation.Builder(OperationType.AND, controller);
-            controller.getExpressions().forEach(and::add);
+            for (RowFilter.Expression expression : controller.getExpressions())
+            {
+                if (Expression.isAppliedBySASI(expression, controller.getIndex(expression)))
+                    and.add(expression);
+            }
             return and.complete();
         }
         catch (Exception | Error e)
