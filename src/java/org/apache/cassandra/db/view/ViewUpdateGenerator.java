@@ -62,6 +62,10 @@ public class ViewUpdateGenerator
     private final Map<ColumnMetadata, List<RowFilter.Expression>> filteredExpressions;
 
     private final Map<DecoratedKey, PartitionUpdate.Builder> updates = new HashMap<>();
+    // the updates that go to every replica of the view, as DSE sends them: the deletions of old entries, and the other
+    // updates too when updatesToAllReplicas; null when none do
+    private final Map<DecoratedKey, PartitionUpdate.Builder> allReplicaUpdates;
+    private final boolean updatesToAllReplicas;
 
     // Reused internally to build a new entry
     private final ByteBuffer[] currentViewEntryPartitionKey;
@@ -89,9 +93,13 @@ public class ViewUpdateGenerator
      * we'll handle updates for.
      * @param nowInSec the current time in seconds. Used to decide if data are live or not
      * and as base reference for new deletions.
+     * @param oldEntryDeletionsToAllReplicas whether the deletions of old entries go to every replica of the view (see
+     * {@link #generateAllReplicaUpdates()}).
+     * @param updatesToAllReplicas whether the other updates do too, which needs oldEntryDeletionsToAllReplicas.
      */
-    public ViewUpdateGenerator(View view, DecoratedKey basePartitionKey, long nowInSec)
+    public ViewUpdateGenerator(View view, DecoratedKey basePartitionKey, long nowInSec, boolean oldEntryDeletionsToAllReplicas, boolean updatesToAllReplicas)
     {
+        assert oldEntryDeletionsToAllReplicas || !updatesToAllReplicas;
         this.view = view;
         this.nowInSec = nowInSec;
 
@@ -104,6 +112,8 @@ public class ViewUpdateGenerator
         this.dseFormat = view.getDefinition().isDseFormat();
         this.physicalColumns = dseFormat ? new HashMap<>() : null;
         this.filteredExpressions = dseFormat ? new HashMap<>() : null;
+        this.allReplicaUpdates = oldEntryDeletionsToAllReplicas ? new HashMap<>() : null;
+        this.updatesToAllReplicas = updatesToAllReplicas;
 
         this.currentViewEntryPartitionKey = new ByteBuffer[viewMetadata.partitionKeyColumns().size()];
         // the hidden columns sort before the others, unlike the base columns they come from
@@ -159,11 +169,23 @@ public class ViewUpdateGenerator
     }
 
     /**
+     * Returns the updates that go to every replica of the view, which aren't in {@link #generateViewUpdates()}.
+     */
+    public Collection<PartitionUpdate> generateAllReplicaUpdates()
+    {
+        if (allReplicaUpdates == null)
+            return Collections.emptyList();
+        return allReplicaUpdates.values().stream().map(PartitionUpdate.Builder::build).collect(Collectors.toList());
+    }
+
+    /**
      * Clears the current state so that the generator may be reused.
      */
     public void clear()
     {
         updates.clear();
+        if (allReplicaUpdates != null)
+            allReplicaUpdates.clear();
     }
 
     /**
@@ -508,7 +530,7 @@ public class ViewUpdateGenerator
             currentViewEntryBuilder.addPrimaryKeyLivenessInfo(mergedBaseRow.primaryKeyLivenessInfo());
             currentViewEntryBuilder.addRowDeletion(mergedBaseRow.deletion());
             addDifferentCells(existingBaseRow, mergedBaseRow);
-            submitUpdate();
+            submitUpdate(allReplicaUpdates != null ? allReplicaUpdates : updates);
             return;
         }
 
@@ -537,7 +559,7 @@ public class ViewUpdateGenerator
         currentViewEntryBuilder.addRowDeletion(mergedBaseRow.deletion());
 
         addDifferentCells(existingBaseRow, mergedBaseRow);
-        submitUpdate();
+        submitUpdate(allReplicaUpdates != null ? allReplicaUpdates : updates);
     }
 
     /**
@@ -681,6 +703,11 @@ public class ViewUpdateGenerator
      * updates.
      */
     private void submitUpdate()
+    {
+        submitUpdate(updatesToAllReplicas ? allReplicaUpdates : updates);
+    }
+
+    private void submitUpdate(Map<DecoratedKey, PartitionUpdate.Builder> updates)
     {
         Row row = currentViewEntryBuilder.build();
         // I'm not sure we can reach there is there is nothing is updated, but adding an empty row breaks things
