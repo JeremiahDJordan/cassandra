@@ -346,6 +346,14 @@ public class AllowFilteringTest extends SAITester
         test("SELECT * FROM %s WHERE m_k contains key 1 and not_indexed contains 2", true);
         test("SELECT * FROM %s WHERE m_v contains 1 and not_indexed contains 2", true);
         test("SELECT * FROM %s WHERE m_en[1] = 1 and not_indexed contains 2", true);
+
+        // different kinds of contains on the same column, only some of them indexed
+        test("SELECT * FROM %s WHERE m_en[1] = 1 and m_en contains 2", true);
+        test("SELECT * FROM %s WHERE m_k contains key 1 and m_k contains 2", true);
+        test("SELECT * FROM %s WHERE m_v contains 1 and m_v contains key 2", true);
+        test("SELECT * FROM %s WHERE m_k contains key 1 and m_k not contains 2", true);
+        test("SELECT * FROM %s WHERE m_v contains 1 and m_v not contains key 2", true);
+        test("SELECT * FROM %s WHERE m_v contains 1 and m_v[1] != 2", true);
     }
 
     private void test(String query, boolean requiresAllowFiltering)
