@@ -250,8 +250,9 @@ public interface Row extends Unfiltered, Iterable<ColumnData>, IMeasurableMemory
      * @param enforceStrictLiveness whether the row should be purged if there is no PK liveness info,
      *                              normally retrieved from {@link TableMetadata#enforceStrictLiveness()}
      *
-     *        When enforceStrictLiveness is set, rows with empty PK liveness info
-     *        and no row deletion are purged.
+     *        When enforceStrictLiveness is set, {@link DeletionPurger#PURGE_ALL} purges rows with empty PK
+     *        liveness info, and other purgers purge the live data of rows whose PK liveness info they
+     *        purged when no row deletion remains.
      *
      *        Currently this is only used by views with normal base column as PK column
      *        so updates to other base columns do not make the row live when the PK column
