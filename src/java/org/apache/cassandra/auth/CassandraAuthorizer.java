@@ -364,8 +364,9 @@ public class CassandraAuthorizer implements IAuthorizer
         {
             modifyRolePermissions(names, resource, revokee, "-");
             // also when only DSE names held alone were revoked and nothing is left
+            // the entry finds the role's other permissions on the resource when the resource is dropped
             if ((!existingPermissions.isEmpty() || (!unhonouredDseNames.isEmpty() && names.containsAll(storedNames)))
-                && maintainsResourceIndex())
+                && maintainsResourceIndex() && !hasPermissions(revokee, resource))
                 removeLookupEntry(resource, revokee);
         }
 
@@ -544,6 +545,18 @@ public class CassandraAuthorizer implements IAuthorizer
         for (Permission permission : permissions)
             names.add(permission.name());
         return names;
+    }
+
+    // Whether the role has any permission on the resource
+    private boolean hasPermissions(RoleResource role, IResource resource)
+    {
+        UntypedResultSet rs = process(String.format("SELECT permissions FROM %s.%s WHERE role = '%s' AND resource = '%s'",
+                                                    SchemaConstants.AUTH_KEYSPACE_NAME,
+                                                    AuthKeyspace.ROLE_PERMISSIONS,
+                                                    escape(role.getRoleName()),
+                                                    escape(resource.getName())),
+                                      authReadConsistencyLevel());
+        return !rs.isEmpty() && rs.one().has(PERMISSIONS);
     }
 
     private void executeLoggedBatch(List<CQLStatement> statements)

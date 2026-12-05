@@ -607,8 +607,10 @@ public class CassandraAuthorizerDseRowsTest extends CQLTester
         assertThat(queries.get(0)).isEqualTo(read);
         assertThat(queries.get(1)).isIn(format("UPDATE system_auth.role_permissions SET permissions = permissions - {'SELECT','MODIFY'} WHERE role = '%s' AND resource = '%s'", role, resource),
                                         format("UPDATE system_auth.role_permissions SET permissions = permissions - {'MODIFY','SELECT'} WHERE role = '%s' AND resource = '%s'", role, resource));
+        // the permissions left decide whether the index entry is deleted
         assertThat(queries.subList(2, queries.size()))
-        .containsExactly(format("DELETE FROM system_auth.resource_role_permissons_index WHERE resource = '%s' and role = '%s'", resource, role));
+        .containsExactly(read,
+                         format("DELETE FROM system_auth.resource_role_permissons_index WHERE resource = '%s' and role = '%s'", resource, role));
     }
 
     /** Rows without DSE's names are written and read as upstream does without the mode, with no INFO or WARN logged. */
