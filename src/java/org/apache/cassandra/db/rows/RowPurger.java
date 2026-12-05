@@ -18,6 +18,10 @@ package org.apache.cassandra.db.rows;
 
 import com.google.common.collect.Iterables;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.DeletionPurger;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+
 /**
  * The rule that decides whether a row of a table has live data, and whether a purge drops a row.
  */
@@ -35,5 +39,121 @@ public interface RowPurger
      */
     RowPurger PURGE_ROWS_WITH_EMPTY_PRIMARY_KEY = (row, nowInSec) -> row.primaryKeyLivenessInfo().isLive(nowInSec);
 
+    /**
+     * The rule of a view in DSE's format with {@code requiredColumns} columns required for the liveness of its rows, as
+     * DSE runs it: a row has live data when it has a live cell of each of them, whatever its primary key liveness and
+     * deletion; a purge that changes a row drops it, its deletions included, when fewer than {@code requiredColumns} of
+     * them have data left in it.
+     * <p>
+     * In storage_compatibility_mode NONE, a purge that removed one of them drops the row only when it left the row no
+     * deletion, and otherwise keeps the row as it was; a purge that removed none of them keeps what it left. A row a
+     * read repair wrote without its required cells keeps its tombstones as in any table, and its live cells.
+     * {@link DeletionPurger#PURGE_ALL}, which reads use on complete rows, drops every row without live data, so that
+     * such a row, once the rest of its row is gone, isn't read as live.
+     */
+    static RowPurger requiredColumns(int requiredColumns)
+    {
+        return new PurgeRowsWithoutRequiredColumns(requiredColumns);
+    }
+
     boolean hasLiveData(Row row, long nowInSec);
+
+    /**
+     * Whether a purge by {@code purger}, at {@code nowInSec}, drops a row whatever its deletions.
+     */
+    default boolean shouldPurgeRow(DeletionPurger purger, Row row, long nowInSec)
+    {
+        return false;
+    }
+
+    /**
+     * What a purge that changed {@code row} into {@code purged} returns: null to drop it, or the row it keeps.
+     */
+    default Row purgeChangedRow(Row row, Row purged)
+    {
+        return purged;
+    }
+
+    /**
+     * Whether a purge that changes nothing in a row, and that {@link #shouldPurgeRow} doesn't drop it for, returns it
+     * as it is.
+     */
+    default boolean purgesOnlyChangedRows()
+    {
+        return false;
+    }
+
+    final class PurgeRowsWithoutRequiredColumns implements RowPurger
+    {
+        private final int requiredColumns;
+
+        private PurgeRowsWithoutRequiredColumns(int requiredColumns)
+        {
+            assert requiredColumns > 0;
+            this.requiredColumns = requiredColumns;
+        }
+
+        private static boolean keepsDeletions()
+        {
+            return DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.NONE;
+        }
+
+        @Override
+        public boolean hasLiveData(Row row, long nowInSec)
+        {
+            int live = 0;
+            for (Cell<?> cell : row.cells())
+            {
+                if (cell.column().isRequiredForLiveness())
+                {
+                    if (!cell.isLive(nowInSec))
+                        return false;
+                    live++;
+                }
+            }
+            return live == requiredColumns;
+        }
+
+        @Override
+        public boolean shouldPurgeRow(DeletionPurger purger, Row row, long nowInSec)
+        {
+            return purger == DeletionPurger.PURGE_ALL && keepsDeletions() && !hasLiveData(row, nowInSec);
+        }
+
+        @Override
+        public Row purgeChangedRow(Row row, Row purged)
+        {
+            int required = requiredColumnData(purged);
+            if (required >= requiredColumns)
+                return purged;
+            if (!keepsDeletions())
+                return null;
+            if (required == requiredColumnData(row))
+                return purged;
+            // the required tombstones this purge removed stay as long as the other deletions the row is kept for
+            return hasDeletions(purged) ? row : null;
+        }
+
+        private static boolean hasDeletions(Row row)
+        {
+            return !row.deletion().isLive() || row.hasComplexDeletion() || Iterables.any(row.cells(), Cell::isTombstone);
+        }
+
+        private static int requiredColumnData(Row row)
+        {
+            int required = 0;
+            for (ColumnData data : row)
+            {
+                if (data.column().isRequiredForLiveness())
+                    required++;
+            }
+            return required;
+        }
+
+        @Override
+        public boolean purgesOnlyChangedRows()
+        {
+            return true;
+        }
+    }
 }
