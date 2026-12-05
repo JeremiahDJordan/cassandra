@@ -425,7 +425,7 @@ public class StatementRestrictions
                 {
                     Restriction restriction = relation.toRestriction(table, boundNames, indexHints);
 
-                    if (relation.isLIKE() && (!type.allowUseOfSecondaryIndices() || !restriction.hasSupportingIndex(indexRegistry, indexHints)))
+                    if (relation.isLIKE() && (!type.allowUseOfSecondaryIndices() || indexRegistry == null || !restriction.hasSupportingIndex(indexRegistry, indexHints)))
                     {
                         if (getColumnsWithUnsupportedIndexRestrictions(table, indexHints, ImmutableList.of(restriction)).isEmpty())
                         {
@@ -442,7 +442,7 @@ public class StatementRestrictions
                         {
                             throw invalidRequest("Invalid query. %s does not support use of secondary indices, but %s restriction requires a secondary index.", type.name(), relation.toString());
                         }
-                        if (!restriction.hasSupportingIndex(indexRegistry, indexHints))
+                        if (indexRegistry == null || !restriction.hasSupportingIndex(indexRegistry, indexHints))
                         {
                             if (getColumnsWithUnsupportedIndexRestrictions(table, indexHints, ImmutableList.of(restriction)).isEmpty())
                             {
@@ -656,7 +656,7 @@ public class StatementRestrictions
                     if (vectorColumn.isPresent())
                     {
                         var vc = vectorColumn.get();
-                        var hasIndex = indexRegistry.listNotExcludedIndexes(indexHints).stream().anyMatch(i -> i.dependsOn(vc));
+                        var hasIndex = indexRegistry != null && indexRegistry.listNotExcludedIndexes(indexHints).stream().anyMatch(i -> i.dependsOn(vc));
                         var isBoundedANN = nonPrimaryKeyRestrictions.restrictions().stream().anyMatch(SingleRestriction::isBoundedAnn);
                         if (hasIndex)
                             if (isBoundedANN)
