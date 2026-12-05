@@ -25,8 +25,11 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Stream;
+
+import com.google.common.collect.ImmutableMap;
 
 import org.apache.cassandra.auth.AuthKeyspace;
 import org.apache.cassandra.cql3.ColumnIdentifier;
@@ -38,6 +41,7 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.utils.Hex;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -200,6 +204,26 @@ public final class DseFixtures
             return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.tables.withSwapped(dse)));
         });
     }
+
+    /**
+     * The releases of {@link #copyKilledNodeFiles} and the mode of each: node 1 of a two-node DSE cluster killed holding
+     * writes it had not flushed and hints for node 2, which was down (README, {@code killed/}).
+     */
+    public static final Map<String, StorageCompatibilityMode> KILLED_NODE_RELEASES =
+        ImmutableMap.of("dse-6.8.66", StorageCompatibilityMode.DSE_6_8, "dse-6.9.26", StorageCompatibilityMode.DSE_6_9);
+
+    /** Copies the {@code commitlog} or {@code hints} files node 1 of a release of {@link #KILLED_NODE_RELEASES} left. */
+    public static void copyKilledNodeFiles(String release, String files, Path directory) throws IOException
+    {
+        try (Stream<Path> s = Files.list(existing(ROOT.resolve("killed").resolve(release).resolve(files))))
+        {
+            for (Path file : (Iterable<Path>) s::iterator)
+                Files.copy(file, directory.resolve(file.getFileName()));
+        }
+    }
+
+    /** The id of {@code clh.t} in the files of {@link #copyKilledNodeFiles}. */
+    public static final UUID KILLED_NODE_TABLE_ID = UUID.fromString("5a1e0000-0000-4000-8000-000000000001");
 
     /** {@code system_auth.role_permissions}, in {@link #schemaDataDirectory()}. */
     public static final UUID ROLE_PERMISSIONS_TABLE_ID = UUID.fromString("3afbe79f-2194-31a7-add7-f5ab90d8ec9c");
