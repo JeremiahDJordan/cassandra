@@ -970,23 +970,36 @@ public class TrieBackedRow extends AbstractRow
     @Override
     public Row purge(DeletionPurger purger, long nowInSec, boolean enforceStrictLiveness)
     {
+        // when enforceStrictLiveness is set, a row is considered dead when it's PK liveness info is not present;
+        // PURGE_ALL is only used on complete rows, so it drops such a row
+        if (enforceStrictLiveness && purger == DeletionPurger.PURGE_ALL && primaryKeyLivenessInfo().isEmpty())
+            return null;
+
         // TODO: evaluate need/performance effect
         if (!hasDeletion(nowInSec))
             return this;
 
-        if (enforceStrictLiveness)
+        // other purges can see a part of a row whose liveness info is in another sstable, so they only drop the live
+        // data of a row whose own liveness info they purged, and keep its remaining deletions
+        boolean purgedLiveness = false;
+        LivenessInfo primaryLiveness = primaryKeyLivenessInfo();
+        if (enforceStrictLiveness && !primaryLiveness.isEmpty() && purger.shouldPurge(primaryLiveness, nowInSec))
         {
-            // when enforceStrictLiveness is set, a row is considered dead when it's PK liveness info is not present
-            LivenessInfo primaryLiveness = primaryKeyLivenessInfo();
-            primaryLiveness = purger.shouldPurge(primaryLiveness, nowInSec) ? LivenessInfo.EMPTY : primaryLiveness;
             DeletionTime rowDeletion = TrieTombstoneMarker.applicableDeletionAtRoot(data);
-            rowDeletion = rowDeletion != null && !purger.shouldPurge(rowDeletion) ? rowDeletion : null;
-            if (primaryLiveness.isEmpty() && rowDeletion == null)
-                return null;
+            purgedLiveness = rowDeletion == null || purger.shouldPurge(rowDeletion);
         }
 
+        Function<CellData<?, ?>, CellData<?, ?>> cellPurger;
+        if (purgedLiveness)
+            cellPurger = cell -> {
+                CellData<?, ?> purged = cell.purge(purger, nowInSec);
+                return purged != null && purged.isTombstone() ? purged : null;
+            };
+        else
+            cellPurger = cell -> cell.purge(purger, nowInSec);
+
         return transformAndFilter(primaryKeyLivenessInfo -> purger.shouldPurge(primaryKeyLivenessInfo, nowInSec) ? LivenessInfo.EMPTY : primaryKeyLivenessInfo,
-                                  cell -> cell.purge(purger, nowInSec),
+                                  cellPurger,
                                   deletion -> purger.shouldPurge(deletion) ? null : deletion);
     }
 
