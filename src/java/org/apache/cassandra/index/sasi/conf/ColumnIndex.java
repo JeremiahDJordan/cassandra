@@ -213,8 +213,12 @@ public class ColumnIndex
 
     public boolean isLiteral()
     {
-        AbstractType<?> validator = getValidator();
-        return isIndexed() ? mode.isLiteral : (validator instanceof UTF8Type || validator instanceof AsciiType);
+        return isIndexed() ? mode.isLiteral : isLiteral(getValidator());
+    }
+
+    public static boolean isLiteral(AbstractType<?> type)
+    {
+        return type instanceof UTF8Type || type instanceof AsciiType;
     }
 
     public boolean supports(Operator op)
@@ -223,8 +227,9 @@ public class ColumnIndex
             return isLiteral();
 
         Op operator = Op.valueOf(op);
-        return !(isTokenized && operator == Op.EQ) // EQ is only applicable to non-tokenized indexes
-               && operator != Op.IN // IN operator is not supported
+        return operator != null
+               && !(isTokenized && operator == Op.EQ) // EQ is only applicable to non-tokenized indexes
+               && operator != Op.NOT_EQ // NOT_EQ only filters the rows other expressions select, see QueryController#getView
                && !(isTokenized && mode.mode == OnDiskIndexBuilder.Mode.CONTAINS && operator == Op.PREFIX) // PREFIX not supported on tokenized CONTAINS mode indexes
                && !(isLiteral() && operator == Op.RANGE) // RANGE only applicable to indexes non-literal indexes
                && mode.supports(operator); // for all other cases let's refer to index itself
