@@ -2198,6 +2198,9 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             activeCompactions.beginCompaction(task);
             try
             {
+                // forceShutdown stops only the operations it finds running, so a task it left queued stops itself
+                if (viewBuildExecutor.isShutdown())
+                    task.stop();
                 return task.call();
             }
             finally
