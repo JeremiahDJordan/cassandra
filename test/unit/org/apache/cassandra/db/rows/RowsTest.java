@@ -284,7 +284,7 @@ public class RowsTest
 
             for (long readNow : new long[]{ now + 9, now + 10 })
             {
-                Row purged = row.purge(DeletionPurger.PURGE_ALL, readNow, false);
+                Row purged = row.purge(DeletionPurger.PURGE_ALL, readNow, RowPurger.PURGE_EMPTY_ROWS);
                 Assert.assertNotNull(purged);
                 // TrieBackedRow#dataSize leaves out the clustering and the cell paths
                 if (implementation == RowImplementation.BTREE)
@@ -320,7 +320,7 @@ public class RowsTest
             {
                 for (long readNow : new long[]{ now, now + 10 })
                 {
-                    Row purged = row.purge(DeletionPurger.PURGE_ALL, readNow, false);
+                    Row purged = row.purge(DeletionPurger.PURGE_ALL, readNow, RowPurger.PURGE_EMPTY_ROWS);
                     if (implementation == RowImplementation.BTREE)
                         Assert.assertEquals(purged.dataSize(), row.liveDataSize(readNow));
                     Assert.assertEquals(purged.liveDataSize(readNow), row.liveDataSize(readNow));
@@ -339,7 +339,7 @@ public class RowsTest
         builder.addCell(BufferCell.live(v, timestamp, BB4));
         Row row = builder.build();
         Assert.assertEquals(0, row.getComplexColumnData(m).liveDataSize(now + 10));
-        Assert.assertEquals(row.purge(DeletionPurger.PURGE_ALL, now + 10, false).liveDataSize(now + 10), row.liveDataSize(now + 10));
+        Assert.assertEquals(row.purge(DeletionPurger.PURGE_ALL, now + 10, RowPurger.PURGE_EMPTY_ROWS).liveDataSize(now + 10), row.liveDataSize(now + 10));
     }
 
     @Test

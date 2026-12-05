@@ -36,6 +36,7 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.RowPurger;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
@@ -188,7 +189,7 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
             return;
 
         Row row = (Row) unfiltered;
-        if (skipRowsWithoutLiveData && !row.hasLiveData(nowInSeconds, false))
+        if (skipRowsWithoutLiveData && !row.hasLiveData(nowInSeconds, RowPurger.PURGE_EMPTY_ROWS))
             return;
 
         try
@@ -212,7 +213,7 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
         if (staticRow.isEmpty())
             return;
         // Rows aren't indexed once they have expired, whether or not the existing components number them
-        if (existingRowIds != null && !staticRow.hasLiveData(nowInSeconds, false))
+        if (existingRowIds != null && !staticRow.hasLiveData(nowInSeconds, RowPurger.PURGE_EMPTY_ROWS))
             return;
 
         try
