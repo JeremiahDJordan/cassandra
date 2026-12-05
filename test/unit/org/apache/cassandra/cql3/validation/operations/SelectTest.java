@@ -452,14 +452,12 @@ public class SelectTest extends CQLTester
             assertEmpty(execute("SELECT * FROM %s WHERE account = ? AND id = ? AND categories CONTAINS KEY ? AND categories CONTAINS KEY ? ALLOW FILTERING",
                                 "test", 5, "lmn", "notPresent"));
 
-            if (DatabaseDescriptor.getDefaultSecondaryIndex().equals(CassandraIndex.NAME))
-                assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
-                                     "SELECT * FROM %s WHERE account = ? AND id = ? AND categories CONTAINS KEY ? AND categories CONTAINS ?",
-                                     "test", 5, "lmn", "foo");
-            else
-                assertRows(execute("SELECT * FROM %s WHERE account = ? AND id = ? AND categories CONTAINS KEY ? AND categories CONTAINS ?",
-                                    "test", 5, "lmn", "foo"),
-                           row("test", 5, map("lmn", "foo")));
+            assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
+                                 "SELECT * FROM %s WHERE account = ? AND id = ? AND categories CONTAINS KEY ? AND categories CONTAINS ?",
+                                 "test", 5, "lmn", "foo");
+            assertRows(execute("SELECT * FROM %s WHERE account = ? AND id = ? AND categories CONTAINS KEY ? AND categories CONTAINS ? ALLOW FILTERING",
+                               "test", 5, "lmn", "foo"),
+                       row("test", 5, map("lmn", "foo")));
         });
     }
 
