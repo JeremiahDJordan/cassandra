@@ -204,6 +204,7 @@ public class DseSchemaCompatibilityTest extends CQLTester
         // as DSE stores them
         assertDseIncompatibilities(table().compaction(CompactionParams.create(DateTieredCompactionStrategy.class, ImmutableMap.of("max_window_size_seconds", "3600"))));
         assertDseIncompatibilities(table().compaction(CompactionParams.create(MemoryOnlyStrategy.class, ImmutableMap.of("mos_min_threshold", "4"))));
+        assertDseIncompatibilities(table().compaction(CompactionParams.twcs(ImmutableMap.of("split_during_flush", "true"))));
         // options of this release that DSE doesn't have
         assertDseIncompatibilities(table().compaction(CompactionParams.create(DateTieredCompactionStrategy.class, ImmutableMap.of("log", "all"))),
                                    "table dse_settings.t: compaction option 'log' of DateTieredCompactionStrategy");

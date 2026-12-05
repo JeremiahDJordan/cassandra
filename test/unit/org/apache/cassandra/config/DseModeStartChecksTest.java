@@ -18,6 +18,7 @@ package org.apache.cassandra.config;
 
 import java.util.HashMap;
 import java.util.Map;
+import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableMap;
 
@@ -148,14 +149,17 @@ public class DseModeStartChecksTest extends CQLTester
                           "max_window_size_seconds 0 can't be a TimeWindowCompactionStrategy window");
         assertLoadRefused(table, null, ImmutableMap.of("class", "org.apache.cassandra.io.compress.EncryptingLZ4Compressor", "chunk_length_in_kb", "64"),
                           "Could not create Compression for type org.apache.cassandra.io.compress.EncryptingLZ4Compressor");
+        assertLoadRefused(table, ImmutableMap.of("class", "org.apache.cassandra.db.compaction.UnifiedCompactionStrategy", "adaptive_gain", "0.15"), null,
+                          "adaptive_gain");
         assertLoadRefused(table, ImmutableMap.of("class", "org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy", "split_during_flush", "true"), null,
-                          "Properties specified [split_during_flush]");
+                          null);
     }
 
     /**
-     * A node in a DSE mode doesn't load a table with these stored options, and names it.
+     * A node in a DSE mode doesn't load a table with these stored options, and names it with the cause, or loads it if
+     * there is no cause.
      */
-    private static void assertLoadRefused(String table, Map<String, String> compaction, Map<String, String> compression, String cause)
+    private static void assertLoadRefused(String table, Map<String, String> compaction, Map<String, String> compression, @Nullable String cause)
     {
         UntypedResultSet.Row stored = QueryProcessor.executeInternal("SELECT compaction, compression FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?", KEYSPACE, table).one();
         setStoredOptions(table, compaction, compression);
@@ -164,9 +168,13 @@ public class DseModeStartChecksTest extends CQLTester
             for (StorageCompatibilityMode dseMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9 })
             {
                 DatabaseDescriptor.setStorageCompatibilityMode(dseMode);
-                assertThatThrownBy(SchemaKeyspace::fetchNonSystemKeyspaces).isInstanceOf(ConfigurationException.class)
-                                                                           .hasMessageStartingWith(KEYSPACE + '.' + table + ": " + cause)
-                                                                           .hasMessageEndingWith(". ALTER it on DSE before the upgrade");
+                if (cause == null)
+                    assertThatCode(SchemaKeyspace::fetchNonSystemKeyspaces).doesNotThrowAnyException();
+                else
+                    assertThatThrownBy(SchemaKeyspace::fetchNonSystemKeyspaces).isInstanceOf(ConfigurationException.class)
+                                                                               .hasMessageStartingWith(KEYSPACE + '.' + table + ": ")
+                                                                               .hasMessageContaining(cause)
+                                                                               .hasMessageEndingWith(". ALTER it on DSE before the upgrade");
             }
         }
         finally
