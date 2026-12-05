@@ -53,6 +53,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
 import com.google.common.util.concurrent.RateLimiter;
+import org.apache.commons.lang3.ArrayUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -130,7 +131,8 @@ public class Directories
      * The directories used to store keyspaces data.
      */
     public static final DataDirectories dataDirectories = new DataDirectories(DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations(),
-                                                                              DatabaseDescriptor.getLocalSystemKeyspacesDataFileLocations());
+                                                                              DatabaseDescriptor.getLocalSystemKeyspacesDataFileLocations(),
+                                                                              DatabaseDescriptor.getExtraDataFileLocations());
 
     /**
      * Checks whether Cassandra has RWX permissions to the specified directory.  Logs an error with
@@ -279,8 +281,11 @@ public class Directories
             }
         }
 
-        for (File dir : dataPaths)
+        for (int i = 0; i < dataPaths.length; i++)
         {
+            if (paths[i].readOnly)
+                continue;
+            File dir = dataPaths[i];
             try
             {
                 FileUtils.createDirectory(dir);
@@ -296,8 +301,11 @@ public class Directories
         // if index, move existing older versioned SSTable files to new directory
         if (indexNameWithDot != null)
         {
-            for (File dataPath : dataPaths)
+            for (int i = 0; i < dataPaths.length; i++)
             {
+                if (paths[i].readOnly)
+                    continue;
+                File dataPath = dataPaths[i];
                 File[] indexFiles = dataPath.parent().tryList(file -> {
                     if (file.isDirectory())
                         return false;
@@ -432,9 +440,10 @@ public class Directories
         try
         {
             final FileStore srcFileStore = Files.getFileStore(sourceFile.toPath());
-            for (final File dataPath : dataPaths)
+            for (int i = 0; i < dataPaths.length; i++)
             {
-                if (DisallowedDirectories.isUnwritable(dataPath))
+                File dataPath = dataPaths[i];
+                if (paths[i].readOnly || DisallowedDirectories.isUnwritable(dataPath))
                 {
                     continue;
                 }
@@ -496,6 +505,8 @@ public class Directories
         boolean tooBig = false;
         for (DataDirectory dataDir : paths)
         {
+            if (dataDir.readOnly)
+                continue;
             if (DisallowedDirectories.isUnwritable(getLocationForDisk(dataDir)))
             {
                 logger.trace("removing disallowed candidate {}", dataDir.location);
@@ -659,7 +670,7 @@ public class Directories
         List<DataDirectory> allowedDirs = new ArrayList<>(paths.length);
         for (DataDirectory dir : paths)
         {
-            if (!DisallowedDirectories.isUnwritable(dir.location))
+            if (!dir.readOnly && !DisallowedDirectories.isUnwritable(dir.location))
                 allowedDirs.add(dir);
         }
 
@@ -815,6 +826,8 @@ public class Directories
     public static class DataDirectory
     {
         public final File location;
+        /** Whether the data files here are only read, as no new sstable is put here by default. */
+        public final boolean readOnly;
 
         public DataDirectory(String location)
         {
@@ -823,12 +836,18 @@ public class Directories
 
         public DataDirectory(File location)
         {
+            this(location, false);
+        }
+
+        public DataDirectory(File location, boolean readOnly)
+        {
             this.location = location;
+            this.readOnly = readOnly;
         }
 
         public DataDirectory(Path location)
         {
-            this.location = new File(location);
+            this(new File(location));
         }
 
         public long getAvailableSpace()
@@ -900,18 +919,28 @@ public class Directories
          */
         private final DataDirectory[] nonLocalSystemKeyspacesDirectories;
 
+        /**
+         * The read-only directories the non local system keyspaces also read data from.
+         */
+        private final DataDirectory[] extraDirectories;
 
         public DataDirectories(File[] locationsForNonSystemKeyspaces, File[] locationsForSystemKeyspace)
         {
-            nonLocalSystemKeyspacesDirectories = toDataDirectories(locationsForNonSystemKeyspaces);
-            localSystemKeyspaceDataDirectories = toDataDirectories(locationsForSystemKeyspace);
+            this(locationsForNonSystemKeyspaces, locationsForSystemKeyspace, new File[0]);
         }
 
-        private static DataDirectory[] toDataDirectories(File... locations)
+        public DataDirectories(File[] locationsForNonSystemKeyspaces, File[] locationsForSystemKeyspace, File[] extraLocations)
+        {
+            nonLocalSystemKeyspacesDirectories = toDataDirectories(false, locationsForNonSystemKeyspaces);
+            localSystemKeyspaceDataDirectories = toDataDirectories(false, locationsForSystemKeyspace);
+            extraDirectories = toDataDirectories(true, extraLocations);
+        }
+
+        private static DataDirectory[] toDataDirectories(boolean readOnly, File... locations)
         {
             DataDirectory[] directories = new DataDirectory[locations.length];
             for (int i = 0; i < locations.length; ++i)
-                directories[i] = new DataDirectory(locations[i]);
+                directories[i] = new DataDirectory(locations[i], readOnly);
             return directories;
         }
 
@@ -924,7 +953,7 @@ public class Directories
         public DataDirectory[] getDataDirectoriesFor(TableMetadata table)
         {
             return isStoredInLocalSystemKeyspacesDataLocation(table.keyspace, table.name) ? localSystemKeyspaceDataDirectories
-                                                                                          : nonLocalSystemKeyspacesDirectories;
+                                                                                          : ArrayUtils.addAll(nonLocalSystemKeyspacesDirectories, extraDirectories);
         }
 
         @Override
@@ -935,9 +964,10 @@ public class Directories
 
         public Set<DataDirectory> getAllDirectories()
         {
-            Set<DataDirectory> directories = new LinkedHashSet<>(nonLocalSystemKeyspacesDirectories.length + localSystemKeyspaceDataDirectories.length);
+            Set<DataDirectory> directories = new LinkedHashSet<>(nonLocalSystemKeyspacesDirectories.length + localSystemKeyspaceDataDirectories.length + extraDirectories.length);
             Collections.addAll(directories, nonLocalSystemKeyspacesDirectories);
             Collections.addAll(directories, localSystemKeyspaceDataDirectories);
+            Collections.addAll(directories, extraDirectories);
             return directories;
         }
 
@@ -950,13 +980,14 @@ public class Directories
             DataDirectories that = (DataDirectories) o;
 
             return Arrays.equals(this.localSystemKeyspaceDataDirectories, that.localSystemKeyspaceDataDirectories)
-                && Arrays.equals(this.nonLocalSystemKeyspacesDirectories, that.nonLocalSystemKeyspacesDirectories);
+                && Arrays.equals(this.nonLocalSystemKeyspacesDirectories, that.nonLocalSystemKeyspacesDirectories)
+                && Arrays.equals(this.extraDirectories, that.extraDirectories);
         }
 
         @Override
         public int hashCode()
         {
-            return Objects.hash(localSystemKeyspaceDataDirectories, nonLocalSystemKeyspacesDirectories);
+            return Objects.hash(localSystemKeyspaceDataDirectories, nonLocalSystemKeyspacesDirectories, extraDirectories);
         }
 
         @Override
@@ -965,6 +996,7 @@ public class Directories
             return "DataDirectories {" +
                    "systemKeyspaceDataDirectories=" + Arrays.toString(localSystemKeyspaceDataDirectories) +
                    ", nonSystemKeyspacesDirectories=" + Arrays.toString(nonLocalSystemKeyspacesDirectories) +
+                   ", extraDirectories=" + Arrays.toString(extraDirectories) +
                    '}';
         }
     }
@@ -1162,7 +1194,8 @@ public class Directories
 
             for (File location : dataPaths)
             {
-                if (DisallowedDirectories.isUnreadable(location))
+                // a table has no directory in a read-only location it has no sstables in
+                if (DisallowedDirectories.isUnreadable(location) || !location.exists())
                     continue;
 
                 if (snapshotName != null)
