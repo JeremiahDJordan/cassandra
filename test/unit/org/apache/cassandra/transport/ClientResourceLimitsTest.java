@@ -306,10 +306,10 @@ public class ClientResourceLimitsTest extends NativeProtocolLimitsTestBase
         {
             client.establishConnection();
             StartupMessage refused = new StartupMessage(Collections.singletonMap(StartupMessage.CQL_VERSION, "2.0.0"));
-            refused.setStreamId(1);
+            refused.setSource(new Envelope(Envelope.Header.dummy(1, refused.type), null));
             Message.Response error = client.execute(refused, false);
             assertEquals(Message.Type.ERROR, error.type);
-            assertEquals(1, error.getStreamId());
+            assertEquals(1, error.getSource().header.streamId);
             assertTrue(((ErrorMessage) error).error instanceof ProtocolException);
 
             // the connection stays open for another STARTUP
