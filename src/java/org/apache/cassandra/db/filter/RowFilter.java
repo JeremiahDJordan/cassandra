@@ -362,7 +362,7 @@ public class RowFilter
                 staticRow = partition.staticRow();
                 if (!needsReconciliation())
                 {
-                    staticRow = staticRow.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.enforceStrictLiveness());
+                    staticRow = staticRow.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.rowPurger());
                     if (staticRow == null)
                         staticRow = Rows.EMPTY_STATIC_ROW;
                 }
@@ -399,7 +399,7 @@ public class RowFilter
             {
                 // If we purge deletions when reconciliation is required, we hide information replica filtering
                 // protection would require to filter rows that are no longer matches are the coordinator.
-                Row purged = needsReconciliation() ? row : row.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.enforceStrictLiveness());
+                Row purged = needsReconciliation() ? row : row.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.rowPurger());
 
                 if (purged == null)
                     return null;
@@ -455,7 +455,7 @@ public class RowFilter
                         @Override
                         protected Row applyToRow(Row row)
                         {
-                            return row.hasLiveData(nowInSec, metadata.enforceStrictLiveness()) ? row : null;
+                            return row.hasLiveData(nowInSec, metadata.rowPurger()) ? row : null;
                         }
 
                         @Override
@@ -475,7 +475,7 @@ public class RowFilter
                 {
                     Unfiltered unfiltered = partition.next();
                     head.add(unfiltered);
-                    if (unfiltered.isRow() && ((Row) unfiltered).hasLiveData(nowInSec, metadata.enforceStrictLiveness()))
+                    if (unfiltered.isRow() && ((Row) unfiltered).hasLiveData(nowInSec, metadata.rowPurger()))
                         return new PrependingUnfilteredRowIterator(head, partition);
                 }
                 partition.close();
@@ -522,7 +522,7 @@ public class RowFilter
     public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
     {
         // We purge all tombstones as the expressions isSatisfiedBy methods expects it
-        Row purged = row.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.enforceStrictLiveness());
+        Row purged = row.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.rowPurger());
         if (purged == null)
             return root.isEmpty();
 
