@@ -108,7 +108,7 @@ import org.github.jamm.Unmetered;
 /// The implementation is described in detail in [TrieMemtable.md](./TrieMemtable.md).
 ///
 /// The configuration takes a single parameter:
-/// - shards: the number of shards to split into, defaulting to the number of CPU cores.
+/// - shards: the number of shards to split into, defaulting to 8 per available processor.
 /// Also see [Memtable_API.md](./Memtable_API.md).
 public class TrieMemtable extends AbstractShardedMemtable
 {
@@ -125,6 +125,9 @@ public class TrieMemtable extends AbstractShardedMemtable
     public static volatile boolean SHARD_LOCK_FAIRNESS = CassandraRelevantProperties.TRIE_MEMTABLE_SHARD_LOCK_FAIRNESS.getBoolean();
 
     public static final String TRIE_MEMTABLE_CONFIG_OBJECT_NAME = "org.apache.cassandra.db:type=TrieMemtableConfig";
+
+    /// Shards per available processor when no shard count is configured. Writes to a shard are serialized by its lock.
+    private static final int AUTO_SHARDS_PER_PROCESSOR = 8;
 
     static
     {
@@ -159,7 +162,7 @@ public class TrieMemtable extends AbstractShardedMemtable
 
     TrieMemtable(AtomicReference<CommitLogPosition> commitLogLowerBound, TableMetadataRef metadataRef, Owner owner, Integer shardCountOption)
     {
-        super(commitLogLowerBound, metadataRef, owner, shardCountOption);
+        super(commitLogLowerBound, metadataRef, owner, shardCountOption != null ? shardCountOption : getDefaultShardCount());
         this.metrics = TrieMemtableMetricsView.getOrCreate(metadataRef.keyspace, metadataRef.name);
         this.tableMetadataAtCreation = metadataRef.get();
         this.actualMetadata = withDroppedColumns(tableMetadataAtCreation);
@@ -1095,6 +1098,11 @@ public class TrieMemtable extends AbstractShardedMemtable
         }
     }
 
+    public static int getDefaultShardCount()
+    {
+        return defaultShardCount(AUTO_SHARDS_PER_PROCESSOR);
+    }
+
     public static Factory factory(Map<String, String> optionsCopy)
     {
         String shardsString = optionsCopy.remove(SHARDS_OPTION);
@@ -1136,7 +1144,7 @@ public class TrieMemtable extends AbstractShardedMemtable
         @Override
         public String getDefaultShardCount()
         {
-            return AbstractShardedMemtable.SHARDED_MEMTABLE_CONFIG.getDefaultShardCount();
+            return Integer.toString(TrieMemtable.getDefaultShardCount());
         }
 
         @Override
