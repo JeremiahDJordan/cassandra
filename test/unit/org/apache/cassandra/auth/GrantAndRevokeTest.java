@@ -385,6 +385,22 @@ public class GrantAndRevokeTest extends CQLTester
     }
 
     @Test
+    public void testDropTableAfterPartialRevoke() throws Throwable
+    {
+        useSuperUser();
+
+        executeNet(String.format("CREATE ROLE %s WITH LOGIN = TRUE AND password='%s'", user, pass));
+        String table = KEYSPACE_PER_TEST + '.' + createTable(KEYSPACE_PER_TEST, "CREATE TABLE %s (pk int PRIMARY KEY, val int)");
+        executeNet("GRANT SELECT, MODIFY ON TABLE " + table + " TO " + user);
+        executeNet("REVOKE MODIFY ON TABLE " + table + " FROM " + user);
+        assertRowsNet(executeNet("LIST ALL PERMISSIONS ON TABLE " + table + " OF " + user), row(user, user, "<table " + table + ">", "SELECT"));
+        executeNet("DROP TABLE " + table);
+
+        executeNet("CREATE TABLE " + table + " (pk int PRIMARY KEY, val int)");
+        assertRowsNet(executeNet("LIST ALL PERMISSIONS ON TABLE " + table + " OF " + user));
+    }
+
+    @Test
     public void testWarnings() throws Throwable
     {
         useSuperUser();
