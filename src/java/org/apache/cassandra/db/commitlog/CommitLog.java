@@ -276,11 +276,23 @@ public class CommitLog implements CommitLogMBean
 
             for (File f : files)
             {
-                segmentManager.handleReplayedSegment(f, segmentsWithInvalidMutations.contains(f.name()), segmentsWithFailedMutations.contains(f.name()));
+                boolean hasInvalidMutations = segmentsWithInvalidMutations.contains(f.name()) && !isDseSegmentInDseMode(f);
+                segmentManager.handleReplayedSegment(f, hasInvalidMutations, segmentsWithFailedMutations.contains(f.name()));
             }
         }
 
         return replayedKeyspaces;
+    }
+
+    /**
+     * Whether {@code segment} was written by DSE 6.8 or 6.9 and this node runs in a DSE mode: its mutations of tables
+     * this node doesn't know are of DSE-only tables, so the segment isn't kept for them, which would replay it at every
+     * start, after the deletions of what it holds may have been purged.
+     */
+    private static boolean isDseSegmentInDseMode(File segment)
+    {
+        return StorageCompatibilityMode.current().isDse()
+               && CommitLogDescriptor.fromFileName(segment.name()).version == CommitLogDescriptor.VERSION_DSE_68;
     }
 
     /**
