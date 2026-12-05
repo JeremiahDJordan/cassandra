@@ -52,6 +52,7 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.index.NoopIndex;
 import org.apache.cassandra.index.TargetParser;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
@@ -74,7 +75,8 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
  * <p>
  * DSE 6.8 and 6.9 write a pushed schema change to their schema tables before they load it, so a change they can't load
  * stops their next start. Their checks take the columns of DSE's schema tables, legacy secondary and storage-attached
- * indexes only, as DSE 6.8.66 and 6.9.26 load them with their default settings.
+ * indexes and the DSE indexes this release loads as {@link NoopIndex}, as DSE 6.8.66 and 6.9.26 load them with their
+ * default settings.
  */
 public final class SchemaCompatibility
 {
@@ -683,12 +685,15 @@ public final class SchemaCompatibility
     }
 
     /**
-     * Takes storage-attached indexes stored under a class name DSE reads, with the options and on the types of the DSE
-     * release; DSE 6.8 doesn't index booleans, tuples and user types, nor analyze other types than text.
+     * Takes the indexes DSE created that this release loads as {@link NoopIndex}, and storage-attached indexes stored
+     * under a class name DSE reads, with the options and on the types of the DSE release; DSE 6.8 doesn't index booleans,
+     * tuples and user types, nor analyze other types than text.
      */
     private static void checkDseIndex(Target target, String element, TableMetadata table, IndexMetadata index, List<String> incompatibilities)
     {
         String indexClass = index.options.get(IndexTarget.CUSTOM_INDEX_OPTION_NAME);
+        if (NoopIndex.isDseStandIn(indexClass))
+            return;
         if (!DSE_STORAGE_ATTACHED_INDEX_CLASSES.contains(indexClass))
         {
             incompatibilities.add(String.format("%s: index class '%s'", element, indexClass));
