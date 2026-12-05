@@ -362,6 +362,12 @@ public final class Ref<T> implements RefCounted<T>
             return 1 + counts.get();
         }
 
+        @VisibleForTesting
+        int locallyExtantCount()
+        {
+            return locallyExtant.size();
+        }
+
         public String toString()
         {
             if (tidy != null)
