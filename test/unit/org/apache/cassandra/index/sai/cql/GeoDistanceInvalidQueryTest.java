@@ -161,6 +161,6 @@ public class GeoDistanceInvalidQueryTest extends VectorTester
 
         assertThatThrownBy(() -> execute("select pk from %s WHERE geo_distance(v,[5,5]) <= 1000000 AND v = [5,5] ORDER BY v ANN of [5,5] limit 3"))
         .isInstanceOf(InvalidRequestException.class)
-        .hasMessageContaining("v cannot be restricted by both BOUNDED_ANN and EQ");
+        .hasMessage("v cannot be restricted by both ANN and EQ([5.0, 5.0])");
     }
 }

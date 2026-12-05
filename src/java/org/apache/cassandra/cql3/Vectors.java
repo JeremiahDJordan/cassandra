@@ -28,6 +28,7 @@ import java.util.stream.Collectors;
 
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.transport.ProtocolVersion;
@@ -173,6 +174,12 @@ public class Vectors
         public List<ByteBuffer> getElements()
         {
             return elements;
+        }
+
+        @Override
+        public String toString()
+        {
+            return type.toCQLString(get(ProtocolVersion.CURRENT), Redaction.NONE);
         }
     }
 
