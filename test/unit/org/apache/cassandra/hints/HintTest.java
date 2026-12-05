@@ -49,6 +49,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaTestUtil;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.StorageService;
@@ -162,6 +163,11 @@ public class HintTest
         assertPartitionsEqual(upd0, readPartition(key, TABLE0, upd0.columns()));
         PartitionUpdate upd2 = mutation.getPartitionUpdate(Schema.instance.getTableMetadata(KEYSPACE, TABLE2));
         assertPartitionsEqual(upd2, readPartition(key, TABLE2, upd2.columns()));
+
+        // a hint whose only table was truncated is skipped
+        TableId table1 = Schema.instance.getTableMetadata(KEYSPACE, TABLE1).id;
+        Hint.create(mutation.filter(table1::equals), now / 1000 - 1).apply();
+        assertNoPartitions(key, TABLE1);
     }
 
     @Test

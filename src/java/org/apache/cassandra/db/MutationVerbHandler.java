@@ -25,10 +25,12 @@ import org.apache.cassandra.net.ForwardingInfo;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.ParamType;
+import org.apache.cassandra.service.paxos.PaxosState;
 import org.apache.cassandra.tracing.Tracing;
 
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.db.commitlog.CommitLogSegment.ENTRY_OVERHEAD_SIZE;
+import static org.apache.cassandra.net.Verb.PAXOS2_COMMIT_REMOTE_REQ;
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
 
 public class MutationVerbHandler extends AbstractMutationVerbHandler<Mutation>
@@ -80,6 +82,13 @@ public class MutationVerbHandler extends AbstractMutationVerbHandler<Mutation>
     protected void applyMutation(Message<Mutation> message, InetAddressAndPort respondToAddress)
     {
         Map<ParamType, Object> params = MessageParams.capture();
+        if (message.verb() == PAXOS2_COMMIT_REMOTE_REQ && PaxosState.predatesTruncation(message.payload))
+        {
+            Tracing.trace("Not applying Paxos commit as its timestamp predates last truncation time");
+            respond(message, respondToAddress, params);
+            return;
+        }
+
         message.payload.applyFuture().addCallback(o -> respond(message, respondToAddress, params), wto -> failed());
     }
 
