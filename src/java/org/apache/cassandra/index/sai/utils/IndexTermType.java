@@ -252,8 +252,8 @@ public class IndexTermType
     }
 
     /**
-     * Returns {@code true} if the {@link RowFilter.Expression} passed is backed by a non-frozen collection and the
-     * {@code Operator} is one that cannot be merged together.
+     * Returns {@code true} if the {@link RowFilter.Expression} passed is backed by a non-frozen collection or a map
+     * entry and the {@code Operator} is one that cannot be merged together.
      */
     public boolean isMultiExpression(RowFilter.Expression expression)
     {
@@ -261,7 +261,7 @@ public class IndexTermType
         switch (expression.operator())
         {
             case EQ:
-                multiExpression = isNonFrozenCollection();
+                multiExpression = isNonFrozenCollection() || expression.isMapElementExpression();
                 break;
             case CONTAINS:
             case CONTAINS_KEY:
