@@ -129,12 +129,9 @@ public abstract class AbstractCommitLogSegmentManager
     {
         AtomicLong id = new AtomicLong();
         FileUtils.listPaths(storageDirectory.toPath()).forEach(file -> {
-            long maxId = Long.MIN_VALUE;
             String fileName = file.getFileName().toString();
             if (CommitLogDescriptor.isValid(fileName))
-                maxId = Math.max(CommitLogDescriptor.fromFileName(fileName).id, maxId);
-
-            id.set(maxId);
+                id.accumulateAndGet(CommitLogDescriptor.fromFileName(fileName).id, Math::max);
         });
         replayLimitId = idBase = Math.max(System.currentTimeMillis(), id.get() + 1);
     }
