@@ -151,7 +151,7 @@ public abstract class Sets
                 return new Maps.Value(Collections.emptySortedMap());
 
             ColumnSpecification valueSpec = Sets.valueSpecOf(receiver);
-            Set<Term> values = new HashSet<>(elements.size());
+            Set<Term> values = new LinkedHashSet<>(elements.size());
             boolean allTerminal = true;
             for (Term.Raw rt : elements)
             {
