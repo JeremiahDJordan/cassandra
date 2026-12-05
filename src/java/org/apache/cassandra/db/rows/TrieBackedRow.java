@@ -977,19 +977,28 @@ public class TrieBackedRow extends AbstractRow
         if (!hasDeletion(nowInSec))
             return this;
 
-        if (rowPurger == RowPurger.PURGE_ROWS_WITH_EMPTY_PRIMARY_KEY)
+        // other purges can see a part of a row whose liveness info is in another sstable, so they only drop the live
+        // data of a row whose own liveness info they purged, and keep its remaining deletions
+        boolean purgedLiveness = false;
+        LivenessInfo primaryLiveness = primaryKeyLivenessInfo();
+        if (rowPurger == RowPurger.PURGE_ROWS_WITH_EMPTY_PRIMARY_KEY
+            && !primaryLiveness.isEmpty() && purger.shouldPurge(primaryLiveness, nowInSec))
         {
-            // a row of PURGE_ROWS_WITH_EMPTY_PRIMARY_KEY is dead when its PK liveness info is not present
-            LivenessInfo primaryLiveness = primaryKeyLivenessInfo();
-            primaryLiveness = purger.shouldPurge(primaryLiveness, nowInSec) ? LivenessInfo.EMPTY : primaryLiveness;
             DeletionTime rowDeletion = TrieTombstoneMarker.applicableDeletionAtRoot(data);
-            rowDeletion = rowDeletion != null && !purger.shouldPurge(rowDeletion) ? rowDeletion : null;
-            if (primaryLiveness.isEmpty() && rowDeletion == null)
-                return null;
+            purgedLiveness = rowDeletion == null || purger.shouldPurge(rowDeletion);
         }
 
+        Function<CellData<?, ?>, CellData<?, ?>> cellPurger;
+        if (purgedLiveness)
+            cellPurger = cell -> {
+                CellData<?, ?> purgedCell = cell.purge(purger, nowInSec);
+                return purgedCell != null && purgedCell.isTombstone() ? purgedCell : null;
+            };
+        else
+            cellPurger = cell -> cell.purge(purger, nowInSec);
+
         Row purged = transformAndFilter(primaryKeyLivenessInfo -> purger.shouldPurge(primaryKeyLivenessInfo, nowInSec) ? LivenessInfo.EMPTY : primaryKeyLivenessInfo,
-                                        cell -> cell.purge(purger, nowInSec),
+                                        cellPurger,
                                         deletion -> purger.shouldPurge(deletion) ? null : deletion);
         return purged != null ? rowPurger.purgeChangedRow(this, purged) : purged;
     }
