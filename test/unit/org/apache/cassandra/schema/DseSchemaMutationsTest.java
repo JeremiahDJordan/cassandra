@@ -93,14 +93,16 @@ public class DseSchemaMutationsTest extends CQLTester
                                                   .build();
         long timestamp = FBUtilities.timestampMicros();
         long now = FBUtilities.nowInSeconds();
+        TableMetadata hiddenColumns = Schema.instance.getTableMetadata(SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.HIDDEN_COLUMNS);
         Mutation drop = new Mutation.PartitionUpdateCollector(SchemaConstants.SCHEMA_KEYSPACE_NAME, keyspaces.partitioner.decorateKey(UTF8Type.instance.decompose("dropped")))
                         .add(PartitionUpdate.fullPartitionDelete(keyspaces, UTF8Type.instance.decompose("dropped"), timestamp, now))
                         .add(PartitionUpdate.fullPartitionDelete(edges, UTF8Type.instance.decompose("dropped"), timestamp, now))
+                        .add(PartitionUpdate.fullPartitionDelete(hiddenColumns, UTF8Type.instance.decompose("dropped"), timestamp, now))
                         .build();
 
         Collection<Mutation> received = roundTrip(Arrays.asList(drop), MessagingService.VERSION_3014);
         assertThat(received).hasSize(1);
-        assertThat(received.iterator().next().getTableIds()).containsExactly(keyspaces.id);
+        assertThat(received.iterator().next().getTableIds()).containsExactlyInAnyOrder(keyspaces.id, hiddenColumns.id);
 
         assertThatThrownBy(() -> roundTrip(Arrays.asList(drop), MessagingService.current_version)).isInstanceOf(UnknownTableException.class);
     }

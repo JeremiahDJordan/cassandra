@@ -59,6 +59,7 @@ import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.*;
 import org.apache.cassandra.db.partitions.*;
 import org.apache.cassandra.db.rows.*;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.service.ApacheUpgradePath;
@@ -88,6 +89,7 @@ import static org.apache.cassandra.schema.SchemaKeyspaceTables.COLUMNS;
 import static org.apache.cassandra.schema.SchemaKeyspaceTables.COLUMN_MASKS;
 import static org.apache.cassandra.schema.SchemaKeyspaceTables.DROPPED_COLUMNS;
 import static org.apache.cassandra.schema.SchemaKeyspaceTables.FUNCTIONS;
+import static org.apache.cassandra.schema.SchemaKeyspaceTables.HIDDEN_COLUMNS;
 import static org.apache.cassandra.schema.SchemaKeyspaceTables.INDEXES;
 import static org.apache.cassandra.schema.SchemaKeyspaceTables.KEYSPACES;
 import static org.apache.cassandra.schema.SchemaKeyspaceTables.TABLES;
@@ -209,6 +211,22 @@ public final class SchemaKeyspace
     private static final TableMetadata Columns =
         parse(COLUMNS,
               "column definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "table_name text,"
+              + "column_name text,"
+              + "clustering_order text,"
+              + "column_name_bytes blob,"
+              + "kind text,"
+              + "position int,"
+              + "type text,"
+              + "required_for_liveness boolean,"
+              + "PRIMARY KEY ((keyspace_name), table_name, column_name))");
+
+    // the hidden columns of views in DSE's format, as DSE declares the table
+    private static final TableMetadata HiddenColumns =
+        parse(HIDDEN_COLUMNS,
+              "hidden column definitions",
               "CREATE TABLE %s ("
               + "keyspace_name text,"
               + "table_name text,"
@@ -592,23 +610,10 @@ public final class SchemaKeyspace
               + "read_repair text,"
               + "PRIMARY KEY ((keyspace_name), view_name))");
 
-    // DSE's schema tables of the hidden columns of views and of DSE Graph's vertex and edge labels (DSE 6.8.66 and
-    // 6.9.26), whose updates DSE nodes also send in their schema changes, as when they drop a keyspace
+    // DSE's schema tables of DSE Graph's vertex and edge labels (DSE 6.8.66 and 6.9.26), whose updates DSE nodes also
+    // send in their schema changes, as when they drop a keyspace
     private static final List<TableMetadata> DSE_ONLY_TABLE_METADATA =
-        ImmutableList.of(parse("hidden_columns",
-                               "hidden column definitions",
-                               "CREATE TABLE %s ("
-                               + "keyspace_name text,"
-                               + "table_name text,"
-                               + "column_name text,"
-                               + "clustering_order text,"
-                               + "column_name_bytes blob,"
-                               + "kind text,"
-                               + "position int,"
-                               + "type text,"
-                               + "required_for_liveness boolean,"
-                               + "PRIMARY KEY ((keyspace_name), table_name, column_name))"),
-                         parse("vertices",
+        ImmutableList.of(parse("vertices",
                                "vertex label definitions",
                                "CREATE TABLE %s ("
                                + "keyspace_name text,"
@@ -633,9 +638,10 @@ public final class SchemaKeyspace
     static final Map<TableId, TableMetadata> DSE_ONLY_TABLES = Maps.uniqueIndex(DSE_ONLY_TABLE_METADATA, table -> table.id);
 
     // the tables DSE 6.8 and 6.9 hash for the schema version, in its order: without column_masks, which DSE doesn't
-    // have, and dropped_columns, which DSE skips; DSE's hidden_columns, vertices and edges are left out, as views and
-    // DSE Graph are removed before the upgrade
+    // have, and dropped_columns, which DSE skips; DSE's vertices and edges are left out, as DSE Graph is removed before
+    // the upgrade
     private static final List<TableMetadata> DSE_DIGEST_TABLE_METADATA = ImmutableList.of(Columns,
+                                                                                        HiddenColumns,
                                                                                         Triggers,
                                                                                         Types,
                                                                                         Functions,
@@ -654,6 +660,7 @@ public final class SchemaKeyspace
                                 // Use legacy schema (frozen<map>) when in HCD_1 compatibility mode to support downgrade
                                 tablesTableMetadata(),
                                 columnsTableMetadata(),
+                                HiddenColumns,
                                 ColumnMasks,
                                 Triggers,
                                 DroppedColumns,
@@ -878,6 +885,9 @@ public final class SchemaKeyspace
         boolean cassandra5Columns = ApacheUpgradePath.usesApacheSchemaColumns();
         for (String table : ALL)
         {
+            // Apache Cassandra 5.0 doesn't have it
+            if (cassandra5Columns && table.equals(HIDDEN_COLUMNS))
+                continue;
             ReadCommand cmd = cassandra5Columns ? getCassandra5ColumnsReadCommandForTableSchema(table)
                                                 : getReadCommandForTableSchema(table);
             digest(cmd, digest);
@@ -1056,11 +1066,21 @@ public final class SchemaKeyspace
 
         for (TableMetadata schemaTable : allTableMetadata())
         {
-            if (schemaTable != ColumnMasks || !ApacheUpgradePath.mayHaveDseModeNodes())
+            if ((schemaTable != ColumnMasks || !ApacheUpgradePath.mayHaveDseModeNodes()) && (schemaTable != HiddenColumns || hasDseFormatView(keyspace)))
                 builder.update(schemaTable).delete();
         }
 
         return builder;
+    }
+
+    private static boolean hasDseFormatView(KeyspaceMetadata keyspace)
+    {
+        for (ViewMetadata view : keyspace.views)
+        {
+            if (view.isDseFormat())
+                return true;
+        }
+        return false;
     }
 
     private static void addTypeToSchemaMutation(UserType type, Mutation.SimpleBuilder mutation)
@@ -1290,15 +1310,29 @@ public final class SchemaKeyspace
 
     private static void addColumnToSchemaMutation(TableMetadata table, ColumnMetadata column, Mutation.SimpleBuilder builder)
     {
+        addColumnToSchemaMutation(table, false, column, builder);
+    }
+
+    /**
+     * @param dseFormatView whether the table is a view in DSE's format, whose hidden columns are written to
+     * hidden_columns, and every column with required_for_liveness, as DSE writes them
+     */
+    private static void addColumnToSchemaMutation(TableMetadata table, boolean dseFormatView, ColumnMetadata column, Mutation.SimpleBuilder builder)
+    {
         AbstractType<?> type = column.type.unwrap();
 
-        builder.update(columnsTableMetadata())
-               .row(table.name, column.name.toString())
-               .add("column_name_bytes", column.name.bytes)
-               .add("kind", column.kind.toString().toLowerCase())
-               .add("position", column.position())
-               .add("clustering_order", column.clusteringOrder().toString().toLowerCase())
-               .add("type", type.asCQL3Type().toSchemaString());
+        Row.SimpleBuilder columnBuilder = builder.update(column.isHidden() ? HiddenColumns : columnsTableMetadata())
+                                                 .row(table.name, column.name.toString())
+                                                 .add("column_name_bytes", column.name.bytes)
+                                                 .add("kind", column.kind.toString().toLowerCase())
+                                                 .add("position", column.position())
+                                                 .add("clustering_order", column.clusteringOrder().toString().toLowerCase())
+                                                 .add("type", type.asCQL3Type().toSchemaString());
+        if (dseFormatView)
+            columnBuilder.add("required_for_liveness", column.isRequiredForLiveness());
+
+        if (column.isHidden())
+            return;
 
         ColumnMask mask = column.getMask();
         if (SchemaConstants.isReplicatedSystemKeyspace(table.keyspace))
@@ -1350,7 +1384,7 @@ public final class SchemaKeyspace
     private static void dropColumnFromSchemaMutation(TableMetadata table, ColumnMetadata column, Mutation.SimpleBuilder builder)
     {
         // Note: we do want to use name.toString(), not name.bytes directly for backward compatibility (For CQL3, this won't make a difference).
-        builder.update(columnsTableMetadata()).row(table.name, column.name.toString()).delete();
+        builder.update(column.isHidden() ? HiddenColumns : columnsTableMetadata()).row(table.name, column.name.toString()).delete();
     }
 
     private static void addDroppedColumnToSchemaMutation(TableMetadata table, DroppedColumn column, Mutation.SimpleBuilder builder)
@@ -1390,13 +1424,15 @@ public final class SchemaKeyspace
                                               .add("base_table_name", view.baseTableName)
                                               .add("where_clause", view.whereClause.toCQLString())
                                               .add("id", table.id.asUUID());
+        if (view.isDseFormat())
+            rowBuilder.add("version", view.version.ordinal());
 
         addTableParamsToRowBuilder(table.params, viewsTableMetadata(), rowBuilder);
 
         if (includeColumns)
         {
             for (ColumnMetadata column : table.columns())
-                addColumnToSchemaMutation(table, column, builder);
+                addColumnToSchemaMutation(table, view.isDseFormat(), column, builder);
 
             for (DroppedColumn column : table.droppedColumns.values())
                 addDroppedColumnToSchemaMutation(table, column, builder);
@@ -1410,6 +1446,9 @@ public final class SchemaKeyspace
         TableMetadata table = view.metadata;
         for (ColumnMetadata column : table.columns())
             dropColumnFromSchemaMutation(table, column, builder);
+
+        for (DroppedColumn column : table.droppedColumns.values())
+            dropDroppedColumnFromSchemaMutation(table, column, builder);
     }
 
     private static void addAlterViewToSchemaMutation(ViewMetadata before, ViewMetadata after, Mutation.SimpleBuilder builder)
@@ -1424,11 +1463,11 @@ public final class SchemaKeyspace
 
         // newly added columns
         for (ColumnMetadata column : columnDiff.entriesOnlyOnRight().values())
-            addColumnToSchemaMutation(after.metadata, column, builder);
+            addColumnToSchemaMutation(after.metadata, after.isDseFormat(), column, builder);
 
         // old columns with updated attributes
         for (ByteBuffer name : columnDiff.entriesDiffering().keySet())
-            addColumnToSchemaMutation(after.metadata, after.metadata.getColumn(name), builder);
+            addColumnToSchemaMutation(after.metadata, after.isDseFormat(), after.metadata.getColumn(name), builder);
     }
 
     private static void addIndexToSchemaMutation(TableMetadata table, IndexMetadata index, Mutation.SimpleBuilder builder)
@@ -1738,8 +1777,30 @@ public final class SchemaKeyspace
         return columns;
     }
 
+    /**
+     * The hidden columns of a view in DSE's format, from DSE's hidden_columns.
+     */
+    private static List<ColumnMetadata> fetchHiddenColumns(String keyspace, String view, Types types, UserFunctions functions)
+    {
+        String query = format("SELECT * FROM %s.%s WHERE keyspace_name = ? AND table_name = ?", SchemaConstants.SCHEMA_KEYSPACE_NAME, HIDDEN_COLUMNS);
+        List<ColumnMetadata> columns = new ArrayList<>();
+        for (UntypedResultSet.Row row : query(query, keyspace, view))
+        {
+            if (!"regular".equalsIgnoreCase(row.getString("kind")))
+                throw new ConfigurationException(format("The hidden column %s of materialized view %s.%s isn't a regular column",
+                                                        row.getString("column_name"), keyspace, view));
+            columns.add(createColumnFromRow(row, types, functions, false, true));
+        }
+        return columns;
+    }
+
     @VisibleForTesting
     public static ColumnMetadata createColumnFromRow(UntypedResultSet.Row row, Types types, UserFunctions functions, boolean isCounterTable)
+    {
+        return createColumnFromRow(row, types, functions, isCounterTable, false);
+    }
+
+    private static ColumnMetadata createColumnFromRow(UntypedResultSet.Row row, Types types, UserFunctions functions, boolean isCounterTable, boolean hidden)
     {
         String keyspace = row.getString("keyspace_name");
         String table = row.getString("table_name");
@@ -1763,6 +1824,10 @@ public final class SchemaKeyspace
                              "Column {}.{}.{} of type {} has a duration in a sorted position. The type is accepted " +
                              "for existing data, but cannot be used in new schema.",
                              keyspace, table, name, type.asCQL3Type());
+
+        boolean requiredForLiveness = row.has("required_for_liveness") && row.getBoolean("required_for_liveness");
+        if (hidden)
+            return new ColumnMetadata(keyspace, table, name, type, position, kind, null).withViewFlags(true, requiredForLiveness);
 
         ColumnMask mask = null;
         String query = format("SELECT * FROM %s.%s WHERE keyspace_name = ? AND table_name = ? AND column_name = ?",
@@ -1810,7 +1875,8 @@ public final class SchemaKeyspace
             mask = new ColumnMask((ScalarFunction) function, values);
         }
 
-        return new ColumnMetadata(keyspace, table, name, type, position, kind, mask);
+        ColumnMetadata column = new ColumnMetadata(keyspace, table, name, type, position, kind, mask);
+        return requiredForLiveness ? column.withViewFlags(false, true) : column;
     }
 
     private static Map<ByteBuffer, DroppedColumn> fetchDroppedColumns(String keyspace, String table, boolean isCounterTable)
@@ -1909,8 +1975,18 @@ public final class SchemaKeyspace
         String baseTableName = row.getString("base_table_name");
         boolean includeAll = row.getBoolean("include_all_columns");
         String whereClauseString = row.getString("where_clause");
+        ViewMetadata.Version version = viewVersion(keyspaceName, viewName, row);
 
         List<ColumnMetadata> columns = fetchColumns(keyspaceName, viewName, types, functions, false);
+        Set<ColumnIdentifier> names = new HashSet<>();
+        columns.forEach(column -> names.add(column.name));
+        for (ColumnMetadata hidden : fetchHiddenColumns(keyspaceName, viewName, types, functions))
+        {
+            if (!names.add(hidden.name))
+                throw new ConfigurationException(format("The hidden column %s of materialized view %s.%s has the name of another of its columns",
+                                                        hidden.name, keyspaceName, viewName));
+            columns.add(hidden);
+        }
 
         TableMetadata metadata =
             TableMetadata.builder(keyspaceName, viewName, TableId.fromUUID(row.getUUID("id")))
@@ -1931,7 +2007,18 @@ public final class SchemaKeyspace
             throw new RuntimeException(format("Unexpected error while parsing materialized view's where clause for '%s' (got %s)", viewName, whereClauseString));
         }
 
-        return new ViewMetadata(baseTableId, baseTableName, includeAll, whereClause, metadata);
+        return new ViewMetadata(baseTableId, baseTableName, includeAll, whereClause, metadata, version);
+    }
+
+    // DSE records the view format in views.version, and reads null as V0
+    private static ViewMetadata.Version viewVersion(String keyspaceName, String viewName, UntypedResultSet.Row row)
+    {
+        if (!row.has("version"))
+            return ViewMetadata.Version.V0;
+        int version = row.getInt("version");
+        if (version < 0 || version >= ViewMetadata.Version.values().length)
+            throw new ConfigurationException(format("Materialized view %s.%s has version %d, which this release doesn't know", keyspaceName, viewName, version));
+        return ViewMetadata.Version.values()[version];
     }
 
     private static UserFunctions fetchFunctions(String keyspaceName, Types types)
