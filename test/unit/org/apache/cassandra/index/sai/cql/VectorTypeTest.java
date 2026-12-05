@@ -641,6 +641,32 @@ public class VectorTypeTest extends VectorTester
     }
 
     @Test
+    public void testFilteringOnOperatorNotSupportedByIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, str text, v vector<float, 2>, v2 vector<float, 2>, PRIMARY KEY(pk))");
+        String strIndex = createIndex("CREATE CUSTOM INDEX ON %s(str) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(v2) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+
+        for (int i = 0; i < 10; i++)
+            execute("INSERT INTO %s (pk, str, v, v2) VALUES (?, ?, ?, ?)",
+                    i, i % 2 == 0 ? "a" : "b", vector((float) i, (float) i), vector((float) i, (float) i));
+
+        // The indexes on str and v2 don't support range or IN restrictions, and a hint can exclude the index on str, so
+        // these restrictions are applied by filtering.
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk FROM %s WHERE str > 'a' ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"),
+                       row(5), row(7), row(3));
+            assertRows(execute("SELECT pk FROM %s WHERE v2 > [4, 4] ORDER BY v ANN OF [0, 0] LIMIT 3 ALLOW FILTERING"),
+                       row(5), row(6), row(7));
+            assertRows(execute("SELECT pk FROM %s WHERE str IN ('b', 'c') ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"),
+                       row(5), row(7), row(3));
+            assertRows(execute("SELECT pk FROM %s WHERE str = 'b' ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING WITH excluded_indexes = {" + strIndex + '}'),
+                       row(5), row(7), row(3));
+        });
+    }
+
+    @Test
     public void testMultipleVectorsInMemoryWithPredicate()
     {
         createTable(KEYSPACE, "CREATE TABLE %s (pk int, val text, vec vector<float, 2>, PRIMARY KEY(pk))");
