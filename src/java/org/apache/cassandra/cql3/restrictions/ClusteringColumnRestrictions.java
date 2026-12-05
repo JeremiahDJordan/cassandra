@@ -197,6 +197,31 @@ final class ClusteringColumnRestrictions extends RestrictionSetWrapper
         return false;
     }
 
+    /**
+     * Checks if the restriction on the specified column would require filtering, rather than being handled by slices
+     *
+     * @param column the restricted column
+     * @return <code>true</code> if the restriction on the column requires filtering, <code>false</code> otherwise
+     */
+    public boolean needFiltering(ColumnMetadata column)
+    {
+        int position = 0;
+
+        for (SingleRestriction restriction : restrictions)
+        {
+            if (handleInFilter(restriction, position))
+            {
+                if (restriction.columns().contains(column))
+                    return true;
+                continue;
+            }
+
+            if (!restriction.isSlice())
+                position = restriction.lastColumn().position() + 1;
+        }
+        return false;
+    }
+
     @Override
     public void addToRowFilter(RowFilter filter,
                                IndexRegistry indexRegistry,
