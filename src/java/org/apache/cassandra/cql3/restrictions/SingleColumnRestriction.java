@@ -434,6 +434,24 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         }
 
         @Override
+        public boolean needsFiltering(Index.Group indexGroup, IndexHints indexHints)
+        {
+            boolean supportsSlice = false;
+            boolean supportsNeq = false;
+            for (Index index : indexGroup.getIndexes())
+            {
+                if (indexHints.excludes(index))
+                    continue;
+
+                supportsSlice |= slice.isSupportedBy(columnDef, index);
+                supportsNeq |= index.supportsExpression(columnDef, Operator.NEQ);
+            }
+
+            boolean hasSlice = hasBound(Bound.START) || hasBound(Bound.END);
+            return (hasSlice && !supportsSlice) || (!skippedValues.isEmpty() && !supportsNeq);
+        }
+
+        @Override
         public String toString()
         {
             return String.format("SLICE{%s, NOT IN %s}", slice, skippedValues);

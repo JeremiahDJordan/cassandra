@@ -348,6 +348,45 @@ public class AllowFilteringTest extends SAITester
         test("SELECT * FROM %s WHERE m_en[1] = 1 and not_indexed contains 2", true);
     }
 
+    @Test
+    public void testRangeAndNotEqualOnFrozenTupleAndUdt() throws Throwable
+    {
+        String udt = createType("CREATE TYPE %s (a int, b int)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, t frozen<tuple<int, int>>, u frozen<" + udt + ">, x int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(t) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(u) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(x) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (k, t, u, x) VALUES (0, (1, 2), {a: 1, b: 2}, 0)");
+        execute("INSERT INTO %s (k, t, u, x) VALUES (1, (2, 2), {a: 2, b: 2}, 1)");
+        execute("INSERT INTO %s (k, t, u, x) VALUES (2, (3, 1), {a: 3, b: 1}, 2)");
+        execute("INSERT INTO %s (k, t, u, x) VALUES (3, (0, 5), {a: 0, b: 5}, 3)");
+
+        // the indexes serve != but not ranges on these types
+        test("SELECT * FROM %s WHERE t != (2, 2)", false);
+        test("SELECT * FROM %s WHERE t > (1, 1) AND t != (2, 2)", true);
+        test("SELECT * FROM %s WHERE t > (1, 1) AND t NOT IN ((2, 2))", true);
+        test("SELECT * FROM %s WHERE u > {a: 1, b: 1} AND u != {a: 2, b: 2}", true);
+
+        beforeAndAfterFlush(() -> {
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE t != (2, 2)"),
+                                    row(0), row(2), row(3));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE t > (1, 1) AND t != (2, 2) ALLOW FILTERING"),
+                                    row(0), row(2));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE t > (1, 1) AND t NOT IN ((2, 2)) ALLOW FILTERING"),
+                                    row(0), row(2));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE t > (0, 9) AND t < (3, 0) AND t != (2, 2) ALLOW FILTERING"),
+                                    row(0));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE t >= (1, 2) AND t NOT IN ((2, 2), (3, 1)) ALLOW FILTERING"),
+                                    row(0));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE x >= 0 AND t > (1, 1) AND t != (2, 2) ALLOW FILTERING"),
+                                    row(0), row(2));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE u > {a: 1, b: 1} AND u != {a: 2, b: 2} ALLOW FILTERING"),
+                                    row(0), row(2));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE u <= {a: 2, b: 2} AND u NOT IN ({a: 2, b: 2}) ALLOW FILTERING"),
+                                    row(0), row(3));
+        });
+    }
+
     private void test(String query, boolean requiresAllowFiltering)
     {
         if (requiresAllowFiltering)

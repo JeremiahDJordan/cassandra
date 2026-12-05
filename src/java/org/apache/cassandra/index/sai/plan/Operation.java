@@ -157,8 +157,13 @@ public class Operation
                 // if operation of the group is AND, otherwise we are forced to create separate expressions,
                 // not-equals is combined with the range iff operator is AND.
                 {
+                    // An expression is only combined with one that uses the same index, as an index may serve
+                    // not-equals but not ranges, e.g. on a frozen tuple.
                     Expression range;
-                    if (perColumn.size() == 0 || op != OperationType.AND || e instanceof RowFilter.MapComparisonExpression)
+                    if (perColumn.size() == 0
+                        || op != OperationType.AND
+                        || e instanceof RowFilter.MapComparisonExpression
+                        || !Iterables.getLast(perColumn).context.equals(indexContext))
                     {
                         range = new Expression(indexContext);
                         perColumn.add(range);
