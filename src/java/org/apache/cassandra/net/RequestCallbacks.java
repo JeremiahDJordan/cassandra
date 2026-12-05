@@ -251,6 +251,8 @@ public class RequestCallbacks implements OutboundMessageCallbacks
     {
         final long createdAtNanos;
         final long expiresAtNanos;
+        // createdAtNanos can be the start of the client request, long before a speculative retry is sent
+        final long sentAtNanos;
 
         final InetAddressAndPort peer;
         public final RequestCallback callback;
@@ -260,6 +262,7 @@ public class RequestCallbacks implements OutboundMessageCallbacks
         {
             this.createdAtNanos = message.createdAtNanos();
             this.expiresAtNanos = message.expiresAtNanos();
+            this.sentAtNanos = preciseTime.now();
             this.peer = peer;
             this.callback = callback;
             this.requestVerb = message.verb();
