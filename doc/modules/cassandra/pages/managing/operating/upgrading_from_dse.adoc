@@ -1,0 +1,265 @@
+= Upgrading from DSE
+:navtitle: Upgrading from DSE
+:description: Upgrade a DSE 6.8 or 6.9 cluster in place with storage_compatibility_mode DSE_6_8 or DSE_6_9, and go back to DSE.
+
+A cluster of DSE 6.8.65 or a later 6.8 release, or DSE 6.9.26 or a later 6.9 release, upgrades in place one node at a
+time. Each node starts in `storage_compatibility_mode` `DSE_6_8` (from DSE 6.8) or `DSE_6_9` (from DSE 6.9). When every
+node runs in a DSE mode, the cluster moves to `UPGRADING`, then to `NONE`. Other DSE releases are untested. Other mode
+switches, or a DSE 6.8 cluster started in `DSE_6_9`, aren't guarded.
+
+In the DSE modes a node writes sstables (BTI `bb`), SAI indexes (`aa` in `DSE_6_8`, `ca` in `DSE_6_9`), batches, Paxos
+state, system tables, commit log segments and hints that DSE reads, computes its schema version as DSE does, and talks
+to DSE nodes. So DSE nodes and upgraded nodes can run in the cluster together, and a node in a DSE mode can go back to
+the DSE release it came from. There is no going back to DSE once any node has run in `UPGRADING`.
+
+The upgrade has these stages:
+
+. Before the first node upgrades, prepare DSE, the clients and the configuration of this release, and stop the
+operations the upgrade doesn't allow (<<before-you-start>>).
+. Upgrade the nodes one at a time, each into the DSE mode of its release (<<upgrading-each-node>>).
+. Until every node runs in `NONE`, some queries and operations aren't available (<<during-the-upgrade>>).
+. When every node runs in a DSE mode, do a rolling restart to `UPGRADING`, then one to `NONE` (<<finishing>>).
+
+Until the first node runs in `UPGRADING`, a node in a DSE mode can go back to DSE (<<going-back>>).
+
+[#before-you-start]
+== Before you start
+
+Do these before the first node upgrades.
+
+=== Features to remove or turn off
+
+On DseSimpleSnitch, switch the snitch (<<dse-settings>>) before turning a workload off. DseSimpleSnitch names a
+node's DC after its Search, Analytics and Graph workloads: `Cassandra` (none), `Solr` (Search alone), `Analytics`,
+`Graph`, `SearchAnalytics`, `SearchGraph`, `GraphAnalytics` or `SearchGraphAnalytics`, with the rack `rack1`. A node
+that restarts without one of its workloads gets another DC. DSE refuses to start it ("Cannot start node if snitch's
+data center ... differs from previous data center"), and starting it anyway with `-Dcassandra.ignore_dc=true` moves it
+out of the replicas the keyspaces have in its old DC.
+
+Remove or turn off:
+
+* DSE Search indexes, DSE Graph, Advanced Replication and SASI indexes.
+* Analytics (the `-k` start option, or `SPARK_ENABLED=1` in /etc/default/dse), DSEFS and AlwaysOn SQL
+(`enabled: false` under `dsefs_options` and `alwayson_sql_options` in dse.yaml), and the summary statistics of the
+performance service (`enabled: false` under `cluster_summary_stats_options` and `db_summary_stats_options`). The Spark
+master and the summary statistics run under DSE leases, which upgraded nodes don't serve: the Spark master stops when a
+node with a replica of its lease upgrades.
+* NodeSync and the backup service, in the rolling restart described in <<dse-settings>>.
+* Transparent data encryption. After turning `system_info_encryption` off, restart and drain each DSE node, so that no
+commit log segment or hints file it encrypted is left.
+* Materialized views. Create them again once every node runs in `NONE` with one schema version. A node in a DSE mode,
+or in `UPGRADING` after one, doesn't start while a view exists.
+* DateTieredCompactionStrategy, TieredCompactionStrategy and MemoryOnlyStrategy: ALTER the tables that use them to
+another compaction strategy.
+
+=== Access restrictions and permissions
+
+This release doesn't enforce DSE access restrictions. Remove them: UNRESTRICT the roles, REVOKE the row-level grants and
+UNRESTRICT ROWS the tables. These queries find them: a permission with `restricted` set or a resource that starts with
+`rows/`, and a table with a `DSE_RLACA` extension.
+
+[source,cql]
+----
+SELECT role, resource, permissions, restricted FROM system_auth.role_permissions;
+SELECT keyspace_name, table_name, extensions FROM system_schema.tables;
+----
+
+A node in a DSE mode doesn't start while its replica of `system_auth` or its schema has any.
+
+DSE writes UPDATE and TRUNCATE together for GRANT ALL and a creator's permissions. This release reads the pair as
+MODIFY, but a role granted only one of them loses it. GRANT MODIFY where the role should have both; this release has no
+permission for one of them alone.
+
+[#dse-settings]
+=== DSE settings
+
+Change these settings on every DSE node, in one rolling restart of DSE:
+
+* DseSimpleSnitch: GossipingPropertyFileSnitch, with the node's DC and rack, as `nodetool status` shows them, in
+cassandra-rackdc.properties. Keep the workloads in this restart, and turn Analytics and Graph off in a later one. The
+node keeps its DC and replicas.
+* NodeSync: `enabled: false` under `nodesync` in cassandra.yaml. DSE's NodeSync validations read from upgraded nodes
+with messages they don't take, and each such read fails and closes the connection. `nodetool nodesyncservice disable`
+isn't kept across a restart. Don't turn NodeSync on while any node runs this release.
+* Backup service: `enabled: false` under `backup_service` in cassandra.yaml, and run no backup or restore statements,
+such as RUN BACKUP, RESTORE and CLEAN BACKUPS: they send messages to every live token owner, and upgraded nodes don't
+take them.
+* With internode encryption, on DSE 6.9: `enable_legacy_ssl_storage_port: true` under `server_encryption_options` in
+cassandra.yaml. Use the same port numbers on every node.
+* With SAI indexes: add `-Ddse.disable_endpoint_group_range_reads=true` to the JVM options. DSE takes an upgraded node
+for the DSE release it ran, and without the option sends it multi-range reads, which it only sends to DSE nodes: SAI
+queries that a DSE node coordinates time out when an upgraded node is a replica. The option turns multi-range reads
+off, as in DSE before 6.8.2: SAI range reads that a DSE node coordinates are slower, as it reads the token ranges one
+at a time. Keep it while DSE nodes remain. Remove it once every node has left DSE, or, once every node runs DSE again
+after going back, at the next restart of each node (on DSE 6.9, the restart that <<going-back-69>> describes).
+
+=== Clients
+
+* Pin the drivers to native protocol V4.
+* Continuous paging, DSE Graph and DSE Search clients don't work while DSE nodes and upgraded nodes are mixed.
+* Upgraded nodes use PasswordAuthenticator. Give applications that log in with LDAP or Kerberos internal credentials,
+or keep them connected to DSE nodes while DSE nodes remain.
+
+=== Configuration of this release
+
+Prepare each node's cassandra.yaml and JVM options from DSE's:
+
+* Remove the DSE-only keys.
+* Use PasswordAuthenticator, CassandraAuthorizer and CassandraRoleManager for DSE's authentication classes.
+* Use the DSE node's snitch and cassandra-rackdc.properties: GossipingPropertyFileSnitch where the node ran
+DseSimpleSnitch (<<dse-settings>>), which this release doesn't have. For Ec2Snitch and Ec2MultiRegionSnitch, add
+`ec2_naming_scheme=legacy` to cassandra-rackdc.properties.
+* Set `paxos_variant: v1`, with the default `paxos_state_purging`.
+* With internode encryption, set `server_encryption_options.legacy_ssl_storage_port_enabled: true`, without
+`optional: true`. Keep it until every node runs in `NONE`.
+* Set `storage_compatibility_mode` to `DSE_6_8` or `DSE_6_9`, as the node's DSE release.
+* Until every node runs in `NONE`, leave off `partition_denylist_enabled` and `-Dcassandra.autorepair.enable`, whose
+tables are added in `NONE`.
+* DSE audits only the requests its nodes coordinate. If audit logging is required, configure it on the upgraded nodes
+too (xref:cassandra:managing/operating/auditlogging.adoc[Audit logging]).
+
+A node in a DSE mode refuses some settings (<<refused-settings>>), and doesn't start with others
+(<<startup-settings>>).
+
+[#operations]
+=== Operations to stop
+
+Once the changes above are made, and before the first node upgrades, stop these until every node runs in `NONE` and
+`nodetool describecluster` shows one schema version for all of them, or every node runs DSE again after going back (on
+DSE 6.9, after the restart that <<going-back-69>> describes):
+
+* Repair of any kind: turn off the OpsCenter Repair Service and scheduled `nodetool repair`, and let running repairs
+finish. Finish the upgrade within `gc_grace_seconds`.
+* Schema changes, TRUNCATE (also over JMX), GRANT, REVOKE, CREATE and DROP of roles and users, ADD and DROP IDENTITY
+and ALTER ROLE ... ACCESS FROM CIDRS, on DSE nodes too. Nodes in a DSE mode, or in `UPGRADING` after one, refuse those
+that clients request; a node in `NONE` takes them.
+* Other role and permission changes, such as ALTER ROLE ... WITH PASSWORD: upgraded nodes take them, but DSE doesn't
+invalidate the auth caches of upgraded nodes when roles or permissions change.
+
+While any node runs in a DSE mode, also don't stream, bootstrap, decommission, move, remove or replace a node, and
+don't run `nodetool import`, `refresh` or `resetlocalschema`: DSE has no definition of the repair, streaming and
+bootstrap messages it would exchange with this release.
+
+[#upgrading-each-node]
+== Upgrading each node
+
+One node at a time:
+
+. On DSE, `nodetool disablebinary`, and wait for the requests in flight.
+. `nodetool replaybatchlog`.
+. Wait until `nodetool listendpointspendinghints` lists no hints.
+. `nodetool drain`, and stop DSE.
+. If DSE was killed or its drain failed, check that no `+*_txn_*.log+` file is left in a data directory. If one is,
+start DSE again with `start_native_transport: false`, drain it and stop it.
+. Install this release with the mode set, and start it.
+
+A node in a DSE mode replays the commit log segments DSE left, then deletes them. This release reads the hints files DSE
+left in every `storage_compatibility_mode`, `UPGRADING` and `NONE` included, and delivers them. So DSE's writes and
+hints are kept if DSE was killed or its drain failed, except those of DSE's own tables this release doesn't have, such
+as NodeSync's.
+
+At each start in a DSE mode, DSE nodes the node connects to before it learns their messaging version may log
+"Unexpected error while negotiating internode protocol handshake" with an IndexOutOfBoundsException; the node then
+connects at DSE's version.
+
+[#during-the-upgrade]
+== During the upgrade
+
+* A node in a DSE mode refuses the filters DSE doesn't have, such as OR and range comparisons on map entries, GROUP BY
+functions, ANN options, index hints and optimizer options.
+* ANN queries and filters with user expressions fail when a DSE node is a replica: upgraded nodes read the vector
+indexes of DSE 6.9, but DSE nodes can't take these queries from them.
+* The replicated system keyspaces keep DSE's definitions until a node runs in `NONE`, and trace sessions are written
+without the port columns.
+
+<<operations>> lists the operations to stop, and until when.
+
+[#finishing]
+== Finishing the upgrade
+
+When every node runs in a DSE mode, do a rolling restart to `UPGRADING`, then one to `NONE`. There is no going back to
+DSE once any node has run in `UPGRADING`.
+
+In `UPGRADING` and `NONE`, a fully qualified statement prepared on a connection with a keyspace (USE) gets another ID,
+the hash of the query without the keyspace. A driver that prepares it again on a node that doesn't have it can fail
+that request with an ID mismatch, once on each such node.
+
+Once the live nodes agree on the schema, a node in `NONE` adds the grants DSE made to
+`system_auth.resource_role_permissons_index`, once; until then it finds the grants on a dropped resource by reading all
+of `system_auth.role_permissions`.
+
+Once every node runs in `NONE` and `nodetool describecluster` shows one schema version for all of them, repair. The
+operations in <<operations>> can then resume, materialized views can be created again, and
+`partition_denylist_enabled` and `-Dcassandra.autorepair.enable` turned on.
+
+[#going-back]
+== Going back to DSE
+
+Only a node in a DSE mode can go back, to the DSE release it came from, and only while no node has run in
+`UPGRADING`. One node at a time:
+
+. `nodetool disablebinary`, and wait for the requests in flight.
+. Wait until the node holds no hints for any node.
+. `nodetool drain`, which also waits for sstable deletions in the DSE modes, and stop the node.
+. Check that no `+*_txn_*.log+` file is left in a data directory. If one is, start the node again in the mode with
+`start_native_transport: false`, drain it and stop it.
+. Delete this release's `+*-controller-config.JSON+` files and saved caches.
+. Install the DSE release the node came from, with its configuration as prepared for the upgrade
+(GossipingPropertyFileSnitch where it ran DseSimpleSnitch, and Analytics and Graph still off), and start it at least one
+second after this release last started.
+
+The wait for the hints and the drain are recommended; the steps that follow them are needed after a crash too. Every
+other file stays: DSE replays the commit log segments and delivers the hints a node in a DSE mode writes, also after it
+was killed, and reads the writes and Paxos state of the upgrade.
+
+Turn NodeSync, the backup service, Analytics, DSEFS, AlwaysOn SQL and the summary statistics on again only once every
+node runs DSE again, and on DSE 6.9 after the restart below. Repair and the other operations in <<operations>> resume
+at the same point.
+
+[#going-back-69]
+=== Going back to DSE 6.9
+
+Once every node runs DSE again, restart the nodes one at a time, those that stayed on DSE first and those that went back
+last, without `-Ddse.disable_endpoint_group_range_reads`. DSE 6.8 doesn't need this.
+
+Until then, DSE 6.9 keeps a non-DSE messaging version for a node that went back: repair can fail, NodeSync, backup and
+auth cache invalidation messages and multi-range reads aren't sent, and encrypted connections use `ssl_storage_port`.
+So keep `enable_legacy_ssl_storage_port` and don't repair before the restart. Until the last node has restarted, SAI
+queries that a restarted node coordinates can time out, and a node that hasn't restarted yet can log an
+IllegalArgumentException from `HintMessage$Encoded.serializedSize` when it sends hints to a node that went back; it
+keeps those hints and delivers them after its restart.
+
+Then check, in the debug.log of each node, that the last "Starting handshake with peer" line for each other node shows
+`handshake version: dse(`, not 11 or 12, and that `nodetool repair` passes. If not, stop every node, then start them.
+
+[#reference]
+== Reference
+
+[#refused-settings]
+=== Settings a node in a DSE mode refuses
+
+A node in a DSE mode refuses, naming each, settings with which it would write sstables, SAI indexes, commit log segments
+or hints DSE doesn't read:
+
+* an `sstable.selected_format` other than `bti` (the default), and sstable formats other than `big` and `bti`
+* `-Dcassandra.trie_index_format_version` other than `bb`
+* `-Dcassandra.sstable.checksums.type` other than CRC32
+* `flush_compression` `adaptive` or `none`
+* `-Dcassandra.sstable.compression.selector.class`
+* `-Dcassandra.sai.immutable_components=true`
+* `-Dcassandra.sai.latest.version` and `-Dcassandra.sai.version.selector.class`, which choose another SAI version than
+the mode's
+* a `commitlog_compression` or `hints_compression` other than LZ4Compressor, SnappyCompressor and DeflateCompressor
+* `transparent_data_encryption_options`
+* `local_system_data_file_directory`: DSE reads its system tables only from the data directories
+
+[#startup-settings]
+=== Settings a node doesn't start with
+
+A node in a DSE mode, or in `UPGRADING` after one, doesn't start with a network or CIDR authorizer, a mutual TLS
+authenticator or `-Dcassandra.index.unknown_custom_class.ignore=true`.
+
+=== storage_compatibility_mode values
+
+`DSE_6_8`:: For nodes upgraded from DSE 6.8.65 or a later 6.8 release. Writes SAI indexes in version `aa`.
+`DSE_6_9`:: For nodes upgraded from DSE 6.9.26 or a later 6.9 release. Writes SAI indexes in version `ca`.
