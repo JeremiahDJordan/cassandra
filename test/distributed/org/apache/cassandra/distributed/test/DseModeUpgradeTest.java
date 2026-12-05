@@ -21,7 +21,9 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -32,11 +34,14 @@ import org.junit.Test;
 import com.datastax.driver.core.ProtocolVersion;
 import com.datastax.driver.core.Session;
 import com.datastax.driver.core.exceptions.UnauthorizedException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.auth.AuthKeyspace;
 import org.apache.cassandra.auth.RoleResource;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
@@ -52,9 +57,13 @@ import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.DseFixtures.DseNode;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.nodes.Nodes;
+import org.apache.cassandra.nodes.TruncationRecord;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.utils.FBUtilities;
+import org.msgpack.jackson.dataformat.MessagePackFactory;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SUPERUSER_SETUP_DELAY_MS;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
@@ -68,7 +77,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * A node starts in storage_compatibility_mode DSE_6_8 or DSE_6_9 on the files a DSE node of that release left, with
  * DSE's schema version, its system keyspaces and its data, then moves to UPGRADING and NONE; nodes in DSE_6_8 restarted
- * one at a time to UPGRADING and NONE agree on the schema version, and take changes of roles and permissions.
+ * one at a time to UPGRADING and NONE agree on the schema version, and take TRUNCATE and changes of roles and
+ * permissions.
  */
 public class DseModeUpgradeTest extends TestBaseImpl
 {
@@ -87,7 +97,8 @@ public class DseModeUpgradeTest extends TestBaseImpl
     /**
      * Two nodes in DSE_6_8 restart one at a time to UPGRADING, then to NONE, and agree on the schema version after each
      * restart: a node in UPGRADING computes it as DSE does while the other runs in DSE_6_8, and the auth tables a node
-     * in NONE adds reach the other. Both start without DSE files, which the fixtures hold for single nodes only.
+     * in NONE adds reach the other. Both start without DSE files, which the fixtures hold for single nodes only. Both
+     * coordinators take TRUNCATE throughout.
      */
     @Test
     public void testRollingRestarts() throws Throwable
@@ -95,14 +106,18 @@ public class DseModeUpgradeTest extends TestBaseImpl
         try (Cluster cluster = Cluster.build(2).withConfig(config -> config.with(NETWORK, GOSSIP).set("storage_compatibility_mode", "DSE_6_8")).start())
         {
             UUID dseVersion = assertAgreement(cluster);
+            assertTruncates(cluster);
             restart(cluster.get(1), "UPGRADING");
             assertThat(assertAgreement(cluster)).isEqualTo(dseVersion);
+            assertTruncates(cluster);
             restart(cluster.get(2), "UPGRADING");
             assertThat(assertAgreement(cluster)).isNotEqualTo(dseVersion);
+            assertTruncates(cluster);
             restart(cluster.get(1), "NONE");
             assertAgreement(cluster);
             assertThat(cluster.get(2).callOnInstance(() -> Schema.instance.getTableMetadata(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.IDENTITY_TO_ROLES) != null))
             .isTrue();
+            assertTruncates(cluster);
             restart(cluster.get(2), "NONE");
             assertAgreement(cluster);
         }
@@ -279,6 +294,75 @@ public class DseModeUpgradeTest extends TestBaseImpl
     {
         restart(node, mode);
         cluster.forEach(other -> ClusterUtils.awaitRingStatus(other, node, "Up"));
+    }
+
+    // system_traces.sessions is on both nodes, as clients can't create a table before NONE
+    private static void assertTruncates(Cluster cluster)
+    {
+        for (int coordinator = 1; coordinator <= 2; coordinator++)
+        {
+            cluster.coordinator(coordinator).execute("INSERT INTO system_traces.sessions (session_id, request) VALUES (?, 'r')", ConsistencyLevel.ALL, UUID.randomUUID());
+            cluster.coordinator(coordinator).execute("TRUNCATE system_traces.sessions", ConsistencyLevel.ALL);
+            assertRows(cluster.coordinator(coordinator).execute("SELECT session_id FROM system_traces.sessions", ConsistencyLevel.ALL));
+        }
+    }
+
+    /**
+     * A truncation in DSE_6_9 is also recorded in DSE's nodes/local, which keeps its other keys, and a record that
+     * missed the file reaches it at the next start or at a drain.
+     */
+    @Test
+    public void testTruncationRecords() throws Throwable
+    {
+        try (Cluster cluster = cluster(DseNode.DSE_6_9_26, "DSE_6_9", config -> {}))
+        {
+            IInvokableInstance node = cluster.get(1);
+            Path nodes = Paths.get((String) node.config().get("metadata_directory")).resolve("nodes");
+            JsonNode dse = readLocal(nodes);
+            node.startup();
+
+            cluster.coordinator(1).execute("TRUNCATE ks.t", ConsistencyLevel.ALL);
+            assertRows(node.executeInternal("SELECT count(*) FROM ks.t"), row(0L));
+            UUID table = node.callOnInstance(() -> Schema.instance.getTableMetadata("ks", "t").id.asUUID());
+            assertMirrored(node, nodes, table);
+            JsonNode local = readLocal(nodes);
+            dse.fieldNames().forEachRemaining(key -> {
+                if (!key.equals("truncated_at"))
+                    assertThat(local.get(key)).as(key).isEqualTo(dse.get(key));
+            });
+
+            UUID atStart = UUID.randomUUID();
+            addTruncationRecord(node, atStart);
+            node.shutdown().get();
+            node.startup();
+            assertMirrored(node, nodes, atStart);
+
+            UUID atDrain = UUID.randomUUID();
+            addTruncationRecord(node, atDrain);
+            node.nodetoolResult("drain").asserts().success();
+            assertMirrored(node, nodes, atDrain);
+            node.shutdown().get();
+        }
+    }
+
+    private static void addTruncationRecord(IInvokableInstance node, UUID table)
+    {
+        node.runOnInstance(() -> Nodes.local().update(info -> info.addTruncationRecord(table, new TruncationRecord(CommitLogPosition.NONE, System.currentTimeMillis())), true));
+    }
+
+    private static void assertMirrored(IInvokableInstance node, Path nodes, UUID table) throws IOException
+    {
+        List<Long> record = node.callOnInstance(() -> {
+            CommitLogPosition position = SystemKeyspace.getTruncatedPosition(TableId.fromUUID(table));
+            return Arrays.asList(SystemKeyspace.getTruncatedAt(TableId.fromUUID(table)), position.segmentId, (long) position.position);
+        });
+        JsonNode mirrored = readLocal(nodes).path("truncated_at").path(table.toString());
+        assertThat(Arrays.asList(mirrored.path(0).asLong(), mirrored.path(1).asLong(), mirrored.path(2).asLong())).isEqualTo(record);
+    }
+
+    private static JsonNode readLocal(Path nodes) throws IOException
+    {
+        return new ObjectMapper(new MessagePackFactory()).readTree(nodes.resolve("local").toFile()); // checkstyle: permit this instantiation
     }
 
     private static void restart(IInvokableInstance node, String mode) throws Exception
