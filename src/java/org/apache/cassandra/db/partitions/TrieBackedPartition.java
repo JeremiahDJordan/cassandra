@@ -162,21 +162,18 @@ public class TrieBackedPartition implements Partition
 
     protected static ContentBuilder build(UnfilteredRowIterator iterator, boolean collectDataSize)
     {
-        return build(iterator, iterator.metadata(), collectDataSize);
+        return build(iterator, new ContentBuilder(iterator.metadata(), iterator.partitionLevelDeletion(), iterator.isReverseOrder(), collectDataSize));
     }
 
-    /// Build the content of the given iterator, keying cells with the column ids of the given version of the table's
-    /// metadata, which may be another one than the iterator's.
-    protected static ContentBuilder build(UnfilteredRowIterator iterator, TableMetadata metadata, boolean collectDataSize)
+    protected static <B extends ContentBuilder> B build(UnfilteredRowIterator iterator, B builder)
     {
-        ContentBuilder builder = new ContentBuilder(metadata, iterator.partitionLevelDeletion(), iterator.isReverseOrder(), collectDataSize);
-
         builder.addStatic(iterator.staticRow());
 
         while (iterator.hasNext())
             builder.addUnfiltered(iterator.next());
 
-        return builder.complete();
+        builder.complete();
+        return builder;
     }
 
     /// Create a row with the given properties and content, making sure to copy all off-heap data to keep it alive when
