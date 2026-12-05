@@ -17,6 +17,9 @@
 package org.apache.cassandra.config;
 
 import java.util.HashMap;
+import java.util.Map;
+
+import com.google.common.collect.ImmutableMap;
 
 import org.junit.After;
 import org.junit.Before;
@@ -32,8 +35,11 @@ import org.apache.cassandra.auth.IAuthenticator;
 import org.apache.cassandra.auth.MutualTlsAuthenticator;
 import org.apache.cassandra.auth.MutualTlsWithPasswordFallbackAuthenticator;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -45,7 +51,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A node on the DSE upgrade path doesn't start with a materialized view, a network or CIDR authorizer, a mutual TLS
- * authenticator, or ignoring index classes it doesn't have.
+ * authenticator, or ignoring index classes it doesn't have, and a node in a DSE mode doesn't load tables whose
+ * compaction or compression this release doesn't have.
  */
 public class DseModeStartChecksTest extends CQLTester
 {
@@ -128,6 +135,50 @@ public class DseModeStartChecksTest extends CQLTester
         {
             DatabaseDescriptor.getAutoRepairConfig().setAutoRepairSchedulingEnabled(false);
         }
+    }
+
+    @Test
+    public void testTableOptions()
+    {
+        String table = createTable("CREATE TABLE %s (k int PRIMARY KEY)");
+        // as DSE leaves them in the schema
+        assertLoadRefused(table, ImmutableMap.of("class", "org.apache.cassandra.db.compaction.DateTieredCompactionStrategy"), null,
+                          "Unable to find compaction strategy class 'org.apache.cassandra.db.compaction.DateTieredCompactionStrategy'");
+        assertLoadRefused(table, null, ImmutableMap.of("class", "org.apache.cassandra.io.compress.EncryptingLZ4Compressor", "chunk_length_in_kb", "64"),
+                          "Could not create Compression for type org.apache.cassandra.io.compress.EncryptingLZ4Compressor");
+        assertLoadRefused(table, ImmutableMap.of("class", "org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy", "split_during_flush", "true"), null,
+                          "Properties specified [split_during_flush]");
+    }
+
+    /**
+     * A node in a DSE mode doesn't load a table with these stored options, and names it.
+     */
+    private static void assertLoadRefused(String table, Map<String, String> compaction, Map<String, String> compression, String cause)
+    {
+        UntypedResultSet.Row stored = QueryProcessor.executeInternal("SELECT compaction, compression FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?", KEYSPACE, table).one();
+        setStoredOptions(table, compaction, compression);
+        try
+        {
+            for (StorageCompatibilityMode dseMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9 })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(dseMode);
+                assertThatThrownBy(SchemaKeyspace::fetchNonSystemKeyspaces).isInstanceOf(ConfigurationException.class)
+                                                                           .hasMessageStartingWith(KEYSPACE + '.' + table + ": " + cause)
+                                                                           .hasMessageEndingWith(". ALTER it on DSE before the upgrade");
+            }
+        }
+        finally
+        {
+            setStoredOptions(table, stored.getFrozenTextMap("compaction"), stored.getFrozenTextMap("compression"));
+        }
+    }
+
+    private static void setStoredOptions(String table, Map<String, String> compaction, Map<String, String> compression)
+    {
+        if (compaction != null)
+            QueryProcessor.executeInternal("UPDATE system_schema.tables SET compaction = ? WHERE keyspace_name = ? AND table_name = ?", compaction, KEYSPACE, table);
+        if (compression != null)
+            QueryProcessor.executeInternal("UPDATE system_schema.tables SET compression = ? WHERE keyspace_name = ? AND table_name = ?", compression, KEYSPACE, table);
     }
 
     private static void assertStartRefused(String refusal)
