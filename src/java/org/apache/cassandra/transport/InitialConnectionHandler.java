@@ -111,10 +111,10 @@ public class InitialConnectionHandler extends ByteToMessageDecoder
                     long bodySizeInBytes = inbound.header.bodySizeInBytes;
                     if (version.isSmallerThan(ProtocolVersion.V5))
                     {
-                        // no need to configure the pipeline asynchronously in this case
-                        // the capacity obtained from allocator for the STARTUP message
-                        // is released when flushed by the legacy dispatcher/flusher so
-                        // there's no need to explicitly release that here either.
+                        // no need to configure the pipeline asynchronously in this case.
+                        // No capacity is allocated for the STARTUP message, and the
+                        // LegacyDispatchHandler releases the allocator's reference when
+                        // the channel closes.
                         configurator.configureLegacyPipeline(ctx, ClientResourceLimits.getAllocatorForEndpoint(remoteAddress));
                     }
 
