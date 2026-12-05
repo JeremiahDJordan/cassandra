@@ -491,18 +491,39 @@ public class BTreeRow extends AbstractRow
     @Override
     public Row purge(DeletionPurger purger, int nowInSec, boolean enforceStrictLiveness)
     {
+        // when enforceStrictLiveness is set, a row is considered dead when it's PK liveness info is not live;
+        // PURGE_ALL is only used on complete rows, so it drops such a row
+        if (enforceStrictLiveness && purger == DeletionPurger.PURGE_ALL && !primaryKeyLivenessInfo.isLive(nowInSec))
+            return null;
+
         if (!hasDeletion(nowInSec))
             return this;
 
         LivenessInfo newInfo = purger.shouldPurge(primaryKeyLivenessInfo, nowInSec) ? LivenessInfo.EMPTY : primaryKeyLivenessInfo;
         Deletion newDeletion = purger.shouldPurge(deletion.time()) ? Deletion.LIVE : deletion;
 
-        // when enforceStrictLiveness is set, a row is considered dead when it's PK liveness info is not present
-        if (enforceStrictLiveness && newDeletion.isLive() && newInfo.isEmpty())
-            return null;
-
-        Function<ColumnData, ColumnData> columnDataPurger = (cd) -> cd.purge(purger, nowInSec);
+        // other purges can see a part of a row whose newer liveness info is in another sstable: they keep the row's own
+        // dead liveness info with its cells while a row deletion is left or another sstable or memtable can hold a part
+        // of the row, and otherwise drop its live data and keep its remaining deletions
+        boolean purgedLiveness = enforceStrictLiveness && newInfo.isEmpty() && !primaryKeyLivenessInfo.isEmpty();
+        if (purgedLiveness && !(newDeletion.isLive() && purger.seesWholePartition()))
+        {
+            newInfo = primaryKeyLivenessInfo;
+            purgedLiveness = false;
+        }
+        Function<ColumnData, ColumnData> columnDataPurger = purgedLiveness
+                                                            ? (cd) -> deletionsOnly(cd.purge(purger, nowInSec))
+                                                            : (cd) -> cd.purge(purger, nowInSec);
         return update(newInfo, newDeletion, BTree.transformAndFilter(btree, columnDataPurger));
+    }
+
+    private static ColumnData deletionsOnly(ColumnData cd)
+    {
+        if (cd == null || cd.column().isSimple())
+            return cd == null || ((Cell<?>) cd).isTombstone() ? cd : null;
+
+        ComplexColumnData complex = (ComplexColumnData) cd;
+        return complex.transformAndFilter(complex.complexDeletion(), (cell) -> cell.isTombstone() ? cell : null);
     }
 
     @Override
