@@ -203,6 +203,11 @@ Upgrading
       minimum and maximum values are 24 bytes long can't be told apart and returns wrong results. HCD 1.x can't read the
       DESC decimal indexes written by this release: rebuild them on the HCD 1.x nodes that receive such SSTables by
       streaming, and after rolling back to HCD 1.x.
+    - Native transport connections that do not reach READY (STARTUP and, if required, authentication) within the
+      new native_transport_auth_timeout, 15000ms by default, are closed. The timeout starts when the TCP connection
+      is established and includes TLS negotiation. Set it to 0ms to disable it. It can be changed at runtime through
+      StorageServiceMBean for new connections, and closed connections are counted in the AuthTimeout client metric.
+      (CASSANDRA-21756)
 
 5.0.7
 ======
