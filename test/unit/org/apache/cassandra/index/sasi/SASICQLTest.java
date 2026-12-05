@@ -364,4 +364,74 @@ public class SASICQLTest extends CQLTester
                                   InvalidQueryException.class,
                                   "SELECT * FROM %s WHERE v IN (200, 250, 300)");
     }
+
+    @Test
+    public void testExpressionsNotAppliedBySASI() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int primary key, v int, w int, x int, s text, c text, t text, a ascii, l list<int>, fl frozen<list<int>>, m map<int, int>, fm frozen<map<int, int>>);");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'org.apache.cassandra.index.sasi.SASIIndex' WITH OPTIONS = {'mode': 'SPARSE'};");
+        createIndex("CREATE CUSTOM INDEX ON %s (w) USING 'org.apache.cassandra.index.sasi.SASIIndex';");
+        createIndex("CREATE CUSTOM INDEX ON %s (s) USING 'org.apache.cassandra.index.sasi.SASIIndex';");
+        createIndex("CREATE CUSTOM INDEX ON %s (c) USING 'org.apache.cassandra.index.sasi.SASIIndex' WITH OPTIONS = " +
+                    "{'analyzer_class': 'org.apache.cassandra.index.sasi.analyzer.NonTokenizingAnalyzer', 'case_sensitive': 'false'};");
+        createIndex("CREATE CUSTOM INDEX ON %s (full(fl)) USING 'org.apache.cassandra.index.sasi.SASIIndex';");
+
+        for (int i = 0; i < 4; i++)
+            execute("INSERT INTO %s (pk, v, w, x, s, c, t, a, l, fl, m, fm) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                    i, i, i, i, "s" + i, "c" + i, "t" + i, "a" + i, list(i), list(i), map(i, i), map(i, i));
+
+        assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE, "SELECT pk FROM %s WHERE v != 1");
+        assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE, "SELECT pk FROM %s WHERE v NOT IN (1)");
+        assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE, "SELECT pk FROM %s WHERE v BETWEEN 1 AND 2");
+        assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE, "SELECT pk FROM %s WHERE fl CONTAINS 2");
+
+        beforeAndAfterFlush(() -> {
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v != 1 ALLOW FILTERING"), row(0), row(2), row(3));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE s != 's1' ALLOW FILTERING"), row(0), row(2), row(3));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v NOT IN (1) ALLOW FILTERING"), row(0), row(2), row(3));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v BETWEEN 1 AND 2 ALLOW FILTERING"), row(1), row(2));
+
+            // with an expression SASI evaluates
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND v != 1 ALLOW FILTERING"), row(2), row(3));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE w > 0 AND v != 1 ALLOW FILTERING"), row(2), row(3));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND c != 'C2' ALLOW FILTERING"), row(1), row(3));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND v NOT IN (1) ALLOW FILTERING"), row(2), row(3));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE w > 0 AND w NOT IN (1) ALLOW FILTERING"), row(2), row(3));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND x NOT IN (2) ALLOW FILTERING"), row(1), row(3));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND x BETWEEN 2 AND 3 ALLOW FILTERING"), row(2), row(3));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND x IN (2, 5) ALLOW FILTERING"), row(2));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND l CONTAINS 2 ALLOW FILTERING"), row(2));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND fl CONTAINS 2 ALLOW FILTERING"), row(2));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND l NOT CONTAINS 2 ALLOW FILTERING"), row(1), row(3));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND m CONTAINS KEY 2 ALLOW FILTERING"), row(2));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND m[2] = 2 ALLOW FILTERING"), row(2));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND fm[2] = 2 ALLOW FILTERING"), row(2));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND m NOT CONTAINS KEY 2 ALLOW FILTERING"), row(1), row(3));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND pk != 2 ALLOW FILTERING"), row(1), row(3));
+
+            // ranges on text columns, unindexed and with a literal index, which doesn't serve them
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND t > 't1' ALLOW FILTERING"), row(2), row(3));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND t >= 't1' AND t < 't3' ALLOW FILTERING"), row(1), row(2));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND a <= 'a2' ALLOW FILTERING"), row(1), row(2));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE w > 0 AND s <= 's2' ALLOW FILTERING"), row(1), row(2));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND c > 'c1' ALLOW FILTERING"), row(2), row(3));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE w > 0 AND s LIKE 's2%%' AND s > 's1' ALLOW FILTERING"), row(2));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND c > 'c0' AND c != 'C2' ALLOW FILTERING"), row(1), row(3));
+        });
+
+        // the excluded value is only in the index range of the first SSTable, and row 5 has no value for c
+        execute("INSERT INTO %s (pk, v, c) VALUES (4, 4, 'x');");
+        execute("INSERT INTO %s (pk, v) VALUES (5, 5);");
+        execute("INSERT INTO %s (pk, v, c) VALUES (6, 6, 'C6');");
+        flush();
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND c != 'C2' ALLOW FILTERING"), row(1), row(3), row(4), row(6));
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v > 0 AND c > 'A' AND c != 'c6' ALLOW FILTERING"), row(1), row(2), row(3), row(4));
+
+        // a range and LIKE on a descending clustering column with a literal index
+        createTable("CREATE TABLE %s (pk int, k int, c text, PRIMARY KEY (pk, k, c)) WITH CLUSTERING ORDER BY (k ASC, c DESC);");
+        createIndex("CREATE CUSTOM INDEX ON %s (c) USING 'org.apache.cassandra.index.sasi.SASIIndex' WITH OPTIONS = {'is_literal': 'true'};");
+        for (int i = 0; i < 4; i++)
+            execute("INSERT INTO %s (pk, k, c) VALUES (?, 0, ?);", i, "s" + i);
+        beforeAndAfterFlush(() -> assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE c LIKE 's2%%' AND c > 's1' ALLOW FILTERING"), row(2)));
+    }
 }
