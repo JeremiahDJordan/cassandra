@@ -39,6 +39,7 @@ import org.apache.cassandra.net.AsyncChannelPromise;
 import org.apache.cassandra.transport.messages.ErrorMessage;
 import org.apache.cassandra.transport.messages.StartupMessage;
 import org.apache.cassandra.transport.messages.SupportedMessage;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 
 /**
  * Added to the Netty pipeline whenever a new Channel is initialized. This handler only processes
@@ -111,10 +112,10 @@ public class InitialConnectionHandler extends ByteToMessageDecoder
                     long bodySizeInBytes = inbound.header.bodySizeInBytes;
                     if (version.isSmallerThan(ProtocolVersion.V5))
                     {
-                        // no need to configure the pipeline asynchronously in this case
-                        // the capacity obtained from allocator for the STARTUP message
-                        // is released when flushed by the legacy dispatcher/flusher so
-                        // there's no need to explicitly release that here either.
+                        // no need to configure the pipeline asynchronously in this case.
+                        // No capacity is allocated for the STARTUP message, and the
+                        // LegacyDispatchHandler releases the allocator's reference when
+                        // the channel closes.
                         configurator.configureLegacyPipeline(ctx, ClientResourceLimits.getAllocatorForEndpoint(remoteAddress));
                     }
 
@@ -165,9 +166,9 @@ public class InitialConnectionHandler extends ByteToMessageDecoder
                         }
                         else
                         {
-                            ErrorMessage message = ErrorMessage.fromException(new ProtocolException(String.format("Unexpected error %s", error.getMessage())));
-                            Envelope encoded = message.encode(version);
-                            ctx.writeAndFlush(encoded);
+                            JVMStabilityInspector.inspectThrowable(error);
+                            // the exception handler answers on the STARTUP's stream, and counts and logs the error
+                            ctx.fireExceptionCaught(ErrorMessage.wrap(error, startup.getStreamId()));
                         }
                     });
                     break;
