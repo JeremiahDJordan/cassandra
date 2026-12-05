@@ -236,14 +236,17 @@ public class HintsDescriptorTest
         // Verify that currentStorageVersion() returns the correct version based on storage compatibility mode
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {
-            int expectedVersion = mode.storageMessagingVersion();
+            int expectedVersion = mode.commitLogAndHintsMessagingVersion();
 
             switch (mode)
             {
-                case CASSANDRA_4:
-                case HCD_1:
                 case DSE_6_8:
                 case DSE_6_9:
+                    assertEquals("Mode " + mode + " should use VERSION_3014 for hints storage",
+                                 MessagingService.VERSION_3014, expectedVersion);
+                    break;
+                case CASSANDRA_4:
+                case HCD_1:
                     // These modes should use VERSION_40 for storage
                     assertEquals("Mode " + mode + " should use VERSION_40 for hints storage",
                                  MessagingService.VERSION_40, expectedVersion);

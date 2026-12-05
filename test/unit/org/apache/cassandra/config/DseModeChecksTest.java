@@ -25,6 +25,8 @@ import org.apache.cassandra.config.EncryptionOptions.ServerEncryptionOptions;
 import org.apache.cassandra.config.EncryptionOptions.ServerEncryptionOptions.InternodeEncryption;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.io.compress.DeflateCompressor;
+import org.apache.cassandra.io.compress.ZstdCompressor;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.paxos.Paxos;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -58,6 +60,16 @@ public class DseModeChecksTest
         assertRefused("paxos_variant: v2", c -> c.paxos_variant = Config.PaxosVariant.v2);
         assertRefused("paxos_variant: v1_without_linearizable_reads_or_rejected_writes",
                       c -> c.paxos_variant = Config.PaxosVariant.v1_without_linearizable_reads_or_rejected_writes);
+
+        assertAccepted(c -> {
+            c.commitlog_compression = new ParameterizedClass("LZ4Compressor");
+            c.hints_compression = new ParameterizedClass(DeflateCompressor.class.getName());
+        });
+        assertAccepted(c -> c.commitlog_compression = new ParameterizedClass());
+        assertRefused("hints_compression: no compressor class", c -> c.hints_compression = new ParameterizedClass());
+        assertRefused("commitlog_compression: ZstdCompressor", c -> c.commitlog_compression = new ParameterizedClass("ZstdCompressor"));
+        assertRefused("hints_compression: " + ZstdCompressor.class.getName(), c -> c.hints_compression = new ParameterizedClass(ZstdCompressor.class.getName()));
+        assertRefused("transparent_data_encryption_options.enabled: true", c -> c.transparent_data_encryption_options.enabled = true);
 
         assertRefused("-Dcassandra.sai.immutable_components=true", new WithProperties().set(IMMUTABLE_SAI_COMPONENTS, true));
         assertRefused("-Dcassandra.sai.latest.version=ec", new WithProperties().set(SAI_CURRENT_VERSION, "ec"));

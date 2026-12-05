@@ -58,7 +58,7 @@ final class HintsBufferPool implements Closeable
      */
     void write(Iterable<UUID> hostIds, Hint hint)
     {
-        int hintSize = (int) Hint.serializer.serializedSize(hint, StorageCompatibilityMode.current().storageMessagingVersion());
+        int hintSize = (int) Hint.serializer.serializedSize(hint, StorageCompatibilityMode.current().commitLogAndHintsMessagingVersion());
         try (HintsBuffer.Allocation allocation = allocate(hintSize))
         {
             allocation.write(hostIds, hint);

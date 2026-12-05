@@ -156,7 +156,7 @@ final class HintsDescriptor
      */
     static int currentStorageVersion()
     {
-        return hintsVersionFromMessagingVersion(StorageCompatibilityMode.current().storageMessagingVersion());
+        return hintsVersionFromMessagingVersion(StorageCompatibilityMode.current().commitLogAndHintsMessagingVersion());
     }
 
     /**

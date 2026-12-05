@@ -245,7 +245,7 @@ final class HintsBuffer
                 updateChecksumInt(crc, hintSize);
                 dop.writeInt((int) crc.getValue());
 
-                Hint.serializer.serialize(hint, dop, StorageCompatibilityMode.current().storageMessagingVersion());
+                Hint.serializer.serialize(hint, dop, StorageCompatibilityMode.current().commitLogAndHintsMessagingVersion());
                 updateChecksum(crc, buffer, buffer.position() - hintSize, hintSize);
                 dop.writeInt((int) crc.getValue());
             }
