@@ -21,9 +21,8 @@ package org.apache.cassandra.locator;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Arrays;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -37,6 +36,8 @@ import com.google.common.annotations.VisibleForTesting;
 
 import com.codahale.metrics.ExponentiallyDecayingReservoir;
 import com.codahale.metrics.Snapshot;
+
+import io.netty.util.concurrent.FastThreadLocal;
 
 import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -74,6 +75,15 @@ public class DynamicEndpointSnitch extends AbstractEndpointSnitch implements Lat
     private boolean registered = false;
 
     private volatile HashMap<InetAddressAndPort, Double> scores = new HashMap<>();
+    // per thread, so that sorting replicas creates no garbage
+    private static final FastThreadLocal<double[]> scoreBuffers = new FastThreadLocal<double[]>()
+    {
+        @Override
+        protected double[] initialValue()
+        {
+            return new double[12];
+        }
+    };
     private final ConcurrentHashMap<InetAddressAndPort, ExponentiallyDecayingReservoir> samples = new ConcurrentHashMap<>();
 
     public final IEndpointSnitch subsnitch;
@@ -202,31 +212,34 @@ public class DynamicEndpointSnitch extends AbstractEndpointSnitch implements Lat
         if (replicas.size() < 2)
             return replicas;
 
-        // TODO: avoid copy
-        replicas = subsnitch.sortedByProximity(address, replicas);
         HashMap<InetAddressAndPort, Double> scores = this.scores; // Make sure the score don't change in the middle of the loop below
                                                            // (which wouldn't really matter here but its cleaner that way).
-        ArrayList<Double> subsnitchOrderedScores = new ArrayList<>(replicas.size());
-        for (Replica replica : replicas)
+        int size = replicas.size();
+        double[] buffer = scoreBuffer(size);
+        fillScores(replicas, scores, buffer);
+        // the subsnitch order, with the replicas it ranks equal in score order
+        for (int i = 1; i < size; i++)
         {
-            Double score = scores.get(replica.endpoint());
-            if (score == null)
-                score = defaultStore(replica.endpoint());
-            subsnitchOrderedScores.add(score);
+            int cmp = subsnitch.compareEndpoints(address, replicas.get(i - 1), replicas.get(i));
+            if (cmp > 0 || (cmp == 0 && buffer[i - 1] > buffer[i]))
+            {
+                replicas = replicas.sorted((r1, r2) -> compareBySubsnitchThenScore(address, r1, r2, scores));
+                fillScores(replicas, scores, buffer);
+                break;
+            }
         }
 
         // Sort the scores and then compare them (positionally) to the scores in the subsnitch order.
         // If any of the subsnitch-ordered scores exceed the optimal/sorted score by dynamicBadnessThreshold, use
         // the score-sorted ordering instead of the subsnitch ordering.
-        ArrayList<Double> sortedScores = new ArrayList<>(subsnitchOrderedScores);
-        Collections.sort(sortedScores);
+        System.arraycopy(buffer, 0, buffer, size, size);
+        Arrays.sort(buffer, size, 2 * size);
 
         // only calculate this once b/c its volatile and shouldn't be modified during the loop either
         double badnessThreshold = 1.0 + dynamicBadnessThreshold;
-        Iterator<Double> sortedScoreIterator = sortedScores.iterator();
-        for (Double subsnitchScore : subsnitchOrderedScores)
+        for (int i = 0; i < size; i++)
         {
-            if (subsnitchScore > (sortedScoreIterator.next() * badnessThreshold))
+            if (buffer[i] > buffer[size + i] * badnessThreshold)
             {
                 return sortedByProximityWithScore(address, replicas);
             }
@@ -238,6 +251,38 @@ public class DynamicEndpointSnitch extends AbstractEndpointSnitch implements Lat
     private static double defaultStore(InetAddressAndPort target)
     {
         return USE_SEVERITY ? getSeverity(target) : 0.0;
+    }
+
+    // the scores of the replicas in their order, then the same scores sorted
+    private static double[] scoreBuffer(int size)
+    {
+        double[] buffer = scoreBuffers.get();
+        if (buffer.length < 2 * size)
+        {
+            buffer = new double[2 * size];
+            scoreBuffers.set(buffer);
+        }
+        return buffer;
+    }
+
+    private static void fillScores(ReplicaCollection<?> replicas, Map<InetAddressAndPort, Double> scores, double[] buffer)
+    {
+        for (int i = 0; i < replicas.size(); i++)
+            buffer[i] = score(replicas.get(i).endpoint(), scores);
+    }
+
+    private int compareBySubsnitchThenScore(InetAddressAndPort target, Replica r1, Replica r2, Map<InetAddressAndPort, Double> scores)
+    {
+        int cmp = subsnitch.compareEndpoints(target, r1, r2);
+        if (cmp != 0)
+            return cmp;
+        return Double.compare(score(r1.endpoint(), scores), score(r2.endpoint(), scores));
+    }
+
+    private static double score(InetAddressAndPort endpoint, Map<InetAddressAndPort, Double> scores)
+    {
+        Double score = scores.get(endpoint);
+        return score == null ? defaultStore(endpoint) : score;
     }
 
     // Compare endpoints given an immutable snapshot of the scores
