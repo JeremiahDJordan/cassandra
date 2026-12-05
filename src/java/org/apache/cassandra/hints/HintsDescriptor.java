@@ -21,10 +21,10 @@ import java.io.DataInput;
 import java.io.DataInputStream;
 import java.io.DataOutput;
 import java.io.DataOutputStream;
-import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
@@ -590,7 +590,7 @@ final class HintsDescriptor
         {
             this.statistics = Statistics.deserialize(statsFile);
         }
-        catch (FileNotFoundException e)
+        catch (NoSuchFileException e)
         {
             // Statistics are only used for metrics; it's ok to ignore an absent component during upgrades
             logger.warn("Cannot find stats component `{}` for hints descriptor, initialising with empty statistics.", file);
