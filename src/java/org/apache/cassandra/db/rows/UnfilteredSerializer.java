@@ -38,6 +38,7 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.SearchIterator;
 import org.apache.cassandra.utils.WrappedException;
 
@@ -660,7 +661,11 @@ public class UnfilteredSerializer
     {
         if (helper.includes(column))
         {
-            Cell<byte[]> cell = Cell.serializer.deserialize(in, rowLiveness, column, header, helper, ByteArrayAccessor.instance);
+            // DSE 6.8 and 6.9 digest a frozen UDT value read from an sstable with the type its header records
+            ColumnMetadata cellColumn = header.hasUdtColumnsAsWritten() && column.type.isUDT() && ApacheUpgradePath.mayHaveDseModeNodes()
+                                        ? header.columnAsWritten(column)
+                                        : column;
+            Cell<byte[]> cell = Cell.serializer.deserialize(in, rowLiveness, cellColumn, header, helper, ByteArrayAccessor.instance);
             if (helper.includes(cell, rowLiveness) && !helper.isDropped(cell, false))
                 builder.addCell(cell);
         }

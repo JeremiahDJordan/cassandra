@@ -36,6 +36,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.net.Message;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.reads.repair.NoopReadRepair;
 import org.apache.cassandra.transport.Dispatcher;
@@ -120,30 +121,44 @@ public class DigestResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRea
     {
         long start = nanoTime();
 
-        // validate digests against each other; return false immediately on mismatch.
-        ByteBuffer digest = null;
         Collection<Message<ReadResponse>> snapshot = responses.snapshot();
         assert snapshot.size() > 0 : "Attempted response match comparison while no responses have been received.";
         if (snapshot.size() == 1)
             return true;
 
         // TODO: should also not calculate if only one full node
+        if (!digestsMatch(snapshot, false))
+            // rely on the fact that only single partition queries use digests
+            return ApacheUpgradePath.mayHaveDseModeNodes()
+                   && ReadResponse.hasFrozenUdtColumn(command.metadata())
+                   && digestsMatch(snapshot, true);
+
+        if (logger.isTraceEnabled())
+            logger.trace("responsesMatch: {} ms.", TimeUnit.NANOSECONDS.toMillis(nanoTime() - start));
+
+        return true;
+    }
+
+    /**
+     * Whether the digests of the responses match; {@code withoutUdtPadding}, with frozen UDT values digested as stored:
+     * a replica that read them from an sstable written before their type gained fields digests them so, as DSE 6.8 and
+     * 6.9 do, which data from another replica doesn't show.
+     */
+    private boolean digestsMatch(Collection<Message<ReadResponse>> snapshot, boolean withoutUdtPadding)
+    {
+        // validate digests against each other; return false immediately on mismatch.
+        ByteBuffer digest = null;
         for (Message<ReadResponse> message : snapshot)
         {
             if (replicaPlan().lookup(message.from()).isTransient())
                 continue;
 
-            ByteBuffer newDigest = message.payload.digest(command);
+            ByteBuffer newDigest = withoutUdtPadding ? message.payload.digestWithoutUdtPadding(command) : message.payload.digest(command);
             if (digest == null)
                 digest = newDigest;
             else if (!digest.equals(newDigest))
-                // rely on the fact that only single partition queries use digests
                 return false;
         }
-
-        if (logger.isTraceEnabled())
-            logger.trace("responsesMatch: {} ms.", TimeUnit.NANOSECONDS.toMillis(nanoTime() - start));
-
         return true;
     }
 

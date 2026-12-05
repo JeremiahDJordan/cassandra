@@ -20,18 +20,23 @@ package org.apache.cassandra.db;
 import java.io.*;
 import java.nio.ByteBuffer;
 
+import javax.annotation.Nullable;
+
 import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.partitions.*;
 import org.apache.cassandra.db.rows.*;
+import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 public abstract class ReadResponse
@@ -46,6 +51,68 @@ public abstract class ReadResponse
     public static ReadResponse createDataResponse(UnfilteredPartitionIterator data, ReadCommand command, RepairedDataInfo rdi)
     {
         return new LocalDataResponse(data, command, rdi);
+    }
+
+    /**
+     * The data response to a coordinator's read of its own data.
+     */
+    static ReadResponse createLocalReadResponse(UnfilteredPartitionIterator data, ReadCommand command, RepairedDataInfo rdi)
+    {
+        // DSE 6.8 and 6.9 digest a coordinator's own data over the cells as read, which can carry the type their
+        // sstable recorded (see SerializationHeader#columnAsWritten), and other replicas' data with the schema's types;
+        // only single partition reads compare digests
+        if (digestsAsRead(data, command))
+            return new LocalDataResponse(data, command, rdi, Digest.forReadResponse());
+        return createDataResponse(data, command, rdi);
+    }
+
+    private static boolean digestsAsRead(UnfilteredPartitionIterator data, ReadCommand command)
+    {
+        return ApacheUpgradePath.mayHaveDseModeNodes() && command.isSinglePartitionRead() && hasFrozenUdtColumn(data.metadata());
+    }
+
+    /**
+     * Whether {@code metadata} has a regular or static frozen UDT column.
+     */
+    public static boolean hasFrozenUdtColumn(TableMetadata metadata)
+    {
+        for (ColumnMetadata column : metadata.regularAndStaticColumns())
+        {
+            if (column.type.isUDT() && !column.type.isMultiCell())
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * {@code iterator}, digesting its partitions into {@code digest} as they are read, as
+     * {@link UnfilteredPartitionIterators#digest} does.
+     */
+    private static UnfilteredPartitionIterator digesting(UnfilteredPartitionIterator iterator, Digest digest)
+    {
+        return Transformation.apply(iterator, new Transformation<UnfilteredRowIterator>()
+        {
+            @Override
+            protected UnfilteredRowIterator applyToPartition(UnfilteredRowIterator partition)
+            {
+                UnfilteredRowIterators.digestBeforeRows(partition, digest);
+                return Transformation.apply(partition, this);
+            }
+
+            @Override
+            protected Row applyToRow(Row row)
+            {
+                row.digest(digest);
+                return row;
+            }
+
+            @Override
+            protected RangeTombstoneMarker applyToMarker(RangeTombstoneMarker marker)
+            {
+                marker.digest(digest);
+                return marker;
+            }
+        });
     }
 
     public static ReadResponse createSimpleDataResponse(UnfilteredPartitionIterator data, ColumnFilter selection)
@@ -139,9 +206,22 @@ public abstract class ReadResponse
 
     protected static ByteBuffer makeDigest(UnfilteredPartitionIterator iterator, ReadCommand command)
     {
-        Digest digest = Digest.forReadResponse();
+        return makeDigest(iterator, command, Digest.forReadResponse());
+    }
+
+    private static ByteBuffer makeDigest(UnfilteredPartitionIterator iterator, ReadCommand command, Digest digest)
+    {
         UnfilteredPartitionIterators.digest(iterator, digest, command.digestVersion());
         return ByteBuffer.wrap(digest.digest());
+    }
+
+    /**
+     * {@link #digest}, except for data, whose frozen UDT values it digests as stored: the digest a replica makes of
+     * them if it read them from an sstable written before their type gained fields (see {@link Digest#padsUdtValues()}).
+     */
+    public ByteBuffer digestWithoutUdtPadding(ReadCommand command)
+    {
+        return digest(command);
     }
 
     private static class DigestResponse extends ReadResponse
@@ -193,17 +273,40 @@ public abstract class ReadResponse
     // built on the owning node responding to a query
     private static class LocalDataResponse extends DataResponse
     {
+        // the digest of the data as read, if made then
+        @Nullable
+        private final ByteBuffer digest;
+
         private LocalDataResponse(UnfilteredPartitionIterator iter, ReadCommand command, RepairedDataInfo rdi)
         {
-            super(build(iter, command.columnFilter()),
+            this(iter, command.columnFilter(), rdi, null);
+        }
+
+        private LocalDataResponse(UnfilteredPartitionIterator iter, ReadCommand command, RepairedDataInfo rdi, Digest digest)
+        {
+            this(digesting(iter, digest), command.columnFilter(), rdi, digest);
+        }
+
+        private LocalDataResponse(UnfilteredPartitionIterator iter, ColumnFilter selection, RepairedDataInfo rdi, @Nullable Digest digest)
+        {
+            // the repaired data digest and the digest are made as the rows are read, so after build
+            super(build(iter, selection),
                   rdi.getDigest(), rdi.isConclusive(),
                   MessagingService.current_version,
                   DeserializationHelper.Flag.LOCAL);
+            this.digest = digest == null ? null : ByteBuffer.wrap(digest.digest());
         }
 
         private LocalDataResponse(UnfilteredPartitionIterator iter, ColumnFilter selection)
         {
             super(build(iter, selection), null, false, MessagingService.current_version, DeserializationHelper.Flag.LOCAL);
+            this.digest = null;
+        }
+
+        @Override
+        public ByteBuffer digest(ReadCommand command)
+        {
+            return digest == null ? super.digest(command) : digest;
         }
 
         private static ByteBuffer build(UnfilteredPartitionIterator iter, ColumnFilter selection)
@@ -301,6 +404,15 @@ public abstract class ReadResponse
             try (UnfilteredPartitionIterator iterator = makeIterator(command))
             {
                 return makeDigest(iterator, command);
+            }
+        }
+
+        @Override
+        public ByteBuffer digestWithoutUdtPadding(ReadCommand command)
+        {
+            try (UnfilteredPartitionIterator iterator = makeIterator(command))
+            {
+                return ReadResponse.makeDigest(iterator, command, Digest.forReadResponseWithoutUdtPadding());
             }
         }
 
