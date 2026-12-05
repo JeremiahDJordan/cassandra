@@ -987,6 +987,13 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
     static Class<? extends Index> loadIndexClass(String className)
     {
+        // DSE's SASIIndex has the name of Apache Cassandra's SASI index, so other nodes don't find it
+        if (NoopIndex.DSE_SASI_INDEX.equals(className) && !DatabaseDescriptor.isDseTableFeaturesEnabled())
+            throw new ConfigurationException(String.format("Unable to find Index class '%s', which only nodes with dse_table_features_enabled load",
+                                                           className),
+                                             new ClassNotFoundException(className));
+        if (NoopIndex.isDseStandIn(className))
+            return NoopIndex.class;
         return FBUtilities.classForNameWithoutInitialization(className, "Index", Index.class);
     }
 

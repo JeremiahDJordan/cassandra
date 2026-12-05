@@ -47,6 +47,7 @@ import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.NoopIndex;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
@@ -164,6 +165,9 @@ public final class CreateIndexStatement extends AlterSchemaStatement
             // a meaningful warning is returned instead.
             return schema;
         }
+
+        if (attrs.isCustom && NoopIndex.isDseStandIn(IndexMetadata.expandAliases(attrs.customClass)) && !INDEX_UNKNOWN_IGNORE.getBoolean())
+            throw new ConfigurationException(String.format("%s is only for the indexes DSE 6.8 and 6.9 created with it, and maintains nothing", attrs.customClass));
 
         attrs.maybeApplyDefaultIndex();
         attrs.validate();

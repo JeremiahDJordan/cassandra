@@ -38,7 +38,11 @@ out of the replicas the keyspaces have in its old DC.
 
 Remove or turn off:
 
-* DSE Search indexes, DSE Graph, Advanced Replication and SASI indexes.
+* DSE Search indexes, DSE Graph and Advanced Replication.
+* On DSE 6.8, SASI indexes: replace them with SAI indexes. An upgraded node keeps a SASI index but doesn't maintain it,
+and refuses a query that needs it, as DSE 6.9 does; a DSE 6.8 node also fails such a query when an upgraded node is a
+replica. After going back to DSE 6.8, DSE builds the SASI index of the sstables the node wrote: wait for that build
+(`nodetool compactionstats`) before querying with it.
 * Analytics (the `-k` start option, or `SPARK_ENABLED=1` in /etc/default/dse), DSEFS and AlwaysOn SQL
 (`enabled: false` under `dsefs_options` and `alwayson_sql_options` in dse.yaml), and the summary statistics of the
 performance service (`enabled: false` under `cluster_summary_stats_options` and `db_summary_stats_options`). The Spark
@@ -232,12 +236,12 @@ commit log writes, hints, stored batches and Paxos commits from before a truncat
 === Schema changes
 
 A node in a DSE mode, or in `UPGRADING` after one while a node runs in one, takes a schema change only if the DSE
-release of that mode loads the result, and names what it refuses: views, COMPACT STORAGE, indexes other than SAI and
-legacy secondary indexes, UnifiedCompactionStrategy (DSE loads it only with `-Ddse.ucs.enabled=true`), the Zstd and
-Noop compressors, transient replication, the `memtable`, `allow_auto_snapshot` and `incremental_backups` table options,
-the speculative retry policies MIN and MAX, column masks, vector columns in `DSE_6_8`, and the SAI types and options of
-this release the DSE release lacks. A table created without a compaction gets SizeTieredCompactionStrategy, DSE's
-default, unless `default_compaction` is set. Once no node runs in a DSE mode, schema changes aren't checked.
+release of that mode loads the result, and names what it refuses: views, COMPACT STORAGE, new indexes other than SAI and
+legacy secondary indexes, UnifiedCompactionStrategy (DSE loads it only with `-Ddse.ucs.enabled=true`), the Zstd and Noop
+compressors, transient replication, the `memtable`, `allow_auto_snapshot` and `incremental_backups` table options, the
+speculative retry policies MIN and MAX, column masks, vector columns in `DSE_6_8`, and the SAI types and options of this
+release the DSE release lacks. A table created without a compaction gets SizeTieredCompactionStrategy, DSE's default,
+unless `default_compaction` is set. Once no node runs in a DSE mode, schema changes aren't checked.
 
 A CREATE INDEX without USING gets the class `default_secondary_index` names. DSE has no `sai` alias, so with `sai`, as
 in `cassandra_latest.yaml`, it is refused: set `StorageAttachedIndex` instead, or give that class with USING.
