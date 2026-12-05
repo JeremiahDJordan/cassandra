@@ -367,6 +367,25 @@ public class CollectionIndexingTest extends SAITester
     }
 
     @Test
+    public void testFrozenMapEntriesIndexWithSeveralMapEntries() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, frozen_map frozen<map<int, text>>, v vector<float, 2>)");
+
+        execute("INSERT INTO %s (pk, frozen_map, v) VALUES (1, {1: 'a', 2: 'b'}, [1, 1])");
+        execute("INSERT INTO %s (pk, frozen_map, v) VALUES (2, {1: 'z', 2: 'b'}, [1, 2])");
+        execute("INSERT INTO %s (pk, frozen_map, v) VALUES (3, {1: 'a', 2: 'c'}, [1, 3])");
+
+        createIndex("CREATE INDEX ON %s(ENTRIES(frozen_map)) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+
+        beforeAndAfterFlush(() -> {
+            assertRowsNet(executeNet("SELECT pk FROM %s WHERE frozen_map[1] = 'a' AND frozen_map[2] = 'b'"), row(1));
+            assertRowsNet(executeNet("SELECT pk FROM %s WHERE frozen_map[1] = 'a' AND frozen_map[2] = 'b' ORDER BY v ANN OF [1, 1] LIMIT 3"),
+                          row(1));
+        });
+    }
+
+    @Test
     public void testFrozenMapKeysIndex() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, frozen_map frozen<map<text, text>>)");
