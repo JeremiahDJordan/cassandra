@@ -644,6 +644,32 @@ public class ViewSchemaTest extends ViewAbstractTest
     }
 
     @Test
+    public void testCreateMVWithFilteringOnNonPkVectorColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v vector<float, 2>)");
+
+        String createView = "CREATE MATERIALIZED VIEW " + keyspace() + ".mv AS SELECT * FROM %s " +
+                            "WHERE k IS NOT NULL AND v = [1.0, 2.0] PRIMARY KEY (k, v)";
+        assertInvalidMessage("Non-primary key columns can only be restricted with 'IS NOT NULL'", createView);
+
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        assertInvalidMessage("Non-primary key columns can only be restricted with 'IS NOT NULL'", createView);
+    }
+
+    @Test
+    public void testCreateMVWithIndexRestrictions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+
+        String createView = "CREATE MATERIALIZED VIEW " + keyspace() + ".mv AS SELECT * FROM %s " +
+                            "WHERE k IS NOT NULL AND v IS NOT NULL AND ";
+        assertInvalidThrow(InvalidRequestException.class, createView + "v : 'a' PRIMARY KEY (v, k)");
+
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        assertInvalidThrow(InvalidRequestException.class, createView + "v : 'a' PRIMARY KEY (v, k)");
+    }
+
+    @Test
     public void testViewTokenRestrictions() throws Throwable
     {
         createTable("CREATE TABLE %s (a int, b int, c int, d int, PRIMARY KEY(a))");
