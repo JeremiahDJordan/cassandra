@@ -515,8 +515,15 @@ public abstract class ColumnFilter
                 if (queried == null)
                     return new WildCardColumnFilter(metadata.regularAndStaticColumns());
 
-                if (!returnStaticContentOnPartitionWithNoRows && !isUpgradingFromVersionLowerThan50())
+                // DSE 6.8 and 6.9 replicas read the static columns that a filter fetching every column doesn't query from
+                // memtables only, not from sstables. As DSE coordinators do, a read that returns static content queries
+                // them, and another fetches only the queried ones.
+                boolean dse = DatabaseDescriptor.getStorageCompatibilityMode().isDse();
+                if (!returnStaticContentOnPartitionWithNoRows && (dse || !isUpgradingFromVersionLowerThan50()))
                     return SelectionColumnFilter.newInstance(FetchingStrategy.ALL_REGULARS_AND_QUERIED_STATICS_COLUMNS, metadata, queried, s);
+
+                if (dse && !metadata.staticColumns().isEmpty())
+                    queried = new RegularAndStaticColumns(queried.statics.mergeTo(metadata.staticColumns()), queried.regulars);
 
                 return SelectionColumnFilter.newInstance(FetchingStrategy.ALL_COLUMNS, metadata, queried, s);
             }

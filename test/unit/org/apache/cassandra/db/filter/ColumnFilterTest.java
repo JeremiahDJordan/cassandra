@@ -576,6 +576,39 @@ public class ColumnFilterTest
         }
     }
 
+    /**
+     * DSE 6.8 and 6.9 replicas read the static columns that a filter fetching every column doesn't query from memtables
+     * only, so in the DSE modes a read that returns static content queries them, and another fetches only the queried
+     * ones, as DSE coordinators do.
+     */
+    @Test
+    public void testSelectionInDseModes()
+    {
+        setMinVersion("4.0.0.6865");
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            for (StorageCompatibilityMode dseMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9 })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(dseMode);
+                ColumnFilter partition = ColumnFilter.allRegularColumnsBuilder(metadata, true).add(v1).build();
+                testRoundTrips(partition);
+                assertFetchedQueried(true, true, partition, v1, s1, s2);
+                assertFetchedQueried(true, false, partition, v2);
+
+                ColumnFilter row = ColumnFilter.allRegularColumnsBuilder(metadata, false).add(v1).build();
+                testRoundTrips(row);
+                assertFetchedQueried(true, true, row, v1);
+                assertFetchedQueried(true, false, row, v2);
+                assertFetchedQueried(false, false, row, s1, s2);
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
     private void testRoundTrips(ColumnFilter cf)
     {
         testRoundTrip(cf, MessagingService.VERSION_40);
