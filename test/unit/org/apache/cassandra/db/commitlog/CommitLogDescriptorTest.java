@@ -396,15 +396,18 @@ public class CommitLogDescriptorTest
         // For each storage compatibility mode, verify the relationship holds
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {
-            int expectedVersion = CommitLogDescriptor.currentVersion(mode.storageMessagingVersion());
+            int expectedVersion = CommitLogDescriptor.currentVersion(mode.commitLogAndHintsMessagingVersion());
 
             // Verify the version mappings are consistent
             switch (mode)
             {
-                case CASSANDRA_4:
-                case HCD_1:
                 case DSE_6_8:
                 case DSE_6_9:
+                    Assert.assertEquals("Mode " + mode + " should map to commit log VERSION_30",
+                                        CommitLogDescriptor.VERSION_30, expectedVersion);
+                    break;
+                case CASSANDRA_4:
+                case HCD_1:
                     // These modes should use VERSION_40 messaging, which maps to commit log VERSION_40
                     Assert.assertEquals("Mode " + mode + " should map to commit log VERSION_40",
                                         CommitLogDescriptor.VERSION_40, expectedVersion);

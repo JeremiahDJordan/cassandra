@@ -18,6 +18,10 @@ package org.apache.cassandra.config;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableSet;
 
 import org.apache.cassandra.auth.AllowAllCIDRAuthorizer;
 import org.apache.cassandra.auth.AllowAllNetworkAuthorizer;
@@ -30,9 +34,13 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.io.compress.DeflateCompressor;
+import org.apache.cassandra.io.compress.LZ4Compressor;
+import org.apache.cassandra.io.compress.SnappyCompressor;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -49,9 +57,9 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_CO
 
 /**
  * Checks of a node in {@link StorageCompatibilityMode#DSE_6_8} or {@link StorageCompatibilityMode#DSE_6_9}: settings
- * with which it would write sstables DSE doesn't read, run a Paxos variant other than the one DSE runs or encrypt
- * internode connections as DSE 6 nodes don't accept, and, at start, what it can't keep beside DSE's schema and
- * system_auth.
+ * with which it would write sstables, commit log segments or hints DSE doesn't read, run a Paxos variant other than the
+ * one DSE runs or encrypt internode connections as DSE 6 nodes don't accept, and, at start, what it can't keep beside
+ * DSE's schema and system_auth.
  */
 public final class DseModeChecks
 {
@@ -59,6 +67,10 @@ public final class DseModeChecks
     private static final String DSE_RESTRICTED = "restricted";
     private static final String DSE_ROWS_RESOURCE = "rows/";
     private static final String DSE_ROW_LEVEL_ACCESS_CONTROL = "DSE_RLACA";
+    // the compressors DSE has
+    private static final Set<String> DSE_COMPRESSORS = ImmutableSet.of(LZ4Compressor.class.getName(),
+                                                                       SnappyCompressor.class.getName(),
+                                                                       DeflateCompressor.class.getName());
 
     private DseModeChecks()
     {
@@ -66,7 +78,8 @@ public final class DseModeChecks
 
     /**
      * Throws if the configuration encrypts internode connections as DSE 6 nodes don't accept or, naming each setting,
-     * if it makes the node write sstables DSE doesn't read or run another Paxos variant than v1.
+     * if it makes the node write sstables, commit log segments or hints DSE doesn't read or run another Paxos variant
+     * than v1.
      */
     static void validateConfiguration(Config conf)
     {
@@ -96,14 +109,30 @@ public final class DseModeChecks
             if (!(format instanceof BigFormat || format instanceof BtiFormat))
                 refused.add("sstable format " + format.name() + " of " + format.getClass().getName());
         }
+        if (conf.commitlog_compression != null && !Strings.isNullOrEmpty(conf.commitlog_compression.class_name)
+            && !isDseCompressor(conf.commitlog_compression))
+            refused.add("commitlog_compression: " + conf.commitlog_compression.class_name);
+        // unlike the commit log, hints don't treat a compressor without a class as no compression
+        if (conf.hints_compression != null && Strings.isNullOrEmpty(conf.hints_compression.class_name))
+            refused.add("hints_compression: no compressor class");
+        else if (conf.hints_compression != null && !isDseCompressor(conf.hints_compression))
+            refused.add("hints_compression: " + conf.hints_compression.class_name);
+        if (conf.transparent_data_encryption_options.enabled)
+            refused.add("transparent_data_encryption_options.enabled: true");
         if (conf.paxos_variant != Config.PaxosVariant.v1)
             refused.add("paxos_variant: " + conf.paxos_variant);
 
         if (!refused.isEmpty())
             throw new ConfigurationException(String.format("storage_compatibility_mode %s doesn't allow settings with which this node would " +
-                                                           "write sstables DSE can't read or run another Paxos variant than DSE's v1: %s",
+                                                           "write sstables, commit log segments or hints DSE can't read or run another " +
+                                                           "Paxos variant than DSE's v1: %s",
                                                            DatabaseDescriptor.getStorageCompatibilityMode(), String.join("; ", refused)),
                                              false);
+    }
+
+    private static boolean isDseCompressor(ParameterizedClass compression)
+    {
+        return DSE_COMPRESSORS.contains(CompressionParams.expandCompressorName(compression.class_name));
     }
 
     /**

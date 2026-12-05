@@ -109,7 +109,7 @@ public class CommitLogDescriptor
      */
     public static int currentStorageVersion()
     {
-        return currentVersion(StorageCompatibilityMode.current().storageMessagingVersion());
+        return currentVersion(StorageCompatibilityMode.current().commitLogAndHintsMessagingVersion());
     }
 
     public static void writeHeader(ByteBuffer out, CommitLogDescriptor descriptor)
