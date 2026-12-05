@@ -296,6 +296,24 @@ public class AllowFilteringTest extends SAITester
         test("SELECT * FROM %s WHERE v1=0 AND v2=0 AND k1=0 AND k2=0 AND (c1, c2, c3, c4) = (0, 0, 0, 0) AND v3=0", true);
     }
 
+    @Test
+    public void testAllowFilteringOnCollectionRestrictionsOnOneColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, m map<int, int>)");
+        createIndex("CREATE INDEX ON %s(ENTRIES(m)) USING 'sai'");
+
+        test("SELECT * FROM %s WHERE m[0]=0 AND m[1]=1", false);
+        test("SELECT * FROM %s WHERE m[0]=0 AND m CONTAINS 1", true);
+        test("SELECT * FROM %s WHERE m[0]=0 AND m CONTAINS KEY 1", true);
+
+        createIndex("CREATE INDEX ON %s(VALUES(m)) USING 'sai'");
+        test("SELECT * FROM %s WHERE m[0]=0 AND m CONTAINS 1", false);
+        test("SELECT * FROM %s WHERE m CONTAINS 0 AND m CONTAINS KEY 1", true);
+
+        createIndex("CREATE INDEX ON %s(KEYS(m)) USING 'sai'");
+        test("SELECT * FROM %s WHERE m[0]=0 AND m CONTAINS 1 AND m CONTAINS KEY 1", false);
+    }
+
     private void test(String query, boolean requiresAllowFiltering) throws Throwable
     {
         if (requiresAllowFiltering)
