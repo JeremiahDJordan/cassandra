@@ -318,7 +318,7 @@ public class CompactionTask extends AbstractCompactionTask
                                      || strategy != null && !strategy.supportsCursorCompaction()  // strategy does not support it
                                      || controller.shouldProvideTombstoneSources()  // garbagecollect
                                      || realm.getIndexManager().hasIndexes()  // indexes
-                                     || realm.metadata().rowPurger() != RowPurger.PURGE_EMPTY_ROWS;   // strict liveness
+                                     || realm.metadata().rowPurger() != RowPurger.PURGE_EMPTY_ROWS;   // strict liveness, required columns
 
         logger.debug("Compacting in {} by {}: {} {} {} {} {}",
                      realm.toString(),
@@ -329,7 +329,7 @@ public class CompactionTask extends AbstractCompactionTask
                                                                              : "",
                      controller.shouldProvideTombstoneSources() ? "tombstone sources" : "",
                      realm.getIndexManager().hasIndexes() ? "has indexes" : "",
-                     realm.metadata().rowPurger() != RowPurger.PURGE_EMPTY_ROWS ? "strict liveness" : "");
+                     realm.metadata().rowPurger() != RowPurger.PURGE_EMPTY_ROWS ? "liveness rule" : "");
 
         if (compactByIterators)
             return new CompactionOperationIterator(controller, actuallyCompact, fullyExpiredSSTables.size());
