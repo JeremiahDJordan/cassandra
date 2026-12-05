@@ -275,10 +275,11 @@ public class DynamicEndpointSnitch extends AbstractEndpointSnitch implements Lat
     public void receiveTiming(InetAddressAndPort host, long latency, TimeUnit unit) // this is cheap
     {
         ExponentiallyDecayingReservoir sample = samples.computeIfAbsent(host, k -> new ExponentiallyDecayingReservoir(WINDOW_SIZE, ALPHA));
+        // at least one unit: against a score of 0, every other replica would exceed the badness threshold
         if (quantizeToMillis)
-            sample.update(unit.toMillis(latency));
+            sample.update(Math.max(unit.toMillis(latency), 1));
         else
-            sample.update(unit.toNanos(latency));
+            sample.update(Math.max(unit.toNanos(latency), 1));
     }
 
     @VisibleForTesting
