@@ -21,8 +21,8 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -344,7 +344,7 @@ public class MapType<K, V> extends CollectionType<Map<K, V>>
                     "Expected a map, but got a %s: %s", parsed.getClass().getSimpleName(), parsed));
 
         Map<?, ?> map = (Map<?, ?>) parsed;
-        Map<Term, Term> terms = new HashMap<>(map.size());
+        Map<Term, Term> terms = new LinkedHashMap<>(map.size());
         for (Map.Entry<?, ?> entry : map.entrySet())
         {
             if (entry.getKey() == null)
