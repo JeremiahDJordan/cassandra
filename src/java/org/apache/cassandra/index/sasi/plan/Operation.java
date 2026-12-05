@@ -241,7 +241,7 @@ public class Operation extends RangeIterator<Long, Token>
                     // inverse match flag (to check against other expressions),
                     // and break in case of negative inverse because that means
                     // that it's a positive hit on the not-eq clause.
-                    isMatch = !isMatch;
+                    isMatch = !isMissingColumn && !isMatch;
                     if (!isMatch)
                         break;
                 } // if it was a match on EQ/RANGE or column is missing

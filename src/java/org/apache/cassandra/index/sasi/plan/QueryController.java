@@ -32,6 +32,7 @@ import javax.annotation.Nullable;
 
 import com.google.common.collect.Sets;
 
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
@@ -103,8 +104,17 @@ public class QueryController
     @Nullable
     public ColumnIndex getIndex(RowFilter.Expression expression)
     {
-        IndexHints hints = command.rowFilter().indexHints;
+        return getIndex(cfs, command.rowFilter().indexHints, expression);
+    }
+
+    @Nullable
+    public static ColumnIndex getIndex(ColumnFamilyStore cfs, IndexHints hints, RowFilter.Expression expression)
+    {
         Optional<SASIIndex> index = cfs.indexManager.getBestIndexFor(expression, SASIIndex.class, hints);
+        // the index doesn't serve != (ColumnIndex#supports), but its analyzer applies to the values compared
+        if (index.isEmpty() && expression.operator() == Operator.NEQ)
+            index = hints.getBestIndexFor(cfs.indexManager.listIndexes(), i -> i instanceof SASIIndex && i.dependsOn(expression.column()))
+                         .map(SASIIndex.class::cast);
         return index.map(SASIIndex::getIndex).orElse(null);
     }
 
@@ -242,7 +252,7 @@ public class QueryController
 
         for (Expression e : expressions)
         {
-            if (!e.isIndexed())
+            if (!e.isIndexed() || e.getOp() == Expression.Op.NOT_EQ)
                 continue;
 
             View view = e.index.getView();

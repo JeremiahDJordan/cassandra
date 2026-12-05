@@ -27,6 +27,7 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.AbstractUnfilteredRowIterator;
 import org.apache.cassandra.db.rows.Row;
@@ -71,7 +72,11 @@ public class SASIIndexSearcher implements Index.Searcher
         try
         {
             Operation.Builder and = new Operation.Builder(OperationType.AND, controller);
-            controller.getExpressions().forEach(and::add);
+            for (RowFilter.Expression expression : controller.getExpressions())
+            {
+                if (Expression.isAppliedBySASI(expression, controller.getIndex(expression)))
+                    and.add(expression);
+            }
             return and.complete();
         }
         catch (Exception | Error e)
