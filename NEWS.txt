@@ -487,6 +487,9 @@ Upgrading
     - In storage_compatibility_mode DSE_6_8, DSE_6_9 and DSE_5_1, auto-repair scheduling (auto_repair.enabled, with
       -Dcassandra.autorepair.enable=true) is refused at startup and through JMX: system_distributed keeps the
       definition DSE wrote, without the auto-repair tables, until UPGRADING.
+    - A base write no longer fails on its replica when that replica's paired view replica is down: the view update is
+      hinted, where hints are allowed, and kept in the local batchlog, which the write's own send removes only once the
+      paired view replica and every pending view replica have acknowledged it.
     - The offline tools that write sstables (sstableupgrade, sstablescrub, sstablesplit) and clients such as
       CQLSSTableWriter write what a node in their configured storage compatibility mode writes: the
       storage_compatibility_mode of the cassandra.yaml they read or, for a client, the system property
