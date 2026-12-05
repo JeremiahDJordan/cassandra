@@ -198,6 +198,7 @@ public class View
         return definition.metadata
                          .columns()
                          .stream()
+                         .filter(c -> !c.isHidden())
                          .map(c -> c.name.toString())
                          .map(Selectable.RawIdentifier::forQuoted)
                          .map(c -> new RawSelector(c, null))
