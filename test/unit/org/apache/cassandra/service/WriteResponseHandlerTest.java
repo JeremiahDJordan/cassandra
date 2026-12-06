@@ -24,6 +24,7 @@ import java.net.UnknownHostException;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import javax.annotation.Nullable;
 
@@ -32,8 +33,10 @@ import com.google.common.base.Predicates;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
@@ -41,12 +44,17 @@ import org.apache.cassandra.db.IMutation;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.WriteType;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.RequestFailure;
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.WriteFailureException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
+import org.apache.cassandra.hints.Hint;
+import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.locator.BaseProximity;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -59,17 +67,27 @@ import org.apache.cassandra.metrics.ReplicaResponseSizeMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.service.paxos.Ballot;
+import org.apache.cassandra.service.paxos.Commit;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static java.util.concurrent.TimeUnit.DAYS;
 import static org.apache.cassandra.net.NoPayload.noPayload;
+import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.Mockito.after;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 public class WriteResponseHandlerTest
 {
@@ -358,6 +376,26 @@ public class WriteResponseHandlerTest
     }
 
     @Test
+    public void testPaxosCommitHintedForTheOtherSystemAtBallotTime() throws Throwable
+    {
+        Ballot ballot = Ballot.atUnixMicrosWithLsb(FBUtilities.timestampMicros(), 0, Ballot.Flag.GLOBAL);
+        PartitionUpdate update = new RowUpdateBuilder(cfs.metadata(), ballot.unixMicros(), "key").clustering("c").add("val", "v").build()
+                                 .getPartitionUpdate(cfs.metadata());
+        Commit commit = Commit.newProposal(ballot, update);
+        cfs.truncateBlocking();
+        long truncatedAt = SystemKeyspace.getTruncatedAt(cfs.metadata.id);
+        while (currentTimeMillis() <= truncatedAt)
+            Thread.sleep(1);
+
+        AbstractWriteResponseHandler<?> awr = createWriteResponseHandler(ConsistencyLevel.ONE, ConsistencyLevel.ONE, Dispatcher.RequestTime.forImmediateExecution(), commit);
+        Hint hint = hintOnFailure(awr, 0, RequestFailure.forReason(RequestFailureReason.RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM));
+
+        // a hint created at the ballot's time is dropped by the truncation
+        hint.applyFuture().get();
+        Util.assertEmpty(Util.cmd(cfs, "key").build());
+    }
+
+    @Test
     public void testIsCompleted() throws Throwable
     {
         Dispatcher.RequestTime requestTime = Dispatcher.RequestTime.forImmediateExecution();
@@ -464,8 +502,35 @@ public class WriteResponseHandlerTest
 
     private static AbstractWriteResponseHandler createWriteResponseHandler(ConsistencyLevel cl, ConsistencyLevel ideal, Dispatcher.RequestTime requestTime)
     {
+        return createWriteResponseHandler(cl, ideal, requestTime, null);
+    }
+
+    private static AbstractWriteResponseHandler createWriteResponseHandler(ConsistencyLevel cl, ConsistencyLevel ideal, Dispatcher.RequestTime requestTime, @Nullable Supplier<Mutation> hintOnFailure)
+    {
         return ks.getReplicationStrategy().getWriteResponseHandler(ReplicaPlans.forWrite(ks, cl, (cm) -> targets, (cm) -> pending, Epoch.FIRST, Predicates.alwaysTrue(), ReplicaPlans.writeAll),
-                                                                   null, WriteType.SIMPLE, null, requestTime, ideal);
+                                                                   null, WriteType.SIMPLE, hintOnFailure, requestTime, ideal);
+    }
+
+    /**
+     * The hint written by the handler on the failure of the given replica, or null if none is written within a second,
+     * the hint service's writes stubbed.
+     */
+    private static Hint hintOnFailure(AbstractWriteResponseHandler<?> handler, int target, RequestFailure failure)
+    {
+        HintsService hintsService = HintsService.instance;
+        HintsService.instance = spy(hintsService);
+        try
+        {
+            doNothing().when(HintsService.instance).write(anyCollection(), any(Hint.class));
+            handler.onFailure(targets.get(target).endpoint(), failure);
+            ArgumentCaptor<Hint> hint = ArgumentCaptor.forClass(Hint.class);
+            verify(HintsService.instance, after(1000).atMost(1)).write(anyCollection(), hint.capture());
+            return hint.getAllValues().isEmpty() ? null : hint.getValue();
+        }
+        finally
+        {
+            HintsService.instance = hintsService;
+        }
     }
 
     private static Message createDummyMessage(int target)

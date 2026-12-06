@@ -108,13 +108,20 @@ public final class Hint
         {
             // filter out partition update for tables that have been truncated since hint's creation, or dropped
             // since it was decoded
-            Mutation filtered = mutation.filter(id -> creationTime > SystemKeyspace.getTruncatedAt(id) &&
-                                                      Schema.instance.getTableMetadata(id) != null);
+            Mutation filtered = mutation.filter(id -> isAfterTruncation(id) && Schema.instance.getTableMetadata(id) != null);
             if (filtered != null && !filtered.isEmpty())
                 return filtered.applyFuture(WriteOptions.FOR_HINT_REPLAY);
         }
 
         return ImmediateFuture.success(null);
+    }
+
+    /**
+     * @return whether the hint was created after the last truncation of the table on this node
+     */
+    boolean isAfterTruncation(TableId tableId)
+    {
+        return creationTime > SystemKeyspace.getTruncatedAt(tableId);
     }
 
     void apply()

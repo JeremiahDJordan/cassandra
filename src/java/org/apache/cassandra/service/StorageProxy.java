@@ -4116,6 +4116,15 @@ public class StorageProxy implements StorageProxyMBean
         submitHint(mutation, ImmutableSet.of(HintsService.RETRY_ON_DIFFERENT_SYSTEM_ADDRESS), null, () -> hintCreationTime(mutation, null));
     }
 
+    /**
+     * Hints a Paxos commit for the other transaction system as created in its ballot's millisecond, as
+     * {@link #submitHint(Commit, Replica)} does.
+     */
+    public static void submitHintForRetryOnDifferentSystem(Commit commit)
+    {
+        submitHint(commit.makeMutation(), ImmutableSet.of(HintsService.RETRY_ON_DIFFERENT_SYSTEM_ADDRESS), null, () -> commit.ballot.unix(MILLISECONDS));
+    }
+
     public static Future<Void> submitHint(Mutation mutation, Replica target, AbstractWriteResponseHandler<IMutation> responseHandler)
     {
         return submitHint(mutation, EndpointsForToken.of(target.range().right, target), responseHandler);

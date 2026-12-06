@@ -497,7 +497,12 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
             if (failure.reason == RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM)
             {
                 if (alreadyHintedForRetryOnDifferentSystemUpdater.compareAndSet(this, 0, 1))
-                    StorageProxy.submitHintForRetryOnDifferentSystem(hintOnFailure.get());
+                {
+                    if (hintOnFailure instanceof Commit)
+                        StorageProxy.submitHintForRetryOnDifferentSystem((Commit) hintOnFailure);
+                    else
+                        StorageProxy.submitHintForRetryOnDifferentSystem(hintOnFailure.get());
+                }
             }
             else if (hintOnFailure instanceof Commit)
             {

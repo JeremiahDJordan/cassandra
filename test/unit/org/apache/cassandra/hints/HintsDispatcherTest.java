@@ -22,6 +22,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.file.Files;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.UUID;
@@ -34,6 +35,8 @@ import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
+import javax.annotation.Nullable;
+
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.RateLimiter;
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -43,7 +46,12 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.Util;
+import org.apache.cassandra.concurrent.Stage;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.IMutation;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.WriteType;
@@ -66,8 +74,13 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.AccordTimestamps;
 import org.apache.cassandra.service.accord.IAccordService.IAccordResult;
+import org.apache.cassandra.service.accord.txn.TxnDataResult;
 import org.apache.cassandra.service.accord.txn.TxnResult;
+import org.apache.cassandra.service.consensus.migration.ConsensusMigrationMutationHelper;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -94,6 +107,9 @@ public class HintsDispatcherTest
     private static final String LIVE_TABLE = "live_table";
     private static final String RETRY_DROPPED_TABLE = "retry_dropped";
     private static final String RETRY_UNKNOWN_TABLE = "retry_unknown";
+    private static final String RETRY_TRUNCATED_TABLE = "retry_truncated";
+    private static final String TRUNCATED_TABLE = "truncated";
+    private static final String REHINT_TRUNCATED_TABLE = "rehint_truncated";
     private static final UUID HOST_ID = UUID.randomUUID();
     private static InetAddressAndPort address;
 
@@ -109,13 +125,17 @@ public class HintsDispatcherTest
                                     SchemaLoader.standardCFMD(KEYSPACE, STORED_VERSION_TABLE),
                                     SchemaLoader.standardCFMD(KEYSPACE, LIVE_TABLE),
                                     SchemaLoader.standardCFMD(KEYSPACE, RETRY_DROPPED_TABLE),
-                                    SchemaLoader.standardCFMD(KEYSPACE, RETRY_UNKNOWN_TABLE));
+                                    SchemaLoader.standardCFMD(KEYSPACE, RETRY_UNKNOWN_TABLE),
+                                    SchemaLoader.standardCFMD(KEYSPACE, RETRY_TRUNCATED_TABLE),
+                                    SchemaLoader.standardCFMD(KEYSPACE, TRUNCATED_TABLE),
+                                    SchemaLoader.standardCFMD(KEYSPACE, REHINT_TRUNCATED_TABLE));
     }
 
     @After
     public void cleanup()
     {
         MockMessagingService.cleanup();
+        ConsensusMigrationMutationHelper.resetInstanceForTest();
     }
 
     @Test
@@ -505,6 +525,122 @@ public class HintsDispatcherTest
     }
 
     @Test
+    public void dropsTheUpdatesOfATableTruncatedBeforeTheRetryThroughAccord() throws Exception
+    {
+        File directory = new File(Files.createTempDirectory(null));
+        try
+        {
+            long now = System.currentTimeMillis();
+            File file = writeHints(directory, HintsDescriptor.VERSION_DS_20, hint(RETRY_TRUNCATED_TABLE, "a", now, 3600));
+            List<Mutation> accordMutations = new CopyOnWriteArrayList<>();
+            // the table's writes go through Accord once the receiver rejects the hint
+            ConsensusMigrationMutationHelper.replaceInstanceForTest(new ConsensusMigrationMutationHelper()
+            {
+                @Override
+                public <T extends IMutation> SplitMutation<T> splitMutationIntoAccordAndNormal(T mutation, ClusterMetadata cm)
+                {
+                    return new SplitMutation<>(mutation, null);
+                }
+
+                @Override
+                public IAccordResult<TxnResult> mutateWithAccordAsync(ClusterMetadata cm, Mutation mutation, @Nullable ConsistencyLevel consistencyLevel, Dispatcher.RequestTime requestTime, AccordTimestamps accordTimestamps)
+                {
+                    accordMutations.add(mutation);
+                    return succeeded();
+                }
+            });
+            List<HintMessage> sent = new CopyOnWriteArrayList<>();
+            rejectingSpy(m -> true, sent, m -> Keyspace.open(KEYSPACE).getColumnFamilyStore(RETRY_TRUNCATED_TABLE).truncateBlocking());
+
+            try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.VERSION_DS_30))
+            {
+                assertTrue(dispatcher.dispatch());
+            }
+
+            assertEquals(Arrays.asList("a"), keysOf(sent));
+            assertEquals(Collections.emptyList(), accordMutations);
+        }
+        finally
+        {
+            directory.deleteRecursive();
+        }
+    }
+
+    @Test
+    public void dispatchesDecodedHintForATableTruncatedSinceTheHint() throws Exception
+    {
+        File directory = new File(Files.createTempDirectory(null));
+        try
+        {
+            File file = writeHints(directory, HintsDescriptor.VERSION_DS_30, hint(TRUNCATED_TABLE, "a", System.currentTimeMillis(), 3600));
+            // the receiver checks the hint against its own truncation of the table
+            Keyspace.open(KEYSPACE).getColumnFamilyStore(TRUNCATED_TABLE).truncateBlocking();
+            MockMessagingSpy spy = respondingSpy();
+
+            try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.VERSION_60))
+            {
+                assertTrue(dispatcher.dispatch());
+            }
+
+            Message<?> message = spy.captureMessageOut().get(1, TimeUnit.SECONDS);
+            assertTrue(message.payload instanceof HintMessage);
+            assertEquals("a", keyOf((HintMessage) message.payload));
+        }
+        finally
+        {
+            directory.deleteRecursive();
+        }
+    }
+
+    @Test
+    public void dropsTheLocalUpdatesOfATableTruncatedBeforeTheRehintIsApplied() throws Exception
+    {
+        File directory = new File(Files.createTempDirectory(null));
+        try
+        {
+            long now = System.currentTimeMillis();
+            File file = writeHints(directory, HintsDescriptor.VERSION_DS_30, hint(REHINT_TRUNCATED_TABLE, "a", now, 3600), hint(LIVE_TABLE, "b", now, 3600));
+            ColumnFamilyStore truncated = Keyspace.open(KEYSPACE).getColumnFamilyStore(REHINT_TRUNCATED_TABLE);
+            TableId accordTable = Schema.instance.getTableMetadata(KEYSPACE, LIVE_TABLE).id;
+            // the first hint is rehinted and applied locally after the page, and the table is truncated while the
+            // second hint goes through Accord
+            ConsensusMigrationMutationHelper.replaceInstanceForTest(new ConsensusMigrationMutationHelper()
+            {
+                @Override
+                public <T extends IMutation> SplitMutation<T> splitMutationIntoAccordAndNormal(T mutation, ClusterMetadata cm)
+                {
+                    return mutation.getTableIds().contains(accordTable) ? new SplitMutation<>(mutation, null) : new SplitMutation<>(null, mutation);
+                }
+
+                @Override
+                public IAccordResult<TxnResult> mutateWithAccordAsync(ClusterMetadata cm, Mutation mutation, @Nullable ConsistencyLevel consistencyLevel, Dispatcher.RequestTime requestTime, AccordTimestamps accordTimestamps)
+                {
+                    truncated.truncateBlocking();
+                    return succeeded();
+                }
+            });
+
+            try (HintsDispatcher dispatcher = HintsDispatcher.create(file,
+                                                                     RateLimiter.create(1_000_000_000),
+                                                                     null,
+                                                                     HintsService.RETRY_ON_DIFFERENT_SYSTEM_UUID,
+                                                                     MessagingService.current_version,
+                                                                     () -> false))
+            {
+                assertTrue(dispatcher.dispatch());
+            }
+
+            // the local apply of the rehinted hint runs on the mutation stage
+            Util.spinUntilTrue(() -> Stage.MUTATION.getPendingTaskCount() == 0 && Stage.MUTATION.getActiveTaskCount() == 0);
+            Util.assertEmpty(Util.cmd(truncated).build());
+        }
+        finally
+        {
+            directory.deleteRecursive();
+        }
+    }
+
+    @Test
     public void splitHintFailsWhenOneLegFails()
     {
         assertEquals(FAILURE, splitHintOutcome(RETRY_DIFFERENT_SYSTEM, new RuntimeException()));
@@ -535,6 +671,21 @@ public class HintsDispatcherTest
             callback.onFailure(address, RequestFailure.forReason(normal == FAILURE ? RequestFailureReason.UNKNOWN : RequestFailureReason.RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM));
         accordCallback.get().accept(null, accordFailure);
         return callback.await();
+    }
+
+    private static IAccordResult<TxnResult> succeeded()
+    {
+        return new IAccordResult<>()
+        {
+            public TxnResult success() { return null; }
+            public Throwable fail() { return null; }
+            public TxnResult awaitAndGet() { throw new UnsupportedOperationException(); }
+            public IAccordResult<TxnResult> addCallback(BiConsumer<? super TxnResult, Throwable> callback)
+            {
+                callback.accept(new TxnDataResult(0), null);
+                return this;
+            }
+        };
     }
 
     private static Hint hint(String tableName, String key, long creationTime, int gcgs)
