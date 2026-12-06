@@ -1543,7 +1543,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                     if (writer.append(notCleaned) != null)
                         totalkeysWritten++;
 
-                    long bytesScanned = scanner.getBytesScanned();
+                    long bytesScanned = ci.currentBytesRead();
 
                     if (compactionRateLimiterAcquire(limiter, bytesScanned, lastBytesScanned, compressionRatio))
                         lastBytesScanned = bytesScanned;
@@ -1921,7 +1921,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                             // otherwise, append it to the unrepaired sstable
                             unrepairedWriter.append(partition);
                         }
-                        long bytesScanned = scanners.getTotalBytesScanned();
+                        long bytesScanned = ci.currentBytesRead();
                         if (compactionRateLimiterAcquire(limiter, bytesScanned, lastBytesScanned, compressionRatio))
                             lastBytesScanned = bytesScanned;
                     }
