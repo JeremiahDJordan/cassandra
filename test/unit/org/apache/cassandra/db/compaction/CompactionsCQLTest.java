@@ -957,4 +957,23 @@ public class CompactionsCQLTest extends CQLTester
         }
         cfs.loadNewSSTables();
     }
+
+    @Test
+    public void testUpgradeSSTablesSplitsAtUCSShards() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int k = 0; k < 100; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, k);
+        flush();
+        assertEquals(1, cfs.getLiveSSTables().size());
+
+        execute("ALTER TABLE %s WITH compaction = {'class': 'UnifiedCompactionStrategy', 'base_shard_count': '4', 'min_sstable_size': '0B'}");
+        cfs.disableAutoCompaction();
+        assertEquals(CompactionManager.AllSSTableOpStatus.SUCCESSFUL, CompactionManager.instance.performSSTableRewrite(cfs, sstable -> true, 1));
+
+        assertEquals(4, cfs.getLiveSSTables().size());
+        assertEquals(100, execute("SELECT * FROM %s").size());
+    }
 }

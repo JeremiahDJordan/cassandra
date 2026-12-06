@@ -53,6 +53,7 @@ import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.schema.CompactionParams.TombstoneOption;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
@@ -71,6 +72,8 @@ public class CompactionTask extends AbstractCompactionTask
     protected final boolean keepOriginals;
     protected static long totalBytesCompacted = 0;
     private ActiveCompactionsTracker activeCompactions;
+    /** The tombstone option of a garbage collection, see {@link #setGarbageCollection}. */
+    private TombstoneOption tombstoneOption;
 
     public CompactionTask(ColumnFamilyStore cfs, LifecycleTransaction txn, long gcBefore)
     {
@@ -464,7 +467,19 @@ public class CompactionTask extends AbstractCompactionTask
 
     protected CompactionController getCompactionController(Set<SSTableReader> toCompact)
     {
-        return new CompactionController(cfs, toCompact, gcBefore);
+        return new CompactionController(cfs, toCompact, gcBefore, null,
+                                        tombstoneOption != null ? tombstoneOption : cfs.getCompactionStrategyManager().getCompactionParams().tombstoneOption());
+    }
+
+    /**
+     * Makes this task collect deleted data: its controller purges with the given tombstone option.
+     */
+    public CompactionTask setGarbageCollection(TombstoneOption tombstoneOption)
+    {
+        this.tombstoneOption = tombstoneOption;
+        setUserDefined(true);
+        setCompactionType(OperationType.GARBAGE_COLLECT);
+        return this;
     }
 
     protected boolean partialCompactionsAcceptable()
