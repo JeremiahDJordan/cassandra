@@ -1,4 +1,5 @@
 7.0
+ * Skip the fields of references in the strong reference leak scan (CASSANDRA-XXXXX)
  * Upgrade Amazon Corretto Crypto Provider to 2.5.0 and install it on macOS on Apple silicon (CASSANDRA-XXXXX)
  * Keep pooled direct buffer attachments usable by SunJCE on JDK 25 (CASSANDRA-XXXXX)
  * Retain the owning direct buffer when Netty resizes a pooled buffer (CASSANDRA-XXXXX)
