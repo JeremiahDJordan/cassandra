@@ -129,6 +129,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Fix scrub skipping the partitions whose static cells have an overflowed expiration time (CASSANDRA-XXXXX)
  * Fix scrub skipping the partitions with range tombstones and dropping the expiring rows of pre-5.0 sstables (CASSANDRA-XXXXX)
  * Keep unrepaired tombstones written during a read of a table with only_purge_repaired_tombstones (CASSANDRA-XXXXX)
  * Keep unrepaired tombstones in row cache hits and index searches of tables with only_purge_repaired_tombstones (CASSANDRA-XXXXX)
