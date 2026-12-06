@@ -20,6 +20,7 @@ package org.apache.cassandra.index;
 
 import java.net.UnknownHostException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -428,7 +429,8 @@ public class IndexStatusManagerTest
         Index.QueryPlan qp = mockedQueryPlan(indexes);
         ConsistencyLevel cl = mockedConsistencyLevel(testcase.numRequired);
 
-        EndpointsForRange actual = IndexStatusManager.instance.filterForQuery(endpoints, ks, qp, cl);
+        Set<Replica> queryableNonSucceeded = new HashSet<>();
+        EndpointsForRange actual = IndexStatusManager.prioritizeForQuery(IndexStatusManager.instance.filterForQuery(endpoints, ks, qp, cl, queryableNonSucceeded), queryableNonSucceeded);
 
         assertArrayEquals(
                 testcase.expected.stream().toArray(),
