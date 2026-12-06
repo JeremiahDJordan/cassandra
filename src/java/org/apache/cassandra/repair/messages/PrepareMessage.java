@@ -23,6 +23,8 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 
+import javax.annotation.Nullable;
+
 import com.google.common.base.Preconditions;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -112,13 +114,23 @@ public class PrepareMessage extends RepairMessage
         return MessagingService.isCurrentSerializationVersion(version);
     }
 
+    /**
+     * Why this node doesn't repair with a peer on the given messaging version, or null if it does.
+     */
+    @Nullable
+    public static String mixedModeRefusal(int version)
+    {
+        if (ALLOW_MIXED_REPAIR || isSameMajorVersion(version))
+            return null;
+        return String.format(MIXED_MODE_ERROR, version, MessagingService.current_version);
+    }
+
     public static final IVersionedSerializer<PrepareMessage> serializer = new IVersionedSerializer<PrepareMessage>()
     {
         public void serialize(PrepareMessage message, DataOutputPlus out, int version) throws IOException
         {
-            if (!ALLOW_MIXED_REPAIR)
-                Preconditions.checkArgument(isSameMajorVersion(version),
-                                            String.format(MIXED_MODE_ERROR, version, MessagingService.current_version));
+            String refusal = mixedModeRefusal(version);
+            Preconditions.checkArgument(refusal == null, refusal);
 
             out.writeInt(message.tableIds.size());
             for (TableId tableId : message.tableIds)
@@ -137,9 +149,8 @@ public class PrepareMessage extends RepairMessage
 
         public PrepareMessage deserialize(DataInputPlus in, int version) throws IOException
         {
-            if (!ALLOW_MIXED_REPAIR)
-                Preconditions.checkArgument(isSameMajorVersion(version),
-                                            String.format(MIXED_MODE_ERROR, version, MessagingService.current_version));
+            String refusal = mixedModeRefusal(version);
+            Preconditions.checkArgument(refusal == null, refusal);
 
             int tableIdCount = in.readInt();
             List<TableId> tableIds = new ArrayList<>(tableIdCount);

@@ -77,6 +77,7 @@ import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.RepairMetrics;
 import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.repair.CommonRange;
@@ -714,6 +715,16 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
 
         if (!verifyCompactionsPendingThreshold(parentRepairSession, options.getPreviewKind()))
             failRepair(parentRepairSession, "Rejecting incoming repair, pending compactions above threshold"); // failRepair throws exception
+
+        for (InetAddressAndPort neighbour : endpoints)
+        {
+            if (isForcedRepair && !options.isIncremental() && !ctx.failureDetector().isAlive(neighbour))
+                continue;
+
+            String refusal = PrepareMessage.mixedModeRefusal(MessagingService.instance().versions.get(neighbour));
+            if (refusal != null)
+                failRepair(parentRepairSession, "Rejecting repair: " + refusal); // failRepair throws exception
+        }
 
         long repairedAt = getRepairedAt(options, isForcedRepair);
         registerParentRepairSession(parentRepairSession, coordinator, columnFamilyStores, options.getRanges(), options.isIncremental(), repairedAt, options.isGlobal(), options.getPreviewKind());

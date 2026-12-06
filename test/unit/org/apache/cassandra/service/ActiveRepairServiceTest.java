@@ -25,9 +25,11 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -66,6 +68,9 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.repair.CommonRange;
 import org.apache.cassandra.repair.NoSuchRepairSessionException;
 import org.apache.cassandra.repair.RepairParallelism;
@@ -771,6 +776,38 @@ public class ActiveRepairServiceTest
             final String expected = "Endpoint not alive";
             assertTrue(String.format("Did not see expected '%s' message", expected), msg.contains(expected));
         }
+    }
+
+    @Test
+    public void testPrepareForRepairWithAPeerOnAnotherMajorVersion()
+    {
+        List<ColumnFamilyStore> columnFamilyStores = List.of(prepareColumnFamilyStore());
+        // the local node, on this version, comes before the peer on another major version
+        Set<InetAddressAndPort> endpoints = new LinkedHashSet<>(List.of(LOCAL, REMOTE));
+        List<Message<?>> prepares = new CopyOnWriteArrayList<>();
+        MessagingService.instance().outboundSink.add((message, to, type) -> {
+            if (message.verb() == Verb.PREPARE_MSG)
+                prepares.add(message);
+            return false;
+        });
+        MessagingService.instance().versions.set(REMOTE, MessagingService.VERSION_40);
+        try
+        {
+            ActiveRepairService.instance().prepareForRepair(nextTimeUUID(), LOCAL, endpoints,
+                                                            RepairOption.parse(Collections.emptyMap(), IPartitioner.global()),
+                                                            false, columnFamilyStores);
+            fail();
+        }
+        catch (RuntimeException ex)
+        {
+            assertTrue(ex.getMessage(), ex.getMessage().contains("Repair is not supported in mixed major version clusters"));
+        }
+        finally
+        {
+            MessagingService.instance().versions.reset(REMOTE);
+            MessagingService.instance().outboundSink.clear();
+        }
+        assertEquals(Collections.emptyList(), prepares);
     }
 
     @Test
