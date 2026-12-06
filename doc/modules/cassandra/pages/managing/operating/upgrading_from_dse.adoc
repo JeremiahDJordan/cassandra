@@ -136,7 +136,10 @@ rewritten into the tiers in the background. DSE doesn't read the table's sstable
 back to DSE, wait for that rewrite (<<going-back>>).
 
 After a table is altered to another strategy, its sstables in the tiers stay readable, and the new strategy rewrites
-them into the data directories as it compacts them.
+them into the data directories as it compacts them. `nodetool relocatesstables <keyspace> <table>` rewrites them at
+once, and moves nothing if they don't fit in the space compactions can use; `--dry-run` shows the sizes. With a
+partitioner that can't split the token ranges between data directories, such as ByteOrderedPartitioner,
+relocatesstables does nothing, and only the compactions move them.
 
 === Tables on MemoryOnlyStrategy
 

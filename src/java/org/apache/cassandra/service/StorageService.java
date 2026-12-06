@@ -4352,6 +4352,28 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public int relocateSSTables(int jobs, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
     {
+        relocationSpace(true, new String[]{ keyspaceName }, tableNames);
+        return relocate(jobs, keyspaceName, tableNames);
+    }
+
+    @Override
+    public List<String> relocationSpace(boolean failIfShort, String[] keyspaceNames, String... tableNames) throws IOException
+    {
+        Map<File, Long> writeSizes = new HashMap<>();
+        for (String keyspaceName : keyspaceNames)
+        {
+            for (ColumnFamilyStore cfs : getValidColumnFamilies(false, false, keyspaceName, tableNames))
+                CompactionManager.relocationWriteSizes(cfs).forEach((directory, size) -> writeSizes.merge(directory, size, Long::sum));
+        }
+        List<String> shortfalls = new ArrayList<>();
+        List<String> space = CompactionManager.relocationSpace(writeSizes, shortfalls);
+        if (failIfShort && !shortfalls.isEmpty())
+            throw new IllegalStateException("Not enough space to relocate the sstables of " + String.join(", ", keyspaceNames) + ", nothing was relocated: " + String.join("; ", shortfalls));
+        return space;
+    }
+
+    private int relocate(int jobs, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
+    {
         CompactionManager.AllSSTableOpStatus status = CompactionManager.AllSSTableOpStatus.SUCCESSFUL;
         logger.info("Starting {} on {}.{}", OperationType.RELOCATE, keyspaceName, Arrays.toString(tableNames));
         for (ColumnFamilyStore cfs : getValidColumnFamilies(false, false, keyspaceName, tableNames))

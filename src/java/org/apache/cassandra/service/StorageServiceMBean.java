@@ -375,6 +375,14 @@ public interface StorageServiceMBean extends NotificationEmitter
     public int relocateSSTables(int jobs, String keyspace, String ... cfnames) throws IOException, ExecutionException, InterruptedException;
 
     /**
+     * For each file system relocateSSTables would write to for the given keyspaces and tables, the size to write there
+     * and the space compactions can use there. relocateSSTables throws, moving nothing, if any is short.
+     *
+     * @param failIfShort whether to throw if the space of a file system is short
+     */
+    public List<String> relocationSpace(boolean failIfShort, String[] keyspaces, String ... cfnames) throws IOException;
+
+    /**
      * Forces major compaction of specified token range in a single keyspace.
      *
      * @param keyspaceName the name of the keyspace to be compacted
