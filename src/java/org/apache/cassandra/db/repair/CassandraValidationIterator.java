@@ -265,7 +265,7 @@ public class CassandraValidationIterator extends ValidationPartitionIterator
     @Override
     public long getBytesRead()
     {
-        return ci.bytesRead();
+        return ci.currentBytesRead();
     }
 
     @Override
