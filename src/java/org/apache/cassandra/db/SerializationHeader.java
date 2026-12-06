@@ -38,6 +38,7 @@ import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.exceptions.InvalidColumnTypeException;
 import org.apache.cassandra.exceptions.UnknownColumnException;
@@ -49,6 +50,7 @@ import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -320,9 +322,12 @@ public class SerializationHeader
         return in.readUnsignedVInt() + stats.minTimestamp;
     }
 
-    public long readLocalDeletionTime(DataInputPlus in) throws IOException
+    public long readLocalDeletionTime(DataInputPlus in, int version) throws IOException
     {
-        return in.readUnsignedVInt32() + stats.minLocalDeletionTime;
+        // The minimum and the deltas from it are 32-bit and may wrap. Local deletion times are signed ints before 5.0,
+        // unsigned since.
+        int localDeletionTime = (int) (in.readUnsignedVInt32() + stats.minLocalDeletionTime);
+        return MessagingService.isVersion50OrLater(version) ? CellData.deletionTimeUnsignedIntegerToLong(localDeletionTime) : localDeletionTime;
     }
 
     public int readTTL(DataInputPlus in) throws IOException
@@ -330,10 +335,10 @@ public class SerializationHeader
         return in.readUnsignedVInt32() + stats.minTTL;
     }
 
-    public DeletionTime readDeletionTime(DataInputPlus in) throws IOException
+    public DeletionTime readDeletionTime(DataInputPlus in, int version) throws IOException
     {
         long markedAt = readTimestamp(in);
-        long localDeletionTime = readLocalDeletionTime(in);
+        long localDeletionTime = readLocalDeletionTime(in, version);
         // markedForDeleteAt == Long.MIN_VALUE means LIVE (no deletion). The localDeletionTime may be corrupt
         // due to a 32-bit overflow bug in the delta encoding of Long.MAX_VALUE (CASSANDRA-14227), so we
         // ignore it and return LIVE directly. This handles both old (broken) and new (fixed) sstables.

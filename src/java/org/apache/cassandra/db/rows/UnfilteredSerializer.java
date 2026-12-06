@@ -481,7 +481,7 @@ public class UnfilteredSerializer
         if (kind(flags) == Unfiltered.Kind.RANGE_TOMBSTONE_MARKER)
         {
             ClusteringBoundOrBoundary<byte[]> bound = ClusteringBoundOrBoundary.serializer.deserialize(in, helper.version, header.clusteringTypes());
-            return deserializeMarkerBody(in, header, bound);
+            return deserializeMarkerBody(in, header, bound, helper);
         }
         else
         {
@@ -508,7 +508,7 @@ public class UnfilteredSerializer
             if (kind(flags) == Unfiltered.Kind.RANGE_TOMBSTONE_MARKER)
             {
                 ClusteringBoundOrBoundary<byte[]> bound = ClusteringBoundOrBoundary.serializer.deserialize(in, helper.version, header.clusteringTypes());
-                return deserializeMarkerBody(in, header, bound);
+                return deserializeMarkerBody(in, header, bound, helper);
             }
             else
             {
@@ -528,11 +528,11 @@ public class UnfilteredSerializer
                         if (hasTTL)
                         {
                             header.readTTL(in);
-                            header.readLocalDeletionTime(in);
+                            header.readLocalDeletionTime(in, helper.version);
                         }
                     }
 
-                    Deletion deletion = new Row.Deletion(header.readDeletionTime(in), deletionIsShadowable);
+                    Deletion deletion = new Row.Deletion(header.readDeletionTime(in, helper.version), deletionIsShadowable);
                     in.seek(nextPosition);
                     return BTreeRow.emptyDeletedRow(clustering, deletion);
                 }
@@ -557,7 +557,7 @@ public class UnfilteredSerializer
         return deserializeRowBody(in, header, helper, flags, extendedFlags, builder);
     }
 
-    public RangeTombstoneMarker deserializeMarkerBody(DataInputPlus in, SerializationHeader header, ClusteringBoundOrBoundary<?> bound)
+    public RangeTombstoneMarker deserializeMarkerBody(DataInputPlus in, SerializationHeader header, ClusteringBoundOrBoundary<?> bound, DeserializationHelper helper)
     throws IOException
     {
         if (header.isForSSTable())
@@ -567,9 +567,9 @@ public class UnfilteredSerializer
         }
 
         if (bound.isBoundary())
-            return new RangeTombstoneBoundaryMarker((ClusteringBoundary<?>) bound, header.readDeletionTime(in), header.readDeletionTime(in));
+            return new RangeTombstoneBoundaryMarker((ClusteringBoundary<?>) bound, header.readDeletionTime(in, helper.version), header.readDeletionTime(in, helper.version));
         else
-            return new RangeTombstoneBoundMarker((ClusteringBound<?>) bound, header.readDeletionTime(in));
+            return new RangeTombstoneBoundMarker((ClusteringBound<?>) bound, header.readDeletionTime(in, helper.version));
     }
 
     public Row deserializeRowBody(DataInputPlus in,
@@ -604,7 +604,7 @@ public class UnfilteredSerializer
                 long timestamp = header.readTimestamp(in);
                 int ttl = hasTTL ? header.readTTL(in) : LivenessInfo.NO_TTL;
                 assert ttl >= 0 : "Invalid TTL " + ttl;
-                long localDeletionTime = hasTTL ? header.readLocalDeletionTime(in) : LivenessInfo.NO_EXPIRATION_TIME;
+                long localDeletionTime = hasTTL ? header.readLocalDeletionTime(in, helper.version) : LivenessInfo.NO_EXPIRATION_TIME;
 
                 localDeletionTime = Cell.decodeLocalDeletionTime(localDeletionTime, ttl, helper);
 
@@ -612,7 +612,7 @@ public class UnfilteredSerializer
             }
 
             builder.addPrimaryKeyLivenessInfo(rowLiveness);
-            builder.addRowDeletion(hasDeletion ? new Row.Deletion(header.readDeletionTime(in), deletionIsShadowable) : Row.Deletion.LIVE);
+            builder.addRowDeletion(hasDeletion ? new Row.Deletion(header.readDeletionTime(in, helper.version), deletionIsShadowable) : Row.Deletion.LIVE);
 
             Columns columns = hasAllColumns ? headerColumns : Columns.serializer.deserializeSubset(headerColumns, in);
 
@@ -678,7 +678,7 @@ public class UnfilteredSerializer
             helper.startOfComplexColumn(column);
             if (hasComplexDeletion)
             {
-                DeletionTime complexDeletion = header.readDeletionTime(in);
+                DeletionTime complexDeletion = header.readDeletionTime(in, helper.version);
                 if (complexDeletion.localDeletionTime() < 0)
                 {
                     if (MessagingService.Version.supportsExtendedDeletionTime(helper.version))
