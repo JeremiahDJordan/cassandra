@@ -20,18 +20,36 @@ package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.Test;
 
+import net.bytebuddy.ByteBuddy;
+import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
+import net.bytebuddy.implementation.MethodDelegation;
+import net.bytebuddy.implementation.bind.annotation.SuperCall;
+import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.distributed.test.sai.SAIUtil;
+import org.apache.cassandra.exceptions.ReadTimeoutException;
+import org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher;
+import org.assertj.core.api.Assertions;
 
+import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_READ_ITERATION_DELAY_MS;
+import static org.apache.cassandra.utils.AssertionUtils.isThrowable;
 import static org.junit.Assert.assertFalse;
 import static org.psjava.util.AssertStatus.assertTrue;
 
 public class TimeoutAbortTest extends TestBaseImpl
 {
+    private static final long SAI_READ_TIMEOUT_MS = 200;
+
     @Test
     public void timeoutTest() throws IOException, InterruptedException
     {
@@ -58,6 +76,48 @@ public class TimeoutAbortTest extends TestBaseImpl
             assertTrue(caughtException);
             List<String> errors = cluster.get(1).logs().grepForErrors().getResult();
             assertFalse(errors.toString(), errors.stream().anyMatch(s -> s.contains("open RT bound")));
+        }
+    }
+
+    @Test
+    public void saiTimeoutTest() throws IOException
+    {
+        TEST_READ_ITERATION_DELAY_MS.setInt(0);
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withInstanceInitializer(SlowSAISearch::install)
+                                           .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK)
+                                                             .set("read_request_timeout", SAI_READ_TIMEOUT_MS + "ms"))
+                                           .start()))
+        {
+            cluster.schemaChange(withKeyspace("create table %s.tbl (id int, ck int, v int, primary key (id, ck))"));
+            cluster.schemaChange(withKeyspace("create custom index on %s.tbl (v) using 'StorageAttachedIndex'"));
+            SAIUtil.waitForIndexQueryableOnFirstNode(cluster, KEYSPACE);
+            cluster.coordinator(1).execute(withKeyspace("insert into %s.tbl (id, ck, v) values (1, 1, 1)"), ConsistencyLevel.ONE);
+
+            // the read of the coordinator's own replica, aborted by SAI at its deadline
+            Assertions.assertThatThrownBy(() -> cluster.coordinator(1).execute(withKeyspace("select * from %s.tbl where id = 1 and v = 1"), ConsistencyLevel.ONE))
+                      .is(isThrowable(ReadTimeoutException.class));
+        }
+    }
+
+    public static class SlowSAISearch
+    {
+        @SuppressWarnings("resource")
+        public static void install(ClassLoader classLoader, Integer node)
+        {
+            new ByteBuddy().rebase(StorageAttachedIndexSearcher.class)
+                           .method(named("search"))
+                           .intercept(MethodDelegation.to(SlowSAISearch.class))
+                           .make()
+                           .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
+        }
+
+        @SuppressWarnings("unused")
+        public static UnfilteredPartitionIterator search(ReadExecutionController executionController,
+                                                         @SuperCall Callable<UnfilteredPartitionIterator> zuper) throws Exception
+        {
+            Uninterruptibles.sleepUninterruptibly(SAI_READ_TIMEOUT_MS * 2, TimeUnit.MILLISECONDS);
+            return zuper.call();
         }
     }
 }
