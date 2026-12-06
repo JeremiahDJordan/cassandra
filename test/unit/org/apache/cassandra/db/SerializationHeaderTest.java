@@ -63,6 +63,7 @@ import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
@@ -275,7 +276,7 @@ public class SerializationHeaderTest
 
             try (DataInputBuffer in = new DataInputBuffer(out.getData(), 0, out.getLength()))
             {
-                DeletionTime result = header.readDeletionTime(in);
+                DeletionTime result = header.readDeletionTime(in, MessagingService.current_version);
                 assertThat(result.isLive()).isTrue();
                 assertThat(result).isEqualTo(DeletionTime.LIVE);
             }
@@ -315,10 +316,35 @@ public class SerializationHeaderTest
 
             try (DataInputBuffer in = new DataInputBuffer(out.getData(), 0, out.getLength()))
             {
-                DeletionTime result = header.readDeletionTime(in);
+                DeletionTime result = header.readDeletionTime(in, MessagingService.current_version);
                 assertThat(result.isLive()).isTrue();
             }
         }
     }
 
+    @Test
+    public void testDeletionTimeOfDataStax40Message() throws IOException
+    {
+        // the header minimum of a partition holding an overflowed expiration time is negative, and the deltas from it wrap
+        long minimum = -1867678643L;
+        long valid = Integer.MAX_VALUE - 1;
+        EncodingStats stats = new EncodingStats(LivenessInfo.NO_TIMESTAMP, minimum, 0);
+        TableMetadata metadata = TableMetadata.builder(KEYSPACE, "testDeletionTimeOfDataStax40Message")
+                                              .addPartitionKeyColumn("k", Int32Type.instance)
+                                              .addRegularColumn("v", Int32Type.instance)
+                                              .build();
+        SerializationHeader header = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(), stats);
+
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            out.writeUnsignedVInt32(0);
+            out.writeUnsignedVInt32((int) (valid - minimum));
+
+            try (DataInputBuffer in = new DataInputBuffer(out.getData(), 0, out.getLength()))
+            {
+                assertThat(header.readLocalDeletionTime(in, MessagingService.VERSION_DS_12)).isEqualTo(minimum);
+                assertThat(header.readLocalDeletionTime(in, MessagingService.VERSION_DS_12)).isEqualTo(valid);
+            }
+        }
+    }
 }
