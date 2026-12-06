@@ -953,6 +953,8 @@ public class Scrubber implements Closeable
         private final OutputHandler outputHandler;
         private final NegativeLocalDeletionInfoMetrics negativeLocalExpirationTimeMetrics;
 
+        private Row staticRow;
+
         public FixNegativeLocalDeletionTimeIterator(UnfilteredRowIterator iterator, OutputHandler outputHandler,
                                                     NegativeLocalDeletionInfoMetrics negativeLocalDeletionInfoMetrics)
         {
@@ -983,7 +985,18 @@ public class Scrubber implements Closeable
 
         public Row staticRow()
         {
-            return iterator.staticRow();
+            if (staticRow == null)
+            {
+                Row row = iterator.staticRow();
+                if (hasNegativeLocalExpirationTime(row))
+                {
+                    outputHandler.debug(String.format("Found static row with negative local expiration time: %s", row.toString(metadata(), false)));
+                    negativeLocalExpirationTimeMetrics.fixedRows++;
+                    row = (Row) fixNegativeLocalExpirationTime(row);
+                }
+                staticRow = row;
+            }
+            return staticRow;
         }
 
         @Override
