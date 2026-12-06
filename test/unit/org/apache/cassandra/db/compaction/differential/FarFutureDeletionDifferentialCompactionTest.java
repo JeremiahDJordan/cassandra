@@ -18,11 +18,8 @@
 
 package org.apache.cassandra.db.compaction.differential;
 
-import org.junit.BeforeClass;
 import org.junit.Test;
 
-import org.apache.cassandra.config.Config;
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.BufferClustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DeletionTime;
@@ -40,8 +37,8 @@ import org.apache.cassandra.utils.ByteBufferUtil;
  * because the wire format encodes it as an unsigned int.
  *
  * SerializationHeader.writeLocalDeletionTime casts the header delta to an int. It therefore
- * sign-extends a delta between 2^31 and 2^32 and emits a 9-byte vint. readLocalDeletionTime then
- * reads back a negative value.
+ * sign-extends a delta between 2^31 and 2^32 and emits a 9-byte vint. readLocalDeletionTime reads
+ * it back as an unsigned 32-bit sum with the minimum.
  *
  * That behaviour puts the cursor path at risk in two ways, and this test covers both:
  * <ul>
@@ -49,10 +46,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
  *       it computes that size from the delta as a long, it gets 5 bytes, and the write then emits
  *       9. The row-size vint is then too small and the output sstable is corrupt. The iterator
  *       cannot make this error, because it measures the row body that it has already built.</li>
- *   <li>Decode. Both paths must class the negative value that comes back in the same way.
- *       DeletionTime.build and ReusableDeletionTime.reset both normalize it to INVALID.
- *       UnfilteredSerializer.readComplexColumn holds an unsigned correction, but it cannot run on
- *       5.0-format input, because build normalizes the value first. This test covers a complex
+ *   <li>Decode. Both paths must read the time back in the same way. This test covers a complex
  *       deletion and a row deletion, so neither path can change alone.</li>
  * </ul>
  *
@@ -64,17 +58,6 @@ public class FarFutureDeletionDifferentialCompactionTest extends DifferentialCom
     /** Near the year 2096. It is below MAX_DELETION_TIME, so it is valid, and it is 2^31 or more
      *  above any deletion time of today. */
     private static final long FAR_FUTURE_LDT = 4_000_000_000L;
-
-    /**
-     * disabled is the production default. The test default is exception, and under that setting
-     * the iterator refuses an sstable that holds an INVALID deletion time. This test measures
-     * whether the two paths write the same bytes, so it must not use that guard.
-     */
-    @BeforeClass
-    public static void disableCorruptedTombstoneStrategy()
-    {
-        DatabaseDescriptor.setCorruptedTombstoneStrategy(Config.CorruptedTombstoneStrategy.disabled);
-    }
 
     @Test
     public void farFutureComplexDeletion() throws Exception
@@ -106,7 +89,7 @@ public class FarFutureDeletionDifferentialCompactionTest extends DifferentialCom
         assertCursorMatchesIterator(cfs);
     }
 
-    /** A ROW deletion takes the same wire shape, and neither path applies an unsigned fixup to it. */
+    /** A ROW deletion takes the same wire shape. */
     @Test
     public void farFutureRowDeletion() throws Exception
     {
