@@ -32,14 +32,24 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Attributes;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ExpirationDateOverflowHandling;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.AbstractCell;
+import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.BufferCell;
+import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.tools.StandaloneScrubber;
 import org.apache.cassandra.tools.ToolRunner;
 import org.apache.cassandra.tools.ToolRunner.ToolResult;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.assertj.core.api.Assertions;
 
@@ -215,6 +225,30 @@ public class TTLTest extends CQLTester
         baseTestRecoverOverflowedExpiration(false, true, false);
         baseTestRecoverOverflowedExpiration(false, true, true);
         // we reset the corrupted ts strategy after each test in @After above
+    }
+
+    @Test
+    public void testRecoverOverflowedExpirationOfStaticCellWithScrub() throws Throwable
+    {
+        // this test writes a corrupt tombstone on purpose, disable the strategy:
+        DatabaseDescriptor.setCorruptedTombstoneStrategy(Config.CorruptedTombstoneStrategy.disabled);
+        createTable("CREATE TABLE %s (k int, c int, v int, s int static, PRIMARY KEY (k, c))");
+        execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 1)");
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        ColumnMetadata column = cfs.metadata().getColumn(ByteBufferUtil.bytes("s"));
+        // overflows to a negative local expiration time (CASSANDRA-14092)
+        int localExpirationTime = FBUtilities.nowInSeconds() + MAX_TTL;
+        Cell<?> cell = new BufferCell(column, FBUtilities.timestampMicros(), MAX_TTL, localExpirationTime, Int32Type.instance.decompose(2), null);
+        Row staticRow = BTreeRow.singleCellRow(Clustering.STATIC_CLUSTERING, cell);
+        new Mutation(PartitionUpdate.singleRowUpdate(cfs.metadata(), cfs.decorateKey(Int32Type.instance.decompose(1)), staticRow)).applyUnsafe();
+        flush();
+        assertRows(execute("SELECT k, c, v, s FROM %s"), row(1, 1, 1, null));
+
+        cfs.scrub(true, false, true, true, 1);
+
+        assertRows(execute("SELECT k, c, v, s FROM %s"), row(1, 1, 1, 2));
+        checkTTLIsCapped("s");
     }
 
     public void testCapExpirationDateOverflowPolicy(ExpirationDateOverflowHandling.ExpirationDateOverflowPolicy policy) throws Throwable
