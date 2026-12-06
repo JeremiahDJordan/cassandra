@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
+import com.google.common.collect.Iterables;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -38,6 +39,8 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.IScrubber;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Throwables;
@@ -45,6 +48,7 @@ import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMRules;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -122,6 +126,41 @@ public class CompactionsBytemanTest extends CQLTester
         cfs.forceMajorCompaction(false);
         assertEquals(1, cfs.getLiveSSTables().size());
         dropTable("DROP TABLE %s");
+    }
+
+    @Test
+    @BMRules(rules = { @BMRule(name = "Scrub output can't be started",
+    targetClass = "CompactionAwareWriter",
+    targetMethod = "switchCompactionWriter",
+    action = "throw new RuntimeException(\"Not enough space\");") } )
+    public void testScrubFailsWhenOutputCannotBeStarted() throws Throwable
+    {
+        testScrubFailsWhenOutputFails("Not enough space");
+    }
+
+    @Test
+    @BMRules(rules = { @BMRule(name = "Scrub output asserts when started",
+    targetClass = "CompactionAwareWriter",
+    targetMethod = "switchCompactionWriter",
+    action = "throw new AssertionError(false);") } )
+    public void testScrubFailsWhenStartingOutputAsserts() throws Throwable
+    {
+        testScrubFailsWhenOutputFails("AssertionError: false");
+    }
+
+    private void testScrubFailsWhenOutputFails(String message) throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int k = 0; k < 10; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, k);
+        flush();
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+
+        assertThatThrownBy(() -> cfs.scrub(true, IScrubber.options().build(), 1)).hasStackTraceContaining(message);
+        assertEquals(Collections.singleton(sstable), cfs.getLiveSSTables());
+        assertEquals(10, execute("SELECT * FROM %s").size());
     }
 
     /*
