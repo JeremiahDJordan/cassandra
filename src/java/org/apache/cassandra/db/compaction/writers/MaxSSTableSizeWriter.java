@@ -21,7 +21,6 @@ import java.util.Set;
 
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Directories;
-import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.compaction.CompactionRealm;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -29,7 +28,6 @@ import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
-import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 
 public class MaxSSTableSizeWriter extends CompactionAwareWriter
 {
@@ -93,8 +91,8 @@ public class MaxSSTableSizeWriter extends CompactionAwareWriter
                          .setPendingRepair(pendingRepair)
                          .setTransientSSTable(isTransient)
                          .setTableMetadataRef(realm.metadataRef())
-                         .setMetadataCollector(new MetadataCollector(txn.originals(), realm.metadata().comparator, level))
-                         .setSerializationHeader(SerializationHeader.make(realm.metadata(), nonExpiredSSTables))
+                         .setMetadataCollector(metadataCollector(txn.originals()).sstableLevel(level))
+                         .setSerializationHeader(serializationHeader())
                          .addDefaultComponents(realm.getIndexManager().listIndexGroups())
                          .setSecondaryIndexGroups(realm.getIndexManager().listIndexGroups())
                          .build(txn, realm);
