@@ -108,6 +108,7 @@ public class BigTableScrubber extends SortedTableScrubber<BigTableReader> implem
         while (!dataFile.isEOF())
         {
             scrubInfo.throwIfStopRequested();
+            scrubInfo.updatePosition();
 
             long partitionStart = dataFile.getFilePointer();
             outputHandler.debug("Reading row at %d", partitionStart);
