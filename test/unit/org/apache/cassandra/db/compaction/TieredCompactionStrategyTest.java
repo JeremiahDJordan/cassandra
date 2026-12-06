@@ -29,6 +29,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -41,6 +42,7 @@ import org.junit.Test;
 import com.datastax.bdp.cassandra.db.tiered.TieredStorageConfigurations;
 import com.datastax.bdp.cassandra.db.tiered.TieredStorageStrategy;
 import com.datastax.bdp.cassandra.db.tiered.TieredStorageYamlConfig;
+import org.apache.cassandra.Util;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.YamlConfigurationLoader;
@@ -49,6 +51,7 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.DisallowedDirectories;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.streaming.CassandraOutgoingFile;
 import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.dht.Range;
@@ -56,6 +59,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
@@ -72,8 +76,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Tables on TieredCompactionStrategy, with two tiers and two data directories: flush and compaction put each row in
  * the tier of its age, sstables outside the tiers are rewritten into them, a table whose tier set this node lacks
- * writes to the data directories, CREATE and ALTER refuse the strategy in HCD_1, and their sstables aren't streamed
- * entire.
+ * writes to the data directories, CREATE and ALTER refuse the strategy in HCD_1, their sstables aren't streamed
+ * entire, and once the table is altered to another strategy, relocatesstables moves them into the data directories if
+ * they fit.
  */
 public class TieredCompactionStrategyTest extends CQLTester
 {
@@ -560,6 +565,56 @@ public class TieredCompactionStrategyTest extends CQLTester
         assertThat(tiers()).containsOnly("data");
         assertThat(getCurrentColumnFamilyStore().getCompactionStrategyContainer().getEstimatedRemainingTasks()).isZero();
         assertRows(execute("SELECT k, v FROM %s"), row(0, 0));
+    }
+
+    @Test
+    public void testRelocateAfterAlter() throws Throwable
+    {
+        String table = createTable("CREATE TABLE %s (k int PRIMARY KEY, v text) WITH compression = {'enabled': false} AND compaction = " + String.format(TCS, "strategy1"));
+        disableCompaction();
+        // the keys of the second data directory have most of the data
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        for (int k = 0; k < 100; k++)
+        {
+            boolean large = cfs.getDiskBoundaries().getCorrectDiskForKey(Util.dk(Int32Type.instance.decompose(k))).location.name().equals("data2");
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, large ? Strings.repeat("x", 10000) : "x");
+        }
+        flushWithoutTokens();
+        assertThat(cfs.getLiveSSTables()).hasSize(1);
+        assertThat(StorageService.instance.relocationSpace(false, new String[]{ KEYSPACE }, table)).isEmpty();
+
+        execute("ALTER TABLE %s WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
+        // the tier sstable spans the keys of both data directories, which are on one file system
+        List<String> space = StorageService.instance.relocationSpace(false, new String[]{ KEYSPACE }, table);
+        assertThat(space).hasSize(1);
+        assertThat(space.get(0)).contains("/data/", "/data2/");
+        assertThat(tiers()).containsOnly("t0");
+        // data2 gets the bytes of its keys, and data at least the even split of the data that the relocation's own check
+        // charges
+        Map<String, Long> sizes = CompactionManager.relocationWriteSizes(cfs).entrySet().stream()
+                                                   .collect(Collectors.toMap(entry -> entry.getKey().parent().parent().name(), Map.Entry::getValue));
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        assertThat(sizes.get("data")).isEqualTo(sstable.onDiskLength() / 2);
+        assertThat(sizes.get("data2")).isGreaterThan(sstable.bytesOnDisk() * 9 / 10);
+        long toWrite = sizes.values().stream().mapToLong(Long::longValue).sum();
+
+        double maxSpace = DatabaseDescriptor.getMaxSpaceForCompactionsPerDrive();
+        DatabaseDescriptor.setMaxSpaceForCompactionsPerDrive(0);
+        try
+        {
+            assertThat(StorageService.instance.relocationSpace(false, new String[]{ KEYSPACE }, table).get(0)).endsWith(", " + FileUtils.stringifyFileSize(toWrite) + " short");
+            assertThatThrownBy(() -> StorageService.instance.relocateSSTables(0, KEYSPACE, table))
+            .hasMessageContaining("Not enough space to relocate the sstables of " + KEYSPACE + ", nothing was relocated");
+            assertThat(tiers()).containsOnly("t0");
+        }
+        finally
+        {
+            DatabaseDescriptor.setMaxSpaceForCompactionsPerDrive(maxSpace);
+        }
+
+        StorageService.instance.relocateSSTables(0, KEYSPACE, table);
+        assertThat(tiers()).containsOnly("data");
+        assertRowCount(execute("SELECT * FROM %s"), 100);
     }
 
     @Test

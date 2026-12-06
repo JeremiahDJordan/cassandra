@@ -37,6 +37,11 @@ public class RelocateSSTables extends NodeTool.NodeToolCmd
             description = "Number of sstables to relocate simultanously, set to 0 to use all available compaction threads")
     private int jobs = 2;
 
+    @Option(title = "dry_run",
+            name = {"--dry-run"},
+            description = "Print the size to write to each file system and the space compactions can use there, without relocating")
+    private boolean dryRun = false;
+
     @Override
     public void execute(NodeProbe probe)
     {
@@ -44,6 +49,17 @@ public class RelocateSSTables extends NodeTool.NodeToolCmd
         String[] cfnames = parseOptionalTables(args);
         try
         {
+            // every keyspace is checked before any moves; a node without the check checks each as it relocates it
+            List<String> space = probe.relocationSpace(!dryRun, keyspaces, cfnames);
+            if (dryRun)
+            {
+                if (space == null)
+                    throw new IllegalStateException("The node doesn't support --dry-run");
+                if (space.isEmpty())
+                    probe.output().out.println("Nothing to relocate");
+                space.forEach(probe.output().out::println);
+                return;
+            }
             for (String keyspace : keyspaces)
                 probe.relocateSSTables(jobs, keyspace, cfnames);
         }
