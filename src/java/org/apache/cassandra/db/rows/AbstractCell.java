@@ -54,23 +54,25 @@ public abstract class AbstractCell<V> extends Cell<V>
 
     public boolean isLive(long nowInSec)
     {
-        return isLive(nowInSec, localDeletionTime(), ttl());
+        int localDeletionTimeUnsignedInteger = localDeletionTimeAsUnsignedInt();
+        return localDeletionTimeUnsignedInteger == NO_DELETION_TIME_UNSIGNED_INTEGER
+               || (ttl() != NO_TTL && nowInSec < CellData.deletionTimeUnsignedIntegerToLong(localDeletionTimeUnsignedInteger));
     }
 
     public boolean isTombstone()
     {
-        return isTombstone(localDeletionTime());
+        return isTombstone(localDeletionTimeAsUnsignedInt());
     }
 
     public long minDeletionTime()
     {
-        long localDeletionTime = localDeletionTime();
-        return isTombstone(localDeletionTime) ? Long.MIN_VALUE : localDeletionTime;
+        int localDeletionTimeUnsignedInteger = localDeletionTimeAsUnsignedInt();
+        return isTombstone(localDeletionTimeUnsignedInteger) ? Long.MIN_VALUE : CellData.deletionTimeUnsignedIntegerToLong(localDeletionTimeUnsignedInteger);
     }
 
-    private boolean isTombstone(long localDeletionTime)
+    private boolean isTombstone(int localDeletionTimeUnsignedInteger)
     {
-        return localDeletionTime != NO_DELETION_TIME && ttl() == NO_TTL;
+        return localDeletionTimeUnsignedInteger != NO_DELETION_TIME_UNSIGNED_INTEGER && ttl() == NO_TTL;
     }
 
     public boolean isExpiring()
