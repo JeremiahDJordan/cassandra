@@ -283,6 +283,7 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
 
                 if (verifyInfo.isStopRequested())
                     throw new CompactionInterruptedException(verifyInfo.getCompactionInfo());
+                verifyInfo.updatePosition();
 
                 long rowStart = dataFile.getFilePointer();
                 outputHandler.debug("Reading row at %d", rowStart);
@@ -358,6 +359,7 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
                     markAndThrow(th);
                 }
             }
+            verifyInfo.updatePosition();
         }
         catch (Throwable t)
         {
@@ -475,13 +477,24 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
         private final SSTableReader sstable;
         private final TimeUUID verificationCompactionId;
         private final Lock fileReadLock;
+        private volatile long position;
 
         public VerifyInfo(RandomAccessReader dataFile, SSTableReader sstable, Lock fileReadLock)
         {
             this.dataFile = dataFile;
             this.sstable = sstable;
             this.fileReadLock = fileReadLock;
+            this.position = dataFile.getFilePointer();
             verificationCompactionId = TimeUUID.Generator.nextTimeUUID();
+        }
+
+        /**
+         * Publishes the position of the data file for {@link #getCompactionInfo()}. Call only from the verifying
+         * thread, as the reader isn't thread-safe.
+         */
+        public void updatePosition()
+        {
+            position = dataFile.getFilePointer();
         }
 
         public CompactionInfo getCompactionInfo()
@@ -491,7 +504,7 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
             {
                 return new CompactionInfo(sstable.metadata(),
                                           OperationType.VERIFY,
-                                          dataFile.getFilePointer(),
+                                          position,
                                           dataFile.length(),
                                           sstable.onDiskLength(),
                                           verificationCompactionId,
