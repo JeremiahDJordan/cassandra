@@ -174,8 +174,9 @@ the "Upgrading from DSE" page, doc/modules/cassandra/pages/managing/operating/up
 turn off on DSE before the first node (among them DSE Graph, Analytics, NodeSync, the backup service, SASI indexes on
 DSE 6.8, transparent data encryption, some legacy materialized views and access restrictions), the settings DSE nodes
 need (-Ddse.disable_endpoint_group_range_reads=true with SAI indexes), the cassandra.yaml of this release, each node's
-upgrade, which schema changes the cluster takes while DSE nodes remain, what it can't do until every node runs in NONE
-with one schema version, such as repair, how materialized views behave through the upgrade and after it, and going back.
+upgrade, full repair and which schema changes the cluster takes while DSE and upgraded nodes are mixed, what it can't do
+until every node runs in NONE with one schema version, such as incremental repair, how materialized views behave
+through the upgrade and after it, and going back.
 
 DSE's SASI indexes load, as indexes that maintain nothing, and CREATE and ALTER TABLE take DSE's TieredCompactionStrategy
 and MemoryOnlyStrategy, only with the new cassandra.yaml setting dse_table_features_enabled, which a cluster from DSE

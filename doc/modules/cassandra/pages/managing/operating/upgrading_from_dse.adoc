@@ -84,6 +84,10 @@ SELECT keyspace_name, view_name, extensions FROM system_schema.views;
 
 A node in a DSE mode doesn't start while its replica of `system_auth` or its schema has any.
 
+Give `system_auth` replicas in every data center, with NetworkTopologyStrategy, and repair it. Upgraded nodes read roles
+and passwords at `auth_read_consistency_level`, LOCAL_QUORUM by default, so in a data center without replicas a login
+fails on an upgraded node whose caches don't have the role.
+
 DSE writes UPDATE and TRUNCATE together for GRANT ALL and a creator's permissions. This release reads the pair as
 MODIFY, but a role granted only one of them loses it. GRANT MODIFY where the role should have both; this release has no
 permission for one of them alone.
@@ -161,6 +165,7 @@ querying through it. Once every node runs in `NONE`, drop the index with `DROP I
 * Upgraded nodes use PasswordAuthenticator. Give applications that log in with LDAP or Kerberos internal credentials,
 or keep them connected to DSE nodes while DSE nodes remain.
 
+[#configuration]
 === Configuration of this release
 
 Prepare each node's cassandra.yaml and JVM options from DSE's:
@@ -174,6 +179,10 @@ DseSimpleSnitch (<<dse-settings>>), which this release doesn't have. For Ec2Snit
 * With internode encryption, set `server_encryption_options.legacy_ssl_storage_port_enabled: true`, without
 `optional: true`. Keep it until every node runs in `NONE`.
 * Set `storage_compatibility_mode` to `DSE_6_8` or `DSE_6_9`, as the node's DSE release.
+* Set `roles_validity`, `permissions_validity` and `credentials_validity` to the values wanted. Upgraded nodes keep
+`roles_validity_in_ms` and `permissions_validity_in_ms` from DSE's cassandra.yaml, by default 120000 ms, so a role
+change can take that long to show on them, also after the upgrade. DSE nodes cache passwords for `roles_validity_in_ms`,
+upgraded nodes for `credentials_validity` (2000 ms by default).
 * Copy `tiered_storage_options` from dse.yaml.
 * Set `dse_table_features_enabled: true` if the cluster has tables on TieredCompactionStrategy or MemoryOnlyStrategy, or
 SASI indexes, and keep it after the upgrade. Without it a node doesn't load SASI indexes, and CREATE and ALTER TABLE
@@ -193,16 +202,20 @@ Once the changes above are made, and before the first node upgrades, stop these 
 `nodetool describecluster` shows one schema version for all of them, or every node runs DSE again after going back (on
 DSE 6.9, after the restart that <<going-back-69>> describes):
 
-* Repair of any kind: turn off the OpsCenter Repair Service and scheduled `nodetool repair`, and let running repairs
-finish. Finish the upgrade within `gc_grace_seconds`.
+* Incremental repair: run full repairs only, and turn off scheduled incremental repairs and let running ones finish. On
+upgraded nodes pass `--full` to `nodetool repair`, which is incremental without it. On DSE nodes `nodetool repair` is
+full; don't pass `-inc`. Nodes in a DSE mode, or in `UPGRADING` after one, refuse to start an incremental repair or to
+take part in one, also one that a DSE node or a node in `NONE` starts; the refusal is in the log of the node that
+refused. An upgraded node drops DSE's incremental repair sessions from `system.repairs`, and the sstables
+they left pending repair become unrepaired.
 * ADD and DROP IDENTITY, and ACCESS TO DATACENTERS and ACCESS FROM CIDRS in CREATE and ALTER ROLE, whose tables and
 authorizers come in `NONE`. Nodes in a DSE mode, or in `UPGRADING` after one, refuse them; a node in `NONE` takes them.
 * RESTRICT, row-level grants, GRANT AUTHORIZE FOR and grants of DSE's own permissions on DSE nodes. Upgraded nodes
 ignore them, so a restriction made there doesn't apply on them.
 
-While any node runs in a DSE mode, also don't stream, bootstrap, decommission, move, remove or replace a node, and
-don't run `nodetool import`, `refresh` or `resetlocalschema`: DSE has no definition of the repair, streaming and
-bootstrap messages it would exchange with this release.
+While any node runs in a DSE mode, also don't bootstrap, decommission, move, remove, replace or rebuild a node, don't
+load sstables with sstableloader, and don't run `nodetool import`, `refresh` or `resetlocalschema`: of the repair,
+streaming and bootstrap messages, DSE and this release exchange only those of full repair.
 
 [#upgrading-each-node]
 == Upgrading each node
@@ -247,9 +260,15 @@ they write on a node in a DSE mode stays readable by DSE after going back.
 let a role granted one log in.
 * A change made on an upgraded node applies on DSE nodes once their cache entries expire (`roles_validity_in_ms` and
 `permissions_validity_in_ms`, 2 minutes by default), and a change made anywhere applies on upgraded nodes after
-`roles_validity`, `permissions_validity` and `credentials_validity`.
+`roles_validity`, `permissions_validity` and `credentials_validity` (<<configuration>>). After an urgent change, such as
+a revoked password, invalidate the caches on each DSE node over JMX (the `invalidate` operation of its AuthCacheMBeans)
+and on each upgraded node with `nodetool invalidaterolescache`, `invalidatepermissionscache` and
+`invalidatecredentialscache`.
 * REVOKE on an upgraded node leaves the grants only DSE has, which DSE nodes keep honouring: PROXY.LOGIN, PROXY.EXECUTE,
 GRANT AUTHORIZE FOR, and UPDATE or TRUNCATE granted without the other. Revoke them on a DSE node.
+* A DSE proxy login, with an authorization ID that names another role, logs in on an upgraded node as the role that
+authenticates, and a request a driver sends for proxy execution runs as that role too, with its own permissions.
+Applications that need another role log in as it, or stay connected to DSE nodes while DSE nodes remain.
 * DROP ROLE on an upgraded node leaves the OPTIONS DSE stored for the role in `dse_security.role_options`, which a role
 of that name created again on DSE gets back.
 * Keep `auth_write_consistency_level` and `auth_read_consistency_level` at their defaults, EACH_QUORUM and LOCAL_QUORUM,
@@ -294,6 +313,23 @@ forwarding (`-Ddse.schema_change_forwarding.enabled`). A change this release can
 encryption or a DSE-only replication strategy, is refused by the nodes of this release and splits the schema versions
 until it is reverted. Java function bodies compile on DSE at Java 8's source level, and a trigger class must load on
 both releases.
+
+[#repair-while-mixed]
+=== Repair
+
+Full repair works while DSE nodes and upgraded nodes are mixed, started on either. DSE nodes stream entire sstables and
+parts of sstables with zero copy, as by default, and upgraded nodes stream to them partition by partition. With
+`internode_encryption` `dc` or `rack`, upgraded nodes take an unencrypted stream from a DSE node only from an address
+their snitch knows, its broadcast address: where DSE nodes listen on another address, use `internode_encryption: all`
+while they remain. A repair that a DSE node starts leaves out the tables with NodeSync on, DSE's default for new tables:
+repair those from an upgraded node, or turn NodeSync off on them (`ALTER TABLE ... WITH nodesync = {'enabled':
+'false'}`) before the first node upgrades. A table created or changed on an upgraded node gets DSE's default NodeSync
+setting (<<schema-changes>>): repair it from an upgraded node.
+
+Repair before the first node upgrades, keep the time between repairs under `gc_grace_seconds` through the upgrade, and
+repair again once every node runs in `NONE`, or every node runs DSE again after going back (on DSE 6.9, after the
+restart that <<going-back-69>> describes). Set `max_hint_window` (`max_hint_window_in_ms` on DSE) to the longest time
+a node can be down during the upgrade: DSE nodes and upgraded nodes deliver hints to each other.
 
 [#materialized-views]
 == Materialized views
@@ -343,9 +379,10 @@ a view's key, after writing it to its commit log; at DSE's next start, the repla
 or drops the write, which is then lost on that node until the repair in `NONE`. DSE replicas fail its read repairs and
 hints too: reads above consistency level ONE that compare such a row can time out, and a hint of it for a DSE node is
 never delivered and holds up the later hints for that node, so that a wait for hints in <<upgrading-each-node>> or
-<<going-back>> doesn't end (`nodetool truncatehints` drops them undelivered). This release applies such an update; as a
-DSE coordinator does, it fails the write (WriteFailure, code 1500) when enough replicas are DSE nodes, and at
-consistency level ANY acknowledges it without the DSE replicas ever applying it.
+<<going-back>> doesn't end (`nodetool truncatehints` drops them undelivered). A full repair that streams such a row to a
+DSE node can fail the same way. This release applies such an update; as a DSE coordinator does, it fails the write
+(WriteFailure, code 1500) when enough replicas are DSE nodes, and at consistency level ANY acknowledges it without the
+DSE replicas ever applying it.
 
 Until no DSE node is left, before setting or deleting one of these columns of a base row that lacks a value for another
 of them, or deleting such a row (by a row, range or partition deletion), set those it lacks to null in a separate write
@@ -406,8 +443,8 @@ other file stays: DSE replays the commit log segments and delivers the hints a n
 was killed, and reads the writes and Paxos state of the upgrade.
 
 Turn NodeSync, the backup service, Analytics, DSEFS, AlwaysOn SQL and the summary statistics on again only once every
-node runs DSE again, and on DSE 6.9 after the restart below. Repair and the other operations in <<operations>> resume
-at the same point.
+node runs DSE again, and on DSE 6.9 after the restart below. Incremental repair and the other operations in
+<<operations>> resume at the same point.
 
 [#going-back-69]
 === Going back to DSE 6.9
