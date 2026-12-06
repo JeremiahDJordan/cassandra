@@ -324,26 +324,28 @@ public abstract class ReplicaLayout<E extends Endpoints<E>>
 
     /**
      * @return the read layout for a token - this includes only live natural replicas, i.e. those that are not pending
-     * and not marked down by the failure detector. these are reverse sorted by the badness score of the configured snitch
+     * and not marked down by the failure detector, that the read can use. these are then sorted by the configured
+     * snitch, so that it only compares replicas the read can use
      */
-    public static ReplicaLayout.ForTokenRead forTokenReadLiveSorted(AbstractReplicationStrategy replicationStrategy, Token token)
+    public static ReplicaLayout.ForTokenRead forTokenReadLiveSorted(AbstractReplicationStrategy replicationStrategy, Token token, Predicate<Replica> readable)
     {
         EndpointsForToken replicas = replicationStrategy.getNaturalReplicasForToken(token);
+        replicas = replicas.filter(readable).filter(FailureDetector.isReplicaAlive);
         replicas = DatabaseDescriptor.getEndpointSnitch().sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
-        replicas = replicas.filter(FailureDetector.isReplicaAlive);
         return new ReplicaLayout.ForTokenRead(replicationStrategy, replicas);
     }
 
     /**
      * TODO: we should really double check that the provided range does not overlap multiple token ring regions
      * @return the read layout for a range - this includes only live natural replicas, i.e. those that are not pending
-     * and not marked down by the failure detector. these are reverse sorted by the badness score of the configured snitch
+     * and not marked down by the failure detector, that the read can use. these are then sorted by the configured
+     * snitch, so that it only compares replicas the read can use
      */
-    static ReplicaLayout.ForRangeRead forRangeReadLiveSorted(AbstractReplicationStrategy replicationStrategy, AbstractBounds<PartitionPosition> range)
+    static ReplicaLayout.ForRangeRead forRangeReadLiveSorted(AbstractReplicationStrategy replicationStrategy, AbstractBounds<PartitionPosition> range, Predicate<Replica> readable)
     {
         EndpointsForRange replicas = replicationStrategy.getNaturalReplicas(range.right);
+        replicas = replicas.filter(readable).filter(FailureDetector.isReplicaAlive);
         replicas = DatabaseDescriptor.getEndpointSnitch().sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
-        replicas = replicas.filter(FailureDetector.isReplicaAlive);
         return new ReplicaLayout.ForRangeRead(replicationStrategy, range, replicas);
     }
 }
