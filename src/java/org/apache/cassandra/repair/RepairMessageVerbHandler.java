@@ -145,6 +145,8 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
                     return;
                 }
                 String refusal = CassandraRelevantProperties.ALLOW_MIXED_REPAIR.getBoolean() ? null : ApacheUpgradePath.repairRefusal(message.from());
+                if (refusal == null && prepareMessage.isIncremental && !prepareMessage.previewKind.isPreview())
+                    refusal = ApacheUpgradePath.incrementalRepairRefusal();
                 if (refusal != null)
                 {
                     logger.error("Rejecting repair {}: {}", prepareMessage.parentRepairSession, refusal);
