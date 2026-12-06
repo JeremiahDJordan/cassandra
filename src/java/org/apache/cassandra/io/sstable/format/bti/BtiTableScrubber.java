@@ -108,6 +108,7 @@ public class BtiTableScrubber extends SortedTableScrubber<BtiTableReader> implem
         while (!dataFile.isEOF())
         {
             scrubInfo.throwIfStopRequested();
+            scrubInfo.updatePosition();
 
             // position in a data file where the partition starts
             long dataStart = dataFile.getFilePointer();
