@@ -755,7 +755,7 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         {
             LivenessInfo livenessInfo = row.primaryKeyLivenessInfo();
             if (livenessInfo.isExpiring() && livenessInfo.localExpirationTime() == Cell.INVALID_DELETION_TIME)
-                livenessInfo = livenessInfo.withUpdatedTimestampAndLocalDeletionTime(livenessInfo.timestamp() + 1, AbstractCell.MAX_DELETION_TIME_2038_LEGACY_CAP);
+                livenessInfo = LivenessInfo.withExpirationTime(livenessInfo.timestamp() + 1, livenessInfo.ttl(), AbstractCell.MAX_DELETION_TIME_2038_LEGACY_CAP);
 
             return row.transformAndFilter(livenessInfo, row.deletion(), cd -> {
                 if (cd.column().isSimple())

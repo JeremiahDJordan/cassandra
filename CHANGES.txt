@@ -83,6 +83,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Fix scrub --reinsert-overflowed-ttl giving reinserted rows an expiration time past the 2038 cap (CASSANDRA-XXXXX)
  * Fix scrub skipping the partitions whose static cells have an overflowed expiration time (CASSANDRA-XXXXX)
  * Fix scrub skipping the partitions with range tombstones and dropping the expiring rows of pre-5.0 sstables (CASSANDRA-XXXXX)
  * Various fixes for local SAI query path post-filtering and SSTable reference bookkeeping (CASSANDRA-21926)
