@@ -334,7 +334,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
 
                 partitionKeys.add(metadata.cardinalityEstimator);
             }
-            catch (IOException e)
+            catch (IOException | RuntimeException e)
             {
                 logger.warn("Reading cardinality from Statistics.db failed.", e);
                 failed = true;
