@@ -196,8 +196,23 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     public static void refuseOnDsePath(String changes)
     {
         if (isOnDsePath())
-            throw new InvalidRequestException(String.format("%s refused in %s until every node runs in storage_compatibility_mode %s",
-                                                            changes, dsePathDescription(), NONE));
+            throw new InvalidRequestException(refusalOnDsePath(changes));
+    }
+
+    /**
+     * Why this node doesn't take part in an incremental repair, as coordinator or participant: it is on the DSE upgrade
+     * path (see {@link #isOnDsePath()}); null if it does.
+     */
+    @Nullable
+    public static String incrementalRepairRefusal()
+    {
+        return isOnDsePath() ? refusalOnDsePath("Incremental repair is") + "; run a full repair (nodetool repair --full)" : null;
+    }
+
+    private static String refusalOnDsePath(String changes)
+    {
+        return String.format("%s refused in %s until every node runs in storage_compatibility_mode %s",
+                             changes, dsePathDescription(), NONE);
     }
 
     /**
