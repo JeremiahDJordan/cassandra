@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.locator;
 
+import java.net.UnknownHostException;
 import java.util.Map;
 import java.util.Set;
 
@@ -33,11 +34,16 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
+import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.StubClusterMetadataService;
+import org.apache.cassandra.tcm.membership.Location;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.locator.Replica.fullReplica;
 import static org.apache.cassandra.locator.ReplicaUtils.EP1;
@@ -50,6 +56,8 @@ import static org.apache.cassandra.locator.ReplicaUtils.R1;
 import static org.apache.cassandra.locator.ReplicaUtils.assertEquals;
 import static org.apache.cassandra.locator.ReplicaUtils.tk;
 import static org.apache.cassandra.locator.ReplicaUtils.trans;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class ReplicaPlansTest
 {
@@ -108,5 +116,22 @@ public class ReplicaPlansTest
             EndpointsForToken expectContacts = EndpointsForToken.of(token, full(EP1), full(EP2), full(EP4), full(EP5));
             assertEquals(expectContacts, plan.contacts());
         }
+    }
+
+    @Test
+    public void testBatchlogWriteAtAnyWithoutOtherLiveNodes() throws UnknownHostException
+    {
+        // three other nodes of the local datacenter, none of them alive
+        Location local = ClusterMetadata.current().locator.local();
+        for (int i = 7; i <= 9; i++)
+            ClusterMetadataTestHelper.addEndpoint(InetAddressAndPort.getByName("127.0.0." + i), DatabaseDescriptor.getPartitioner().getToken(ByteBufferUtil.bytes(i)), local);
+
+        ReplicaPlan.ForWrite plan = ReplicaPlans.forBatchlogWrite(ClusterMetadata.current(), true);
+        assertThat(plan.consistencyLevel()).isEqualTo(ConsistencyLevel.ONE);
+        assertThat(plan.contacts().endpoints()).containsExactly(FBUtilities.getBroadcastAddressAndPort());
+
+        assertThatThrownBy(() -> ReplicaPlans.forBatchlogWrite(ClusterMetadata.current(), false))
+            .isInstanceOf(UnavailableException.class)
+            .hasMessageContaining("Cannot achieve consistency level TWO");
     }
 }
