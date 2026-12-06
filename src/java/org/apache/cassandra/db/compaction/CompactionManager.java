@@ -884,22 +884,11 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             public void execute(LifecycleTransaction txn) throws IOException
             {
                 logger.debug("Garbage collecting {}", txn.originals());
-                CompactionTask task = new CompactionTask(cfStore, txn, cfStore.getDefaultGcBefore(FBUtilities.nowInSeconds()))
-                {
-                    @Override
-                    protected CompactionController getCompactionController(Set<SSTableReader> toCompact, long gcBefore)
-                    {
-                        return new CompactionController(cfStore, toCompact, gcBefore, null, tombstoneOption);
-                    }
-
-                    @Override
-                    protected int getLevel()
-                    {
-                        return txn.onlyOne().getSSTableLevel();
-                    }
-                };
-                task.setUserDefined(true);
-                task.setCompactionType(OperationType.GARBAGE_COLLECT);
+                long gcBefore = cfStore.getDefaultGcBefore(FBUtilities.nowInSeconds());
+                AbstractCompactionTask task = cfStore.getCompactionStrategyManager().getCompactionTask(txn, gcBefore, Long.MAX_VALUE);
+                if (!(task instanceof CompactionTask))
+                    task = new CompactionTask(cfStore, txn, gcBefore);
+                ((CompactionTask) task).setGarbageCollection(tombstoneOption);
                 task.execute(active);
             }
         }, jobs, OperationType.GARBAGE_COLLECT);
