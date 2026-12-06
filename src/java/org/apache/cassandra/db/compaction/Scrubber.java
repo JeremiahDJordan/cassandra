@@ -33,6 +33,8 @@ import com.google.common.collect.ImmutableSet;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.db.*;
+import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
+import org.apache.cassandra.db.compaction.writers.DefaultCompactionWriter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.rows.*;
 import org.apache.cassandra.db.partitions.*;
@@ -177,7 +179,7 @@ public class Scrubber implements Closeable
     {
         List<SSTableReader> finished = new ArrayList<>();
         outputHandler.output(String.format("Scrubbing %s (%s)", sstable, FBUtilities.prettyPrintMemory(dataFile.length())));
-        try (SSTableRewriter writer = SSTableRewriter.construct(cfs, transaction, false, sstable.maxDataAge);
+        try (CompactionAwareWriter writer = createWriter().forScrub(sstable.header);
              Refs<SSTableReader> refs = Refs.ref(Collections.singleton(sstable)))
         {
             nextIndexKey = indexAvailable() ? ByteBufferUtil.readWithShortLength(indexFile) : null;
@@ -189,7 +191,6 @@ public class Scrubber implements Closeable
             }
 
             StatsMetadata metadata = sstable.getSSTableMetadata();
-            writer.switchWriter(CompactionManager.createWriter(cfs, destination, expectedBloomFilterSize, metadata.repairedAt, metadata.pendingRepair, metadata.isTransient, sstable, transaction));
 
             DecoratedKey prevKey = null;
 
@@ -344,8 +345,23 @@ public class Scrubber implements Closeable
         }
     }
 
+    /**
+     * The writer of the strategy's task for the transaction, as upgradesstables uses, so that the output is placed as
+     * the strategy places it. Offline, the output stays in the input's directory.
+     */
+    private CompactionAwareWriter createWriter()
+    {
+        if (!transaction.isOffline())
+        {
+            AbstractCompactionTask task = cfs.getCompactionStrategyManager().getCompactionTask(transaction, CompactionManager.NO_GC, Long.MAX_VALUE);
+            if (task instanceof CompactionTask)
+                return ((CompactionTask) task).getCompactionAwareWriter(cfs, cfs.getDirectories(), transaction, transaction.originals());
+        }
+        return new DefaultCompactionWriter(cfs, cfs.getDirectories(), transaction, transaction.originals(), false, sstable.getSSTableLevel());
+    }
+
     @SuppressWarnings("resource")
-    private boolean tryAppend(DecoratedKey prevKey, DecoratedKey key, SSTableRewriter writer)
+    private boolean tryAppend(DecoratedKey prevKey, DecoratedKey key, CompactionAwareWriter writer)
     {
         // OrderCheckerIterator will check, at iteration time, that the rows are in the proper order. If it detects
         // that one row is out of order, it will stop returning them. The remaining rows will be sorted and added
@@ -359,6 +375,15 @@ public class Scrubber implements Closeable
             {
                 saveOutOfOrderPartition(prevKey, key, iterator);
                 return false;
+            }
+
+            try
+            {
+                writer.maybeSwitchWriter(key);
+            }
+            catch (RuntimeException | AssertionError | IOError e)
+            {
+                throw new OutputException(e);
             }
 
             if (writer.tryAppend(iterator) == null)
@@ -449,6 +474,20 @@ public class Scrubber implements Closeable
     {
         if (th instanceof Error && !(th instanceof AssertionError || th instanceof IOError))
             throw (Error) th;
+        // fails the scrub rather than skipping a partition that isn't corrupt
+        if (th instanceof OutputException)
+            throw (OutputException) th;
+    }
+
+    /**
+     * A failure to start an output sstable, which fails the scrub.
+     */
+    private static class OutputException extends RuntimeException
+    {
+        OutputException(Throwable cause)
+        {
+            super(cause);
+        }
     }
 
     private void throwIfCannotContinue(DecoratedKey key, Throwable th)

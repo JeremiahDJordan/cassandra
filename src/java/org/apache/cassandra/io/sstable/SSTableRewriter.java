@@ -55,7 +55,7 @@ public class SSTableRewriter extends Transactional.AbstractTransactional impleme
     @VisibleForTesting
     public static boolean disableEarlyOpeningForTests = false;
 
-    private final long preemptiveOpenInterval;
+    private long preemptiveOpenInterval;
     private final long maxAge;
     private long repairedAt = -1;
     // the set of final readers we will expose on commit
@@ -102,6 +102,14 @@ public class SSTableRewriter extends Transactional.AbstractTransactional impleme
     public static SSTableRewriter construct(ColumnFamilyStore cfs, ILifecycleTransaction transaction, boolean keepOriginals, long maxAge)
     {
         return new SSTableRewriter(transaction, maxAge, calculateOpenInterval(cfs.supportsEarlyOpen()), keepOriginals, true);
+    }
+
+    /**
+     * Stops this rewriter from opening its sstables early. Call before the first append.
+     */
+    public void disableEarlyOpening()
+    {
+        preemptiveOpenInterval = Long.MAX_VALUE;
     }
 
     private static long calculateOpenInterval(boolean shouldOpenEarly)
