@@ -53,6 +53,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.LegacySSTableTest;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -1007,6 +1008,26 @@ public class CompactionsCQLTest extends CQLTester
         int prCount = cs.periodicReportsCalled;
         CompactionManager.periodicReports();
         assertTrue(cs.periodicReportsCalled > prCount);
+    }
+
+    @Test
+    public void testScrubSplitsAtUCSShards() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int k = 0; k < 100; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, k);
+        flush();
+        assertEquals(1, cfs.getLiveSSTables().size());
+
+        execute("ALTER TABLE %s WITH compaction = {'class': 'UnifiedCompactionStrategy', 'base_shard_count': '4', 'min_sstable_size': '0B'}");
+        cfs.disableAutoCompaction();
+        assertEquals(CompactionManager.AllSSTableOpStatus.SUCCESSFUL, cfs.scrub(true, IScrubber.options().checkData().build(), 1));
+
+        assertEquals(4, cfs.getLiveSSTables().size());
+        assertEquals(100, execute("SELECT * FROM %s").size());
+        assertTrue(CompactionManager.instance.active.getScheduledTasks().stream().noneMatch(task -> task.affectsAny(cfs, sstable -> true)));
     }
 
     @Test
