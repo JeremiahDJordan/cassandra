@@ -72,6 +72,7 @@ public class Scrubber implements Closeable
     private int goodPartitions;
     private int badPartitions;
     private int emptyPartitions;
+    private DecoratedKey lastWrittenKey;
 
     private ByteBuffer currentIndexKey;
     private ByteBuffer nextIndexKey;
@@ -361,10 +362,19 @@ public class Scrubber implements Closeable
                 return false;
             }
 
-            if (writer.tryAppend(iterator) == null)
+            // the writer takes an empty partition but refuses the key it has just written: skip it as corrupt input
+            if (key.equals(lastWrittenKey) && !iterator.isEmpty())
+                throw new IOError(new IOException("Duplicate partition " + keyString(key)));
+
+            if (append(writer, iterator) == null)
+            {
                 emptyPartitions++;
+            }
             else
+            {
                 goodPartitions++;
+                lastWrittenKey = key;
+            }
         }
 
         if (sstableIterator.hasRowsOutOfOrder())
@@ -449,6 +459,115 @@ public class Scrubber implements Closeable
     {
         if (th instanceof Error && !(th instanceof AssertionError || th instanceof IOError))
             throw (Error) th;
+        if (th instanceof OutputException)
+            throw (OutputException) th;
+    }
+
+    /**
+     * Appends the partition to the output. A failure to read the partition is thrown as it is, for the caller to skip
+     * the partition; any other failure is the output's, and fails the scrub.
+     */
+    private RowIndexEntry append(SSTableRewriter writer, UnfilteredRowIterator partition)
+    {
+        try
+        {
+            return writer.tryAppend(new InputReader(partition));
+        }
+        catch (Throwable t)
+        {
+            for (Throwable cause = t; cause != null; cause = cause.getCause())
+            {
+                if (cause instanceof InputFailure)
+                {
+                    Throwables.throwIfUnchecked(cause.getCause());
+                    throw new RuntimeException(cause.getCause());
+                }
+            }
+            throwIfFatal(t);
+            throw new OutputException(t);
+        }
+    }
+
+    /**
+     * Reads the partition for the output writer, wrapping what reading it throws in an {@link InputFailure}.
+     */
+    private static class InputReader extends WrappingUnfilteredRowIterator
+    {
+        InputReader(UnfilteredRowIterator wrapped)
+        {
+            super(wrapped);
+        }
+
+        @Override
+        public DeletionTime partitionLevelDeletion()
+        {
+            try
+            {
+                return wrapped.partitionLevelDeletion();
+            }
+            catch (Throwable t)
+            {
+                throw new InputFailure(t);
+            }
+        }
+
+        @Override
+        public Row staticRow()
+        {
+            try
+            {
+                return wrapped.staticRow();
+            }
+            catch (Throwable t)
+            {
+                throw new InputFailure(t);
+            }
+        }
+
+        @Override
+        public boolean hasNext()
+        {
+            try
+            {
+                return wrapped.hasNext();
+            }
+            catch (Throwable t)
+            {
+                throw new InputFailure(t);
+            }
+        }
+
+        @Override
+        public Unfiltered next()
+        {
+            try
+            {
+                return wrapped.next();
+            }
+            catch (Throwable t)
+            {
+                throw new InputFailure(t);
+            }
+        }
+    }
+
+    private static class InputFailure extends RuntimeException
+    {
+        InputFailure(Throwable cause)
+        {
+            super(cause);
+        }
+    }
+
+    /**
+     * A failure to write the output, which fails the scrub.
+     */
+    private static class OutputException extends RuntimeException
+    {
+        OutputException(Throwable cause)
+        {
+            super(cause);
+        }
     }
 
     private void throwIfCannotContinue(DecoratedKey key, Throwable th)
