@@ -22,10 +22,17 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.TreeSet;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 import com.google.common.collect.Iterables;
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+
+import org.jboss.byteman.contrib.bmunit.BMRule;
+import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -58,8 +65,13 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
+@RunWith(BMUnitRunner.class)
 public class RepairedDataTombstonesTest extends CQLTester
 {
+    private static volatile Thread pausedWriter;
+    private static volatile CountDownLatch writerPublished;
+    private static volatile CountDownLatch writerResumed;
+
     @Test
     public void compactionTest() throws Throwable
     {
@@ -780,6 +792,111 @@ public class RepairedDataTombstonesTest extends CQLTester
                 }
             };
         }
+    }
+
+    @Test
+    public void readTestRangeOldDeletionWrittenAfterOpenSkipList() throws Throwable
+    {
+        readTestRangeOldDeletionWrittenAfterOpen(" and memtable = 'skiplist'");
+    }
+
+    @Test
+    @BMRule(name = "pause the write once its data is visible",
+            targetClass = "SkipListMemtable",
+            targetMethod = "performPut",
+            targetLocation = "AFTER INVOKE addAllWithSizeDelta",
+            action = "org.apache.cassandra.db.RepairedDataTombstonesTest.pauseWriter()")
+    public void readTestReadDuringOldDeletionWriteSkipList() throws Throwable
+    {
+        readTestReadDuringOldDeletionWrite(" and memtable = 'skiplist'");
+    }
+
+    @Test
+    public void readTestRangeOldDeletionWrittenAfterOpenShardedSkipList() throws Throwable
+    {
+        readTestRangeOldDeletionWrittenAfterOpen(" and memtable = 'skiplist_sharded'");
+    }
+
+    @Test
+    @BMRule(name = "pause the write once its data is visible",
+            targetClass = "ShardedSkipListMemtable$MemtableShard",
+            targetMethod = "put",
+            targetLocation = "AFTER INVOKE addAllWithSizeDelta",
+            action = "org.apache.cassandra.db.RepairedDataTombstonesTest.pauseWriter()")
+    public void readTestReadDuringOldDeletionWriteShardedSkipList() throws Throwable
+    {
+        readTestReadDuringOldDeletionWrite(" and memtable = 'skiplist_sharded'");
+    }
+
+    private void readTestRangeOldDeletionWrittenAfterOpen(String memtableOption) throws Throwable
+    {
+        createTable("create table %s (id int, id2 int, t text, t2 text, primary key (id, id2)) with gc_grace_seconds=0 and compaction = {'class':'SizeTieredCompactionStrategy', 'only_purge_repaired_tombstones':true}" + memtableOption);
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int i = 0; i < 10; i++)
+            execute("insert into %s (id, id2, t, t2) values (?, 5, 'live', 'old') using timestamp 1", i);
+        ReadCommand cmd = Util.cmd(cfs).build();
+        int partitions = 0;
+        try (ReadExecutionController executionController = cmd.executionController();
+             UnfilteredPartitionIterator iterator = cmd.executeLocally(executionController))
+        {
+            // the deletions reach the memtable after the read opened it, and before it reads their partitions
+            for (int i = 0; i < 10; i++)
+                deleteT2WithOldLocalDeletionTime(i, 5);
+            while (iterator.hasNext())
+            {
+                try (UnfilteredRowIterator partition = iterator.next())
+                {
+                    partitions++;
+                    // the row has either the value of t2 or its deletion
+                    assertNotNull(t2((Row) partition.next()));
+                }
+            }
+        }
+        assertEquals(10, partitions);
+    }
+
+    private void readTestReadDuringOldDeletionWrite(String memtableOption) throws Throwable
+    {
+        createTable("create table %s (id int, id2 int, t text, t2 text, primary key (id, id2)) with gc_grace_seconds=0 and compaction = {'class':'SizeTieredCompactionStrategy', 'only_purge_repaired_tombstones':true}" + memtableOption);
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        execute("insert into %s (id, id2, t, t2) values (1, 5, 'live', 'old') using timestamp 1");
+        Thread writer = new Thread(() -> deleteT2WithOldLocalDeletionTime(1, 5));
+        writerPublished = new CountDownLatch(1);
+        writerResumed = new CountDownLatch(1);
+        pausedWriter = writer;
+        try
+        {
+            writer.start();
+            assertTrue(writerPublished.await(10, TimeUnit.SECONDS));
+            ReadCommand cmd = Util.cmd(cfs, Util.dk(ByteBufferUtil.bytes(1))).build();
+            try (ReadExecutionController executionController = cmd.executionController();
+                 UnfilteredPartitionIterator iterator = cmd.executeLocally(executionController))
+            {
+                assertTrue(iterator.hasNext());
+                try (UnfilteredRowIterator partition = iterator.next())
+                {
+                    // the row has either the value of t2 or its deletion
+                    assertNotNull(t2((Row) partition.next()));
+                }
+            }
+        }
+        finally
+        {
+            writerResumed.countDown();
+            writer.join();
+            pausedWriter = null;
+        }
+    }
+
+    // the write of the deletion stops once its data is visible in the memtable, until the read is done
+    public static void pauseWriter()
+    {
+        if (Thread.currentThread() != pausedWriter)
+            return;
+        writerPublished.countDown();
+        Uninterruptibles.awaitUninterruptibly(writerResumed);
     }
 
     // a deletion of t2 with a local deletion time in the past, as a read repair writes it

@@ -397,11 +397,12 @@ public class ShardedSkipListMemtable extends AbstractAllocatorMemtable
                 }
             }
 
-            long[] pair = previous.addAllWithSizeDelta(update, cloner, opGroup, indexer);
-            updateMin(minTimestamp, update.stats().minTimestamp);
-            // EncodingStats uses a synthetic epoch for no local deletion time
+            // EncodingStats uses a synthetic epoch for no local deletion time. The minimum goes down before the update
+            // is visible, for the reads that purge the tombstones older than it
             if (update.stats().minLocalDeletionTime != EncodingStats.NO_STATS.minLocalDeletionTime)
                 updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
+            long[] pair = previous.addAllWithSizeDelta(update, cloner, opGroup, indexer);
+            updateMin(minTimestamp, update.stats().minTimestamp);
             liveDataSize.addAndGet(initialSize + pair[0]);
             columnsCollector.update(update.columns());
             statsCollector.update(update.stats());
