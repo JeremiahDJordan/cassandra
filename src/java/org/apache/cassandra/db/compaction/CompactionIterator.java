@@ -102,6 +102,7 @@ public class CompactionIterator implements UnfilteredPartitionIterator
     private final long totalBytes;
     private final long totalCompressedBytes;
     private volatile long[] bytesReadByLevel;
+    private volatile long bytesRead;
 
     // Keep targetDirectory for compactions, needed for `nodetool compactionstats`
     private volatile String targetDirectory;
@@ -199,12 +200,26 @@ public class CompactionIterator implements UnfilteredPartitionIterator
         return controller.realm.metadata();
     }
 
+    /**
+     * @return the bytes read as last published by the thread iterating this. Other threads must use this, as the
+     * scanners' readers aren't thread-safe.
+     */
     public long bytesRead()
+    {
+        return bytesRead;
+    }
+
+    /**
+     * @return the bytes read so far, read from the scanners and published to {@link #bytesRead()}. Call only from the
+     * thread iterating this.
+     */
+    public long currentBytesRead()
     {
         long bytesScanned = 0L;
         for (ISSTableScanner scanner : scanners)
             bytesScanned += scanner.getBytesScanned();
 
+        bytesRead = bytesScanned;
         return bytesScanned;
     }
 
@@ -373,20 +388,27 @@ public class CompactionIterator implements UnfilteredPartitionIterator
     private void updateBytesRead()
     {
         long[] bytesReadByLevel = new long[this.bytesReadByLevel.length];
+        long bytesRead = 0L;
         for (ISSTableScanner scanner : scanners)
         {
             int level = scanner.level();
             long n = scanner.getBytesScanned();
+            bytesRead += n;
 
             if (level >= 0 && level < bytesReadByLevel.length)
                 bytesReadByLevel[level] += n;
         }
         this.bytesReadByLevel = bytesReadByLevel;
+        this.bytesRead = bytesRead;
     }
 
     public boolean hasNext()
     {
-        return compacted.hasNext();
+        if (compacted.hasNext())
+            return true;
+
+        updateBytesRead();
+        return false;
     }
 
     public UnfilteredRowIterator next()
