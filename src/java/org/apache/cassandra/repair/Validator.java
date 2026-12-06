@@ -41,6 +41,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.repair.messages.RepairMessage;
 import org.apache.cassandra.repair.messages.ValidationResponse;
 import org.apache.cassandra.repair.state.ValidationState;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.FBUtilities;
@@ -80,6 +81,8 @@ public class Validator implements Runnable
     private DecoratedKey lastKey;
 
     private final PreviewKind previewKind;
+    // one hash for the whole tree, as gossip can change it
+    private final boolean dseModeNodes;
     public final ValidationState state;
     public TopPartitionTracker.Collector topPartitionCollector;
 
@@ -111,6 +114,7 @@ public class Validator implements Runnable
         range = null;
         ranges = null;
         this.evenTreeDistribution = evenTreeDistribution;
+        this.dseModeNodes = ApacheUpgradePath.mayHaveDseModeNodes();
     }
 
     public void prepare(ColumnFamilyStore cfs, MerkleTrees trees, TopPartitionTracker.Collector topPartitionCollector)
@@ -208,7 +212,7 @@ public class Validator implements Runnable
     {
         validated++;
         // MerkleTree uses XOR internally, so we want lots of output bits here
-        Digest digest = Digest.forValidator();
+        Digest digest = Digest.forValidator(dseModeNodes);
         UnfilteredRowIterators.digest(partition, digest, MessagingService.current_version);
         // only return new hash for merkle tree in case digest was updated - see CASSANDRA-8979
         return digest.inputBytes() > 0

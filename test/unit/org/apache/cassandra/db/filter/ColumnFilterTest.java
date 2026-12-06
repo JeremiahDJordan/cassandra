@@ -577,6 +577,34 @@ public class ColumnFilterTest
     }
 
     /**
+     * At messaging version 12, DSE 6 sends a filter fetching all its regular columns and the queried static columns as
+     * is, without converting it to the 3.0.14 form: in the DSE modes it fetches no other static column.
+     */
+    @Test
+    public void testDseFilterAtVersion12() throws IOException
+    {
+        byte[] dse = Hex.hexToBytes("03" +                                 // FETCH_ALL_REGULARS | HAS_QUERIED
+                                    "02" + "027331" + "027332" +           // fetched statics: s1, s2
+                                    "03" + "0c45736361706564204e616d65" +  // fetched regulars: "Escaped Name",
+                                    "027631" + "027632" +                  // v1, v2
+                                    "00" +                                 // queried statics: none
+                                    "01" + "027631");                      // queried regulars: v1
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+            ColumnFilter received = serializer.deserialize(new DataInputBuffer(dse), MessagingService.VERSION_3014, metadata);
+            assertFetchedQueried(true, true, received, v1);
+            assertFetchedQueried(true, false, received, v2);
+            assertFetchedQueried(false, false, received, s1, s2);
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
+    /**
      * DSE 6.8 and 6.9 replicas read the static columns that a filter fetching every column doesn't query from memtables
      * only, so in the DSE modes a read that returns static content queries them, and another fetches only the queried
      * ones, as DSE coordinators do.
@@ -705,34 +733,6 @@ public class ColumnFilterTest
                     assertEquals(String.format("Expected tester.fetchedCellIsQueried(%s:%s) to be %s", column, p, expectedQueried),
                                  expectedQueried, tester.fetchedCellIsQueried(path));
             }
-        }
-    }
-
-    /**
-     * At messaging version 12, DSE 6 sends a filter fetching all its regular columns and the queried static columns as
-     * is, without converting it to the 3.0.14 form: in the DSE modes it fetches no other static column.
-     */
-    @Test
-    public void testDseFilterAtVersion12() throws IOException
-    {
-        byte[] dse = Hex.hexToBytes("03" +                                 // FETCH_ALL_REGULARS | HAS_QUERIED
-                                    "02" + "027331" + "027332" +           // fetched statics: s1, s2
-                                    "03" + "0c45736361706564204e616d65" +  // fetched regulars: "Escaped Name",
-                                    "027631" + "027632" +                  // v1, v2
-                                    "00" +                                 // queried statics: none
-                                    "01" + "027631");                      // queried regulars: v1
-        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        try
-        {
-            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
-            ColumnFilter received = serializer.deserialize(new DataInputBuffer(dse), MessagingService.VERSION_3014, metadata);
-            assertFetchedQueried(true, true, received, v1);
-            assertFetchedQueried(true, false, received, v2);
-            assertFetchedQueried(false, false, received, s1, s2);
-        }
-        finally
-        {
-            DatabaseDescriptor.setStorageCompatibilityMode(mode);
         }
     }
 }

@@ -385,6 +385,15 @@ public class InboundConnectionInitiator
                 int version = initiate.requestMessagingVersion;
                 logger.trace("Connection version {} from {}", version, ctx.channel().remoteAddress());
 
+                // DSE 6 streams in its own dialect after its first message, which isn't answered
+                if (initiate.type.isStreaming() && initiate.fromDse)
+                {
+                    InetSocketAddress remote = (InetSocketAddress) ctx.channel().remoteAddress();
+                    if (checkEncryption(ctx, InetAddressAndPort.getByAddress(remote.getAddress())))
+                        setupStreamingPipeline(null, VERSION_3014, ctx);
+                    return;
+                }
+
                 // DSE 6 requests 12 once it has recorded our gossiped version; with its own first message, its own version
                 if (initiate.type.isStreaming() || version < VERSION_30 || version > VERSION_40 && !initiate.fromDse)
                 {

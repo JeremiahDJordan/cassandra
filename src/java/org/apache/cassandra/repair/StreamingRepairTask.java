@@ -18,7 +18,6 @@
 package org.apache.cassandra.repair;
 
 import java.util.Collections;
-import java.util.Collection;
 
 import com.google.common.annotations.VisibleForTesting;
 
@@ -26,13 +25,11 @@ import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.dht.Range;
-import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.repair.messages.RepairMessage;
+import org.apache.cassandra.repair.messages.SyncRequest;
 import org.apache.cassandra.repair.messages.SyncResponse;
 import org.apache.cassandra.repair.state.SyncState;
-import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.streaming.StreamEvent;
 import org.apache.cassandra.streaming.StreamEventHandler;
 import org.apache.cassandra.streaming.StreamPlan;
@@ -57,34 +54,24 @@ public class StreamingRepairTask implements StreamEventHandler
 
     private final SharedContext ctx;
     private final SyncState state;
+    private final SyncRequest request;
     private final RepairJobDesc desc;
-    private final boolean asymmetric;
-    private final InetAddressAndPort initiator;
-    private final InetAddressAndPort src;
-    private final InetAddressAndPort dst;
-    private final Collection<Range<Token>> ranges;
     private final TimeUUID pendingRepair;
-    private final PreviewKind previewKind;
 
-    public StreamingRepairTask(SharedContext ctx, SyncState state, RepairJobDesc desc, InetAddressAndPort initiator, InetAddressAndPort src, InetAddressAndPort dst, Collection<Range<Token>> ranges, TimeUUID pendingRepair, PreviewKind previewKind, boolean asymmetric)
+    public StreamingRepairTask(SharedContext ctx, SyncState state, SyncRequest request, TimeUUID pendingRepair)
     {
         this.ctx = ctx;
         this.state = state;
-        this.desc = desc;
-        this.initiator = initiator;
-        this.src = src;
-        this.dst = dst;
-        this.ranges = ranges;
-        this.asymmetric = asymmetric;
+        this.request = request;
+        this.desc = request.desc;
         this.pendingRepair = pendingRepair;
-        this.previewKind = previewKind;
     }
 
     public StreamResultFuture execute()
     {
-        logger.info("[streaming task #{}] parentSession={} Performing {}streaming repair of {} ranges with {}", desc.sessionId, desc.parentSessionId, asymmetric ? "asymmetric " : "", ranges.size(), dst);
+        logger.info("[streaming task #{}] parentSession={} Performing {}streaming repair of {} ranges with {}", desc.sessionId, desc.parentSessionId, request.asymmetric ? "asymmetric " : "", request.ranges.size(), request.dst);
         long start = approxTime.now();
-        StreamPlan streamPlan = createStreamPlan(dst);
+        StreamPlan streamPlan = createStreamPlan(request.dst);
         logger.info("[streaming task #{}] parentSession={} Stream plan created in {}ms", desc.sessionId, desc.parentSessionId, MILLISECONDS.convert(approxTime.now() - start, NANOSECONDS));
         state.phase.start();
         return ctx.streamExecutor().execute(streamPlan);
@@ -94,15 +81,15 @@ public class StreamingRepairTask implements StreamEventHandler
     StreamPlan createStreamPlan(InetAddressAndPort dest)
     {
         state.phase.planning();
-        StreamPlan sp = new StreamPlan(StreamOperation.REPAIR, 1, false, pendingRepair, previewKind)
+        StreamPlan sp = new StreamPlan(StreamOperation.REPAIR, 1, false, pendingRepair, request.previewKind)
                .listeners(this)
                .flushBeforeTransfer(pendingRepair == null) // sstables are isolated at the beginning of an incremental repair session, so flushing isn't neccessary
                // see comment on RangesAtEndpoint.toDummyList for why we synthesize replicas here
-               .requestRanges(dest, desc.keyspace, RangesAtEndpoint.toDummyList(ranges),
+               .requestRanges(dest, desc.keyspace, RangesAtEndpoint.toDummyList(request.ranges),
                        RangesAtEndpoint.toDummyList(Collections.emptyList()), desc.columnFamily); // request ranges from the remote node
-        if (!asymmetric)
+        if (!request.asymmetric)
             // see comment on RangesAtEndpoint.toDummyList for why we synthesize replicas here
-            sp.transferRanges(dest, desc.keyspace, RangesAtEndpoint.toDummyList(ranges), desc.columnFamily); // send ranges to the remote node
+            sp.transferRanges(dest, desc.keyspace, RangesAtEndpoint.toDummyList(request.transferRanges), desc.columnFamily); // send ranges to the remote node
         return sp;
     }
 
@@ -119,9 +106,9 @@ public class StreamingRepairTask implements StreamEventHandler
     @Override
     public void onSuccess(StreamState state)
     {
-        logger.info("[repair #{}] parentSession={} streaming task succeed, returning response to {}", desc.sessionId, desc.parentSessionId, initiator);
+        logger.info("[repair #{}] parentSession={} streaming task succeed, returning response to {}", desc.sessionId, desc.parentSessionId, request.initiator);
         this.state.phase.success();
-        RepairMessage.sendMessageWithRetries(ctx, new SyncResponse(desc, src, dst, true, state.createSummaries()), SYNC_RSP, initiator);
+        RepairMessage.sendMessageWithRetries(ctx, new SyncResponse(desc, request.src, request.dst, true, state.createSummaries()), SYNC_RSP, request.initiator);
     }
 
     /**
@@ -131,8 +118,8 @@ public class StreamingRepairTask implements StreamEventHandler
     public void onFailure(Throwable t)
     {
         this.state.phase.fail(t);
-        RepairMessage.sendMessageWithRetries(ctx, new SyncResponse(desc, src, dst, false, Collections.emptyList()), SYNC_RSP, initiator);
+        RepairMessage.sendMessageWithRetries(ctx, new SyncResponse(desc, request.src, request.dst, false, Collections.emptyList()), SYNC_RSP, request.initiator);
         logger.error("[streaming task #{}] parentSession={} stream {} -> {} failed: {}",
-                     desc.sessionId, desc.parentSessionId, src, dst, t.getMessage(), t);
+                     desc.sessionId, desc.parentSessionId, request.src, request.dst, t.getMessage(), t);
     }
 }

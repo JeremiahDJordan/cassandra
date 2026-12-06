@@ -22,7 +22,9 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 
+import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.streaming.StreamingDataOutputPlus;
 import org.apache.cassandra.streaming.StreamSession;
 import org.apache.cassandra.streaming.StreamSummary;
@@ -33,26 +35,24 @@ public class PrepareSynAckMessage extends StreamMessage
     {
         public void serialize(PrepareSynAckMessage message, StreamingDataOutputPlus out, int version, StreamSession session) throws IOException
         {
-            out.writeInt(message.summaries.size());
-            for (StreamSummary summary : message.summaries)
-                StreamSummary.serializer.serialize(summary, out, version);
+            StreamSummary.serializeForPrepare(message.summaries, out, version);
+            // no acknowledgements for DSE 6 (see StreamSummary#skipPre40Acks)
+            if (version < MessagingService.VERSION_40)
+                out.writeInt(0);
         }
 
         public PrepareSynAckMessage deserialize(DataInputPlus input, int version) throws IOException
         {
             PrepareSynAckMessage message = new PrepareSynAckMessage();
-            int numSummaries = input.readInt();
-            for (int i = 0; i < numSummaries; i++)
-                message.summaries.add(StreamSummary.serializer.deserialize(input, version));
+            StreamSummary.deserializeForPrepare(input, version, message.summaries);
+            if (version < MessagingService.VERSION_40)
+                StreamSummary.skipPre40Acks(input);
             return message;
         }
 
         public long serializedSize(PrepareSynAckMessage message, int version)
         {
-            long size = 4; // count of requests and count of summaries
-            for (StreamSummary summary : message.summaries)
-                size += StreamSummary.serializer.serializedSize(summary, version);
-            return size;
+            return StreamSummary.serializedSizeForPrepare(message.summaries, version) + (version < MessagingService.VERSION_40 ? TypeSizes.sizeof(0) : 0);
         }
     };
 

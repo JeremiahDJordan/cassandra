@@ -1011,8 +1011,7 @@ public abstract class ColumnFilter
 
                 // DSE 6 at 12 (see MessagingService#pre40HandshakeVersion) sends its filter as is, with all its static
                 // columns fetched, but reads only the queried ones; it converts it to the 3.0.14 form only at 11
-                if (version == MessagingService.VERSION_3014 && DatabaseDescriptor.getStorageCompatibilityMode().isDse()
-                    && !queried.statics.containsAll(fetched.statics))
+                if (MessagingService.isDse6Version(version) && !queried.statics.containsAll(fetched.statics))
                     return new SelectionColumnFilter(FetchingStrategy.ALL_REGULARS_AND_QUERIED_STATICS_COLUMNS, queried,
                                                      new RegularAndStaticColumns(queried.statics, fetched.regulars), subSelections);
 

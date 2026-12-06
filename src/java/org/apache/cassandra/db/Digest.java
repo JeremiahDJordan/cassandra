@@ -66,6 +66,17 @@ public class Digest
 
     public static Digest forValidator()
     {
+        return forValidator(ApacheUpgradePath.mayHaveDseModeNodes());
+    }
+
+    /**
+     * @param dseModeNodes whether DSE 6.8 and 6.9 nodes may take part in the repair: they hash the digest of their reads
+     * with SHA-256
+     */
+    public static Digest forValidator(boolean dseModeNodes)
+    {
+        if (dseModeNodes)
+            return new Digest(Hashing.sha256().newHasher(), true, true);
         // Uses a Hasher that concatenates the hash code from 2 hash functions
         // (murmur3_128) with different seeds to produce a 256 bit hashcode
         return new Digest(Hashing.concatenating(Hashing.murmur3_128(1000),

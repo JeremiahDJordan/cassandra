@@ -118,12 +118,15 @@ public class OutboundConnectionInitiator<SuccessType extends OutboundConnectionI
      * if the other node supports a newer version, or doesn't support this version, we will fail to connect
      * and try again with the version they reported
      *
+     * A {@code messagingVersion} before 4.0 is that of a DSE 6 peer in the DSE modes, which streams at it.
+     *
      * The returned {@code Future} is guaranteed to be completed on the supplied eventLoop.
      */
     public static Future<Result<StreamingSuccess>> initiateStreaming(EventLoop eventLoop, OutboundConnectionSettings settings,
-                                                                     SslFallbackConnectionType sslConnectionType)
+                                                                     SslFallbackConnectionType sslConnectionType, int messagingVersion)
     {
-        return new OutboundConnectionInitiator<StreamingSuccess>(STREAMING, sslConnectionType, settings, settings.acceptVersions.max, AsyncPromise.withExecutor(eventLoop))
+        int requestMessagingVersion = messagingVersion < VERSION_40 ? messagingVersion : settings.acceptVersions.max;
+        return new OutboundConnectionInitiator<StreamingSuccess>(STREAMING, sslConnectionType, settings, requestMessagingVersion, AsyncPromise.withExecutor(eventLoop))
                .initiate(eventLoop);
     }
 
@@ -309,8 +312,27 @@ public class OutboundConnectionInitiator<SuccessType extends OutboundConnectionI
          * containing the streaming protocol version, is all that is required.
          */
         @Override
+        @SuppressWarnings("unchecked")
         public void channelActive(final ChannelHandlerContext ctx) throws Exception
         {
+            if (type.isStreaming() && requestMessagingVersion < VERSION_40)
+            {
+                // a DSE 6 node doesn't answer the first message of a stream connection
+                AsyncChannelPromise.writeAndFlush(ctx, HandshakeProtocol.dseStreamingFirstMessage(ctx.alloc()), future -> {
+                    if (!future.isSuccess())
+                    {
+                        exceptionCaught(ctx, future.cause());
+                        return;
+                    }
+                    BufferPools.forNetworking().setRecycleWhenFreeForCurrentThread(false);
+                    ctx.pipeline().remove(this);
+                    if (!resultPromise.trySuccess((Result<SuccessType>) streamingSuccess(ctx.channel(), requestMessagingVersion)))
+                        ctx.channel().close();
+                });
+                ctx.fireChannelActive();
+                return;
+            }
+
             Initiate msg = new Initiate(requestMessagingVersion, settings.acceptVersions, type, settings.framing, settings.from);
             logger.trace("starting handshake with peer {}, msg = {}", settings.connectToId(), msg);
 

@@ -210,7 +210,8 @@ public class HandshakeTest
                               new OutboundConnectionSettings(endpoint)
                                                     .withAcceptVersions(new AcceptVersions(outMin, outMax))
                                                     .withDefaults(ConnectionCategory.STREAMING),
-                              SslFallbackConnectionType.SERVER_CONFIG);
+                              SslFallbackConnectionType.SERVER_CONFIG,
+                              current_version);
             return future.get(20, TimeUnit.SECONDS);
         }
         catch (TimeoutException e)

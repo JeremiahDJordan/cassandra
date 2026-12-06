@@ -20,6 +20,7 @@ package org.apache.cassandra.repair.messages;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
@@ -32,6 +33,7 @@ import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.repair.RepairJobDesc;
 import org.apache.cassandra.streaming.PreviewKind;
 
@@ -49,6 +51,8 @@ public class SyncRequest extends RepairMessage
     public final InetAddressAndPort src;
     public final InetAddressAndPort dst;
     public final Collection<Range<Token>> ranges;
+    // the ranges src sends dst: none if asymmetric, ranges otherwise, or other ranges a DSE 6 node lists
+    public final Collection<Range<Token>> transferRanges;
     public final PreviewKind previewKind;
     public final boolean asymmetric;
 
@@ -60,13 +64,41 @@ public class SyncRequest extends RepairMessage
                       PreviewKind previewKind,
                       boolean asymmetric)
    {
+        this(desc, initiator, src, dst, ranges, asymmetric ? Collections.emptyList() : ranges, previewKind);
+   }
+
+    private SyncRequest(RepairJobDesc desc,
+                        InetAddressAndPort initiator,
+                        InetAddressAndPort src,
+                        InetAddressAndPort dst,
+                        Collection<Range<Token>> ranges,
+                        Collection<Range<Token>> transferRanges,
+                        PreviewKind previewKind)
+    {
         super(desc);
         this.initiator = initiator;
         this.src = src;
         this.dst = dst;
         this.ranges = ranges;
+        this.transferRanges = transferRanges;
         this.previewKind = previewKind;
-        this.asymmetric = asymmetric;
+        this.asymmetric = transferRanges.isEmpty();
+    }
+
+    /**
+     * The ranges as DSE 6 lists them, before messaging version 4.0: the ranges to fetch, then the range from the minimum
+     * token to itself and the ranges to send if there are any.
+     */
+    private static List<Range<Token>> pre40Ranges(SyncRequest message)
+    {
+        if (message.transferRanges.isEmpty())
+            return new ArrayList<>(message.ranges);
+        List<Range<Token>> ranges = new ArrayList<>(message.ranges.size() + 1 + message.transferRanges.size());
+        ranges.addAll(message.ranges);
+        Token minimum = IPartitioner.global().getMinimumToken();
+        ranges.add(new Range<>(minimum, minimum));
+        ranges.addAll(message.transferRanges);
+        return ranges;
     }
 
     @Override
@@ -80,14 +112,14 @@ public class SyncRequest extends RepairMessage
                src.equals(req.src) &&
                dst.equals(req.dst) &&
                ranges.equals(req.ranges) &&
-               previewKind == req.previewKind &&
-               asymmetric == req.asymmetric;
+               transferRanges.equals(req.transferRanges) &&
+               previewKind == req.previewKind;
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(desc, initiator, src, dst, ranges, previewKind);
+        return Objects.hash(desc, initiator, src, dst, ranges, transferRanges, previewKind);
     }
 
     public static final IVersionedSerializer<SyncRequest> serializer = new IVersionedSerializer<SyncRequest>()
@@ -98,14 +130,16 @@ public class SyncRequest extends RepairMessage
             inetAddressAndPortSerializer.serialize(message.initiator, out, version);
             inetAddressAndPortSerializer.serialize(message.src, out, version);
             inetAddressAndPortSerializer.serialize(message.dst, out, version);
-            out.writeInt(message.ranges.size());
-            for (Range<Token> range : message.ranges)
+            Collection<Range<Token>> ranges = version < MessagingService.VERSION_40 ? pre40Ranges(message) : message.ranges;
+            out.writeInt(ranges.size());
+            for (Range<Token> range : ranges)
             {
                 IPartitioner.validate(range);
                 AbstractBounds.tokenSerializer.serialize(range, out, version);
             }
             out.writeInt(message.previewKind.getSerializationVal());
-            out.writeBoolean(message.asymmetric);
+            if (version >= MessagingService.VERSION_40)
+                out.writeBoolean(message.asymmetric);
         }
 
         public SyncRequest deserialize(DataInputPlus in, int version) throws IOException
@@ -119,6 +153,14 @@ public class SyncRequest extends RepairMessage
             for (int i = 0; i < rangesCount; ++i)
                 ranges.add((Range<Token>) AbstractBounds.tokenSerializer.deserialize(in, IPartitioner.global(), version));
             PreviewKind previewKind = PreviewKind.deserialize(in.readInt());
+            if (version < MessagingService.VERSION_40)
+            {
+                Token minimum = IPartitioner.global().getMinimumToken();
+                int separator = ranges.indexOf(new Range<>(minimum, minimum));
+                if (separator < 0)
+                    return new SyncRequest(desc, initiator, src, dst, ranges, Collections.emptyList(), previewKind);
+                return new SyncRequest(desc, initiator, src, dst, ranges.subList(0, separator), ranges.subList(separator + 1, ranges.size()), previewKind);
+            }
             boolean asymmetric = in.readBoolean();
             return new SyncRequest(desc, initiator, src, dst, ranges, previewKind, asymmetric);
         }
@@ -129,11 +171,13 @@ public class SyncRequest extends RepairMessage
             size += inetAddressAndPortSerializer.serializedSize(message.initiator, version);
             size += inetAddressAndPortSerializer.serializedSize(message.src, version);
             size += inetAddressAndPortSerializer.serializedSize(message.dst, version);
-            size += TypeSizes.sizeof(message.ranges.size());
-            for (Range<Token> range : message.ranges)
+            Collection<Range<Token>> ranges = version < MessagingService.VERSION_40 ? pre40Ranges(message) : message.ranges;
+            size += TypeSizes.sizeof(ranges.size());
+            for (Range<Token> range : ranges)
                 size += AbstractBounds.tokenSerializer.serializedSize(range, version);
             size += TypeSizes.sizeof(message.previewKind.getSerializationVal());
-            size += TypeSizes.sizeof(message.asymmetric);
+            if (version >= MessagingService.VERSION_40)
+                size += TypeSizes.sizeof(message.asymmetric);
             return size;
         }
     };

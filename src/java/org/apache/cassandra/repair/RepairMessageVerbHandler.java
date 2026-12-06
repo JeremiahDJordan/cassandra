@@ -307,14 +307,7 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
                               participate::sync))
                     return;
                 state.phase.accept();
-                StreamingRepairTask task = new StreamingRepairTask(ctx, state, desc,
-                                                                   request.initiator,
-                                                                   request.src,
-                                                                   request.dst,
-                                                                   request.ranges,
-                                                                   isIncremental(desc.parentSessionId) ? desc.parentSessionId : null,
-                                                                   request.previewKind,
-                                                                   request.asymmetric);
+                StreamingRepairTask task = new StreamingRepairTask(ctx, state, request, isIncremental(desc.parentSessionId) ? desc.parentSessionId : null);
                 Future<?> syncFuture = task.execute();
                 ParentRepairSessionListener.instance.onSync(desc, syncFuture);
                 sendAck(message);
@@ -384,6 +377,7 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
             }
             else
                 logger.error("Got error processing {}, removing parent repair session", message.verb());
+            RepairMessage.sendFailedCompletion(ctx, message);
             throw new RuntimeException(e);
         }
     }

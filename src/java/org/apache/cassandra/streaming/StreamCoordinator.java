@@ -26,6 +26,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static org.apache.cassandra.net.MessagingService.current_version;
@@ -100,6 +101,22 @@ public class StreamCoordinator
 
     public void connect(StreamResultFuture future)
     {
+        try
+        {
+            for (StreamSession session : getAllStreamSessions())
+            {
+                if (session.isWithDse6Node())
+                    StreamSession.checkOperationWithDse6Node(streamOperation, session.peer);
+            }
+        }
+        catch (IllegalStateException e)
+        {
+            logger.error("[Stream #{}] {}", future.planId, e.getMessage());
+            // failing every session releases what they hold
+            getAllStreamSessions().forEach(session -> session.failUnstarted(e.getMessage()));
+            return;
+        }
+
         if (this.connectSequentially)
             connectSequentially(future);
         else
@@ -285,12 +302,21 @@ public class StreamCoordinator
             return false;
         }
 
+        /**
+         * The version of a stream session with {@code peer}: in the DSE modes, the 3.0.14 messaging version for a DSE 6
+         * node, which streams in its own dialect (see OutboundConnectionInitiator#initiateStreaming).
+         */
+        private int streamingVersion(InetAddressAndPort peer)
+        {
+            return MessagingService.instance().isDse6Node(peer) ? MessagingService.VERSION_3014 : current_version;
+        }
+
         public StreamSession getOrCreateOutboundSession(InetAddressAndPort peer)
         {
             // create
             if (streamSessions.size() < connectionsPerHost)
             {
-                StreamSession session = new StreamSession(streamOperation, peer, factory, null, current_version, isFollower(), streamSessions.size(),
+                StreamSession session = new StreamSession(streamOperation, peer, factory, null, streamingVersion(peer), isFollower(), streamSessions.size(),
                                                           pendingRepair, previewKind);
                 streamSessions.put(++lastReturned, session);
                 sessionInfos.put(lastReturned, session.getSessionInfo());
