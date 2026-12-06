@@ -23,6 +23,7 @@ import com.google.common.base.Throwables;
 import com.google.common.collect.Sets;
 
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -55,7 +56,10 @@ public class Upgrader
         this.transaction = txn;
         this.sstable = txn.onlyOne();
         this.outputHandler = outputHandler;
-        this.directory = new File(sstable.getFilename()).parent();
+        Directories.DataDirectory location = realm.getDirectories().getDataDirectoryForFile(sstable.descriptor);
+        this.directory = location != null && !realm.keepsRewriteIn(location)
+                         ? realm.getDirectories().getLocationForDisk(realm.getDiskBoundaries().getCorrectDiskForSSTable(sstable))
+                         : new File(sstable.getFilename()).parent();
         this.controller = new UpgradeController(realm);
     }
 

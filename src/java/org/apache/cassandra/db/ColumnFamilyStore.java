@@ -4236,6 +4236,12 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         }
     }
 
+    @Override
+    public boolean choosesSSTableLocations()
+    {
+        return getCompactionStrategyContainer().choosesSSTableLocations();
+    }
+
     /*
      * Check SSTables whether or not they are misplaced.
      * @return true if any of the SSTables is misplaced.

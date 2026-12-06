@@ -303,7 +303,7 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
             }
         }
         Directories.DataDirectory d = getDirectories().getDataDirectoryForFile(descriptor);
-        if (d != null)
+        if (d != null && realm.keepsRewriteIn(d))
         {
             long availableSpace = d.getAvailableSpace();
             if (availableSpace < estimatedWriteSize)

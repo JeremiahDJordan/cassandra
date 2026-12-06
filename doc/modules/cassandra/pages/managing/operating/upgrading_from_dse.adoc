@@ -131,9 +131,9 @@ that takes them doesn't have. A compaction that needs a tier with no usable path
 fails until the path is back.
 
 A snapshot of such a table holds the sstables of each tier in that tier's `snapshots` directory. An sstable of the table
-in a data directory, such as one `nodetool scrub` or `nodetool garbagecollect` writes or sstableloader streams whole, is
-rewritten into the tiers in the background. DSE doesn't read the table's sstables in the data directories: before going
-back to DSE, wait for that rewrite (<<going-back>>).
+in a data directory, such as one written while the node lacked the table's tier set or one sstableloader streams whole,
+is rewritten into the tiers in the background. DSE doesn't read the table's sstables in the data directories: before
+going back to DSE, wait for that rewrite (<<going-back>>).
 
 After a table is altered to another strategy, its sstables in the tiers stay readable, and the new strategy rewrites
 them into the data directories as it compacts them. `nodetool relocatesstables <keyspace> <table>` rewrites them at

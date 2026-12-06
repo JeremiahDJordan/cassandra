@@ -45,6 +45,7 @@ import com.google.common.collect.Lists;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.DiskBoundaries;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
@@ -1248,6 +1249,12 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
     public boolean choosesSSTableLocations()
     {
         return choosesSSTableLocations;
+    }
+
+    @Override
+    public Directories getDirectoriesForRewrite(CompactionSSTable sstable)
+    {
+        return getCompactionStrategyFor(sstable).getDirectoriesForRewrite(sstable);
     }
 
     @Override

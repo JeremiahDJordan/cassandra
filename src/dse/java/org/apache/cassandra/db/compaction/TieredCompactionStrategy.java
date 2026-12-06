@@ -35,6 +35,7 @@ import com.datastax.bdp.cassandra.db.tiered.TieredSSTableMultiWriter;
 import com.datastax.bdp.cassandra.db.tiered.TieredStorageConfig;
 import com.datastax.bdp.cassandra.db.tiered.TieredStorageConfigurations;
 import com.datastax.bdp.cassandra.db.tiered.TieredStorageStrategy;
+import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.commitlog.IntervalSet;
@@ -299,6 +300,15 @@ public class TieredCompactionStrategy extends LegacyAbstractCompactionStrategy
     public boolean choosesSSTableLocations()
     {
         return true;
+    }
+
+    /**
+     * Those of the sstable's tier, or of the last tier for an sstable in none, as on DSE.
+     */
+    @Override
+    public Directories getDirectoriesForRewrite(CompactionSSTable sstable)
+    {
+        return tierFor(sstable).getDirectories();
     }
 
     @Override

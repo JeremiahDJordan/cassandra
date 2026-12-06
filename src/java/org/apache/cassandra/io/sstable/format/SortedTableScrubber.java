@@ -136,7 +136,10 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         this.transaction = transaction;
         this.outputHandler = outputHandler;
         this.options = options;
-        this.destination = realm.getDirectories().getLocationForDisk(realm.getDiskBoundaries().getCorrectDiskForSSTable(sstable));
+        // a strategy that places its sstables itself gets the output in the input's location
+        this.destination = realm.choosesSSTableLocations()
+                           ? sstable.descriptor.directory
+                           : realm.getDirectories().getLocationForDisk(realm.getDiskBoundaries().getCorrectDiskForSSTable(sstable));
         this.isCommutative = realm.metadata().isCounter();
 
         List<SSTableReader> toScrub = Collections.singletonList(sstable);
