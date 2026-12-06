@@ -1721,7 +1721,7 @@ public class V11SerializationAuditTest extends CQLTester
         }
 
         @Override
-        public DeletionTime readDeletionTime(DataInputPlus in) throws IOException
+        public DeletionTime readDeletionTime(DataInputPlus in, int version) throws IOException
         {
             long markedForDeleteAt = readTimestamp(in);
             long delta = in.readUnsignedVInt();
