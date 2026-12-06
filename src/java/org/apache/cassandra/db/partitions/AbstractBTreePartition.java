@@ -91,8 +91,8 @@ public abstract class AbstractBTreePartition implements Partition
 
     public Row getRow(Clustering<?> clustering)
     {
-        ColumnFilter columns = ColumnFilter.selection(columns());
         BTreePartitionData holder = holder();
+        ColumnFilter columns = ColumnFilter.selection(holder.columns);
 
         if (clustering == Clustering.STATIC_CLUSTERING)
         {
@@ -135,19 +135,21 @@ public abstract class AbstractBTreePartition implements Partition
     @Override
     public UnfilteredRowIterator unfilteredIterator(ColumnFilter selection, NavigableSet<Clustering<?>> clusteringsInQueryOrder, boolean reversed)
     {
-        Row staticRow = staticRow(holder(), selection, false);
+        BTreePartitionData current = holder();
+        Row staticRow = staticRow(current, selection, false);
         if (clusteringsInQueryOrder.isEmpty())
         {
-            DeletionTime partitionDeletion = holder().deletionInfo.getPartitionDeletion();
+            DeletionTime partitionDeletion = current.deletionInfo.getPartitionDeletion();
             return UnfilteredRowIterators.noRowsIterator(metadata(), partitionKey(), staticRow, partitionDeletion, reversed);
         }
 
-        return new ClusteringsIterator(selection, clusteringsInQueryOrder, reversed, holder(), staticRow);
+        return new ClusteringsIterator(selection, clusteringsInQueryOrder, reversed, current, staticRow);
     }
 
     public UnfilteredRowIterator unfilteredIterator()
     {
-        return unfilteredIterator(ColumnFilter.selection(columns()), Slices.ALL, false);
+        BTreePartitionData current = holder();
+        return unfilteredIterator(current, ColumnFilter.selection(current.columns), Slices.ALL, false);
     }
 
     public UnfilteredRowIterator unfilteredIterator(ColumnFilter selection, Slices slices, boolean reversed)
