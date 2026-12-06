@@ -87,6 +87,61 @@ public class CompactionsBytemanTest extends CQLTester
         assertEquals(10, execute("SELECT * FROM %s").size());
     }
 
+    @Test
+    @BMRules(rules = { @BMRule(name = "Scrub output can't be written",
+    targetClass = "SortedTableWriter",
+    targetMethod = "addRow",
+    condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\")",
+    action = "throw new java.io.IOException(\"No space left on device\");") } )
+    public void testScrubFailsWhenOutputWriteFails() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        assertScrubFailsAndKeepsInput("No space left on device");
+    }
+
+    @Test
+    @BMRules(rules = { @BMRule(name = "Scrub output can't be marked",
+    targetClass = "SortedTableWriter",
+    targetMethod = "mark",
+    condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\")",
+    action = "throw new org.apache.cassandra.io.FSWriteError(new java.io.IOException(\"Mark failed\"));") } )
+    public void testScrubFailsWhenOutputMarkFails() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        assertScrubFailsAndKeepsInput("Mark failed");
+    }
+
+    @Test
+    @BMRules(rules = { @BMRule(name = "Scrubbed partition can't be read",
+    targetClass = "SSTableIdentityIterator",
+    targetMethod = "hasNext",
+    condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\") && $0.metadata().keyspace.equals(\"cql_test_keyspace\")",
+    action = "throw new RuntimeException(\"Corrupt row\");"),
+    @BMRule(name = "Scrub output can't be reset",
+    targetClass = "SortedTableWriter",
+    targetMethod = "resetAndTruncate",
+    condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\")",
+    action = "throw new org.apache.cassandra.io.FSWriteError(new java.io.IOException(\"Truncate failed\"));") } )
+    public void testScrubFailsWhenOutputResetFails() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        assertScrubFailsAndKeepsInput("Truncate failed");
+    }
+
+    private void assertScrubFailsAndKeepsInput(String message) throws Throwable
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int k = 0; k < 10; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, k);
+        flush();
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+
+        assertThatThrownBy(() -> cfs.scrub(true, IScrubber.options().build(), 1)).hasStackTraceContaining(message);
+        assertEquals(Collections.singleton(sstable), cfs.getLiveSSTables());
+        assertEquals(10, execute("SELECT * FROM %s").size());
+    }
+
     /*
     Return false for the first time hasAvailableDiskSpace is called. i.e first SSTable is too big
     Create 5 SSTables. After compaction, there should be 2 left - 1 as the 9 SStables which were merged,
