@@ -736,7 +736,7 @@ public class CompactionTask extends AbstractCompactionTask
                 if (writer.append(partition))
                     totalKeysWritten++;
 
-                long bytesScanned = compactionIterator.bytesRead();
+                long bytesScanned = compactionIterator.currentBytesRead();
 
                 // Rate limit the scanners, and account for compression
                 if (CompactionManager.instance.compactionRateLimiterAcquire(limiter, bytesScanned, lastBytesScanned, compressionRatio))
