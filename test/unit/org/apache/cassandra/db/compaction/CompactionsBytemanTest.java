@@ -157,6 +157,7 @@ public class CompactionsBytemanTest extends CQLTester
     action = "throw new RuntimeException(\"Not enough space\");") } )
     public void testScrubFailsWhenOutputCannotBeStarted() throws Throwable
     {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         testScrubFailsWhenOutputFails("Not enough space");
     }
 
@@ -167,12 +168,66 @@ public class CompactionsBytemanTest extends CQLTester
     action = "throw new AssertionError(false);") } )
     public void testScrubFailsWhenStartingOutputAsserts() throws Throwable
     {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         testScrubFailsWhenOutputFails("AssertionError: false");
+    }
+
+    @Test
+    @BMRules(rules = { @BMRule(name = "Scrub output can't be written",
+    targetClass = "SortedTableWriter",
+    targetMethod = "addRow",
+    condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\")",
+    action = "throw new java.io.IOException(\"No space left on device\");") } )
+    public void testScrubFailsWhenOutputWriteFails() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        testScrubFailsWhenOutputFails("No space left on device");
+    }
+
+    @Test
+    @BMRules(rules = { @BMRule(name = "Scrub output can't be marked",
+    targetClass = "SortedTableWriter",
+    targetMethod = "mark",
+    condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\")",
+    action = "throw new org.apache.cassandra.io.FSWriteError(new java.io.IOException(\"Mark failed\"));") } )
+    public void testScrubFailsWhenOutputMarkFails() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        testScrubFailsWhenOutputFails("Mark failed");
+    }
+
+    @Test
+    @BMRules(rules = { @BMRule(name = "Scrubbed partition can't be read",
+    targetClass = "SSTableIdentityIterator",
+    targetMethod = "hasNext",
+    condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\") && $0.metadata().keyspace.equals(\"cql_test_keyspace\")",
+    action = "throw new RuntimeException(\"Corrupt row\");"),
+    @BMRule(name = "Scrub output can't be reset",
+    targetClass = "SortedTableWriter",
+    targetMethod = "resetAndTruncate",
+    condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\")",
+    action = "throw new org.apache.cassandra.io.FSWriteError(new java.io.IOException(\"Truncate failed\"));") } )
+    public void testScrubFailsWhenOutputResetFails() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        testScrubFailsWhenOutputFails("Truncate failed");
+    }
+
+    @Test
+    @BMRules(rules = { @BMRule(name = "Scrub output index can't be written",
+    targetClass = "StorageAttachedIndexWriter",
+    targetMethod = "nextUnfilteredCluster",
+    condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\")",
+    action = "throw new RuntimeException(\"Index write failed\");") } )
+    public void testScrubFailsWhenOutputIndexWriteFails() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        testScrubFailsWhenOutputFails("Index write failed");
     }
 
     private void testScrubFailsWhenOutputFails(String message) throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         cfs.disableAutoCompaction();
         for (int k = 0; k < 10; k++)
