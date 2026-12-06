@@ -611,9 +611,9 @@ public class TrieMemtable extends AbstractAllocatorMemtable
         @VisibleForTesting
         final InMemoryTrie<Object> data;
 
-        RegularAndStaticColumns columns;
+        volatile RegularAndStaticColumns columns;
 
-        EncodingStats stats;
+        volatile EncodingStats stats;
 
         private final MemtableAllocator allocator;
 
@@ -655,6 +655,8 @@ public class TrieMemtable extends AbstractAllocatorMemtable
             }
             try
             {
+                // Merge columns before applying the update, because a reader may otherwise miss a column.
+                columns = columns.mergeTo(update.columns());
                 try
                 {
                     indexer.start();
@@ -686,7 +688,6 @@ public class TrieMemtable extends AbstractAllocatorMemtable
                     updateLiveDataSize(updater.dataSize);
                     updateCurrentOperations(update.operationCount());
 
-                    columns = columns.mergeTo(update.columns());
                     stats = stats.mergeWith(update.stats());
                 }
             }
