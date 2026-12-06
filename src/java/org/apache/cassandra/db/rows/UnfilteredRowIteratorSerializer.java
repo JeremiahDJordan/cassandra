@@ -209,7 +209,7 @@ public class UnfilteredRowIteratorSerializer
 
         SerializationHeader header = SerializationHeader.serializer.deserializeForMessaging(in, metadata, selection, hasStatic, version);
 
-        DeletionTime partitionDeletion = hasPartitionDeletion ? header.readDeletionTime(in) : DeletionTime.LIVE;
+        DeletionTime partitionDeletion = hasPartitionDeletion ? header.readDeletionTime(in, version) : DeletionTime.LIVE;
 
         Row staticRow = Rows.EMPTY_STATIC_ROW;
         if (hasStatic)
