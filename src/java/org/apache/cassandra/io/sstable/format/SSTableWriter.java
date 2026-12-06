@@ -217,9 +217,12 @@ public abstract class SSTableWriter extends SSTable implements Transactional
      */
     public abstract void resetAndTruncate();
 
+    /**
+     * Overrides the repair time the sstable was built with, unless {@code repairedAt} is negative.
+     */
     public void setRepairedAt(long repairedAt)
     {
-        if (repairedAt > 0)
+        if (repairedAt >= 0)
             this.repairedAt = repairedAt;
     }
 
