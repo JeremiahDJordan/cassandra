@@ -19,6 +19,7 @@
  */
 package org.apache.cassandra.utils.memory;
 
+import java.lang.ref.Reference;
 import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.*;
@@ -30,6 +31,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.util.RandomAccessReader;
+import org.apache.cassandra.metrics.NativeMemoryMetrics;
 
 import static org.junit.Assert.*;
 
@@ -108,6 +110,21 @@ public class BufferPoolTest
         assertTrue((address % MemoryUtil.pageSize()) == 0);
 
         bufferPool.put(buffer);
+    }
+
+    @Test
+    public void testUnsafeResetFreesMacroChunks()
+    {
+        ByteBuffer buffer = bufferPool.get(RandomAccessReader.DEFAULT_BUFFER_SIZE, BufferType.OFF_HEAP);
+        // Keeps the macro chunk's allocation reachable, so that only the reset can free it.
+        BufferPool.Chunk chunk = bufferPool.unsafeCurrentChunk();
+        assertNotNull(chunk);
+        bufferPool.put(buffer);
+        long allocated = NativeMemoryMetrics.directBufferPool.getMemoryUsed();
+        bufferPool.unsafeReset();
+        // Unrelated buffers freed by the garbage collector meanwhile can only add to the difference.
+        assertTrue(allocated - NativeMemoryMetrics.directBufferPool.getMemoryUsed() >= BufferPool.GlobalPool.MACRO_CHUNK_SIZE);
+        Reference.reachabilityFence(chunk);
     }
 
     @Test
