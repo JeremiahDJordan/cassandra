@@ -655,7 +655,8 @@ public class ReplicaPlans
     }
 
 
-    private static <E extends Endpoints<E>> E candidatesForRead(Keyspace keyspace, Index.QueryPlan indexQueryPlan, ConsistencyLevel consistencyLevel, E liveNaturalReplicas)
+    // the live replicas a read can use, filtered before the snitch sorts them
+    private static <E extends Endpoints<E>> E readableReplicas(Keyspace keyspace, Index.QueryPlan indexQueryPlan, ConsistencyLevel consistencyLevel, E liveNaturalReplicas)
     {
         E replicas = consistencyLevel.isDatacenterLocal() ? liveNaturalReplicas.filter(InOurDcTester.replicas()) : liveNaturalReplicas;
 
@@ -722,11 +723,8 @@ public class ReplicaPlans
     public static ReplicaPlan.ForTokenRead forRead(Keyspace keyspace, Token token, Index.QueryPlan indexQueryPlan, ConsistencyLevel consistencyLevel, SpeculativeRetryPolicy retry)
     {
         AbstractReplicationStrategy replicationStrategy = keyspace.getReplicationStrategy();
-        IEndpointSnitch endpointSnitch = DatabaseDescriptor.getEndpointSnitch();
-        EndpointsForToken candidates = candidatesForRead(keyspace, indexQueryPlan, consistencyLevel, ReplicaLayout.forTokenReadLiveSorted(replicationStrategy, token).natural())
-                                       .filter(endpointSnitch.filterByAffinityForReads(keyspace.getName()));
-        EndpointsForToken contacts = contactForRead(replicationStrategy, consistencyLevel, retry.equals(AlwaysSpeculativeRetryPolicy.INSTANCE), candidates)
-                                     .filter(endpointSnitch.filterByAffinityForReads(keyspace.getName()));
+        EndpointsForToken candidates = ReplicaLayout.forTokenReadLiveSorted(replicationStrategy, token, replicas -> readableReplicas(keyspace, indexQueryPlan, consistencyLevel, replicas)).natural();
+        EndpointsForToken contacts = contactForRead(replicationStrategy, consistencyLevel, retry.equals(AlwaysSpeculativeRetryPolicy.INSTANCE), candidates);
 
         assureSufficientLiveReplicasForRead(replicationStrategy, consistencyLevel, contacts);
         return new ReplicaPlan.ForTokenRead(keyspace, replicationStrategy, consistencyLevel, candidates, contacts);
@@ -742,11 +740,8 @@ public class ReplicaPlans
     public static ReplicaPlan.ForRangeRead forRangeRead(Keyspace keyspace, Index.QueryPlan indexQueryPlan, ConsistencyLevel consistencyLevel, AbstractBounds<PartitionPosition> range, int vnodeCount)
     {
         AbstractReplicationStrategy replicationStrategy = keyspace.getReplicationStrategy();
-        IEndpointSnitch endpointSnitch = DatabaseDescriptor.getEndpointSnitch();
-        EndpointsForRange candidates = candidatesForRead(keyspace, indexQueryPlan, consistencyLevel, ReplicaLayout.forRangeReadLiveSorted(replicationStrategy, range).natural())
-                                       .filter(endpointSnitch.filterByAffinityForReads(keyspace.getName()));
-        EndpointsForRange contacts = contactForRead(replicationStrategy, consistencyLevel, false, candidates)
-                                     .filter(endpointSnitch.filterByAffinityForReads(keyspace.getName()));
+        EndpointsForRange candidates = ReplicaLayout.forRangeReadLiveSorted(replicationStrategy, range, replicas -> readableReplicas(keyspace, indexQueryPlan, consistencyLevel, replicas)).natural();
+        EndpointsForRange contacts = contactForRead(replicationStrategy, consistencyLevel, false, candidates);
 
         assureSufficientLiveReplicasForRead(replicationStrategy, consistencyLevel, contacts);
         return new ReplicaPlan.ForRangeRead(keyspace, replicationStrategy, consistencyLevel, range, candidates, contacts, vnodeCount);
