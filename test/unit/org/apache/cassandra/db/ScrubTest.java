@@ -564,7 +564,7 @@ public class ScrubTest
             CompactionManager.instance.disableAutoCompaction();
             ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF);
 
-            List<String> keys = Arrays.asList("t", "a", "b", "z", "c", "y", "d");
+            List<String> keys = Arrays.asList("t", "a", "b", "z", "z", "c", "y", "d");
             Descriptor desc = cfs.newSSTableDescriptor(tempDataDir);
 
             try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata);

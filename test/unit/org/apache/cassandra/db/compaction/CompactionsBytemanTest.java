@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
+import com.google.common.collect.Iterables;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -38,6 +39,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Throwables;
@@ -46,6 +48,7 @@ import org.jboss.byteman.contrib.bmunit.BMRules;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
 import static org.apache.cassandra.db.ColumnFamilyStore.FlushReason.UNIT_TESTS;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -74,6 +77,74 @@ public class CompactionsBytemanTest extends CQLTester
         while (PROCEED != null && PROCEED.getQueueLength() > 0)
             PROCEED.release();
         PROCEED = null;
+    }
+
+    @Test
+    @BMRules(rules = { @BMRule(name = "Scrub output can't be written",
+    targetClass = "^SSTableWriter",
+    targetMethod = "addUnfiltered",
+    condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\")",
+    action = "throw new java.io.IOException(\"No space left on device\");") } )
+    public void testScrubFailsWhenOutputWriteFails() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        assertScrubFailsAndKeepsInput("No space left on device");
+    }
+
+    @Test
+    @BMRules(rules = { @BMRule(name = "Scrub output can't be marked",
+    targetClass = "^SSTableWriter",
+    targetMethod = "mark",
+    condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\")",
+    action = "throw new org.apache.cassandra.io.FSWriteError(new java.io.IOException(\"Mark failed\"));") } )
+    public void testScrubFailsWhenOutputMarkFails() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        assertScrubFailsAndKeepsInput("Mark failed");
+    }
+
+    @Test
+    @BMRules(rules = { @BMRule(name = "Scrubbed partition can't be read",
+    targetClass = "SSTableIdentityIterator",
+    targetMethod = "hasNext",
+    condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\") && $0.metadata().keyspace.equals(\"cql_test_keyspace\")",
+    action = "throw new RuntimeException(\"Corrupt row\");"),
+    @BMRule(name = "Scrub output can't be reset",
+    targetClass = "^SSTableWriter",
+    targetMethod = "resetAndTruncate",
+    condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\")",
+    action = "throw new org.apache.cassandra.io.FSWriteError(new java.io.IOException(\"Truncate failed\"));") } )
+    public void testScrubFailsWhenOutputResetFails() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        assertScrubFailsAndKeepsInput("Truncate failed");
+    }
+
+    @Test
+    @BMRules(rules = { @BMRule(name = "Scrub output index can't be written",
+    targetClass = "StorageAttachedIndexWriter",
+    targetMethod = "nextUnfilteredCluster",
+    condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\")",
+    action = "throw new RuntimeException(\"Index write failed\");") } )
+    public void testScrubFailsWhenOutputIndexWriteFails() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        assertScrubFailsAndKeepsInput("Index write failed");
+    }
+
+    private void assertScrubFailsAndKeepsInput(String message) throws Throwable
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int k = 0; k < 10; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, k);
+        flush();
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+
+        assertThatThrownBy(() -> cfs.scrub(true, false, true, false, 1)).hasStackTraceContaining(message);
+        assertEquals(Collections.singleton(sstable), cfs.getLiveSSTables());
+        assertEquals(10, execute("SELECT * FROM %s").size());
     }
 
     /*
