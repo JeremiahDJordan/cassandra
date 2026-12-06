@@ -44,6 +44,7 @@ import org.apache.cassandra.db.partitions.AtomicBTreePartition;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
@@ -134,7 +135,9 @@ public class SkipListMemtable extends AbstractAllocatorMemtable
 
         long[] pair = previous.addAllWithSizeDelta(update, cloner, opGroup, indexer);
         updateMin(minTimestamp, update.stats().minTimestamp);
-        updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
+        // EncodingStats uses a synthetic epoch for no local deletion time
+        if (update.stats().minLocalDeletionTime != EncodingStats.NO_STATS.minLocalDeletionTime)
+            updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
         liveDataSize.addAndGet(initialSize + pair[0]);
         columnsCollector.update(update.columns());
         statsCollector.update(update.stats());

@@ -21,7 +21,11 @@ import org.apache.cassandra.UpdateBuilder;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.utils.FBUtilities;
 import org.junit.Test;
 
@@ -84,5 +88,17 @@ public class PartitionUpdateTest extends CQLTester
 
         Assert.assertTrue(pu.maxTimestamp() > 0);
         Assert.assertTrue(pu2.maxTimestamp() == 0);
+    }
+
+    @Test
+    public void testSingleRowUpdateOfEmptyRow()
+    {
+        createTable("CREATE TABLE %s (key text, clustering int, a int, PRIMARY KEY(key, clustering))");
+        TableMetadata cfm = currentTableMetadata();
+
+        Row row = BTreeRow.emptyRow(cfm.comparator.make(1));
+        PartitionUpdate update = PartitionUpdate.singleRowUpdate(cfm, UTF8Type.instance.decompose("key0"), row);
+
+        Assert.assertEquals(EncodingStats.NO_STATS, update.stats());
     }
 }

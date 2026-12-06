@@ -21,6 +21,7 @@ package org.apache.cassandra.cql3;
 import java.util.List;
 
 import com.google.common.collect.ImmutableList;
+import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -32,6 +33,10 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
 @RunWith(Parameterized.class)
 public class MemtableQuickTest extends CQLTester
@@ -135,5 +140,42 @@ public class MemtableQuickTest extends CQLTester
         logger.info("Selecting *");
         result = execute("SELECT * FROM " + table);
         assertRowCount(result, rowsPerPartition * (partitions - deletedPartitions) - deletedRows);
+    }
+
+    @Test
+    public void testMinLocalDeletionTime() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c)) WITH memtable = '" + memtableClass + "'");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+        execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 1)");
+        Assert.assertEquals(Integer.MAX_VALUE, cfs.getCurrentMemtable().getMinLocalDeletionTime());
+
+        int before = FBUtilities.nowInSeconds();
+        execute("INSERT INTO %s (k, c, v) VALUES (2, 1, 1) USING TTL 1000");
+        int after = FBUtilities.nowInSeconds();
+        execute("INSERT INTO %s (k, c, v) VALUES (3, 1, 1)");
+        int minLocalDeletionTime = cfs.getCurrentMemtable().getMinLocalDeletionTime();
+        Assert.assertTrue("TTL expiration " + minLocalDeletionTime + " not in [" + (before + 1000) + ", " + (after + 1000) + ']',
+                          minLocalDeletionTime >= before + 1000 && minLocalDeletionTime <= after + 1000);
+
+        before = FBUtilities.nowInSeconds();
+        execute("DELETE FROM %s WHERE k = 4 AND c = 1");
+        after = FBUtilities.nowInSeconds();
+        execute("INSERT INTO %s (k, c, v) VALUES (5, 1, 1)");
+        minLocalDeletionTime = cfs.getCurrentMemtable().getMinLocalDeletionTime();
+        Assert.assertTrue("deletion time " + minLocalDeletionTime + " not in [" + before + ", " + after + ']',
+                          minLocalDeletionTime >= before && minLocalDeletionTime <= after);
+    }
+
+    @Test
+    public void testMinLocalDeletionTimeOfPartitionDeletionUpdate() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c)) WITH memtable = '" + memtableClass + "'");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+        int nowInSec = FBUtilities.nowInSeconds() - 100;
+        new Mutation(PartitionUpdate.fullPartitionDelete(cfs.metadata(), Util.dk(ByteBufferUtil.bytes(1)), FBUtilities.timestampMicros(), nowInSec)).apply();
+        Assert.assertEquals(nowInSec, cfs.getCurrentMemtable().getMinLocalDeletionTime());
     }
 }
