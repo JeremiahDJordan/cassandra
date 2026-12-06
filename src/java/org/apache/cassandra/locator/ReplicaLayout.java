@@ -413,9 +413,8 @@ public abstract class ReplicaLayout<E extends Endpoints<E>>
     private static <E extends Endpoints<E>> E liveSorted(Keyspace keyspace, E replicas, Predicate<Replica> readable, UnaryOperator<E> queryable)
     {
         NodeProximity proximity = DatabaseDescriptor.getNodeProximity();
-        replicas = queryable.apply(replicas.filter(readable)
-                                           .filter(proximity.filterByAffinityForReads(keyspace.getName()))
-                                           .filter(IFailureDetector.isReplicaAlive));
+        Predicate<Replica> affinity = proximity.filterByAffinityForReads(keyspace.getName());
+        replicas = queryable.apply(replicas.filter(r -> readable.test(r) && affinity.test(r) && IFailureDetector.isReplicaAlive.test(r)));
         return proximity.sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
     }
 
