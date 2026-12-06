@@ -21,12 +21,14 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Iterators;
 import com.google.common.collect.Lists;
 import com.google.common.primitives.Ints;
 
@@ -39,6 +41,7 @@ import org.apache.cassandra.db.CounterMutation;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionInfo;
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.MutableDeletionInfo;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RangeTombstone;
@@ -158,7 +161,8 @@ public class PartitionUpdate extends AbstractBTreePartition
     public static PartitionUpdate fullPartitionDelete(TableMetadata metadata, DecoratedKey key, long timestamp, long nowInSec)
     {
         MutableDeletionInfo deletionInfo = new MutableDeletionInfo(timestamp, nowInSec);
-        BTreePartitionData holder = new BTreePartitionData(RegularAndStaticColumns.NONE, BTree.empty(), deletionInfo, EMPTY_STATIC_ROW, EncodingStats.NO_STATS);
+        EncodingStats stats = new EncodingStats(timestamp, nowInSec, LivenessInfo.NO_TTL);
+        BTreePartitionData holder = new BTreePartitionData(RegularAndStaticColumns.NONE, BTree.empty(), deletionInfo, EMPTY_STATIC_ROW, stats);
         return new PartitionUpdate(metadata, metadata.epoch, key, holder, deletionInfo, false);
     }
 
@@ -175,6 +179,10 @@ public class PartitionUpdate extends AbstractBTreePartition
     public static PartitionUpdate singleRowUpdate(TableMetadata metadata, DecoratedKey key, Row row, Row staticRow)
     {
         MutableDeletionInfo deletionInfo = MutableDeletionInfo.live();
+        Row nonNullStaticRow = staticRow == null ? EMPTY_STATIC_ROW : staticRow;
+        EncodingStats stats = EncodingStats.Collector.collect(nonNullStaticRow,
+                                                              row == null ? Collections.emptyIterator() : Iterators.singletonIterator(row),
+                                                              deletionInfo);
         BTreePartitionData holder = new BTreePartitionData(
             new RegularAndStaticColumns(
                 staticRow == null ? Columns.NONE : Columns.from(staticRow),
@@ -182,8 +190,8 @@ public class PartitionUpdate extends AbstractBTreePartition
             ),
             row == null ? BTree.empty() : BTree.singleton(row),
             deletionInfo,
-            staticRow == null ? EMPTY_STATIC_ROW : staticRow,
-            EncodingStats.NO_STATS
+            nonNullStaticRow,
+            stats
         );
         return new PartitionUpdate(metadata, metadata.epoch, key, holder, deletionInfo, false);
     }
@@ -220,9 +228,10 @@ public class PartitionUpdate extends AbstractBTreePartition
         for (Row row : rows)
             columns = columns.mergeTo(Columns.from(row));
 
+        EncodingStats stats = EncodingStats.Collector.collect(EMPTY_STATIC_ROW, rows.iterator(), deletionInfo);
         BTreePartitionData holder = new BTreePartitionData(new RegularAndStaticColumns(Columns.NONE, columns),
                                                            BTree.build(rows), deletionInfo, EMPTY_STATIC_ROW,
-                                                           EncodingStats.NO_STATS);
+                                                           stats);
         return new PartitionUpdate(metadata, metadata.epoch, key, holder, deletionInfo, false);
     }
 
