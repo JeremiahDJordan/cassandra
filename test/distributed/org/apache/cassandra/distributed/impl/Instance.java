@@ -984,18 +984,19 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             try
             {
                 future.get();
-                return null;
             }
             finally
             {
                 super.shutdown();
                 startedAt.set(0L);
-
-                // when the instance is eventually stopped, we need to release buffer pools manually
-                // they are assumed to gone along with JVM, but this is not the case in dtests
-                BufferPools.forNetworking().unsafeReset(true);
-                BufferPools.forChunkCache().unsafeReset(true);
             }
+
+            // when the instance is eventually stopped, we need to release buffer pools manually
+            // they are assumed to be gone along with JVM, but this is not the case in dtests;
+            // not after a failed shutdown, whose threads may still use their buffers
+            BufferPools.forNetworking().unsafeReset(true);
+            BufferPools.forChunkCache().unsafeReset(true);
+            return null;
         });
     }
 
