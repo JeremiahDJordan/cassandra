@@ -63,19 +63,23 @@ public class TimeoutAbortTest extends TestBaseImpl
     @Test
     public void timeoutTest() throws IOException, InterruptedException
     {
-        TEST_READ_ITERATION_DELAY_MS.setInt(5000);
-        timeoutTestWithAssertionConsumer(1000, errors -> assertFalse(errors.toString(), errors.stream().anyMatch(s -> s.contains("open RT bound"))));
+        try (WithProperties properties = new WithProperties().set(TEST_READ_ITERATION_DELAY_MS, 5000))
+        {
+            timeoutTestWithAssertionConsumer(1000, errors -> assertFalse(errors.toString(), errors.stream().anyMatch(s -> s.contains("open RT bound"))));
+        }
     }
 
     @Test
     public void timeoutMidRangeTombstoneTest() throws IOException, InterruptedException
     {
-        TEST_READ_ITERATION_DELAY_MS.setInt(1000);
-        timeoutTestWithAssertionConsumer(0, errors -> {
-            for (String unexpectedError : UNEXPECTED_RT_BOUND_ERRORS)
-                assertFalse("a truncated range tombstone was reported as an error: " + errors,
-                            errors.stream().anyMatch(s -> s.contains(unexpectedError) && s.contains("ERROR")));
-        });
+        try (WithProperties properties = new WithProperties().set(TEST_READ_ITERATION_DELAY_MS, 1000))
+        {
+            timeoutTestWithAssertionConsumer(0, errors -> {
+                for (String unexpectedError : UNEXPECTED_RT_BOUND_ERRORS)
+                    assertFalse("a truncated range tombstone was reported as an error: " + errors,
+                                errors.stream().anyMatch(s -> s.contains(unexpectedError) && s.contains("ERROR")));
+            });
+        }
     }
 
     private static void timeoutTestWithAssertionConsumer(long sleepMillis, Consumer<List<String>> assertionConsumer) throws IOException, InterruptedException
@@ -124,7 +128,6 @@ public class TimeoutAbortTest extends TestBaseImpl
     @Test
     public void saiTimeoutTest() throws IOException
     {
-        TEST_READ_ITERATION_DELAY_MS.setInt(0);
         try (Cluster cluster = init(Cluster.build(1)
                                            .withInstanceInitializer(SlowSAISearch::install)
                                            .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK)
