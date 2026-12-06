@@ -197,7 +197,7 @@ public class ScrubTest
     }
 
     @Test
-    public void testScrubOnePartition()
+    public void testScrubOnePartition() throws IOException
     {
         CompactionManager.instance.disableAutoCompaction();
         ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF);
@@ -205,11 +205,15 @@ public class ScrubTest
         // insert data and verify we get it back w/ range query
         fillCF(cfs, 1);
         assertOrderedAll(cfs, 1);
+        SSTableReader input = cfs.getLiveSSTables().iterator().next();
+        cfs.mutateRepaired(cfs.getLiveSSTables(), 1234, null, false);
 
         performScrub(cfs, false, true, false, 2);
 
         // check data is still there
         assertOrderedAll(cfs, 1);
+        assertThat(cfs.getLiveSSTables()).doesNotContain(input);
+        assertEquals(1234, cfs.getLiveSSTables().iterator().next().getRepairedAt());
     }
 
     @Test
@@ -271,6 +275,7 @@ public class ScrubTest
 
         Set<SSTableReader> liveSSTables = cfs.getLiveSSTables();
         assertThat(liveSSTables).hasSize(1);
+        cfs.mutateRepaired(liveSSTables, System.currentTimeMillis(), null, false);
 
         try (FileChannel channel = FileChannel.open(liveSSTables.iterator().next().getDataFile().toPath(), StandardOpenOption.WRITE))
         {
@@ -303,6 +308,9 @@ public class ScrubTest
         DataIntegrityMetadata.FileDigestValidator validator = outputSSTable.maybeGetDigestValidator();
         assertNotNull(validator);
         validator.validate();
+
+        // the data left is no longer repaired
+        assertThat(outputSSTable.isRepaired()).isFalse();
     }
 
     @Test
