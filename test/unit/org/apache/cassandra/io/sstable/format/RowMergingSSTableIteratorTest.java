@@ -45,8 +45,10 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -69,6 +71,7 @@ public class RowMergingSSTableIteratorTest
     private static TableMetadata metadata;
     private static ColumnMetadata column;
     private static ColumnMetadata setColumn;
+    private static ColumnMetadata staticColumn;
     private static DecoratedKey key;
     private static Version currentVersion;
     private static Version legacyVersion;
@@ -83,9 +86,11 @@ public class RowMergingSSTableIteratorTest
                                 .addClusteringColumn("ck", Int32Type.instance)
                                 .addRegularColumn("v", Int32Type.instance)
                                 .addRegularColumn("s", SetType.getInstance(Int32Type.instance, true))
+                                .addStaticColumn("st", Int32Type.instance)
                                 .build();
         column = metadata.getColumn(ByteBufferUtil.bytes("v"));
         setColumn = metadata.getColumn(ByteBufferUtil.bytes("s"));
+        staticColumn = metadata.getColumn(ByteBufferUtil.bytes("st"));
         key = metadata.partitioner.decorateKey(ByteBufferUtil.bytes(1));
         currentVersion = BigFormat.getInstance().getVersion("oa");
         legacyVersion = BigFormat.getInstance().getVersion("nb");
@@ -245,6 +250,39 @@ public class RowMergingSSTableIteratorTest
         assertThat(drain(iterator(Arrays.asList(row), currentVersion, false))).containsExactly(row);
     }
 
+    @Test
+    public void testOverflowedStaticRowIsDropped()
+    {
+        Row live = row(1, 1, 10);
+        Row staticRow = BTreeRow.singleCellRow(Clustering.STATIC_CLUSTERING, expiringCell(staticColumn, null, Cell.INVALID_DELETION_TIME));
+
+        SortedTableScrubber.RowMergingSSTableIterator iterator = iterator(Arrays.asList(live), staticRow, legacyVersion, false, new CapturingOutput());
+        assertThat(iterator.staticRow().isEmpty()).isTrue();
+        assertThat(drain(iterator)).containsExactly(live);
+        assertThat(iterator.staticRow().isEmpty()).isTrue();
+        assertThat(iterator.droppedRows()).isEqualTo(1);
+
+        UnfilteredRowIterator validated = UnfilteredRowIterators.withValidation(iterator(Arrays.asList(live), staticRow, legacyVersion, false, new CapturingOutput()), new File("test"));
+        assertThat(drain(validated)).containsExactly(live);
+    }
+
+    @Test
+    public void testOverflowedStaticRowIsFixedWhenReinserting()
+    {
+        Row staticRow = BTreeRow.singleCellRow(Clustering.STATIC_CLUSTERING, expiringCell(staticColumn, null, Cell.INVALID_DELETION_TIME));
+        SortedTableScrubber.NegativeLocalDeletionInfoMetrics metrics = new SortedTableScrubber.NegativeLocalDeletionInfoMetrics();
+
+        UnfilteredRowIterator iterator = new SortedTableScrubber.FixNegativeLocalDeletionTimeIterator(iterator(Arrays.asList(row(1, 1, 10)), staticRow, legacyVersion, true, new CapturingOutput()),
+                                                                                                    new CapturingOutput(),
+                                                                                                    metrics);
+        Cell<?> cell = iterator.staticRow().getCell(staticColumn);
+        assertThat(cell.localDeletionTime()).isEqualTo(Cell.MAX_DELETION_TIME_2038_LEGACY_CAP);
+        assertThat(cell.timestamp()).isEqualTo(11);
+        assertThat(drain(UnfilteredRowIterators.withValidation(iterator, new File("test")))).hasSize(1);
+        assertThat(iterator.staticRow().getCell(staticColumn)).isEqualTo(cell);
+        assertThat(metrics.fixedRows).isEqualTo(1);
+    }
+
     private static List<Unfiltered> drain(UnfilteredRowIterator iterator)
     {
         List<Unfiltered> result = new ArrayList<>();
@@ -265,12 +303,17 @@ public class RowMergingSSTableIteratorTest
 
     private static SortedTableScrubber.RowMergingSSTableIterator iterator(List<Unfiltered> content, Version version, boolean reinsertOverflowedTTLRows, OutputHandler output)
     {
+        return iterator(content, Rows.EMPTY_STATIC_ROW, version, reinsertOverflowedTTLRows, output);
+    }
+
+    private static SortedTableScrubber.RowMergingSSTableIterator iterator(List<Unfiltered> content, Row staticRow, Version version, boolean reinsertOverflowedTTLRows, OutputHandler output)
+    {
         Iterator<Unfiltered> source = content.iterator();
         UnfilteredRowIterator wrapped = new AbstractUnfilteredRowIterator(metadata,
                                                                           key,
                                                                           DeletionTime.LIVE,
-                                                                          RegularAndStaticColumns.of(column),
-                                                                          Rows.EMPTY_STATIC_ROW,
+                                                                          RegularAndStaticColumns.builder().add(column).add(staticColumn).build(),
+                                                                          staticRow,
                                                                           false,
                                                                           EncodingStats.NO_STATS)
         {
