@@ -1,4 +1,5 @@
 5.0.10
+ * Fix reading the tombstones of sstables whose local deletion times are all after 2038 (CASSANDRA-XXXXX)
  * Fix reading the valid local deletion times of pre-5.0 sstables that also hold an overflowed expiration time (CASSANDRA-XXXXX)
  * Various fixes for local SAI query path post-filtering and SSTable reference bookkeeping (CASSANDRA-21926)
  * ADD IDENTITY should check inherited superuser status of the target role (CASSANDRA-21922)

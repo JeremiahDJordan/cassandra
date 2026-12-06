@@ -26,6 +26,7 @@ import com.google.common.collect.ImmutableList;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.exceptions.UnknownColumnException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -191,9 +192,10 @@ public class SerializationHeader
 
     public long readLocalDeletionTime(DataInputPlus in, int version) throws IOException
     {
-        long localDeletionTime = in.readUnsignedVInt32() + stats.minLocalDeletionTime;
-        // Before 5.0 local deletion times are signed ints and their delta from the minimum may have wrapped
-        return version < MessagingService.VERSION_50 ? (int) localDeletionTime : localDeletionTime;
+        // The minimum and the deltas from it are 32-bit and may wrap. Local deletion times are signed ints before 5.0,
+        // unsigned since.
+        int localDeletionTime = (int) (in.readUnsignedVInt32() + stats.minLocalDeletionTime);
+        return version < MessagingService.VERSION_50 ? localDeletionTime : Cell.deletionTimeUnsignedIntegerToLong(localDeletionTime);
     }
 
     public int readTTL(DataInputPlus in) throws IOException

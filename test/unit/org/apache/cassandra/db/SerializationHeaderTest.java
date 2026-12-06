@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.db;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Collections;
 import java.util.concurrent.Callable;
@@ -39,6 +40,7 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -48,11 +50,15 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
+import org.apache.cassandra.utils.FBUtilities;
 
 public class SerializationHeaderTest
 {
@@ -155,4 +161,28 @@ public class SerializationHeaderTest
         }
     }
 
+    @Test
+    public void testDeletionTimeAfter2038() throws IOException
+    {
+        long localDeletionTime = 2200000000L;
+        EncodingStats stats = new EncodingStats(FBUtilities.timestampMicros(), localDeletionTime, 0);
+        TableMetadata metadata = TableMetadata.builder(KEYSPACE, "testDeletionTimeAfter2038")
+                                              .addPartitionKeyColumn("k", Int32Type.instance)
+                                              .addRegularColumn("v", Int32Type.instance)
+                                              .build();
+        SerializationHeader header = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(), stats);
+        DeletionTime deletionTime = DeletionTime.build(FBUtilities.timestampMicros(), localDeletionTime);
+
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            EncodingStats.serializer.serialize(stats, out);
+            header.writeDeletionTime(deletionTime, out);
+
+            try (DataInputBuffer in = new DataInputBuffer(out.getData(), 0, out.getLength()))
+            {
+                SerializationHeader readHeader = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(), EncodingStats.serializer.deserialize(in));
+                Assert.assertEquals(deletionTime, readHeader.readDeletionTime(in, MessagingService.VERSION_50));
+            }
+        }
+    }
 }
