@@ -1589,7 +1589,7 @@ initial_location_provider: SimpleLocationProvider
 # Out of the box Cassandra provides:
 #
 # NoOpProximity:
-#    Performs no reordering of replica lists and assigns every endpoint equal proximity, regardless of
+#    Puts the local node first and keeps the other nodes of replica lists in Strategy order, regardless of
 #    actual topology. This replicates the behaviour of SimpleSnitch.
 #
 # NetworkTopologyProximity:

@@ -179,6 +179,9 @@ Behaviour that differs from HCD 1.2:
       is still the default.
     - With `snapshot_before_compaction`, the snapshot of each compaction task is named `<millis>-compact-<compaction
       id>`, so the tasks of a parallel compaction take one each. HCD 1.2 named it `<millis>-compact-<table>`.
+    - SimpleSnitch, and `node_proximity: NoOpProximity`, put the local node first and keep the other nodes in Strategy
+      order wherever nodes are ordered by proximity: reads, streaming sources and Accord. HCD 1.2's SimpleSnitch kept
+      Strategy order.
     - When a memtable flush of a table in a keyspace being replayed, of one of its indexes or of the batchlog, fails
       during commit log replay at startup and startup continues (under disk_failure_policy best_effort or ignore, or
       under any policy when the failure isn't a disk error), the replayed commit log segments are moved into the

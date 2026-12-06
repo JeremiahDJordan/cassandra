@@ -165,6 +165,57 @@ public class DynamicEndpointSnitchTest
     }
 
     @Test
+    public void testSubMillisecondLatencies() throws UnknownHostException
+    {
+        NodeProximity proximity = new NoOpProximity();
+        DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(proximity, String.valueOf(proximity.hashCode()));
+        dsnitch.setQuantizationToMillis(true);
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+        InetAddressAndPort host1 = InetAddressAndPort.getByName("127.0.0.2");
+        InetAddressAndPort host2 = InetAddressAndPort.getByName("127.0.0.3");
+        InetAddressAndPort host3 = InetAddressAndPort.getByName("127.0.0.4");
+        for (int i = 0; i < 100; i++)
+        {
+            dsnitch.receiveTiming(self, 300, MICROSECONDS);
+            dsnitch.receiveTiming(host1, 1200, MICROSECONDS);
+            dsnitch.receiveTiming(host2, 900, MICROSECONDS);
+            dsnitch.receiveTiming(host3, 5, MILLISECONDS);
+        }
+        dsnitch.updateScores();
+
+        // latencies just under and just over a millisecond keep the subsnitch order, which puts the local replica first
+        EndpointsForRange order = full(self, host1, host2);
+        Util.assertRCEquals(order, dsnitch.sortedByProximity(self, full(host1, host2, self)));
+
+        // a slow replica is still sorted last
+        order = full(self, host1, host3);
+        Util.assertRCEquals(order, dsnitch.sortedByProximity(self, full(host3, host1, self)));
+    }
+
+    @Test
+    public void testScoreTies() throws InterruptedException, UnknownHostException
+    {
+        double badnessThreshold = DatabaseDescriptor.getDynamicBadnessThreshold();
+        DatabaseDescriptor.setDynamicBadnessThreshold(0);
+        try
+        {
+            NodeProximity proximity = new NoOpProximity();
+            DynamicEndpointSnitch dsnitch = new DynamicEndpointSnitch(proximity, String.valueOf(proximity.hashCode()));
+            InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
+            InetAddressAndPort host1 = InetAddressAndPort.getByName("127.0.0.2");
+            InetAddressAndPort host2 = InetAddressAndPort.getByName("127.0.0.3");
+            setScores(dsnitch, 1, Arrays.asList(self, host1, host2), 10, 10, 10);
+
+            // equal scores keep the subsnitch order, which puts the local replica first
+            Util.assertRCEquals(full(self, host1, host2), dsnitch.sortedByProximity(self, full(host1, self, host2)));
+        }
+        finally
+        {
+            DatabaseDescriptor.setDynamicBadnessThreshold(badnessThreshold);
+        }
+    }
+
+    @Test
     public void testDynamicSnitchSetQuantizationToMillis()
     {
         // do this because SS needs to be initialized before DES can work properly.

@@ -22,21 +22,29 @@ import java.util.Comparator;
 
 import org.apache.cassandra.utils.Sortable;
 
+/**
+ * Puts the local node first and keeps the other nodes in Strategy order.
+ */
 public class NoOpProximity extends BaseProximity
 {
     @Override
     public <C extends ReplicaCollection<? extends C>> C sortedByProximity(final InetAddressAndPort address, C unsortedAddress)
     {
-        // Optimization to avoid walking the list
+        // Optimization to avoid copying the list unless the local node is a replica after the first
+        if (unsortedAddress.isEmpty() || unsortedAddress.get(0).endpoint().equals(address))
+            return unsortedAddress;
+        for (int i = 1; i < unsortedAddress.size(); i++)
+        {
+            if (unsortedAddress.get(i).endpoint().equals(address))
+                return super.sortedByProximity(address, unsortedAddress);
+        }
         return unsortedAddress;
     }
 
     @Override
     public int compareEndpoints(InetAddressAndPort target, Replica r1, Replica r2)
     {
-        // Making all endpoints equal ensures we won't change the original ordering (since
-        // Collections.sort is guaranteed to be stable)
-        return 0;
+        return compareByEndpoint(target, r1, r2);
     }
 
     @Override
@@ -48,13 +56,12 @@ public class NoOpProximity extends BaseProximity
     @Override
     public <C extends Sortable<? extends Endpoint, ? extends C>> Comparator<Endpoint> endpointComparator(InetAddressAndPort address, C addresses)
     {
-        return this::compareByEndpoint;
+        return (a, b) -> compareByEndpoint(address, a, b);
     }
 
-    private int compareByEndpoint(Endpoint a, Endpoint b)
+    private static int compareByEndpoint(InetAddressAndPort target, Endpoint a, Endpoint b)
     {
-        // Making all endpoints equal ensures we won't change the original ordering (since
-        // Collections.sort is guaranteed to be stable)
-        return 0;
+        // The local node first; the stable sort keeps the other endpoints in their original order
+        return Boolean.compare(!target.equals(a.endpoint()), !target.equals(b.endpoint()));
     }
 }
