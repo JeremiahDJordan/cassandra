@@ -777,10 +777,15 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             public void execute(LifecycleTransaction txn)
             {
                 logger.debug("Garbage collecting {}", txn.originals());
-                AbstractCompactionTask task = CompactionTask.forGarbageCollection(cfStore,
-                                                                                  txn,
-                                                                                  getDefaultGcBefore(cfStore, FBUtilities.nowInSeconds()),
-                                                                                  tombstoneOption);
+                long gcBefore = getDefaultGcBefore(cfStore, FBUtilities.nowInSeconds());
+                AbstractCompactionTask task = cfStore.getCompactionStrategy().createCompactionTask(txn, gcBefore, Long.MAX_VALUE);
+                if (task instanceof CompactionTask)
+                    ((CompactionTask) task).setGarbageCollection(tombstoneOption);
+                else
+                {
+                    active.removeTaskFromScheduled(task);
+                    task = CompactionTask.forGarbageCollection(cfStore, txn, gcBefore, tombstoneOption);
+                }
                 task.execute(active);
             }
         }, jobs, OperationType.GARBAGE_COLLECT, TableOperation.StopTrigger.GARBAGE_COLLECT);
