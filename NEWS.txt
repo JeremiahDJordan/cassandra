@@ -392,13 +392,16 @@ New features
     - It is possible to provide custom startup check via Java SPI. See CASSANDRA-21093.
     - Single partition data reads served by the coordinator's local replica no longer serialize and deserialize the
       response when it is small enough. The rows are kept as an in-memory partition instead, which saves the CPU time
-      spent on serializing and deserializing them and avoids allocating the rows and cells twice.
-      A response that exceeds either per-request limit is serialized in full, as before.
-      The limits are set by the system properties cassandra.data_response_in_memory_max_rows and
-      cassandra.data_response_in_memory_max_size; reads at ONE/LOCAL_ONE use
-      cassandra.data_response_in_memory_max_rows_cl_one andcassandra.data_response_in_memory_max_size_cl_one.
-      A limit is disabled by setting it to 0, and setting both limits of a tier to 0 disables the in-memory path for that tier.
-      Note that the limits are not enforced in the middle of a range tombstone span, so a response may exceed them in that case.
+      spent on serializing and deserializing them and avoids allocating the rows and cells twice. A response that
+      exceeds either per-request limit is serialized in full, as before. The limits are set by the system properties
+      cassandra.data_response_in_memory_max_rows (128) and cassandra.data_response_in_memory_max_size (16KiB); reads at
+      ONE/LOCAL_ONE use cassandra.data_response_in_memory_max_rows_cl_one (512) and
+      cassandra.data_response_in_memory_max_size_cl_one (64KiB). A limit is disabled by setting it to 0 (0B for the
+      sizes), and disabling both limits of a tier disables the in-memory path for that tier. The limits are not enforced
+      in the middle of a range tombstone span, so a response may exceed them in that case. The ReadResponse metrics
+      InMemoryResponses, InMemoryRowLimitHits and InMemorySizeLimitHits count the responses kept in memory and the ones
+      serialized because of each limit. Responses kept in memory are not counted in the ReplicaResponseSize metrics.
+      (CASSANDRA-21354)
     - SAI Memtable-attached indexes now support sharding via WITH OPTIONS. See CQL documentation for details.
     - -Dcassandra.sai.vector.deferred_graph_insert.enabled=true (default false) makes a write insert the new vectors it
       adds to an SAI vector memtable index into the index's graph after the memtable releases the partition's lock
@@ -761,7 +764,9 @@ Upgrading
       CASSANDRA_5, HCD_2, UPGRADING or NONE). CASSANDRA_4 writes neither.
     - In storage_compatibility_mode UPGRADING, expirations stay limited to 2038-01-19T03:14:06Z, as in HCD_1 and
       CASSANDRA_4, on a node that first ran this release in HCD_1 or CASSANDRA_4; only a node in NONE accepts them up to
-      2106, or, once every node supports them, a node in CASSANDRA_5 or HCD_2, or in UPGRADING after one of them.
+      2106, or, once every node supports them, a node in CASSANDRA_5 or HCD_2, or in UPGRADING after one of them. A
+      node in UPGRADING goes by the mode recorded in upgrade_source_mode in its metadata directory as read when it
+      starts; initializing the cluster metadata service removes that record, so later starts keep the 2038 limit.
       HCD 1.2 nodes and nodes in HCD_1 or CASSANDRA_4 store such expirations in formats that read them back as
       invalid, expiring on 2106-02-07. Clients such as CQLSSTableWriter whose configuration sets UPGRADING write as in
       NONE and accept them.

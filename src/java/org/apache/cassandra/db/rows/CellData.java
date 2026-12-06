@@ -60,7 +60,8 @@ public interface CellData<V, C extends CellData<?, ?>> extends IDataSize
     {
         // Nodes of this release in HCD_1 and CASSANDRA_4 advertise the messaging version of UPGRADING, so in UPGRADING
         // only a node that comes from CASSANDRA_5 or HCD_2, whose peers store expirations past 2038, can go by the
-        // cluster version.
+        // cluster version. The upgrade source record decides, as read at startup; initializing the metadata service
+        // removes the record for later starts.
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityModeForWrites();
         if (mode.isBefore(5) || (mode == StorageCompatibilityMode.UPGRADING && !upgradesFromExtendedDeletionTimes()))
             return MAX_DELETION_TIME_2038_LEGACY_CAP;
