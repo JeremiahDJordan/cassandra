@@ -419,7 +419,7 @@ public class SSTableCursorReader implements AutoCloseable
                 complexDeletionPresent = false;
                 return;
             }
-            serializationHeader.readDeletionTime(dataReader, complexDeletion);
+            serializationHeader.readDeletionTime(dataReader, complexDeletion, deserializationHelper.version);
             // Do what DeserializationHelper.isDroppedComplexDeletion does: drop a complex deletion
             // at or before the drop time of its column. The test uses the timestamp on disk, so a
             // LIVE deletion of a dropped column is dropped too.
@@ -513,7 +513,7 @@ public class SSTableCursorReader implements AutoCloseable
 
             long localDeletionTime = useRowTTL
                                      ? rowLiveness.localExpirationTime()
-                                     : (isDeleted || isExpiring ? serializationHeader.readLocalDeletionTime(dataReader) : Cell.NO_DELETION_TIME);
+                                     : (isDeleted || isExpiring ? serializationHeader.readLocalDeletionTime(dataReader, deserializationHelper.version) : Cell.NO_DELETION_TIME);
 
             int ttl = useRowTTL ? rowLiveness.ttl() : (isExpiring ? serializationHeader.readTTL(dataReader) : Cell.NO_TTL);
             // The iterator read throws this in Cell.Serializer.deserialize, for every cell, before
@@ -1147,7 +1147,7 @@ public class SSTableCursorReader implements AutoCloseable
         {
             if (state != TOMBSTONE_START) throw new IllegalStateException();
             if (!UnfilteredSerializer.isTombstoneMarker(basicUnfilteredFlags)) throw new IllegalStateException();
-            unfilteredDescriptor.loadTombstone(dataReader, serializationHeader, basicUnfilteredFlags);
+            unfilteredDescriptor.loadTombstone(dataReader, serializationHeader, deserializationHelper, basicUnfilteredFlags);
             // A marker has no cells, and loadTombstone does not set dataStart, so the descriptor
             // still holds the previous row's dataStart. Close the window instead of leaving that
             // value reachable.
@@ -1306,7 +1306,7 @@ public class SSTableCursorReader implements AutoCloseable
                 // The iterator read asserts this in UnfilteredSerializer.deserializeRowBody.
                 if (ttl < 0)
                     throw new IOException("Invalid TTL " + ttl);
-                localExpirationTime = Cell.decodeLocalDeletionTime(serializationHeader.readLocalDeletionTime(dataReader), ttl, deserializationHelper);
+                localExpirationTime = Cell.decodeLocalDeletionTime(serializationHeader.readLocalDeletionTime(dataReader, deserializationHelper.version), ttl, deserializationHelper);
             }
         }
         livenessInfo.reset(timestamp, ttl, localExpirationTime);
