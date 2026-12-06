@@ -283,6 +283,21 @@ public class RowMergingSSTableIteratorTest
         assertThat(metrics.fixedRows).isEqualTo(1);
     }
 
+    @Test
+    public void testOverflowedRowIsFixedWhenReinserting()
+    {
+        SortedTableScrubber.NegativeLocalDeletionInfoMetrics metrics = new SortedTableScrubber.NegativeLocalDeletionInfoMetrics();
+        UnfilteredRowIterator iterator = new SortedTableScrubber.FixNegativeLocalDeletionTimeIterator(iterator(Arrays.asList(overflowedRow(1)), legacyVersion, true),
+                                                                                                    new CapturingOutput(),
+                                                                                                    metrics);
+        LivenessInfo liveness = ((Row) iterator.next()).primaryKeyLivenessInfo();
+        assertThat(liveness.isExpiring()).isTrue();
+        assertThat(liveness.ttl()).isEqualTo(TTL);
+        assertThat(liveness.localExpirationTime()).isEqualTo(Cell.MAX_DELETION_TIME_2038_LEGACY_CAP);
+        assertThat(liveness.timestamp()).isEqualTo(11);
+        assertThat(metrics.fixedRows).isEqualTo(1);
+    }
+
     private static List<Unfiltered> drain(UnfilteredRowIterator iterator)
     {
         List<Unfiltered> result = new ArrayList<>();
