@@ -344,7 +344,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
                 else
                     cardinality = cardinality.merge(metadata.cardinalityEstimator);
             }
-            catch (IOException e)
+            catch (IOException | RuntimeException e)
             {
                 logger.warn("Reading cardinality from Statistics.db failed.", e);
                 failed = true;
