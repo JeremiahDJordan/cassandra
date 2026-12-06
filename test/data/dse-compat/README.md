@@ -71,6 +71,23 @@ system_auth/role_permissions-3afbe79f219431a7add7f5ab90d8ec9c`; the `system_sche
 out, as no test reads it. The grants are those DSE and the test setup made, among them the `PROXY.LOGIN`
 and `PROXY.EXECUTE` grants DSE gives the creator of a role (`cassandra` on `roles/dseadmin`).
 
+## `sai/dse-6.8.66/`
+
+One flush of a table with an SAI index on long text values, written by the `docker.io/datastax/dse-server:6.8.66` image
+on a single node on 2026-12-06, as run with `cqlsh`:
+
+```
+CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};
+CREATE TABLE ks.t100 (k int PRIMARY KEY, v text);
+CREATE CUSTOM INDEX t100_v_idx ON ks.t100 (v) USING 'StorageAttachedIndex';
+-- for k in 0..99, v = the first 200 hex digits of SHA-256('<k>-0'), SHA-256('<k>-1'), ... concatenated:
+INSERT INTO ks.t100 (k, v) VALUES (<k>, '<v>');
+```
+
+followed by `nodetool flush ks`. Trie format `bb`, numeric generation 1, SAI in the `aa` naming. The footer checksum of
+`SAI_t100_v_idx_TermsData.db` isn't the CRC32 of the bytes before it, as DSE 6.8 writes the terms of such an index; those
+of the other SAI files are.
+
 ## `node/<version>/`
 
 What a single DSE node left after `nodetool drain`, for `dse-6.8.66` (`RELEASE_VERSION` `4.0.0.6866`) and

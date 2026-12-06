@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.disk.format;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -31,6 +32,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import java.util.zip.CRC32;
 
 import com.google.common.collect.Iterables;
 import org.junit.After;
@@ -55,11 +57,13 @@ import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Hex;
+import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
@@ -79,6 +83,11 @@ public class DseSaiFilesTest extends CQLTester
     private static final List<String> COLUMNS = List.of("id", "ck", "fu", "l", "m", "n", "s", "tp", "u", "v");
     // the highest k of the values 'val<k>' of either fixture
     private static final int MAX_VALUE = 202;
+    // the table of the long terms fixture, whose v of k is longTerm(k)
+    private static final Path LONG_TERMS_FIXTURE = DseFixtures.ROOT.resolve("sai").resolve("dse-6.8.66");
+    private static final String LONG_TERMS_TABLE = "t100";
+    private static final String LONG_TERMS_INDEX = "t100_v_idx";
+    private static final int LONG_TERMS_ROWS = 100;
     private static final Comparator<List<Object>> ROW_ORDER = Comparator.<List<Object>, Integer>comparing(row -> (Integer) row.get(0))
                                                                         .thenComparing(row -> (String) row.get(1));
 
@@ -139,6 +148,56 @@ public class DseSaiFilesTest extends CQLTester
         testSaiFiles(DseVersion.DSE_6_9_26, StorageCompatibilityMode.DSE_6_9, Version.CA);
     }
 
+    /**
+     * DSE 6.8 writes the terms of an index of long values with a footer checksum that doesn't match them: verify checks
+     * only their structure, and leaves the index as DSE wrote it.
+     */
+    @Test
+    public void testDse68LongTermsVerify() throws Throwable
+    {
+        byte[] terms = Files.readAllBytes(LONG_TERMS_FIXTURE.resolve(FIXTURE_PREFIX + "SAI_" + LONG_TERMS_INDEX + "_TermsData.db"));
+        CRC32 crc = new CRC32();
+        crc.update(terms, 0, terms.length - Long.BYTES);
+        assertThat(ByteBuffer.wrap(terms, terms.length - Long.BYTES, Long.BYTES).getLong()).isNotEqualTo(crc.getValue());
+
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+        ColumnFamilyStore cfs = createLongTermsSchema();
+        List<Path> files;
+        try (Stream<Path> s = Files.list(LONG_TERMS_FIXTURE))
+        {
+            files = s.sorted().collect(Collectors.toList());
+        }
+        startWithFiles(cfs, LONG_TERMS_INDEX, files);
+        assertThat(INDEX_BUILDS.get()).isZero();
+
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        verify(cfs, sstable);
+        assertThat(saiDigests(sstable.descriptor)).isEqualTo(digests(LONG_TERMS_FIXTURE, FIXTURE_PREFIX));
+        for (int k = 0; k < LONG_TERMS_ROWS; k++)
+            assertRows(execute("SELECT k FROM test_ks." + LONG_TERMS_TABLE + " WHERE v = ?", longTerm(k)), row(k));
+        assertThat(INDEX_BUILDS.get()).isZero();
+    }
+
+    private ColumnFamilyStore createLongTermsSchema()
+    {
+        schemaChange("CREATE KEYSPACE " + KEYSPACE_NAME + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+        schemaChange("CREATE TABLE test_ks." + LONG_TERMS_TABLE + " (k int PRIMARY KEY, v text)");
+        schemaChange("CREATE CUSTOM INDEX " + LONG_TERMS_INDEX + " ON test_ks." + LONG_TERMS_TABLE + " (v) USING 'StorageAttachedIndex'");
+        waitForIndexQueryable(KEYSPACE_NAME, LONG_TERMS_INDEX);
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE_NAME).getColumnFamilyStore(LONG_TERMS_TABLE);
+        cfs.disableAutoCompaction();
+        return cfs;
+    }
+
+    /** Verifies the sstable as {@code nodetool verify} does without {@code --quick}. */
+    private static void verify(ColumnFamilyStore cfs, SSTableReader sstable)
+    {
+        try (IVerifier verifier = sstable.getVerifier(cfs, new OutputHandler.LogOutput(), false, IVerifier.options().build()))
+        {
+            verifier.verify();
+        }
+    }
+
     private void testSaiFiles(DseVersion fixture, StorageCompatibilityMode dseMode, Version version)
     {
         DatabaseDescriptor.setStorageCompatibilityMode(dseMode);
@@ -183,12 +242,23 @@ public class DseSaiFilesTest extends CQLTester
     {
         try
         {
-            ColumnFamilyStore cfs = createFixtureSchema();
-            IndexMetadata index = cfs.metadata().indexes.get(INDEX_NAME).orElseThrow();
-            cfs.indexManager.removeIndex(INDEX_NAME);
+            return startWithFiles(createFixtureSchema(), INDEX_NAME, DseFixtures.sstableComponents(fixture));
+        }
+        catch (IOException e)
+        {
+            throw new AssertionError(e);
+        }
+    }
+
+    private ColumnFamilyStore startWithFiles(ColumnFamilyStore cfs, String indexName, List<Path> files)
+    {
+        try
+        {
+            IndexMetadata index = cfs.metadata().indexes.get(indexName).orElseThrow();
+            cfs.indexManager.removeIndex(indexName);
 
             Path directory = cfs.getDirectories().getDirectoryForNewSSTables().toPath();
-            for (Path file : DseFixtures.sstableComponents(fixture))
+            for (Path file : files)
                 Files.copy(file, directory.resolve(file.getFileName()));
             ColumnFamilyStore.scrubDataDirectories(cfs.metadata());
             assertThat(cfs.getStorageHandler().loadInitialSSTables()).hasSize(1);
@@ -204,7 +274,7 @@ public class DseSaiFilesTest extends CQLTester
             {
                 StorageService.instance.setNormalModeUnsafe();
             }
-            waitForIndexQueryable(KEYSPACE_NAME, INDEX_NAME);
+            waitForIndexQueryable(KEYSPACE_NAME, indexName);
             return cfs;
         }
         catch (Exception e)
@@ -316,6 +386,16 @@ public class DseSaiFilesTest extends CQLTester
     {
         StorageAttachedIndex index = (StorageAttachedIndex) cfs.indexManager.getIndexByName(INDEX_NAME);
         return index.getIndexContext().getView().getSSTableIndex(sstable.descriptor);
+    }
+
+    /** The first 200 hex digits of the SHA-256 of {@code "<k>-0"}, then of {@code "<k>-1"}, and so on. */
+    private static String longTerm(int k) throws NoSuchAlgorithmException
+    {
+        MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
+        StringBuilder term = new StringBuilder();
+        for (int i = 0; term.length() < 200; i++)
+            term.append(Hex.bytesToHex(sha256.digest((k + "-" + i).getBytes(StandardCharsets.UTF_8))));
+        return term.substring(0, 200);
     }
 
     /** A digest of each SAI file of the sstable, by its name without the sstable's prefix. */
