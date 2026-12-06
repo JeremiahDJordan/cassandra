@@ -30,12 +30,15 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.DiskBoundaries;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.RowIndexEntry;
+import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.compaction.CompactionTask;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Transactional;
@@ -62,6 +65,8 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
     private final List<Directories.DataDirectory> locations;
     private final List<PartitionPosition> diskBoundaries;
     private int locationIndex;
+    /** The header of a scrub's output, see {@link #forScrub}. */
+    private SerializationHeader scrubHeader;
 
     public CompactionAwareWriter(ColumnFamilyStore cfs,
                                  Directories directories,
@@ -144,10 +149,42 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
     protected abstract boolean realAppend(UnfilteredRowIterator partition);
 
     /**
+     * Appends the partition to the current sstable, and if that fails, truncates the sstable to where it was before.
+     * Call {@link #maybeSwitchWriter} with the partition's key first.
+     */
+    public RowIndexEntry tryAppend(UnfilteredRowIterator partition)
+    {
+        return sstableWriter.tryAppend(partition);
+    }
+
+    /**
+     * Makes this writer write the output of a scrub: with the scrubbed sstable's header, without the input's commit log
+     * intervals, so that replay can restore partitions the scrub drops, and without opening the output early, which
+     * would hide the partitions scrub writes to another sstable at the end. Call before the first append.
+     */
+    public CompactionAwareWriter forScrub(SerializationHeader header)
+    {
+        this.scrubHeader = header;
+        sstableWriter.disableEarlyOpening();
+        return this;
+    }
+
+    protected SerializationHeader serializationHeader()
+    {
+        return scrubHeader != null ? scrubHeader : SerializationHeader.make(cfs.metadata(), nonExpiredSSTables);
+    }
+
+    protected MetadataCollector metadataCollector(Iterable<SSTableReader> sstables, int level)
+    {
+        return scrubHeader != null ? new MetadataCollector(cfs.metadata().comparator).sstableLevel(level)
+                                   : new MetadataCollector(sstables, cfs.metadata().comparator, level);
+    }
+
+    /**
      * Guaranteed to be called before the first call to realAppend.
      * @param key
      */
-    protected void maybeSwitchWriter(DecoratedKey key)
+    public void maybeSwitchWriter(DecoratedKey key)
     {
         if (diskBoundaries == null)
         {

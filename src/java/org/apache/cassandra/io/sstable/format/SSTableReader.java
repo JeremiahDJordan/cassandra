@@ -279,7 +279,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
                 else
                     cardinality = cardinality.merge(metadata.cardinalityEstimator);
             }
-            catch (IOException e)
+            catch (IOException | RuntimeException e)
             {
                 logger.warn("Reading cardinality from Statistics.db failed.", e);
                 failed = true;
@@ -1156,7 +1156,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
      */
     public long estimatedKeys()
     {
-        return indexSummary.getEstimatedKeyCount();
+        return indexSummary == null ? 0 : indexSummary.getEstimatedKeyCount();
     }
 
     /**
