@@ -629,4 +629,25 @@ public class CompactionsBytemanTest extends CQLTester
             dropTable("DROP TABLE %s");
         }
     }
+
+    @Test
+    @BMRule(name = "The row with clustering 2 has an overflowed local expiration time",
+    targetClass = "SortedTableScrubber$RowMergingSSTableIterator",
+    targetMethod = "hasOverflowedLocalExpirationTimeRow",
+    condition = "$1.clustering().size() == 1 && $1.clustering().bufferAt(0).equals(org.apache.cassandra.utils.ByteBufferUtil.bytes(2))",
+    action = "return true;")
+    public void testScrubDroppingRowsMarksOutputUnrepaired() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int c = 1; c <= 3; c++)
+            execute("INSERT INTO %s (k, c, v) VALUES (0, ?, ?)", c, c);
+        flush();
+        cfs.mutateRepaired(cfs.getLiveSSTables(), 1234, null, false);
+
+        cfs.scrub(true, IScrubber.options().build(), 1);
+        assertRows(execute("SELECT * FROM %s"), row(0, 1, 1), row(0, 3, 3));
+        assertFalse(Iterables.getOnlyElement(cfs.getLiveSSTables()).isRepaired());
+    }
 }
