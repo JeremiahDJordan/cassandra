@@ -80,6 +80,9 @@ public class CompactionTask extends AbstractCompactionTask
     @Nullable
     private final CompactionStrategy strategy;
     protected OperationTotals totals;
+    /** The tombstone option of a garbage collection, see {@link #setGarbageCollection}. */
+    @Nullable
+    private CompactionParams.TombstoneOption tombstoneOption;
 
     public CompactionTask(CompactionRealm realm,
                           ILifecycleTransaction txn,
@@ -124,20 +127,10 @@ public class CompactionTask extends AbstractCompactionTask
 
     public static class GarbageCollectionTask extends CompactionTask
     {
-        private final CompactionParams.TombstoneOption tombstoneOption;
-
         public GarbageCollectionTask(CompactionRealm realm, ILifecycleTransaction txn, int gcBefore, CompactionParams.TombstoneOption tombstoneOption)
         {
             super(realm, txn, gcBefore, false, null);
-            this.tombstoneOption = tombstoneOption;
-            setCompactionType(OperationType.GARBAGE_COLLECT);
-            setUserDefined(true);
-        }
-
-        @Override
-        protected CompactionController getCompactionController(Set<SSTableReader> toCompact)
-        {
-            return new CompactionController(realm, toCompact, gcBefore, null, tombstoneOption);
+            setGarbageCollection(tombstoneOption);
         }
 
         @Override
@@ -1051,7 +1044,19 @@ public class CompactionTask extends AbstractCompactionTask
 
     protected CompactionController getCompactionController(Set<SSTableReader> toCompact)
     {
-        return new CompactionController(realm, toCompact, gcBefore);
+        return new CompactionController(realm, toCompact, gcBefore, null,
+                                        tombstoneOption != null ? tombstoneOption : realm.getCompactionParams().tombstoneOption());
+    }
+
+    /**
+     * Makes this task collect deleted data: its controller purges with the given tombstone option.
+     */
+    public CompactionTask setGarbageCollection(CompactionParams.TombstoneOption tombstoneOption)
+    {
+        this.tombstoneOption = tombstoneOption;
+        setCompactionType(OperationType.GARBAGE_COLLECT);
+        setUserDefined(true);
+        return this;
     }
 
     protected boolean partialCompactionsAcceptable()
