@@ -21,11 +21,15 @@ package org.apache.cassandra.db.compaction;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
+import com.google.common.collect.Iterables;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -38,13 +42,18 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.ISSTableScanner;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NonThrowingCloseable;
 import org.apache.cassandra.utils.Throwables;
 import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMRules;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
+import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -163,6 +172,53 @@ public class CompactionsBytemanTest extends CQLTester
         Util.spinAssertEquals(true, () -> cfs.getCompactingSSTables().size() == 0, 5);
         FBUtilities.waitOnFuture(CompactionManager.instance.submitBackground(cfs));
         assertEquals(0, CompactionManager.instance.getOngoingBackgroundCompactionsCount());
+    }
+
+    @Test
+    @BMRule(name = "Pause the disk space check in a read of a compaction scanner",
+            targetClass = "RandomAccessReader",
+            targetMethod = "current",
+            targetLocation = "AT ENTRY",
+            condition = "Thread.currentThread().getName().equals(\"DiskSpaceCheck\") && !flagged(\"paused\")",
+            action = "flag(\"paused\");\n" +
+                     "org.apache.cassandra.db.compaction.CompactionsBytemanTest.STARTED.release();\n" +
+                     "org.apache.cassandra.db.compaction.CompactionsBytemanTest.PROCEED.acquireUninterruptibly();")
+    public void testDiskSpaceCheckWhileCompactionScannerCloses() throws Throwable
+    {
+        STARTED = new Semaphore(0);
+        PROCEED = new Semaphore(0);
+
+        createTable("CREATE TABLE %s (k INT PRIMARY KEY, v INT)");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        execute("INSERT INTO %s (k, v) VALUES (0, 0)");
+        flush();
+        Set<SSTableReader> sstables = cfs.getLiveSSTables();
+        long nowInSec = FBUtilities.nowInSeconds();
+
+        try (ISSTableScanner scanner = Iterables.getOnlyElement(sstables).getScanner();
+             CompactionController controller = new CompactionController(cfs, sstables, cfs.gcBefore(nowInSec));
+             CompactionIterator ci = new CompactionIterator(OperationType.COMPACTION, Collections.singletonList(scanner), controller, nowInSec, nextTimeUUID());
+             NonThrowingCloseable operation = CompactionManager.instance.active.onOperationStart(ci.getOperation()))
+        {
+            Util.consume(ci);
+            assertEquals(1, CompactionManager.instance.active.getTableOperations().size());
+            FutureTask<Map<File, Long>> check = new FutureTask<>(CompactionManager.instance.active::estimatedRemainingWriteBytes);
+            try
+            {
+                new Thread(check, "DiskSpaceCheck").start();
+                Util.spinAssertEquals(true, () -> check.isDone() || STARTED.availablePermits() > 0, 10);
+
+                // the compaction closes its scanner while the check may be reading the scanner's position
+                scanner.close();
+            }
+            finally
+            {
+                PROCEED.release();
+            }
+            Map<File, Long> remainingWrites = check.get(1, TimeUnit.MINUTES);
+            for (File directory : cfs.getDirectoriesForFiles(sstables))
+                assertEquals(Long.valueOf(0), remainingWrites.get(directory));
+        }
     }
 
     private void createPossiblyExpiredSSTable(final ColumnFamilyStore cfs, final boolean expired) throws Throwable
