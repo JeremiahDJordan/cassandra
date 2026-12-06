@@ -419,6 +419,33 @@ public class Directories
     }
 
     /**
+     * Returns the location of the given sstables when they share one that isn't disallowed, in a data directory with
+     * {@code writeSize} bytes of usable space, and {@link #getWriteableLocationAsFile(long)} otherwise.
+     */
+    public File getWriteableLocationAsFile(Iterable<Descriptor> sstables, long writeSize)
+    {
+        Descriptor first = null;
+        for (Descriptor descriptor : sstables)
+        {
+            if (first == null)
+                first = descriptor;
+            else if (!first.directory.equals(descriptor.directory))
+                return getWriteableLocationAsFile(writeSize);
+        }
+
+        DataDirectory dataDirectory = getDataDirectoryForFile(first);
+        if (dataDirectory != null)
+        {
+            File location = getLocationForDisk(dataDirectory);
+            if (!DisallowedDirectories.isUnwritable(location)
+                && !DisallowedDirectories.isUnwritable(first.directory)
+                && dataDirectory.getAvailableSpace() >= writeSize)
+                return location;
+        }
+        return getWriteableLocationAsFile(writeSize);
+    }
+
+    /**
      * Returns a data directory to load the file {@code sourceFile}. If the sourceFile is on same disk partition as any
      * data directory then use that one as data directory otherwise use {@link #getWriteableLocationAsFile(long)} to
      * find suitable data directory.
