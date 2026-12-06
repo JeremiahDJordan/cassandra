@@ -2863,7 +2863,7 @@ public class StorageProxy implements StorageProxyMBean
                 }
                 else
                 {
-                    handler.onFailure(FBUtilities.getBroadcastAddressAndPort(), RequestFailureReason.UNKNOWN);
+                    handler.onFailure(FBUtilities.getBroadcastAddressAndPort(), RequestFailureReason.forException(t));
                     throw t;
                 }
             }
