@@ -162,7 +162,7 @@ public class SSTableZeroCopyWriterTest
 
         for (Component component : componentsToWrite)
         {
-            if (desc.fileFor(component).exists())
+            if (sstable.descriptor.fileFor(component).exists())
             {
                 Pair<DataInputPlus, Long> pair = getSSTableComponentData(sstable, component, bufferMapper);
 

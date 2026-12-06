@@ -489,6 +489,21 @@ public class Message<T>
             this.params = params;
         }
 
+        /**
+         * With the verb of a repair message of DSE 6 of {@code type}, and that verb's expiration; for a type this release
+         * doesn't take, one of DSE's incremental repair, {@link Verb#STATUS_REQ} expired a day before {@code nowNanos}, so
+         * that the message is dropped unread.
+         */
+        Header withPre40RepairType(int type, long nowNanos)
+        {
+            Verb verb = Verb.fromPre40RepairType(type);
+            if (verb != null)
+                return new Header(id, verb, from, createdAtNanos, verb.expiresAtNanos(createdAtNanos), flags, params);
+            noSpam1m.warn("Dropping repair messages of type {} from {}, which this node doesn't take in storage_compatibility_mode {}",
+                          type, from, DatabaseDescriptor.getStorageCompatibilityMode());
+            return new Header(id, Verb.STATUS_REQ, from, createdAtNanos, nowNanos - TimeUnit.DAYS.toNanos(1), flags, params);
+        }
+
         Header withFrom(InetAddressAndPort from)
         {
             return new Header(id, verb, from, createdAtNanos, expiresAtNanos, flags, params);
@@ -1050,7 +1065,7 @@ public class Message<T>
             // the same between now and when the recipient reconstructs it.
             out.writeInt((int) approxTime.translate().toMillisSinceEpoch(header.createdAtNanos));
             inetAddressAndPortSerializer.serialize(header.from, out, version);
-            out.writeInt(header.verb.toPre40Verb().id);
+            out.writeInt(header.verb.pre40RepairType() >= 0 ? Verb.PRE40_REPAIR_MESSAGE_ID : header.verb.toPre40Verb().id);
             serializeParamsPre40(header, out, version);
         }
 
@@ -1063,11 +1078,20 @@ public class Message<T>
             long creationTimeNanos = calculateCreationTimeNanos(in.readInt(), timeSnapshot, currentTimeNanos);
             // the sender's address has no port: the connection's peer is used instead
             inetAddressAndPortSerializer.deserialize(in, version);
-            Verb verb = Verb.fromId(in.readInt());
+            Verb verb = fromPre40Id(in.readInt());
             return deserializeParamsPre40(in, id, verb, peer, creationTimeNanos, version);
         }
 
         private static final int PRE_40_MESSAGE_PREFIX_SIZE = 12; // protocol magic + id + createdAt
+
+        /**
+         * The verb of a message from a pre-4.0 node; for a repair message, a verb of repair until its payload, which
+         * starts with the byte that names the verb, is read.
+         */
+        private static Verb fromPre40Id(int id)
+        {
+            return id == Verb.PRE40_REPAIR_MESSAGE_ID ? Verb.VALIDATION_REQ : Verb.fromId(id);
+        }
 
         private void skipHeaderPre40(DataInputPlus in) throws IOException
         {
@@ -1104,7 +1128,7 @@ public class Message<T>
             // the sender's address has no port: the connection's peer is used instead
             index += 1 + buf.get(index);
 
-            Verb verb = Verb.fromId(buf.getInt(index));
+            Verb verb = fromPre40Id(buf.getInt(index));
             index += 4;
 
             long createdAtNanos = calculateCreationTimeNanos(createdAtMillis, timeSnapshot, currentTimeNanos);
@@ -1114,7 +1138,13 @@ public class Message<T>
 
             try (DataInputBuffer in = new DataInputBuffer(buf, false))
             {
-                return deserializeParamsPre40(in, id, verb, from, createdAtNanos, version);
+                Header header = deserializeParamsPre40(in, id, verb, from, createdAtNanos, version);
+                if (verb.pre40RepairType() >= 0)
+                {
+                    in.readInt(); // payload size
+                    header = header.withPre40RepairType(in.readUnsignedByte(), currentTimeNanos);
+                }
+                return header;
             }
             finally
             {
@@ -1144,7 +1174,14 @@ public class Message<T>
 
             serializeHeaderPre40(message.header, out, version);
 
-            if (message.payload != null && message.payload != NoPayload.noPayload)
+            int repairType = message.verb().pre40RepairType();
+            if (repairType >= 0)
+            {
+                out.writeInt(1 + message.payloadSize(version));
+                out.writeByte(repairType);
+                message.getPayloadSerializer().serialize(message.payload, out, version);
+            }
+            else if (message.payload != null && message.payload != NoPayload.noPayload)
             {
                 int payloadSize = message.payloadSize(version);
                 out.writeInt(payloadSize);
@@ -1173,6 +1210,17 @@ public class Message<T>
                 skipHeaderPre40(in);
 
             int payloadSize = in.readInt();
+            if (header.verb.pre40RepairType() >= 0)
+            {
+                int type = in.readUnsignedByte();
+                payloadSize--;
+                header = header.withPre40RepairType(type, approxTime.now());
+                if (Verb.fromPre40RepairType(type) == null)
+                {
+                    in.skipBytesFully(payloadSize);
+                    return new Message<>(header, null);
+                }
+            }
             T payload = deserializePayloadPre40(in, version, getPayloadSerializer(header.verb, header.id, header.from), payloadSize);
 
             Message<T> message = new Message<>(header, payload);
@@ -1184,7 +1232,8 @@ public class Message<T>
 
         private <T> T deserializePayloadPre40(DataInputPlus in, int version, IVersionedAsymmetricSerializer<?, T> serializer, int payloadSize) throws IOException
         {
-            if (payloadSize == 0 || serializer == null)
+            // DSE 6 answers a repair message with the byte that names it, which an empty response skips
+            if (payloadSize == 0 || serializer == null || serializer == NoPayload.serializer)
             {
                 // if there's no deserializer for the verb, skip the payload bytes to leave
                 // the stream in a clean state (for the next message)
@@ -1202,7 +1251,7 @@ public class Message<T>
 
             long size = 0;
             size += serializedHeaderSizePre40(message.header, version);
-            int payloadSize = message.payloadSize(version);
+            int payloadSize = message.payloadSize(version) + (message.verb().pre40RepairType() >= 0 ? 1 : 0);
             size += sizeof(payloadSize);
             size += payloadSize;
             return Ints.checkedCast(size);
@@ -1228,6 +1277,7 @@ public class Message<T>
             index += 4;
             if (index > readerLimit)
                 return -1;
+            int verbId = buf.getInt(index - 4);
 
             int paramsSize = extractParamsSizePre40(buf, index, readerLimit);
             if (paramsSize < 0)
@@ -1237,7 +1287,8 @@ public class Message<T>
             // payload
             index += 4;
 
-            if (index > readerLimit)
+            // the header of a repair message ends with the byte that names it (see extractHeaderPre40)
+            if (index > readerLimit || verbId == Verb.PRE40_REPAIR_MESSAGE_ID && index >= readerLimit)
                 return -1;
             index += buf.getInt(index - 4);
 

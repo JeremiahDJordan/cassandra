@@ -51,7 +51,7 @@ public class NettyStreamingConnectionFactory implements StreamingChannel.Factory
     public static NettyStreamingChannel connect(OutboundConnectionSettings template, int messagingVersion, StreamingChannel.Kind kind) throws IOException
     {
         EventLoop eventLoop = MessagingService.instance().socketFactory.outboundStreamingGroup().next();
-        OutboundConnectionSettings settings = template.withDefaults(ConnectionCategory.STREAMING);
+        OutboundConnectionSettings settings = template.withDefaults(ConnectionCategory.STREAMING).withLegacyPortIfNecessary();
         List<SslFallbackConnectionType> sslFallbacks = settings.withEncryption() && settings.encryption.getOptional()
                                                        ? Arrays.asList(SslFallbackConnectionType.values())
                                                        : Collections.singletonList(SERVER_CONFIG);
@@ -61,7 +61,7 @@ public class NettyStreamingConnectionFactory implements StreamingChannel.Factory
         {
             for (int i = 0; i < MAX_CONNECT_ATTEMPTS; i++)
             {
-                Future<Result<StreamingSuccess>> result = initiateStreaming(eventLoop, settings, sslFallbackConnectionType);
+                Future<Result<StreamingSuccess>> result = initiateStreaming(eventLoop, settings, sslFallbackConnectionType, messagingVersion);
                 result.awaitUninterruptibly(); // initiate has its own timeout, so this is "guaranteed" to return relatively promptly
                 if (result.isSuccess())
                 {

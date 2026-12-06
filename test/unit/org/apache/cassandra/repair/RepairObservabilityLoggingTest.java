@@ -38,6 +38,7 @@ import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.repair.messages.SyncRequest;
 import org.apache.cassandra.repair.state.SyncState;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.streaming.StreamOperation;
@@ -131,10 +132,9 @@ public class RepairObservabilityLoggingTest extends AbstractRepairTest
     {
         RepairJobDesc desc = makeDesc();
         SyncState syncState = new SyncState(Clock.Global.clock(), desc, PARTICIPANT1, PARTICIPANT2, PARTICIPANT3);
-        StreamingRepairTask task = new StreamingRepairTask(SharedContext.Global.instance, syncState, desc,
-                                                          PARTICIPANT1, PARTICIPANT2, PARTICIPANT3,
-                                                          Collections.emptyList(), null,
-                                                          PreviewKind.NONE, false);
+        StreamingRepairTask task = new StreamingRepairTask(SharedContext.Global.instance, syncState,
+                                                          new SyncRequest(desc, PARTICIPANT1, PARTICIPANT2, PARTICIPANT3, Collections.emptyList(), PreviewKind.NONE, false),
+                                                          null);
 
         try { task.onFailure(new RuntimeException("connection refused")); }
         catch (Exception ignored) { /* MessagingService.send may throw without a running cluster */ }
@@ -157,10 +157,9 @@ public class RepairObservabilityLoggingTest extends AbstractRepairTest
     {
         RepairJobDesc desc = makeDesc();
         SyncState syncState = new SyncState(Clock.Global.clock(), desc, PARTICIPANT1, PARTICIPANT2, PARTICIPANT3);
-        StreamingRepairTask task = new StreamingRepairTask(SharedContext.Global.instance, syncState, desc,
-                                                          PARTICIPANT1, PARTICIPANT2, PARTICIPANT3,
-                                                          Collections.emptyList(), null,
-                                                          PreviewKind.NONE, false);
+        StreamingRepairTask task = new StreamingRepairTask(SharedContext.Global.instance, syncState,
+                                                          new SyncRequest(desc, PARTICIPANT1, PARTICIPANT2, PARTICIPANT3, Collections.emptyList(), PreviewKind.NONE, false),
+                                                          null);
         try { task.onSuccess(null); } catch (Exception ignored) { /* send may throw */ }
 
         assertTrue("onSuccess must not produce ERROR logs",
@@ -176,10 +175,9 @@ public class RepairObservabilityLoggingTest extends AbstractRepairTest
     {
         RepairJobDesc desc = makeDesc();
         SyncState syncState = new SyncState(Clock.Global.clock(), desc, PARTICIPANT1, PARTICIPANT2, PARTICIPANT3);
-        StreamingRepairTask task = new StreamingRepairTask(SharedContext.Global.instance, syncState, desc,
-                                                          PARTICIPANT1, PARTICIPANT2, PARTICIPANT3,
-                                                          Collections.emptyList(), null,
-                                                          PreviewKind.NONE, false);
+        StreamingRepairTask task = new StreamingRepairTask(SharedContext.Global.instance, syncState,
+                                                          new SyncRequest(desc, PARTICIPANT1, PARTICIPANT2, PARTICIPANT3, Collections.emptyList(), PreviewKind.NONE, false),
+                                                          null);
 
         try { task.execute(); } catch (Exception ignored) { /* stream executor may throw */ }
 
@@ -198,10 +196,9 @@ public class RepairObservabilityLoggingTest extends AbstractRepairTest
     {
         RepairJobDesc desc = makeDesc();
         SyncState syncState = new SyncState(Clock.Global.clock(), desc, PARTICIPANT1, PARTICIPANT2, PARTICIPANT3);
-        StreamingRepairTask task = new StreamingRepairTask(SharedContext.Global.instance, syncState, desc,
-                                                          PARTICIPANT1, PARTICIPANT2, PARTICIPANT3,
-                                                          Collections.emptyList(), null,
-                                                          PreviewKind.NONE, false);
+        StreamingRepairTask task = new StreamingRepairTask(SharedContext.Global.instance, syncState,
+                                                          new SyncRequest(desc, PARTICIPANT1, PARTICIPANT2, PARTICIPANT3, Collections.emptyList(), PreviewKind.NONE, false),
+                                                          null);
         StreamState streamState = new StreamState(nextTimeUUID(), StreamOperation.REPAIR, new HashSet<>());
 
         try { task.onSuccess(streamState); } catch (Exception ignored) { /* send may throw */ }

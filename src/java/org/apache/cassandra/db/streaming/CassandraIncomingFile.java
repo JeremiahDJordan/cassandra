@@ -27,10 +27,12 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.streaming.IncomingStream;
 import org.apache.cassandra.streaming.StreamSession;
 import org.apache.cassandra.streaming.messages.StreamMessageHeader;
+import org.apache.cassandra.utils.Pair;
 
 /**
  * used to receive the part(or whole) of a SSTable data file.
@@ -41,7 +43,7 @@ public class CassandraIncomingFile implements IncomingStream
 {
     private final ColumnFamilyStore cfs;
     private final StreamSession session;
-    private final StreamMessageHeader header;
+    private StreamMessageHeader header;
 
     private volatile SSTableMultiWriter sstable;
     private volatile long size = -1;
@@ -67,7 +69,17 @@ public class CassandraIncomingFile implements IncomingStream
     @Override
     public synchronized void read(DataInputPlus in, int version) throws Throwable
     {
-        CassandraStreamHeader streamHeader = CassandraStreamHeader.serializer.deserialize(in, version);
+        CassandraStreamHeader streamHeader;
+        if (version < MessagingService.VERSION_40)
+        {
+            Pair<CassandraStreamHeader, StreamMessageHeader> headers = CassandraStreamHeader.serializer.deserializePre40(in, header);
+            streamHeader = headers.left;
+            header = headers.right;
+        }
+        else
+        {
+            streamHeader = CassandraStreamHeader.serializer.deserialize(in, version);
+        }
         logger.debug("Incoming stream entireSSTable={} components={}", streamHeader.isEntireSSTable, streamHeader.componentManifest);
         session.countStreamedIn(streamHeader.isEntireSSTable);
 
@@ -76,7 +88,9 @@ public class CassandraIncomingFile implements IncomingStream
         {
             isEntireSSTable = true;
             reader = new CassandraEntireSSTableStreamReader(header, streamHeader, session);
-            numFiles = streamHeader.componentManifest.components().size();
+            // DSE 6 counts an sstable it streams with zero copy as one file
+            if (version >= MessagingService.VERSION_40)
+                numFiles = streamHeader.componentManifest.components().size();
         }
         else if (streamHeader.isCompressed())
             reader = new CassandraCompressedStreamReader(header, streamHeader, session);

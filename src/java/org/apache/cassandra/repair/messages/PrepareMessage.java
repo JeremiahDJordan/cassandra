@@ -36,6 +36,7 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.utils.TimeUUID;
@@ -99,13 +100,23 @@ public class PrepareMessage extends RepairMessage
                                                    "4.x nodes. " +
                                                    "To allow repair during rolling upgrades, set -Dcassandra.allow_mixed_repair=true";
 
+    /**
+     * Whether a peer at {@code version} takes part in repair: one at this node's version, one bridged on the Apache
+     * upgrade path, or a DSE 6 node, at a version before 4.0, in the DSE modes.
+     */
+    private static boolean isAccepted(int version)
+    {
+        return MessagingService.isCurrentSerializationVersion(version)
+               || ApacheUpgradePath.bridgesVersion(version)
+               || MessagingService.isDse6Version(version);
+    }
+
     public static final IVersionedSerializer<PrepareMessage> serializer = new IVersionedSerializer<PrepareMessage>()
     {
         public void serialize(PrepareMessage message, DataOutputPlus out, int version) throws IOException
         {
             if (!ALLOW_MIXED_REPAIR)
-                Preconditions.checkArgument(MessagingService.isCurrentSerializationVersion(version) || ApacheUpgradePath.bridgesVersion(version),
-                                            MIXED_MODE_ERROR);
+                Preconditions.checkArgument(isAccepted(version), MIXED_MODE_ERROR);
 
             out.writeInt(message.tableIds.size());
             for (TableId tableId : message.tableIds)
@@ -119,15 +130,15 @@ public class PrepareMessage extends RepairMessage
             }
             out.writeBoolean(message.isIncremental);
             out.writeLong(message.repairedAt);
-            out.writeBoolean(message.isGlobal);
+            if (version >= MessagingService.VERSION_40)
+                out.writeBoolean(message.isGlobal);
             out.writeInt(message.previewKind.getSerializationVal());
         }
 
         public PrepareMessage deserialize(DataInputPlus in, int version) throws IOException
         {
             if (!ALLOW_MIXED_REPAIR)
-                Preconditions.checkArgument(MessagingService.isCurrentSerializationVersion(version) || ApacheUpgradePath.bridgesVersion(version),
-                                            MIXED_MODE_ERROR);
+                Preconditions.checkArgument(isAccepted(version), MIXED_MODE_ERROR);
 
             int tableIdCount = in.readInt();
             List<TableId> tableIds = new ArrayList<>(tableIdCount);
@@ -140,7 +151,8 @@ public class PrepareMessage extends RepairMessage
                 ranges.add((Range<Token>) Range.tokenSerializer.deserialize(in, IPartitioner.global(), version));
             boolean isIncremental = in.readBoolean();
             long timestamp = in.readLong();
-            boolean isGlobal = in.readBoolean();
+            // DSE 6 sets a repairedAt only for a global incremental repair
+            boolean isGlobal = version >= MessagingService.VERSION_40 ? in.readBoolean() : isIncremental && timestamp != ActiveRepairService.UNREPAIRED_SSTABLE;
             PreviewKind previewKind = PreviewKind.deserialize(in.readInt());
             return new PrepareMessage(parentRepairSession, tableIds, ranges, isIncremental, timestamp, isGlobal, previewKind);
         }
@@ -157,7 +169,8 @@ public class PrepareMessage extends RepairMessage
                 size += Range.tokenSerializer.serializedSize(r, version);
             size += TypeSizes.sizeof(message.isIncremental);
             size += TypeSizes.sizeof(message.repairedAt);
-            size += TypeSizes.sizeof(message.isGlobal);
+            if (version >= MessagingService.VERSION_40)
+                size += TypeSizes.sizeof(message.isGlobal);
             size += TypeSizes.sizeof(message.previewKind.getSerializationVal());
             return size;
         }

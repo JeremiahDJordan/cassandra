@@ -21,9 +21,14 @@ package org.apache.cassandra.db.streaming;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.EnumSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.UnaryOperator;
+import java.util.stream.Collectors;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
@@ -34,6 +39,8 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.streaming.CassandraStreamHeader.DsePartialSSTable;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.sstable.ApacheReadability;
 import org.apache.cassandra.io.sstable.Component;
@@ -41,11 +48,18 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.IOOptions;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.SSTableZeroCopyWriter;
+import org.apache.cassandra.io.sstable.StorageHandler;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
+import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
+import org.apache.cassandra.io.sstable.metadata.ZeroCopyMetadata;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataIntegrityMetadata;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.streaming.ProgressInfo;
@@ -55,6 +69,7 @@ import org.apache.cassandra.streaming.messages.StreamMessageHeader;
 import org.apache.cassandra.utils.ChecksumType;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.Throwables;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.utils.FBUtilities.prettyPrintMemory;
@@ -129,7 +144,8 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
 
         try
         {
-            writer = createWriter(cfs, totalSize, manifest.components());
+            // the partial sstables of DSE 6 go to the same directory
+            writer = createWriter(cfs, header.size(), manifest.components());
             long bytesRead = 0;
             for (Component component : manifest.components())
             {
@@ -155,6 +171,9 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
                              prettyPrintMemory(bytesRead),
                              prettyPrintMemory(totalSize));
             }
+
+            if (!header.dsePartialSSTables.isEmpty())
+                return writeDsePartialSSTables(cfs, writer, in);
 
             validateDataDigest(writer.descriptor, manifest);
 
@@ -186,6 +205,88 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
                     e.addSuppressed(e2);
             }
             throw e;
+        }
+    }
+
+    /**
+     * Writes the partial sstables of DSE 6's zero-copy stream (see {@link DsePartialSSTable}) as DSE does, each with its
+     * data, hard links to the other components {@code base} received, and the stats of {@code base} with the slice's
+     * metadata, then removes {@code base}. Their SSTable-attached indexes are built when they are added.
+     */
+    private SSTableMultiWriter writeDsePartialSSTables(ColumnFamilyStore cfs, SSTableZeroCopyWriter base, DataInputPlus in) throws IOException
+    {
+        Map<MetadataType, MetadataComponent> metadata = base.descriptor.getMetadataSerializer().deserialize(base.descriptor, EnumSet.allOf(MetadataType.class));
+        StatsMetadata stats = (StatsMetadata) metadata.get(MetadataType.STATS);
+        if (!SKIP_MUTATING_STATS_AFTER_ZCS)
+            stats = stats.mutateLevel(header.sstableLevel).mutateRepairedMetadata(messageHeader.repairedAt, messageHeader.pendingRepair, false);
+        Set<Component> shared = new LinkedHashSet<>(header.componentManifest.components());
+        shared.retainAll(header.version.format.allComponents());
+        shared.remove(Components.STATS);
+
+        List<SSTableZeroCopyWriter> writers = new ArrayList<>(header.dsePartialSSTables.size());
+        try
+        {
+            for (DsePartialSSTable partial : header.dsePartialSSTables)
+            {
+                Set<Component> components = new LinkedHashSet<>(partial.components.keySet());
+                components.addAll(shared);
+                components.add(Components.STATS);
+                // in the base's directory, as the hard links need its file system
+                SSTableZeroCopyWriter writer = createWriter(cfs, base.descriptor.directory, components);
+                writers.add(writer);
+                for (Map.Entry<Component, Long> component : partial.components.entrySet())
+                {
+                    writer.writeComponent(component.getKey(), in, component.getValue());
+                    session.progress(writer.descriptor.fileFor(component.getKey()).toString(), ProgressInfo.Direction.IN,
+                                     component.getValue(), component.getValue(), component.getValue());
+                }
+                for (Component component : shared)
+                    FileUtils.createHardLinkWithConfirm(base.descriptor.fileFor(component), writer.descriptor.fileFor(component));
+                if (shared.contains(Components.CRC) && DatabaseDescriptor.getEntireSSTableStreamDigestValidationEnabled())
+                    validateDsePartialData(writer.descriptor, partial.metadata);
+                metadata.put(MetadataType.STATS, stats.mutateZeroCopyMetadata(partial.metadata));
+                writer.descriptor.getMetadataSerializer().rewriteSSTableMetadata(writer.descriptor, metadata);
+            }
+            logger.debug("[Stream #{}] Received from {} the partial sstables {} of {}",
+                         session.planId(), session.peer, header.dsePartialSSTables, writers.stream().map(w -> w.descriptor).collect(Collectors.toList()));
+
+            Throwables.maybeFail(base.abort(null));
+            // which deletes its files
+            CassandraStreamReceiver.fromReceiver(session.getAggregator(tableId)).createLifecycleNewTracker().untrackNew(base);
+        }
+        catch (Throwable e)
+        {
+            for (SSTableZeroCopyWriter writer : writers)
+                writer.abort(e);
+            throw e;
+        }
+        return new DsePartialSSTablesWriter(writers);
+    }
+
+    /**
+     * Validates the data of an uncompressed partial sstable of DSE 6 against the checksums of the sstable it is a slice
+     * of, from the chunk the slice starts in, as DSE does. Compressed data is validated by chunk when it is read.
+     */
+    private void validateDsePartialData(Descriptor descriptor, ZeroCopyMetadata slice) throws IOException
+    {
+        try (DataIntegrityMetadata.ChecksumValidator validator = new DataIntegrityMetadata.ChecksumValidator(descriptor.fileFor(Components.DATA),
+                                                                                                              descriptor.fileFor(Components.CRC));
+             RandomAccessReader data = RandomAccessReader.open(descriptor.fileFor(Components.DATA)))
+        {
+            validator.seek(slice.sliceStart);
+            byte[] chunk = new byte[validator.chunkSize];
+            for (long remaining = data.length(); remaining > 0; remaining -= validator.chunkSize)
+            {
+                int length = (int) Math.min(validator.chunkSize, remaining);
+                data.readFully(chunk, 0, length);
+                validator.validate(chunk, 0, length);
+            }
+        }
+        catch (IOException e)
+        {
+            session.countEntireSSTableDigestMismatch();
+            throw new IOException(format("[Stream #%s] Checksum mismatch for the partial sstable %s received from %s, aborting stream",
+                                         session.planId(), descriptor, session.peer), e);
         }
     }
 
@@ -259,8 +360,11 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
 
     protected SSTableZeroCopyWriter createWriter(ColumnFamilyStore cfs, long totalSize, Collection<Component> components) throws IOException
     {
-        File dataDir = getDataDir(cfs, totalSize);
+        return createWriter(cfs, getDataDir(cfs, totalSize), components);
+    }
 
+    private SSTableZeroCopyWriter createWriter(ColumnFamilyStore cfs, File dataDir, Collection<Component> components)
+    {
         StreamReceiver streamReceiver = session.getAggregator(tableId);
         assert streamReceiver instanceof CassandraStreamReceiver;
 
@@ -287,5 +391,117 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
                    .setTableMetadataRef(cfs.metadata)
                    .setIOOptions(ioOptions)
                    .createZeroCopyWriter(lifecycleNewTracker, cfs);
+    }
+
+    /**
+     * The partial sstables of one zero-copy stream of DSE 6.
+     */
+    private static class DsePartialSSTablesWriter implements SSTableMultiWriter
+    {
+        private final List<SSTableZeroCopyWriter> writers;
+
+        private DsePartialSSTablesWriter(List<SSTableZeroCopyWriter> writers)
+        {
+            this.writers = writers;
+        }
+
+        @Override
+        public void append(UnfilteredRowIterator partition)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Collection<SSTableReader> finish(boolean openResult, StorageHandler storageHandler)
+        {
+            List<SSTableReader> readers = new ArrayList<>(writers.size());
+            try
+            {
+                for (SSTableZeroCopyWriter writer : writers)
+                    readers.addAll(writer.finish(openResult, storageHandler));
+            }
+            catch (Throwable t)
+            {
+                readers.forEach(reader -> reader.selfRef().release());
+                throw t;
+            }
+            return readers;
+        }
+
+        @Override
+        public Collection<SSTableReader> finished()
+        {
+            List<SSTableReader> readers = new ArrayList<>(writers.size());
+            for (SSTableZeroCopyWriter writer : writers)
+                readers.addAll(writer.finished());
+            return readers;
+        }
+
+        @Override
+        public void openResult(StorageHandler storageHandler)
+        {
+            for (SSTableZeroCopyWriter writer : writers)
+                writer.openResult(storageHandler);
+        }
+
+        @Override
+        public String getFilename()
+        {
+            return writers.get(0).getFilename();
+        }
+
+        @Override
+        public long getBytesWritten()
+        {
+            return 0;
+        }
+
+        @Override
+        public long getOnDiskBytesWritten()
+        {
+            return 0;
+        }
+
+        @Override
+        public int getSegmentCount()
+        {
+            return writers.size();
+        }
+
+        @Override
+        public TableId getTableId()
+        {
+            return writers.get(0).getTableId();
+        }
+
+        @Override
+        public Throwable commit(Throwable accumulate)
+        {
+            for (SSTableZeroCopyWriter writer : writers)
+                accumulate = writer.commit(accumulate);
+            return accumulate;
+        }
+
+        @Override
+        public Throwable abort(Throwable accumulate)
+        {
+            for (SSTableZeroCopyWriter writer : writers)
+                accumulate = writer.abort(accumulate);
+            return accumulate;
+        }
+
+        @Override
+        public void prepareToCommit()
+        {
+            for (SSTableZeroCopyWriter writer : writers)
+                writer.prepareToCommit();
+        }
+
+        @Override
+        public void close()
+        {
+            for (SSTableZeroCopyWriter writer : writers)
+                writer.close();
+        }
     }
 }

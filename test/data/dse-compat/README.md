@@ -234,3 +234,15 @@ VIEW_BUILD` (it had rows in `system.view_builds_in_progress` and none in `system
 
 `dse-6.8.66-rows.txt`, `dse-6.9.26-rows.txt`: what `cqlsh` printed for `SELECT * FROM v.<view>` of the views the tests
 read, on the `dse-*` node after the last of these CQL files and before the drain.
+
+## `repair/<version>/`
+
+Merkle trees and the sstables they were built from, for `DseModeValidatorTest`: one node of the public
+`datastax/dse-server` image of 6.8.66 (127.0.0.1, Murmur3, `initial_token`
+-9000000000000000000), written with `repair/data.cql`. It has two flushes and leaves the last statements
+in the memtable for the validation to flush. Each table directory (`t`, `d`, `p`, `e`, `n`) holds the
+node's sstables of keyspace `g`. `trees/validation-<n>.hex` is the payload of a VALIDATION_COMPLETE message
+the node sent for one table, without the repair type byte: the `RepairJobDesc`, the success flag and the
+trees, in hex. The node sent it to a test peer that, at messaging version 12, prepared a full repair session
+and asked it to validate the whole ring, `(-9000000000000000000, -9000000000000000000]`, at `nowInSec`
+1796571787.

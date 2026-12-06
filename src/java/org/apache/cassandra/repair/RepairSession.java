@@ -57,6 +57,7 @@ import org.apache.cassandra.repair.consistent.LocalSessions;
 import org.apache.cassandra.repair.messages.SyncResponse;
 import org.apache.cassandra.repair.messages.ValidationResponse;
 import org.apache.cassandra.repair.state.SessionState;
+import org.apache.cassandra.repair.messages.RepairMessage;
 import org.apache.cassandra.repair.messages.RepairOption;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.streaming.PreviewKind;
@@ -237,7 +238,7 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
         MerkleTrees trees = message.payload.trees;
         ValidationTask task = validating.remove(Pair.create(desc, endpoint));
         // replies without a callback get dropped, so if in mixed mode this should be ignored
-        ctx.messaging().send(message.emptyResponse(), message.from());
+        RepairMessage.sendAck(ctx, message);
         if (task == null)
         {
             // The trees may be off-heap, and will therefore need to be released.
@@ -265,7 +266,7 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
         SyncNodePair nodes = message.payload.nodes;
         CompletableRemoteSyncTask task = syncingTasks.remove(Pair.create(desc, nodes));
         // replies without a callback get dropped, so if in mixed mode this should be ignored
-        ctx.messaging().send(message.emptyResponse(), message.from());
+        RepairMessage.sendAck(ctx, message);
         if (task == null)
             return;
 
