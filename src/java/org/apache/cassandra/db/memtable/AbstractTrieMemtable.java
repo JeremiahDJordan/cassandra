@@ -509,6 +509,8 @@ public abstract class AbstractTrieMemtable extends AbstractShardedMemtable
             acquireWriteLock();
             try
             {
+                // Merge columns before applying the update, because a reader may otherwise miss a column.
+                columns = columns.mergeTo(update.columns());
                 try
                 {
                     indexer.start();
@@ -541,7 +543,6 @@ public abstract class AbstractTrieMemtable extends AbstractShardedMemtable
                     updateLiveDataSize(updater.dataSize);
                     updateCurrentOperations(update.operationCount());
 
-                    columns = columns.mergeTo(update.columns());
                     stats = stats.mergeWith(update.stats());
                 }
             }

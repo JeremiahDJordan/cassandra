@@ -16,9 +16,14 @@
 
 package org.apache.cassandra.db.memtable;
 
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
+import com.google.common.collect.ImmutableList;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.Clustering;
@@ -43,22 +48,31 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
-/// A read that runs concurrently with a write to a [TrieMemtable] must see the columns of all the data it sees.
+/// A read that runs concurrently with a write to a trie memtable must see the columns of all the data it sees.
 /// Otherwise the read may e.g. miss the static row of a partition, or present rows with columns that are not in the
 /// partition's column header.
 ///
 /// To test this deterministically, the test reads the partition from inside the write: the index transaction's
 /// `commit` is called after the data has been applied to the memtable shard, but before the write completes.
+@RunWith(Parameterized.class)
 public class TrieMemtableColumnsVisibilityTest extends CQLTester
 {
+    @Parameterized.Parameter()
+    public String memtableClass;
+
+    @Parameterized.Parameters(name = "{0}")
+    public static List<Object> parameters()
+    {
+        return ImmutableList.of("trie", "trie_stage1", "trie_stage2", "trie_stage3");
+    }
+
     @Test
     public void testReadDuringWriteSeesNewColumns() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int, c int, v int, w int, st int static, PRIMARY KEY (k, c)) WITH memtable = 'trie'");
+        createTable("CREATE TABLE %s (k int, c int, v int, w int, st int static, PRIMARY KEY (k, c)) WITH memtable = '" + memtableClass + "'");
         disableCompaction();
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         Memtable memtable = cfs.getCurrentMemtable();
-        assertTrue(memtable instanceof TrieMemtable);
         TableMetadata metadata = cfs.metadata();
 
         // Give the memtable some columns, but not the ones of the update below.
@@ -72,6 +86,7 @@ public class TrieMemtableColumnsVisibilityTest extends CQLTester
 
         ColumnMetadata st = metadata.getColumn(ByteBufferUtil.bytes("st"));
         ColumnMetadata w = metadata.getColumn(ByteBufferUtil.bytes("w"));
+        AtomicBoolean readDone = new AtomicBoolean();
         AtomicReference<Throwable> readError = new AtomicReference<>();
         UpdateTransaction readOnCommit = new NoOpUpdateTransaction()
         {
@@ -92,6 +107,7 @@ public class TrieMemtableColumnsVisibilityTest extends CQLTester
                     Cell<?> staticCell = partition.staticRow().getCell(st);
                     assertNotNull("static row must have st, got " + partition.staticRow(), staticCell);
                     assertEquals(100, (int) Int32Type.instance.compose(staticCell.buffer()));
+                    readDone.set(true);
                 }
                 catch (Throwable t)
                 {
@@ -106,6 +122,7 @@ public class TrieMemtableColumnsVisibilityTest extends CQLTester
         }
         if (readError.get() != null)
             throw readError.get();
+        assertTrue("the read during the write must run", readDone.get());
 
         assertRows(execute("SELECT k, c, st, v, w FROM %s WHERE k = 1"), row(1, 1, 100, null, 10));
     }
