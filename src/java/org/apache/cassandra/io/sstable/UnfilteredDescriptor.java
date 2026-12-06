@@ -62,6 +62,7 @@ public class UnfilteredDescriptor extends ClusteringDescriptor
 
     void loadTombstone(RandomAccessReader dataReader,
                        SerializationHeader serializationHeader,
+                       DeserializationHelper deserializationHelper,
                        int flags) throws IOException
     {
         this.flags = flags;
@@ -83,14 +84,14 @@ public class UnfilteredDescriptor extends ClusteringDescriptor
             clusteringKind == INCL_END_EXCL_START_BOUNDARY_CLUSTERING_KIND)
         {
             // CLOSE
-            serializationHeader.readDeletionTime(dataReader, deletionTime);
+            serializationHeader.readDeletionTime(dataReader, deletionTime, deserializationHelper.version);
             // OPEN
-            serializationHeader.readDeletionTime(dataReader, deletionTime2);
+            serializationHeader.readDeletionTime(dataReader, deletionTime2, deserializationHelper.version);
         }
         else
         {
             // CLOSE|OPEN
-            serializationHeader.readDeletionTime(dataReader, deletionTime);
+            serializationHeader.readDeletionTime(dataReader, deletionTime, deserializationHelper.version);
         }
     }
 
@@ -146,7 +147,7 @@ public class UnfilteredDescriptor extends ClusteringDescriptor
 
         if (UnfilteredSerializer.hasDeletion(flags))
         {
-            serializationHeader.readDeletionTime(dataReader, deletionTime);
+            serializationHeader.readDeletionTime(dataReader, deletionTime, deserializationHelper.version);
         }
         else
         {

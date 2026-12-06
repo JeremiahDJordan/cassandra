@@ -139,7 +139,7 @@ public class UnfilteredDeserializer
         if (UnfilteredSerializer.kind(nextFlags) == Unfiltered.Kind.RANGE_TOMBSTONE_MARKER)
         {
             ClusteringBoundOrBoundary<byte[]> bound = clusteringDeserializer.deserializeNextBound();
-            return UnfilteredSerializer.serializer.deserializeMarkerBody(in, header, bound);
+            return UnfilteredSerializer.serializer.deserializeMarkerBody(in, header, bound, helper);
         }
         else
         {
