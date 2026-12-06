@@ -199,7 +199,7 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
 
             // finish obsoletes the old sstable
             transaction.obsoleteOriginals();
-            finished.addAll(writer.setRepairedAt(badPartitions > 0 ? ActiveRepairService.UNREPAIRED_SSTABLE : sstable.getSSTableMetadata().repairedAt).finish());
+            finished.addAll(writer.setRepairedAt(badPartitions > 0 || negativeLocalDeletionInfoMetrics.droppedRows > 0 ? ActiveRepairService.UNREPAIRED_SSTABLE : sstable.getSSTableMetadata().repairedAt).finish());
         }
         catch (IOException ex)
         {
@@ -241,7 +241,8 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
     {
         if (!finished.isEmpty())
         {
-            outputHandler.output("Scrub of %s complete: %d partitions in new sstable and %d empty (tombstoned) partitions dropped", sstable, goodPartitions, emptyPartitions);
+            outputHandler.output("Scrub of %s complete: %d partitions in new sstable and %d empty (%s) partitions dropped", sstable, goodPartitions, emptyPartitions,
+                                 negativeLocalDeletionInfoMetrics.droppedRows > 0 ? "tombstoned, or only holding rows with overflowed local expiration time" : "tombstoned");
             if (negativeLocalDeletionInfoMetrics.fixedRows > 0)
                 outputHandler.output("Fixed %d rows with overflowed local deletion time.", negativeLocalDeletionInfoMetrics.fixedRows);
             if (overwrittenTTLInfoMetrics.getNoTTLOverwrittenRows() > 0)
@@ -265,8 +266,8 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
 
     private SSTableReader writeOutOfOrderPartitions(StatsMetadata metadata)
     {
-        // out of order partitions/rows, but no bad partition found - we can keep our repairedAt time
-        long repairedAt = badPartitions > 0 ? ActiveRepairService.UNREPAIRED_SSTABLE : sstable.getSSTableMetadata().repairedAt;
+        // out of order partitions/rows, but no bad partition nor dropped row found - we can keep our repairedAt time
+        long repairedAt = badPartitions > 0 || negativeLocalDeletionInfoMetrics.droppedRows > 0 ? ActiveRepairService.UNREPAIRED_SSTABLE : sstable.getSSTableMetadata().repairedAt;
         SSTableReader newInOrderSstable;
         try (SSTableWriter inOrderWriter = CompactionManager.createWriter(realm, destination, expectedBloomFilterSize, repairedAt, metadata.pendingRepair, metadata.isTransient, sstable, transaction))
         {
@@ -392,7 +393,12 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
     {
         // TODO bitch if the row is too large?  if it is there's not much we can do ...
         outputHandler.warn("Out of order partition detected (%s found after %s)", keyString(key), keyString(prevKey));
-        outOfOrder.add(ImmutableBTreePartition.create(iterator));
+        Partition partition = ImmutableBTreePartition.create(iterator);
+        // a partition whose rows were all dropped
+        if (partition.isEmpty())
+            emptyPartitions++;
+        else
+            outOfOrder.add(partition);
     }
 
     protected static void throwIfFatal(Throwable th)
