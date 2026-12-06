@@ -19,6 +19,8 @@
  */
 package org.apache.cassandra.utils.memory;
 
+import java.lang.management.BufferPoolMXBean;
+import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.*;
@@ -36,6 +38,9 @@ import static org.junit.Assert.*;
 public class BufferPoolTest
 {
     private BufferPool bufferPool;
+
+    /** Keeps a chunk, and so its macro chunk's allocation, reachable while a test measures direct memory. */
+    private static volatile BufferPool.Chunk retainedChunk;
 
     @Before
     public void setUp()
@@ -108,6 +113,26 @@ public class BufferPoolTest
         assertTrue((address % MemoryUtil.pageSize()) == 0);
 
         bufferPool.put(buffer);
+    }
+
+    @Test
+    public void testUnsafeResetFreesMacroChunks()
+    {
+        BufferPoolMXBean directBuffers = ManagementFactory.getPlatformMXBeans(BufferPoolMXBean.class)
+                                                          .stream()
+                                                          .filter(pool -> pool.getName().equals("direct"))
+                                                          .findFirst()
+                                                          .get();
+        ByteBuffer buffer = bufferPool.get(RandomAccessReader.DEFAULT_BUFFER_SIZE, BufferType.OFF_HEAP);
+        retainedChunk = bufferPool.unsafeCurrentChunk();
+        assertNotNull(retainedChunk);
+        bufferPool.put(buffer);
+        long allocated = directBuffers.getMemoryUsed();
+        bufferPool.unsafeReset();
+        long freed = allocated - directBuffers.getMemoryUsed();
+        retainedChunk = null;
+        // Unrelated buffers freed by the garbage collector meanwhile can only add to the difference.
+        assertTrue("freed " + freed, freed >= BufferPool.GlobalPool.MACRO_CHUNK_SIZE);
     }
 
     @Test
