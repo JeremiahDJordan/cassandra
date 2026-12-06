@@ -380,7 +380,7 @@ public abstract class SSTableReader extends SSTable implements SelfRefCounted<SS
                 else
                     cardinality = cardinality.merge(metadata.cardinalityEstimator);
             }
-            catch (IOException e)
+            catch (IOException | RuntimeException e)
             {
                 logger.warn("Reading cardinality from Statistics.db failed.", e);
                 failed = true;
