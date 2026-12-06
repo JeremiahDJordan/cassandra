@@ -28,6 +28,7 @@ import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
@@ -90,6 +91,30 @@ public class UpgradeSourceRecordTest
         for (StorageCompatibilityMode target : new StorageCompatibilityMode[]{ StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE })
             assertThatThrownBy(() -> UpgradeSourceRecord.record(target)).isInstanceOf(IllegalArgumentException.class);
         assertNull(UpgradeSourceRecord.read());
+    }
+
+    @Test
+    public void testExpirationLimitInUpgrading()
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
+        try
+        {
+            assertEquals(CellData.MAX_DELETION_TIME_2038_LEGACY_CAP, CellData.getVersionedMaxDeletiontionTime());
+            for (StorageCompatibilityMode source : new StorageCompatibilityMode[]{ StorageCompatibilityMode.CASSANDRA_4, StorageCompatibilityMode.HCD_1,
+                                                                                   StorageCompatibilityMode.CASSANDRA_5, StorageCompatibilityMode.HCD_2 })
+            {
+                UpgradeSourceRecord.record(source);
+                UpgradeSourceRecord.resetForTesting();
+                assertEquals(source.toString(),
+                             source.isBefore(5) ? CellData.MAX_DELETION_TIME_2038_LEGACY_CAP : CellData.MAX_DELETION_TIME,
+                             CellData.getVersionedMaxDeletiontionTime());
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 
     @Test

@@ -195,7 +195,7 @@ public abstract class MixedModeTTLOverflowUpgradeTestBase extends UpgradeTestBas
             return ((List<? extends Number>) r).get(0).intValue();
     }
 
-    private static void query(UpgradeableCluster cluster, int step, boolean node1TriggersAt2038, boolean node2TriggersAt2038)
+    static void query(UpgradeableCluster cluster, int step, boolean node1TriggersAt2038, boolean node2TriggersAt2038)
     {
         BiConsumer<String, Integer> verifyQuery = (q, expectedTTL) -> {
             int ttlLocal1 = getTTL(cluster.coordinator(1).execute(q, LOCAL_ONE));
