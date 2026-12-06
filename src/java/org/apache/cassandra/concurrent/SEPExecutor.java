@@ -209,12 +209,15 @@ public class SEPExecutor implements LocalAwareExecutorPlus, SEPExecutorMBean
         }
         else
         {
+            ImmediateTaskHolder taskHolder = getImmediateTaskHolder();
+            Runnable previousTask = taskHolder.setImmediateTask(task);
             try
             {
                 task.run();
             }
             finally
             {
+                taskHolder.setImmediateTask(previousTask);
                 onCompletion();
                 returnWorkPermit();
                 // we have to maintain our invariant of always scheduling after any work is performed
@@ -223,6 +226,16 @@ public class SEPExecutor implements LocalAwareExecutorPlus, SEPExecutorMBean
                 maybeSchedule();
             }
         }
+    }
+
+    private static ImmediateTaskHolder getImmediateTaskHolder()
+    {
+        Thread currentThread = Thread.currentThread();
+        if (currentThread instanceof SEPWorker.WorkerThread)
+        {
+            return ((SEPWorker.WorkerThread) currentThread).immediateTaskHolder();
+        }
+        return ImmediateTaskHolder.NO_OP;
     }
 
     @Override
