@@ -85,6 +85,7 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.INT_DELETION_TIME_ROW;
@@ -371,7 +372,7 @@ public class SerializationHeaderTest
 
             try (DataInputBuffer in = new DataInputBuffer(out.getData(), 0, out.getLength()))
             {
-                DeletionTime result = header.readDeletionTime(in);
+                DeletionTime result = header.readDeletionTime(in, MessagingService.current_version);
                 assertThat(result.isLive()).isTrue();
                 assertThat(result).isEqualTo(DeletionTime.LIVE);
             }
@@ -411,7 +412,7 @@ public class SerializationHeaderTest
 
             try (DataInputBuffer in = new DataInputBuffer(out.getData(), 0, out.getLength()))
             {
-                DeletionTime result = header.readDeletionTime(in);
+                DeletionTime result = header.readDeletionTime(in, MessagingService.current_version);
                 assertThat(result.isLive()).isTrue();
             }
         }
@@ -465,7 +466,7 @@ public class SerializationHeaderTest
                     // and this software reads it back as LIVE
                     try (DataInputBuffer in = new DataInputBuffer(live))
                     {
-                        assertThat(header.readDeletionTime(in)).isEqualTo(DeletionTime.LIVE);
+                        assertThat(header.readDeletionTime(in, version.value)).isEqualTo(DeletionTime.LIVE);
                     }
                     assertThat(live).isNotEqualTo(written(header, DeletionTime.LIVE));
                 }
@@ -499,7 +500,7 @@ public class SerializationHeaderTest
                         }
                         try (DataInputBuffer in = new DataInputBuffer(live))
                         {
-                            assertThat(forMessaging.readDeletionTime(in)).isEqualTo(DeletionTime.LIVE);
+                            assertThat(forMessaging.readDeletionTime(in, version.value)).isEqualTo(DeletionTime.LIVE);
                         }
                     }
                     else
@@ -640,7 +641,7 @@ public class SerializationHeaderTest
             }
             try (DataInputBuffer in = new DataInputBuffer(out.getData(), 0, out.getLength()))
             {
-                assertThat(forMe.readDeletionTime(in)).isEqualTo(DeletionTime.LIVE);
+                assertThat(forMe.readDeletionTime(in, me.correspondingMessagingVersion())).isEqualTo(DeletionTime.LIVE);
             }
         }
         // a deletion that is not LIVE, in every header, and LIVE in the other headers: the default encoding
@@ -690,7 +691,8 @@ public class SerializationHeaderTest
                 }
                 try (DataInputBuffer in = new DataInputBuffer(out.getData(), 0, out.getLength()))
                 {
-                    assertThat(header.readDeletionTime(in)).as("%s", minimum).isEqualTo(DeletionTime.LIVE);
+                    assertThat(header.readDeletionTime(in, me.correspondingMessagingVersion())).as("%s", minimum)
+                                                                                    .isEqualTo(DeletionTime.LIVE);
                 }
             }
         }
@@ -985,6 +987,56 @@ public class SerializationHeaderTest
             {
                 return SerializationHeader.serializer.deserializeForMessaging(in, metadata, null, false, version)
                                                      .columns().regulars;
+            }
+        }
+    }
+    @Test
+    public void testDeletionTimeOfDataStax40Message() throws IOException
+    {
+        // the header minimum of a partition holding an overflowed expiration time is negative, and the deltas from it wrap
+        long minimum = -1867678643L;
+        long valid = Integer.MAX_VALUE - 1;
+        EncodingStats stats = new EncodingStats(LivenessInfo.NO_TIMESTAMP, minimum, 0);
+        TableMetadata metadata = TableMetadata.builder(KEYSPACE, "testDeletionTimeOfDataStax40Message")
+                                              .addPartitionKeyColumn("k", Int32Type.instance)
+                                              .addRegularColumn("v", Int32Type.instance)
+                                              .build();
+        SerializationHeader header = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(), stats);
+
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            out.writeUnsignedVInt32(0);
+            out.writeUnsignedVInt32((int) (valid - minimum));
+
+            try (DataInputBuffer in = new DataInputBuffer(out.getData(), 0, out.getLength()))
+            {
+                assertThat(header.readLocalDeletionTime(in, MessagingService.VERSION_DS_12)).isEqualTo(minimum);
+                assertThat(header.readLocalDeletionTime(in, MessagingService.VERSION_DS_12)).isEqualTo(valid);
+            }
+        }
+    }
+
+    @Test
+    public void testDeletionTimeAfter2038() throws IOException
+    {
+        long localDeletionTime = 2200000000L;
+        EncodingStats stats = new EncodingStats(FBUtilities.timestampMicros(), localDeletionTime, 0);
+        TableMetadata metadata = TableMetadata.builder(KEYSPACE, "testDeletionTimeAfter2038")
+                                              .addPartitionKeyColumn("k", Int32Type.instance)
+                                              .addRegularColumn("v", Int32Type.instance)
+                                              .build();
+        SerializationHeader header = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(), stats);
+        DeletionTime deletionTime = DeletionTime.build(FBUtilities.timestampMicros(), localDeletionTime);
+
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            EncodingStats.serializer.serialize(stats, out);
+            header.writeDeletionTime(deletionTime, out);
+
+            try (DataInputBuffer in = new DataInputBuffer(out.getData(), 0, out.getLength()))
+            {
+                SerializationHeader readHeader = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(), EncodingStats.serializer.deserialize(in));
+                assertThat(readHeader.readDeletionTime(in, MessagingService.VERSION_50)).isEqualTo(deletionTime);
             }
         }
     }
