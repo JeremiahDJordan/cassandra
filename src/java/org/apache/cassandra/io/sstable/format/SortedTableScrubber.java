@@ -39,13 +39,18 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.compaction.AbstractCompactionTask;
 import org.apache.cassandra.db.compaction.AbstractTableOperation;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.CompactionRealm;
+import org.apache.cassandra.db.compaction.CompactionTask;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.TableOperation;
+import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
+import org.apache.cassandra.db.compaction.writers.DefaultCompactionWriter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.partitions.Partition;
@@ -68,7 +73,6 @@ import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.SSTableIdentityIterator;
-import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.File;
@@ -201,12 +205,10 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         // (writeOutOfOrderPartitions). Early opening moves the start of the source sstable (moveStarts) past the
         // last key K written so far; a partition with a key before K that goes to that separate sstable, whether or
         // not scrub has reached it yet, is then readable from neither until the operation completes.
-        try (SSTableRewriter writer = SSTableRewriter.constructWithoutEarlyOpening(transaction, false, sstable.maxDataAge);
+        try (CompactionAwareWriter writer = createWriter().forScrub(sstable.header);
              Refs<SSTableReader> refs = Refs.ref(Collections.singleton(sstable)))
         {
             StatsMetadata metadata = sstable.getSSTableMetadata();
-            writer.switchWriter(CompactionManager.createWriter(realm, destination, expectedBloomFilterSize, metadata.repairedAt, metadata.pendingRepair, metadata.isTransient, sstable, transaction));
-
             scrubInternal(writer);
 
             if (!outOfOrder.isEmpty())
@@ -232,7 +234,25 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         return finished; // already released
     }
 
-    protected abstract void scrubInternal(SSTableRewriter writer) throws IOException;
+    /**
+     * The writer of the strategy's task for the transaction, as upgradesstables uses, so that the output is placed and
+     * split as the strategy places and splits it. Offline, the output stays in the input's directory.
+     */
+    private CompactionAwareWriter createWriter()
+    {
+        boolean isOffline = options.overrideTxnIsOffline ? false : transaction.isOffline();
+        if (!isOffline && realm instanceof ColumnFamilyStore)
+        {
+            AbstractCompactionTask task = ((ColumnFamilyStore) realm).getCompactionStrategy().createCompactionTask(transaction, CompactionManager.NO_GC, Long.MAX_VALUE);
+            // the task doesn't run
+            CompactionManager.instance.active.removeTaskFromScheduled(task);
+            if (task instanceof CompactionTask)
+                return ((CompactionTask) task).getCompactionAwareWriter(realm, realm.getDirectories(), transaction.originals());
+        }
+        return new DefaultCompactionWriter(realm, realm.getDirectories(), transaction, transaction.originals(), false, sstable.getSSTableLevel());
+    }
+
+    protected abstract void scrubInternal(CompactionAwareWriter writer) throws IOException;
 
     private void outputSummary(List<SSTableReader> finished)
     {
@@ -315,7 +335,7 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         }
     }
 
-    protected boolean tryAppend(DecoratedKey prevKey, DecoratedKey key, SSTableRewriter writer)
+    protected boolean tryAppend(DecoratedKey prevKey, DecoratedKey key, CompactionAwareWriter writer)
     {
         // OrderCheckerIterator will check, at iteration time, that the rows are in the proper order. If it detects
         // that one row is out of order, it will stop returning them. The remaining rows will be sorted and added
@@ -329,6 +349,15 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
                 saveOutOfOrderPartition(prevKey, key, iterator);
                 negativeLocalDeletionInfoMetrics.droppedRows += rowMergingIterator.droppedRows();
                 return false;
+            }
+
+            try
+            {
+                writer.maybeSwitchWriter(key);
+            }
+            catch (RuntimeException | AssertionError | IOError e)
+            {
+                throw new OutputException(e);
             }
 
             if (writer.tryAppend(iterator) == null)
@@ -387,6 +416,20 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
     {
         if (th instanceof Error && !(th instanceof AssertionError || th instanceof IOError))
             throw (Error) th;
+        // fails the scrub rather than skipping a partition that isn't corrupt
+        if (th instanceof OutputException)
+            throw (OutputException) th;
+    }
+
+    /**
+     * A failure to start an output sstable, which fails the scrub.
+     */
+    private static class OutputException extends RuntimeException
+    {
+        OutputException(Throwable cause)
+        {
+            super(cause);
+        }
     }
 
     protected void throwIfCannotContinue(DecoratedKey key, Throwable th)
