@@ -419,7 +419,7 @@ public class IndexStatusManagerTest
         Index.QueryPlan qp = mockedQueryPlan(indexes);
         ConsistencyLevel cl = mockedConsistencyLevel(testcase.numRequired);
 
-        EndpointsForRange actual = IndexStatusManager.instance.filterForQuery(endpoints, ks, qp, cl);
+        EndpointsForRange actual = IndexStatusManager.instance.prioritizeForQuery(IndexStatusManager.instance.filterForQuery(endpoints, ks, qp, cl), ks, qp);
 
         assertArrayEquals(
                 testcase.expected.stream().toArray(),
