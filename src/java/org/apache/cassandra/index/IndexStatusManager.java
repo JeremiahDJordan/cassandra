@@ -84,14 +84,10 @@ public class IndexStatusManager
      */
     public <E extends Endpoints<E>> E filterForQuery(E liveEndpoints, Keyspace keyspace, Index.QueryPlan indexQueryPlan, ConsistencyLevel level)
     {
-        // UNKNOWN states are transient/rare; only a few replicas should have this state at any time. See CASSANDRA-19400
-        Set<Replica> queryableNonSucceeded = new HashSet<>(4);
-
         Map<InetAddressAndPort, Index.Status> indexStatusMap = new HashMap<>();
 
         E queryableEndpoints = liveEndpoints.filter(replica -> {
 
-            boolean allBuilt = true;
             for (Index index : indexQueryPlan.getIndexes())
             {
                 Index.Status status = getIndexStatus(replica.endpoint(), keyspace.getName(), index.getIndexMetadata().name);
@@ -100,20 +96,10 @@ public class IndexStatusManager
                     indexStatusMap.put(replica.endpoint(), status);
                     return false;
                 }
-
-                if (status != Index.Status.BUILD_SUCCEEDED)
-                    allBuilt = false;
             }
-
-            if (!allBuilt)
-                queryableNonSucceeded.add(replica);
 
             return true;
         });
-
-        // deprioritize replicas with queryable but non-succeeded indexes
-        if (!queryableNonSucceeded.isEmpty() && queryableNonSucceeded.size() != queryableEndpoints.size())
-            queryableEndpoints = queryableEndpoints.sorted(Comparator.comparingInt(e -> queryableNonSucceeded.contains(e) ? 1 : -1));
 
         int initial = liveEndpoints.size();
         int filtered = queryableEndpoints.size();
@@ -139,6 +125,38 @@ public class IndexStatusManager
                 throw new ReadFailureException(level, filtered, required, false, failureReasons);
             }
         }
+
+        return queryableEndpoints;
+    }
+
+    /**
+     * Move endpoints whose indexes for the specified {@link Index.QueryPlan} are not all built behind the others,
+     * keeping the order within each group.
+     *
+     * @param queryableEndpoints endpoints whose indexes are queryable, as returned by {@link #filterForQuery}
+     * @param keyspace to be queried
+     * @param indexQueryPlan index query plan used in the read command
+     */
+    public <E extends Endpoints<E>> E prioritizeForQuery(E queryableEndpoints, Keyspace keyspace, Index.QueryPlan indexQueryPlan)
+    {
+        // UNKNOWN states are transient/rare; only a few replicas should have this state at any time. See CASSANDRA-19400
+        Set<Replica> queryableNonSucceeded = new HashSet<>(4);
+
+        for (Replica replica : queryableEndpoints)
+        {
+            for (Index index : indexQueryPlan.getIndexes())
+            {
+                if (getIndexStatus(replica.endpoint(), keyspace.getName(), index.getIndexMetadata().name) != Index.Status.BUILD_SUCCEEDED)
+                {
+                    queryableNonSucceeded.add(replica);
+                    break;
+                }
+            }
+        }
+
+        // deprioritize replicas with queryable but non-succeeded indexes
+        if (!queryableNonSucceeded.isEmpty() && queryableNonSucceeded.size() != queryableEndpoints.size())
+            return queryableEndpoints.sorted(Comparator.comparingInt(e -> queryableNonSucceeded.contains(e) ? 1 : -1));
 
         return queryableEndpoints;
     }
