@@ -157,6 +157,17 @@ public class CompactionsBytemanTest extends CQLTester
         testScrubFailsWhenOutputFails("Not enough space");
     }
 
+    @Test
+    @BMRules(rules = { @BMRule(name = "Scrub output can't be written",
+    targetClass = "SortedTableWriter",
+    targetMethod = "addRow",
+    condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\")",
+    action = "throw new java.io.IOException(\"No space left on device\");") } )
+    public void testScrubFailsWhenOutputWriteFails() throws Throwable
+    {
+        testScrubFailsWhenOutputFails("No space left on device");
+    }
+
     private void testScrubFailsWhenOutputFails(String message) throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
