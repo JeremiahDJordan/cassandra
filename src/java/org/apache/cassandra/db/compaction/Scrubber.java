@@ -36,11 +36,14 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
 
 import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
+import org.apache.cassandra.db.compaction.writers.DefaultCompactionWriter;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
@@ -58,7 +61,6 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.SSTableIdentityIterator;
-import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.format.ScrubPartitionIterator;
@@ -251,13 +253,12 @@ public class Scrubber implements Closeable
         outputHandler.output(String.format("Scrubbing %s (%s)", sstable, FBUtilities.prettyPrintMemory(dataFile.length())));
         // Do not use early opening with scrub as it is unsafe (scrub may move rows to a different table that is not
         // written until the whole operation completes).
-        try (SSTableRewriter writer = SSTableRewriter.constructWithoutEarlyOpening(transaction, false, sstable.maxDataAge);
+        try (CompactionAwareWriter writer = createWriter().forScrub(sstable.header);
              Refs<SSTableReader> refs = Refs.ref(Collections.singleton(sstable)))
         {
             assert !indexAvailable() || indexIterator.dataPosition() == sstable.getDataFileSliceDescriptor().dataStart : indexIterator.dataPosition();
 
             StatsMetadata metadata = sstable.getSSTableMetadata();
-            writer.switchWriter(CompactionManager.createWriter(realm, destination, expectedBloomFilterSize, metadata.repairedAt, metadata.pendingRepair, metadata.isTransient, sstable, transaction));
 
             DecoratedKey prevKey = null;
 
@@ -451,8 +452,25 @@ public class Scrubber implements Closeable
         return finished; // already released
     }
 
+    /**
+     * The writer of the strategy's task for the transaction, as upgradesstables uses, so that the output is placed and
+     * split as the strategy places and splits it. Offline, the output stays in the input's directory.
+     */
+    private CompactionAwareWriter createWriter()
+    {
+        if (!isOffline && realm instanceof ColumnFamilyStore)
+        {
+            AbstractCompactionTask task = ((ColumnFamilyStore) realm).getCompactionStrategy().createCompactionTask(transaction, CompactionManager.NO_GC, Long.MAX_VALUE);
+            // the task doesn't run
+            CompactionManager.instance.active.removeTaskFromScheduled(task);
+            if (task instanceof CompactionTask)
+                return ((CompactionTask) task).getCompactionAwareWriter(realm, realm.getDirectories(), transaction.originals());
+        }
+        return new DefaultCompactionWriter(realm, realm.getDirectories(), transaction, transaction.originals(), false, sstable.getSSTableLevel());
+    }
+
     @SuppressWarnings("resource")
-    private boolean tryAppend(DecoratedKey prevKey, DecoratedKey key, SSTableRewriter writer)
+    private boolean tryAppend(DecoratedKey prevKey, DecoratedKey key, CompactionAwareWriter writer)
     {
         // OrderCheckerIterator will check, at iteration time, that the rows are in the proper order. If it detects
         // that one row is out of order, it will stop returning them. The remaining rows will be sorted and added
@@ -466,6 +484,15 @@ public class Scrubber implements Closeable
             {
                 saveOutOfOrderPartition(prevKey, key, iterator);
                 return false;
+            }
+
+            try
+            {
+                writer.maybeSwitchWriter(key);
+            }
+            catch (RuntimeException | AssertionError | IOError e)
+            {
+                throw new OutputException(e);
             }
 
             if (!writer.tryAppend(iterator))
@@ -557,6 +584,20 @@ public class Scrubber implements Closeable
     {
         if (th instanceof Error && !(th instanceof AssertionError || th instanceof IOError))
             throw (Error) th;
+        // fails the scrub rather than skipping a partition that isn't corrupt
+        if (th instanceof OutputException)
+            throw (OutputException) th;
+    }
+
+    /**
+     * A failure to start an output sstable, which fails the scrub.
+     */
+    private static class OutputException extends RuntimeException
+    {
+        OutputException(Throwable cause)
+        {
+            super(cause);
+        }
     }
 
     private void throwIfCannotContinue(DecoratedKey key, Throwable th)

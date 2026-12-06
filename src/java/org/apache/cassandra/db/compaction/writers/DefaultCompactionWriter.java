@@ -25,13 +25,11 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Directories;
-import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.compaction.CompactionRealm;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
-import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 
 /**
  * The default compaction writer - creates one output file in L0
@@ -75,8 +73,8 @@ public class DefaultCompactionWriter extends CompactionAwareWriter
                                     pendingRepair,
                                     isTransient,
                                     realm.metadataRef(),
-                                    new MetadataCollector(txn.originals(), realm.metadata().comparator, sstableLevel),
-                                    SerializationHeader.make(realm.metadata(), nonExpiredSSTables),
+                                    metadataCollector(txn.originals()).sstableLevel(sstableLevel),
+                                    serializationHeader(),
                                     realm.getIndexManager().listIndexGroups(),
                                     txn);
     }

@@ -23,7 +23,6 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Directories;
-import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.compaction.CompactionRealm;
 import org.apache.cassandra.db.compaction.ShardTracker;
 import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
@@ -31,7 +30,6 @@ import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
-import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.utils.FBUtilities;
 
 /**
@@ -95,8 +93,8 @@ public class ShardedCompactionWriter extends CompactionAwareWriter
                                     pendingRepair,
                                     isTransient,
                                     realm.metadataRef(),
-                                    new MetadataCollector(txn.originals(), realm.metadata().comparator, 0),
-                                    SerializationHeader.make(realm.metadata(), nonExpiredSSTables),
+                                    metadataCollector(txn.originals()).sstableLevel(0),
+                                    serializationHeader(),
                                     realm.getIndexManager().listIndexGroups(),
                                     txn);
     }
