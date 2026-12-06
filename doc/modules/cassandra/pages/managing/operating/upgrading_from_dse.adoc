@@ -55,7 +55,8 @@ node with a replica of its lease upgrades.
 wait until no node's hints directory holds a hints file older than that restart, other than a `-Statistics.hints`
 file, so that no sstable, commit log segment or hints file it encrypted is left. After altering a table off an
 encrypting compressor, run `nodetool upgradesstables -a <keyspace> <table>` on each DSE node: its sstables stay
-encrypted until rewritten, and this release can't read them.
+encrypted until rewritten, and this release can't read them. A node in a DSE mode doesn't start while such an sstable is
+left, and names it.
 * Legacy materialized views (`system_schema.views.version` 0 or null) with more than one regular base column in their
 primary key, and materialized views of either format that filter with LIKE or OR, which this release doesn't maintain:
 DSE evaluates OR in a view's filter as AND, this release as OR. Create them again once every node runs in `NONE` with
@@ -63,6 +64,7 @@ one schema version, without LIKE, which this release doesn't take in a view; a v
 rows that match either side. A node in a DSE mode, or in `UPGRADING` after one, doesn't start while one exists. Let the
 builds of the other views finish: such a node doesn't start while one of its views isn't built (`nodetool
 viewbuildstatus` shows every view built on every node). The other views keep working (<<materialized-views>>).
+* Keyspaces on OldNetworkTopologyStrategy: ALTER them to NetworkTopologyStrategy.
 * Compaction strategies this release doesn't have: ALTER TieredCompactionStrategy and NoopCompactionStrategy tables to
 another strategy. Also remove the options `adaptive_starting_w`, `adaptive_min_w`, `adaptive_max_w` and `adaptive_gain`
 of UnifiedCompactionStrategy, which it doesn't have. It ignores `split_during_flush` of TimeWindowCompactionStrategy in
@@ -418,8 +420,9 @@ the mode's
 A node in a DSE mode, or in `UPGRADING` after one, doesn't start with a network or CIDR authorizer, a mutual TLS
 authenticator or `-Dcassandra.index.unknown_custom_class.ignore=true`.
 
-A node in a DSE mode doesn't start while a table has a compaction or compression this release doesn't have, and names
-the first.
+A node in a DSE mode doesn't start while a keyspace, table or view has a replication strategy, compaction or compression
+this release doesn't have, such as OldNetworkTopologyStrategy, NoopCompactionStrategy or DSE's encryption, and names the
+first.
 
 === storage_compatibility_mode values
 

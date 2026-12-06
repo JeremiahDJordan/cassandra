@@ -18,6 +18,7 @@
 package org.apache.cassandra.service;
 
 import java.io.BufferedReader;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.RuntimeMXBean;
@@ -43,6 +44,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
@@ -67,8 +69,11 @@ import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.io.compress.Encryptor;
+import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.UUIDBasedSSTableId;
+import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
@@ -76,6 +81,7 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.SimpleSnitch;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -83,6 +89,7 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JavaUtils;
+import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.INativeLibrary;
 import org.apache.cassandra.utils.SigarLibrary;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -549,6 +556,11 @@ public class StartupChecks
         }
     };
 
+    private static final Set<String> DSE_ENCRYPTING_COMPRESSORS = ImmutableSet.of(Encryptor.class.getName(),
+                                                                                  "org.apache.cassandra.io.compress.EncryptingLZ4Compressor",
+                                                                                  "org.apache.cassandra.io.compress.EncryptingSnappyCompressor",
+                                                                                  "org.apache.cassandra.io.compress.EncryptingDeflateCompressor");
+
     public static final StartupCheck checkSSTablesFormat = new StartupCheck()
     {
         @Override
@@ -561,6 +573,8 @@ public class StartupChecks
             final Set<Descriptor> newerThanCompatibilityMode = new HashSet<>();
             final Set<String> nonSSTablePaths = new HashSet<>();
             final List<String> withIllegalGenId = new ArrayList<>();
+            final Set<String> encryptedByDse = new HashSet<>();
+            final boolean dseMode = DatabaseDescriptor.getStorageCompatibilityMode().isDse();
             nonSSTablePaths.add(FileUtils.getCanonicalPath(DatabaseDescriptor.getCommitLogLocation()));
             nonSSTablePaths.add(FileUtils.getCanonicalPath(DatabaseDescriptor.getSavedCachesLocation()));
             nonSSTablePaths.add(FileUtils.getCanonicalPath(DatabaseDescriptor.getHintsDirectory()));
@@ -575,11 +589,15 @@ public class StartupChecks
 
                     try
                     {
-                        Descriptor desc = Descriptor.fromFileWithComponent(file, false).left;
+                        Pair<Descriptor, Component> parsed = Descriptor.fromFileWithComponent(file, false);
+                        Descriptor desc = parsed.left;
                         if (!desc.isCompatible())
                             invalid.add(file.toString());
                         else if (desc.version.isNewerThanStorageCompatibilityMode())
                             newerThanCompatibilityMode.add(desc);
+
+                        if (dseMode && parsed.right.equals(Components.COMPRESSION_INFO) && isEncryptedByDse(path))
+                            encryptedByDse.add(desc.baseFile().toString());
 
                         if (!DatabaseDescriptor.isUUIDSSTableIdentifiersEnabled() && desc.id instanceof UUIDBasedSSTableId)
                             withIllegalGenId.add(file.toString());
@@ -659,6 +677,14 @@ public class StartupChecks
                                                          "upgradesstables",
                                                          Joiner.on(",").join(invalid)));
 
+            if (!encryptedByDse.isEmpty())
+                throw new StartupException(StartupException.ERR_WRONG_DISK_STATE,
+                                           String.format("storage_compatibility_mode %s doesn't start on sstables that DSE's transparent data " +
+                                                         "encryption encrypted, which this release can't read: %s. Rewrite them on DSE with " +
+                                                         "nodetool upgradesstables -a once their tables are off the encrypting compressor, as " +
+                                                         "the Upgrading from DSE page describes",
+                                                         DatabaseDescriptor.getStorageCompatibilityMode(), Joiner.on(",").join(encryptedByDse)));
+
             if (!refusedByCompatibilityMode.isEmpty())
                 throw new StartupException(StartupException.ERR_WRONG_DISK_STATE,
                                            String.format("Detected sstables %s of versions newer than storage_compatibility_mode %s " +
@@ -704,6 +730,23 @@ public class StartupChecks
                                            "back during repair");
         }
     };
+
+    /**
+     * Whether the compression info at {@code path} names one of the compressors of DSE's transparent data encryption,
+     * whose Encryptor has the name of this release's but can't be read by it.
+     */
+    private static boolean isEncryptedByDse(Path path)
+    {
+        try (DataInputStream in = new DataInputStream(Files.newInputStream(path)))
+        {
+            return DSE_ENCRYPTING_COMPRESSORS.contains(CompressionParams.expandCompressorName(in.readUTF()));
+        }
+        catch (IOException e)
+        {
+            // opening the sstable reports it
+            return false;
+        }
+    }
 
     public static final StartupCheck checkSystemKeyspaceState = new StartupCheck()
     {

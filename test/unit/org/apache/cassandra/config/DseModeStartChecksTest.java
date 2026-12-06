@@ -52,8 +52,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A node on the DSE upgrade path doesn't start with a materialized view, a network or CIDR authorizer, a mutual TLS
- * authenticator, or ignoring index classes it doesn't have, and a node in a DSE mode doesn't load tables whose
- * compaction or compression this release doesn't have.
+ * authenticator, or ignoring index classes it doesn't have, and a node in a DSE mode doesn't load keyspaces or tables
+ * whose replication, compaction or compression this release doesn't have.
  */
 public class DseModeStartChecksTest extends CQLTester
 {
@@ -149,10 +149,54 @@ public class DseModeStartChecksTest extends CQLTester
                           "max_window_size_seconds 0 can't be a TimeWindowCompactionStrategy window");
         assertLoadRefused(table, null, ImmutableMap.of("class", "org.apache.cassandra.io.compress.EncryptingLZ4Compressor", "chunk_length_in_kb", "64"),
                           "Could not create Compression for type org.apache.cassandra.io.compress.EncryptingLZ4Compressor");
+        assertLoadRefused(table, null, ImmutableMap.of("class", "org.apache.cassandra.io.compress.Encryptor", "chunk_length_in_kb", "64"),
+                          "DSE's transparent data encryption (org.apache.cassandra.io.compress.Encryptor)");
         assertLoadRefused(table, ImmutableMap.of("class", "org.apache.cassandra.db.compaction.UnifiedCompactionStrategy", "adaptive_gain", "0.15"), null,
                           "adaptive_gain");
         assertLoadRefused(table, ImmutableMap.of("class", "org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy", "split_during_flush", "true"), null,
                           null);
+    }
+
+    @Test
+    public void testViewEncryptor()
+    {
+        createTable("CREATE TABLE %s (k int, c int, PRIMARY KEY (k, c))");
+        String view = createViewAsync("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s WHERE k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (c, k)");
+        String query = "SELECT compression FROM system_schema.views WHERE keyspace_name = ? AND view_name = ?";
+        Map<String, String> stored = QueryProcessor.executeInternal(query, KEYSPACE, view).one().getFrozenTextMap("compression");
+        String update = "UPDATE system_schema.views SET compression = ? WHERE keyspace_name = ? AND view_name = ?";
+        QueryProcessor.executeInternal(update, ImmutableMap.of("class", "Encryptor", "chunk_length_in_kb", "64"), KEYSPACE, view);
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+            assertThatThrownBy(SchemaKeyspace::fetchNonSystemKeyspaces).isInstanceOf(ConfigurationException.class)
+                                                                       .hasMessage(KEYSPACE + '.' + view + ": DSE's transparent data encryption (Encryptor). " +
+                                                                                   "ALTER it on DSE before the upgrade");
+        }
+        finally
+        {
+            QueryProcessor.executeInternal(update, stored, KEYSPACE, view);
+        }
+    }
+
+    @Test
+    public void testReplication()
+    {
+        String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+        QueryProcessor.executeInternal("UPDATE system_schema.keyspaces SET replication = ? WHERE keyspace_name = ?",
+                                       ImmutableMap.of("class", "org.apache.cassandra.locator.OldNetworkTopologyStrategy", "replication_factor", "1"), keyspace);
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+            assertThatThrownBy(SchemaKeyspace::fetchNonSystemKeyspaces).isInstanceOf(ConfigurationException.class)
+                                                                       .hasMessageStartingWith("keyspace " + keyspace + ": The support for the OldNetworkTopologyStrategy has been removed")
+                                                                       .hasMessageEndingWith(". ALTER it on DSE before the upgrade");
+        }
+        finally
+        {
+            QueryProcessor.executeInternal("UPDATE system_schema.keyspaces SET replication = ? WHERE keyspace_name = ?",
+                                           ImmutableMap.of("class", "org.apache.cassandra.locator.SimpleStrategy", "replication_factor", "1"), keyspace);
+        }
     }
 
     /**

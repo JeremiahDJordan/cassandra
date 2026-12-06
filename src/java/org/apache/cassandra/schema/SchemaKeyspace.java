@@ -1649,7 +1649,14 @@ public final class SchemaKeyspace
         UntypedResultSet.Row row = query(query, keyspaceName).one();
         boolean durableWrites = row.getBoolean(KeyspaceParams.Option.DURABLE_WRITES.toString());
         Map<String, String> replication = row.getFrozenTextMap(KeyspaceParams.Option.REPLICATION.toString());
-        return KeyspaceParams.create(durableWrites, replication);
+        try
+        {
+            return KeyspaceParams.create(durableWrites, replication);
+        }
+        catch (ConfigurationException e)
+        {
+            throw unloadable("keyspace " + keyspaceName, e);
+        }
     }
 
     /**

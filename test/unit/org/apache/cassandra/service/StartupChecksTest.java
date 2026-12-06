@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.service;
 
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -211,6 +212,36 @@ public class StartupChecksTest
             testAppender.list.clear();
             startupChecks.verify(options);
             assertTrue(testAppender.list.stream().anyMatch(event -> event.getFormattedMessage().contains("storage_compatibility_mode DSE_6_9 reads (big me, bti bb)")));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
+    @Test
+    public void failStartupInDseModeOnSSTablesEncryptedByDse() throws Exception
+    {
+        startupChecks = startupChecks.withTest(StartupChecks.checkSSTablesFormat);
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        // the compression info of an sstable DSE's transparent data encryption encrypted starts with its compressor
+        try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(sstableDir.resolve("me-1-big-CompressionInfo.db"))))
+        {
+            out.writeUTF("org.apache.cassandra.io.compress.Encryptor");
+        }
+        try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(sstableDir.resolve("me-2-big-CompressionInfo.db"))))
+        {
+            out.writeUTF("EncryptingLZ4Compressor");
+        }
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+            startupChecks.verify(options);
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+            verifyFailure(startupChecks, "storage_compatibility_mode DSE_6_8 doesn't start on sstables that DSE's transparent data encryption " +
+                                         "encrypted, which this release can't read: ");
+            verifyFailure(startupChecks, sstableDir.resolve("me-1-big").toString());
+            verifyFailure(startupChecks, sstableDir.resolve("me-2-big").toString());
         }
         finally
         {
