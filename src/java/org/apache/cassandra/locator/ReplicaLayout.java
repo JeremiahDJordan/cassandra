@@ -326,26 +326,34 @@ public abstract class ReplicaLayout<E extends Endpoints<E>>
 
     /**
      * @return the read layout for a token - this includes only live natural replicas, i.e. those that are not pending
-     * and not marked down by the failure detector. these are reverse sorted by the badness score of the configured snitch
+     * and not marked down by the failure detector, that the read can use. these are then sorted by the configured
+     * snitch, so that it only compares replicas the read can use
      */
-    static ReplicaLayout.ForTokenRead forTokenReadLiveSorted(AbstractReplicationStrategy replicationStrategy, Token token)
+    static ReplicaLayout.ForTokenRead forTokenReadLiveSorted(AbstractReplicationStrategy replicationStrategy, Token token, Predicate<Replica> readable)
     {
+        IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
         EndpointsForToken replicas = replicationStrategy.getNaturalReplicasForToken(token);
-        replicas = DatabaseDescriptor.getEndpointSnitch().sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
-        replicas = replicas.filter(IFailureDetector.isReplicaAlive);
+        replicas = replicas.filter(readable)
+                           .filter(snitch.filterByAffinityForReads(replicationStrategy.keyspaceName))
+                           .filter(IFailureDetector.isReplicaAlive);
+        replicas = snitch.sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
         return new ReplicaLayout.ForTokenRead(replicationStrategy, replicas);
     }
 
     /**
      * TODO: we should really double check that the provided range does not overlap multiple token ring regions
      * @return the read layout for a range - this includes only live natural replicas, i.e. those that are not pending
-     * and not marked down by the failure detector. these are reverse sorted by the badness score of the configured snitch
+     * and not marked down by the failure detector, that the read can use. these are then sorted by the configured
+     * snitch, so that it only compares replicas the read can use
      */
-    static ReplicaLayout.ForRangeRead forRangeReadLiveSorted(AbstractReplicationStrategy replicationStrategy, AbstractBounds<PartitionPosition> range)
+    static ReplicaLayout.ForRangeRead forRangeReadLiveSorted(AbstractReplicationStrategy replicationStrategy, AbstractBounds<PartitionPosition> range, Predicate<Replica> readable)
     {
+        IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
         EndpointsForRange replicas = replicationStrategy.getNaturalReplicas(range.right);
-        replicas = DatabaseDescriptor.getEndpointSnitch().sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
-        replicas = replicas.filter(IFailureDetector.isReplicaAlive);
+        replicas = replicas.filter(readable)
+                           .filter(snitch.filterByAffinityForReads(replicationStrategy.keyspaceName))
+                           .filter(IFailureDetector.isReplicaAlive);
+        replicas = snitch.sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
         return new ReplicaLayout.ForRangeRead(replicationStrategy, range, replicas);
     }
 
