@@ -316,8 +316,8 @@ public abstract class SortedTableWriter extends SSTableWriter
     protected void checkKeyOrder(DecoratedKey decoratedKey)
     {
         assert decoratedKey != null : "Keys must not be null"; // empty keys ARE allowed b/c of indexed row values
-        if (currentKey != null && currentKey.compareTo(decoratedKey) >= 0)
-            throw new AssertionError("Last written key " + currentKey + " >= current key " + decoratedKey + " writing into " + getDataFile());
+        if (last != null && last.compareTo(decoratedKey) >= 0)
+            throw new AssertionError("Last written key " + last + " >= current key " + decoratedKey + " writing into " + getDataFile());
     }
 
     protected void invalidateCacheAtPreviousBoundary(FileHandle dfile, long newBoundary)
