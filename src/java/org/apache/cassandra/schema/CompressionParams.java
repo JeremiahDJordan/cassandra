@@ -36,6 +36,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.ParameterizedClass;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.exceptions.ConfigurationException;
@@ -249,6 +250,10 @@ public final class CompressionParams
         // predicate on maxCompressedLength.
         if (strict && compressorClass != null && Encryptor.class.isAssignableFrom(compressorClass) && maxCompressedLength != Integer.MAX_VALUE)
             throw minCompressRatioWithEncryptionException(compressorClass);
+
+        // DSE's transparent data encryption has the name of this release's Encryptor, which can't read what DSE encrypted
+        if (!strict && Encryptor.class.equals(compressorClass) && DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+            throw new ConfigurationException("DSE's transparent data encryption (" + sstableCompressionClass + ')');
 
         ICompressor compressor = createCompressor(compressorClass, options);
 
