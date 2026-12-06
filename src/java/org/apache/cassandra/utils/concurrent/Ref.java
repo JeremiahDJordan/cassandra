@@ -23,7 +23,6 @@ package org.apache.cassandra.utils.concurrent;
 import java.lang.ref.PhantomReference;
 import java.lang.ref.Reference;
 import java.lang.ref.ReferenceQueue;
-import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.security.Provider;
@@ -569,12 +568,6 @@ public final class Ref<T> implements RefCounted<T>
                 if (nextField == null)
                     return null;
 
-                //A weak reference isn't strongly reachable
-                //subclasses of WeakReference contain strong references in their fields, so those need to be traversed
-                //The weak reference fields are in the common Reference class base so filter those out
-                if (o instanceof WeakReference & nextField.getDeclaringClass() == Reference.class)
-                    continue;
-
                 Object nextObject = getFieldValue(o, nextField);
                 if (nextObject != null)
                     return Pair.create(nextObject, nextField);
@@ -717,7 +710,9 @@ public final class Ref<T> implements RefCounted<T>
     static final Map<Class<?>, List<Field>> fieldMap = new HashMap<>();
     static List<Field> getFields(Class<?> clazz)
     {
-        if (clazz == null || clazz == PhantomReference.class || clazz == Class.class || java.lang.reflect.Member.class.isAssignableFrom(clazz)
+        //Skip the fields of Reference itself. The referent is not strongly reachable through it, and reading the fields
+        //that the GC manages through Unsafe can crash the JVM with ZGC. The fields of its subclasses are traversed
+        if (clazz == null || clazz == Reference.class || clazz == Class.class || java.lang.reflect.Member.class.isAssignableFrom(clazz)
             || ClassLoader.class.isAssignableFrom(clazz) || Logger.class.isAssignableFrom(clazz) || Provider.Service.class.isAssignableFrom(clazz))
             return emptyList();
         List<Field> fields = fieldMap.get(clazz);
