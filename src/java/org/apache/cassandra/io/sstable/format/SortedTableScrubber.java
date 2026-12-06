@@ -475,6 +475,7 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         private final Version sstableVersion;
         private final boolean reinsertOverflowedTTLRows;
         private int droppedRows = 0;
+        private Row staticRow;
 
         RowMergingSSTableIterator(UnfilteredRowIterator source, OutputHandler output, Version sstableVersion, boolean reinsertOverflowedTTLRows)
         {
@@ -494,6 +495,18 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         public void close()
         {
             wrapped.close();
+        }
+
+        @Override
+        public Row staticRow()
+        {
+            if (staticRow == null)
+            {
+                Row row = wrapped.staticRow();
+                Row finalRow = row.isEmpty() ? row : computeFinalRow(row);
+                staticRow = finalRow == null ? Rows.EMPTY_STATIC_ROW : finalRow;
+            }
+            return staticRow;
         }
 
         @Override
@@ -645,7 +658,8 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
      * <p>
      * This is to recover entries with overflowed localExpirationTime due to CASSANDRA-14092
      */
-    private static final class FixNegativeLocalDeletionTimeIterator extends AbstractIterator<Unfiltered> implements WrappingUnfilteredRowIterator
+    @VisibleForTesting
+    static final class FixNegativeLocalDeletionTimeIterator extends AbstractIterator<Unfiltered> implements WrappingUnfilteredRowIterator
     {
         /**
          * The decorated iterator.
@@ -654,6 +668,7 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
 
         private final OutputHandler outputHandler;
         private final NegativeLocalDeletionInfoMetrics negativeLocalExpirationTimeMetrics;
+        private Row staticRow;
 
         public FixNegativeLocalDeletionTimeIterator(UnfilteredRowIterator iterator, OutputHandler outputHandler,
                                                     NegativeLocalDeletionInfoMetrics negativeLocalDeletionInfoMetrics)
@@ -667,6 +682,23 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         public UnfilteredRowIterator wrapped()
         {
             return iterator;
+        }
+
+        @Override
+        public Row staticRow()
+        {
+            if (staticRow == null)
+            {
+                Row row = iterator.staticRow();
+                if (hasNegativeLocalExpirationTime(row))
+                {
+                    outputHandler.debug("Found static row with negative local expiration time: %s", row.toString(metadata(), false));
+                    negativeLocalExpirationTimeMetrics.fixedRows++;
+                    row = (Row) fixNegativeLocalExpirationTime(row);
+                }
+                staticRow = row;
+            }
+            return staticRow;
         }
 
         @Override
@@ -744,7 +776,8 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         }
     }
 
-    private static class NegativeLocalDeletionInfoMetrics
+    @VisibleForTesting
+    static class NegativeLocalDeletionInfoMetrics
     {
         public volatile int fixedRows = 0;
         public volatile int droppedRows = 0;
