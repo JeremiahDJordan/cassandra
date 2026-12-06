@@ -110,6 +110,7 @@ public class BtiTableScrubber extends SortedTableScrubber<BtiTableReader> implem
         {
             if (scrubInfo.isStopRequested())
                 throw new CompactionInterruptedException(scrubInfo.getCompactionInfo());
+            scrubInfo.updatePosition();
 
             // position in a data file where the partition starts
             long dataStart = dataFile.getFilePointer();

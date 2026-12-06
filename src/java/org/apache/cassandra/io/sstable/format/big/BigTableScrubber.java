@@ -109,6 +109,7 @@ public class BigTableScrubber extends SortedTableScrubber<BigTableReader> implem
         {
             if (scrubInfo.isStopRequested())
                 throw new CompactionInterruptedException(scrubInfo.getCompactionInfo());
+            scrubInfo.updatePosition();
 
             long partitionStart = dataFile.getFilePointer();
             outputHandler.debug("Reading row at %d", partitionStart);
