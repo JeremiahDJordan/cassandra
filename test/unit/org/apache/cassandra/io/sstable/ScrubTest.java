@@ -94,6 +94,7 @@ import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Throwables;
@@ -174,7 +175,7 @@ public class ScrubTest
     }
 
     @Test
-    public void testScrubOnePartition()
+    public void testScrubOnePartition() throws IOException
     {
         CompactionManager.instance.disableAutoCompaction();
         ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF);
@@ -182,11 +183,15 @@ public class ScrubTest
         // insert data and verify we get it back w/ range query
         fillCF(cfs, 1);
         assertOrderedAll(cfs, 1);
+        SSTableReader input = cfs.getLiveSSTables().iterator().next();
+        cfs.getCompactionStrategyManager().mutateRepaired(cfs.getLiveSSTables(), 1234, null, false);
 
         performScrub(cfs, false, true, false, 2);
 
         // check data is still there
         assertOrderedAll(cfs, 1);
+        assertThat(cfs.getLiveSSTables()).doesNotContain(input);
+        assertEquals(1234, cfs.getLiveSSTables().iterator().next().getRepairedAt());
     }
 
     @Test
@@ -227,6 +232,8 @@ public class ScrubTest
         assertEquals(1, cfs.getLiveSSTables().size());
 
         SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        cfs.getCompactionStrategyManager().mutateRepaired(Collections.singleton(sstable), 1234, null, false);
+        assertEquals(1234, sstable.getRepairedAt());
 
         //make sure to override at most 1 chunk when compression is enabled
         //use 0x00 instead of the usual 0x7A because if by any chance it's able to iterate over the corrupt
@@ -269,6 +276,8 @@ public class ScrubTest
             assertEquals(numPartitions - 1, scrubResult.goodPartitions);
         }
         assertEquals(1, cfs.getLiveSSTables().size());
+        SSTableReader scrubbedSSTable = cfs.getLiveSSTables().iterator().next();
+        assertEquals(ActiveRepairService.UNREPAIRED_SSTABLE, scrubbedSSTable.getRepairedAt());
 
         assertOrderedAll(cfs, scrubResult.goodPartitions);
     }
