@@ -68,6 +68,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -344,6 +345,31 @@ public class SerializationHeaderTest
             {
                 assertThat(header.readLocalDeletionTime(in, MessagingService.VERSION_DS_12)).isEqualTo(minimum);
                 assertThat(header.readLocalDeletionTime(in, MessagingService.VERSION_DS_12)).isEqualTo(valid);
+            }
+        }
+    }
+
+    @Test
+    public void testDeletionTimeAfter2038() throws IOException
+    {
+        long localDeletionTime = 2200000000L;
+        EncodingStats stats = new EncodingStats(FBUtilities.timestampMicros(), localDeletionTime, 0);
+        TableMetadata metadata = TableMetadata.builder(KEYSPACE, "testDeletionTimeAfter2038")
+                                              .addPartitionKeyColumn("k", Int32Type.instance)
+                                              .addRegularColumn("v", Int32Type.instance)
+                                              .build();
+        SerializationHeader header = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(), stats);
+        DeletionTime deletionTime = DeletionTime.build(FBUtilities.timestampMicros(), localDeletionTime);
+
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            EncodingStats.serializer.serialize(stats, out);
+            header.writeDeletionTime(deletionTime, out);
+
+            try (DataInputBuffer in = new DataInputBuffer(out.getData(), 0, out.getLength()))
+            {
+                SerializationHeader readHeader = new SerializationHeader(true, metadata, metadata.regularAndStaticColumns(), EncodingStats.serializer.deserialize(in));
+                assertThat(readHeader.readDeletionTime(in, MessagingService.VERSION_50)).isEqualTo(deletionTime);
             }
         }
     }

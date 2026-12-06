@@ -38,6 +38,7 @@ import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.exceptions.InvalidColumnTypeException;
 import org.apache.cassandra.exceptions.UnknownColumnException;
@@ -213,11 +214,13 @@ public class SerializationHeader
 
     public long readLocalDeletionTime(DataInputPlus in, int version) throws IOException
     {
+        // The minimum and the deltas from it are 32-bit and may wrap. Local deletion times are unsigned since 5.0. Before,
+        // they are signed ints, and only the deltas from a negative minimum, an overflowed expiration time, can have
+        // wrapped: from another minimum the sum is exact, including the times past 2038 the DSE 5.1 mode can write.
         long localDeletionTime = in.readUnsignedVInt32() + stats.minLocalDeletionTime;
-        // Before 5.0 local deletion times are signed ints, and only the deltas from a negative minimum, an overflowed
-        // expiration time, can have wrapped: from another minimum the sum is exact, including the times past 2038 the
-        // DSE 5.1 mode can write.
-        return MessagingService.isVersion50OrLater(version) || stats.minLocalDeletionTime >= 0 ? localDeletionTime : (int) localDeletionTime;
+        if (MessagingService.isVersion50OrLater(version))
+            return CellData.deletionTimeUnsignedIntegerToLong((int) localDeletionTime);
+        return stats.minLocalDeletionTime < 0 ? (int) localDeletionTime : localDeletionTime;
     }
 
     public int readTTL(DataInputPlus in) throws IOException
