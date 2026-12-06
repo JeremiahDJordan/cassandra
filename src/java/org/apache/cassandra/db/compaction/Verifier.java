@@ -288,6 +288,7 @@ public class Verifier implements Closeable
             while (!dataFile.isEOF())
             {
                 verifyInfo.throwIfStopRequested();
+                verifyInfo.updatePosition();
 
                 rowStart = dataFile.getFilePointer();
                 outputHandler.debug("Reading row at " + rowStart);
@@ -376,6 +377,7 @@ public class Verifier implements Closeable
                     markAndThrow(th);
                 }
             }
+            verifyInfo.updatePosition();
         }
         catch (Throwable t)
         {
@@ -571,13 +573,24 @@ public class Verifier implements Closeable
         private final SSTableReader sstable;
         private final UUID verificationCompactionId;
         private final Lock fileReadLock;
+        private volatile long position;
 
         public VerifyInfo(RandomAccessReader dataFile, SSTableReader sstable, Lock fileReadLock)
         {
             this.dataFile = dataFile;
             this.sstable = sstable;
             this.fileReadLock = fileReadLock;
+            this.position = dataFile.getFilePointer();
             verificationCompactionId = UUIDGen.getTimeUUID();
+        }
+
+        /**
+         * Publishes the position of the data file for {@link #getProgress()}. Call only from the verifying thread, as
+         * the reader isn't thread-safe.
+         */
+        public void updatePosition()
+        {
+            position = dataFile.getFilePointer();
         }
 
         public OperationProgress getProgress()
@@ -587,7 +600,7 @@ public class Verifier implements Closeable
             {
                 return new OperationProgress(sstable.metadata(),
                                              OperationType.VERIFY,
-                                             dataFile.getFilePointer(),
+                                             position,
                                              dataFile.length(),
                                              verificationCompactionId,
                                              ImmutableSet.of(sstable));
