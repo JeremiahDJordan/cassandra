@@ -44,6 +44,7 @@ import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.serializers.AbstractTypeSerializer;
@@ -234,9 +235,11 @@ public class SerializationHeader
         return in.readUnsignedVInt() + stats.minTimestamp;
     }
 
-    public long readLocalDeletionTime(DataInputPlus in) throws IOException
+    public long readLocalDeletionTime(DataInputPlus in, int version) throws IOException
     {
-        return in.readUnsignedVInt32() + stats.minLocalDeletionTime;
+        long localDeletionTime = in.readUnsignedVInt32() + stats.minLocalDeletionTime;
+        // Before 5.0 local deletion times are signed ints and their delta from the minimum may have wrapped
+        return version < MessagingService.VERSION_50 ? (int) localDeletionTime : localDeletionTime;
     }
 
     public int readTTL(DataInputPlus in) throws IOException
@@ -244,17 +247,17 @@ public class SerializationHeader
         return in.readUnsignedVInt32() + stats.minTTL;
     }
 
-    public DeletionTime readDeletionTime(DataInputPlus in) throws IOException
+    public DeletionTime readDeletionTime(DataInputPlus in, int version) throws IOException
     {
         long markedAt = readTimestamp(in);
-        long localDeletionTime = readLocalDeletionTime(in);
+        long localDeletionTime = readLocalDeletionTime(in, version);
         return DeletionTime.build(markedAt, localDeletionTime);
     }
 
-    public void readDeletionTime(DataInputPlus in, DeletionTime.ReusableDeletionTime reuse) throws IOException
+    public void readDeletionTime(DataInputPlus in, DeletionTime.ReusableDeletionTime reuse, int version) throws IOException
     {
         long markedAt = readTimestamp(in);
-        long localDeletionTime = readLocalDeletionTime(in);
+        long localDeletionTime = readLocalDeletionTime(in, version);
         reuse.reset(markedAt, localDeletionTime);
     }
 

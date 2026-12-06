@@ -389,7 +389,7 @@ public abstract class Cell<V> extends ColumnData implements CellLivenessInfo
 
             long localDeletionTime = useRowTTL
                                     ? rowLiveness.localExpirationTime()
-                                    : (isDeleted || isExpiring ? header.readLocalDeletionTime(in) : NO_DELETION_TIME);
+                                    : (isDeleted || isExpiring ? header.readLocalDeletionTime(in, helper.version) : NO_DELETION_TIME);
 
             int ttl = useRowTTL ? rowLiveness.ttl() : (isExpiring ? header.readTTL(in) : NO_TTL);
 
