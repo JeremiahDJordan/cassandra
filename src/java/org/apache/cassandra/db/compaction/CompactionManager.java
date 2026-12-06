@@ -1576,6 +1576,9 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         logger.info("Cleaning up {}", sstable);
 
         File compactionFileLocation = sstable.descriptor.directory;
+        Directories.DataDirectory location = cfs.getDirectories().getDataDirectoryForFile(sstable.descriptor);
+        if (location != null && !cfs.keepsRewriteIn(location))
+            compactionFileLocation = cfs.getDirectories().getLocationForDisk(cfs.getDiskBoundaries().getCorrectDiskForSSTable(sstable));
         RateLimiter limiter = getRateLimiter();
         double compressionRatio = sstable.getCompressionRatio();
         if (compressionRatio == MetadataCollector.NO_COMPRESSION_RATIO)
@@ -1898,7 +1901,9 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         logger.info("Anticompacting {} in {}.{} for {}", txn.originals(), cfs.getKeyspaceName(), cfs.getTableName(), pendingRepair);
         Set<SSTableReader> sstableAsSet = txn.originals();
 
-        File destination = cfs.getDirectories().getWriteableLocationAsFile(cfs.getExpectedCompactedFileSize(sstableAsSet, OperationType.ANTICOMPACTION));
+        // a strategy that places its sstables itself keeps the output in the inputs' location, which it groups them by
+        Directories directories = cfs.getCompactionStrategyContainer().getDirectoriesForRewrite(sstableAsSet.iterator().next());
+        File destination = (directories != null ? directories : cfs.getDirectories()).getWriteableLocationAsFile(cfs.getExpectedCompactedFileSize(sstableAsSet, OperationType.ANTICOMPACTION));
         long nowInSec = FBUtilities.nowInSeconds();
         RateLimiter limiter = getRateLimiter();
 

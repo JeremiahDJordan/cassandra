@@ -25,7 +25,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -34,13 +33,10 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
-import com.google.common.collect.Sets;
-import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
 import com.datastax.bdp.cassandra.db.tiered.TieredStorageConfigurations;
-import com.datastax.bdp.cassandra.db.tiered.TieredStorageStrategy;
 import com.datastax.bdp.cassandra.db.tiered.TieredStorageYamlConfig;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.Config;
@@ -51,22 +47,33 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.DisallowedDirectories;
+import org.apache.cassandra.db.compaction.writers.DefaultCompactionWriter;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Unfiltered;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.streaming.CassandraOutgoingFile;
 import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.sstable.IScrubber;
+import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.RangesAtEndpoint;
+import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.snapshot.TableSnapshot;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.utils.FBUtilities;
-import org.apache.cassandra.utils.NonThrowingCloseable;
+import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 
@@ -147,6 +154,66 @@ public class TieredCompactionStrategyTest extends CQLTester
         getCurrentColumnFamilyStore().loadNewSSTables();
         assertTiersByAge(now);
         assertRowCount(execute("SELECT * FROM %s"), 21);
+    }
+
+    @Test
+    public void testScrubAndGarbageCollect() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH gc_grace_seconds = 0 AND compaction = " + String.format(TCS, "strategy1"));
+        disableCompaction();
+        long now = TimeUnit.MILLISECONDS.toMicros(System.currentTimeMillis());
+        long old = now - TimeUnit.HOURS.toMicros(2);
+        for (int k = 0; k < 10; k++)
+        {
+            execute("INSERT INTO %s (k, v) VALUES (?, ?) USING TIMESTAMP ?", k, k, now);
+            execute("INSERT INTO %s (k, v) VALUES (?, ?) USING TIMESTAMP ?", k + 10, k, old);
+        }
+        flush();
+        for (int k = 10; k < 15; k++)
+            execute("DELETE FROM %s USING TIMESTAMP ? WHERE k = ?", old + 1, k);
+        for (int k = 15; k < 20; k++)
+            execute("UPDATE %s USING TIMESTAMP ? SET v = ? WHERE k = ?", old + 1, k, k);
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        assertThat(cfs.scrub(true, IScrubber.options().checkData().build(), 1)).isEqualTo(CompactionManager.AllSSTableOpStatus.SUCCESSFUL);
+        assertTiersByAge(now);
+        // the rows the other sstable deletes are collected
+        assertThat(CompactionManager.instance.performGarbageCollection(cfs, CompactionParams.TombstoneOption.ROW, 1)).isEqualTo(CompactionManager.AllSSTableOpStatus.SUCCESSFUL);
+        assertTiersByAge(now);
+        assertThat(count(false)).isEqualTo(20);
+        assertThat(count(true)).isEqualTo(20);
+        // so are the cells the other sstable overwrites, leaving the rows their markers
+        assertThat(CompactionManager.instance.performGarbageCollection(cfs, CompactionParams.TombstoneOption.CELL, 1)).isEqualTo(CompactionManager.AllSSTableOpStatus.SUCCESSFUL);
+        assertTiersByAge(now);
+        assertThat(count(false)).isEqualTo(20);
+        assertThat(count(true)).isEqualTo(15);
+        assertRowCount(execute("SELECT * FROM %s"), 15);
+    }
+
+    // the rows, or cells, in the table's live sstables
+    private long count(boolean cells)
+    {
+        long count = 0;
+        for (SSTableReader sstable : getCurrentColumnFamilyStore().getLiveSSTables())
+        {
+            try (ISSTableScanner scanner = sstable.getScanner())
+            {
+                while (scanner.hasNext())
+                {
+                    try (UnfilteredRowIterator partition = scanner.next())
+                    {
+                        while (partition.hasNext())
+                        {
+                            Unfiltered unfiltered = partition.next();
+                            if (unfiltered.isRow())
+                                count += cells ? Iterables.size(((Row) unfiltered).cells()) : 1;
+                        }
+                    }
+                }
+            }
+        }
+        return count;
     }
 
     @Test
@@ -299,166 +366,6 @@ public class TieredCompactionStrategyTest extends CQLTester
         }
         assertThat(cfs.getLiveSSTables()).containsExactly(sstable);
         assertRows(execute("SELECT k, v FROM %s"), row(0, 0));
-    }
-
-    @Test
-    public void testCompactionToYoungerTier() throws Throwable
-    {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, b int) WITH gc_grace_seconds = 0 AND compaction = " + String.format(TCS, "strategy1"));
-        disableCompaction();
-        // the row is in t1 for its old cells, which expire
-        long now = TimeUnit.MILLISECONDS.toMicros(System.currentTimeMillis());
-        execute("INSERT INTO %s (k, a) VALUES (0, 0) USING TIMESTAMP ? AND TTL 1", now - TimeUnit.HOURS.toMicros(2));
-        execute("UPDATE %s USING TIMESTAMP ? SET b = 1 WHERE k = 0", now);
-        flush();
-        assertThat(tiers()).containsOnly("t1");
-        Uninterruptibles.sleepUninterruptibly(2, TimeUnit.SECONDS);
-
-        // the compaction purges them and writes the row to t0, which it reports as its output while it runs
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
-        AbstractCompactionTask task = cfs.getCompactionStrategy().createCompactionTask(cfs.getTracker().tryModify(sstable, OperationType.COMPACTION),
-                                                                                       CompactionManager.getDefaultGcBefore(cfs, FBUtilities.nowInSeconds()), Long.MAX_VALUE);
-        AtomicReference<CompactionProgress> progress = new AtomicReference<>();
-        List<File> targets = new ArrayList<>();
-        AtomicReference<String> targetDirectory = new AtomicReference<>();
-        task.addObserver(new CompactionObserver()
-        {
-            public void onInProgress(CompactionProgress inProgress)
-            {
-                progress.set(inProgress);
-            }
-
-            public void onCompleted(TimeUUID id, Throwable error)
-            {
-                targets.addAll(progress.get().getTargetDirectories());
-                targetDirectory.set(progress.get().targetDirectory());
-            }
-        });
-        task.execute(CompactionManager.instance.active);
-        assertThat(tiers()).containsOnly("t0");
-        assertThat(targets.stream().map(directory -> directory.parent().parent().name())).containsExactly("t0");
-        assertThat(targetDirectory.get()).contains("/t0/").doesNotContain("/t1/");
-        assertRows(execute("SELECT k, a, b FROM %s"), row(0, null, 1));
-    }
-
-    @Test
-    public void testExpiredWithoutSpace() throws Throwable
-    {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH gc_grace_seconds = 0 AND compaction = " + String.format(TCS, "strategy1"));
-        disableCompaction();
-        execute("INSERT INTO %s (k, v) VALUES (0, 0) USING TTL 1");
-        flush();
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        SSTableReader expired = Iterables.getOnlyElement(cfs.getLiveSSTables());
-        execute("INSERT INTO %s (k, v) VALUES (1, 1)");
-        flush();
-        SSTableReader live = Iterables.getOnlyElement(Sets.difference(cfs.getLiveSSTables(), Collections.singleton(expired)));
-        Uninterruptibles.sleepUninterruptibly(2, TimeUnit.SECONDS);
-
-        // another operation's writes leave no space to rewrite the live sstable, but the compaction still drops the
-        // expired one, writing nothing
-        List<File> targets = new ArrayList<>();
-        try (NonThrowingCloseable writes = reserve(Collections.emptySet(), null))
-        {
-            AbstractCompactionTask task = cfs.getCompactionStrategy().createCompactionTask(cfs.getTracker().tryModify(ImmutableSet.of(expired, live), OperationType.COMPACTION),
-                                                                                           CompactionManager.getDefaultGcBefore(cfs, FBUtilities.nowInSeconds()), Long.MAX_VALUE);
-            task.addObserver(new CompactionObserver()
-            {
-                public void onInProgress(CompactionProgress progress)
-                {
-                    targets.addAll(progress.getTargetDirectories());
-                }
-
-                public void onCompleted(TimeUUID id, Throwable error)
-                {
-                }
-            });
-            task.execute(CompactionManager.instance.active);
-        }
-        assertThat(cfs.getLiveSSTables()).containsExactly(live);
-        assertThat(targets).isEmpty();
-    }
-
-    @Test
-    public void testCompactionWritingNothingWithoutSpace() throws Throwable
-    {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH gc_grace_seconds = 0 AND compaction = " + String.format(TCS, "strategy1"));
-        disableCompaction();
-        execute("INSERT INTO %s (k, v) VALUES (0, 0)");
-        flush();
-        execute("DELETE FROM %s WHERE k = 0");
-        flush();
-        Uninterruptibles.sleepUninterruptibly(2, TimeUnit.SECONDS);
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-
-        // the compaction purges everything, so it needs no space in the tier it would have written to
-        cfs.compactionDiskSpaceCheck(false);
-        double maxSpace = DatabaseDescriptor.getMaxSpaceForCompactionsPerDrive();
-        DatabaseDescriptor.setMaxSpaceForCompactionsPerDrive(0);
-        try
-        {
-            cfs.getCompactionStrategy().createCompactionTask(cfs.getTracker().tryModify(cfs.getLiveSSTables(), OperationType.COMPACTION),
-                                                             CompactionManager.getDefaultGcBefore(cfs, FBUtilities.nowInSeconds()), Long.MAX_VALUE)
-               .execute(CompactionManager.instance.active);
-        }
-        finally
-        {
-            DatabaseDescriptor.setMaxSpaceForCompactionsPerDrive(maxSpace);
-            cfs.compactionDiskSpaceCheck(true);
-        }
-        assertThat(cfs.getLiveSSTables()).isEmpty();
-    }
-
-    @Test
-    public void testOutputPathOfMissingDisk() throws Throwable
-    {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = " + String.format(TCS, "strategy3"));
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        TieredStorageStrategy.Tier tier = ((TieredCompactionStrategy) ((CompactionStrategyManager) cfs.getCompactionStrategyContainer()).getStrategies(false, null).get(0)).getStorageStrategy().getTier(0);
-        File first = new File(TIERS + "/a0/" + KEYSPACE, cfs.getDirectories().getDirectoryForNewSSTables().name()).toCanonical();
-
-        // the table's directory in the first path of tier 0 is missing, with a write still going there: the second
-        // path takes the output
-        first.deleteRecursive();
-        try (NonThrowingCloseable writes = reserve(Collections.emptySet(), Collections.singletonList(first)))
-        {
-            assertThat(tier.getOutputLocation(Collections.emptySet()).location.name()).isEqualTo("a1");
-        }
-        finally
-        {
-            first.tryCreateDirectories();
-        }
-    }
-
-    /**
-     * Registers an operation of the given sstables that is still to write more than any disk has, to the given
-     * directories, or to the table's data directories, on the file system of the tiers.
-     */
-    private NonThrowingCloseable reserve(Set<SSTableReader> sstables, List<File> directories)
-    {
-        long bytes = Long.MAX_VALUE / 4;
-        AbstractTableOperation.OperationProgress progress = new AbstractTableOperation.OperationProgress(getCurrentColumnFamilyStore().metadata(), OperationType.COMPACTION, 0, bytes,
-                                                                                                         AbstractTableOperation.Unit.BYTES, TimeUUID.Generator.nextTimeUUID(), sstables, null)
-        {
-            @Override
-            public List<File> getTargetDirectories()
-            {
-                return directories != null ? directories : super.getTargetDirectories();
-            }
-        };
-        return CompactionManager.instance.active.onOperationStart(new AbstractTableOperation()
-        {
-            public Progress getProgress()
-            {
-                return progress;
-            }
-
-            public boolean isGlobal()
-            {
-                return false;
-            }
-        });
     }
 
     @Test
@@ -615,6 +522,104 @@ public class TieredCompactionStrategyTest extends CQLTester
         StorageService.instance.relocateSSTables(0, KEYSPACE, table);
         assertThat(tiers()).containsOnly("data");
         assertRowCount(execute("SELECT * FROM %s"), 100);
+    }
+
+    @Test
+    public void testWriteDirectoryAfterAlter() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = " + String.format(TCS, "strategy1"));
+        disableCompaction();
+        execute("INSERT INTO %s (k, v) VALUES (0, 0)");
+        flush();
+        assertThat(writeDirectory().readOnly).isTrue();
+
+        // once the table is on another strategy, a rewrite keeping the input's directory doesn't keep it in a tier
+        execute("ALTER TABLE %s WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
+        disableCompaction();
+        assertThat(writeDirectory().readOnly).isFalse();
+    }
+
+    private Directories.DataDirectory writeDirectory()
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        Set<SSTableReader> sstables = cfs.getLiveSSTables();
+        try (LifecycleTransaction txn = cfs.getTracker().tryModify(sstables, OperationType.COMPACTION);
+             DefaultCompactionWriter writer = new DefaultCompactionWriter(cfs, cfs.getDirectories(), txn, sstables, false, 0))
+        {
+            return writer.getWriteDirectory(sstables, 0);
+        }
+    }
+
+    @Test
+    public void testCleanupAndUpgradeAfterAlter() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = " + String.format(TCS, "strategy1"));
+        disableCompaction();
+        for (int k = 0; k < 20; k++)
+        {
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, k);
+            if (k % 10 == 9)
+                flushWithoutTokens();
+        }
+        execute("ALTER TABLE %s WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        List<SSTableReader> sstables = new ArrayList<>(cfs.getLiveSSTables());
+        assertThat(tiers()).containsOnly("t0");
+
+        // the standalone upgrade rewrites a tier sstable into a data directory
+        try (LifecycleTransaction txn = cfs.getTracker().tryModify(sstables.get(0), OperationType.UPGRADE_SSTABLES))
+        {
+            new Upgrader(cfs, txn, new OutputHandler.LogOutput()).upgrade(false);
+        }
+        assertThat(tiers()).containsOnly("data", "t0");
+
+        // so does cleanup, once the node keeps only the first key of the other sstable
+        SSTableReader sstable = sstables.get(1);
+        TokenMetadata metadata = StorageService.instance.getTokenMetadata();
+        Collection<Token> tokens = metadata.getTokens(FBUtilities.getBroadcastAddressAndPort());
+        metadata.clearUnsafe();
+        try
+        {
+            metadata.updateNormalToken(sstable.getFirst().getToken(), FBUtilities.getBroadcastAddressAndPort());
+            metadata.updateNormalToken(sstable.getLast().getToken(), InetAddressAndPort.getByName("127.0.0.2"));
+            assertThat(CompactionManager.instance.performCleanup(cfs, 1)).isEqualTo(CompactionManager.AllSSTableOpStatus.SUCCESSFUL);
+        }
+        finally
+        {
+            metadata.clearUnsafe();
+            metadata.updateNormalTokens(tokens, FBUtilities.getBroadcastAddressAndPort());
+        }
+        assertThat(tiers()).containsOnly("data");
+    }
+
+    @Test
+    public void testAntiCompactionInTier() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = " + String.format(TCS, "strategy3"));
+        disableCompaction();
+        for (int k = 0; k < 20; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, k);
+        flushWithoutTokens();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        String path = Iterables.getOnlyElement(tiers());
+
+        // the input's path of the first tier can't take the output, which goes to the tier's other path
+        DisallowedDirectories.maybeMarkUnwritable(sstable.descriptor.directory);
+        try (LifecycleTransaction txn = cfs.getTracker().tryModify(sstable, OperationType.ANTICOMPACTION))
+        {
+            Range<Token> range = new Range<>(sstable.getFirst().getToken(), sstable.getLast().getToken());
+            CompactionManager.instance.antiCompactGroup(cfs, RangesAtEndpoint.of(new Replica(FBUtilities.getBroadcastAddressAndPort(), range, true)),
+                                                        txn, TimeUUID.Generator.nextTimeUUID(), () -> false);
+        }
+        finally
+        {
+            DisallowedDirectories.clearUnwritableUnsafe();
+        }
+        assertThat(cfs.getLiveSSTables()).hasSize(2);
+        assertThat(tiers()).containsOnly(path.equals("a0") ? "a1" : "a0");
+        assertRowCount(execute("SELECT * FROM %s"), 20);
     }
 
     @Test

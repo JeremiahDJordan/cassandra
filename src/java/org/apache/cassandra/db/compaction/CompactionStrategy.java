@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.commitlog.IntervalSet;
@@ -227,6 +228,16 @@ public interface CompactionStrategy extends CompactionObserver
     default boolean choosesSSTableLocations()
     {
         return false;
+    }
+
+    /**
+     * For a strategy that {@link #choosesSSTableLocations chooses the locations of the sstables}, the directories of the
+     * location of {@code sstable}, where a rewrite of it outside the strategy, such as an anticompaction, stays; null
+     * otherwise.
+     */
+    default Directories getDirectoriesForRewrite(CompactionSSTable sstable)
+    {
+        return null;
     }
 
     /**

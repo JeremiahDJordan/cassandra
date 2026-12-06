@@ -144,7 +144,8 @@ class TieredCompactionTask extends CompactionTask
     @Override
     protected CompactionController getCompactionController(Set<SSTableReader> toCompact)
     {
-        return task.getCompactionController(toCompact);
+        // a garbage collection's controller takes its tombstone option
+        return compactionType == OperationType.GARBAGE_COLLECT ? super.getCompactionController(toCompact) : task.getCompactionController(toCompact);
     }
 
     @Override
