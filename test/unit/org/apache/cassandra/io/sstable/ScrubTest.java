@@ -115,6 +115,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Throwables;
 import org.jboss.byteman.contrib.bmunit.BMRule;
+import org.jboss.byteman.contrib.bmunit.BMRules;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
 import static org.apache.cassandra.db.ColumnFamilyStore.FlushReason.UNIT_TESTS;
@@ -563,7 +564,16 @@ public class ScrubTest
     }
 
     @Test
-    @BMRule(name = "skip partition order verification", targetClass = "SortedTableWriter", targetMethod = "verifyPartition", action = "return true")
+    @BMRules(rules = { @BMRule(name = "skip partition order verification when writing the input",
+                               targetClass = "SortedTableWriter",
+                               targetMethod = "verifyPartition",
+                               condition = "!callerMatches(\"SSTableRewriter.tryAppend\", true, 1, 10)",
+                               action = "return true"),
+                       @BMRule(name = "drop the row of the first copy of z",
+                               targetClass = "SortedTableScrubber$RowMergingSSTableIterator",
+                               targetMethod = "hasOverflowedLocalExpirationTimeRow",
+                               condition = "$0.partitionKey().getKey().equals(org.apache.cassandra.utils.ByteBufferUtil.bytes(\"z\")) && flag(\"z dropped\")",
+                               action = "return true") })
     public void testScrubOutOfOrder()
     {
         // Run only for Big Table format because Big Table Format does not complain if partitions are given in invalid
@@ -586,16 +596,17 @@ public class ScrubTest
             CompactionManager.instance.disableAutoCompaction();
             ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF);
 
-            List<String> keys = Arrays.asList("t", "a", "b", "z", "c", "y", "d");
+            // the first z is read as empty, so the second is written and the third is a duplicate
+            List<String> keys = Arrays.asList("t", "a", "b", "z", "z", "z", "c", "y", "d");
             Descriptor desc = cfs.newSSTableDescriptor(tempDataDir);
 
             try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata);
                  SSTableTxnWriter writer = new SSTableTxnWriter(txn, createTestWriter(desc, keys.size(), cfs, txn)))
             {
-                for (String k : keys)
+                for (int i = 0; i < keys.size(); i++)
                 {
-                    PartitionUpdate update = UpdateBuilder.create(cfs.metadata(), Util.dk(k))
-                                                          .newRow("someName").add("val", "someValue")
+                    PartitionUpdate update = UpdateBuilder.create(cfs.metadata(), Util.dk(keys.get(i)))
+                                                          .newRow("someName").add("val", "value" + i)
                                                           .build();
 
                     writer.append(update.unfilteredIterator());
@@ -634,6 +645,8 @@ public class ScrubTest
             LifecycleTransaction.waitForDeletions();
             cfs.loadNewSSTables();
             assertOrderedAll(cfs, 7);
+            Row z = Util.getOnlyRow(Util.cmd(cfs, "z").build());
+            assertEquals(ByteBufferUtil.bytes("value4"), z.getCell(cfs.metadata().getColumn(ByteBufferUtil.bytes("val"))).buffer());
         }
         finally
         {
