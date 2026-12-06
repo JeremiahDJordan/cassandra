@@ -23,11 +23,11 @@ import java.nio.ByteBuffer;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.io.sstable.IScrubber;
-import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SortedTableScrubber;
 import org.apache.cassandra.io.sstable.format.big.BigFormat.Components;
 import org.apache.cassandra.io.util.File;
@@ -82,7 +82,7 @@ public class BigTableScrubber extends SortedTableScrubber<BigTableReader> implem
     }
 
     @Override
-    protected void scrubInternal(SSTableRewriter writer) throws IOException
+    protected void scrubInternal(CompactionAwareWriter writer) throws IOException
     {
         try
         {
