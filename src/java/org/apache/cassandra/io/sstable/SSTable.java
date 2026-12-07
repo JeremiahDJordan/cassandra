@@ -247,9 +247,18 @@ public abstract class SSTable
      */
     public static Pair<Descriptor, Component> tryComponentFromFilename(File file)
     {
+        return tryComponentFromFilename(file, true);
+    }
+
+    /**
+     * As {@link #tryComponentFromFilename(File)}, but if {@code validateDirs} is false, a file whose path doesn't match
+     * the keyspace and table directory patterns gets a descriptor with empty keyspace and table names.
+     */
+    public static Pair<Descriptor, Component> tryComponentFromFilename(File file, boolean validateDirs)
+    {
         try
         {
-            return Descriptor.fromFileWithComponent(file);
+            return Descriptor.fromFileWithComponent(file, validateDirs);
         }
         catch (Throwable e)
         {
