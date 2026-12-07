@@ -151,7 +151,7 @@ class HandshakeProtocol
 
             // legacy (pre40); in the DSE modes a version DSE 6 does not know, which DSE 6.9 answers with its own version, as
             // DSE 6.8 always does, instead of continuing in the dialect of the version it read
-            flags |= (DatabaseDescriptor.getStorageCompatibilityMode().isDse() ? VERSION_50 : acceptVersions.min) << 8;
+            flags |= (DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse() ? VERSION_50 : acceptVersions.min) << 8;
             flags |= (acceptVersions.min << 16);
             flags |= (acceptVersions.max << 24);
             return flags;

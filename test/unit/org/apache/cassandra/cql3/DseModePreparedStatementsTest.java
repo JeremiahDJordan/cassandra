@@ -93,7 +93,7 @@ public class DseModePreparedStatementsTest extends CQLTester
         {
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             assertId(mode, unqualified, KEYSPACE, KEYSPACE + unqualified);
-            assertId(mode, qualified, KEYSPACE, mode.isDse() ? KEYSPACE + qualified : qualified);
+            assertId(mode, qualified, KEYSPACE, mode.isAnyDse() ? KEYSPACE + qualified : qualified);
             assertId(mode, qualified, null, qualified);
         }
     }
@@ -121,7 +121,7 @@ public class DseModePreparedStatementsTest extends CQLTester
         MD5Digest expected = MD5Digest.compute(hashed);
         assertEquals(mode.name(), expected, QueryProcessor.instance.prepare(query, state).statementId);
         // DSE nodes return the same ID for a statement already prepared
-        if (mode.isDse())
+        if (mode.isAnyDse())
             assertEquals(mode.name(), expected, QueryProcessor.instance.prepare(query, state).statementId);
     }
 }

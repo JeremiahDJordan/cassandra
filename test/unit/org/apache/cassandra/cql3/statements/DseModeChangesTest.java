@@ -131,7 +131,7 @@ public class DseModeChangesTest extends CQLTester
         Set<String> withoutMasking = ImmutableSet.of("ALTER", "AUTHORIZE", "DROP", "MODIFY", "SELECT");
         Set<String> all = ImmutableSet.<String>builder().addAll(withoutMasking).add("UNMASK", "SELECT_MASKED").build();
 
-        for (StorageCompatibilityMode dseMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9 })
+        for (StorageCompatibilityMode dseMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9, StorageCompatibilityMode.DSE_5_1 })
         {
             start(dseMode);
             for (String grant : Arrays.asList("GRANT UNMASK ON " + table + " TO dse_role",
@@ -154,6 +154,19 @@ public class DseModeChangesTest extends CQLTester
 
         start(mode);
         assertGrantAll(table, name, all);
+    }
+
+    @Test
+    public void testSchemaChangesRefusedInDse51() throws Throwable
+    {
+        useSuperUser();
+        String table = KEYSPACE + '.' + createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int)");
+        start(StorageCompatibilityMode.DSE_5_1);
+        assertThatThrownBy(() -> executeNet("ALTER TABLE " + table + " WITH comment = 'dse'")).isInstanceOf(InvalidQueryException.class)
+                                                                                         .hasMessage("Schema changes are refused in storage_compatibility_mode DSE_5_1");
+        // no other node, so none in DSE_5_1
+        start(StorageCompatibilityMode.UPGRADING);
+        executeNet("ALTER TABLE " + table + " WITH comment = 'dse'");
     }
 
     private void assertGrantAll(String table, String name, Set<String> granted) throws Throwable

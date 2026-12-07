@@ -137,12 +137,11 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
     }
 
     /**
-     * @return the newest version the releases of storage compatibility mode HCD_1, DSE_6_8 or DSE_6_9 read, in that
-     * mode
+     * @return the newest version the releases of storage compatibility mode HCD_1 or a DSE mode read, in that mode
      */
     public static String newestVersionOfStorageCompatibilityMode()
     {
-        return DatabaseDescriptor.getStorageCompatibilityMode().isDse() ? STORAGE_COMPATIBILITY_DSE_VERSION : STORAGE_COMPATIBILITY_4_VERSION;
+        return DatabaseDescriptor.getStorageCompatibilityMode().newestBigVersion;
     }
 
     public static BigFormat getInstance()
@@ -557,10 +556,8 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
         @Override
         public boolean isNewerThanStorageCompatibilityMode()
         {
-            StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-            return isSupported()
-                   && (mode == StorageCompatibilityMode.HCD_1 || mode.isDse())
-                   && version.charAt(0) > newestVersionOfStorageCompatibilityMode().charAt(0);
+            String newest = newestVersionOfStorageCompatibilityMode();
+            return isSupported() && newest != null && version.charAt(0) > newest.charAt(0);
         }
 
         private boolean isNewerThan4x()

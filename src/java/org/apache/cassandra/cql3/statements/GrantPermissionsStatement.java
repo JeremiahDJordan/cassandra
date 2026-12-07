@@ -64,7 +64,7 @@ public class GrantPermissionsStatement extends PermissionsManagementStatement
 
         // ALL leaves them out
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (mode.isDse() && !Collections.disjoint(permissions, NOT_IN_DSE))
+        if (mode.isAnyDse() && !Collections.disjoint(permissions, NOT_IN_DSE))
             throw new InvalidRequestException(String.format("Granting UNMASK and SELECT_MASKED is refused in storage_compatibility_mode %s, as DSE doesn't have them", mode));
     }
 

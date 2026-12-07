@@ -242,6 +242,9 @@ public class StartupChecksTest
                                          "encrypted, which this release can't read: ");
             verifyFailure(startupChecks, sstableDir.resolve("me-1-big").toString());
             verifyFailure(startupChecks, sstableDir.resolve("me-2-big").toString());
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
+            verifyFailure(startupChecks, "storage_compatibility_mode DSE_5_1 doesn't start on sstables that DSE's transparent data encryption " +
+                                         "encrypted, which this release can't read: ");
         }
         finally
         {

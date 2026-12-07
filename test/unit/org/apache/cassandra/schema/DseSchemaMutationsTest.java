@@ -71,7 +71,7 @@ public class DseSchemaMutationsTest extends CQLTester
         assertThat(tables(SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(created, Keyspaces.none()), FBUtilities.timestampMicros()))).contains(COLUMN_MASKS);
         assertThat(tables(SchemaKeyspace.convertSchemaToMutations())).contains(COLUMN_MASKS);
 
-        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9 })
+        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9, StorageCompatibilityMode.DSE_5_1 })
         {
             start(mode);
             assertThat(tables(SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.none(), created), FBUtilities.timestampMicros()))).doesNotContain(COLUMN_MASKS);

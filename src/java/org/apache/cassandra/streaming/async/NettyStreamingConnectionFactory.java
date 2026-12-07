@@ -52,8 +52,8 @@ public class NettyStreamingConnectionFactory implements StreamingChannel.Factory
     @VisibleForTesting
     static List<SslFallbackConnectionType> sslFallbacks(OutboundConnectionSettings settings)
     {
-        // DSE 6 nodes accept no plain text where they expect TLS
-        return settings.withEncryption() && settings.encryption.getOptional() && !DatabaseDescriptor.getStorageCompatibilityMode().isDse()
+        // DSE nodes accept no plain text where they expect TLS
+        return settings.withEncryption() && settings.encryption.getOptional() && !DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse()
                ? Arrays.asList(SslFallbackConnectionType.values())
                : Collections.singletonList(SERVER_CONFIG);
     }

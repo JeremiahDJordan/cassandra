@@ -52,7 +52,7 @@ public class VersionSupportedFeaturesTest extends AbstractTestVersionSupportedFe
                 assertThat(format.getVersion(expected).isLatestVersion()).describedAs(compatibilityMode.toString()).isTrue();
                 assertThat(format.getVersion("oa").isCompatible()).describedAs(compatibilityMode.toString()).isEqualTo(compatibilityMode != StorageCompatibilityMode.CASSANDRA_4);
                 // DSE reads big up to m*
-                assertThat(format.getVersion("nb").isNewerThanStorageCompatibilityMode()).describedAs(compatibilityMode.toString()).isEqualTo(compatibilityMode.isDse());
+                assertThat(format.getVersion("nb").isNewerThanStorageCompatibilityMode()).describedAs(compatibilityMode.toString()).isEqualTo(compatibilityMode.isAnyDse());
                 assertThat(format.getVersion("me").isNewerThanStorageCompatibilityMode()).describedAs(compatibilityMode.toString()).isFalse();
             }
         }

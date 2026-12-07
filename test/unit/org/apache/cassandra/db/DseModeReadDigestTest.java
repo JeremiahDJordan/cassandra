@@ -109,6 +109,11 @@ public class DseModeReadDigestTest extends CQLTester
         assertThat(digest(true)).isEqualTo(padded);
         assertThat(response(command(true)).digestWithoutUdtPadding(command(true))).isEqualTo(unpadded);
 
+        // DSE 5.1 digests UDT values as stored
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
+        assertThat(digest(false)).isEqualTo(unpadded);
+        assertThat(remoteResponse(command(true)).digest(command(true))).isEqualTo(unpadded);
+
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
         assertThat(digest(false)).isEqualTo(unpadded);
     }
@@ -228,7 +233,8 @@ public class DseModeReadDigestTest extends CQLTester
 
     /**
      * For every memtable, with the older cells and the marker in a memtable or in an sstable, the digests of the query
-     * in DSE_6_8 are the same everywhere, and those of the row written without the older not queried simple cell.
+     * in DSE_6_8 are the same everywhere, and those of the row written without the older not queried simple cell, and
+     * the same in DSE_5_1.
      */
     @Test
     public void testNotQueriedCellsOlderThanRowMarker() throws Throwable
@@ -255,12 +261,15 @@ public class DseModeReadDigestTest extends CQLTester
                 tables.add(new String[]{ memtable + (flush ? ", sstable" : ", memtable"), table, without });
             }
         }
-        DatabaseDescriptor.setStorageCompatibilityMode(DSE_6_8);
         Map<String, String> digests = new LinkedHashMap<>();
         for (String[] table : tables)
         {
-            String digest = digests(String.format("SELECT c FROM %s WHERE k = 0", KEYSPACE + '.' + table[1]), nowInSec);
+            String read = String.format("SELECT c FROM %s WHERE k = 0", KEYSPACE + '.' + table[1]);
+            DatabaseDescriptor.setStorageCompatibilityMode(DSE_6_8);
+            String digest = digests(read, nowInSec);
             assertThat(digest).as(table[0]).isEqualTo(digests(String.format("SELECT c FROM %s WHERE k = 0", KEYSPACE + '.' + table[2]), nowInSec));
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
+            assertThat(digests(read, nowInSec)).as(table[0]).isEqualTo(digest);
             digests.put(table[0], digest);
         }
         assertThat(new HashSet<>(digests.values())).as(digests.toString()).hasSize(1);

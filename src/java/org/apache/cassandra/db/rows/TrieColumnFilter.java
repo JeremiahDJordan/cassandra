@@ -69,7 +69,7 @@ public class TrieColumnFilter
     /// - the trie is restricted to only the fetched columns
     /// - columns that are fetched but not queried have their cell values dropped, and their cells older than the
     ///   row's primary key liveness skipped (as done by `BTreeRow.filter` and by sstable reads, see `#10657`), except,
-    ///   in the DSE modes, those of a complex column (see `ApacheUpgradePath#mayHaveDseModeNodes`)
+    ///   in the DSE modes, those of a complex column (see `ApacheUpgradePath#mayHaveAnyDseModeNodes`)
     /// - complex columns are restricted to their subselections, if any are specified, preserving the complex deletion
     /// - the row deletion is preserved
     ///
@@ -140,7 +140,7 @@ public class TrieColumnFilter
         Boundary dropValueStart = new Boundary(null, dropValue, dropValue);
         Boundary dropValueEnd = new Boundary(dropValue, null, dropValue);
         boolean keepsOlderComplexCells = rowLivenessTimestamp != LivenessInfo.NO_TIMESTAMP
-                                         && ApacheUpgradePath.mayHaveDseModeNodes();
+                                         && ApacheUpgradePath.mayHaveAnyDseModeNodes();
 
         for (ColumnMetadata column : columns)
         {

@@ -118,9 +118,11 @@ public class VersionSupportedFeaturesTest extends AbstractTestVersionSupportedFe
                 assertThat(format.getLatestVersion().version).describedAs(compatibilityMode.toString()).isEqualTo(expected);
                 assertThat(format.getVersion(expected).isLatestVersion()).describedAs(compatibilityMode.toString()).isTrue();
                 assertThat(format.getVersion("da").isCompatible()).describedAs(compatibilityMode.toString()).isTrue();
-                assertThat(format.getVersion("da").isNewerThanStorageCompatibilityMode()).describedAs(compatibilityMode.toString()).isEqualTo(!expected.equals("da"));
-                assertThat(format.getVersion("cc").isNewerThanStorageCompatibilityMode()).describedAs(compatibilityMode.toString()).isEqualTo(expected.equals("bb"));
-                assertThat(format.getVersion("bb").isNewerThanStorageCompatibilityMode()).describedAs(compatibilityMode.toString()).isFalse();
+                // DSE 5.1 reads no bti sstable
+                boolean noBti = compatibilityMode == StorageCompatibilityMode.DSE_5_1;
+                assertThat(format.getVersion("da").isNewerThanStorageCompatibilityMode()).describedAs(compatibilityMode.toString()).isEqualTo(noBti || !expected.equals("da"));
+                assertThat(format.getVersion("cc").isNewerThanStorageCompatibilityMode()).describedAs(compatibilityMode.toString()).isEqualTo(noBti || expected.equals("bb"));
+                assertThat(format.getVersion("bb").isNewerThanStorageCompatibilityMode()).describedAs(compatibilityMode.toString()).isEqualTo(noBti);
             }
         }
         finally
