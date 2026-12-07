@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.Test;
@@ -30,6 +31,7 @@ import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.distributed.Cluster;
@@ -37,8 +39,12 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.test.sai.SAIUtil;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
+import org.apache.cassandra.utils.Shared;
 import org.assertj.core.api.Assertions;
+import org.awaitility.Awaitility;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_READ_ITERATION_DELAY_MS;
@@ -48,7 +54,7 @@ import static org.psjava.util.AssertStatus.assertTrue;
 
 public class TimeoutAbortTest extends TestBaseImpl
 {
-    private static final long SAI_READ_TIMEOUT_MS = 200;
+    private static final long SAI_READ_TIMEOUT_MS = 1000;
 
     @Test
     public void timeoutTest() throws IOException, InterruptedException
@@ -93,10 +99,17 @@ public class TimeoutAbortTest extends TestBaseImpl
             cluster.schemaChange(withKeyspace("create custom index on %s.tbl (v) using 'StorageAttachedIndex'"));
             SAIUtil.waitForIndexQueryableOnFirstNode(cluster, KEYSPACE);
             cluster.coordinator(1).execute(withKeyspace("insert into %s.tbl (id, ck, v) values (1, 1, 1)"), ConsistencyLevel.ONE);
+            SharedState.saiAborted.set(false);
 
             // the read of the coordinator's own replica, aborted by SAI at its deadline
             Assertions.assertThatThrownBy(() -> cluster.coordinator(1).execute(withKeyspace("select * from %s.tbl where id = 1 and v = 1"), ConsistencyLevel.ONE))
                       .is(isThrowable(ReadTimeoutException.class));
+
+            // the SAI timeout is not logged as an uncaught exception
+            Awaitility.await().until(SharedState.saiAborted::get);
+            Awaitility.await().until(() -> cluster.get(1).callOnInstance(() -> Stage.READ.executor().getActiveTaskCount()) == 0);
+            Assertions.assertThat(cluster.get(1).logs().grepForErrors().getResult())
+                      .noneMatch(error -> error.contains(AbortedOperationException.class.getName()));
         }
     }
 
@@ -110,6 +123,11 @@ public class TimeoutAbortTest extends TestBaseImpl
                            .intercept(MethodDelegation.to(SlowSAISearch.class))
                            .make()
                            .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
+            new ByteBuddy().rebase(QueryContext.class)
+                           .method(named("checkpoint"))
+                           .intercept(MethodDelegation.to(SlowSAISearch.class))
+                           .make()
+                           .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
         }
 
         @SuppressWarnings("unused")
@@ -119,5 +137,25 @@ public class TimeoutAbortTest extends TestBaseImpl
             Uninterruptibles.sleepUninterruptibly(SAI_READ_TIMEOUT_MS * 2, TimeUnit.MILLISECONDS);
             return zuper.call();
         }
+
+        @SuppressWarnings("unused")
+        public static void checkpoint(@SuperCall Callable<Void> zuper) throws Exception
+        {
+            try
+            {
+                zuper.call();
+            }
+            catch (AbortedOperationException e)
+            {
+                SharedState.saiAborted.set(true);
+                throw e;
+            }
+        }
+    }
+
+    @Shared
+    public static class SharedState
+    {
+        public static final AtomicBoolean saiAborted = new AtomicBoolean();
     }
 }
