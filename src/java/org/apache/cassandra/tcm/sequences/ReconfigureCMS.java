@@ -196,6 +196,7 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
             throw new IllegalStateException(String.format("Can not advance in-progress sequence, since its kind is %s, but not %s", sequence.kind(), MultiStepOperation.Kind.RECONFIGURE_CMS));
 
         ReconfigureCMS transitionCMS = (ReconfigureCMS) sequence;
+        String failed = "The CMS reconfiguration failed";
         try
         {
             if (transitionCMS.next.activeTransition != null)
@@ -206,22 +207,26 @@ public class ReconfigureCMS extends MultiStepOperation<AdvanceCMSReconfiguration
                 ActiveTransition activeTransition = transitionCMS.next.activeTransition;
                 InetAddressAndPort endpoint = metadata.directory.endpoint(activeTransition.nodeId);
                 Replica replica = new Replica(endpoint, entireRange, true);
+                failed = "Some data streaming failed";
                 streamRanges(replica, activeTransition.streamCandidates(metadata.directory));
             }
             else
             {
                 // Run a paxos repair before starting either the addition or removal of a CMS member, where in both
                 // cases there is no active transition.
+                failed = "The Paxos repair for the CMS reconfiguration failed";
                 repairPaxosForCMSTopologyChange();
             }
 
             // Commit the next step in the sequence
+            failed = "Committing the next step of the CMS reconfiguration failed";
             ClusterMetadataService.instance().commit(transitionCMS.next);
             return SequenceState.continuable();
         }
         catch (Throwable t)
         {
-            String message = "Some data streaming failed. Use nodetool to check CMS reconfiguration state and resume. " +
+            // the cause stays out of the error, as nodetool prints only the deepest cause and it may not serialize
+            String message = failed + " (" + t + "). Use nodetool to check CMS reconfiguration state and resume. " +
                              "For more, see `nodetool help cms reconfigure`.";
             logger.warn(message, t);
             return SequenceState.error(new RuntimeException(message));

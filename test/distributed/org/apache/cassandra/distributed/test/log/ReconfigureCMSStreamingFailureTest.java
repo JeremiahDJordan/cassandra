@@ -60,7 +60,8 @@ public class ReconfigureCMSStreamingFailureTest extends TestBaseImpl
                    .nodetoolResult("cms", "reconfigure", "3")
                    .asserts()
                    .failure()
-                   .stderrContains("Some data streaming failed. Use nodetool to check CMS reconfiguration state and resume.");
+                   .stderrContains("Some data streaming failed (java.io.IOException: failed to connect to ")
+                   .stderrContains("Use nodetool to check CMS reconfiguration state and resume.");
             String status = cluster.get(1).nodetoolResult("cms", "reconfigure", "--status").getStdout();
             assertTrue(status.contains("ACTIVE: [/127.0.0"));
             assertTrue(status.contains("ADDITIONS: [/127.0.0"));
@@ -76,13 +77,31 @@ public class ReconfigureCMSStreamingFailureTest extends TestBaseImpl
         }
     }
 
+    @Test
+    public void testNodetoolFailureWhenPaxosRepairFails() throws IOException
+    {
+        try (Cluster cluster = init(builder().withNodes(3)
+                                             .withConfig(c -> c.with(Feature.NETWORK))
+                                             .withInstanceInitializer(BB::install)
+                                             .start()))
+        {
+            cluster.forEach(i -> i.runOnInstance(() -> BB.failPaxosRepair.set(true)));
+            cluster.get(1)
+                   .nodetoolResult("cms", "reconfigure", "3")
+                   .asserts()
+                   .failure()
+                   .stderrContains("The Paxos repair for the CMS reconfiguration failed (java.lang.IllegalStateException: Insufficient live nodes to repair paxos). Use nodetool");
+        }
+    }
+
     public static class BB
     {
         public static AtomicBoolean failStreaming = new AtomicBoolean(false);
+        public static AtomicBoolean failPaxosRepair = new AtomicBoolean(false);
         public static void install(ClassLoader cl, int i)
         {
             new ByteBuddy().rebase(ReconfigureCMS.class)
-                           .method(named("streamRanges"))
+                           .method(named("streamRanges").or(named("repairPaxosForCMSTopologyChange")))
                            .intercept(MethodDelegation.to(BB.class))
                            .make()
                            .load(cl, ClassLoadingStrategy.Default.INJECTION);
@@ -94,6 +113,14 @@ public class ReconfigureCMSStreamingFailureTest extends TestBaseImpl
         {
             if (failStreaming.get())
                 throw new IOException("failed to connect to " + replicaForStreaming.endpoint() + " for streaming data");
+
+            zuper.call();
+        }
+
+        public static void repairPaxosForCMSTopologyChange(@SuperCall Callable<Void> zuper) throws Exception
+        {
+            if (failPaxosRepair.get())
+                throw new IllegalStateException("Insufficient live nodes to repair paxos");
 
             zuper.call();
         }
