@@ -35,6 +35,8 @@ import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.google.common.collect.ImmutableList;
+
 import org.apache.commons.io.FileUtils;
 import org.junit.After;
 import org.junit.Before;
@@ -48,15 +50,21 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Directories;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.virtual.PartitionKeyStatsTable;
+import org.apache.cassandra.db.virtual.VirtualKeyspace;
+import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Range;
@@ -99,6 +107,7 @@ public class SSTableWithZeroCopyMetadataTest
 
     private static final String KEYSPACE = "ZeroCopyStreamingTest";
     private static final String TABLE = "Standard1";
+    private static final String VIRTUAL_KEYSPACE = "zcs_views";
 
     private static final Path UNCOMPRESSED_DATA_DIR = Paths.get("test/data/zcs/uncompressed");
     private static final Path COMPRESSED_DATA_DIR = Paths.get("test/data/zcs/compressed");
@@ -135,6 +144,7 @@ public class SSTableWithZeroCopyMetadataTest
         SchemaLoader.createKeyspace(KEYSPACE,
                                     KeyspaceParams.simple(1),
                                     SchemaLoader.standardCFMD(KEYSPACE, TABLE));
+        VirtualKeyspaceRegistry.instance.register(new VirtualKeyspace(VIRTUAL_KEYSPACE, ImmutableList.of(new PartitionKeyStatsTable(VIRTUAL_KEYSPACE))));
         MessagingService.instance().waitUntilListeningUnchecked();
         StorageService.instance.initServer();
     }
@@ -490,6 +500,43 @@ public class SSTableWithZeroCopyMetadataTest
         return keys;
     }
 
+    /**
+     * The partition key statistics of slices list the keys of each slice, with sizes that add up to the slice's data.
+     */
+    @Test
+    public void testPartitionKeyStatistics() throws IOException
+    {
+        realm.importNewSSTables(Collections.singleton(tableDataDir.toString()), false, false, false, false, false, false, false);
+        Map<DecoratedKey, Long> sstablesPerKey = new HashMap<>();
+        long dataSize = 0;
+        for (SSTableReader sstable : realm.getLiveSSTables())
+        {
+            assertThat(sstable.getSSTableMetadata().zeroCopyMetadata.exists()).isTrue();
+            try (KeyReader it = sstable.keyReader())
+            {
+                while (!it.isExhausted())
+                {
+                    sstablesPerKey.merge(sstable.decorateKey(it.key()), 1L, Long::sum);
+                    it.advance();
+                }
+            }
+            dataSize += sstable.uncompressedLength() - sstable.getDataFileSliceDescriptor().dataStart;
+        }
+
+        UntypedResultSet rows = QueryProcessor.executeInternal(String.format("SELECT key, size_estimate, sstables FROM %s.%s WHERE keyspace_name = ? AND table_name = ?",
+                                                                             VIRTUAL_KEYSPACE, PartitionKeyStatsTable.NAME),
+                                                               KEYSPACE, TABLE);
+        Map<DecoratedKey, Long> listed = new HashMap<>();
+        long listedSize = 0;
+        for (UntypedResultSet.Row row : rows)
+        {
+            listed.put(realm.decorateKey(metadataRef.get().partitionKeyType.fromString(row.getString("key"))), row.getLong("sstables"));
+            listedSize += row.getLong("size_estimate");
+        }
+        assertThat(listed).isEqualTo(sstablesPerKey);
+        assertThat(listedSize).isEqualTo(dataSize);
+    }
+
     private void checkScrubber(SSTableReader sstable)
     {
         IScrubber.Options options = IScrubber.options()
@@ -524,6 +571,7 @@ public class SSTableWithZeroCopyMetadataTest
         try (RandomAccessReader dataReader = sstable.openDataReader(ReadPattern.SEQUENTIAL))
         {
             checkAllKeysIterator(sstable, dataReader, keys);
+            checkKeyReaderFromKey(sstable, keys);
             checkSrubPartitionsIterator(sstable, dataReader, keys);
 
             // test getting and iterating over a single partition
@@ -594,6 +642,33 @@ public class SSTableWithZeroCopyMetadataTest
                 it.advance();
             }
         }
+    }
+
+    private static void checkKeyReaderFromKey(SSTableReader sstable, List<DecoratedKey> keys) throws IOException
+    {
+        assertThat(readKeys(sstable, sstable.getPartitioner().getMinimumToken().minKeyBound())).isEqualTo(keys);
+        assertThat(readKeys(sstable, keys.get(keys.size() / 2))).isEqualTo(keys.subList(keys.size() / 2, keys.size()));
+        assertThat(readKeys(sstable, sstable.getLast())).containsExactly(sstable.getLast());
+        assertThat(readKeys(sstable, sstable.getLast().getToken().maxKeyBound())).isEmpty();
+
+        try (KeyReader it = sstable.keyReader(sstable.getPartitioner().getMaximumTokenForSplitting().maxKeyBound()))
+        {
+            assertThat(it.isExhausted()).isTrue();
+        }
+    }
+
+    private static List<DecoratedKey> readKeys(SSTableReader sstable, PartitionPosition from) throws IOException
+    {
+        List<DecoratedKey> read = new ArrayList<>();
+        try (KeyReader it = sstable.keyReader(from))
+        {
+            while (!it.isExhausted())
+            {
+                read.add(sstable.decorateKey(it.key()));
+                it.advance();
+            }
+        }
+        return read;
     }
 
     private static void checkAllKeysIterator(SSTableReader sstable, RandomAccessReader dataReader, List<DecoratedKey> keys) throws IOException

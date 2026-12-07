@@ -139,9 +139,12 @@ public class BtiTableReader extends SSTableReaderWithFilter
     @Override
     public KeyReader keyReader(PartitionPosition key) throws IOException
     {
+        // a slice's index goes on past its last key
+        if (filterLast() && getLast().compareTo(key) < 0)
+            return PartitionIterator.empty(partitionIndex);
         return PartitionIterator.create(partitionIndex, metadata().partitioner, rowIndexFile, dfile,
-                                        key, -1,
-                                        metadata().partitioner.getMaximumTokenForSplitting().maxKeyBound(), 0,
+                                        filterFirst() && getFirst().compareTo(key) > 0 ? getFirst() : key, -1,
+                                        filterLast() ? getLast() : metadata().partitioner.getMaximumTokenForSplitting().maxKeyBound(), 0,
                                         descriptor.version);
     }
 
