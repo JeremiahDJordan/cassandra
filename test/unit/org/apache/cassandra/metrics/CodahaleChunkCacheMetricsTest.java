@@ -26,12 +26,16 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import com.codahale.metrics.Meter;
+import com.codahale.metrics.Metric;
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.utils.MBeanWrapper;
 import org.assertj.core.api.Assertions;
 import org.mockito.Mockito;
 
+import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
@@ -81,6 +85,26 @@ public class CodahaleChunkCacheMetricsTest
 
         // Verify hitrate
         assertEquals(0.9, chunkCacheMetrics.hitRate(), 0.0);
+    }
+
+    @Test
+    public void testRegisteredMeters()
+    {
+        chunkCacheMetrics.recordHits(3);
+        chunkCacheMetrics.recordMisses(2);
+
+        assertEquals(3, registeredMeter("Hits").getCount());
+        assertEquals(2, registeredMeter("Misses").getCount());
+        assertEquals(5, registeredMeter("Requests").getCount());
+    }
+
+    private static Meter registeredMeter(String name)
+    {
+        CassandraMetricsRegistry.MetricName metricName = DefaultNameFactory.createMetricName("Cache", name, "ChunkCache");
+        assertTrue(MBeanWrapper.instance.isRegistered(metricName.getMBeanName()));
+        Metric metric = Metrics.getMetrics().get(metricName.getMetricName());
+        assertTrue(metric instanceof Meter);
+        return (Meter) metric;
     }
 
     @Test
