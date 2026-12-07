@@ -57,8 +57,11 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.io.sstable.format.FilterComponent;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.keycache.KeyCacheSupport;
@@ -73,6 +76,7 @@ import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamPlan;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.TimeUUID;
 
@@ -328,6 +332,47 @@ public class LegacySSTableTest
         {
             streamLegacyTables(legacyVersion);
             verifyReads(legacyVersion);
+        }
+    }
+
+    @Test
+    public void testRebuildMissingFilter() throws IOException
+    {
+        // sstables before big na keep their filter in the old layout, and it is saved in that layout
+        for (String legacyVersion : legacyVersions)
+        {
+            String table = String.format("legacy_%s_simple", legacyVersion);
+            File dir = new File(tempFolder.newFolder("filter-" + legacyVersion, LEGACY_TABLES_KEYSPACE, table));
+            copySstablesToTestData(legacyVersion, table, dir);
+            ColumnFamilyStore cfs = Keyspace.open(LEGACY_TABLES_KEYSPACE).getColumnFamilyStore(table);
+            for (File dataFile : dir.tryList(f -> f.name().endsWith("-Data.db")))
+            {
+                Descriptor descriptor = Descriptor.fromFile(dataFile);
+                descriptor.fileFor(Components.FILTER).delete();
+                SSTableReader sstable = SSTableReader.open(cfs, descriptor);
+                try (IFilter saved = FilterComponent.load(descriptor))
+                {
+                    assertTrue(sstable.descriptor.toString(), ((SSTableReaderWithFilter) sstable).getFilterOffHeapSize() > 0);
+                    assertFilterHasAllKeys(sstable, saved);
+                }
+                finally
+                {
+                    sstable.selfRef().release();
+                }
+            }
+        }
+    }
+
+    private static void assertFilterHasAllKeys(SSTableReader sstable, IFilter filter) throws IOException
+    {
+        assertTrue(sstable.descriptor.toString(), filter.isInformative());
+        try (KeyReader keys = sstable.keyReader())
+        {
+            while (!keys.isExhausted())
+            {
+                assertTrue(sstable.descriptor.toString(), filter.isPresent(sstable.decorateKey(keys.key())));
+                keys.advance();
+            }
         }
     }
 
