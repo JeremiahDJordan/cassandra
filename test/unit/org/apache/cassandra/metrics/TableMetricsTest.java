@@ -19,7 +19,9 @@
 package org.apache.cassandra.metrics;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -446,6 +448,27 @@ public class TableMetricsTest
                   .untilAsserted(() -> assertEquals(partitionCount, (long) cfs.metric.estimatedPartitionCountInSSTablesCached.getValue()));
     }
 
+
+    @Test
+    public void testNamesReadRecordedOncePerRead() throws Exception
+    {
+        ColumnFamilyStore cfs = recreateTable();
+        session.execute(String.format("INSERT INTO %s.%s (id, val1, val2) VALUES (1, 'a', 'a')", KEYSPACE, TABLE));
+        cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+
+        long reads = cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount();
+        cfs.metric.topReadPartitionFrequency.beginSampling(5, 240_000);
+
+        session.execute(String.format("SELECT val2 FROM %s.%s WHERE id = 1 AND val1 = 'a'", KEYSPACE, TABLE));
+        assertEquals(reads + 1, cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount());
+        session.execute(String.format("SELECT val2 FROM %s.%s WHERE id = 1 AND val1 = 'b'", KEYSPACE, TABLE));
+        assertEquals(reads + 2, cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount());
+        Sampler.samplerExecutor.submit(() -> {}).get(60, TimeUnit.SECONDS);
+
+        List<Sampler.Sample<ByteBuffer>> samples = cfs.metric.topReadPartitionFrequency.finishSampling(5);
+        assertEquals(1, samples.size());
+        assertEquals(1, samples.get(0).count);
+    }
 
     @Test
     public void testWriteRequestsCounter()
