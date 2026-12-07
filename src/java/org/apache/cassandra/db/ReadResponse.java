@@ -68,7 +68,7 @@ public abstract class ReadResponse
 
     private static boolean digestsAsRead(UnfilteredPartitionIterator data, ReadCommand command)
     {
-        return ApacheUpgradePath.mayHaveDseModeNodes() && command.isSinglePartitionRead() && hasFrozenUdtColumn(data.metadata());
+        return ApacheUpgradePath.dseModeInRing().isDse() && command.isSinglePartitionRead() && hasFrozenUdtColumn(data.metadata());
     }
 
     /**

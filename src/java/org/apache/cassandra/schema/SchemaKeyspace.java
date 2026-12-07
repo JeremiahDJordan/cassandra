@@ -53,6 +53,7 @@ import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.*;
+import org.apache.cassandra.db.compaction.LeveledCompactionStrategy;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
@@ -819,12 +820,12 @@ public final class SchemaKeyspace
 
     /**
      * Whether the deterministic and monotonic columns are written to the functions or aggregates schema table: the
-     * table has them, and this node doesn't use Apache's schema columns, which have none of them (see
-     * {@link ApacheUpgradePath#usesApacheSchemaColumns()}).
+     * table has them, and this node doesn't use Apache's or DSE 5.1's schema columns, which have none of them (see
+     * {@link ApacheUpgradePath#usesApacheSchemaColumns()}, {@link ApacheUpgradePath#dseModeInRing()}).
      */
     private static boolean writesDeterminism(TableMetadata schemaTable)
     {
-        return isWritable(schemaTable, "deterministic") && !ApacheUpgradePath.usesApacheSchemaColumns();
+        return isWritable(schemaTable, "deterministic") && !ApacheUpgradePath.usesApacheSchemaColumns() && ApacheUpgradePath.dseModeInRing() != StorageCompatibilityMode.DSE_5_1;
     }
 
     /**
@@ -941,15 +942,16 @@ public final class SchemaKeyspace
      * will be converted into UUID which would act as content-based version of the schema.
      * While this node uses Apache's schema columns (see {@link ApacheUpgradePath#usesApacheSchemaColumns()}), only the
      * columns of Apache Cassandra 5.0's schema tables are read, so that the digest equals the one Apache Cassandra 5.0
-     * nodes compute. While it uses DSE's (see {@link ApacheUpgradePath#mayHaveAnyDseModeNodes()}), the tables the DSE
+     * nodes compute. While it uses DSE's (see {@link ApacheUpgradePath#dseModeInRing()}), the tables the DSE
      * release hashes are read in its order over its columns, so that the digest equals the one DSE nodes compute.
      */
     public static UUID calculateSchemaDigest()
     {
         Digest digest = Digest.forSchema();
-        if (ApacheUpgradePath.mayHaveAnyDseModeNodes())
+        StorageCompatibilityMode dseMode = ApacheUpgradePath.dseModeInRing();
+        if (dseMode.isAnyDse())
         {
-            for (TableMetadata dseTable : ApacheUpgradePath.mayHaveDse51ModeNodes() ? DSE_51_DIGEST_TABLE_METADATA : DSE_DIGEST_TABLE_METADATA)
+            for (TableMetadata dseTable : dseMode == StorageCompatibilityMode.DSE_5_1 ? DSE_51_DIGEST_TABLE_METADATA : DSE_DIGEST_TABLE_METADATA)
                 digest(getReadCommandForTableSchema(dseTable), digest);
             return UUID.nameUUIDFromBytes(digest.digest());
         }
@@ -1035,7 +1037,7 @@ public final class SchemaKeyspace
 
         for (String table : ALL)
         {
-            if (!table.equals(COLUMN_MASKS) || !ApacheUpgradePath.mayHaveAnyDseModeNodes())
+            if (!table.equals(COLUMN_MASKS) || !ApacheUpgradePath.dseModeInRing().isAnyDse())
                 convertSchemaToMutations(mutationMap, table);
         }
 
@@ -1073,7 +1075,9 @@ public final class SchemaKeyspace
         // This method is used during schema migration tasks, and if cdc is disabled, we want to force excluding the
         // 'cdc' column from the TABLES/VIEWS schema table because it is problematic if received by older nodes (see #12236
         // and #12697). Otherwise though, we just simply "buffer" the content of the partition into a PartitionUpdate.
-        if (DatabaseDescriptor.isCDCEnabled() || !TABLES_WITH_CDC_ADDED.contains(partition.metadata().name))
+        // DSE 5.1 nodes have the column and hash it.
+        if (DatabaseDescriptor.isCDCEnabled() || !TABLES_WITH_CDC_ADDED.contains(partition.metadata().name)
+            || ApacheUpgradePath.dseModeInRing() == StorageCompatibilityMode.DSE_5_1)
             return PartitionUpdate.fromIterator(partition, filter);
 
         // We want to skip the 'cdc' column. A simple solution for that is based on the fact that
@@ -1138,7 +1142,7 @@ public final class SchemaKeyspace
 
         for (TableMetadata schemaTable : allTableMetadata())
         {
-            if ((schemaTable != ColumnMasks || !ApacheUpgradePath.mayHaveAnyDseModeNodes()) && (schemaTable != HiddenColumns || hasDseFormatView(keyspace)))
+            if ((schemaTable != ColumnMasks || !ApacheUpgradePath.dseModeInRing().isAnyDse()) && (schemaTable != HiddenColumns || hasDseFormatView(keyspace)))
                 builder.update(schemaTable).delete();
         }
 
@@ -1210,6 +1214,9 @@ public final class SchemaKeyspace
 
     private static void addTableParamsToRowBuilder(TableParams params, TableMetadata schemaTable, Row.SimpleBuilder builder)
     {
+        // DSE 5.1's tables and views schema tables have no additional_write_policy and read_repair, whose values are
+        // checked to be the defaults (see SchemaCompatibility), and DSE 5.1 refuses LCS's thresholds
+        boolean dse51 = ApacheUpgradePath.dseModeInRing() == StorageCompatibilityMode.DSE_5_1;
         builder.add("bloom_filter_fp_chance", params.bloomFilterFpChance)
                .add("comment", params.comment)
                .add("dclocal_read_repair_chance", 0.0) // no longer used, left for drivers' sake
@@ -1220,17 +1227,18 @@ public final class SchemaKeyspace
                .add("min_index_interval", params.minIndexInterval)
                .add("read_repair_chance", 0.0) // no longer used, left for drivers' sake
                .add("speculative_retry", speculativeRetryText(params.speculativeRetry))
-               .add("additional_write_policy", speculativeRetryText(params.additionalWritePolicy))
                .add("crc_check_chance", params.crcCheckChance)
                .add("caching", params.caching.asMap())
-               .add("compaction", params.compaction.asMap())
+               .add("compaction", dse51 ? withoutLeveledThresholds(params.compaction) : params.compaction.asMap())
                .add("compression", params.compression.asMap())
-               .add("read_repair", params.readRepair.toString())
                .add("extensions", params.extensions);
+        if (!dse51)
+            builder.add("additional_write_policy", speculativeRetryText(params.additionalWritePolicy))
+                   .add("read_repair", params.readRepair.toString());
 
         // Only add CDC-enabled flag to schema if it's enabled on the node. This is to work around RTE's post-8099 if a 3.8+
         // node sends table schema to a < 3.8 versioned node with an unknown column.
-        if (DatabaseDescriptor.isCDCEnabled())
+        if (DatabaseDescriptor.isCDCEnabled() || dse51)
             builder.add("cdc", params.cdc);
 
         // As above, only add the memtable column if the table uses a non-default memtable configuration to avoid RTE
@@ -1268,11 +1276,29 @@ public final class SchemaKeyspace
 
     /**
      * A speculative retry policy as it is written to the schema tables: NEVER as NONE while this node uses DSE's schema
-     * columns (see {@link ApacheUpgradePath#mayHaveAnyDseModeNodes()}), as DSE reads only that name of it.
+     * columns (see {@link ApacheUpgradePath#dseModeInRing()}), as DSE reads only that name of it, and a
+     * percentile as {@code NPERCENTILE} while it uses DSE 5.1's, the only form DSE 5.1 reads.
      */
     private static String speculativeRetryText(SpeculativeRetryPolicy policy)
     {
-        return policy.kind() == SpeculativeRetryPolicy.Kind.NEVER && ApacheUpgradePath.mayHaveAnyDseModeNodes() ? "NONE" : policy.toString();
+        if (policy.kind() == SpeculativeRetryPolicy.Kind.NEVER && ApacheUpgradePath.dseModeInRing().isAnyDse())
+            return "NONE";
+        if (policy.kind() == SpeculativeRetryPolicy.Kind.PERCENTILE && ApacheUpgradePath.dseModeInRing() == StorageCompatibilityMode.DSE_5_1)
+        {
+            String text = policy.toString();
+            return text.substring(0, text.length() - 1) + "PERCENTILE";
+        }
+        return policy.toString();
+    }
+
+    private static Map<String, String> withoutLeveledThresholds(CompactionParams compaction)
+    {
+        if (!LeveledCompactionStrategy.class.equals(compaction.klass()))
+            return compaction.asMap();
+        Map<String, String> options = new HashMap<>(compaction.asMap());
+        options.remove(CompactionParams.Option.MIN_THRESHOLD.toString());
+        options.remove(CompactionParams.Option.MAX_THRESHOLD.toString());
+        return options;
     }
 
     private static void addAlterTableToSchemaMutation(TableMetadata oldTable, TableMetadata newTable, Mutation.SimpleBuilder builder)
@@ -1413,7 +1439,7 @@ public final class SchemaKeyspace
             // since those won't know what to do with the mask mutations. Thus, we don't support DDM on those keyspaces.
             assert mask == null : "Dynamic data masking shouldn't be used on system distributed keyspaces";
         }
-        else if (!ApacheUpgradePath.mayHaveAnyDseModeNodes())
+        else if (!ApacheUpgradePath.dseModeInRing().isAnyDse())
         {
             Row.SimpleBuilder maskBuilder = builder.update(ColumnMasks).row(table.name, column.name.toString());
 
@@ -1461,11 +1487,13 @@ public final class SchemaKeyspace
 
     private static void addDroppedColumnToSchemaMutation(TableMetadata table, DroppedColumn column, Mutation.SimpleBuilder builder)
     {
-        builder.update(DroppedColumns)
-               .row(table.name, column.column.name.toString())
-               .add("dropped_time", new Date(TimeUnit.MICROSECONDS.toMillis(column.droppedTime)))
-               .add("type", column.column.type.asCQL3Type().toSchemaString())
-               .add("kind", column.column.kind.toString().toLowerCase());
+        Row.SimpleBuilder row = builder.update(DroppedColumns)
+                                       .row(table.name, column.column.name.toString())
+                                       .add("dropped_time", new Date(TimeUnit.MICROSECONDS.toMillis(column.droppedTime)))
+                                       .add("type", column.column.type.asCQL3Type().toSchemaString());
+        // DSE 5.1's dropped_columns has no kind, as in 3.x
+        if (ApacheUpgradePath.dseModeInRing() != StorageCompatibilityMode.DSE_5_1)
+            row.add("kind", column.column.kind.toString().toLowerCase());
     }
 
     private static void dropDroppedColumnFromSchemaMutation(TableMetadata table, DroppedColumn column, Mutation.SimpleBuilder builder)

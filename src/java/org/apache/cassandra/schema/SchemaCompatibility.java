@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
@@ -58,7 +59,9 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.KeyspaceMetadata.KeyspaceDiff;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
+import org.apache.cassandra.service.reads.PercentileSpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
+import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -73,10 +76,11 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
  * and come from the schema being upgraded. The checks read this node's settings where Apache reads its own: memtable
  * configurations, auto-repair, custom vector index options and data directories.
  * <p>
- * DSE 6.8 and 6.9 write a pushed schema change to their schema tables before they load it, so a change they can't load
- * stops their next start. Their checks take the columns of DSE's schema tables, legacy secondary and storage-attached
+ * DSE writes a pushed schema change to its schema tables before it loads it, so a change it can't load stops its next
+ * start. The checks of DSE 6.8 and 6.9 take the columns of DSE's schema tables, legacy secondary and storage-attached
  * indexes and the DSE indexes this release loads as {@link NoopIndex}, as DSE 6.8.66 and 6.9.26 load them with their
- * default settings.
+ * default settings. Those of DSE 5.1 take what DSE 5.1.51 loads and, on its own next change of the element, accepts:
+ * Apache Cassandra 3.11's schema columns, options and names of at most 48 characters, and no storage-attached index.
  */
 public final class SchemaCompatibility
 {
@@ -86,7 +90,8 @@ public final class SchemaCompatibility
     {
         APACHE_5_0("Apache Cassandra 5.0"),
         DSE_6_8("DSE 6.8"),
-        DSE_6_9("DSE 6.9");
+        DSE_6_9("DSE 6.9"),
+        DSE_5_1("DSE 5.1");
 
         private final String description;
 
@@ -96,19 +101,12 @@ public final class SchemaCompatibility
         }
 
         /**
-         * The DSE release of {@code mode}, {@link StorageCompatibilityMode#DSE_6_8} or {@link StorageCompatibilityMode#DSE_6_9}.
+         * The DSE release of {@code mode}, a DSE mode.
          */
         public static Target dse(StorageCompatibilityMode mode)
         {
-            switch (mode)
-            {
-                case DSE_6_8:
-                    return DSE_6_8;
-                case DSE_6_9:
-                    return DSE_6_9;
-                default:
-                    throw new IllegalArgumentException("Not a DSE storage_compatibility_mode: " + mode);
-            }
+            Preconditions.checkArgument(mode.isAnyDse(), "Not a DSE storage_compatibility_mode: %s", mode);
+            return valueOf(mode.name());
         }
 
         private boolean isDse()
@@ -304,6 +302,19 @@ public final class SchemaCompatibility
                                                                                               "query_analyzer")
                                                                                          .build();
 
+    // cassandra-3.11 (DSE 5.1.51) LeveledCompactionStrategy#validateOptions, which refuses the thresholds this release
+    // gives every LCS table: they are taken at their defaults only, which the schema tables leave out for DSE 5.1
+    private static final String LEVELED_COMPACTION_STRATEGY = "org.apache.cassandra.db.compaction.LeveledCompactionStrategy";
+
+    // the strategies and options of DSE 5.1.51: DSE 6's without UnifiedCompactionStrategy, LCS's single_sstable_uplevel
+    // and the split_during_flush of TWCS and of the tiered time-window storage
+    private static final Map<String, Set<String>> DSE_51_COMPACTION_STRATEGY_OPTIONS =
+        ImmutableMap.copyOf(Maps.transformEntries(DSE_COMPACTION_STRATEGY_OPTIONS,
+                                                  (strategy, options) -> Sets.difference(options, ImmutableSet.of("single_sstable_uplevel", "split_during_flush"))));
+
+    // cassandra-3.11 CompressionParams (DSE 5.1.51)
+    private static final Set<String> DSE_51_COMPRESSION_OPTIONS = Sets.difference(COMPRESSION_OPTIONS, ImmutableSet.of("min_compress_ratio"));
+
     private SchemaCompatibility()
     {
     }
@@ -321,7 +332,7 @@ public final class SchemaCompatibility
         {
             checkKeyspace(target, keyspace, incompatibilities);
             keyspace.types.forEach(type -> checkType(target, type, incompatibilities));
-            keyspace.tables.forEach(table -> checkTable(target, table, incompatibilities));
+            keyspace.tables.forEach(table -> checkCreatedTable(target, table, incompatibilities));
             keyspace.views.forEach(view -> checkTable(target, view.metadata, incompatibilities));
             keyspace.userFunctions.udfs().forEach(function -> checkFunction(target, function, incompatibilities));
             keyspace.userFunctions.udas().forEach(aggregate -> checkAggregate(target, aggregate, incompatibilities));
@@ -333,7 +344,7 @@ public final class SchemaCompatibility
                 checkKeyspace(target, keyspaceDiff.after, incompatibilities);
             keyspaceDiff.types.created.forEach(type -> checkType(target, type, incompatibilities));
             keyspaceDiff.types.altered.forEach(altered -> checkType(target, altered.after, incompatibilities));
-            keyspaceDiff.tables.created.forEach(table -> checkTable(target, table, incompatibilities));
+            keyspaceDiff.tables.created.forEach(table -> checkCreatedTable(target, table, incompatibilities));
             keyspaceDiff.tables.altered.forEach(altered -> checkTable(target, altered.after, incompatibilities));
             keyspaceDiff.views.created.forEach(view -> checkTable(target, view.metadata, incompatibilities));
             keyspaceDiff.views.altered.forEach(altered -> checkTable(target, altered.after.metadata, incompatibilities));
@@ -427,7 +438,7 @@ public final class SchemaCompatibility
     private static void checkKeyspace(Target target, KeyspaceMetadata keyspace, List<String> incompatibilities)
     {
         String element = "keyspace " + keyspace.name;
-        if (keyspace.name.length() > NAME_LENGTH && !target.isDse())
+        if (keyspace.name.length() > NAME_LENGTH && (!target.isDse() || target == Target.DSE_5_1))
             incompatibilities.add(String.format("%s: name longer than %d characters", element, NAME_LENGTH));
         checkClass(element, "replication strategy", keyspace.params.replication.klass.getName(),
                    target.isDse() ? DSE_REPLICATION_CLASSES : REPLICATION_CLASSES, incompatibilities);
@@ -442,12 +453,22 @@ public final class SchemaCompatibility
         type.fieldTypes().forEach(fieldType -> checkDataType(target, element, fieldType, incompatibilities));
     }
 
+    private static void checkCreatedTable(Target target, TableMetadata table, List<String> incompatibilities)
+    {
+        checkTable(target, table, incompatibilities);
+        // DSE 5.1 has compact tables, whose options can be altered, but not this release's new ones
+        if (table.isCompactTable() && target == Target.DSE_5_1)
+            incompatibilities.add("table " + table.keyspace + '.' + table.name + ": COMPACT STORAGE");
+    }
+
     private static void checkTable(Target target, TableMetadata table, List<String> incompatibilities)
     {
         String element = (table.isView() ? "view " : "table ") + table.keyspace + '.' + table.name;
-        // DSE doesn't start with a compact table
-        if (table.isCompactTable() && target.isDse())
+        // DSE 6 doesn't start with a compact table
+        if (table.isCompactTable() && target.isDse() && target != Target.DSE_5_1)
             incompatibilities.add(element + ": COMPACT STORAGE");
+        if (table.name.length() > NAME_LENGTH && target == Target.DSE_5_1)
+            incompatibilities.add(String.format("%s: name longer than %d characters", element, NAME_LENGTH));
 
         for (ColumnMetadata column : table.columns())
         {
@@ -471,7 +492,7 @@ public final class SchemaCompatibility
         checkCompression(target, element, table.params.compression, incompatibilities);
 
         if (target.isDse())
-            checkDseTableParams(element, table.params, incompatibilities);
+            checkDseTableParams(target, element, table.params, incompatibilities);
         else if (table.params.memtable != MemtableParams.DEFAULT)
         {
             String key = table.params.memtable.configurationKey();
@@ -504,8 +525,17 @@ public final class SchemaCompatibility
      * The table options DSE doesn't have, as its tables schema table has no column for them, and the speculative retry
      * policies it doesn't parse.
      */
-    private static void checkDseTableParams(String element, TableParams params, List<String> incompatibilities)
+    private static void checkDseTableParams(Target target, String element, TableParams params, List<String> incompatibilities)
     {
+        if (target == Target.DSE_5_1)
+        {
+            if (params.readRepair != ReadRepairStrategy.BLOCKING)
+                incompatibilities.add(element + ": read_repair");
+            if (!params.additionalWritePolicy.equals(PercentileSpeculativeRetryPolicy.NINETY_NINE_P))
+                incompatibilities.add(element + ": additional_write_policy");
+            if (!params.autoRepair.equals(AutoRepairParams.DEFAULT))
+                incompatibilities.add(element + ": auto_repair");
+        }
         if (params.memtable != MemtableParams.DEFAULT)
             incompatibilities.add(element + ": memtable");
         if (!params.allowAutoSnapshot)
@@ -513,10 +543,12 @@ public final class SchemaCompatibility
         if (!params.incrementalBackups)
             incompatibilities.add(element + ": incremental_backups");
         checkDseSpeculativeRetry(element, "speculative_retry", params.speculativeRetry, incompatibilities);
-        checkDseSpeculativeRetry(element, "additional_write_policy", params.additionalWritePolicy, incompatibilities);
+        // DSE 5.1 has no additional_write_policy, refused above
+        if (target != Target.DSE_5_1)
+            checkDseSpeculativeRetry(element, "additional_write_policy", params.additionalWritePolicy, incompatibilities);
     }
 
-    // DSE 6.8.66 and 6.9.26 SpeculativeRetryParam has no MIN and MAX
+    // DSE 6.8.66, 6.9.26 and 5.1.51 SpeculativeRetryParam has no MIN and MAX
     private static void checkDseSpeculativeRetry(String element, String option, SpeculativeRetryPolicy policy, List<String> incompatibilities)
     {
         if (policy.kind() == SpeculativeRetryPolicy.Kind.HYBRID)
@@ -527,7 +559,8 @@ public final class SchemaCompatibility
     {
         Map<String, String> options = compaction.asMap();
         String strategy = compaction.klass().getName();
-        Map<String, Set<String>> strategies = target.isDse() ? DSE_COMPACTION_STRATEGY_OPTIONS : COMPACTION_STRATEGY_OPTIONS;
+        Map<String, Set<String>> strategies = target == Target.DSE_5_1 ? DSE_51_COMPACTION_STRATEGY_OPTIONS
+                                              : target.isDse() ? DSE_COMPACTION_STRATEGY_OPTIONS : COMPACTION_STRATEGY_OPTIONS;
         if (!checkClass(element, "compaction strategy", strategy, strategies.keySet(), incompatibilities)
             || !strategy.startsWith(APACHE_PACKAGE))
             return;
@@ -540,6 +573,9 @@ public final class SchemaCompatibility
             if (options.getOrDefault("tiering_strategy", "").endsWith("DateTieredStorageStrategy"))
                 strategyOptions = DSE_DATE_TIERED_STORAGE_OPTIONS;
         }
+        if (target == Target.DSE_5_1 && strategy.equals(LEVELED_COMPACTION_STRATEGY)
+            && !CompactionParams.DEFAULT_THRESHOLDS.equals(Maps.filterKeys(options, THRESHOLD_OPTIONS::contains)))
+            incompatibilities.add(String.format("%s: compaction options min_threshold and max_threshold of LeveledCompactionStrategy", element));
         for (String option : options.keySet())
         {
             if (!commonOptions.contains(option) && !strategyOptions.contains(option))
@@ -642,9 +678,10 @@ public final class SchemaCompatibility
             return;
 
         Set<String> compressorOptions = compressorOptions(target).get(compressor);
+        Set<String> compressionOptions = target == Target.DSE_5_1 ? DSE_51_COMPRESSION_OPTIONS : COMPRESSION_OPTIONS;
         for (String option : compression.asMap().keySet())
         {
-            if (!COMPRESSION_OPTIONS.contains(option) && !compressorOptions.contains(option))
+            if (!compressionOptions.contains(option) && !compressorOptions.contains(option))
                 incompatibilities.add(String.format("%s: compression option '%s' of %s", element, option, compression.klass().getSimpleName()));
         }
     }
@@ -719,7 +756,7 @@ public final class SchemaCompatibility
         String indexClass = index.options.get(IndexTarget.CUSTOM_INDEX_OPTION_NAME);
         if (NoopIndex.isDseStandIn(indexClass))
             return;
-        if (!DSE_STORAGE_ATTACHED_INDEX_CLASSES.contains(indexClass))
+        if (!DSE_STORAGE_ATTACHED_INDEX_CLASSES.contains(indexClass) || target == Target.DSE_5_1)
         {
             incompatibilities.add(String.format("%s: index class '%s'", element, indexClass));
             return;
@@ -761,7 +798,7 @@ public final class SchemaCompatibility
     private static void checkFunction(Target target, UDFunction function, List<String> incompatibilities)
     {
         String element = "function " + function.name();
-        if (!target.isDse() && (function.isDeterministic() || function.isMonotonic() || !function.monotonicOn().isEmpty()))
+        if ((!target.isDse() || target == Target.DSE_5_1) && (function.isDeterministic() || function.isMonotonic() || !function.monotonicOn().isEmpty()))
             incompatibilities.add(String.format("%s: DETERMINISTIC or MONOTONIC", element));
         function.argTypes().forEach(type -> checkDataType(target, element, type, incompatibilities));
         checkDataType(target, element, function.returnType(), incompatibilities);
@@ -770,10 +807,10 @@ public final class SchemaCompatibility
     private static void checkAggregate(Target target, UDAggregate aggregate, List<String> incompatibilities)
     {
         String element = "aggregate " + aggregate.name();
+        if ((!target.isDse() || target == Target.DSE_5_1) && aggregate.isDeterministic())
+            incompatibilities.add(String.format("%s: DETERMINISTIC", element));
         if (!target.isDse())
         {
-            if (aggregate.isDeterministic())
-                incompatibilities.add(String.format("%s: DETERMINISTIC", element));
             checkNativeFunction(element, aggregate.stateFunction(), incompatibilities);
             if (aggregate.finalFunction() != null)
                 checkNativeFunction(element, aggregate.finalFunction(), incompatibilities);
@@ -794,7 +831,7 @@ public final class SchemaCompatibility
     {
         AbstractType<?> unwrapped = type.unwrap();
         if ((target == Target.APACHE_5_0 && (unwrapped instanceof AbstractGeometricType || unwrapped instanceof DateRangeType))
-            || (target == Target.DSE_6_8 && unwrapped instanceof VectorType)
+            || ((target == Target.DSE_6_8 || target == Target.DSE_5_1) && unwrapped instanceof VectorType)
             || (target == Target.DSE_6_9 && unwrapped instanceof VectorType && !(((VectorType<?>) unwrapped).elementType instanceof FloatType)))
         {
             incompatibilities.add(String.format("%s: type %s", element, unwrapped.asCQL3Type()));

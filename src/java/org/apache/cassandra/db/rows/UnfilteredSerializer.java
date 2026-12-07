@@ -662,7 +662,7 @@ public class UnfilteredSerializer
         if (helper.includes(column))
         {
             // DSE 6.8 and 6.9 digest a frozen UDT value read from an sstable with the type its header records
-            ColumnMetadata cellColumn = header.hasUdtColumnsAsWritten() && column.type.isUDT() && ApacheUpgradePath.mayHaveDseModeNodes()
+            ColumnMetadata cellColumn = header.hasUdtColumnsAsWritten() && column.type.isUDT() && ApacheUpgradePath.dseModeInRing().isDse()
                                         ? header.columnAsWritten(column)
                                         : column;
             Cell<byte[]> cell = Cell.serializer.deserialize(in, rowLiveness, cellColumn, header, helper, ByteArrayAccessor.instance);

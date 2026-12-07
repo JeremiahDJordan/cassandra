@@ -158,10 +158,8 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
         SchemaTransformation transformation = this;
         if (ApacheUpgradePath.checksSchemaChanges())
             transformation = compatibleWith(SchemaCompatibility.Target.APACHE_5_0, "while the Apache upgrade path is active");
-        else if (ApacheUpgradePath.mayHaveDseModeNodes())
+        else if (ApacheUpgradePath.dseModeInRing().isAnyDse())
             transformation = compatibleWith(ApacheUpgradePath.dseSchemaTarget(), "in " + ApacheUpgradePath.dsePathDescription());
-        else if (!locally && ApacheUpgradePath.mayHaveAnyDseModeNodes())
-            throw ire("Schema changes are refused in %s", ApacheUpgradePath.dsePathDescription());
         if (ApacheUpgradePath.isOnDsePath())
             transformation = withoutViewChanges(transformation);
         SchemaTransformationResult result = Schema.instance.transform(transformation, locally);

@@ -17,6 +17,8 @@
 package org.apache.cassandra.schema;
 
 import java.net.UnknownHostException;
+import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -41,6 +43,7 @@ import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_5_1;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_6_8;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_6_9;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
@@ -49,8 +52,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Schema changes in storage_compatibility_mode DSE_6_8 and DSE_6_9, and in UPGRADING after them beside a node in one
- * of them: accepted when the DSE release loads the result, refused otherwise, and accepted in NONE.
+ * Schema changes in the DSE modes, and in UPGRADING after them beside a node in one of them: accepted when the DSE
+ * release loads the result, and accepts it on its own next change, refused otherwise, and accepted in NONE. In DSE_5_1
+ * the rows are written with DSE 5.1's columns and values.
  */
 public class DseSchemaCompatibilityTest extends CQLTester
 {
@@ -78,31 +82,51 @@ public class DseSchemaCompatibilityTest extends CQLTester
     @Test
     public void testAccepted() throws Throwable
     {
-        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ DSE_6_8, DSE_6_9 })
+        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ DSE_5_1, DSE_6_8, DSE_6_9 })
         {
+            boolean dse6 = mode != DSE_5_1;
             start(mode);
             createKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter1': 1}");
             createKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'EverywhereStrategy'}");
             String type = createType("CREATE TYPE %s (a int, b text)");
             schemaChange("ALTER TYPE " + KEYSPACE + '.' + type + " ADD c int");
-            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'LeveledCompactionStrategy', 'sstable_size_in_mb': '64', 'fanout_size': '8'} " +
-                        "AND compression = {'class': 'DeflateCompressor'} AND speculative_retry = '50ms'");
+            String leveled = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'LeveledCompactionStrategy', 'sstable_size_in_mb': '64', 'fanout_size': '8'} " +
+                                         "AND compression = {'class': 'DeflateCompressor'} AND speculative_retry = '50ms'");
             createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'compaction_window_unit': 'DAYS'} " +
                         "AND compression = {'class': 'LZ4Compressor', 'lz4_compressor_type': 'high'} AND default_time_to_live = 60 AND speculative_retry = 'ALWAYS'");
             String table = createTable("CREATE TABLE %s (k int, c int, v text, n int, b boolean, u " + type + ", d 'DateRangeType', p 'PointType', " +
-                                       "PRIMARY KEY (k, c))" + STCS + " AND speculative_retry = '99p' AND additional_write_policy = 'NONE'");
+                                       "PRIMARY KEY (k, c))" + STCS + " AND speculative_retry = '99p'" + (dse6 ? " AND additional_write_policy = 'NONE'" : ""));
             String name = KEYSPACE + '.' + table;
-            // DSE reads NEVER only as NONE
-            assertRows(execute("SELECT additional_write_policy FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?", KEYSPACE, table), row("NONE"));
             schemaChange("ALTER TABLE " + name + " ADD x int");
             schemaChange("ALTER TABLE " + name + " DROP u");
             schemaChange("ALTER TABLE " + name + " WITH comment = 'dse'");
             createIndex("CREATE INDEX ON %s (n) USING 'legacy_local_table'");
-            createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
-            createIndex("CREATE CUSTOM INDEX ON %s (x) USING 'org.apache.cassandra.index.sai.StorageAttachedIndex'");
+            if (dse6)
+            {
+                createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+                createIndex("CREATE CUSTOM INDEX ON %s (x) USING 'org.apache.cassandra.index.sai.StorageAttachedIndex'");
+            }
+            String deterministic = dse6 ? "DETERMINISTIC " : "";
             String function = createFunction(KEYSPACE, "int, int", "CREATE FUNCTION %s (a int, b int) CALLED ON NULL INPUT RETURNS int " +
-                                                                   "DETERMINISTIC LANGUAGE java AS 'return a == null || b == null ? null : a + b;'");
-            createAggregate(KEYSPACE, "int", "CREATE AGGREGATE %s (int) SFUNC " + shortFunctionName(function) + " STYPE int INITCOND 0 DETERMINISTIC");
+                                                                   deterministic + "LANGUAGE java AS 'return a == null || b == null ? null : a + b;'");
+            createAggregate(KEYSPACE, "int", "CREATE AGGREGATE %s (int) SFUNC " + shortFunctionName(function) + " STYPE int INITCOND 0 " + deterministic);
+
+            String tableRow = "SELECT %s FROM system_schema.tables WHERE keyspace_name = ? AND table_name = ?";
+            if (dse6)
+            {
+                // DSE reads NEVER only as NONE
+                assertRows(execute(String.format(tableRow, "additional_write_policy"), KEYSPACE, table), row("NONE"));
+            }
+            else
+            {
+                // DSE 5.1's values and columns: no thresholds for LCS, 99PERCENTILE, no additional_write_policy or read_repair
+                assertRows(execute(String.format(tableRow, "compaction, speculative_retry, additional_write_policy, read_repair"), KEYSPACE, leveled),
+                           row(ImmutableMap.of("class", "org.apache.cassandra.db.compaction.LeveledCompactionStrategy", "sstable_size_in_mb", "64", "fanout_size", "8"), "50ms", null, null));
+                assertRows(execute(String.format(tableRow, "speculative_retry"), KEYSPACE, table), row("99PERCENTILE"));
+                assertRows(execute("SELECT kind FROM system_schema.dropped_columns WHERE keyspace_name = ? AND table_name = ?", KEYSPACE, table), row((Object) null));
+                assertRows(execute("SELECT deterministic FROM system_schema.functions WHERE keyspace_name = ? AND function_name = ?", KEYSPACE, shortFunctionName(function)),
+                           row((Object) null));
+            }
             schemaChange("DROP TABLE " + name);
         }
     }
@@ -112,19 +136,21 @@ public class DseSchemaCompatibilityTest extends CQLTester
     {
         String table = createTable("CREATE TABLE %s (k int PRIMARY KEY, v text, n int, o boolean, t frozen<tuple<int, int>>, mb map<text, boolean>)" + STCS);
         String name = KEYSPACE + '.' + table;
-        Map<String, String> refusedByBoth = ImmutableMap.<String, String>builder()
+        Map<String, String> refusedByAll = ImmutableMap.<String, String>builder()
             .put("CREATE TABLE " + KEYSPACE + ".ucs (k int PRIMARY KEY) WITH compaction = {'class': 'UnifiedCompactionStrategy'}",
                  "compaction strategy org.apache.cassandra.db.compaction.UnifiedCompactionStrategy")
             .put("CREATE TABLE " + KEYSPACE + ".zstd (k int PRIMARY KEY)" + STCS + " AND compression = {'class': 'ZstdCompressor'}",
                  "compressor org.apache.cassandra.io.compress.ZstdCompressor")
-            .put("CREATE TABLE " + KEYSPACE + ".noop (k int PRIMARY KEY)" + STCS + " AND compression = {'class': 'NoopCompressor'}",
-                 "compressor org.apache.cassandra.io.compress.NoopCompressor")
             .put("CREATE TABLE " + KEYSPACE + ".memtable (k int PRIMARY KEY)" + STCS + " AND memtable = 'skiplist'", ": memtable")
             .put("ALTER TABLE " + name + " WITH allow_auto_snapshot = false", ": allow_auto_snapshot")
             .put("ALTER TABLE " + name + " WITH incremental_backups = false", ": incremental_backups")
             .put("CREATE TABLE " + KEYSPACE + ".compact (k int PRIMARY KEY, v int)" + STCS + " AND COMPACT STORAGE", ": COMPACT STORAGE")
-            .put("ALTER TABLE " + name + " WITH additional_write_policy = 'MIN(99p,50ms)'", ": additional_write_policy 'MIN(")
             .put("ALTER TABLE " + name + " ALTER v MASKED WITH DEFAULT", ": mask of column v")
+            .build();
+        Map<String, String> refusedByDse6 = ImmutableMap.<String, String>builder()
+            .put("CREATE TABLE " + KEYSPACE + ".noop (k int PRIMARY KEY)" + STCS + " AND compression = {'class': 'NoopCompressor'}",
+                 "compressor org.apache.cassandra.io.compress.NoopCompressor")
+            .put("ALTER TABLE " + name + " WITH additional_write_policy = 'MIN(99p,50ms)'", ": additional_write_policy 'MIN(")
             .put("CREATE INDEX sai_alias ON " + name + " (v) USING 'sai'", ": index class 'sai'")
             .put("CREATE CUSTOM INDEX custom ON " + name + " (v) USING 'org.apache.cassandra.index.StubIndex'", ": index class 'org.apache.cassandra.index.StubIndex'")
             .put("CREATE INDEX equals ON " + name + " (v) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false', 'equals_behaviour_when_analyzed': 'MATCH'}",
@@ -145,12 +171,38 @@ public class DseSchemaCompatibilityTest extends CQLTester
                                                           ": option 'maximum_node_connections'",
                                                           "CREATE INDEX hierarchy ON " + vectorTable + " (e) USING 'StorageAttachedIndex' WITH OPTIONS = {'enable_hierarchy': 'true'}",
                                                           ": option 'enable_hierarchy'");
+        String longName = "t" + "x".repeat(48);
+        String sfunc = shortFunctionName(createFunction(KEYSPACE, "int, int", "CREATE FUNCTION %s (s int, v int) CALLED ON NULL INPUT RETURNS int " +
+                                                                             "LANGUAGE java AS 'return s;'"));
+        Map<String, String> refusedBy51 = ImmutableMap.<String, String>builder()
+            .put("CREATE TABLE " + KEYSPACE + ".ratio (k int PRIMARY KEY)" + STCS + " AND compression = {'class': 'LZ4Compressor', 'min_compress_ratio': '1.1'}",
+                 "compression option 'min_compress_ratio'")
+            .put("CREATE TABLE " + KEYSPACE + ".leveled (k int PRIMARY KEY) WITH compaction = {'class': 'LeveledCompactionStrategy', 'min_threshold': '2'}",
+                 "compaction options min_threshold and max_threshold of LeveledCompactionStrategy")
+            .put("CREATE TABLE " + KEYSPACE + ".uplevel (k int PRIMARY KEY) WITH compaction = {'class': 'LeveledCompactionStrategy', 'single_sstable_uplevel': 'true'}",
+                 "compaction option 'single_sstable_uplevel'")
+            .put("CREATE TABLE " + KEYSPACE + '.' + longName + " (k int PRIMARY KEY)" + STCS, "name longer than 48 characters")
+            .put("CREATE KEYSPACE k" + "x".repeat(48) + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}",
+                 "name longer than 48 characters")
+            .put("ALTER TABLE " + name + " WITH read_repair = 'NONE'", ": read_repair")
+            .put("ALTER TABLE " + name + " WITH additional_write_policy = '50ms'", ": additional_write_policy")
+            .put("CREATE CUSTOM INDEX sai ON " + name + " (v) USING 'StorageAttachedIndex'", ": index class 'StorageAttachedIndex'")
+            .put("CREATE TABLE " + KEYSPACE + ".vector (k int PRIMARY KEY, e vector<float, 2>)" + STCS, ": type vector<float, 2>")
+            .put("CREATE FUNCTION " + KEYSPACE + ".f (a int) CALLED ON NULL INPUT RETURNS int DETERMINISTIC LANGUAGE java AS 'return a;'",
+                 ": DETERMINISTIC or MONOTONIC")
+            .put("CREATE AGGREGATE " + KEYSPACE + ".a (int) SFUNC " + sfunc + " STYPE int DETERMINISTIC", ": DETERMINISTIC")
+            .build();
 
+        start(DSE_5_1);
+        assertRefused("storage_compatibility_mode DSE_5_1", "DSE 5.1", refusedByAll);
+        assertRefused("storage_compatibility_mode DSE_5_1", "DSE 5.1", refusedBy51);
         start(DSE_6_8);
-        assertRefused("storage_compatibility_mode DSE_6_8", "DSE 6.8", refusedByBoth);
+        assertRefused("storage_compatibility_mode DSE_6_8", "DSE 6.8", refusedByAll);
+        assertRefused("storage_compatibility_mode DSE_6_8", "DSE 6.8", refusedByDse6);
         assertRefused("storage_compatibility_mode DSE_6_8", "DSE 6.8", refusedBy68);
         start(DSE_6_9);
-        assertRefused("storage_compatibility_mode DSE_6_9", "DSE 6.9", refusedByBoth);
+        assertRefused("storage_compatibility_mode DSE_6_9", "DSE 6.9", refusedByAll);
+        assertRefused("storage_compatibility_mode DSE_6_9", "DSE 6.9", refusedByDse6);
         assertRefused("storage_compatibility_mode DSE_6_9", "DSE 6.9", refusedBy69);
         schemaChange("CREATE INDEX boolean_index ON " + name + " (o) USING 'StorageAttachedIndex'");
         schemaChange("CREATE INDEX tuple_index ON " + name + " (t) USING 'StorageAttachedIndex'");
@@ -165,22 +217,44 @@ public class DseSchemaCompatibilityTest extends CQLTester
         start(NONE);
         schemaChange(refusedBy69.keySet().iterator().next());
         schemaChange("CREATE TABLE " + KEYSPACE + ".ucs (k int PRIMARY KEY) WITH compaction = {'class': 'UnifiedCompactionStrategy'}");
+        schemaChange("CREATE TABLE " + KEYSPACE + '.' + longName + " (k int PRIMARY KEY)" + STCS);
         schemaChange("ALTER TABLE " + name + " WITH speculative_retry = 'NEVER' AND allow_auto_snapshot = false");
+    }
+
+    @Test
+    public void testDse51TableSettings()
+    {
+        // as DSE 5.1 stores them, and LCS's thresholds at their defaults, which this release gives every LCS table
+        for (TableMetadata.Builder table : Arrays.asList(table().compaction(CompactionParams.create(DateTieredCompactionStrategy.class, ImmutableMap.of("max_window_size_seconds", "3600"))),
+                                                         tiered("TimeWindowStorageStrategy", "compaction_window_unit", "HOURS"),
+                                                         tiered("DateTieredStorageStrategy", "base_time_seconds", "60"),
+                                                         table().compaction(CompactionParams.lcs(ImmutableMap.of())),
+                                                         table().indexes(Indexes.of(customIndex("sasi", ImmutableMap.of("class_name", NoopIndex.DSE_SASI_INDEX, "target", "v")),
+                                                                                    customIndex("search", ImmutableMap.of("class_name", "com.datastax.bdp.search.solr.Cql3SolrSecondaryIndex", "target", "v")))),
+                                                         table().flags(EnumSet.noneOf(TableMetadata.Flag.class))))
+            assertDse51Incompatibilities(table);
+        assertDse51Incompatibilities(table().compaction(CompactionParams.twcs(ImmutableMap.of("split_during_flush", "true"))),
+                                     "table dse_settings.t: compaction option 'split_during_flush' of TimeWindowCompactionStrategy");
+        assertDse51Incompatibilities(tiered("TimeWindowStorageStrategy", "split_during_flush", "true"),
+                                     "table dse_settings.t: compaction option 'split_during_flush' of TieredCompactionStrategy");
     }
 
     @Test
     public void testUpgradingBesideNodeInDseMode() throws Throwable
     {
-        String ucs = "CREATE TABLE " + KEYSPACE + ".ucs (k int PRIMARY KEY) WITH compaction = {'class': 'UnifiedCompactionStrategy'}";
-        start(DSE_6_9);
-        addMember("mode=DSE_6_9;compat=DSE_6_9");
-        start(UPGRADING);
-        assertRefused("storage_compatibility_mode UPGRADING after DSE_6_9", "DSE 6.9", ImmutableMap.of(ucs, "UnifiedCompactionStrategy"));
+        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ DSE_6_9, DSE_5_1 })
+        {
+            String ucs = "CREATE TABLE " + KEYSPACE + ".ucs_" + mode.name().toLowerCase() + " (k int PRIMARY KEY) WITH compaction = {'class': 'UnifiedCompactionStrategy'}";
+            start(mode);
+            addMember("mode=" + mode + ";compat=" + mode);
+            start(UPGRADING);
+            assertRefused("storage_compatibility_mode UPGRADING after " + mode, mode == DSE_5_1 ? "DSE 5.1" : "DSE 6.9", ImmutableMap.of(ucs, "UnifiedCompactionStrategy"));
 
-        Gossiper.instance.injectApplicationState(member, ApacheUpgradePath.GOSSIP_STATE,
-                                                 StorageService.instance.valueFactory.compatibilityModes("mode=UPGRADING;compat=DSE_6_9"));
-        start(UPGRADING);
-        schemaChange(ucs);
+            Gossiper.instance.injectApplicationState(member, ApacheUpgradePath.GOSSIP_STATE,
+                                                     StorageService.instance.valueFactory.compatibilityModes("mode=UPGRADING;compat=" + mode));
+            start(UPGRADING);
+            schemaChange(ucs);
+        }
     }
 
     @Test
@@ -242,6 +316,16 @@ public class DseSchemaCompatibilityTest extends CQLTester
         Keyspaces altered = keyspace(before.unbuild().comment("altered").build());
         for (SchemaCompatibility.Target target : new SchemaCompatibility.Target[]{ SchemaCompatibility.Target.DSE_6_8, SchemaCompatibility.Target.DSE_6_9 })
             assertThat(SchemaCompatibility.incompatibilities(target, keyspace(before), altered)).as(target.toString()).containsExactly(incompatibilities);
+    }
+
+    /**
+     * Asserts that DSE 5.1 finds {@code incompatibilities} in an ALTER TABLE of the table {@code table} builds.
+     */
+    private static void assertDse51Incompatibilities(TableMetadata.Builder table, String... incompatibilities)
+    {
+        TableMetadata before = table.build();
+        Keyspaces altered = keyspace(before.unbuild().comment("altered").build());
+        assertThat(SchemaCompatibility.incompatibilities(SchemaCompatibility.Target.DSE_5_1, keyspace(before), altered)).containsExactly(incompatibilities);
     }
 
     private static Keyspaces keyspace(TableMetadata table)

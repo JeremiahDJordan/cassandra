@@ -255,61 +255,26 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     }
 
     /**
-     * Whether a node in DSE_6_8 or DSE_6_9 may be in the ring: this node runs in one of them, or in UPGRADING after one
-     * of them beside a ring member that runs in a DSE mode or doesn't advertise its mode. While one may, this node
-     * agrees with it as DSE 6.8 and 6.9 do: it computes its schema version over the schema tables and columns they
-     * hash and digests frozen UDT values (see {@link org.apache.cassandra.db.marshal.UserType#padWithNullFields}) as
-     * they do, and checks schema changes against the DSE release that nodes in that mode can go back to (see
-     * {@link #dseSchemaTarget()}).
+     * The DSE mode this node runs in, or ran in before UPGRADING; NONE if it isn't on the DSE upgrade path.
      */
-    public static boolean mayHaveDseModeNodes()
-    {
-        StorageCompatibilityMode dseMode = dseMode();
-        return dseMode != null && dseMode.isDse() && mayHaveAnyDseModeNodes();
-    }
-
-    /**
-     * Whether a node in a DSE mode may be in the ring: this node runs in one, or in UPGRADING after one beside a ring
-     * member that runs in one or doesn't advertise its mode. While one may, this node's memtable reads keep the cells
-     * of a not queried complex column that are older than their row's liveness info, as sstable reads do, and it writes
-     * no column masks, which DSE's schema tables don't have.
-     */
-    public static boolean mayHaveAnyDseModeNodes()
-    {
-        return mode().isAnyDse() || (isOnDsePath() && instance.dseOrUnknownPeer);
-    }
-
-    /**
-     * Whether a node in DSE_5_1 may be in the ring: this node runs in it, or in UPGRADING after it beside a ring member
-     * that runs in a DSE mode or doesn't advertise its mode. While one may, this node computes its schema version over
-     * the schema tables and columns DSE 5.1 hashes.
-     */
-    public static boolean mayHaveDse51ModeNodes()
-    {
-        return dseMode() == DSE_5_1 && mayHaveAnyDseModeNodes();
-    }
-
-    /**
-     * Whether this node runs in DSE_5_1, or in UPGRADING after it.
-     */
-    public static boolean isOnDse51Path()
-    {
-        return dseMode() == DSE_5_1;
-    }
-
-    /**
-     * The DSE mode this node runs in, or ran in before UPGRADING; null if it is not on the DSE upgrade path.
-     */
-    @Nullable
-    private static StorageCompatibilityMode dseMode()
+    public static StorageCompatibilityMode dseMode()
     {
         StorageCompatibilityMode mode = mode();
-        return mode.isAnyDse() ? mode : isOnDsePath() ? instance.lastCompatibilityMode : null;
+        return mode.isAnyDse() ? mode : isOnDsePath() ? instance.lastCompatibilityMode : NONE;
     }
 
     /**
-     * The DSE release schema changes are checked against while {@link #mayHaveDseModeNodes()}: that of this node's
-     * DSE mode, or of the one it ran in before UPGRADING.
+     * {@link #dseMode()} while a node in that mode may be in the ring: this node runs in it, or a ring member runs in a
+     * DSE mode or doesn't advertise its mode; NONE otherwise.
+     */
+    public static StorageCompatibilityMode dseModeInRing()
+    {
+        return mode().isAnyDse() || instance.dseOrUnknownPeer ? dseMode() : NONE;
+    }
+
+    /**
+     * The DSE release schema changes are checked against while a DSE-mode node may be in the ring (see
+     * {@link #dseModeInRing()}).
      */
     public static SchemaCompatibility.Target dseSchemaTarget()
     {
@@ -602,11 +567,11 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     {
         boolean wasActive = isActive();
         boolean usedApacheSchemaColumns = usesApacheSchemaColumns();
-        boolean hadDseModeNodes = mayHaveAnyDseModeNodes();
+        StorageCompatibilityMode previousDseModeInRing = dseModeInRing();
         decide(removed);
         if (wasActive != isActive())
             PeerCheckCache.peersChanged();
-        if (usedApacheSchemaColumns != usesApacheSchemaColumns() || hadDseModeNodes != mayHaveAnyDseModeNodes())
+        if (usedApacheSchemaColumns != usesApacheSchemaColumns() || previousDseModeInRing != dseModeInRing())
             Stage.MIGRATION.execute(Schema.instance::reloadSchemaAndAnnounceVersion);
     }
 
