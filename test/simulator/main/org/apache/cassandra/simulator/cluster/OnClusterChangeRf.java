@@ -59,6 +59,8 @@ class OnClusterChangeRf extends OnClusterChangeTopology
 
         return ActionList.of(
             schemaChange("ALTER KEYSPACE " + description(), actions, on, command.toString()),
+            // the repair reads each node's metadata, which may not have enacted the change yet
+            Quiesce.all(actions).asAction(STRICT, RELIABLE_NO_TIMEOUTS, "Wait for the replication change to reach every node"),
             new OnClusterFullRepair(actions, after, RepairType.DATA_AND_PAXOS_FULL, false),
             // TODO: cleanup should clear paxos state tables
             Actions.of("Flush and Cleanup", !increase ? () -> actions.flushAndCleanup(after.membersOfRing) : ActionList::empty),
