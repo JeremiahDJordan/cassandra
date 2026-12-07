@@ -56,6 +56,7 @@ import org.apache.cassandra.nodes.NodeInfo;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.NullableSerializer;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import org.apache.cassandra.utils.FBUtilities;
@@ -652,6 +653,9 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
 
     static Set<Map.Entry<ApplicationState, VersionedValue>> toDseStates(Set<Map.Entry<ApplicationState, VersionedValue>> states)
     {
+        if (DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.DSE_5_1)
+            return toDse51States(states);
+
         Map<Integer, VersionedValue> dseStates = new HashMap<>();
         // the state of a DSE node, whose address and port states we derived from the ones it gave us
         boolean dseNode = false;
@@ -743,6 +747,9 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
 
     private static Map<ApplicationState, VersionedValue> fromDseStates(Map<Integer, VersionedValue> dseStates)
     {
+        if (DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.DSE_5_1)
+            return fromDse51States(dseStates);
+
         Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
         for (Map.Entry<Integer, VersionedValue> state : dseStates.entrySet())
         {
@@ -801,6 +808,140 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
         catch (UnknownHostException | NumberFormatException e)
         {
             logger.debug("Ignoring the {} {} and port {} of a DSE node", addressState, address.value, port.value);
+        }
+    }
+
+    /*
+     * In DSE_5_1 the peers below messaging version 4.0 are DSE 5.1 nodes, which have Apache Cassandra 3.11's 25 states
+     * and close the connection on any other. Our states up to INDEX_STATUS (20) travel at their own ordinals, DSE 5.1's
+     * padding states X1 to X6 from 15 on, which it stores and relays unread; STATUS, INTERNAL_IP and RPC_ADDRESS are made
+     * from their replacements where those are newer, and our modes (ApacheUpgradePath#GOSSIP_STATE) travel at X7. A
+     * NET_VERSION of 4.0 or later goes as 3.0.14's, the version DSE 5.1 exchanges schema at, with the real one at X8 under
+     * the same version, so that the two travel together and nodes of this software read the real one back from DSE 5.1's
+     * relays.
+     */
+
+    private static final int DSE_51_MODES = 21;
+    private static final int DSE_51_NET_VERSION = 22;
+
+    private static Set<Map.Entry<ApplicationState, VersionedValue>> toDse51States(Set<Map.Entry<ApplicationState, VersionedValue>> states)
+    {
+        Map<Integer, VersionedValue> dseStates = new HashMap<>();
+        for (Map.Entry<ApplicationState, VersionedValue> state : states)
+        {
+            ApplicationState key = state.getKey();
+            VersionedValue vv = state.getValue();
+            if (key == ApplicationState.NET_VERSION && isAtLeast40(vv))
+            {
+                dseStates.put(key.ordinal(), VersionedValue.unsafeMakeVersionedValue(Integer.toString(MessagingService.VERSION_3014), vv.version));
+                dseStates.put(DSE_51_NET_VERSION, vv);
+            }
+            else if (key.ordinal() <= ApplicationState.INDEX_STATUS.ordinal())
+            {
+                dseStates.put(key.ordinal(), filterValue(key, vv, MessagingService.VERSION_3014));
+            }
+            else if (key == ApplicationState.X10)
+            {
+                dseStates.put(DSE_51_MODES, vv);
+            }
+        }
+        toLegacyState(dseStates, ApplicationState.STATUS, ApplicationState.STATUS_WITH_PORT, EndpointStateSerializer::withoutPorts);
+        toLegacyState(dseStates, ApplicationState.INTERNAL_IP, ApplicationState.INTERNAL_ADDRESS_AND_PORT, EndpointStateSerializer::withoutPort);
+        toLegacyState(dseStates, ApplicationState.RPC_ADDRESS, ApplicationState.NATIVE_ADDRESS_AND_PORT, EndpointStateSerializer::withoutPort);
+
+        Set<Map.Entry<ApplicationState, VersionedValue>> filteredStates = new HashSet<>();
+        for (Map.Entry<Integer, VersionedValue> state : dseStates.entrySet())
+            filteredStates.add(new AbstractMap.SimpleImmutableEntry<>(Gossiper.STATES[state.getKey()], state.getValue()));
+        return filteredStates;
+    }
+
+    private static Map<ApplicationState, VersionedValue> fromDse51States(Map<Integer, VersionedValue> dseStates)
+    {
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        for (Map.Entry<Integer, VersionedValue> state : dseStates.entrySet())
+        {
+            int key = state.getKey();
+            if (key >= 0 && key <= ApplicationState.INDEX_STATUS.ordinal())
+                states.put(Gossiper.STATES[key], state.getValue());
+            else if (key == DSE_51_MODES)
+                states.put(ApplicationState.X10, state.getValue());
+        }
+        if (dseStates.containsKey(DSE_51_NET_VERSION))
+            states.put(ApplicationState.NET_VERSION, dseStates.get(DSE_51_NET_VERSION));
+        fromLegacyState(states, ApplicationState.STATUS, ApplicationState.STATUS_WITH_PORT, status -> status);
+        fromLegacyState(states, ApplicationState.INTERNAL_IP, ApplicationState.INTERNAL_ADDRESS_AND_PORT,
+                        address -> withPort(address, DatabaseDescriptor.getStoragePort()));
+        fromLegacyState(states, ApplicationState.RPC_ADDRESS, ApplicationState.NATIVE_ADDRESS_AND_PORT,
+                        address -> withPort(address, DatabaseDescriptor.getNativeTransportPort()));
+        return states;
+    }
+
+    private static boolean isAtLeast40(VersionedValue netVersion)
+    {
+        try
+        {
+            return Integer.parseInt(netVersion.value) >= MessagingService.VERSION_40;
+        }
+        catch (NumberFormatException e)
+        {
+            return false;
+        }
+    }
+
+    /** Puts the legacy state made from its replacement, unless the legacy state is as new. */
+    private static void toLegacyState(Map<Integer, VersionedValue> dseStates, ApplicationState legacy, ApplicationState replacement,
+                                      UnaryOperator<String> toLegacy)
+    {
+        VersionedValue value = dseStates.get(replacement.ordinal());
+        VersionedValue current = dseStates.get(legacy.ordinal());
+        if (value == null || current != null && current.version >= value.version)
+            return;
+        String legacyValue = toLegacy.apply(value.value);
+        if (legacyValue != null)
+            dseStates.put(legacy.ordinal(), VersionedValue.unsafeMakeVersionedValue(legacyValue, value.version));
+    }
+
+    /**
+     * Puts the replacement made from a newer legacy state, which DSE 5.1 wrote, as for the shutdown of a node it relays;
+     * drops a legacy state made from its replacement.
+     */
+    private static void fromLegacyState(Map<ApplicationState, VersionedValue> states, ApplicationState legacy, ApplicationState replacement,
+                                        UnaryOperator<String> toReplacement)
+    {
+        VersionedValue value = states.get(legacy);
+        if (value == null)
+            return;
+        VersionedValue current = states.get(replacement);
+        String replacementValue = current != null && current.version >= value.version ? null : toReplacement.apply(value.value);
+        if (replacementValue != null)
+            states.put(replacement, VersionedValue.unsafeMakeVersionedValue(replacementValue, value.version));
+        else if (current != null)
+            states.remove(legacy);
+    }
+
+    @Nullable
+    private static String withoutPort(String addressAndPort)
+    {
+        try
+        {
+            return InetAddressAndPort.getByName(addressAndPort).getHostAddress(false);
+        }
+        catch (UnknownHostException e)
+        {
+            return null;
+        }
+    }
+
+    @Nullable
+    private static String withPort(String address, int port)
+    {
+        try
+        {
+            return InetAddressAndPort.getByNameOverrideDefaults(address, port).getHostAddressAndPort();
+        }
+        catch (UnknownHostException e)
+        {
+            return null;
         }
     }
 }
