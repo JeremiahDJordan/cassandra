@@ -114,7 +114,7 @@ public class Validator implements Runnable
         range = null;
         ranges = null;
         this.evenTreeDistribution = evenTreeDistribution;
-        this.dseModeNodes = ApacheUpgradePath.mayHaveDseModeNodes();
+        this.dseModeNodes = ApacheUpgradePath.dseModeInRing().isDse();
     }
 
     public void prepare(ColumnFamilyStore cfs, MerkleTrees trees, TopPartitionTracker.Collector topPartitionCollector)

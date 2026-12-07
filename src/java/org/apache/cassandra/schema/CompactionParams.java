@@ -120,11 +120,11 @@ public final class CompactionParams
     /**
      * The compaction of a table defined without one: {@link #DEFAULT}, or, when default_compaction is unset, the
      * default of Apache Cassandra 5.0 while the Apache upgrade path is active, and of DSE while nodes in a DSE mode may
-     * share the cluster (see {@link ApacheUpgradePath#mayHaveAnyDseModeNodes()}).
+     * share the cluster (see {@link ApacheUpgradePath#dseModeInRing()}).
      */
     public static CompactionParams defaultCompaction()
     {
-        return !DEFAULT_CONFIGURED && (ApacheUpgradePath.isActive() || ApacheUpgradePath.mayHaveAnyDseModeNodes()) ? SIZE_TIERED_DEFAULT : DEFAULT;
+        return !DEFAULT_CONFIGURED && (ApacheUpgradePath.isActive() || ApacheUpgradePath.dseModeInRing().isAnyDse()) ? SIZE_TIERED_DEFAULT : DEFAULT;
     }
 
     /**

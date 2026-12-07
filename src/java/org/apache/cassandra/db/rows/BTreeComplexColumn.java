@@ -204,7 +204,7 @@ public class BTreeComplexColumn extends ComplexColumnData
         boolean isDroppedDeletion = dropped != null && complexDeletion.markedForDeleteAt() <= dropped.droppedTime;
         DeletionTime newDeletion = isDroppedDeletion || activeDeletion.supersedes(complexDeletion) ? DeletionTime.LIVE : complexDeletion;
         // DSE keeps the older cells of a not queried complex column, as sstable reads do
-        boolean dropsOlderCells = isQueriedColumn || !ApacheUpgradePath.mayHaveAnyDseModeNodes();
+        boolean dropsOlderCells = isQueriedColumn || !ApacheUpgradePath.dseModeInRing().isAnyDse();
         return transformAndFilter(newDeletion, (cell) ->
         {
             CellPath path = cell.path();

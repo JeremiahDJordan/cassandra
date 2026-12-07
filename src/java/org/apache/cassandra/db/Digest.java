@@ -27,6 +27,7 @@ import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.marshal.ValueAccessor;
 import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.FastByteOperations;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 public class Digest
 {
@@ -47,7 +48,8 @@ public class Digest
 
     public static Digest forReadResponse()
     {
-        return new Digest(md5(), ApacheUpgradePath.mayHaveDseModeNodes(), ApacheUpgradePath.mayHaveAnyDseModeNodes());
+        StorageCompatibilityMode dseMode = ApacheUpgradePath.dseModeInRing();
+        return new Digest(md5(), dseMode.isDse(), dseMode.isAnyDse());
     }
 
     /**
@@ -55,7 +57,7 @@ public class Digest
      */
     public static Digest forReadResponseWithoutUdtPadding()
     {
-        return new Digest(md5(), false, ApacheUpgradePath.mayHaveAnyDseModeNodes());
+        return new Digest(md5(), false, ApacheUpgradePath.dseModeInRing().isAnyDse());
     }
 
     public static Digest forSchema()
@@ -65,7 +67,7 @@ public class Digest
 
     public static Digest forValidator()
     {
-        return forValidator(ApacheUpgradePath.mayHaveDseModeNodes());
+        return forValidator(ApacheUpgradePath.dseModeInRing().isDse());
     }
 
     /**

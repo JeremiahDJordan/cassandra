@@ -70,27 +70,27 @@ public class DseSchemaColumnsGateTest extends CQLTester
         start(StorageCompatibilityMode.DSE_6_8);
         UUID dseDigest = SchemaKeyspace.calculateSchemaDigest();
         start(StorageCompatibilityMode.UPGRADING);
-        assertThat(ApacheUpgradePath.mayHaveDseModeNodes()).isFalse();
+        assertThat(ApacheUpgradePath.dseModeInRing().isDse()).isFalse();
 
         // a member in DSE_6_8
         Gossiper.instance.initializeNodeUnsafe(MEMBER, UUID.randomUUID(), MessagingService.current_version, 1);
         StorageService.instance.getTokenMetadata().updateHostId(UUID.randomUUID(), MEMBER);
         advertise("mode=DSE_6_8;compat=DSE_6_8");
-        assertThat(ApacheUpgradePath.mayHaveDseModeNodes()).isTrue();
+        assertThat(ApacheUpgradePath.dseModeInRing().isDse()).isTrue();
         Util.spinAssertEquals(dseDigest, () -> Schema.instance.getVersion(), 10);
 
         // it moves to UPGRADING
         advertise("mode=UPGRADING;compat=DSE_6_8");
-        assertThat(ApacheUpgradePath.mayHaveDseModeNodes()).isFalse();
+        assertThat(ApacheUpgradePath.dseModeInRing().isDse()).isFalse();
         Util.spinAssertEquals(SchemaKeyspace.calculateSchemaDigest(), () -> Schema.instance.getVersion(), 10);
         assertThat(Schema.instance.getVersion()).isNotEqualTo(dseDigest);
 
         // a member that doesn't advertise its mode joins, and gossip removes it before the ring does
         StorageService.instance.getTokenMetadata().updateHostId(UUID.randomUUID(), UNKNOWN_MEMBER);
         ApacheUpgradePath.instance.onJoin(UNKNOWN_MEMBER, null);
-        assertThat(ApacheUpgradePath.mayHaveDseModeNodes()).isTrue();
+        assertThat(ApacheUpgradePath.dseModeInRing().isDse()).isTrue();
         ApacheUpgradePath.instance.onRemove(UNKNOWN_MEMBER);
-        assertThat(ApacheUpgradePath.mayHaveDseModeNodes()).isFalse();
+        assertThat(ApacheUpgradePath.dseModeInRing().isDse()).isFalse();
     }
 
     private static void advertise(String modes)

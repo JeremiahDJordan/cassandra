@@ -382,14 +382,14 @@ public class MigrationCoordinator
         }
 
         int version = messagingService.versions.getRaw(endpoint);
-        if (version != MessagingService.VERSION_DS_30 && !releaseVersion.startsWith(ourMajorVersion))
+        if (version != MessagingService.VERSION_DS_30 && !MessagingService.isDse51Version(version) && !releaseVersion.startsWith(ourMajorVersion))
         {
             logger.debug("Not pulling schema from {} because release version in Gossip is not major version {}, it is {}",
                          endpoint, ourMajorVersion, releaseVersion);
             return false;
         }
 
-        if (!exchangesSchemaWith(endpoint, version))
+        if (!exchangesSchemaWith(endpoint, version) && !MessagingService.isDse51Version(version))
         {
             if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major) && version == MessagingService.VERSION_50)
             {
@@ -795,16 +795,9 @@ public class MigrationCoordinator
         if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()) || !messagingService.versions.knows(endpoint))
             return false;
         int version = messagingService.versions.getRaw(endpoint);
-        return exchangesSchemaWith(endpoint, version) || pushesSchemaToDse(version);
-    }
-
-    /**
-     * Whether this node, in DSE_6_8 or DSE_6_9, pushes schema to a peer at {@code version}, a DSE 6 node: DSE takes the
-     * pushes of a node that advertises its schema compatibility version, but never answers its pulls.
-     */
-    private static boolean pushesSchemaToDse(int version)
-    {
-        return version == MessagingService.VERSION_3014 && DatabaseDescriptor.getStorageCompatibilityMode().isDse();
+        // DSE 6 takes the pushes of a node that advertises its schema compatibility version, but never answers its
+        // pulls; DSE 5.1 takes the pushes of a node it records at that version and answers its pulls
+        return exchangesSchemaWith(endpoint, version) || MessagingService.isDse6Version(version) || MessagingService.isDse51Version(version);
     }
 
     /**

@@ -255,7 +255,7 @@ public class TableViews extends AbstractCollection<View>
 
         List<ViewUpdateGenerator> generators = new ArrayList<>(views.size());
         // DSE 5.1 sends every view update to the paired view replica
-        boolean onDse6Path = ApacheUpgradePath.isOnDsePath() && !ApacheUpgradePath.isOnDse51Path();
+        boolean onDse6Path = ApacheUpgradePath.dseMode().isDse();
         boolean anyToAllReplicas = false;
         for (View view : views)
         {
