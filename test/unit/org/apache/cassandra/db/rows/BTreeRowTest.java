@@ -18,6 +18,10 @@
 
 package org.apache.cassandra.db.rows;
 
+import java.util.ArrayList;
+import java.util.List;
+
+import com.google.common.collect.Lists;
 import org.junit.Test;
 
 import org.apache.cassandra.Util;
@@ -150,5 +154,54 @@ public class BTreeRowTest
         // Dropped after everything: the column is gone.
         assertNull(row.filter(ColumnFilter.all(table), table.unbuild().recordColumnDrop(m, 30).build())
                       .getComplexColumnData(m));
+    }
+
+    @Test
+    public void testComplexCellsInAnyOrder()
+    {
+        TableMetadata table = TableMetadata.builder("ks", "tbl")
+                                           .addPartitionKeyColumn("pk", Int32Type.instance)
+                                           .addClusteringColumn("ck", Int32Type.instance)
+                                           .addRegularColumn("m", MapType.getInstance(Int32Type.instance, Int32Type.instance, true))
+                                           .build();
+        ColumnMetadata m = table.getColumn(ByteBufferUtil.bytes("m"));
+        DeletionTime complexDeletion = DeletionTime.build(5, FBUtilities.nowInSeconds());
+
+        Cell<?> shadowed = mapCell(m, 0, 0, 4);
+        Cell<?> older = mapCell(m, 1, 1, 10);
+        Cell<?> newer = mapCell(m, 1, 2, 20);
+        Cell<?> second = mapCell(m, 2, 2, 10);
+        Cell<?> third = mapCell(m, 3, 3, 10);
+
+        List<List<Cell<?>>> orders = List.of(List.of(shadowed, older, second, third),
+                                             List.of(shadowed, older, newer, second, third),
+                                             List.of(third, newer, shadowed, second, older),
+                                             List.of(second, third, older, shadowed));
+        for (List<Cell<?>> order : orders)
+        {
+            for (boolean withDeletion : new boolean[]{ false, true })
+            {
+                BTreeRow.Builder builder = BTreeRow.unsortedBuilder();
+                builder.newRow(Util.clustering(table.comparator, 1));
+                if (withDeletion)
+                    builder.addComplexDeletion(m, complexDeletion);
+                order.forEach(builder::addCell);
+                ComplexColumnData data = builder.build().getComplexColumnData(m);
+
+                List<Cell<?>> expected = new ArrayList<>();
+                if (!withDeletion)
+                    expected.add(shadowed);
+                expected.add(order.contains(newer) ? newer : older);
+                expected.add(second);
+                expected.add(third);
+                assertEquals(withDeletion ? complexDeletion : DeletionTime.LIVE, data.complexDeletion());
+                assertEquals(expected, Lists.newArrayList(data.iterator()));
+            }
+        }
+    }
+
+    private static Cell<?> mapCell(ColumnMetadata column, int key, int value, long timestamp)
+    {
+        return BufferCell.live(column, timestamp, ByteBufferUtil.bytes(value), CellPath.create(ByteBufferUtil.bytes(key)));
     }
 }
