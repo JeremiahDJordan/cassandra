@@ -56,6 +56,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.index.transactions.UpdateTransaction;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
@@ -159,6 +160,7 @@ public class ProfilesMemtableBench extends CQLTester
         barrier.issue();
         memtable.discard();
         CommitLog.instance.shutdownBlocking();
+        ClusterMetadataService.instance().log().close();
         CQLTester.tearDownClass();
         CQLTester.cleanup();
     }

@@ -53,6 +53,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
 @Warmup(iterations = 1, time = 5)
@@ -186,6 +187,7 @@ public class SSTableReaderBench extends AbstractSSTableBench
         txn.finish();
         txn.close();
         FileUtils.deleteRecursive(sstr.descriptor.directory);
+        ClusterMetadataService.instance().log().close();
     }
 
     private SSTableWriter prepareTable(SSTableFormat format, ColumnFamilyStore table, LifecycleTransaction txn) throws Exception

@@ -44,6 +44,7 @@ import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
@@ -126,5 +127,11 @@ public class SSTableWriterBench extends AbstractSSTableBench
         txn.close();
 
         tableWriter.descriptor.directory.deleteRecursive();
+    }
+
+    @TearDown(Level.Trial)
+    public void tearDownTrial()
+    {
+        ClusterMetadataService.instance().log().close();
     }
 }

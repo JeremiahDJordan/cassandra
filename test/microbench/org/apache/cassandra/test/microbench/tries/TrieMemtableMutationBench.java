@@ -54,6 +54,7 @@ import org.apache.cassandra.db.tries.InMemoryDeletionAwareTrie;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.index.transactions.UpdateTransaction;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
 /// Measures the time to apply partition updates to a trie memtable, i.e. the deletion-aware in-memory trie mutation
@@ -294,6 +295,7 @@ public class TrieMemtableMutationBench extends CQLTester
     public void teardown() throws Throwable
     {
         CommitLog.instance.shutdownBlocking();
+        ClusterMetadataService.instance().log().close();
         CQLTester.tearDownClass();
         CQLTester.cleanup();
     }

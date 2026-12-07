@@ -49,6 +49,7 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
@@ -58,6 +59,7 @@ import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.utils.memory.HeapCloner;
 
 /// Measures the copy of `TrieMemtable` rows to the heap as `BTreeRow`s, for rows with simple and complex columns.
@@ -158,6 +160,8 @@ public class TrieBackedRowToBTreeRowBench extends CQLTester
     @TearDown(Level.Trial)
     public void teardown() throws Throwable
     {
+        CommitLog.instance.shutdownBlocking();
+        ClusterMetadataService.instance().log().close();
         CQLTester.tearDownClass();
         CQLTester.cleanup();
     }

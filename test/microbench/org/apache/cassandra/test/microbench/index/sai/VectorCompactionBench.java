@@ -46,6 +46,7 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 
 /**
  * Benchmark for measuring vector index compaction performance using the SIFT dataset.
@@ -113,6 +114,7 @@ public class VectorCompactionBench extends SAITester
         // the commit log down.
         LifecycleTransaction.waitForDeletions();
         CommitLog.instance.shutdownBlocking();
+        ClusterMetadataService.instance().log().close();
         CQLTester.cleanup();
     }
 

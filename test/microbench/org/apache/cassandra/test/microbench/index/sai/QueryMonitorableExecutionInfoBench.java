@@ -51,6 +51,7 @@ import org.apache.cassandra.db.monitoring.MonitoringTask;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 
 /**
  * Benchmarks SAI's extended {@link org.apache.cassandra.index.sai.plan.QueryMonitorableExecutionInfo},
@@ -154,6 +155,7 @@ public class QueryMonitorableExecutionInfoBench extends SAITester
     public void teardown() throws IOException, ExecutionException, InterruptedException
     {
         CommitLog.instance.shutdownBlocking();
+        ClusterMetadataService.instance().log().close();
         CQLTester.cleanup();
     }
 

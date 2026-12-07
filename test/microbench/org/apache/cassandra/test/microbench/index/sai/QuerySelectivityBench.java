@@ -44,6 +44,7 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.commitlog.CommitLog;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 
 /**
  * Benchmarks SAI queries with different selectivities.
@@ -134,6 +135,7 @@ public class QuerySelectivityBench extends CQLTester
     public void teardown() throws IOException, ExecutionException, InterruptedException
     {
         CommitLog.instance.shutdownBlocking();
+        ClusterMetadataService.instance().log().close();
         CQLTester.cleanup();
     }
 

@@ -49,6 +49,7 @@ import org.apache.cassandra.db.monitoring.Monitorable;
 import org.apache.cassandra.db.monitoring.MonitoringTask;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 
 /**
  * Benchmarks {@link ReadCommand}'s extended {@link Monitorable.ExecutionInfo}, to verify whether it has a noticeable
@@ -153,6 +154,7 @@ public class ReadCommandExecutionInfoBench extends CQLTester
     public void teardown() throws IOException, ExecutionException, InterruptedException
     {
         CommitLog.instance.shutdownBlocking();
+        ClusterMetadataService.instance().log().close();
         CQLTester.cleanup();
     }
 

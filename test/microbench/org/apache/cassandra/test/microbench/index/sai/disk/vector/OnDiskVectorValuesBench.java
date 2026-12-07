@@ -44,6 +44,7 @@ import org.apache.cassandra.index.sai.disk.vector.OnDiskVectorValues;
 import org.apache.cassandra.index.sai.disk.vector.OnDiskVectorValuesWriter;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -106,6 +107,7 @@ public class OnDiskVectorValuesBench extends SAITester
     public void teardown() throws IOException, ExecutionException, InterruptedException
     {
         CommitLog.instance.shutdownBlocking();
+        ClusterMetadataService.instance().log().close();
         CQLTester.cleanup();
     }
 

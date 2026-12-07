@@ -38,6 +38,7 @@ import org.openjdk.jmh.annotations.Warmup;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
@@ -84,6 +85,7 @@ public class NEQQueryBench extends SAITester
     public void teardown() throws IOException, ExecutionException, InterruptedException
     {
         CommitLog.instance.shutdownBlocking();
+        ClusterMetadataService.instance().log().close();
         CQLTester.cleanup();
     }
 

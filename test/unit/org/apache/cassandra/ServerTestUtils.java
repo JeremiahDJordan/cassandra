@@ -331,6 +331,9 @@ public final class ServerTestUtils
                                                                                     new AtomicLongBackedProcessor(log),
                                                                                     Commit.Replicator.NO_OP,
                                                                                     true);
+        ClusterMetadataService previous = ClusterMetadataService.instance();
+        if (previous != null)
+            previous.log().close();
         ClusterMetadataService.unsetInstance();
         ClusterMetadataService.setInstance(cms);
         ((SystemKeyspaceStorage)LogStorage.SystemKeyspace).truncate();

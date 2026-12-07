@@ -51,9 +51,17 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy;
+import org.apache.cassandra.service.NativeTransportService;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.accord.AccordService;
+import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.utils.FBUtilities;
+
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.epoll.EpollEventLoopGroup;
+import io.netty.channel.nio.NioEventLoopGroup;
 
 import static org.apache.cassandra.utils.JVMStabilityInspector.removeShutdownHooks;
 
@@ -90,6 +98,7 @@ public abstract class BaseCompactionBench extends CQLTester
     double overlapRatio;
 
     ColumnFamilyStore cfs;
+    private EventLoopGroup nativeTransportGroup;
 
     protected long rowsPerSSTable;
     protected long mergedRows;
@@ -123,8 +132,9 @@ public abstract class BaseCompactionBench extends CQLTester
         execute("use " + keyspaceName + ";");
         String writeStatement = dataBuilder.writeStatement(tableName);
 
-        // we need this to use prepared statements
-        requireNetwork();
+        // we need this to use prepared statements; the server doesn't shut down an event loop group it creates itself
+        nativeTransportGroup = NativeTransportService.useEpoll() ? new EpollEventLoopGroup() : new NioEventLoopGroup();
+        requireNetwork(builder -> builder.withEventLoopGroup(nativeTransportGroup), cluster -> {});
         try (Session session = sessionNet())
         {
             session.execute("use " + keyspaceName + ";");
@@ -205,6 +215,11 @@ public abstract class BaseCompactionBench extends CQLTester
     {
         removeShutdownHooks();
         tearDownClass();
+        nativeTransportGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS).awaitUninterruptibly();
+        if (AccordService.isSetupOrStarting())
+            AccordService.unsafeInstance().shutdownAndWait(1, TimeUnit.MINUTES);
+        CommitLog.instance.shutdownBlocking();
+        ClusterMetadataService.instance().log().close();
         cleanup();
     }
 
