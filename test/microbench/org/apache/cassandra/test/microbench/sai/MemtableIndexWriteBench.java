@@ -32,13 +32,10 @@ import org.openjdk.jmh.annotations.Param;
 import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
-import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Threads;
 import org.openjdk.jmh.annotations.Warmup;
 
-import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.Clustering;
-import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.memtable.ShardBoundaries;
 import org.apache.cassandra.index.sai.memory.ShardedMemtableIndex;
@@ -93,13 +90,5 @@ public class MemtableIndexWriteBench extends AbstractMemtableIndexBench
         return memtableIndex.index(partitionKeys[state.random.nextInt(partitionKeys.length)],
                                    Clustering.EMPTY,
                                    terms[state.random.nextInt(terms.length)]);
-    }
-    
-    @TearDown(Level.Trial)
-    public void teardown() throws InterruptedException
-    {
-        CommitLog.instance.shutdownBlocking();
-        CQLTester.tearDownClass();
-        CQLTester.cleanup();
     }
 }
