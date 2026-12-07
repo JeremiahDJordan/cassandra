@@ -78,7 +78,7 @@ public class BloomFilterSerializerBench
             if (oldBfFormat)
                 SerializationsTest.serializeOldBfFormat(filter, out);
             else
-                filter.getSerializer().serialize(filter, out);
+                filter.getSerializer().serialize(filter, out, false);
             out.close();
             filter.close();
 
