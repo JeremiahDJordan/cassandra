@@ -264,6 +264,8 @@ public enum CassandraRelevantProperties
     DTEST_IS_IN_JVM_DTEST("org.apache.cassandra.dtest.is_in_jvm_dtest"),
     /** In_JVM dtest property indicating that the test should use "latest" configuration */
     DTEST_JVM_DTESTS_USE_LATEST("jvm_dtests.latest"),
+    /** Instances shut down the socket factory's executors without waiting for them to terminate. */
+    DTEST_SKIP_SOCKET_FACTORY_TERMINATION_WAIT("jvm_dtests.skip_socket_factory_termination_wait"),
     ENABLE_DC_LOCAL_COMMIT("cassandra.enable_dc_local_commit", "true"),
     /**
      * Whether {@link org.apache.cassandra.db.ConsistencyLevel#NODE_LOCAL} should be allowed.

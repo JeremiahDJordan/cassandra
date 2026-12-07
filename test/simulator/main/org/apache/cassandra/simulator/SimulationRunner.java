@@ -72,6 +72,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.DISABLE_GO
 import static org.apache.cassandra.config.CassandraRelevantProperties.DISABLE_SSTABLE_ACTIVITY_TRACKING;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_API_LOG_TOPOLOGY;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_IGNORE_SHUTDOWN_THREADCOUNT;
+import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_SKIP_SOCKET_FACTORY_TERMINATION_WAIT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIPER_SKIP_WAITING_TO_SETTLE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORE_MISSING_NATIVE_FILE_HINTS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.LIBJEMALLOC;
@@ -131,6 +132,8 @@ public class SimulationRunner
         RING_DELAY.setInt(0);
         PAXOS_REPAIR_RETRY_TIMEOUT_IN_MS.setLong(NANOSECONDS.toMillis(Long.MAX_VALUE));
         SHUTDOWN_ANNOUNCE_DELAY_IN_MS.setInt(0);
+        // a simulated thread waiting for real Netty threads to terminate observes them at a point that depends on real time
+        DTEST_SKIP_SOCKET_FACTORY_TERMINATION_WAIT.setBoolean(true);
         DETERMINISM_UNSAFE_UUID_NODE.setBoolean(true);
         GOSSIPER_SKIP_WAITING_TO_SETTLE.setInt(0);
         BATCH_COMMIT_LOG_SYNC_INTERVAL.setInt(-1);
