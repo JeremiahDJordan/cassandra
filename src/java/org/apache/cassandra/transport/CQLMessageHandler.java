@@ -493,23 +493,19 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
         // a dispatched request has been processed.
 
         Envelope.Header header = request.getSource().header;
-        Envelope responseFrame = response.encode(header.version, header.streamId);
-        int responseSize = envelopeSize(responseFrame.header);
-        ClientMessageSizeMetrics.bytesSent.inc(responseSize);
-        ClientMessageSizeMetrics.bytesSentPerResponse.update(responseSize);
-
         return new Framed(channel,
-                          responseFrame,
+                          response,
+                          header.version,
+                          header.streamId,
                           request.getSource(),
                           payloadAllocator,
                           this::release);
     }
 
-    private void release(Flusher.FlushItem<Envelope> flushItem)
+    private void release(Flusher.FlushItem<Message.Response> flushItem)
     {
         release(flushItem.requestEnvelope.header);
         flushItem.requestEnvelope.release();
-        flushItem.responseEnvelope.release();
     }
 
     private void release(Envelope.Header header)
