@@ -768,6 +768,23 @@ public class ImportTest extends CQLTester
     }
 
     @Test
+    public void importFromDirWithNonWordNames() throws Throwable
+    {
+        createTable("create table %s (id int primary key, d int)");
+        for (int i = 0; i < 10; i++)
+            execute("insert into %s (id, d) values (?, ?)", i, i);
+        flush();
+        Set<SSTableReader> sstables = getCurrentColumnFamilyStore().getLiveSSTables();
+        getCurrentColumnFamilyStore().clearUnsafe();
+        File backupDir = moveToBackupDir(sstables, "backup-1.0", "table-copy");
+        // a temporary file left by an interrupted rewrite of the statistics
+        for (File stats : backupDir.tryList((dir, name) -> name.endsWith(Components.STATS.name)))
+            Files.copy(stats.toPath(), new File(backupDir, stats.name() + Descriptor.TMP_EXT).toPath());
+
+        importSSTables(SSTableImporter.Options.options(backupDir.toString()).resetLevel(true).build(), 10);
+    }
+
+    @Test
     public void mustNotFailOnBuiltSAIIndexesWhenRequiredTest() throws Throwable
     {
         try
