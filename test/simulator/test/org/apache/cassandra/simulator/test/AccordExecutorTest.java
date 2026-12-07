@@ -56,6 +56,7 @@ import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.SignalLock;
 
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
+import static org.apache.cassandra.config.CassandraRelevantProperties.ORG_APACHE_CASSANDRA_DISABLE_MBEAN_REGISTRATION;
 import static org.apache.cassandra.service.accord.execution.AccordExecutor.Mode.RUN_WITHOUT_LOCK;
 
 // TODO (required): have simulator intercept ReentantLock so we can test SyncSubmit and SemiSyncSubmit
@@ -256,6 +257,8 @@ public class AccordExecutorTest extends SimulationTestBase
         simulate(arr(() -> {
                      try
                      {
+                         // each method initialises DatabaseDescriptor in a fresh class loader, but the platform MBean server is JVM-wide
+                         ORG_APACHE_CASSANDRA_DISABLE_MBEAN_REGISTRATION.setBoolean(true);
                          DatabaseDescriptor.daemonInitialization();
                          ExecutorPlus submit = executorFactory().pooled("submit-test", submissionThreads);
                          AccordExecutor executor = supplier.get();
