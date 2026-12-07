@@ -224,6 +224,17 @@ public class ReplicaPlansTest
                                 ReplicaPlans.forRead(keyspace, token, indexQueryPlan, ONE, NeverSpeculativeRetryPolicy.INSTANCE).readCandidates().endpointList());
             Assert.assertEquals(ImmutableList.of(dc1.get(1), dc1.get(2), self),
                                 ReplicaPlans.forRangeRead(keyspace, indexQueryPlan, ONE, range, 1).readCandidates().endpointList());
+
+            // the order follows the status the filter read, even if the index finishes building before the sort
+            Mockito.when(index.isQueryable(Index.Status.UNKNOWN)).thenAnswer(invocation -> {
+                IndexStatusManager.instance.peerIndexStatus.put(self, ImmutableMap.of("sorted.idx", Index.Status.BUILD_SUCCEEDED));
+                return true;
+            });
+            Assert.assertEquals(ImmutableList.of(dc1.get(1), dc1.get(2), self),
+                                ReplicaPlans.forRead(keyspace, token, indexQueryPlan, ONE, NeverSpeculativeRetryPolicy.INSTANCE).readCandidates().endpointList());
+            IndexStatusManager.instance.peerIndexStatus.put(self, ImmutableMap.of("sorted.idx", Index.Status.UNKNOWN));
+            Assert.assertEquals(ImmutableList.of(dc1.get(1), dc1.get(2), self),
+                                ReplicaPlans.forRangeRead(keyspace, indexQueryPlan, ONE, range, 1).readCandidates().endpointList());
         }
         finally
         {
