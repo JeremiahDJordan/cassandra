@@ -63,6 +63,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.metrics.DefaultNameFactory;
 import org.apache.cassandra.net.StartupClusterConnectivityChecker;
+import org.apache.cassandra.nodes.DseNodeRecords;
 import org.apache.cassandra.nodes.DseTruncationRecords;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.Schema;
@@ -270,6 +271,8 @@ public class CassandraDaemon
         INativeLibrary.instance.tryMlockall();
 
         StorageCompatibilityMode.current().validateMessagingVersion();
+        // before the startup checks, whose check of the system keyspace imports the node metadata of DSE
+        DseNodeRecords.validate();
         CommitLog.instance.start();
 
         runStartupChecks();

@@ -4,8 +4,9 @@
 
 A cluster of DSE 6.8.65 or a later 6.8 release, or DSE 6.9.26 or a later 6.9 release, upgrades in place one node at a
 time. Each node starts in `storage_compatibility_mode` `DSE_6_8` (from DSE 6.8) or `DSE_6_9` (from DSE 6.9). When every
-node runs in a DSE mode, the cluster moves to `UPGRADING`, then to `NONE`. Other DSE releases are untested. Other mode
-switches, or a DSE 6.8 cluster started in `DSE_6_9`, aren't guarded.
+node runs in a DSE mode, the cluster moves to `UPGRADING`, then to `NONE`. Other DSE releases are untested. A node doesn't
+start in the DSE mode of another release than the DSE release its `nodes/local` file in the metadata directory records,
+and names that release. Other mode switches aren't guarded.
 
 In the DSE modes a node writes sstables (BTI `bb`), SAI indexes (`aa` in `DSE_6_8`, `ca` in `DSE_6_9`), batches, Paxos
 state, system tables, commit log segments and hints that DSE reads, computes its schema version as DSE does, and talks
@@ -502,7 +503,8 @@ authenticator or `-Dcassandra.index.unknown_custom_class.ignore=true`.
 
 A node in a DSE mode doesn't start while a keyspace, table or view has a replication strategy, compaction or compression
 this release doesn't have, such as OldNetworkTopologyStrategy, NoopCompactionStrategy or DSE's encryption, and names the
-first.
+first. It doesn't start either while DSE's node files in the metadata directory show that it ran another DSE release than
+the mode's.
 
 === storage_compatibility_mode values
 

@@ -95,6 +95,19 @@ final class CC4NodesFileReader
      */
     static LocalInfo tryReadLocalInfo()
     {
+        CC4LocalInfo cc4Local = tryReadLocal();
+        if (cc4Local == null)
+            return null;
+        LocalInfo info = convertLocalInfo(cc4Local);
+        logger.info("Successfully read CC4 local node metadata from {} (host_id={})", getCC4NodesDirectory().resolve("local"), info.getHostId());
+        return info;
+    }
+
+    /**
+     * The entry of the local file, or null without the file.
+     */
+    static CC4LocalInfo tryReadLocal()
+    {
         Path nodesDir = getCC4NodesDirectory();
         if (nodesDir == null)
             return null;
@@ -116,15 +129,10 @@ final class CC4NodesFileReader
             ObjectMapper mapper = createCC4ObjectMapper();
             ObjectReader reader = mapper.readerFor(CC4LocalInfo.class);
 
-            CC4LocalInfo cc4Local;
             try (InputStream in = new BufferedInputStream(Files.newInputStream(localPath, StandardOpenOption.READ)))
             {
-                cc4Local = reader.readValue(in);
+                return reader.readValue(in);
             }
-
-            LocalInfo info = convertLocalInfo(cc4Local);
-            logger.info("Successfully read CC4 local node metadata from {} (host_id={})", localPath, info.getHostId());
-            return info;
         }
         catch (Exception e)
         {
@@ -460,6 +468,8 @@ final class CC4NodesFileReader
         Map<UUID, CC4TruncationRecord> truncatedAt;
         @JsonProperty("partitioner")
         String partitioner;
+        @JsonProperty("dse_version")
+        String dseVersion;
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
