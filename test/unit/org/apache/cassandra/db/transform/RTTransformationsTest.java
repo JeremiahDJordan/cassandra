@@ -40,6 +40,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import static org.apache.cassandra.db.transform.RTBoundCloser.close;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import static org.apache.cassandra.db.transform.RTBoundValidator.validate;
@@ -67,6 +68,24 @@ public final class RTTransformationsTest
                          .partitioner(Murmur3Partitioner.instance)
                          .build();
         key = Murmur3Partitioner.instance.decorateKey(bytes("key"));
+    }
+
+    @Test
+    public void testTableWithoutClusteringColumns()
+    {
+        metadata =
+            TableMetadata.builder(KEYSPACE, TABLE)
+                         .addPartitionKeyColumn("pk", UTF8Type.instance)
+                         .addRegularColumn("v", UTF8Type.instance)
+                         .partitioner(Murmur3Partitioner.instance)
+                         .build();
+        UnfilteredPartitionIterator partitions = iter(false);
+        assertSame(partitions, validate(partitions, Stage.PROCESSED, true));
+        assertSame(partitions, close(partitions));
+
+        UnfilteredRowIterator partition = partitions.next();
+        assertSame(partition, validate(partition, Stage.MERGED, false));
+        assertSame(partition, close(partition));
     }
 
     @Test
