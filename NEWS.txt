@@ -484,6 +484,10 @@ Upgrading
       other rows if it satisfies the OR. Before, it only returned rows that satisfied both sides without indexes,
       and with SAI it could return fewer rows with LIMIT or paging than without. Run such queries only once every
       node runs this release, because each replica filters the rows it returns.
+    - The filter of a materialized view compares raw values with = and IN on a column with an analyzed SAI index, as
+      Apache Cassandra does: such views failed every base table write they applied to and their builds. CREATE
+      MATERIALIZED VIEW no longer warns about such an =, nor refuses it as ambiguous when the column also has a
+      non-analyzed index; UPDATE and DELETE with = on a non-key column fail without that warning or ambiguity error.
 
 4.0.20
 ======
