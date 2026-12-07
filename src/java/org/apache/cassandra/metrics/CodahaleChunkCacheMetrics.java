@@ -46,21 +46,19 @@ public class CodahaleChunkCacheMetrics implements ChunkCacheMetrics
      */
     CodahaleChunkCacheMetrics(ChunkCache cache)
     {
-        metrics = new CodahaleCacheMetrics("ChunkCache", cache);
+        metrics = new CodahaleCacheMetrics("ChunkCache", cache, true);
         missLatency = metrics.registerTimer("MissLatency");
     }
 
     @Override
     public void recordHits(int count)
     {
-        metrics.requests.mark(count);
         metrics.hits.mark(count);
     }
 
     @Override
     public void recordMisses(int count)
     {
-        metrics.requests.mark(count);
         metrics.misses.mark(count);
     }
 
