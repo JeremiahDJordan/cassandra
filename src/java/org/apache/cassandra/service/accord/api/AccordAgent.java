@@ -40,8 +40,10 @@ import accord.coordinate.Coordination;
 import accord.coordinate.CoordinationFailed;
 import accord.local.Command;
 import accord.local.CommandStore;
+import accord.local.DeletedCommandStoresException;
 import accord.local.LogFaultException;
 import accord.local.Node;
+import accord.local.OverlappingCommandStoresException;
 import accord.local.SafeCommand;
 import accord.local.SafeCommandStore;
 import accord.local.TimeService;
@@ -234,7 +236,8 @@ public class AccordAgent implements Agent, OwnershipEventListener
         if (t instanceof CancellationException)
             return t.getCause() == null;
         return t instanceof TimeoutException || t instanceof LogFaultException || t instanceof CoordinationFailed
-               || t instanceof InconsistentEntryException;
+               || t instanceof InconsistentEntryException || t instanceof OverlappingCommandStoresException
+               || t instanceof DeletedCommandStoresException;
     }
 
     @Override
