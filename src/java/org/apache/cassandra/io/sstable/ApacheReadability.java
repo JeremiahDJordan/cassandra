@@ -60,15 +60,28 @@ public final class ApacheReadability
         List<String> reasons = new ArrayList<>();
         if (BtiFormat.is(version.format) && !version.version.equals(BTI_VERSION))
             reasons.add("bti version " + version.version + ", while Apache Cassandra 5.0 reads only " + BTI_VERSION);
-        if (components.contains(Components.DIGEST_CRC32C))
-            reasons.add("checksum type CRC32C");
-        else if (components.contains(Components.DIGEST_CRC64NVME))
-            reasons.add("checksum type CRC64NVME");
-        else if (!components.contains(Components.DIGEST))
-            reasons.add("no digest that names its checksum type");
+        String checksum = checksumProblem(components);
+        if (checksum != null)
+            reasons.add(checksum);
         if (compression != null)
             reasons.addAll(SchemaCompatibility.compressionIncompatibilities(SchemaCompatibility.Target.APACHE_5_0, "compression", compression));
         return reasons;
+    }
+
+    /**
+     * Why an sstable with {@code components} isn't known to have CRC32 checksums, the only type Apache Cassandra 5.0
+     * and DSE read; null if it is.
+     */
+    @Nullable
+    public static String checksumProblem(Collection<Component> components)
+    {
+        if (components.contains(Components.DIGEST_CRC32C))
+            return "checksum type CRC32C";
+        if (components.contains(Components.DIGEST_CRC64NVME))
+            return "checksum type CRC64NVME";
+        if (!components.contains(Components.DIGEST))
+            return "no digest that names its checksum type";
+        return null;
     }
 
     /**
