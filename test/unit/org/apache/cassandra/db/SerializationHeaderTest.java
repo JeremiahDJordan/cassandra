@@ -51,13 +51,18 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.exceptions.UnknownColumnException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
+import org.apache.cassandra.io.sstable.PartitionDescriptor;
+import org.apache.cassandra.io.sstable.SSTableCursorReader;
 import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
+import org.apache.cassandra.io.sstable.UnfilteredDescriptor;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
@@ -83,6 +88,12 @@ import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.UINT_DELETIO
 import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.setsRow;
 import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.setsStats;
 import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.setsTable;
+import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.CELL_END;
+import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.CELL_HEADER_START;
+import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.CELL_VALUE_START;
+import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.DONE;
+import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.PARTITION_START;
+import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.ROW_START;
 import static org.assertj.core.api.Assertions.assertThat;
 
 
@@ -464,21 +475,7 @@ public class SerializationHeaderTest
             for (Version version : new Version[]{ BigFormat.getInstance().getVersion("nb"), BtiFormat.getInstance().getVersion("cc"),
                                                   BigFormat.getInstance().getVersion("oa"), BtiFormat.getInstance().getVersion("da") })
             {
-                Descriptor descriptor = new Descriptor(version, dir, sets.keyspace, sets.name, id.get());
-                try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, TableMetadataRef.forOfflineTools(sets));
-                     SSTableWriter writer = descriptor.getFormat().getWriterFactory()
-                                                      .builder(descriptor)
-                                                      .setTableMetadataRef(TableMetadataRef.forOfflineTools(sets))
-                                                      .setKeyCount(1)
-                                                      .setSerializationHeader(new SerializationHeader(true, sets, sets.regularAndStaticColumns(), setsStats()))
-                                                      .setMetadataCollector(new MetadataCollector(sets.comparator))
-                                                      .addDefaultComponents(Collections.emptySet())
-                                                      .build(txn, null))
-                {
-                    writer.append(PartitionUpdate.singleRowUpdate(sets, sets.partitioner.decorateKey(Int32Type.instance.decompose(0)), setsRow(sets)).unfilteredIterator());
-                    writer.finish(false, null);
-                    txn.finish();
-                }
+                Descriptor descriptor = writeSSTable(version, dir, id, sets, setsRow(sets), setsStats());
                 String data = ByteBufferUtil.bytesToHex(ByteBuffer.wrap(Files.toByteArray(descriptor.fileFor(SSTableFormat.Components.DATA).toJavaIOFile())));
                 // the row body, after the row flags of the message form: the sizes before it in the sstable depend on the partition
                 String body = (version.hasUIntDeletionTime() ? UINT_DELETION_TIME_ROW : INT_DELETION_TIME_ROW).substring(2);
@@ -489,6 +486,106 @@ public class SerializationHeaderTest
         {
             FileUtils.deleteRecursive(dir);
         }
+    }
+
+    @Test
+    public void testLiveComplexDeletionThroughCursor() throws IOException
+    {
+        TableMetadata sets = setsTable().unbuild().partitioner(Murmur3Partitioner.instance).build();
+        ColumnMetadata a = sets.getColumn(ByteBufferUtil.bytes("a"));
+        ColumnMetadata b = sets.getColumn(ByteBufferUtil.bytes("b"));
+        Row row = setsRow(sets);
+        DeletionTime deletion = row.getComplexColumnData(b).complexDeletion();
+        // the deleted column precedes the LIVE one
+        Row.Builder reversedBuilder = BTreeRow.unsortedBuilder();
+        reversedBuilder.newRow(Clustering.EMPTY);
+        reversedBuilder.addComplexDeletion(a, deletion);
+        reversedBuilder.addCell(BufferCell.live(a, deletion.markedForDeleteAt() + 1, ByteBufferUtil.EMPTY_BYTE_BUFFER, CellPath.create(Int32Type.instance.decompose(1))));
+        reversedBuilder.addCell(BufferCell.live(b, deletion.markedForDeleteAt() + 1, ByteBufferUtil.EMPTY_BYTE_BUFFER, CellPath.create(Int32Type.instance.decompose(2))));
+        Row reversed = reversedBuilder.build();
+
+        Supplier<SequenceBasedSSTableId> id = Util.newSeqGen();
+        File dir = new File(Files.createTempDir());
+        try
+        {
+            for (Version version : new Version[]{ BigFormat.getInstance().getVersion("nb"), BtiFormat.getInstance().getVersion("cc"),
+                                                  BigFormat.getInstance().getVersion("oa"), BtiFormat.getInstance().getVersion("da") })
+            {
+                Descriptor descriptor = writeSSTable(version, dir, id, sets, row, setsStats());
+                assertThat(cursorComplexDeletions(descriptor, sets)).as(version.toString())
+                                                                    .containsExactly(Map.entry("a", DeletionTime.LIVE),
+                                                                                     Map.entry("b", deletion));
+                descriptor = writeSSTable(version, dir, id, sets, reversed, setsStats());
+                assertThat(cursorComplexDeletions(descriptor, sets)).as(version.toString())
+                                                                    .containsExactly(Map.entry("a", deletion),
+                                                                                     Map.entry("b", DeletionTime.LIVE));
+            }
+        }
+        finally
+        {
+            FileUtils.deleteRecursive(dir);
+        }
+    }
+
+    private static Descriptor writeSSTable(Version version, File dir, Supplier<SequenceBasedSSTableId> id, TableMetadata table, Row row, EncodingStats stats)
+    {
+        Descriptor descriptor = new Descriptor(version, dir, table.keyspace, table.name, id.get());
+        try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, TableMetadataRef.forOfflineTools(table));
+             SSTableWriter writer = descriptor.getFormat().getWriterFactory()
+                                              .builder(descriptor)
+                                              .setTableMetadataRef(TableMetadataRef.forOfflineTools(table))
+                                              .setKeyCount(1)
+                                              .setSerializationHeader(new SerializationHeader(true, table, table.regularAndStaticColumns(), stats))
+                                              .setMetadataCollector(new MetadataCollector(table.comparator))
+                                              .addDefaultComponents(Collections.emptySet())
+                                              .build(txn, null))
+        {
+            writer.append(PartitionUpdate.singleRowUpdate(table, table.partitioner.decorateKey(Int32Type.instance.decompose(0)), row).unfilteredIterator());
+            writer.finish(false, null);
+            txn.finish();
+        }
+        return descriptor;
+    }
+
+    /** The deletion of each complex column of the sstable's rows, by column name, as {@link SSTableCursorReader} reads it. */
+    private static Map<String, DeletionTime> cursorComplexDeletions(Descriptor descriptor, TableMetadata table) throws IOException
+    {
+        Map<String, DeletionTime> deletions = new LinkedHashMap<>();
+        SSTableReader sstable = SSTableReader.openNoValidation(null, descriptor, TableMetadataRef.forOfflineTools(table));
+        try (SSTableCursorReader cursor = new SSTableCursorReader(sstable))
+        {
+            PartitionDescriptor partition = new PartitionDescriptor(table.partitioner.createReusableKey(0));
+            UnfilteredDescriptor unfiltered = new UnfilteredDescriptor(sstable.header.clusteringTypes());
+            int state = cursor.state();
+            while (state != DONE)
+            {
+                switch (state)
+                {
+                    case PARTITION_START:
+                        state = cursor.readPartitionHeader(partition);
+                        break;
+                    case ROW_START:
+                        state = cursor.readRowHeader(unfiltered);
+                        break;
+                    case CELL_HEADER_START:
+                        state = cursor.readCellHeader();
+                        SSTableCursorReader.CellCursor cells = cursor.cellCursor();
+                        if (cells.cellColumn.isComplex() && (cells.producedCell || state == CELL_END))
+                            deletions.put(cells.cellColumn.name.toString(), DeletionTime.ReusableDeletionTime.copy(cells.complexDeletion));
+                        break;
+                    case CELL_VALUE_START:
+                        state = cursor.skipCellValue();
+                        break;
+                    default:
+                        state = cursor.continueReading();
+                }
+            }
+        }
+        finally
+        {
+            sstable.selfRef().close();
+        }
+        return deletions;
     }
 
     @Test

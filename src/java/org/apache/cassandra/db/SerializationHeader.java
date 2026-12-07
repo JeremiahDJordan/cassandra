@@ -426,7 +426,11 @@ public class SerializationHeader
     {
         long markedAt = readTimestamp(in);
         long localDeletionTime = readLocalDeletionTime(in, version);
-        reuse.reset(markedAt, localDeletionTime);
+        // LIVE, as in readDeletionTime(DataInputPlus, int)
+        if (markedAt == Long.MIN_VALUE)
+            reuse.resetLive();
+        else
+            reuse.reset(markedAt, localDeletionTime);
     }
 
 
