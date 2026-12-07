@@ -17,10 +17,12 @@
  */
 package org.apache.cassandra.io.sstable;
 
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -68,6 +70,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.service.ClientState;
@@ -76,8 +79,11 @@ import org.apache.cassandra.streaming.OutgoingStream;
 import org.apache.cassandra.streaming.StreamPlan;
 import org.apache.cassandra.streaming.StreamSession;
 import org.apache.cassandra.streaming.StreamOperation;
+import org.apache.cassandra.utils.BloomFilter;
+import org.apache.cassandra.utils.BloomFilterSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.UUIDGen;
 
 import static org.apache.cassandra.service.ActiveRepairService.NO_PENDING_REPAIR;
@@ -310,6 +316,48 @@ public class LegacySSTableTest
         {
             streamLegacyTables(legacyVersion);
             verifyReads(legacyVersion);
+        }
+    }
+
+    @Test
+    public void testRebuildMissingFilter() throws IOException
+    {
+        // sstables before na keep their filter in the old layout, and it is saved in that layout
+        File dir = Files.createTempDirectory("legacy-filter").toFile();
+        try
+        {
+            for (String legacyVersion : legacyVersions)
+            {
+                String table = String.format("legacy_%s_simple", legacyVersion);
+                copySstablesToTestData(legacyVersion, table, dir);
+                Descriptor descriptor = new Descriptor(SSTableFormat.Type.BIG.info.getVersion(legacyVersion), dir, "legacy_tables", table, 1, SSTableFormat.Type.BIG);
+                FileUtils.deleteWithConfirm(descriptor.filenameFor(Component.FILTER));
+                SSTableReader sstable = SSTableReader.open(descriptor);
+                try (DataInputStream in = new DataInputStream(new FileInputStream(descriptor.filenameFor(Component.FILTER)));
+                     IFilter saved = BloomFilterSerializer.deserialize(in, descriptor.version.hasOldBfFormat()))
+                {
+                    assertFilterHasAllKeys(sstable, sstable.getBloomFilter());
+                    assertFilterHasAllKeys(sstable, saved);
+                }
+                finally
+                {
+                    sstable.selfRef().release();
+                }
+            }
+        }
+        finally
+        {
+            FileUtils.deleteRecursive(dir);
+        }
+    }
+
+    private static void assertFilterHasAllKeys(SSTableReader sstable, IFilter filter)
+    {
+        assertTrue(sstable.descriptor.toString(), filter instanceof BloomFilter);
+        try (KeyIterator keys = new KeyIterator(sstable.descriptor, sstable.metadata()))
+        {
+            while (keys.hasNext())
+                assertTrue(sstable.descriptor.toString(), filter.isPresent(keys.next()));
         }
     }
 
