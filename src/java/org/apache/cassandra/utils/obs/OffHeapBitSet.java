@@ -21,8 +21,6 @@ import java.io.DataInput;
 import java.io.IOException;
 import java.io.InputStream;
 
-import com.google.common.annotations.VisibleForTesting;
-
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.Memory;
@@ -120,7 +118,6 @@ public class OffHeapBitSet implements IBitSet
         out.write(bytes, 0, bytes.size());
     }
 
-    @VisibleForTesting
     public void serializeOldBfFormat(DataOutputPlus out) throws IOException
     {
         out.writeInt((int) (bytes.size() / 8));
