@@ -433,9 +433,10 @@ public class Schema implements SchemaProvider
     @Override
     public TableMetadata getTableMetadata(TableId id)
     {
-        return ObjectUtils.getFirstNonNull(() -> distributedKeyspaces.getTableOrViewNullable(id),
-                                           () -> localKeyspaces.getTableOrViewNullable(id),
-                                           () -> VirtualKeyspaceRegistry.instance.getTableMetadataNullable(id));
+        TableMetadata metadata = distributedKeyspaces.getTableOrViewNullable(id);
+        if (metadata == null)
+            metadata = localKeyspaces.getTableOrViewNullable(id);
+        return metadata != null ? metadata : VirtualKeyspaceRegistry.instance.getTableMetadataNullable(id);
     }
 
     public TableMetadata validateTable(String keyspaceName, String tableName)

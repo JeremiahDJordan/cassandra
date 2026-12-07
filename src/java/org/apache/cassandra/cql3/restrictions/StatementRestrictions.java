@@ -947,7 +947,12 @@ public class StatementRestrictions
 
     public boolean hasIndexBasedOrdering()
     {
-        return nonPrimaryKeyRestrictions.restrictions().stream().anyMatch(SingleRestriction::isIndexBasedOrdering);
+        for (SingleRestriction restriction : nonPrimaryKeyRestrictions.restrictions())
+        {
+            if (restriction.isIndexBasedOrdering())
+                return true;
+        }
+        return false;
     }
 
     public void throwRequiresAllowFilteringError(TableMetadata table, ClientState state)
