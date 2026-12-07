@@ -24,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 
@@ -38,6 +39,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.Util;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -49,9 +51,14 @@ import org.apache.cassandra.db.compaction.Scrubber;
 import org.apache.cassandra.db.compaction.Verifier;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.sstable.compaction.SSTableCursor;
+import org.apache.cassandra.io.sstable.compaction.SortedStringTableCursor;
 import org.apache.cassandra.io.sstable.format.PartitionIndexIterator;
 import org.apache.cassandra.io.sstable.format.RowIndexEntry;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -67,6 +74,7 @@ import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.OutputHandler;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -210,6 +218,76 @@ public class SSTableWithZeroCopyMetadataTest
         });
     }
 
+    /**
+     * Compaction reads each slice from its first partition, not from the start of the original sstable's data.
+     */
+    @Test
+    public void testCompaction()
+    {
+        realm.importNewSSTables(Collections.singleton(tableDataDir.toString()), false, false, false, false, false, false, false);
+        assertThat(realm.getLiveSSTables()).allMatch(sstable -> sstable.getSSTableMetadata().zeroCopyMetadata.exists());
+        List<FilteredPartition> partitions = Util.getAll(Util.cmd(realm).build());
+        assertThat(partitions).isNotEmpty();
+
+        realm.forceMajorCompaction();
+
+        assertThat(realm.getLiveSSTables()).noneMatch(sstable -> sstable.getSSTableMetadata().zeroCopyMetadata.exists());
+        assertThat(Util.getAll(Util.cmd(realm).build())).hasSameSizeAs(partitions);
+    }
+
+    /**
+     * A compaction cursor or a scanner over a token range that misses a slice returns no data and reads nothing.
+     */
+    @Test
+    public void testRangeOutsideSlice()
+    {
+        LifecycleTransaction.getFiles(tableDataDir, (file, fileType) -> Descriptor.fromFilenameWithComponent(file).right == Component.DATA, Directories.OnTxnErr.THROW).forEach(file -> {
+            Descriptor desc = Descriptor.fromFilename(file);
+            SSTableReader sstable = desc.formatType.info.getReaderFactory().open(desc, SSTable.discoverComponentsFor(desc), metadataRef, true, true);
+            Range<Token> range = new Range<>(sstable.last.getToken(), new Murmur3Partitioner.LongToken(Long.MAX_VALUE));
+            assertThatCode(() -> {
+                try (SortedStringTableCursor cursor = new SortedStringTableCursor(sstable, range))
+                {
+                    assertThat(cursor.advance()).isEqualTo(SSTableCursor.Type.EXHAUSTED);
+                    try (ISSTableScanner scanner = sstable.getScanner(range))
+                    {
+                        assertThat(scanner.hasNext()).isFalse();
+                        assertThat(scanner.getBytesScanned()).isZero();
+                    }
+                }
+                finally
+                {
+                    if (sstable.selfRef().globalCount() > 0) sstable.selfRef().release();
+                }
+            }).describedAs(sstable.toString()).doesNotThrowAnyException();
+        });
+    }
+
+    /**
+     * A slice whose filter is missing is opened with a filter rebuilt from the slice's keys.
+     */
+    @Test
+    public void testWithoutFilter()
+    {
+        LifecycleTransaction.getFiles(tableDataDir, (file, fileType) -> Descriptor.fromFilenameWithComponent(file).right == Component.DATA, Directories.OnTxnErr.THROW).forEach(file -> {
+            Descriptor desc = Descriptor.fromFilename(file);
+            desc.fileFor(Component.FILTER).delete();
+            SSTableReader sstable = desc.formatType.info.getReaderFactory().open(desc, SSTable.discoverComponentsFor(desc), metadataRef, true, false);
+            assertThatCode(() -> {
+                try
+                {
+                    long keys = sstable.getSSTableMetadata().zeroCopyMetadata.estimatedKeys();
+                    assertThat(sstable.getBloomFilterOffHeapSize()).isEqualTo(FilterFactory.getFilterOffHeapSize(keys, metadataRef.get().params.bloomFilterFpChance));
+                    checkSSTableReader(sstable);
+                }
+                finally
+                {
+                    if (sstable.selfRef().globalCount() > 0) sstable.selfRef().release();
+                }
+            }).describedAs(sstable.toString()).doesNotThrowAnyException();
+        });
+    }
+
     private void checkScrubber(SSTableReader sstable)
     {
         try (Scrubber scrubber = new Scrubber(realm, LifecycleTransaction.offline(OperationType.SCRUB, sstable), false, true, false))
@@ -268,7 +346,11 @@ public class SSTableWithZeroCopyMetadataTest
                 if (idx == 0)
                     assertThat(key).isEqualTo(sstable.first);
                 if (idx == keys.size() - 1)
+                {
                     assertThat(key).isEqualTo(sstable.last);
+                    assertThat(gtPos).isNull();
+                    assertThat(sstable.firstKeyBeyond(key)).isNull();
+                }
 
                 try (UnfilteredRowIterator it = sstable.simpleIterator(dataReader, key, false))
                 {

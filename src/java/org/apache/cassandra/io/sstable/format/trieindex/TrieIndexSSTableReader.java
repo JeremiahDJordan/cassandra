@@ -255,7 +255,9 @@ public class TrieIndexSSTableReader extends SSTableReader
 
         if (op == GT || op == GE)
         {
-            if (filterLast() && last.compareTo(key) < 0)
+            // a slice's index goes on past its last key
+            int lastComparison = filterLast() ? last.compareTo(key) : 1;
+            if (lastComparison < 0 || lastComparison == 0 && op == GT)
                 return null;
             boolean filteredLeft = (filterFirst() && first.compareTo(key) > 0);
             searchKey = filteredLeft ? first : key;
@@ -1083,9 +1085,10 @@ public class TrieIndexSSTableReader extends SSTableReader
         PartitionIndex partitionIndex = null;
         IFilter bloomFilter = null;
         boolean compressedData = descriptor.fileFor(Component.COMPRESSION_INFO).exists();
+        long keys = statsMetadata.zeroCopyMetadata.exists() ? statsMetadata.zeroCopyMetadata.estimatedKeys() : statsMetadata.totalRows;
 
         try (FileHandle.Builder dataFHBuilder = defaultDataHandleBuilder(descriptor, statsMetadata.zeroCopyMetadata).compressed(compressedData);
-             @Nonnull IFilter bf = getBloomFilter(descriptor, components, validationMetadata, isOffline, metadata.get(), statsMetadata.totalRows))
+             @Nonnull IFilter bf = getBloomFilter(descriptor, components, validationMetadata, isOffline, metadata.get(), keys))
         {
             TrieIndexSSTableReader sstable;
             dataFH = dataFHBuilder.complete();
