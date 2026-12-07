@@ -25,8 +25,10 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import org.apache.commons.io.FileUtils;
 import org.junit.After;
@@ -52,12 +54,17 @@ import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Injection;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.StatsComponent;
 import org.apache.cassandra.io.sstable.format.bti.BtiTableReader;
 import org.apache.cassandra.io.sstable.format.bti.ScrubPartitionIterator;
 import org.apache.cassandra.io.sstable.metadata.ZeroCopyMetadata;
+import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.io.util.ReadPattern;
@@ -84,6 +91,8 @@ public class SSTableWithZeroCopyMetadataTest
 
     private static final Path UNCOMPRESSED_DATA_DIR = Paths.get("test/data/zcs/uncompressed");
     private static final Path COMPRESSED_DATA_DIR = Paths.get("test/data/zcs/compressed");
+
+    private static final List<Long> skippedCacheLengths = new CopyOnWriteArrayList<>();
 
     @Parameterized.Parameters(name = "compressed={0}, diskAccessMode={1}")
     public static Object[] parameters()
@@ -249,6 +258,67 @@ public class SSTableWithZeroCopyMetadataTest
         });
         // at least one of the test sstables is a slice that does not cover its whole partition index
         assertThat(narrowed.get()).isPositive();
+    }
+
+    /**
+     * Moving the start of a slice, as compaction with early open does, drops from the page cache only the part of the
+     * data file before the new start: nothing when the new start is in the slice's first chunk.
+     */
+    @Test
+    public void testDropPageCacheOnNewStart() throws Throwable
+    {
+        Injection recordSkipCache = Injections.newCustom("record_skip_cache")
+                                              .add(InvokePointBuilder.newInvokePoint().onClass(ChannelProxy.class).onMethod("trySkipCache"))
+                                              .add(ActionBuilder.newActionBuilder().actions().doAction(SSTableWithZeroCopyMetadataTest.class.getName() + ".recordSkipCache($2)"))
+                                              .build();
+        Injections.inject(recordSkipCache);
+        try
+        {
+            AtomicInteger dropped = new AtomicInteger();
+            LifecycleTransaction.getFiles(tableDataDir, (file, fileType) -> Descriptor.fromFilenameWithComponent(file).right == Components.DATA, Directories.OnTxnErr.THROW).forEach(file -> {
+                Descriptor desc = Descriptor.fromFilename(file);
+                dropped.addAndGet(dropPageCacheOnNewStart(desc, sstable -> sstable.firstKeyBeyond(sstable.getFirst())));
+                dropped.addAndGet(dropPageCacheOnNewStart(desc, SSTableReader::getLast));
+            });
+            assertThat(dropped.get()).isPositive();
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+    }
+
+    /**
+     * @return the number of parts of the data file dropped from the page cache
+     */
+    private int dropPageCacheOnNewStart(Descriptor desc, Function<SSTableReader, DecoratedKey> newStart)
+    {
+        SSTableReader sstable = desc.getFormat().getReaderFactory().loadingBuilder(desc, metadataRef, desc.discoverComponents()).build(realm, true, false);
+        if (sstable.getDataFileSliceDescriptor().sliceStart == 0 || sstable.getFirst().equals(sstable.getLast()))
+        {
+            sstable.selfRef().release();
+            return 0;
+        }
+
+        SSTableReader movedStart = sstable.cloneWithNewStart(newStart.apply(sstable));
+        skippedCacheLengths.clear();
+        sstable.selfRef().release();
+        try
+        {
+            // waits for the instance tidier of the released reader, which drops the page cache
+            LifecycleTransaction.waitForDeletions();
+            assertThat(skippedCacheLengths).describedAs(sstable.toString()).allMatch(length -> length > 0 && length < sstable.onDiskLength());
+            return skippedCacheLengths.size();
+        }
+        finally
+        {
+            movedStart.selfRef().release();
+        }
+    }
+
+    public static void recordSkipCache(long length)
+    {
+        skippedCacheLengths.add(length);
     }
 
     private void checkScrubber(SSTableReader sstable)
