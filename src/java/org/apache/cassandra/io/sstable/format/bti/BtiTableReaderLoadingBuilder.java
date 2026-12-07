@@ -82,7 +82,8 @@ public class BtiTableReaderLoadingBuilder extends SortedTableReaderLoadingBuilde
 
         try (CompressionMetadata compressionMetadata = CompressionInfoComponent.maybeLoad(descriptor, components, statsMetadata.zeroCopyMetadata);
              CompressionMetadata indexEncryptionMetadata = indexEncryptionMetadata(compressionMetadata);
-             PartitionIndex index = PartitionIndex.load(partitionIndexFileBuilder(indexEncryptionMetadata), tableMetadataRef.getLocal().partitioner, false, descriptor.version.getByteComparableVersion());
+             PartitionIndex index = PartitionIndex.load(partitionIndexFileBuilder(indexEncryptionMetadata), tableMetadataRef.getLocal().partitioner, false,
+                                                        statsMetadata.zeroCopyMetadata, descriptor.version.getByteComparableVersion());
              FileHandle dFile = dataFileBuilder(statsMetadata).withCompressionMetadata(compressionMetadata)
                                                               .withCrcCheckChance(() -> tableMetadataRef.getLocal().params.crcCheckChance)
                                                               .complete();
@@ -177,7 +178,8 @@ public class BtiTableReaderLoadingBuilder extends SortedTableReaderLoadingBuilde
 
         try (KeyReader keyReader = createKeyReader(statsMetadata))
         {
-            bf = FilterFactory.getFilter(statsMetadata.totalRows, tableMetadataRef.getLocal().params.bloomFilterFpChance);
+            long keys = statsMetadata.zeroCopyMetadata.exists() ? statsMetadata.zeroCopyMetadata.estimatedKeys() : statsMetadata.totalRows;
+            bf = FilterFactory.getFilter(keys, tableMetadataRef.getLocal().params.bloomFilterFpChance);
 
             while (!keyReader.isExhausted())
             {

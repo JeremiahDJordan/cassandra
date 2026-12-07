@@ -970,8 +970,9 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
      */
     public PartitionPositionBounds getPositionsForFullRange()
     {
+        // a slice of another sstable's data (see ZeroCopyMetadata) starts at its first partition
         if (openReason != OpenReason.MOVED_START)
-            return new PartitionPositionBounds(0, uncompressedLength());
+            return new PartitionPositionBounds(dfile.sliceDescriptor.dataStart, uncompressedLength());
         else
         {
             // query a full range, so that the required adjustments can be applied
