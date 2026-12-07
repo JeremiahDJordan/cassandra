@@ -40,7 +40,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * A node in storage_compatibility_mode DSE_6_8 writes system.compaction_history, system.peer_events and system.local
- * with DSE's definitions of them, and reads them after moving to UPGRADING and NONE; a node in HCD_1 writes its own.
+ * with DSE's definitions of them, and reads them after moving to UPGRADING and NONE; a node in HCD_1 writes its own. A
+ * node in DSE_5_1 doesn't write the definitions of its own system keyspaces into system_schema.
  */
 public class DseModeSystemTablesTest extends TestBaseImpl
 {
@@ -88,6 +89,22 @@ public class DseModeSystemTablesTest extends TestBaseImpl
             assertThat(headers(node)).containsExactly("compaction_history key org.apache.cassandra.db.marshal.TimeUUIDType",
                                                       "peer_events hints_dropped org.apache.cassandra.db.marshal.MapType(org.apache.cassandra.db.marshal.TimeUUIDType,org.apache.cassandra.db.marshal.Int32Type)",
                                                       "local ports true");
+        }
+    }
+
+    @Test
+    public void testNoSystemKeyspaceSchemaInDse51() throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(1).withConfig(config -> config.set("storage_compatibility_mode", "DSE_5_1")
+                                                                           .set("sstable", Map.of("selected_format", "big"))).start())
+        {
+            IInvokableInstance node = cluster.get(1);
+            String query = "SELECT table_name FROM system_schema.tables WHERE keyspace_name = 'system'";
+            assertThat(node.executeInternal(query)).isEmpty();
+            node.shutdown().get();
+            node.config().set("storage_compatibility_mode", "NONE");
+            node.startup();
+            assertThat(node.executeInternal(query)).isNotEmpty();
         }
     }
 
