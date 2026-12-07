@@ -181,6 +181,13 @@ public class DecayingEstimatedHistogramReservoir implements SnapshottingReservoi
     public static final long HALF_TIME_IN_S = 60L;
     public static final double MEAN_LIFETIME_IN_S = HALF_TIME_IN_S / Math.log(2.0);
     public static final long LANDMARK_RESET_INTERVAL_IN_NS = TimeUnit.MINUTES.toNanos(30L);
+    // the forward decay weights of the whole seconds since the landmark, up to the default reset interval
+    private static final long[] FORWARD_DECAY_WEIGHTS = new long[(int) TimeUnit.NANOSECONDS.toSeconds(LANDMARK_RESET_INTERVAL_IN_NS) + 1];
+    static
+    {
+        for (int seconds = 0; seconds < FORWARD_DECAY_WEIGHTS.length; seconds++)
+            FORWARD_DECAY_WEIGHTS[seconds] = forwardDecayWeightOfSeconds(seconds);
+    }
     // Wrapper around System.nanoTime() to simplify unit testing.
     private final MonotonicClock clock;
     /** Interval in minutes to reset the forward decay landmark for the decaying histograms. Default {@code 30 mins}. */
@@ -513,6 +520,11 @@ public class DecayingEstimatedHistogramReservoir implements SnapshottingReservoi
         decayingBucketsUpdater.set(this, newDecayingBuckets);
     }
 
+    private static long forwardDecayWeightOfSeconds(long seconds)
+    {
+        return Math.round(Math.exp(seconds / MEAN_LIFETIME_IN_S));
+    }
+
     /**
      * The DecayingBuckets class provides a facility to prevent destruction of the reservoir internal state from
      * occurring. The root cause of CASSANDRA-19365 is lack of synchronization between udpates and rescaling.
@@ -544,7 +556,10 @@ public class DecayingEstimatedHistogramReservoir implements SnapshottingReservoi
 
         private long forwardDecayWeight(long now)
         {
-            return Math.round(Math.exp(TimeUnit.NANOSECONDS.toSeconds(now - decayLandmark) / MEAN_LIFETIME_IN_S));
+            long seconds = TimeUnit.NANOSECONDS.toSeconds(now - decayLandmark);
+            return seconds >= 0 && seconds < FORWARD_DECAY_WEIGHTS.length
+                   ? FORWARD_DECAY_WEIGHTS[(int) seconds]
+                   : forwardDecayWeightOfSeconds(seconds);
         }
     }
 
