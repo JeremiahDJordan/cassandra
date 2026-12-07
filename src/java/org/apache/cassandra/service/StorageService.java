@@ -112,6 +112,7 @@ import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.Config.PaxosStatePurging;
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DseModeChecks;
 import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -1216,6 +1217,10 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     {
         if (!joined)
         {
+            if (replacing)
+                DseModeChecks.refuseStartInDseMode("Replacing a node");
+            else if (shouldBootstrap())
+                DseModeChecks.refuseStartInDseMode("Bootstrap");
             Map<ApplicationState, VersionedValue> appStates = new EnumMap<>(ApplicationState.class);
 
             if (SystemKeyspace.wasDecommissioned())
@@ -1610,6 +1615,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public void rebuild(String sourceDc, String keyspace, String tokens, String specificSources, boolean excludeLocalDatacenterNodes)
     {
+        DseModeChecks.refuseInDseMode("Rebuild", DseModeChecks.STREAMS_ONLY_FOR_REPAIR);
         // fail if source DC is local and --exclude-local-dc is set
         if (sourceDc != null && sourceDc.equals(DatabaseDescriptor.getLocalDataCenter()) && excludeLocalDatacenterNodes)
         {
@@ -5386,6 +5392,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public void decommission(boolean force) throws InterruptedException
     {
+        DseModeChecks.refuseInDseMode("Decommission", DseModeChecks.STREAMS_ONLY_FOR_REPAIR);
         if (operationMode == DECOMMISSIONED)
         {
             logger.info("This node was already decommissioned. There is no point in decommissioning it again.");
@@ -5852,6 +5859,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
      */
     private void move(Token newToken) throws IOException
     {
+        DseModeChecks.refuseInDseMode("Move", DseModeChecks.STREAMS_ONLY_FOR_REPAIR);
         if (newToken == null)
             throw new IOException("Can't move to the undefined (null) token.");
 
@@ -5961,6 +5969,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     {
         if (!replicatingNodes.isEmpty()  || getTokenMetadata().getSizeOfLeavingEndpoints() > 0)
         {
+            DseModeChecks.warnInDseMode("Forced removal", getTokenMetadata().getLeavingEndpoints());
             logger.warn("Removal not confirmed for for {}", StringUtils.join(this.replicatingNodes, ","));
             for (InetAddressAndPort endpoint : getTokenMetadata().getLeavingEndpoints())
             {
@@ -5988,6 +5997,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
      */
     public void removeNode(String hostIdString)
     {
+        DseModeChecks.refuseInDseMode("Removing a node", DseModeChecks.STREAMS_ONLY_FOR_REPAIR);
         InetAddressAndPort myAddress = FBUtilities.getBroadcastAddressAndPort();
         UUID localHostId = getTokenMetadata().getHostId(myAddress);
         UUID hostId = UUID.fromString(hostIdString);
@@ -6960,6 +6970,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public void resetLocalSchema() throws IOException
     {
+        DseModeChecks.refuseInDseMode("Resetting the local schema", "DSE nodes don't answer the schema pulls of this release");
         Schema.instance.resetLocalSchema();
     }
 
