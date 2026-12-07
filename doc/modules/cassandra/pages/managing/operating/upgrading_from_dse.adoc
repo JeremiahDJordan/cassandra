@@ -213,9 +213,15 @@ authorizers come in `NONE`. Nodes in a DSE mode, or in `UPGRADING` after one, re
 * RESTRICT, row-level grants, GRANT AUTHORIZE FOR and grants of DSE's own permissions on DSE nodes. Upgraded nodes
 ignore them, so a restriction made there doesn't apply on them.
 
-While any node runs in a DSE mode, also don't bootstrap, decommission, move, remove, replace or rebuild a node, don't
-load sstables with sstableloader, and don't run `nodetool import`, `refresh` or `resetlocalschema`: of the repair,
-streaming and bootstrap messages, DSE and this release exchange only those of full repair.
+While any node runs in a DSE mode, also don't bootstrap, decommission, move, remove, replace or rebuild a node, load
+sstables with sstableloader or run `nodetool resetlocalschema`: of the repair, streaming and bootstrap messages, DSE and
+this release exchange only those of full repair, and DSE nodes don't answer the schema pulls of this release. A node in
+a DSE mode refuses these, also as a new node bootstrapping or replacing one, and names the mode; on DSE nodes, don't run
+them. Don't point this release's `sstableloader` at DSE nodes either: they don't take its streaming version and close
+the connection, logging a NullPointerException. To remove a dead node meanwhile, run `nodetool assassinate` on a node in
+a DSE mode, which logs a warning, then a full repair: nothing is streamed, so the node's ranges keep fewer replicas
+until the repair. `nodetool removenode force` stays available too, but only completes a removal already started, which a
+node in a DSE mode doesn't start. Don't run `nodetool import` or `refresh` either.
 
 [#upgrading-each-node]
 == Upgrading each node
