@@ -28,7 +28,9 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Stream;
 
@@ -149,9 +151,17 @@ final class CC4NodesFileReader
      */
     static Stream<PeerInfo> tryReadPeers()
     {
+        return tryReadPeerEntries().stream().map(CC4NodesFileReader::convertPeerInfo);
+    }
+
+    /**
+     * The entries of the peers file, or none without the file.
+     */
+    static Collection<CC4PeerInfo> tryReadPeerEntries()
+    {
         Path nodesDir = getCC4NodesDirectory();
         if (nodesDir == null)
-            return Stream.empty();
+            return Collections.emptyList();
 
         Path peersPath = nodesDir.resolve("peers");
         Path backupPath = nodesDir.resolve("peers.old");
@@ -162,7 +172,7 @@ final class CC4NodesFileReader
         if (!Files.exists(peersPath))
         {
             logger.debug("CC4 peers metadata file not found at {}", peersPath);
-            return Stream.empty();
+            return Collections.emptyList();
         }
 
         try
@@ -176,13 +186,13 @@ final class CC4NodesFileReader
                 if (holdsNoPeer(in))
                 {
                     logger.info("The peers metadata file {} holds the empty map DSE writes before a node has peers: no peers to migrate", peersPath);
-                    return Stream.empty();
+                    return Collections.emptyList();
                 }
                 cc4Peers = reader.readValue(in);
             }
 
             logger.info("Successfully read {} CC4 peer entries from {}", cc4Peers.size(), peersPath);
-            return cc4Peers.stream().map(CC4NodesFileReader::convertPeerInfo);
+            return cc4Peers;
         }
         catch (Exception e)
         {
@@ -470,6 +480,10 @@ final class CC4NodesFileReader
         String partitioner;
         @JsonProperty("dse_version")
         String dseVersion;
+        @JsonProperty("workloads")
+        Set<String> workloads;
+        @JsonProperty("graph")
+        Boolean graph;
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -503,6 +517,10 @@ final class CC4NodesFileReader
         InetAddressAndPort peer;
         @JsonProperty("preferred_ip")
         InetAddressAndPort preferred;
+        @JsonProperty("workloads")
+        Set<String> workloads;
+        @JsonProperty("graph")
+        Boolean graph;
 
         @JsonCreator
         CC4PeerInfo(@JsonProperty("peer") InetAddressAndPort peer)

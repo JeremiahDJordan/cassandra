@@ -39,7 +39,10 @@ out of the replicas the keyspaces have in its old DC.
 
 Remove or turn off:
 
-* DSE Graph and Advanced Replication.
+* DSE Graph and Advanced Replication. A node in a DSE mode doesn't start while DSE's node files show Graph or Analytics
+running on it or on a node it knew as a DSE node, and names that node by address and host id: turn the workloads off on
+every DSE node, then upgrade the first node. DSE records a node's workloads again once that node runs on DSE with them
+off; remove a node that has left the cluster with `nodetool removenode` on a DSE node first.
 * On DSE 6.8, SASI indexes: replace them with SAI indexes. An upgraded node keeps a SASI index but doesn't maintain it,
 and refuses a query that needs it, as DSE 6.9 does; a DSE 6.8 node also fails such a query when an upgraded node is a
 replica. After going back to DSE 6.8, DSE builds the SASI index of the sstables the node wrote: wait for that build
@@ -503,8 +506,8 @@ authenticator or `-Dcassandra.index.unknown_custom_class.ignore=true`.
 
 A node in a DSE mode doesn't start while a keyspace, table or view has a replication strategy, compaction or compression
 this release doesn't have, such as OldNetworkTopologyStrategy, NoopCompactionStrategy or DSE's encryption, and names the
-first. It doesn't start either while DSE's node files in the metadata directory show that it ran another DSE release than
-the mode's.
+first. It doesn't start either, naming each, while DSE's node files in the metadata directory show that it ran another
+DSE release than the mode's, or that it or a node it knew as a DSE node runs DSE Graph or Analytics.
 
 === storage_compatibility_mode values
 
