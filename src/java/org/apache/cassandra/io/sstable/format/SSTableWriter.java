@@ -37,6 +37,7 @@ import com.google.common.collect.Sets;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.compaction.writers.SSTableDataSink;
@@ -60,7 +61,11 @@ import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.MmappedRegionsCache;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Transactional;
@@ -377,9 +382,22 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
                                                   repairedAt,
                                                   pendingRepair,
                                                   isTransient,
-                                                  header,
+                                                  headerToSave(),
                                                   first.retainable().getKey(),
                                                   last.retainable().getKey());
+    }
+
+    /**
+     * The header saved in the statistics. DSE 5.1 refuses an index table's sstable whose partition key type isn't the
+     * type of the indexed column, which it gives the table though the keys are the indexed values, such as map keys.
+     */
+    private SerializationHeader headerToSave()
+    {
+        if (DatabaseDescriptor.getStorageCompatibilityModeForWrites() != StorageCompatibilityMode.DSE_5_1 || !metadata().isIndex())
+            return header;
+        TableMetadata base = Schema.instance.getTableMetadata(metadata().keyspace, metadata().getTableName());
+        ColumnMetadata indexed = base == null ? null : base.getColumn(metadata().partitionKeyColumns().get(0).name);
+        return indexed == null ? header : header.withKeyType(indexed.type);
     }
 
     public void releaseMetadataOverhead()

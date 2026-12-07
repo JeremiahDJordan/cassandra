@@ -67,11 +67,13 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
     public static final String NAME = "big";
     // the version written in the 4.x storage compatibility modes
     public static final String STORAGE_COMPATIBILITY_4_VERSION = "nb";
-    // the newest version DSE 6.8 and 6.9 read, which read every "m" version
+    // the newest version DSE reads, which reads every "m" version, and the one DSE 5.1 writes
     public static final String STORAGE_COMPATIBILITY_DSE_VERSION = "me";
 
-    // the version written, "nb" in the 4.x storage compatibility modes and "oa" in the others
-    private final String currentVersion = DatabaseDescriptor.getStorageCompatibilityModeForWrites().isBefore(5) ? STORAGE_COMPATIBILITY_4_VERSION : "oa";
+    // the version written, "me" in DSE_5_1, "nb" in the other 4.x storage compatibility modes and "oa" in the others
+    private final String currentVersion = DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.DSE_5_1
+                                          ? STORAGE_COMPATIBILITY_DSE_VERSION
+                                          : DatabaseDescriptor.getStorageCompatibilityModeForWrites().isBefore(5) ? STORAGE_COMPATIBILITY_4_VERSION : "oa";
     private final Version latestVersion = new BigVersion(this, currentVersion);
     private final BigTableReaderFactory readerFactory = new BigTableReaderFactory();
     private final BigTableWriterFactory writerFactory = new BigTableWriterFactory();
