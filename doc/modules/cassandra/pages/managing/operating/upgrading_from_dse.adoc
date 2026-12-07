@@ -191,7 +191,9 @@ upgraded nodes for `credentials_validity` (2000 ms by default).
 * Copy `tiered_storage_options` from dse.yaml.
 * Set `dse_table_features_enabled: true` if the cluster has tables on TieredCompactionStrategy or MemoryOnlyStrategy, or
 SASI indexes, and keep it after the upgrade. Without it a node doesn't load SASI indexes, and CREATE and ALTER TABLE
-replace these strategies with the default compaction.
+replace these strategies with the default compaction. A node in a DSE mode, in `UPGRADING` after one, or at its first
+start in `NONE` doesn't start without it while such a table or index exists, and names them. Without it, don't create
+such a table or index on DSE nodes during the upgrade.
 * Until every node runs in `NONE`, leave off `partition_denylist_enabled` and `-Dcassandra.autorepair.enable`, whose
 tables are added in `NONE`.
 * DSE audits only the requests its nodes coordinate. If audit logging is required, configure it on the upgraded nodes
@@ -509,6 +511,10 @@ A node in a DSE mode doesn't start while a keyspace, table or view has a replica
 this release doesn't have, such as OldNetworkTopologyStrategy, NoopCompactionStrategy or DSE's encryption, and names the
 first. It doesn't start either, naming each, while DSE's node files in the metadata directory show that it ran another
 DSE release than the mode's, or that it or a node it knew as a DSE node runs DSE Graph or Analytics.
+
+A node in a DSE mode, in `UPGRADING` after one, or at its first start in `NONE` doesn't start without
+`dse_table_features_enabled: true` while a table is on TieredCompactionStrategy or MemoryOnlyStrategy or a SASI index
+exists, and names them.
 
 === storage_compatibility_mode values
 

@@ -136,6 +136,10 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     private volatile StorageCompatibilityMode lastCompatibilityMode;
     private volatile boolean recordChanged;
 
+    // the DSE mode this node runs in or its record named at its start
+    @Nullable
+    private volatile StorageCompatibilityMode dseModeRecorded;
+
     // whether a ring member runs Apache Cassandra 5.0 or CASSANDRA_5 at messaging version 13
     private volatile boolean apachePeer;
 
@@ -185,6 +189,16 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
         StorageCompatibilityMode mode = mode();
         StorageCompatibilityMode last = instance.lastCompatibilityMode;
         return mode.isDse() || (mode == UPGRADING && last != null && last.isDse());
+    }
+
+    /**
+     * The DSE mode this node runs in or, at its start, ran in last: in UPGRADING after a DSE mode and at the first start
+     * in NONE after it; null otherwise.
+     */
+    @Nullable
+    public static StorageCompatibilityMode dseModeRecorded()
+    {
+        return instance.dseModeRecorded;
     }
 
     /**
@@ -396,7 +410,10 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
                                              false);
 
         File file = file();
-        StorageCompatibilityMode previous = mode == NONE || !file.exists() ? null : read(file);
+        StorageCompatibilityMode recorded = file.exists() ? read(file) : null;
+        // read in NONE too, whose first start deletes the record
+        dseModeRecorded = mode.isDse() ? mode : recorded != null && recorded.isDse() ? recorded : null;
+        StorageCompatibilityMode previous = mode == NONE ? null : recorded;
         lastCompatibilityMode = recordAfterStart(mode, previous);
         recordChanged = lastCompatibilityMode != previous || (lastCompatibilityMode == null && file.exists());
         // the versions of the ring members are unknown until gossip starts, so a node in UPGRADING after CASSANDRA_5

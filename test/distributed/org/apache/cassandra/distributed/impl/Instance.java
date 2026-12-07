@@ -690,6 +690,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 }
 
                 DseModeChecks.validateStart();
+                DseModeChecks.validateDseTableFeatures();
 
                 // Start up virtual table support
                 CassandraDaemon.getInstanceForTesting().setupVirtualKeyspaces();
