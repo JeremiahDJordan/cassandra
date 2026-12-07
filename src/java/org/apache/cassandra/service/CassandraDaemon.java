@@ -75,6 +75,7 @@ import org.apache.cassandra.db.virtual.VirtualSchemaKeyspace;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.io.compress.AdaptiveCompressor;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -260,6 +261,8 @@ public class CassandraDaemon
         }
 
         maybeInitJmx();
+
+        AdaptiveCompressor.initMetrics();
 
         // Fail fast on a misconfigured cassandra.custom_nodetool_server_extension_classes; the extensions are set up
         // just before the node joins the ring, see below.

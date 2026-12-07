@@ -120,6 +120,7 @@ import org.apache.cassandra.index.IndexStatusManager;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.io.IVersionedAsymmetricSerializer;
+import org.apache.cassandra.io.compress.AdaptiveCompressor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.indexsummary.IndexSummaryManager;
 import org.apache.cassandra.io.util.DataInputBuffer;
@@ -809,6 +810,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         DatabaseDescriptor.daemonInitialization();
         if (config.has(JMX))
             startJmx();
+        AdaptiveCompressor.initMetrics();
         LoggingSupportFactory.getLoggingSupport().onStartup();
         logSystemInfo(inInstancelogger);
         Config.log(DatabaseDescriptor.getRawConfig());

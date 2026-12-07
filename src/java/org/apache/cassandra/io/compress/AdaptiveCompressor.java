@@ -71,12 +71,6 @@ import org.apache.cassandra.utils.ExpMovingAverage;
  */
 public class AdaptiveCompressor implements ICompressor
 {
-    @VisibleForTesting
-    static final Map<Uses, AdaptiveCompressor.Metrics> metrics = new EnumMap<>(Map.of(
-        Uses.FAST_COMPRESSION, new Metrics(Uses.FAST_COMPRESSION),
-        Uses.GENERAL, new Metrics(Uses.GENERAL)
-    ));
-
     protected static final String MIN_COMPRESSION_LEVEL_OPTION_NAME = "min_compression_level";
     protected static final String MAX_COMPRESSION_LEVEL_OPTION_NAME = "max_compression_level";
     protected static final String MAX_COMPACTION_QUEUE_LENGTH_OPTION_NAME = "max_compaction_queue_length";
@@ -118,6 +112,14 @@ public class AdaptiveCompressor implements ICompressor
     public static final int DEFAULT_MAX_COMPACTION_QUEUE_LENGTH = 16;
 
     private static final ConcurrentHashMap<Params, AdaptiveCompressor> instances = new ConcurrentHashMap<>();
+
+    /**
+     * Registers the metrics, which loading this class doesn't.
+     */
+    public static void initMetrics()
+    {
+        Metrics.init();
+    }
 
     public static AdaptiveCompressor create(Map<String, String> options)
     {
@@ -323,7 +325,7 @@ public class AdaptiveCompressor implements ICompressor
             long endTime = Clock.Global.nanoTime();
             state.recordCompressionDuration(startTime, endTime);
 
-            Metrics m = metrics.get(params.use);
+            Metrics m = Metrics.byUse.get(params.use);
             m.updateFrom(state);
             m.compressionRate.mark(inputSize);
         }
@@ -344,7 +346,7 @@ public class AdaptiveCompressor implements ICompressor
         if (Zstd.isError(dsz))
             throw new IOException(String.format("Decompression failed due to %s", Zstd.getErrorName(dsz)));
 
-        metrics.get(params.use).decompressionRate.mark(dsz);
+        Metrics.byUse.get(params.use).decompressionRate.mark(dsz);
         return (int) dsz;
     }
 
@@ -355,7 +357,7 @@ public class AdaptiveCompressor implements ICompressor
         {
             State state = getThreadLocalState();
             long dsz = state.decompressCtx.decompress(output, input);
-            metrics.get(params.use).decompressionRate.mark(dsz);
+            Metrics.byUse.get(params.use).decompressionRate.mark(dsz);
         } catch (Exception e)
         {
             throw new IOException("Decompression failed", e);
@@ -491,6 +493,11 @@ public class AdaptiveCompressor implements ICompressor
 
     static class Metrics
     {
+        // not in AdaptiveCompressor, as CompressionParams creates compressors at its class initialization, which can be
+        // before the clock is set up
+        static final Map<Uses, Metrics> byUse = new EnumMap<>(Map.of(Uses.FAST_COMPRESSION, new Metrics(Uses.FAST_COMPRESSION),
+                                                                     Uses.GENERAL, new Metrics(Uses.GENERAL)));
+
         private final Counter[] compressionLevelHistogram;  // separate counters for each compression level
         private final Histogram relativeTimeSpentCompressing; // in % (i.e. multiplied by 100 becaue Histogram can only keep integers)
         private final Meter compressionRate;
@@ -516,6 +523,8 @@ public class AdaptiveCompressor implements ICompressor
             compressionRate = CassandraMetricsRegistry.Metrics.meter(factory.createMetricName("CompressionRate_" + use.name()));
             decompressionRate = CassandraMetricsRegistry.Metrics.meter(factory.createMetricName("DecompressionRate_" + use.name()));
         }
+
+        static void init() {}
 
         void updateFrom(State state)
         {
