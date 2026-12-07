@@ -215,6 +215,17 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             return builder;
         }
 
+        /**
+         * The value of the column, as {@link #appendTo} would append it.
+         */
+        ByteBuffer value(QueryOptions options)
+        {
+            ByteBuffer value = term.bindAndGet(options);
+            checkFalse(value == null, "Invalid null value in condition for column %s", columnDef.name);
+            checkFalse(value == ByteBufferUtil.UNSET_BYTE_BUFFER, "Invalid unset value for column %s", columnDef.name);
+            return value;
+        }
+
         @Override
         public String toString()
         {
