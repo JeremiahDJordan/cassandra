@@ -67,8 +67,8 @@ import static org.apache.cassandra.net.NoPayload.noPayload;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * The handshake with DSE 6 nodes in the DSE modes. The first messages and answers of DSE 6.8.65 and 6.9.26 nodes are
- * captured bytes; {@link FakeDse} answers the first messages of other nodes as DSE's own code does.
+ * The handshake with DSE nodes in the DSE modes. The first messages and answers of DSE 6.8.65, 6.9.26 and 5.1.51 nodes
+ * are captured bytes; {@link FakeDse} answers the first messages of other nodes as DSE's own code does.
  */
 public class DseHandshakeTest
 {
@@ -80,6 +80,9 @@ public class DseHandshakeTest
     /** The answers of DSE 6.8.65 and 6.9.26 nodes with their own version. */
     private static final int DSE_68_VERSION = 0x400;
     private static final int DSE_69_VERSION = 0x600;
+    /** The first message of a DSE 5.1.51 node (handshake/dse-5.1.51.txt), and its answer, with version 11. */
+    private static final String DSE_51_FIRST_MESSAGE = "ca552dfa00000b00";
+    private static final int DSE_51_VERSION = VERSION_3014;
 
     private static final SocketFactory factory = new SocketFactory();
 
@@ -118,22 +121,32 @@ public class DseHandshakeTest
     @Test
     public void testDseFirstMessage() throws Exception
     {
-        dseMode();
+        // DSE 6 is answered 12, at which it also carries repair; the messages keep the 3.0.14 layouts of version 11
         for (String firstMessage : new String[]{ DSE_68_FIRST_MESSAGE, DSE_69_FIRST_MESSAGE })
-        {
-            InetAddressAndPort peer = InetAddressAndPort.getByName("192.168.57.11");
-            MessagingService.instance().versions.set(peer, current_version);
-            InboundChannel channel = new InboundChannel();
-            channel.writeInbound(Unpooled.wrappedBuffer(Hex.hexToBytes(firstMessage)));
-            // 12, at which DSE also carries repair; the messages keep the 3.0.14 layouts of version 11
-            assertThat(readInt(channel)).isEqualTo(VERSION_40);
+            checkFirstMessage(StorageCompatibilityMode.DSE_6_9, "192.168.57.11", current_version, firstMessage, VERSION_40, "0000000c04c0a8390b");
+        // DSE 5.1.51's messages (handshake/dse-5.1.51.txt) are answered 11: DSE 5.1 then records our version as 11, the
+        // one it exchanges schema at
+        checkFirstMessage(StorageCompatibilityMode.DSE_5_1, "127.0.51.11", null, DSE_51_FIRST_MESSAGE, VERSION_3014, "0000000b047f00330b");
+    }
 
-            // the third message, at the version we answered
-            channel.writeInbound(Unpooled.wrappedBuffer(Hex.hexToBytes("0000000c04c0a8390b")));
-            assertThat(channel.pipeline().get("deserialize")).isNotNull();
-            assertThat(MessagingService.instance().versions.getRaw(peer)).isEqualTo(VERSION_3014);
-            channel.close();
-        }
+    private static void checkFirstMessage(StorageCompatibilityMode dseMode, String address, Integer knownVersion, String firstMessage, int answer, String thirdMessage) throws Exception
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(dseMode);
+        InetAddressAndPort peer = InetAddressAndPort.getByName(address);
+        if (knownVersion == null)
+            MessagingService.instance().versions.reset(peer);
+        else
+            MessagingService.instance().versions.set(peer, knownVersion);
+        InboundChannel channel = new InboundChannel();
+        channel.writeInbound(Unpooled.wrappedBuffer(Hex.hexToBytes(firstMessage)));
+        assertThat(readInt(channel)).isEqualTo(answer);
+
+        // the third message, at the version we answered
+        channel.writeInbound(Unpooled.wrappedBuffer(Hex.hexToBytes(thirdMessage)));
+        assertThat(channel.pipeline().get("deserialize")).isNotNull();
+        assertThat(MessagingService.instance().versions.getRaw(peer)).isEqualTo(VERSION_3014);
+        channel.close();
+        MessagingService.instance().versions.reset(peer);
     }
 
     @Test
@@ -238,17 +251,21 @@ public class DseHandshakeTest
     @Test
     public void testDseAnswerToFirstMessage() throws Exception
     {
-        for (int answer : new int[]{ DSE_68_VERSION, DSE_69_VERSION })
+        for (int answer : new int[]{ DSE_68_VERSION, DSE_69_VERSION, DSE_51_VERSION })
         {
-            ByteBuf buf = Unpooled.buffer().writeInt(answer);
-            assertThat(HandshakeProtocol.Accept.maybeDecode(buf, current_version)).isNull();
-
-            dseMode();
-            buf.readerIndex(0);
-            HandshakeProtocol.Accept accept = HandshakeProtocol.Accept.maybeDecode(buf, current_version);
-            assertThat(accept.maxMessagingVersion).isEqualTo(answer);
-            assertThat(accept.useMessagingVersion).isZero();
-            restoreMode();
+            StorageCompatibilityMode dseMode = answer == DSE_51_VERSION ? StorageCompatibilityMode.DSE_5_1 : StorageCompatibilityMode.DSE_6_9;
+            for (StorageCompatibilityMode other : new StorageCompatibilityMode[]{ mode, StorageCompatibilityMode.DSE_6_9, StorageCompatibilityMode.DSE_5_1 })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(other);
+                HandshakeProtocol.Accept accept = HandshakeProtocol.Accept.maybeDecode(Unpooled.buffer().writeInt(answer), current_version);
+                if (other != dseMode)
+                {
+                    assertThat(accept).isNull();
+                    continue;
+                }
+                assertThat(accept.maxMessagingVersion).isEqualTo(answer);
+                assertThat(accept.useMessagingVersion).isZero();
+            }
         }
     }
 
@@ -266,10 +283,12 @@ public class DseHandshakeTest
     @Test
     public void testConnectToDse() throws Throwable
     {
-        dseMode();
-        for (boolean dse69 : new boolean[]{ false, true })
+        for (int release : new int[]{ DSE_68_VERSION, DSE_69_VERSION, DSE_51_VERSION })
         {
-            try (FakeDse dse = new FakeDse(dse69))
+            // 12 with DSE 6, 11 with DSE 5.1
+            int version = release == DSE_51_VERSION ? VERSION_3014 : VERSION_40;
+            DatabaseDescriptor.setStorageCompatibilityMode(release == DSE_51_VERSION ? StorageCompatibilityMode.DSE_5_1 : StorageCompatibilityMode.DSE_6_9);
+            try (FakeDse dse = new FakeDse(release))
             {
                 MessagingService.instance().versions.set(dse.address, current_version);
                 OutboundConnection outbound = connectAndSend(dse.address);
@@ -278,13 +297,13 @@ public class DseHandshakeTest
                     assertThat(outbound.messagingVersion()).isEqualTo(VERSION_3014);
                     assertThat(MessagingService.instance().versions.getRaw(dse.address)).isEqualTo(VERSION_3014);
 
-                    // the probe, then the pre-4.0 first message at 12, our address in the third message at 12
+                    // the probe, then the pre-4.0 first message and our address in the third message, at the version
                     assertThat(dse.firstMessages).hasSize(2);
                     assertThat((dse.firstMessages.get(0)[6]) & 0xFF).isEqualTo(MessagingService.VERSION_50);
                     assertThat(dse.firstMessages.get(1)).hasSize(8);
-                    assertThat((dse.firstMessages.get(1)[6]) & 0xFF).isEqualTo(VERSION_40);
+                    assertThat((dse.firstMessages.get(1)[6]) & 0xFF).isEqualTo(version);
                     assertThat(dse.thirdMessages).hasSize(1);
-                    assertThat(Hex.bytesToHex(dse.thirdMessages.get(0))).isEqualTo("0000000c04" + Hex.bytesToHex(FakeDse.LOCAL.getAddress()));
+                    assertThat(Hex.bytesToHex(dse.thirdMessages.get(0))).isEqualTo(String.format("000000%02x04", version) + Hex.bytesToHex(FakeDse.LOCAL.getAddress()));
                 }
                 finally
                 {
@@ -303,7 +322,7 @@ public class DseHandshakeTest
     public void testAnswerDoesNotOverwriteVersionLearntMeanwhile() throws Throwable
     {
         dseMode();
-        try (FakeDse dse = new FakeDse(false))
+        try (FakeDse dse = new FakeDse(DSE_68_VERSION))
         {
             MessagingService.instance().versions.reset(dse.address);
             dse.beforeProbeAnswer = () -> {
@@ -331,7 +350,7 @@ public class DseHandshakeTest
     public void testReconnectWhenVersionCrosses40() throws Throwable
     {
         dseMode();
-        try (FakeDse dse = new FakeDse(true))
+        try (FakeDse dse = new FakeDse(DSE_69_VERSION))
         {
             MessagingService.instance().versions.set(dse.address, VERSION_3014);
             OutboundConnections connections = OutboundConnections.unsafeCreate(new OutboundConnectionSettings(dse.address));
@@ -457,9 +476,10 @@ public class DseHandshakeTest
     }
 
     /**
-     * A DSE 6 storage port. Its first message is the 8 bytes of magic and flags; DSE 6.9 echoes a requested version
-     * from 10 to 12 and answers anything else with its own version, DSE 6.8 always answers its own version. A pre-4.0
-     * first message answered in the dialect is followed by our third message; the 4.0 first message is closed.
+     * A DSE storage port. Its first message is the 8 bytes of magic and flags; DSE 6.9 echoes a requested version
+     * from 10 to 12 and answers anything else with its own version, DSE 6.8 always answers its own version, DSE 5.1
+     * always answers 11. A pre-4.0 first message answered in the dialect is followed by our third message; the 4.0 first
+     * message is closed.
      */
     private static final class FakeDse implements AutoCloseable
     {
@@ -472,14 +492,14 @@ public class DseHandshakeTest
         final List<AtomicLong> messageBytes = new CopyOnWriteArrayList<>();
         // run before the answer to the 4.0 first message
         volatile Runnable beforeProbeAnswer = () -> {};
-        private final boolean dse69;
+        private final int version;
         private final ServerSocket server;
         private final List<Socket> sockets = new CopyOnWriteArrayList<>();
         private final Thread acceptor;
 
-        FakeDse(boolean dse69) throws IOException
+        FakeDse(int version) throws IOException
         {
-            this.dse69 = dse69;
+            this.version = version;
             this.server = new ServerSocket(0, 10, LOCAL);
             this.address = InetAddressAndPort.getByAddressOverrideDefaults(LOCAL, server.getLocalPort());
             this.acceptor = new Thread(this::accept, "FakeDse");
@@ -524,7 +544,7 @@ public class DseHandshakeTest
                 }
                 firstMessages.add(first);
 
-                int answer = dse69 && requested >= 10 && requested <= 12 ? requested : dse69 ? DSE_69_VERSION : DSE_68_VERSION;
+                int answer = version == DSE_69_VERSION && requested >= 10 && requested <= 12 ? requested : version;
                 if (probe)
                     beforeProbeAnswer.run();
                 out.writeInt(answer);
