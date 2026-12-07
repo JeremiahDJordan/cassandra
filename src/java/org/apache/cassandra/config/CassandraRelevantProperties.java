@@ -1364,6 +1364,8 @@ public enum CassandraRelevantProperties
     TEST_STRICT_LCS_CHECKS("cassandra.test.strict_lcs_checks"),
     /** Turns some warnings into exceptions for testing. */
     TEST_STRICT_RUNTIME_CHECKS("cassandra.strict.runtime.checks"),
+    /** The simulator turns off the ThreadLocalMetrics cleaner, as it cannot schedule that thread. */
+    TEST_THREAD_LOCAL_METRICS_CLEANER_ENABLED("cassandra.test.thread_local_metrics.cleaner_enabled", "true"),
     /** Not to be used in production, this causes a Netty logging handler to be added to the pipeline, which will throttle a system under any normal load. */
     TEST_UNSAFE_VERBOSE_DEBUG_CLIENT_PROTOCOL("cassandra.unsafe_verbose_debug_client_protocol"),
     TEST_USE_PREPARED("cassandra.test.use_prepared", "true"),

@@ -48,6 +48,7 @@ import io.netty.util.concurrent.FastThreadLocalThread;
 import static com.google.common.collect.ImmutableList.of;
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
 import static org.apache.cassandra.concurrent.InfiniteLoopExecutor.SimulatorSafe.UNSAFE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_THREAD_LOCAL_METRICS_CLEANER_ENABLED;
 import static org.apache.cassandra.utils.ExecutorUtils.shutdownAndWait;
 
 /**
@@ -120,7 +121,9 @@ public class ThreadLocalMetrics
 
     static
     {
-        cleaner = executorFactory().infiniteLoop("ThreadLocalMetrics-Cleaner", ThreadLocalMetrics::cleanupOneReference, UNSAFE);
+        cleaner = TEST_THREAD_LOCAL_METRICS_CLEANER_ENABLED.getBoolean()
+                  ? executorFactory().infiniteLoop("ThreadLocalMetrics-Cleaner", ThreadLocalMetrics::cleanupOneReference, UNSAFE)
+                  : null;
     }
 
     // we assume that counterValues can be only extended
@@ -181,18 +184,23 @@ public class ThreadLocalMetrics
 
     static void destroyWhenUnreachable(Object referent, int metricId)
     {
+        if (cleaner == null)
+            return;
         phantomReferences.add(new MetricIdReference(referent, referenceQueue, metricId));
     }
 
     static void destroyWhenUnreachable(Object referent, MetricCleaner metricCleaner)
     {
+        if (cleaner == null)
+            return;
         phantomReferences.add(new MetricCleanerReference(referent, referenceQueue, metricCleaner));
     }
 
     @VisibleForTesting
     public static void shutdownCleaner(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
     {
-        shutdownAndWait(timeout, unit, of(cleaner));
+        if (cleaner != null)
+            shutdownAndWait(timeout, unit, of(cleaner));
     }
 
     public void release()
