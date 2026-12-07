@@ -590,7 +590,7 @@ public class BigTableWriter extends SSTableWriter
                 try (FileOutputStreamPlus stream = new FileOutputStreamPlus(path))
                 {
                     // bloom filter
-                    BloomFilterSerializer.serialize((BloomFilter) bf, stream);
+                    BloomFilterSerializer.serialize((BloomFilter) bf, stream, descriptor.version.hasOldBfFormat());
                     stream.flush();
                     stream.sync();
                 }
