@@ -119,8 +119,9 @@ public class SortedStringTableCursor implements SSTableCursor
             }
             else
             {
-                // The range is empty. Rather than fail, use 0/0 as bounds which will not return any data.
-                this.endPosition = this.startPosition = 0;
+                // The range is empty. Rather than fail, use bounds which will not return any data, at the start of
+                // the data (of a slice, see ZeroCopyMetadata, the data file can't seek before it).
+                this.endPosition = this.startPosition = sstable.getDataFileSliceDescriptor().dataStart;
             }
         }
         catch (Throwable t)
