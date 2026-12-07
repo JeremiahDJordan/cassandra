@@ -57,6 +57,7 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.Component;
+import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -880,6 +881,23 @@ public class ImportTest extends CQLTester
         {
             execute(String.format("DROP TABLE IF EXISTS %s.%s", KEYSPACE, table));
         }
+    }
+
+    @Test
+    public void importFromDirWithNonWordNames() throws Throwable
+    {
+        createTable("create table %s (id int primary key, d int)");
+        for (int i = 0; i < 10; i++)
+            execute("insert into %s (id, d) values (?, ?)", i, i);
+        flush();
+        Set<SSTableReader> sstables = getCurrentColumnFamilyStore().getLiveSSTables();
+        getCurrentColumnFamilyStore().clearUnsafe();
+        File backupDir = moveToBackupDir(sstables, "backup-1.0", "table-copy");
+        // a temporary file left by an interrupted rewrite of the statistics
+        for (File stats : backupDir.tryList((dir, name) -> name.endsWith(Components.STATS.name)))
+            Files.copy(stats.toPath(), new File(backupDir, stats.name() + Descriptor.TMP_EXT).toPath());
+
+        importSSTables(SSTableImporter.Options.options(backupDir.toString()).resetLevel(true).build(), 10);
     }
 
     @Test

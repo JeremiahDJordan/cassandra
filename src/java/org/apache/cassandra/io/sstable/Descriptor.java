@@ -82,6 +82,9 @@ public class Descriptor
                                                                       "(\\.(?<indexName>[\\w-]+)/)?" +
                                                                       "(?<component>[\\w-]+)\\.(?<ext>[\\w]+)$");
 
+    // the file name part of SSTABLE_DIR_PATTERN
+    public static final Pattern SSTABLE_FILE_NAME_PATTERN = Pattern.compile("[\\w-\\+]+\\.[\\w]+");
+
     private final static String LEGACY_TMP_REGEX_STR = "^((.*)\\-(.*)\\-)?tmp(link)?\\-((?:l|k).)\\-(\\d)*\\-(.*)$";
     private final static Pattern LEGACY_TMP_REGEX = Pattern.compile(LEGACY_TMP_REGEX_STR);
 
