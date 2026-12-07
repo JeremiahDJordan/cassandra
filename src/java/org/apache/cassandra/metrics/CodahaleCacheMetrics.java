@@ -72,6 +72,15 @@ public class CodahaleCacheMetrics implements CacheMetrics
      */
     public CodahaleCacheMetrics(String type, final CacheSize cache)
     {
+        this(type, cache, false);
+    }
+
+    /**
+     * @param requestsFromHitsAndMisses if true, hits and misses use the cheaper meters of timers, and requests is
+     *                                  their sum and can't be marked
+     */
+    CodahaleCacheMetrics(String type, CacheSize cache, boolean requestsFromHitsAndMisses)
+    {
         cacheType = type;
         factory = new DefaultNameFactory("Cache", type);
 
@@ -79,10 +88,19 @@ public class CodahaleCacheMetrics implements CacheMetrics
         size = registerGauge("Size", cache::weightedSize);
         entries = registerGauge("Entries", cache::size);
 
-        requests = registerMeter("Requests");
+        if (requestsFromHitsAndMisses)
+        {
+            hits = Metrics.register(factory.createMetricName("Hits"), TimerMovingAverages.meter());
+            misses = Metrics.register(factory.createMetricName("Misses"), TimerMovingAverages.meter());
+            requests = Metrics.register(factory.createMetricName("Requests"), new SumMeter(hits, misses));
+        }
+        else
+        {
+            requests = registerMeter("Requests");
 
-        hits = registerMeter("Hits");
-        misses = registerMeter("Misses");
+            hits = registerMeter("Hits");
+            misses = registerMeter("Misses");
+        }
 
         hitRate = registerGauge("HitRate", ratioGauge(hits::getCount, requests::getCount));
         oneMinuteHitRate = registerGauge("OneMinuteHitRate", ratioGauge(hits::getOneMinuteRate, requests::getOneMinuteRate));
@@ -209,7 +227,8 @@ public class CodahaleCacheMetrics implements CacheMetrics
         // but not considered mandatory to be fixed now (CASSANDRA-16228)
         hits.mark(-hits.getCount());
         misses.mark(-misses.getCount());
-        requests.mark(-requests.getCount());
+        if (!(requests instanceof SumMeter))
+            requests.mark(-requests.getCount());
     }
 
     /**
@@ -225,5 +244,53 @@ public class CodahaleCacheMetrics implements CacheMetrics
     public static Gauge<Double> ratioGauge(DoubleSupplier numeratorSupplier, DoubleSupplier denominatorSupplier)
     {
         return () -> ratio(numeratorSupplier.getAsDouble(), denominatorSupplier.getAsDouble());
+    }
+
+    private static class SumMeter extends Meter
+    {
+        private final Meter first;
+        private final Meter second;
+
+        private SumMeter(Meter first, Meter second)
+        {
+            this.first = first;
+            this.second = second;
+        }
+
+        @Override
+        public void mark(long n)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long getCount()
+        {
+            return first.getCount() + second.getCount();
+        }
+
+        @Override
+        public double getFifteenMinuteRate()
+        {
+            return first.getFifteenMinuteRate() + second.getFifteenMinuteRate();
+        }
+
+        @Override
+        public double getFiveMinuteRate()
+        {
+            return first.getFiveMinuteRate() + second.getFiveMinuteRate();
+        }
+
+        @Override
+        public double getMeanRate()
+        {
+            return first.getMeanRate() + second.getMeanRate();
+        }
+
+        @Override
+        public double getOneMinuteRate()
+        {
+            return first.getOneMinuteRate() + second.getOneMinuteRate();
+        }
     }
 }
