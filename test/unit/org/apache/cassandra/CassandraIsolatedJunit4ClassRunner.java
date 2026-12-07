@@ -37,6 +37,8 @@ public class CassandraIsolatedJunit4ClassRunner extends BlockJUnit4ClassRunner
 
     private static final Predicate<String> isolatedPackage = name ->
                                                              name.startsWith("org.apache.cassandra.") ||
+                                                             // DSE's classes that the node loads, such as its tiered storage configurations
+                                                             name.startsWith("com.datastax.bdp.") ||
                                                              // YAML could not be shared because
                                                              // org.apache.cassandra.config.Config is loaded by org.yaml.snakeyaml.YAML
                                                              name.startsWith("org.yaml.snakeyaml.");

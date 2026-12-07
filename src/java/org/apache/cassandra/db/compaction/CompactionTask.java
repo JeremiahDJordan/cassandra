@@ -644,6 +644,25 @@ public class CompactionTask extends AbstractCompactionTask
         }
 
         @Override
+        public List<File> getTargetDirectories()
+        {
+            List<File> directories = getOutputDirectories();
+            return directories != null ? directories : CompactionProgress.super.getTargetDirectories();
+        }
+
+        @Override
+        public String targetDirectory()
+        {
+            List<File> directories = getOutputDirectories();
+            if (directories == null)
+                return CompactionProgress.super.targetDirectory();
+            List<String> paths = new ArrayList<>(directories.size());
+            for (File directory : directories)
+                paths.add(directory.path());
+            return String.join(",", paths);
+        }
+
+        @Override
         public String toString()
         {
             return progressToString();
@@ -1030,11 +1049,7 @@ public class CompactionTask extends AbstractCompactionTask
             {
                 // TODO verify this, I'm not sure if this is ok
                 writeSize = realm.getExpectedCompactedFileSize(nonExpiredSSTables, compactionType);
-                Map<File, Long> expectedNewWriteSize = new HashMap<>();
-                List<File> newCompactionDatadirs = realm.getDirectoriesForFiles(nonExpiredSSTables);
-                long writeSizePerOutputDatadir = writeSize / Math.max(newCompactionDatadirs.size(), 1);
-                for (File directory : newCompactionDatadirs)
-                    expectedNewWriteSize.put(directory, writeSizePerOutputDatadir);
+                Map<File, Long> expectedNewWriteSize = getExpectedWriteSizes(nonExpiredSSTables, writeSize);
 
                 Map<File, Long> expectedWriteSize = CompactionManager.instance.active.estimatedRemainingWriteToDiskBytes();
 
@@ -1091,6 +1106,29 @@ public class CompactionTask extends AbstractCompactionTask
     protected int getLevel()
     {
         return 0;
+    }
+
+    /**
+     * The bytes out of {@code writeSize} that compacting {@code sstables} is expected to write to each directory, whose
+     * space is checked first.
+     */
+    protected Map<File, Long> getExpectedWriteSizes(Set<SSTableReader> sstables, long writeSize)
+    {
+        Map<File, Long> expectedWriteSizes = new HashMap<>();
+        List<File> newCompactionDatadirs = realm.getDirectoriesForFiles(sstables);
+        long writeSizePerOutputDatadir = writeSize / Math.max(newCompactionDatadirs.size(), 1);
+        for (File directory : newCompactionDatadirs)
+            expectedWriteSizes.put(directory, writeSizePerOutputDatadir);
+        return expectedWriteSizes;
+    }
+
+    /**
+     * The directories this task writes to while it runs, or null for those of the realm for its sstables.
+     */
+    @Nullable
+    protected List<File> getOutputDirectories()
+    {
+        return null;
     }
 
     protected CompactionController getCompactionController(Set<SSTableReader> toCompact)

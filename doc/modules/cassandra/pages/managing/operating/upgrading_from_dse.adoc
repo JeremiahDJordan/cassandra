@@ -65,13 +65,9 @@ rows that match either side. A node in a DSE mode, or in `UPGRADING` after one, 
 builds of the other views finish: such a node doesn't start while one of its views isn't built (`nodetool
 viewbuildstatus` shows every view built on every node). The other views keep working (<<materialized-views>>).
 * Keyspaces on OldNetworkTopologyStrategy: ALTER them to NetworkTopologyStrategy.
-* Compaction strategies this release doesn't have: ALTER TieredCompactionStrategy and NoopCompactionStrategy tables to
-another strategy. Also remove the options `adaptive_starting_w`, `adaptive_min_w`, `adaptive_max_w` and `adaptive_gain`
-of UnifiedCompactionStrategy, which it doesn't have. It ignores `split_during_flush` of TimeWindowCompactionStrategy in
-the tables DSE created with it. After altering a TieredCompactionStrategy table, restart each DSE node and run
-`nodetool upgradesstables -a <keyspace> <table>` on it, which writes the table's sstables into its data directories, and
-check that the tier directories of `tiered_storage_options` hold none of them: this release doesn't read those
-directories, and a node starts in a DSE mode without the sstables left there.
+* NoopCompactionStrategy, which this release doesn't have: ALTER its tables to another strategy. Also remove the options
+`adaptive_starting_w`, `adaptive_min_w`, `adaptive_max_w` and `adaptive_gain` of UnifiedCompactionStrategy, which it
+doesn't have. It ignores `split_during_flush` of TimeWindowCompactionStrategy in the tables DSE created with it.
 
 === Access restrictions and permissions
 
@@ -125,6 +121,23 @@ doesn't start while such a table has a `max_window_size_seconds` of 0 or too lar
 `timestamp_resolution` other than SECONDS, MILLISECONDS, MICROSECONDS or NANOSECONDS, and names it. Once every node runs
 in `NONE`, ALTER the table to TimeWindowCompactionStrategy.
 
+=== Tables on TieredCompactionStrategy
+
+Copy `tiered_storage_options` from dse.yaml to cassandra.yaml, with the same tier sets and paths. An upgraded node keeps
+a TieredCompactionStrategy table's sstables in the tiers, as DSE does: flush, streaming and compaction put each row in
+the tier of its age, and the node reads the tier paths like data directories. A node without the tier set a table
+names logs an error and writes the table's sstables to its data directories; CREATE and ALTER refuse a tier set the node
+that takes them doesn't have. A compaction that needs a tier with no usable path, such as one whose disk is missing,
+fails until the path is back.
+
+A snapshot of such a table holds the sstables of each tier in that tier's `snapshots` directory. An sstable of the table
+in a data directory, such as one `nodetool scrub` or `nodetool garbagecollect` writes or sstableloader streams whole, is
+rewritten into the tiers in the background. DSE doesn't read the table's sstables in the data directories: before going
+back to DSE, wait for that rewrite (<<going-back>>).
+
+After a table is altered to another strategy, its sstables in the tiers stay readable, and the new strategy rewrites
+them into the data directories as it compacts them.
+
 === Tables on MemoryOnlyStrategy
 
 An upgraded node compacts a table on MemoryOnlyStrategy as DSE does, with its `mos_min_threshold`, `mos_max_threshold`
@@ -158,6 +171,10 @@ DseSimpleSnitch (<<dse-settings>>), which this release doesn't have. For Ec2Snit
 * With internode encryption, set `server_encryption_options.legacy_ssl_storage_port_enabled: true`, without
 `optional: true`. Keep it until every node runs in `NONE`.
 * Set `storage_compatibility_mode` to `DSE_6_8` or `DSE_6_9`, as the node's DSE release.
+* Copy `tiered_storage_options` from dse.yaml.
+* Set `dse_table_features_enabled: true` if the cluster has tables on TieredCompactionStrategy or MemoryOnlyStrategy, or
+SASI indexes, and keep it after the upgrade. Without it a node doesn't load SASI indexes, and CREATE and ALTER TABLE
+replace these strategies with the default compaction.
 * Until every node runs in `NONE`, leave off `partition_denylist_enabled` and `-Dcassandra.autorepair.enable`, whose
 tables are added in `NONE`.
 * DSE audits only the requests its nodes coordinate. If audit logging is required, configure it on the upgraded nodes
@@ -193,8 +210,8 @@ One node at a time:
 . `nodetool replaybatchlog`.
 . Wait until `nodetool listendpointspendinghints` lists no hints.
 . `nodetool drain`, and stop DSE.
-. If DSE was killed or its drain failed, check that no `+*_txn_*.log+` file is left in a data directory. If one is,
-start DSE again with `start_native_transport: false`, drain it and stop it.
+. If DSE was killed or its drain failed, check that no `+*_txn_*.log+` file is left in a data directory or tier path. If
+one is, start DSE again with `start_native_transport: false`, drain it and stop it.
 . Install this release with the mode set, and start it.
 
 A node in a DSE mode replays the commit log segments DSE left, then deletes them. This release reads the hints files DSE
@@ -368,10 +385,14 @@ Only a node in a DSE mode can go back, to the DSE release it came from, and only
 . `nodetool disablebinary`, and wait for the requests in flight.
 . Wait until the node holds no hints for any node.
 . `nodetool drain`, which also waits for sstable deletions in the DSE modes, and stop the node.
-. Check that no `+*_txn_*.log+` file is left in a data directory, that the drain, if one ran, ended with `DRAINED` in the
-log, and that no TRUNCATE failed or timed out when the node stopped. If not, fix what the log reports, start the node
-again in the mode with `start_native_transport: false`, drain it and stop it: at the start it also writes its
-truncation records into DSE's `nodes/local` file.
+. Check that no `+*_txn_*.log+` file is left in a data directory or tier path, that the drain, if one ran, ended with
+`DRAINED` in the log, and that no TRUNCATE failed or timed out when the node stopped. If not, fix what the log reports,
+start the node again in the mode with `start_native_transport: false`, drain it and stop it: at the start it also
+writes its truncation records into DSE's `nodes/local` file.
+. For each table on TieredCompactionStrategy, check that no `+<data directory>/<keyspace>/<table>-*/*-Data.db+` file
+exists. If one does, start the node again in the mode with `start_native_transport: false`, wait until the rewrite into
+the tiers has removed those files, drain it and stop it. Or move each such sstable's files, all those whose names start
+as its `-Data.db` file's, to the table's directory of the same name in the first path of the table's first tier.
 . Delete this release's `+*-controller-config.JSON+` files and saved caches.
 . Install the DSE release the node came from, with its configuration as prepared for the upgrade
 (GossipingPropertyFileSnitch where it ran DseSimpleSnitch, and Analytics and Graph still off), and start it at least one

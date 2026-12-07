@@ -142,12 +142,22 @@ public class ActiveOperations implements TableOperationObserver
      */
     public Map<File, Long> estimatedRemainingWriteToDiskBytes()
     {
+        return estimatedRemainingWriteToDiskBytes(progress -> true);
+    }
+
+    /**
+     * As {@link #estimatedRemainingWriteToDiskBytes()}, for the operations whose progress {@code include} accepts.
+     */
+    public Map<File, Long> estimatedRemainingWriteToDiskBytes(Predicate<TableOperation.Progress> include)
+    {
         synchronized (operations)
         {
             Map<File, Long> writeBytesPerSSTableDir = new HashMap<>();
             for (TableOperation holder : operations)
             {
                 TableOperation.Progress compactionInfo = holder.getProgress();
+                if (!include.test(compactionInfo))
+                    continue;
                 List<File> directories = compactionInfo.getTargetDirectories();
                 if (directories == null || directories.isEmpty())
                     continue;
