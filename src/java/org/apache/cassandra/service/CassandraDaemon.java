@@ -82,6 +82,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Locator;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.metrics.DefaultNameFactory;
+import org.apache.cassandra.metrics.ReplicaResponseSizeMetrics;
 import org.apache.cassandra.net.StartupClusterConnectivityChecker;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.Schema;
@@ -263,6 +264,7 @@ public class CassandraDaemon
         maybeInitJmx();
 
         AdaptiveCompressor.initMetrics();
+        ReplicaResponseSizeMetrics.init();
 
         // Fail fast on a misconfigured cassandra.custom_nodetool_server_extension_classes; the extensions are set up
         // just before the node joins the ring, see below.

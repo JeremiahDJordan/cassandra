@@ -130,6 +130,7 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
+import org.apache.cassandra.metrics.ReplicaResponseSizeMetrics;
 import org.apache.cassandra.metrics.Sampler;
 import org.apache.cassandra.metrics.ThreadLocalMetrics;
 import org.apache.cassandra.net.ArtificialLatency;
@@ -811,6 +812,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
         if (config.has(JMX))
             startJmx();
         AdaptiveCompressor.initMetrics();
+        ReplicaResponseSizeMetrics.init();
         LoggingSupportFactory.getLoggingSupport().onStartup();
         logSystemInfo(inInstancelogger);
         Config.log(DatabaseDescriptor.getRawConfig());

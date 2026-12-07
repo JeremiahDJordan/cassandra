@@ -55,6 +55,11 @@ public class ReplicaResponseSizeMetrics
     public static final Histogram writeResponseBytesPerResponse = Metrics.histogram(DefaultNameFactory.createMetricName(TYPE, "WriteResponseBytesPerResponse", null), true);
     
     /**
+     * Registers the metrics, whether or not they are enabled.
+     */
+    public static void init() {}
+
+    /**
      * Check if metrics collection is enabled
      * @return true if metrics are enabled, false otherwise
      */
