@@ -576,6 +576,16 @@ public class SelectSingleColumnRelationTest extends CQLTester
     }
 
     @Test
+    public void testWithNullPartitionKeyValues()
+    {
+        createTable("CREATE TABLE %s (k int, i int, PRIMARY KEY(k, i))");
+        assertInvalidMessage("Invalid null value in condition for column k", "SELECT * FROM %s WHERE k = ?", (Object) null);
+
+        createTable("CREATE TABLE %s (k1 int, k2 int, i int, PRIMARY KEY((k1, k2), i))");
+        assertInvalidMessage("Invalid null value in condition for column k2", "SELECT * FROM %s WHERE k1 = 1 AND k2 = ?", (Object) null);
+    }
+
+    @Test
     public void testWithUnsetValues()
     {
         createTable("CREATE TABLE %s (k int, i int, j int, s text, PRIMARY KEY(k,i,j))");
