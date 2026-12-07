@@ -40,6 +40,8 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.index.NoopIndex;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.StorageService;
@@ -233,6 +235,46 @@ public class DseModeStartChecksTest extends CQLTester
             QueryProcessor.executeInternal("UPDATE system_schema.tables SET compaction = ? WHERE keyspace_name = ? AND table_name = ?", compaction, KEYSPACE, table);
         if (compression != null)
             QueryProcessor.executeInternal("UPDATE system_schema.tables SET compression = ? WHERE keyspace_name = ? AND table_name = ?", compression, KEYSPACE, table);
+    }
+
+    @Test
+    public void testDseTableFeatures() throws Throwable
+    {
+        DatabaseDescriptor.setDseTableFeaturesEnabled(true);
+        try
+        {
+            start(StorageCompatibilityMode.NONE);
+            String mos = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'MemoryOnlyStrategy'}");
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
+            String view = createViewAsync("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k) " +
+                                     "WITH compaction = {'class': 'MemoryOnlyStrategy'}");
+            String sasi = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
+            execute("INSERT INTO system_schema.indexes (keyspace_name, table_name, index_name, kind, options) VALUES (?, ?, 'dse_sasi', 'CUSTOM', ?)",
+                    KEYSPACE, sasi, ImmutableMap.of("class_name", NoopIndex.DSE_SASI_INDEX, "target", "v"));
+            Schema.instance.reloadSchemaAndAnnounceVersion();
+            start(StorageCompatibilityMode.DSE_6_8);
+            assertThatCode(DseModeChecks::validateDseTableFeatures).doesNotThrowAnyException();
+
+            DatabaseDescriptor.setDseTableFeaturesEnabled(false);
+            for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE })
+            {
+                start(mode);
+                String description = mode == StorageCompatibilityMode.DSE_6_8 ? "DSE_6_8" : mode + " after DSE_6_8";
+                assertThatThrownBy(DseModeChecks::validateDseTableFeatures).isInstanceOf(ConfigurationException.class)
+                                                                           .hasMessageStartingWith("storage_compatibility_mode " + description + " doesn't start with ")
+                                                                           .hasMessageContaining("MemoryOnlyStrategy table " + KEYSPACE + '.' + mos)
+                                                                           .hasMessageContaining("MemoryOnlyStrategy view " + KEYSPACE + '.' + view)
+                                                                           .hasMessageContaining("SASI index " + KEYSPACE + ".dse_sasi")
+                                                                           .hasMessageContaining("without dse_table_features_enabled: true");
+            }
+            // the first start in NONE deleted the record
+            start(StorageCompatibilityMode.NONE);
+            assertThatCode(DseModeChecks::validateDseTableFeatures).doesNotThrowAnyException();
+        }
+        finally
+        {
+            DatabaseDescriptor.setDseTableFeaturesEnabled(false);
+        }
     }
 
     private static void assertStartRefused(String refusal)

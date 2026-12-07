@@ -311,6 +311,7 @@ public class CassandraDaemon
         }
 
         DseModeChecks.validateStart();
+        DseModeChecks.validateDseTableFeatures();
 
         setupVirtualKeyspaces();
 
