@@ -55,6 +55,10 @@ final class ClusteringColumnRestrictions extends RestrictionSetWrapper
 
     public NavigableSet<Clustering<?>> valuesAsClustering(QueryOptions options, ClientState state) throws InvalidRequestException
     {
+        // a table without clustering columns has the one empty clustering
+        if (comparator.size() == 0)
+            return BTreeSet.of(comparator, Clustering.EMPTY);
+
         MultiClusteringBuilder builder = MultiClusteringBuilder.create(comparator);
         for (SingleRestriction restriction : restrictions())
         {
