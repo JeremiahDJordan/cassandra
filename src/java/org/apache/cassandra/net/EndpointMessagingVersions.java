@@ -32,6 +32,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.gms.PeerCheckCache;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
 
 /**
@@ -120,7 +121,9 @@ public class EndpointMessagingVersions
         if (v == null)
         {
             // we don't know the version. assume current. we'll know soon enough if that was incorrect.
-            noSpamLogger.debug("Assuming current protocol version for {}", endpoint);
+            // This node's own version is usually unknown, as it has no connection to itself.
+            if (!endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
+                noSpamLogger.debug("Assuming current protocol version for {}", endpoint);
             return MessagingService.current_version;
         }
         else
