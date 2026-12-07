@@ -20,12 +20,15 @@ package org.apache.cassandra.simulator;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 import java.util.stream.Stream;
@@ -189,6 +192,13 @@ public class ActionSchedule implements CloseableIterator<Object>, LongConsumer
     private int pendingDaemonWaveCountDown;
     private DefaultPriorityQueue<Action> pendingDaemonWave;
 
+    // the non-daemon ordered work that has waited through every early release of the pending daemon wave since the
+    // last one that found none of it still waiting, and how many early releases that is; a strictly sequential phase's
+    // current item waits through all of them, so in practice this counts the early releases of that item
+    private static final int MAX_IDLE_DAEMON_WAVES = 100;
+    private Set<Ordered> idleWaitingOn = Collections.emptySet();
+    private int idleDaemonWaves;
+
     private final Iterator<Work> moreWork;
 
     public ActionSchedule(SimulatedTime time, FutureActionScheduler futureScheduler, LongSupplier schedulerJitter, RunnableActionScheduler runnableScheduler, Work... moreWork)
@@ -310,6 +320,9 @@ public class ActionSchedule implements CloseableIterator<Object>, LongConsumer
         if (!runnable.isEmpty() || !scheduled.isEmpty())
             return true;
 
+        if (releaseDaemonsIfIdle() && (!runnable.isEmpty() || !scheduled.isEmpty()))
+            return true;
+
         while (moreWork())
         {
             if (!runnable.isEmpty() || !scheduled.isEmpty())
@@ -317,38 +330,41 @@ public class ActionSchedule implements CloseableIterator<Object>, LongConsumer
         }
 
         if (!sequences.isEmpty())
-        {
-            // TODO (feature): detection of which action is blocking progress, and logging of its stack trace only
-            Stream<Action> actions;
-            if (Ordered.DEBUG)
-            {
-                logger.error("Simulation failed to make progress; blocked task graph:");
-                actions = sequences.values()
-                                   .stream()
-                                   .flatMap(s -> Stream.concat(s.maybeRunning.stream(), s.next.stream()))
-                                   .map(o -> o.ordered().action);
-            }
-            else
-            {
-                logger.error("Simulation failed to make progress. Run with -D{}=true to see the blocked task graph. Blocked tasks:", TEST_SIMULATOR_DEBUG.getKey());
-                actions = sequences.values()
-                                   .stream()
-                                   .filter(s -> s.on instanceof OrderOnId)
-                                   .map(s -> ((OrderOnId) s.on).id)
-                                   .flatMap(s -> s instanceof ActionList ? ((ActionList) s).stream() : Stream.empty());
-            }
-
-            actions.filter(Action::isStarted)
-                   .distinct()
-                   .sorted(Comparator.comparingLong(a -> ((long) ((a.isStarted() ? 1 : 0) + (a.isFinished() ? 2 : 0)) << 32) | a.childCount()))
-                   .forEach(a -> logger.error(a.describeCurrentState()));
-
-            logger.error("Thread stack traces:");
-            dumpStackTraces(logger);
-            throw failWithOOM();
-        }
+            throw failToMakeProgress();
 
         return false;
+    }
+
+    private RuntimeException failToMakeProgress()
+    {
+        // TODO (feature): detection of which action is blocking progress, and logging of its stack trace only
+        Stream<Action> actions;
+        if (Ordered.DEBUG)
+        {
+            logger.error("Simulation failed to make progress; blocked task graph:");
+            actions = sequences.values()
+                               .stream()
+                               .flatMap(s -> Stream.concat(s.maybeRunning.stream(), s.next.stream()))
+                               .map(o -> o.ordered().action);
+        }
+        else
+        {
+            logger.error("Simulation failed to make progress. Run with -D{}=true to see the blocked task graph. Blocked tasks:", TEST_SIMULATOR_DEBUG.getKey());
+            actions = sequences.values()
+                               .stream()
+                               .filter(s -> s.on instanceof OrderOnId)
+                               .map(s -> ((OrderOnId) s.on).id)
+                               .flatMap(s -> s instanceof ActionList ? ((ActionList) s).stream() : Stream.empty());
+        }
+
+        actions.filter(Action::isStarted)
+               .distinct()
+               .sorted(Comparator.comparingLong(a -> ((long) ((a.isStarted() ? 1 : 0) + (a.isFinished() ? 2 : 0)) << 32) | a.childCount()))
+               .forEach(a -> logger.error(a.describeCurrentState()));
+
+        logger.error("Thread stack traces:");
+        dumpStackTraces(logger);
+        return failWithOOM();
     }
 
     // NOTE: this is only here for debugging, its a quick way to see if pre (0), interleave (1), or post (2) is active
@@ -392,18 +408,13 @@ public class ActionSchedule implements CloseableIterator<Object>, LongConsumer
             currentJitter = schedulerJitter.getAsLong();
             currentJitterUntil = now + currentJitter + schedulerJitter.getAsLong();
         }
-        if (!scheduled.isEmpty())
-        {
-            long scheduleUntil = Math.min((runnableByDeadline.isEmpty() ? now : runnableByDeadline.peek().deadline())
-                                          + currentJitter, currentJitterUntil);
-
-            while (!scheduled.isEmpty() && (runnable.isEmpty() || scheduled.peek().deadline() <= scheduleUntil))
-                advance(scheduled.poll());
-        }
+        advanceScheduled(now);
+        if (runnable.isEmpty() && releaseDaemonsIfIdle())
+            advanceScheduled(now);
 
         Action perform = runnableByDeadline.peek();
         if (perform == null)
-            throw new NoSuchElementException();
+            throw sequences.isEmpty() ? new NoSuchElementException() : failToMakeProgress();
 
         if (perform.deadline() < now - currentJitter) runnable.remove(perform);
         else perform = runnable.poll();
@@ -422,6 +433,18 @@ public class ActionSchedule implements CloseableIterator<Object>, LongConsumer
         return new ReconcileItem(now, end, perform, consequences);
     }
 
+    private void advanceScheduled(long now)
+    {
+        if (!scheduled.isEmpty())
+        {
+            long scheduleUntil = Math.min((runnableByDeadline.isEmpty() ? now : runnableByDeadline.peek().deadline())
+                                          + currentJitter, currentJitterUntil);
+
+            while (!scheduled.isEmpty() && (runnable.isEmpty() || scheduled.peek().deadline() <= scheduleUntil))
+                advance(scheduled.poll());
+        }
+    }
+
     private void maybeScheduleDaemons(Action perform)
     {
         if (pendingDaemonWave != null)
@@ -438,6 +461,43 @@ public class ActionSchedule implements CloseableIterator<Object>, LongConsumer
                 if (activeDaemonWaveCount == 0) pendingDaemonWaveCountDown = Math.max(128, 16 * scheduled.size());
             }
         }
+    }
+
+    /**
+     * Release the pending daemon wave early if nothing else can run while non-daemon ordered work is in progress,
+     * as that work may be waiting on a daemon. Reports a stall after {@link #MAX_IDLE_DAEMON_WAVES} releases while some
+     * of the same work is still waiting (healthy runs rarely go idle at all).
+     */
+    private boolean releaseDaemonsIfIdle()
+    {
+        if (pendingDaemonWave == null || pendingDaemonWave.isEmpty())
+            return false;
+
+        Set<Ordered> waitingOn = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Sequence sequence : sequences.values())
+        {
+            for (Ordered ordered : sequence.maybeRunning)
+            {
+                if (!ordered.action.is(DAEMON))
+                    waitingOn.add(ordered);
+            }
+        }
+        if (waitingOn.isEmpty())
+            return false;
+
+        idleWaitingOn.retainAll(waitingOn);
+        if (idleWaitingOn.isEmpty())
+        {
+            idleWaitingOn = waitingOn;
+            idleDaemonWaves = 0;
+        }
+        if (++idleDaemonWaves > MAX_IDLE_DAEMON_WAVES)
+            throw failToMakeProgress();
+
+        activeDaemonWaveCount += pendingDaemonWave.size();
+        while (!pendingDaemonWave.isEmpty())
+            advance(pendingDaemonWave.poll());
+        return true;
     }
 
     public void close()
