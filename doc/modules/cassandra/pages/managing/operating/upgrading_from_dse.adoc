@@ -221,7 +221,12 @@ them. Don't point this release's `sstableloader` at DSE nodes either: they don't
 the connection, logging a NullPointerException. To remove a dead node meanwhile, run `nodetool assassinate` on a node in
 a DSE mode, which logs a warning, then a full repair: nothing is streamed, so the node's ranges keep fewer replicas
 until the repair. `nodetool removenode force` stays available too, but only completes a removal already started, which a
-node in a DSE mode doesn't start. Don't run `nodetool import` or `refresh` either.
+node in a DSE mode doesn't start.
+
+`nodetool import` and `refresh` on a node in a DSE mode load only sstables the DSE release of the mode reads after going
+back: bti up to `bb` or big up to `me`, with CRC32 checksums and DSE's compressors, and SAI files of version `aa`, or on
+DSE 6.9 also `ba` and `ca`, named as DSE names them. They refuse any other sstable, naming the file and what DSE can't
+read, before loading any.
 
 [#upgrading-each-node]
 == Upgrading each node

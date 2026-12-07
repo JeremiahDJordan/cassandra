@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.db;
 
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -44,6 +45,9 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.dht.BootStrapper;
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.dsecompat.DseFixtures;
+import org.apache.cassandra.dsecompat.DseFixtures.DseVersion;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.disk.FileUtils;
@@ -69,6 +73,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_READ_APACHE_FORMAT;
 import static org.apache.lucene.codecs.CodecUtil.FOOTER_MAGIC;
 import static org.apache.lucene.codecs.CodecUtil.writeBEInt;
 import static org.apache.lucene.codecs.CodecUtil.writeBELong;
@@ -111,7 +116,7 @@ public class ImportTest extends CQLTester
     {
         writeBigSSTables("CREATE TABLE %s (id int PRIMARY KEY, d int) WITH compression = {'class': 'AdaptiveCompressor'}", null);
         getCurrentColumnFamilyStore().clearUnsafe();
-        assertThatThrownBy(this::loadNewSSTablesInCassandra5Mode).rootCause()
+        assertThatThrownBy(() -> loadNewSSTablesIn(StorageCompatibilityMode.CASSANDRA_5)).rootCause()
                                                                  .hasMessageContaining("storage_compatibility_mode CASSANDRA_5 doesn't import")
                                                                  .hasMessageContaining("compressor org.apache.cassandra.io.compress.AdaptiveCompressor");
 
@@ -125,7 +130,7 @@ public class ImportTest extends CQLTester
             for (Component component : sstable.components())
                 Files.copy(sstable.descriptor.fileFor(component).toPath(), new File(directory, sstable.descriptor.fileFor(component).name()).toPath());
         }
-        assertThatThrownBy(this::loadNewSSTablesInCassandra5Mode).rootCause()
+        assertThatThrownBy(() -> loadNewSSTablesIn(StorageCompatibilityMode.CASSANDRA_5)).rootCause()
                                                                  .hasMessageContaining("SAI component SAI+" + Version.current(KEYSPACE) + "+GroupMeta.db");
     }
 
@@ -137,7 +142,7 @@ public class ImportTest extends CQLTester
         for (String column : new String[]{ "s", "n", "st" })
             createIndex("CREATE INDEX wide_" + column + " ON %s(" + column + ") USING 'sai'");
         FileUtils.copySSTablesAndIndexes(getCurrentColumnFamilyStore().getDirectories().getDirectoryForNewSSTables().toJavaIOFile(), "apache-aa/wide");
-        loadNewSSTablesInCassandra5Mode();
+        loadNewSSTablesIn(StorageCompatibilityMode.CASSANDRA_5);
         assertEquals(2, getCurrentColumnFamilyStore().getLiveSSTables().size());
         assertEquals(100, execute("SELECT pk, ck FROM %s WHERE s = 'w1'").size());
 
@@ -145,7 +150,7 @@ public class ImportTest extends CQLTester
         writeBigSSTables("CREATE TABLE %s (id int PRIMARY KEY, d int)", null);
         getCurrentColumnFamilyStore().clearUnsafe();
         createIndex("CREATE CUSTOM INDEX ON %s(d) USING 'StorageAttachedIndex'");
-        loadNewSSTablesInCassandra5Mode();
+        loadNewSSTablesIn(StorageCompatibilityMode.CASSANDRA_5);
         assertEquals(1, execute("SELECT id FROM %s WHERE d = 3").size());
     }
 
@@ -175,20 +180,131 @@ public class ImportTest extends CQLTester
     }
 
     /**
-     * Loads the sstables in the table's directories, as nodetool refresh does, in storage_compatibility_mode
-     * CASSANDRA_5, which fails with the reason of a refusal.
+     * Loads the sstables in the table's directories, as nodetool refresh does, in {@code mode}, which fails with the
+     * reason of a refusal.
      */
-    private void loadNewSSTablesInCassandra5Mode()
+    private void loadNewSSTablesIn(StorageCompatibilityMode mode)
     {
-        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_5);
+        StorageCompatibilityMode previous = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(mode);
         try
         {
             getCurrentColumnFamilyStore().loadNewSSTables();
         }
         finally
         {
-            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            DatabaseDescriptor.setStorageCompatibilityMode(previous);
+        }
+    }
+
+    @Test
+    public void testDseModesRefuseWhatDseCantRead() throws Throwable
+    {
+        writeBigSSTables("CREATE TABLE %s (id int PRIMARY KEY, d int) WITH compression = {'class': 'AdaptiveCompressor'}",
+                         "CREATE CUSTOM INDEX ON %s(d) USING 'StorageAttachedIndex'");
+        String version = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next().descriptor.version.version;
+        getCurrentColumnFamilyStore().clearUnsafe();
+        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9 })
+        {
+            assertThatThrownBy(() -> loadNewSSTablesIn(mode)).isInstanceOf(IllegalStateException.class)
+                                                             .hasMessageContaining("storage_compatibility_mode " + mode + " doesn't import")
+                                                             .hasMessageContaining("big version " + version)
+                                                             .hasMessageContaining("compressor org.apache.cassandra.io.compress.AdaptiveCompressor")
+                                                             .hasMessageContaining("SAI component SAI+" + Version.current(KEYSPACE) + "+GroupMeta.db");
+        }
+        assertEquals(0, execute("SELECT * FROM %s").size());
+    }
+
+    @Test
+    public void testDseModesImportWhatDseReads() throws Throwable
+    {
+        for (DseVersion version : DseVersion.values())
+        {
+            for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9 })
+            {
+                // the table of the fixture, without its index, whose files are kept as they are
+                String type = createType("CREATE TYPE %s (street text, zip int)");
+                createTable("CREATE TABLE %s (id int, ck text, fu frozen<" + type + ">, l list<int>, m map<text, int>, n bigint, " +
+                            "s int static, tp frozen<tuple<int, text>>, u " + type + ", v text, PRIMARY KEY (id, ck))");
+                File directory = getCurrentColumnFamilyStore().getDirectories().getDirectoryForNewSSTables();
+                for (Path component : DseFixtures.sstableComponents(version))
+                    Files.copy(component, new File(directory, component.getFileName().toString()).toPath());
+
+                if (version == DseVersion.DSE_6_9_26 && mode == StorageCompatibilityMode.DSE_6_8)
+                {
+                    assertThatThrownBy(() -> loadNewSSTablesIn(mode)).isInstanceOf(IllegalStateException.class)
+                                                                     .hasMessageContaining("storage_compatibility_mode DSE_6_8 doesn't import")
+                                                                     .hasMessageContaining("SAI component SAI+ca+GroupMeta.db");
+                    assertEquals(0, execute("SELECT * FROM %s").size());
+                }
+                else
+                {
+                    loadNewSSTablesIn(mode);
+                    assertRows(execute("SELECT count(*) FROM %s"), row(197L));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testDseModeRefusesTheWholeImport() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (street text, zip int)");
+        createTable("CREATE TABLE %s (id int, ck text, fu frozen<" + type + ">, l list<int>, m map<text, int>, n bigint, " +
+                    "s int static, tp frozen<tuple<int, text>>, u " + type + ", v text, PRIMARY KEY (id, ck))");
+        // a directory DSE 6.8 reads, and one with SAI files of DSE 6.9
+        Set<String> sources = new HashSet<>();
+        for (DseVersion version : DseVersion.values())
+        {
+            File source = new File(Files.createTempDirectory("dse_import"));
+            for (Path component : DseFixtures.sstableComponents(version))
+                Files.copy(component, new File(source, component.getFileName().toString()).toPath());
+            sources.add(source.absolutePath());
+        }
+        assertThatThrownBy(() -> importIn(StorageCompatibilityMode.DSE_6_8, SSTableImporter.Options.options(sources).build()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("SAI component SAI+ca+GroupMeta.db");
+        assertEquals(0, execute("SELECT * FROM %s").size());
+
+        // Apache's SAI files, also when this node doesn't read them
+        File directory = getCurrentColumnFamilyStore().getDirectories().getDirectoryForNewSSTables();
+        for (Path component : DseFixtures.sstableComponents(DseVersion.DSE_6_8_65))
+            Files.copy(component, new File(directory, component.getFileName().toString()).toPath());
+        Files.write(new File(directory, "bb-1-bti-SAI+aa+GroupMeta.db").toPath(), new byte[0]);
+        for (boolean readApache : new boolean[]{ true, false })
+        {
+            try (WithProperties properties = new WithProperties().set(SAI_READ_APACHE_FORMAT, readApache))
+            {
+                assertThatThrownBy(() -> loadNewSSTablesIn(StorageCompatibilityMode.DSE_6_8)).isInstanceOf(IllegalStateException.class)
+                                                                                           .hasMessageContaining("SAI component SAI+aa+GroupMeta.db");
+            }
+        }
+        assertEquals(0, execute("SELECT * FROM %s").size());
+
+        // compressed with one of DSE's encrypting compressors, which this release doesn't have
+        try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(new File(directory, "bb-1-bti-CompressionInfo.db").toPath())))
+        {
+            out.writeUTF("EncryptingLZ4Compressor");
+            out.writeInt(0);
+            out.writeInt(65536);
+            out.writeInt(Integer.MAX_VALUE);
+        }
+        assertThatThrownBy(() -> loadNewSSTablesIn(StorageCompatibilityMode.DSE_6_8)).isInstanceOf(IllegalStateException.class)
+                                                                                   .hasMessageContaining("bb-1-bti")
+                                                                                   .hasMessageContaining("compression info: ");
+    }
+
+    private void importIn(StorageCompatibilityMode mode, SSTableImporter.Options options)
+    {
+        StorageCompatibilityMode previous = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        try
+        {
+            new SSTableImporter(getCurrentColumnFamilyStore()).importNewSSTables(options);
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(previous);
         }
     }
 
