@@ -104,6 +104,7 @@ public class SimulationTestBase
     {
         // The shutdown threadcount invariant for normal tests does not apply to the Simulator
         CassandraRelevantProperties.DTEST_IGNORE_SHUTDOWN_THREADCOUNT.setBoolean(true);
+        CassandraRelevantProperties.TEST_THREAD_LOCAL_METRICS_CLEANER_ENABLED.setBoolean(false);
 
         // Disallow time on the bootstrap classloader
         for (CassandraRelevantProperties property : Arrays.asList(CLOCK_GLOBAL, CLOCK_MONOTONIC_APPROX, CLOCK_MONOTONIC_PRECISE))
