@@ -45,6 +45,9 @@ public class Envelope
     public final Header header;
     public final ByteBuf body;
 
+    /** Whether {@link #body} has {@link Header#LENGTH} free bytes before its readable bytes, for a V3 or V4 header. */
+    private final boolean bodyHasHeaderRoom;
+
     /**
      * An on-wire message envelope consists of a header and a body.
      *
@@ -59,8 +62,14 @@ public class Envelope
      */
     public Envelope(Header header, ByteBuf body)
     {
+        this(header, body, false);
+    }
+
+    private Envelope(Header header, ByteBuf body, boolean bodyHasHeaderRoom)
+    {
         this.header = header;
         this.body = body;
+        this.bodyHasHeaderRoom = bodyHasHeaderRoom;
     }
 
     public void retain()
@@ -81,15 +90,44 @@ public class Envelope
 
     public static Envelope create(Message.Type type, int streamId, ProtocolVersion version, EnumSet<Header.Flag> flags, ByteBuf body)
     {
+        return create(type, streamId, version, flags, body, false);
+    }
+
+    /**
+     * @param bodyHasHeaderRoom whether {@code body} has {@link Header#LENGTH} free bytes before its readable bytes, for
+     *                          the header of a V3 or V4 envelope
+     */
+    static Envelope create(Message.Type type, int streamId, ProtocolVersion version, EnumSet<Header.Flag> flags, ByteBuf body, boolean bodyHasHeaderRoom)
+    {
         Header header = new Header(version, flags, streamId, type, body.readableBytes());
-        return new Envelope(header, body);
+        return new Envelope(header, body, bodyHasHeaderRoom);
     }
 
     // used by V4 and earlier in Encoder.encode
     public ByteBuf encodeHeader()
     {
         ByteBuf buf = CBUtil.allocator.buffer(Header.LENGTH);
+        writeHeader(buf, body.readableBytes());
+        return buf;
+    }
 
+    /**
+     * Moves the reader index of the body back over the header room and writes the header there, so the body holds the
+     * whole envelope.
+     */
+    private ByteBuf encodeIntoBody()
+    {
+        int bodyLength = body.readableBytes();
+        int start = body.readerIndex() - Header.LENGTH;
+        int end = body.writerIndex();
+        body.readerIndex(start).writerIndex(start);
+        writeHeader(body, bodyLength);
+        body.writerIndex(end);
+        return body;
+    }
+
+    private void writeHeader(ByteBuf buf, int bodyLength)
+    {
         Message.Type type = header.type;
         buf.writeByte(type.direction.addToVersion(header.version.asInt()));
         buf.writeByte(Header.Flag.serialize(header.flags));
@@ -102,8 +140,7 @@ public class Envelope
             buf.writeByte(header.streamId);
 
         buf.writeByte(type.opcode);
-        buf.writeInt(body.readableBytes());
-        return buf;
+        buf.writeInt(bodyLength);
     }
 
     // Used by V5 and later
@@ -502,6 +539,15 @@ public class Envelope
 
         public void encode(ChannelHandlerContext ctx, Envelope source, List<Object> results)
         {
+            if (source.bodyHasHeaderRoom)
+            {
+                ByteBuf envelope = source.encodeIntoBody();
+                ClientMessageSizeMetrics.bytesSent.inc(envelope.readableBytes());
+                ClientMessageSizeMetrics.bytesSentPerResponse.update(envelope.readableBytes());
+                results.add(envelope);
+                return;
+            }
+
             ByteBuf serializedHeader = source.encodeHeader();
             int messageSize = serializedHeader.readableBytes() + source.body.readableBytes();
             ClientMessageSizeMetrics.bytesSent.inc(messageSize);
