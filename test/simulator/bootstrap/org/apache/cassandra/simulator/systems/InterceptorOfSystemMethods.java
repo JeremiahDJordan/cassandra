@@ -19,6 +19,9 @@
 package org.apache.cassandra.simulator.systems;
 
 import java.lang.reflect.Field;
+import java.util.Collections;
+import java.util.List;
+import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
@@ -194,6 +197,12 @@ public interface InterceptorOfSystemMethods
         public static UUID randomUUID()
         {
             return methods.randomUUID();
+        }
+
+        // Collections.shuffle(List) draws from a Random shared by the whole JVM; method references to it are not rewritten
+        public static void shuffle(List<?> list)
+        {
+            Collections.shuffle(list, new Random(methods.randomSeed()));
         }
 
         public static int threadLocalRandomCheck(int seed)
