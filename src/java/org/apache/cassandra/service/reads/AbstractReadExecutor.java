@@ -220,11 +220,11 @@ public abstract class AbstractReadExecutor
                                                                     consistencyLevel,
                                                                     retry);
 
-        if (replicaPlan.readCandidates().stream().noneMatch(replica -> replica.endpoint().equals(FBUtilities.getBroadcastAddressAndPort())))
+        if (!replicaPlan.readCandidates().anyMatch(Replica::isSelf))
         {
             ReadCoordinationMetrics.nonreplicaRequests.inc();
         }
-        else if (replicaPlan.contacts().stream().noneMatch(replica -> replica.endpoint().equals(FBUtilities.getBroadcastAddressAndPort())))
+        else if (!replicaPlan.contacts().anyMatch(Replica::isSelf))
         {
             ReadCoordinationMetrics.preferredOtherReplicas.inc();
         }
