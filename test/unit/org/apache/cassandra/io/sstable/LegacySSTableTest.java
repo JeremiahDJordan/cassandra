@@ -71,8 +71,11 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.io.sstable.format.FilterComponent;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
 import org.apache.cassandra.io.sstable.format.StatsComponent;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
@@ -93,6 +96,7 @@ import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamPlan;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.TimeUUID;
@@ -793,6 +797,47 @@ public class LegacySSTableTest
         }
         for (byte[] value : plaintext)
             assertThat(Bytes.indexOf(bytes, value)).describedAs("0x%s in %s", ByteBufferUtil.bytesToHex(ByteBuffer.wrap(value)), file).isEqualTo(-1);
+    }
+
+    @Test
+    public void testRebuildMissingFilter() throws IOException
+    {
+        // sstables before big na and bti ba keep their filter in the old layout, and it is saved in that layout
+        for (String legacyVersion : legacyVersions)
+        {
+            String table = String.format("legacy_%s_simple", legacyVersion);
+            File dir = new File(tempFolder.newFolder("filter-" + legacyVersion, LEGACY_TABLES_KEYSPACE, table));
+            copySstablesToTestData(legacyVersion, table, dir);
+            ColumnFamilyStore cfs = Keyspace.open(LEGACY_TABLES_KEYSPACE).getColumnFamilyStore(table);
+            for (File dataFile : dir.tryList(f -> f.name().endsWith("-Data.db")))
+            {
+                Descriptor descriptor = Descriptor.fromFile(dataFile);
+                descriptor.fileFor(Components.FILTER).delete();
+                SSTableReader sstable = SSTableReader.open(cfs, descriptor);
+                try (IFilter saved = FilterComponent.load(descriptor))
+                {
+                    assertFilterHasAllKeys(sstable, ((SSTableReaderWithFilter) sstable).getFilter());
+                    assertFilterHasAllKeys(sstable, saved);
+                }
+                finally
+                {
+                    sstable.selfRef().release();
+                }
+            }
+        }
+    }
+
+    private static void assertFilterHasAllKeys(SSTableReader sstable, IFilter filter) throws IOException
+    {
+        assertTrue(sstable.descriptor.toString(), filter.isInformative());
+        try (KeyReader keys = sstable.keyReader())
+        {
+            while (!keys.isExhausted())
+            {
+                assertTrue(sstable.descriptor.toString(), filter.isPresent(sstable.decorateKey(keys.key())));
+                keys.advance();
+            }
+        }
     }
 
     @Test
