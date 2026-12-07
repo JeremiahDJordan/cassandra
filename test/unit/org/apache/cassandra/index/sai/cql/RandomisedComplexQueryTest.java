@@ -151,22 +151,13 @@ public class RandomisedComplexQueryTest extends SAITester
         public List<RandomRow> generateDataset()
         {
             List<RandomRow> data = new ArrayList<>();
+            int primaryKeySize = partitionKeys.size() + clusteringKeys.size();
 
             for (int row = 0; row < CQLTester.getRandom().nextIntBetween(100, 1000); row++)
             {
                 RandomRow newRow = generateRow();
-                // Remove any duplicate rows - makes it easier to build result set
-                // It may be possible to handle duplicates in the filtering but for the
-                // time being we just get rid of them
-                List<RandomRow> duplicates = data.stream()
-                                                 .filter(r -> {
-                                                    for (int pk = 0; pk < partitionKeys.size(); pk++)
-                                                        if (!r.values.get(pk).equals(newRow.values.get(pk)))
-                                                            return true;
-                                                    return false;
-                                                 })
-                                                 .collect(Collectors.toList());
-                duplicates.stream().forEach(data::remove);
+                // The insert of the new row would overwrite any earlier row with the same primary key
+                data.removeIf(r -> r.values.subList(0, primaryKeySize).equals(newRow.values.subList(0, primaryKeySize)));
                 data.add(newRow);
             }
 
