@@ -16,13 +16,21 @@
 
 package org.apache.cassandra.nodes;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.UUID;
+import java.util.function.Consumer;
 
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+
+import com.google.common.collect.ImmutableSet;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dsecompat.DseFixtures;
@@ -30,6 +38,7 @@ import org.apache.cassandra.dsecompat.DseFixtures.DseVersion;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.msgpack.jackson.dataformat.MessagePackFactory;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -82,6 +91,40 @@ public class DseNodeRecordsTest
         assertThat(DseNodeRecords.releaseProblem(null, StorageCompatibilityMode.DSE_6_9)).isNull();
         assertThat(DseNodeRecords.releaseProblem("6.7.20", StorageCompatibilityMode.DSE_6_8)).isEqualTo("ran DSE 6.7.20, not DSE 6.8");
         assertThatThrownBy(() -> DseNodeRecords.releaseProblem("6.8.66", StorageCompatibilityMode.UPGRADING)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    public void testGraphAndAnalytics() throws Exception
+    {
+        Path nodes = DseFixtures.installNodesDirectory(metadataDir, DseVersion.DSE_6_9_26, false);
+        assertAccepted(StorageCompatibilityMode.DSE_6_9);
+
+        update(nodes.resolve("local"), local -> ((ObjectNode) local).put("graph", true));
+        assertRefused(StorageCompatibilityMode.DSE_6_9, "this node runs DSE Graph");
+        update(nodes.resolve("local"), local -> ((ObjectNode) local).put("graph", false).putArray("workloads").add("Cassandra").add("Search"));
+        assertAccepted(StorageCompatibilityMode.DSE_6_9);
+        update(nodes.resolve("local"), local -> ((ObjectNode) local).putArray("workloads").add("Graph"));
+        assertRefused(StorageCompatibilityMode.DSE_6_9, "this node runs the workloads [Graph]");
+        update(nodes.resolve("local"), local -> ((ObjectNode) local).putArray("workloads").add("Cassandra"));
+
+        update(nodes.resolve("peers"), peers -> ((ObjectNode) peers.get(0)).putArray("workloads").add("Cassandra").add("SearchAnalytics"));
+        UUID hostId = CC4NodesFileReader.tryReadPeerEntries().iterator().next().hostId;
+        assertRefused(StorageCompatibilityMode.DSE_6_9, "node 127.0.0.2 (host id " + hostId + ") runs the workloads [Cassandra, SearchAnalytics]");
+        assertRefused(StorageCompatibilityMode.DSE_6_9, "remove a peer that has left with nodetool removenode on a DSE node first");
+
+        assertThat(DseNodeRecords.runningFeatures(ImmutableSet.of("Cassandra", "Search"), false)).isNull();
+        assertThat(DseNodeRecords.runningFeatures(null, null)).isNull();
+        assertThat(DseNodeRecords.runningFeatures(ImmutableSet.of("Analytics"), null)).isEqualTo("runs the workloads [Analytics]");
+        assertThat(DseNodeRecords.runningFeatures(null, true)).isEqualTo("runs DSE Graph");
+    }
+
+    // rewrites a msgpack node file as DSE would have written it
+    private static void update(Path file, Consumer<JsonNode> change) throws IOException
+    {
+        ObjectMapper mapper = new ObjectMapper(new MessagePackFactory()); // checkstyle: permit this instantiation
+        JsonNode tree = mapper.readTree(Files.readAllBytes(file));
+        change.accept(tree);
+        Files.write(file, mapper.writeValueAsBytes(tree));
     }
 
     private static void assertAccepted(StorageCompatibilityMode mode)
