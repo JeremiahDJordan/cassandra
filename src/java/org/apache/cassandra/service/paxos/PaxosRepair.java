@@ -59,6 +59,7 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.RequestCallbackWithFailure;
 import org.apache.cassandra.repair.SharedContext;
+import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
@@ -623,7 +624,7 @@ public class PaxosRepair extends AbstractPaxosRepair
         Map<String, Set<InetAddressAndPort>> allDcMap = mapToDc(allEndpoints, dcFunc);
         Map<String, Set<InetAddressAndPort>> liveDcMap = mapToDc(liveEndpoints, dcFunc);
 
-        if (!hasQuorumOrSingleDead(allEndpoints, liveEndpoints, strictQuorum))
+        if (liveEndpoints.isEmpty() || !hasQuorumOrSingleDead(allEndpoints, liveEndpoints, strictQuorum))
             return false;
 
         if (onlyQuorumRequired)
@@ -645,15 +646,16 @@ public class PaxosRepair extends AbstractPaxosRepair
      * SERIAL or LOCAL_SERIAL
      *
      * if paxos_topology_repair_strict_each_quorum is set to false (the default), we will accept either a quorum or n-1 live nodes
-     * in the cluster and per dc. If paxos_topology_repair_no_dc_checks is true, we only check the live nodes in the cluster,
+     * in the cluster and per dc, with at least one live replica of the range. If paxos_topology_repair_no_dc_checks is true, we only check the live nodes in the cluster,
      * and do not do any per-dc checks.
      */
-    public static boolean hasSufficientLiveNodesForTopologyChange(ClusterMetadata metadata, Collection<InetAddressAndPort> allEndpoints, Collection<InetAddressAndPort> liveEndpoints)
+    public static boolean hasSufficientLiveNodesForTopologyChange(ClusterMetadata metadata, ReplicationParams replication, Collection<InetAddressAndPort> allEndpoints, Collection<InetAddressAndPort> liveEndpoints)
     {
+        // the CMS uses SERIAL, so it needs only the global live-node check
         return hasSufficientLiveNodesForTopologyChange(allEndpoints,
                                                        liveEndpoints,
                                                        ep -> metadata.locator.location(ep).datacenter,
-                                                       DatabaseDescriptor.paxoTopologyRepairNoDcChecks(),
+                                                       replication.isMeta() || DatabaseDescriptor.paxoTopologyRepairNoDcChecks(),
                                                        DatabaseDescriptor.paxoTopologyRepairStrictEachQuorum());
     }
 
