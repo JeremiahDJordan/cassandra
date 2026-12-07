@@ -48,7 +48,19 @@ class SSTableIterator extends AbstractSSTableIterator<AbstractRowIndexEntry>
                            ColumnFilter columns,
                            FileHandle ifile)
     {
-        super(sstable, file, key, indexEntry, slices, columns, ifile);
+        this(sstable, file, false, key, indexEntry, slices, columns, ifile);
+    }
+
+    SSTableIterator(BtiTableReader sstable,
+                    FileDataInput file,
+                    boolean ownsFile,
+                    DecoratedKey key,
+                    AbstractRowIndexEntry indexEntry,
+                    Slices slices,
+                    ColumnFilter columns,
+                    FileHandle ifile)
+    {
+        super(sstable, file, ownsFile, key, indexEntry, slices, columns, ifile);
     }
 
     protected Reader createReaderInternal(AbstractRowIndexEntry indexEntry, FileDataInput file, boolean shouldCloseFile, Version version)
