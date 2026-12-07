@@ -681,6 +681,14 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         return isDse6Version(versions.get(peer));
     }
 
+    /**
+     * Whether {@code peer} is a DSE 5.1 node (see {@link #isDse51Version}); a peer of unknown version isn't.
+     */
+    public boolean isDse51Node(InetAddressAndPort peer)
+    {
+        return isDse51Version(versions.get(peer));
+    }
+
     private void doSend(Message message, InetAddressAndPort to, ConnectionType specifyConnection)
     {
         if (DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse() && !message.verb().existsInPre40Dialect())

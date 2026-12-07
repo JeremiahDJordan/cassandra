@@ -374,13 +374,24 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     }
 
     /**
-     * Why this node, on the path, doesn't repair with {@code endpoint}: the peer's messaging version isn't known, or
-     * differs from this node's and isn't bridged (see {@link #bridges}); null if it does, and always off the path.
+     * Why this node doesn't repair with {@code endpoint}: in DSE_5_1, the peer is a DSE 5.1 node, whose repair messages
+     * this release doesn't have, or its messaging version isn't known; on the Apache path, the peer's messaging version isn't known, or differs from this
+     * node's and isn't bridged (see {@link #bridges}); null if it does.
      */
     @Nullable
     public static String repairRefusal(InetAddressAndPort endpoint)
     {
-        if (!isActive() || endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
+        if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
+            return null;
+        if (mode() == DSE_5_1)
+        {
+            if (!MessagingService.instance().versions.knows(endpoint))
+                return String.format("%s has an unknown messaging version, and may be a DSE 5.1 node", endpoint);
+            return MessagingService.instance().isDse51Node(endpoint)
+                   ? String.format("%s is a DSE 5.1 node, with which this release doesn't repair; repair once every node runs this release", endpoint)
+                   : null;
+        }
+        if (!isActive())
             return null;
         Integer version = MessagingService.instance().versions.getRawIfKnown(endpoint);
         if (version == null)
