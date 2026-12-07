@@ -834,6 +834,10 @@ public final class SchemaKeyspace
     @Simulate(with = GLOBAL_CLOCK)
     static void saveSystemKeyspacesSchema()
     {
+        // DSE 5.1 reads and compacts system_schema after going back, and doesn't know this release's system tables
+        if (DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.DSE_5_1)
+            return;
+
         KeyspaceMetadata system = Schema.instance.getKeyspaceMetadata(SchemaConstants.SYSTEM_KEYSPACE_NAME);
         KeyspaceMetadata schema = Schema.instance.getKeyspaceMetadata(SchemaConstants.SCHEMA_KEYSPACE_NAME);
 
