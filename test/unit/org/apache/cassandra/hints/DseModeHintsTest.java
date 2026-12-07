@@ -137,6 +137,8 @@ public class DseModeHintsTest extends CQLTester
         schemaChange("CREATE TABLE clh.t (k int, c int, v text, l list<int>, PRIMARY KEY (k, c)) WITH ID = " + DseFixtures.KILLED_NODE_TABLE_ID);
         for (String release : DseFixtures.KILLED_NODE_RELEASES.keySet())
         {
+            // DSE 5.1's hints files are those of Apache Cassandra 3.11
+            boolean dse51 = DseFixtures.KILLED_NODE_RELEASES.get(release) == StorageCompatibilityMode.DSE_5_1;
             File directory = new File(Files.createTempDirectory(null));
             try
             {
@@ -145,14 +147,15 @@ public class DseModeHintsTest extends CQLTester
                 String name = Iterables.getOnlyElement(Arrays.asList(directory.tryListNames()));
                 String stem = name.substring(0, name.length() - ".hints".length());
                 Files.write(directory.toPath().resolve(stem + ".crc32"), "0".getBytes(StandardCharsets.US_ASCII));
-                Files.write(directory.toPath().resolve(stem + "-Statistics.hints"), new byte[8]);
+                if (!dse51)
+                    Files.write(directory.toPath().resolve(stem + "-Statistics.hints"), new byte[8]);
 
                 execute("TRUNCATE clh.t");
                 HintsCatalog catalog = HintsCatalog.load(directory, ImmutableMap.of());
                 HintsStore store = Iterables.getOnlyElement(catalog.stores().collect(Collectors.toList()));
                 HintsDescriptor descriptor = store.poll();
-                assertThat(descriptor.version).isEqualTo(HintsDescriptor.VERSION_DSE_68);
-                assertThat(descriptor.fileName()).endsWith("-v1.hints");
+                assertThat(descriptor.version).isEqualTo(dse51 ? HintsDescriptor.VERSION_30 : HintsDescriptor.VERSION_DSE_68);
+                assertThat(descriptor.fileName()).endsWith(dse51 ? "-1.hints" : "-v1.hints");
 
                 // to a DSE node and to a node of this release, at its version: the 13 hints of clh.t; those of clh.u,
                 // unknown here, are skipped
