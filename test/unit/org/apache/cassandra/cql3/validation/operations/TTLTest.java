@@ -20,7 +20,9 @@ package org.apache.cassandra.cql3.validation.operations;
 
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 
 import com.google.common.collect.Iterables;
 
@@ -45,10 +47,18 @@ import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.rows.AbstractCell;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.IScrubber;
+import org.apache.cassandra.io.sstable.PartitionDescriptor;
+import org.apache.cassandra.io.sstable.SSTableCursorReader;
+import org.apache.cassandra.io.sstable.SSTableCursorReader.State;
+import org.apache.cassandra.io.sstable.UnfilteredDescriptor;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
@@ -362,6 +372,68 @@ public class TTLTest extends CQLTester
         {
             assertEmpty(execute("SELECT * FROM %s WHERE k = 1"));
         }
+    }
+
+    /**
+     * SSTableCursorReader reads the local deletion times of the nb sstable of {@link #testValidExpirationNextToOverflowedOne}
+     * as the iterator does.
+     */
+    @Test
+    public void testCursorReadsValidExpirationNextToOverflowedOne() throws Throwable
+    {
+        DatabaseDescriptor.setCorruptedTombstoneStrategy(Config.CorruptedTombstoneStrategy.disabled);
+        createTable(true, false);
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        copySSTablesToTableDir(currentTable(), SIMPLE_NOCLUSTERING_VALID_AND_OVERFLOWED);
+        cfs.loadNewSSTables();
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+
+        List<String> expected = new ArrayList<>();
+        try (ISSTableScanner scanner = sstable.getScanner())
+        {
+            while (scanner.hasNext())
+            {
+                try (UnfilteredRowIterator partition = scanner.next())
+                {
+                    while (partition.hasNext())
+                        for (Cell<?> cell : ((Row) partition.next()).cells())
+                            expected.add(cell.column().name + " " + cell.localDeletionTime());
+                }
+            }
+        }
+        assertThat(expected).contains("b " + CellData.INVALID_DELETION_TIME, "b " + (Integer.MAX_VALUE - 1));
+
+        List<String> actual = new ArrayList<>();
+        try (SSTableCursorReader cursor = new SSTableCursorReader(sstable))
+        {
+            PartitionDescriptor partition = new PartitionDescriptor(sstable.getPartitioner().createReusableKey(0));
+            UnfilteredDescriptor unfiltered = new UnfilteredDescriptor(sstable.header.clusteringTypes());
+            int state = cursor.state();
+            while (state != State.DONE)
+            {
+                switch (state)
+                {
+                    case State.PARTITION_START:
+                        state = cursor.readPartitionHeader(partition);
+                        break;
+                    case State.ROW_START:
+                        state = cursor.readRowHeader(unfiltered);
+                        break;
+                    case State.CELL_HEADER_START:
+                        state = cursor.readCellHeader();
+                        SSTableCursorReader.CellCursor cells = cursor.cellCursor();
+                        if (cells.producedCell)
+                            actual.add(cells.cellColumn.name + " " + cells.cellLiveness.localDeletionTime());
+                        break;
+                    case State.CELL_VALUE_START:
+                        state = cursor.skipCellValue();
+                        break;
+                    default:
+                        state = cursor.continueReading();
+                }
+            }
+        }
+        assertEquals(expected, actual);
     }
 
     public void testCapExpirationDateOverflowPolicy(ExpirationDateOverflowHandling.ExpirationDateOverflowPolicy policy) throws Throwable

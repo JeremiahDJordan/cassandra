@@ -504,6 +504,13 @@ public class SerializationHeaderTest
         reversedBuilder.addCell(BufferCell.live(b, deletion.markedForDeleteAt() + 1, ByteBufferUtil.EMPTY_BYTE_BUFFER, CellPath.create(Int32Type.instance.decompose(2))));
         Row reversed = reversedBuilder.build();
 
+        long after2038 = 3_000_000_000L;
+        Row.Builder builder = BTreeRow.unsortedBuilder();
+        builder.newRow(Clustering.EMPTY);
+        builder.addCell(BufferCell.live(a, 1, ByteBufferUtil.EMPTY_BYTE_BUFFER, CellPath.create(Int32Type.instance.decompose(1))));
+        builder.addComplexDeletion(b, DeletionTime.build(1, after2038));
+        Row rowAfter2038 = builder.build();
+
         Supplier<SequenceBasedSSTableId> id = Util.newSeqGen();
         File dir = new File(Files.createTempDir());
         try
@@ -519,6 +526,13 @@ public class SerializationHeaderTest
                 assertThat(cursorComplexDeletions(descriptor, sets)).as(version.toString())
                                                                     .containsExactly(Map.entry("a", deletion),
                                                                                      Map.entry("b", DeletionTime.LIVE));
+                if (version.hasUIntDeletionTime())
+                {
+                    descriptor = writeSSTable(version, dir, id, sets, rowAfter2038, new EncodingStats(0, after2038, 0));
+                    assertThat(cursorComplexDeletions(descriptor, sets)).as(version.toString())
+                                                                        .containsExactly(Map.entry("a", DeletionTime.LIVE),
+                                                                                         Map.entry("b", DeletionTime.build(1, after2038)));
+                }
             }
         }
         finally
