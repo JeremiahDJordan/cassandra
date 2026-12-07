@@ -1053,7 +1053,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
     /**
      * Returns a read command that can be used internally to query all the rows queried by this SELECT for a
-     * give key (used for materialized views).
+     * give key (used for materialized views). It reads without indexes.
      */
     public SinglePartitionReadCommand internalReadForView(DecoratedKey key, long nowInSec)
     {
@@ -1062,7 +1062,22 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         ColumnFilter columnFilter = selection.newSelectors(options).getColumnFilter();
         ClusteringIndexFilter filter = makeClusteringIndexFilter(options, state, columnFilter);
         RowFilter rowFilter = getRowFilter(options, state, IndexRegistry.EMPTY);
-        return SinglePartitionReadCommand.create(table, nowInSec, columnFilter, rowFilter, DataLimits.NONE, key, filter);
+        return SinglePartitionReadCommand.create(table, nowInSec, columnFilter, rowFilter, DataLimits.NONE, key, filter, null);
+    }
+
+    /**
+     * Returns the query that materialized views use to select keys and clusterings. Like
+     * {@link #rowFilterForInternalCalls}, its filter uses no index analyzer.
+     */
+    public ReadQuery queryForView(long nowInSec)
+    {
+        QueryOptions options = QueryOptions.forInternalCalls(Collections.emptyList());
+        ClientState state = ClientState.forInternalCalls();
+        ColumnFilter columnFilter = selection.newSelectors(options).getColumnFilter();
+        RowFilter rowFilter = getRowFilter(options, state, IndexRegistry.EMPTY);
+        return restrictions.isKeyRange()
+               ? getRangeCommand(options, state, columnFilter, rowFilter, DataLimits.NONE, nowInSec, IndexRegistry.EMPTY)
+               : getSliceCommands(options, state, columnFilter, rowFilter, DataLimits.NONE, nowInSec, IndexRegistry.EMPTY);
     }
 
     /**
