@@ -42,6 +42,7 @@ import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
@@ -295,6 +296,34 @@ public class SerializationHeaderTest
         assertThat(header2.clusteringTypes().get(0).isMultiCell()).isFalse();
         assertThat(header2.columns().statics.iterator().next().type.isMultiCell()).isFalse();
         assertThat(header2.columns().regulars.iterator().next().type.isMultiCell()).isFalse();
+    }
+
+    @Test
+    public void testGetType() throws UnknownColumnException
+    {
+        TableMetadata metadata = TableMetadata.builder("ks", "tab")
+                                              .addPartitionKeyColumn("k", Int32Type.instance)
+                                              .addStaticColumn("s", Int32Type.instance)
+                                              .addRegularColumn("v", Int32Type.instance)
+                                              .build();
+
+        SerializationHeader header = headerWithTypes(metadata, Int32Type.instance, Int32Type.instance);
+        for (ColumnMetadata column : header.columns())
+            assertThat(header.getType(column)).isEqualTo(Int32Type.instance);
+
+        header = headerWithTypes(metadata, Int32Type.instance, BytesType.instance);
+        assertThat(header.getType(header.columns().statics.iterator().next())).isEqualTo(Int32Type.instance);
+        assertThat(header.getType(header.columns().regulars.iterator().next())).isEqualTo(BytesType.instance);
+    }
+
+    private static SerializationHeader headerWithTypes(TableMetadata metadata, AbstractType<?> staticType, AbstractType<?> regularType) throws UnknownColumnException
+    {
+        SerializationHeader.Component component = SerializationHeader.Component.buildComponentForTools(Int32Type.instance,
+                                                                                                       Collections.emptyList(),
+                                                                                                       new LinkedHashMap<>(Map.of(ByteBufferUtil.bytes("s"), staticType)),
+                                                                                                       new LinkedHashMap<>(Map.of(ByteBufferUtil.bytes("v"), regularType)),
+                                                                                                       EncodingStats.NO_STATS);
+        return component.toHeader("tab", metadata, versionWithExplicitFrozenTuples, false);
     }
 
     @Test
