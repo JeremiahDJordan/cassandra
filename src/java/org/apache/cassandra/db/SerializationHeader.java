@@ -859,6 +859,7 @@ public class SerializationHeader
         {
             Map<ByteBuffer, AbstractType<?>> typeMap = new HashMap<>(staticColumns.size() + regularColumns.size());
             Map<ByteBuffer, ColumnMetadata> udtColumnsAsWritten = null;
+            boolean typesMatchColumns = true;
 
             RegularAndStaticColumns.Builder builder = RegularAndStaticColumns.builder();
             for (Map<ByteBuffer, AbstractType<?>> map : ImmutableList.of(staticColumns, regularColumns))
@@ -913,6 +914,7 @@ public class SerializationHeader
                             udtColumnsAsWritten = new HashMap<>();
                         udtColumnsAsWritten.put(name, column.withNewType(type));
                     }
+                    typesMatchColumns &= type.equals(column.type);
                     builder.add(column);
                 }
             }
@@ -925,7 +927,9 @@ public class SerializationHeader
                                                                                sstableVersion.hasImplicitlyFrozenTuples(),
                                                                                isForOfflineTool);
 
-            return new SerializationHeader(true, keyType, clusteringTypes, builder.build(), stats, typeMap,
+            // when each column has the type written, getType needn't look it up for every cell
+            return new SerializationHeader(true, keyType, clusteringTypes, builder.build(), stats,
+                                           typesMatchColumns ? null : typeMap,
                                            udtColumnsAsWritten, false);
         }
 
