@@ -109,10 +109,10 @@ public class DateTieredCompactionStrategyTest extends CQLTester
     public void testNoNewTables()
     {
         assertThatThrownBy(() -> createTable("CREATE TABLE %s (k int PRIMARY KEY) WITH compaction = {'class': 'DateTieredCompactionStrategy'}"))
-        .hasStackTraceContaining("DateTieredCompactionStrategy is only for the tables DSE 6.8 and 6.9 created with it");
+        .hasStackTraceContaining("DateTieredCompactionStrategy is only for the tables DSE created with it");
         createTable("CREATE TABLE %s (k int PRIMARY KEY)");
         assertThatThrownBy(() -> execute("ALTER TABLE %s WITH compaction = {'class': '" + DTCS + "'}"))
-        .hasMessageContaining(DTCS + " is only for the tables DSE 6.8 and 6.9 created with it");
+        .hasMessageContaining(DTCS + " is only for the tables DSE created with it");
     }
 
     private static void assertWindow(Map<String, String> options, TimeUnit unit, int size)

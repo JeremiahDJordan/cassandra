@@ -252,7 +252,7 @@ public final class CompressionParams
             throw minCompressRatioWithEncryptionException(compressorClass);
 
         // DSE's transparent data encryption has the name of this release's Encryptor, which can't read what DSE encrypted
-        if (!strict && Encryptor.class.equals(compressorClass) && DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+        if (!strict && Encryptor.class.equals(compressorClass) && DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse())
             throw new ConfigurationException("DSE's transparent data encryption (" + sstableCompressionClass + ')');
 
         ICompressor compressor = createCompressor(compressorClass, options);

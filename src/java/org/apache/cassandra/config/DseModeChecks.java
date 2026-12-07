@@ -68,9 +68,9 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_CH
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_COMPRESSION_SELECTOR_CLASS;
 
 /**
- * Checks of a node in {@link StorageCompatibilityMode#DSE_6_8} or {@link StorageCompatibilityMode#DSE_6_9}: settings
- * with which it would write sstables, commit log segments or hints DSE doesn't read, run a Paxos variant other than the
- * one DSE runs or encrypt internode connections as DSE 6 nodes don't accept, and, at start, what it can't keep beside
+ * Checks of a node in a DSE mode ({@link StorageCompatibilityMode#isAnyDse()}): settings with which it would write
+ * sstables, commit log segments or hints DSE doesn't read, run a Paxos variant other than the one DSE runs or encrypt
+ * internode connections as DSE nodes don't accept, and, at start, what it can't keep beside
  * DSE's schema and system_auth.
  */
 public final class DseModeChecks
@@ -96,7 +96,7 @@ public final class DseModeChecks
     }
 
     /**
-     * Throws if the configuration encrypts internode connections as DSE 6 nodes don't accept or, naming each setting,
+     * Throws if the configuration encrypts internode connections as DSE nodes don't accept or, naming each setting,
      * if it makes the node write sstables, commit log segments or hints DSE doesn't read or run another Paxos variant
      * than v1.
      */
@@ -281,7 +281,7 @@ public final class DseModeChecks
     public static void validateAccessControls()
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (!mode.isDse())
+        if (!mode.isAnyDse())
             return;
 
         List<String> found = new ArrayList<>();
@@ -317,8 +317,8 @@ public final class DseModeChecks
     }
 
     /**
-     * Every encrypted outbound connection dials ssl_storage_port, where DSE 6.8 accepts TLS and DSE 6.9 connects, and
-     * never falls back to plain text, which DSE 6 nodes refuse there.
+     * Every encrypted outbound connection dials ssl_storage_port, where DSE 6.8 and 5.1 accept TLS and DSE 6.9 connects,
+     * and never falls back to plain text, which DSE nodes refuse there.
      */
     private static void validateInternodeEncryption(EncryptionOptions.ServerEncryptionOptions encryption)
     {
@@ -326,7 +326,7 @@ public final class DseModeChecks
             return;
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
         if (encryption.isExplicitlyOptional())
-            throw new ConfigurationException(String.format("server_encryption_options.optional isn't allowed in storage_compatibility_mode %s: DSE 6 nodes accept no plain text on ssl_storage_port",
+            throw new ConfigurationException(String.format("server_encryption_options.optional isn't allowed in storage_compatibility_mode %s: DSE nodes accept no plain text on ssl_storage_port",
                                                            mode),
                                              false);
     }
@@ -392,7 +392,7 @@ public final class DseModeChecks
     public static void validatePaxosVariant(Config.PaxosVariant variant)
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (mode.isDse() && variant != Config.PaxosVariant.v1)
+        if (mode.isAnyDse() && variant != Config.PaxosVariant.v1)
             throw new IllegalArgumentException(String.format("storage_compatibility_mode %s allows only paxos_variant v1, which DSE runs, not %s",
                                                              mode, variant));
     }

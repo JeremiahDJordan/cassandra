@@ -963,7 +963,7 @@ public final class SchemaKeyspace
 
         for (String table : ALL)
         {
-            if (!table.equals(COLUMN_MASKS) || !ApacheUpgradePath.mayHaveDseModeNodes())
+            if (!table.equals(COLUMN_MASKS) || !ApacheUpgradePath.mayHaveAnyDseModeNodes())
                 convertSchemaToMutations(mutationMap, table);
         }
 
@@ -1066,7 +1066,7 @@ public final class SchemaKeyspace
 
         for (TableMetadata schemaTable : allTableMetadata())
         {
-            if ((schemaTable != ColumnMasks || !ApacheUpgradePath.mayHaveDseModeNodes()) && (schemaTable != HiddenColumns || hasDseFormatView(keyspace)))
+            if ((schemaTable != ColumnMasks || !ApacheUpgradePath.mayHaveAnyDseModeNodes()) && (schemaTable != HiddenColumns || hasDseFormatView(keyspace)))
                 builder.update(schemaTable).delete();
         }
 
@@ -1196,11 +1196,11 @@ public final class SchemaKeyspace
 
     /**
      * A speculative retry policy as it is written to the schema tables: NEVER as NONE while this node uses DSE's schema
-     * columns (see {@link ApacheUpgradePath#mayHaveDseModeNodes()}), as DSE reads only that name of it.
+     * columns (see {@link ApacheUpgradePath#mayHaveAnyDseModeNodes()}), as DSE reads only that name of it.
      */
     private static String speculativeRetryText(SpeculativeRetryPolicy policy)
     {
-        return policy.kind() == SpeculativeRetryPolicy.Kind.NEVER && ApacheUpgradePath.mayHaveDseModeNodes() ? "NONE" : policy.toString();
+        return policy.kind() == SpeculativeRetryPolicy.Kind.NEVER && ApacheUpgradePath.mayHaveAnyDseModeNodes() ? "NONE" : policy.toString();
     }
 
     private static void addAlterTableToSchemaMutation(TableMetadata oldTable, TableMetadata newTable, Mutation.SimpleBuilder builder)
@@ -1341,7 +1341,7 @@ public final class SchemaKeyspace
             // since those won't know what to do with the mask mutations. Thus, we don't support DDM on those keyspaces.
             assert mask == null : "Dynamic data masking shouldn't be used on system distributed keyspaces";
         }
-        else if (!ApacheUpgradePath.mayHaveDseModeNodes())
+        else if (!ApacheUpgradePath.mayHaveAnyDseModeNodes())
         {
             Row.SimpleBuilder maskBuilder = builder.update(ColumnMasks).row(table.name, column.name.toString());
 
@@ -1665,7 +1665,7 @@ public final class SchemaKeyspace
      */
     private static ConfigurationException unloadable(String element, ConfigurationException e)
     {
-        String alter = DatabaseDescriptor.getStorageCompatibilityMode().isDse() ? ". ALTER it on DSE before the upgrade" : "";
+        String alter = DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse() ? ". ALTER it on DSE before the upgrade" : "";
         return new ConfigurationException(element + ": " + e.getMessage() + alter, e);
     }
 

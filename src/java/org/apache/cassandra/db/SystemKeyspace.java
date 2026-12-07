@@ -362,7 +362,7 @@ public final class SystemKeyspace
                 .recordDeprecatedSystemColumn("compaction_properties", MapType.getInstance(UTF8Type.instance, UTF8Type.instance, false))
                 .build();
 
-    // DSE 6's definition, with an id of type uuid: DSE refuses sstables of the table with another partition key type
+    // DSE's definition, with an id of type uuid: DSE refuses sstables of the table with another partition key type
     private static final TableMetadata CompactionHistoryDse =
         parse(COMPACTION_HISTORY,
                 "week-long compaction history",
@@ -547,7 +547,7 @@ public final class SystemKeyspace
             + "PRIMARY KEY ((peer)))")
             .build();
 
-    // DSE 6's definition, with hints_dropped keyed by uuid
+    // DSE's definition, with hints_dropped keyed by uuid
     private static final TableMetadata LegacyPeerEventsDse =
         parse(LEGACY_PEER_EVENTS,
             "events related to peers",
@@ -611,7 +611,7 @@ public final class SystemKeyspace
     private static Tables tables()
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        TableMetadata compactionHistory = mode.isDse() ? CompactionHistoryDse
+        TableMetadata compactionHistory = mode.isAnyDse() ? CompactionHistoryDse
                                                        : mode.isBefore(CassandraVersion.CASSANDRA_5_0.major) ? CompactionHistoryLegacy : CompactionHistory;
         return Tables.of(BuiltIndexes,
                          Batches,
@@ -621,7 +621,7 @@ public final class SystemKeyspace
                          PeersV2,
                          LegacyPeers,
                          PeerEventsV2,
-                         mode.isDse() ? LegacyPeerEventsDse : LegacyPeerEvents,
+                         mode.isAnyDse() ? LegacyPeerEventsDse : LegacyPeerEvents,
                          compactionHistory,
                          LegacySSTableActivity,
                          SSTableActivity,

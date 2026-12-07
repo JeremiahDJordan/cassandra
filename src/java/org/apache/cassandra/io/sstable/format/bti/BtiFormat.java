@@ -159,11 +159,12 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
 
     /**
      * @return the newest version the releases of storage compatibility mode HCD_1, DSE_6_8 or DSE_6_9 read, in that
-     * mode
+     * mode, and none in DSE_5_1, whose release reads no bti sstable
      */
     public static String newestVersionOfStorageCompatibilityMode()
     {
-        return DatabaseDescriptor.getStorageCompatibilityMode().isDse() ? STORAGE_COMPATIBILITY_DSE_VERSION : STORAGE_COMPATIBILITY_HCD_1_VERSION;
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        return mode.newestBtiVersion != null ? mode.newestBtiVersion : "none";
     }
 
     public static boolean is(SSTableFormat<?, ?> format)
@@ -578,9 +579,10 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
         public boolean isNewerThanStorageCompatibilityMode()
         {
             StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+            // DSE 5.1 reads no bti sstable
             return isSupported(version)
-                   && (mode == StorageCompatibilityMode.HCD_1 || mode.isDse())
-                   && version.charAt(0) > newestVersionOfStorageCompatibilityMode().charAt(0);
+                   && mode.newestBigVersion != null
+                   && (mode.newestBtiVersion == null || version.charAt(0) > mode.newestBtiVersion.charAt(0));
         }
 
         private static boolean isSupported(String version)

@@ -559,7 +559,7 @@ public class DatabaseDescriptor
 
         if (daemonInitialized && storageCompatibilityMode == StorageCompatibilityMode.CASSANDRA_5)
             Cassandra5ModeChecks.validateConfiguration(conf);
-        if (daemonInitialized && storageCompatibilityMode.isDse())
+        if (daemonInitialized && storageCompatibilityMode.isAnyDse())
             DseModeChecks.validateConfiguration(conf);
     }
 
@@ -5406,7 +5406,7 @@ public class DatabaseDescriptor
     public static boolean isUUIDSSTableIdentifiersEnabled()
     {
         // DSE reads only numeric sstable generations
-        return conf.uuid_sstable_identifiers_enabled && !getStorageCompatibilityModeForWrites().isDse();
+        return conf.uuid_sstable_identifiers_enabled && !getStorageCompatibilityModeForWrites().isAnyDse();
     }
 
     public static DurationSpec.LongNanosecondsBound getRepairStateExpires()
@@ -5631,7 +5631,7 @@ public class DatabaseDescriptor
         if (!isClientInitialized())
             return storageCompatibilityMode;
         if (configuredStorageCompatibilityMode == StorageCompatibilityMode.CASSANDRA_5
-            || configuredStorageCompatibilityMode != null && configuredStorageCompatibilityMode.isDse())
+            || configuredStorageCompatibilityMode != null && configuredStorageCompatibilityMode.isAnyDse())
             return configuredStorageCompatibilityMode;
         return configuredStorageCompatibilityMode == null || configuredStorageCompatibilityMode == StorageCompatibilityMode.HCD_1
                ? StorageCompatibilityMode.HCD_1

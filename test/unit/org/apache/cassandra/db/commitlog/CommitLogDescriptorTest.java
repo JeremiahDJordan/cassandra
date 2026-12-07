@@ -403,6 +403,7 @@ public class CommitLogDescriptorTest
             {
                 case DSE_6_8:
                 case DSE_6_9:
+                case DSE_5_1:
                     Assert.assertEquals("Mode " + mode + " should map to commit log VERSION_30",
                                         CommitLogDescriptor.VERSION_30, expectedVersion);
                     break;

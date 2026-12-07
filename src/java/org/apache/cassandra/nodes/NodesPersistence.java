@@ -173,7 +173,7 @@ public class NodesPersistence implements INodesPersistence
                                                           serializePort(info.getNativeTransportAddressAndPort()),
                                                           serializeTruncationRecords(info.getTruncationRecords()) }, serializeCommonInfo(info));
 
-        if (!DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+        if (!DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse())
         {
             QueryProcessor.executeInternal(INSERT_LOCAL_STMT, values);
             return;

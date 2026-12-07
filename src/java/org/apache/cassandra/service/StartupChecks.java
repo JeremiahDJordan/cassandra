@@ -575,7 +575,7 @@ public class StartupChecks
             final Set<String> nonSSTablePaths = new HashSet<>();
             final List<String> withIllegalGenId = new ArrayList<>();
             final Set<String> encryptedByDse = new HashSet<>();
-            final boolean dseMode = DatabaseDescriptor.getStorageCompatibilityMode().isDse();
+            final boolean dseMode = DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse();
             nonSSTablePaths.add(FileUtils.getCanonicalPath(DatabaseDescriptor.getCommitLogLocation()));
             nonSSTablePaths.add(FileUtils.getCanonicalPath(DatabaseDescriptor.getSavedCachesLocation()));
             nonSSTablePaths.add(FileUtils.getCanonicalPath(DatabaseDescriptor.getHintsDirectory()));
@@ -711,7 +711,8 @@ public class StartupChecks
                             newerThanCompatibilityMode.stream().map(d -> d.ksname + '.' + d.cfname).distinct().sorted().collect(Collectors.joining(", ")));
 
             Version btiVersion = BtiFormat.getInstance().getLatestVersion();
-            if (btiVersion.isNewerThanStorageCompatibilityMode())
+            if (CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent() && BtiFormat.NAME.equals(DatabaseDescriptor.getSelectedSSTableFormat().name())
+                && btiVersion.isNewerThanStorageCompatibilityMode())
                 logger.warn("-D{}={} makes this node write bti sstables of a version newer than a release of " +
                             "storage_compatibility_mode {} reads ({}). A downgrade to such a release isn't possible while " +
                             "they exist; see NEWS.txt",
@@ -926,7 +927,8 @@ public class StartupChecks
                             DatabaseDescriptor.getNumTokens(), WARN_SUFFIX);
 
             if (!BtiFormat.NAME.equals(DatabaseDescriptor.getSelectedSSTableFormat().name())
-                && DatabaseDescriptor.getStorageCompatibilityMode() != StorageCompatibilityMode.CASSANDRA_4)
+                && DatabaseDescriptor.getStorageCompatibilityMode() != StorageCompatibilityMode.CASSANDRA_4
+                && DatabaseDescriptor.getStorageCompatibilityMode() != StorageCompatibilityMode.DSE_5_1)
                 logger.warn("Trie-based SSTables (bti) should always be the default (current is {}). {}", DatabaseDescriptor.getSelectedSSTableFormat().name(), WARN_SUFFIX);
 
             // ServerTestUtils.prepare() enables transient replication, so we have to skip this when we're inside a unit test

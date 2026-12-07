@@ -6273,7 +6273,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             CompactionManager.instance.forceShutdown();
             // DSE doesn't complete this software's transaction logs, so a node going back to DSE must leave none:
             // delete the sstables compactions made obsolete before the system tables their deletion writes to are flushed
-            if (DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+            if (DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse())
                 waitForSSTableDeletions();
             // Flush the system tables after all other tables are flushed, just in case flushing modifies any system state
             // like CASSANDRA-5151. Don't bother with progress tracking since system data is tiny.

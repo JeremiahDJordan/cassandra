@@ -77,7 +77,7 @@ public final class CreateTriggerStatement extends AlterSchemaStatement
         }
 
         if (DSE_STAND_IN_TRIGGER.equals(triggerClass))
-            throw ire("%s is only for the tables DSE 6.8 and 6.9 created with it, and does nothing", triggerClass);
+            throw ire("%s is only for the tables DSE created with it, and does nothing", triggerClass);
 
         try
         {

@@ -18,11 +18,14 @@ package org.apache.cassandra.exceptions;
 import java.io.IOException;
 import java.util.EnumSet;
 
+import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.net.MessagingService.VERSION_3014;
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
@@ -109,26 +112,49 @@ public class RequestFailureReasonTest
         }
     }
 
+    @BeforeClass
+    public static void setUp()
+    {
+        DatabaseDescriptor.daemonInitialization();
+    }
+
     @Test
     public void testPre40Reasons() throws IOException
     {
-        // the reasons DSE 6 also has, which it writes at 12 with its own codes
-        EnumSet<RequestFailureReason> shared = EnumSet.of(RequestFailureReason.READ_TOO_MANY_TOMBSTONES, RequestFailureReason.INDEX_NOT_AVAILABLE,
-                                                          RequestFailureReason.UNKNOWN_TABLE, RequestFailureReason.UNKNOWN_COLUMN);
-        for (RequestFailureReason reason : RequestFailureReason.values())
+        StorageCompatibilityMode before = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
         {
-            RequestFailureReason expected = shared.contains(reason) ? reason : RequestFailureReason.UNKNOWN;
-            assertEquals(expected, roundTrip(reason, VERSION_3014));
-        }
+            // DSE 5.1 reads only codes 0 and 1
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
+            for (RequestFailureReason reason : RequestFailureReason.values())
+                assertEquals(reason == RequestFailureReason.READ_TOO_MANY_TOMBSTONES ? reason : RequestFailureReason.UNKNOWN, roundTrip(reason, VERSION_3014));
 
-        // DSE 6's codes: 0 unknown, 1 too many tombstones, 2 index not available, 3 CDC segment full, 4 counter
-        // forwarding failure, 5 unknown table, 6 unknown keyspace, 7 unknown column, 256 and up its own
-        RequestFailureReason[] dse = { RequestFailureReason.UNKNOWN, RequestFailureReason.READ_TOO_MANY_TOMBSTONES, RequestFailureReason.INDEX_NOT_AVAILABLE,
-                                       RequestFailureReason.UNKNOWN, RequestFailureReason.UNKNOWN, RequestFailureReason.UNKNOWN_TABLE,
-                                       RequestFailureReason.UNKNOWN, RequestFailureReason.UNKNOWN_COLUMN };
-        for (int code = 0; code < dse.length; code++)
-            assertEquals(dse[code], readPre40(code));
-        assertEquals(RequestFailureReason.UNKNOWN, readPre40(260));
+            // the reasons DSE 6 also has, which it writes at 12 with its own codes, as the other modes do
+            EnumSet<RequestFailureReason> shared = EnumSet.of(RequestFailureReason.READ_TOO_MANY_TOMBSTONES, RequestFailureReason.INDEX_NOT_AVAILABLE,
+                                                              RequestFailureReason.UNKNOWN_TABLE, RequestFailureReason.UNKNOWN_COLUMN);
+            for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.NONE })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                for (RequestFailureReason reason : RequestFailureReason.values())
+                {
+                    RequestFailureReason expected = shared.contains(reason) ? reason : RequestFailureReason.UNKNOWN;
+                    assertEquals(mode.name(), expected, roundTrip(reason, VERSION_3014));
+                }
+            }
+
+            // DSE 6's codes: 0 unknown, 1 too many tombstones, 2 index not available, 3 CDC segment full, 4 counter
+            // forwarding failure, 5 unknown table, 6 unknown keyspace, 7 unknown column, 256 and up its own
+            RequestFailureReason[] dse = { RequestFailureReason.UNKNOWN, RequestFailureReason.READ_TOO_MANY_TOMBSTONES, RequestFailureReason.INDEX_NOT_AVAILABLE,
+                                           RequestFailureReason.UNKNOWN, RequestFailureReason.UNKNOWN, RequestFailureReason.UNKNOWN_TABLE,
+                                           RequestFailureReason.UNKNOWN, RequestFailureReason.UNKNOWN_COLUMN };
+            for (int code = 0; code < dse.length; code++)
+                assertEquals(dse[code], readPre40(code));
+            assertEquals(RequestFailureReason.UNKNOWN, readPre40(260));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(before);
+        }
     }
 
     private static RequestFailureReason readPre40(int code) throws IOException

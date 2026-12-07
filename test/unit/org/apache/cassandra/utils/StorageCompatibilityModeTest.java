@@ -56,6 +56,7 @@ public class StorageCompatibilityModeTest
                     mode.validateSstableFormat(trie);
                     break;
                 case CASSANDRA_4:
+                case DSE_5_1:
                     mode.validateSstableFormat(big);
                     Assertions.assertThatThrownBy(() -> mode.validateSstableFormat(trie))
                               .isInstanceOf(ConfigurationException.class)
@@ -75,6 +76,7 @@ public class StorageCompatibilityModeTest
         assertEquals(MessagingService.VERSION_40, StorageCompatibilityMode.HCD_1.storageMessagingVersion());
         assertEquals(MessagingService.VERSION_40, StorageCompatibilityMode.DSE_6_8.storageMessagingVersion());
         assertEquals(MessagingService.VERSION_40, StorageCompatibilityMode.DSE_6_9.storageMessagingVersion());
+        assertEquals(MessagingService.VERSION_3014, StorageCompatibilityMode.DSE_5_1.storageMessagingVersion());
 
         // UPGRADING and NONE should use the serialization version of the current messaging version
         int current = MessagingService.serializationVersion(MessagingService.current_version);
@@ -104,6 +106,9 @@ public class StorageCompatibilityModeTest
                 case CASSANDRA_5:
                     assertEquals("Mode " + mode + " should use VERSION_50 for storage", MessagingService.VERSION_50, version);
                     break;
+                case DSE_5_1:
+                    assertEquals("Mode " + mode + " should use VERSION_3014 for storage", MessagingService.VERSION_3014, version);
+                    break;
                 case UPGRADING:
                 case NONE:
                     assertEquals("Mode " + mode + " should use the serialization version of current_version",
@@ -120,7 +125,7 @@ public class StorageCompatibilityModeTest
     {
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {
-            int expected = mode.isDse() ? MessagingService.VERSION_3014 : mode.storageMessagingVersion();
+            int expected = mode.isAnyDse() ? MessagingService.VERSION_3014 : mode.storageMessagingVersion();
             assertEquals("Mode " + mode, expected, mode.commitLogAndHintsMessagingVersion());
         }
     }
