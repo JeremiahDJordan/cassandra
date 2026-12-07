@@ -909,7 +909,7 @@ public abstract class SSTableReader extends SSTable implements SelfRefCounted<SS
         File filterFile = descriptor.fileFor(Component.FILTER);
         try (DataOutputStreamPlus stream = new FileOutputStreamPlus(filterFile))
         {
-            filter.getSerializer().serialize(filter, stream);
+            filter.getSerializer().serialize(filter, stream, descriptor.version.hasOldBfFormat());
             stream.flush();
         }
         catch (IOException e)

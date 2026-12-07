@@ -64,7 +64,7 @@ public class SerializationsTest extends AbstractSerializationsTester
                 if (oldBfFormat)
                     serializeOldBfFormat((BloomFilter) bf, out);
                 else
-                    bf.getSerializer().serialize((BloomFilter) bf, out);
+                    bf.getSerializer().serialize((BloomFilter) bf, out, false);
             }
         }
     }
