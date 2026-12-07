@@ -146,7 +146,9 @@ public class BtiTableReader extends SSTableReaderWithFilter
 
         if (operator == GT || operator == GE)
         {
-            if (filterLast() && getLast().compareTo(key) < 0)
+            // a slice's index goes on past its last key
+            int lastComparison = filterLast() ? getLast().compareTo(key) : 1;
+            if (lastComparison < 0 || lastComparison == 0 && operator == GT)
             {
                 notifySkipped(SkippingReason.MIN_MAX_KEYS, listener, operator, updateStats);
                 return null;
