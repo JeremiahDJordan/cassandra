@@ -285,7 +285,8 @@ public final class DseFixtures
      * writes it had not flushed and hints for node 2, which was down (README, {@code killed/}).
      */
     public static final Map<String, StorageCompatibilityMode> KILLED_NODE_RELEASES =
-        ImmutableMap.of("dse-6.8.66", StorageCompatibilityMode.DSE_6_8, "dse-6.9.26", StorageCompatibilityMode.DSE_6_9);
+        ImmutableMap.of("dse-6.8.66", StorageCompatibilityMode.DSE_6_8, "dse-6.9.26", StorageCompatibilityMode.DSE_6_9,
+                        "dse-5.1.51", StorageCompatibilityMode.DSE_5_1);
 
     /** Copies the {@code commitlog} or {@code hints} files node 1 of a release of {@link #KILLED_NODE_RELEASES} left. */
     public static void copyKilledNodeFiles(String release, String files, Path directory) throws IOException

@@ -39,9 +39,11 @@ import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 /**
  * Migrate 3.0 versions of some tables to 4.1. In this case it's just extra columns and some keys
@@ -61,7 +63,11 @@ public class SystemKeyspaceMigrator41
 
     public static void migrate()
     {
-        migratePeers();
+        // DSE 5.1 keeps its peers in system.peers only, and may have run and changed them since this release last ran
+        boolean dse51 = StorageCompatibilityMode.current() == StorageCompatibilityMode.DSE_5_1;
+        migratePeers(dse51);
+        if (dse51)
+            Nodes.getInstance().reloadPeers();
         migratePeerEvents();
         migrateTransferredRanges();
         migrateAvailableRanges();
@@ -70,9 +76,9 @@ public class SystemKeyspaceMigrator41
     }
 
     @VisibleForTesting
-    static void migratePeers()
+    static void migratePeers(boolean truncateIfExists)
     {
-        migrateTable(false,
+        migrateTable(truncateIfExists,
                      SystemKeyspace.LEGACY_PEERS,
                      SystemKeyspace.PEERS_V2,
                      new String[]{ "peer",

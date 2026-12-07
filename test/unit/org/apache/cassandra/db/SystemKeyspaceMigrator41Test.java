@@ -40,14 +40,18 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
+import org.apache.cassandra.nodes.IPeerInfo;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.apache.cassandra.utils.FBUtilities.now;
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 
 public class SystemKeyspaceMigrator41Test extends CQLTester
@@ -80,7 +84,7 @@ public class SystemKeyspaceMigrator41Test extends CQLTester
                 InetAddress.getByName("127.0.0.3"),
                 schemaVersion,
                 ImmutableSet.of("foobar"));
-        SystemKeyspaceMigrator41.migratePeers();
+        SystemKeyspaceMigrator41.migratePeers(false);
 
         int rowCount = 0;
         for (UntypedResultSet.Row row : execute(String.format("SELECT * FROM %s", tab)))
@@ -107,7 +111,7 @@ public class SystemKeyspaceMigrator41Test extends CQLTester
 
         execute(String.format("INSERT INTO %s (peer) VALUES (?)", legacyTab),
                               InetAddress.getByName("127.0.0.1"));
-        SystemKeyspaceMigrator41.migratePeers();
+        SystemKeyspaceMigrator41.migratePeers(false);
 
         rowCount = 0;
         for (UntypedResultSet.Row row : execute(String.format("SELECT * FROM %s", tab)))
@@ -115,6 +119,35 @@ public class SystemKeyspaceMigrator41Test extends CQLTester
             rowCount++;
         }
         assertEquals(1, rowCount);
+    }
+
+    @Test
+    public void testMigratePeersInDse51() throws Throwable
+    {
+        execute("TRUNCATE system.peers");
+        execute("TRUNCATE system.peers_v2");
+        // peers_v2 has a peer that DSE 5.1, which ran since, replaced in system.peers
+        UUID replaced = UUID.randomUUID();
+        UUID replacement = UUID.randomUUID();
+        execute("INSERT INTO system.peers_v2 (peer, peer_port, host_id, tokens) VALUES (?, ?, ?, ?)",
+                InetAddress.getByName("127.0.0.10"), DatabaseDescriptor.getStoragePort(), replaced, ImmutableSet.of("10"));
+        Nodes.getInstance().reload();
+        execute("INSERT INTO system.peers (peer, host_id, tokens) VALUES (?, ?, ?)", InetAddress.getByName("127.0.0.11"), replacement, ImmutableSet.of("11"));
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
+            SystemKeyspaceMigrator41.migrate();
+            assertRows(execute("SELECT peer, host_id, tokens FROM system.peers_v2"), row(InetAddress.getByName("127.0.0.11"), replacement, ImmutableSet.of("11")));
+            assertThat(Nodes.peers().get().map(IPeerInfo::getHostId)).containsExactly(replacement);
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            execute("TRUNCATE system.peers");
+            execute("TRUNCATE system.peers_v2");
+            Nodes.getInstance().reloadPeers();
+        }
     }
 
     @Test
