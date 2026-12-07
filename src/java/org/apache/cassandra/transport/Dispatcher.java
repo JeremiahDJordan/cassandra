@@ -549,8 +549,8 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
     /**
      * Dispatcher for EventMessages. In {@link Server.ConnectionTracker#send(Event)}, the strategy
      * for delivering events to registered clients is dependent on protocol version and the configuration
-     * of the pipeline. For v5 and newer connections, the event message is encoded into an Envelope,
-     * wrapped in a FlushItem and then delivered via the pipeline's flusher, in a similar way to
+     * of the pipeline. For v5 and newer connections, the event message is wrapped in a FlushItem and
+     * then encoded and delivered by the pipeline's flusher, in a similar way to
      * a Response returned from {@link #processRequest(Channel, Message.Request, FlushItemConverter, Object, Overload, RequestTime)}.
      * It's worth noting that events are not generally fired as a direct response to a client request,
      * so this flush item has a null request attribute. The dispatcher itself is created when the
@@ -565,9 +565,11 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
                                            final FrameEncoder.PayloadAllocator allocator)
     {
         return eventMessage -> flush(new FlushItem.Framed(channel,
-                                                          eventMessage.encode(version, EventMessage.EVENT_MESSAGE_STREAM_ID), // -1 was set in EventMessage previously
+                                                          eventMessage,
+                                                          version,
+                                                          EventMessage.EVENT_MESSAGE_STREAM_ID,
                                                           null,
                                                           allocator,
-                                                          f -> f.responseEnvelope.release()));
+                                                          f -> {}));
     }
 }
