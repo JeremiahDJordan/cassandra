@@ -255,7 +255,12 @@ public class SerializationHeader
     {
         long markedAt = readTimestamp(in);
         long localDeletionTime = readLocalDeletionTime(in);
-        reuse.reset(markedAt, localDeletionTime);
+        // A row with a complex deletion writes LIVE for its other complex columns. Its local
+        // deletion time does not read back as NO_DELETION_TIME, so recognise it by the timestamp.
+        if (markedAt == Long.MIN_VALUE)
+            reuse.resetLive();
+        else
+            reuse.reset(markedAt, localDeletionTime);
     }
 
 

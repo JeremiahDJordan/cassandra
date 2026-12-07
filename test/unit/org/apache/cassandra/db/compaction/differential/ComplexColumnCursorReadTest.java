@@ -476,6 +476,26 @@ public class ComplexColumnCursorReadTest extends CQLTester
         assertCursorReadsMatch(false);
     }
 
+    /**
+     * A row with a complex deletion holds a deletion for each of its complex columns. A column
+     * without its own deletion holds LIVE.
+     */
+    @Test
+    public void liveComplexColumnBesideDeletedOne() throws Exception
+    {
+        createTable("CREATE TABLE %s (pk bigint, ck bigint, m map<text, bigint>, s set<int>, PRIMARY KEY (pk, ck))");
+        getCurrentColumnFamilyStore().disableAutoCompaction();
+
+        execute("UPDATE %s SET m[?] = ? WHERE pk = ? AND ck = ?", "k", 1L, 1L, 1L);
+        execute("UPDATE %s SET s = ? WHERE pk = ? AND ck = ?", set(1, 2), 1L, 1L);
+        execute("UPDATE %s SET m[?] = ? WHERE pk = ? AND ck = ?", "k", 2L, 1L, 2L);
+        execute("DELETE s FROM %s WHERE pk = ? AND ck = ?", 1L, 2L);
+        // the deleted column precedes the LIVE one
+        execute("UPDATE %s SET m = ?, s = s + ? WHERE pk = ? AND ck = ?", map("k", 3L), set(3), 1L, 3L);
+
+        assertCursorReadsMatch();
+    }
+
     @Test
     public void multiCellUdtAndStatics() throws Exception
     {

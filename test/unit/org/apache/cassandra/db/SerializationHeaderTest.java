@@ -43,6 +43,7 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.exceptions.UnknownColumnException;
@@ -391,6 +392,61 @@ public class SerializationHeaderTest
                 readerWithRegular.selfRef().close();
             FileUtils.deleteRecursive(dir);
         }
+    }
+
+    /**
+     * A row with a complex deletion writes LIVE for its other complex columns, in the encoding of
+     * the sstable's version.
+     */
+    @Test
+    public void testReadLiveDeletionTimeIntoReusable() throws Exception
+    {
+        SerializationHeader header = headerWithMinLocalDeletionTime(1_700_000_000L);
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            header.writeDeletionTime(DeletionTime.LIVE, out);
+            Assert.assertTrue(readIntoReusable(header, out).isLive());
+        }
+        // sstables written before 5.0 hold Integer.MAX_VALUE as the local deletion time of LIVE
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            header.writeTimestamp(Long.MIN_VALUE, out);
+            header.writeLocalDeletionTime(Integer.MAX_VALUE, out);
+            Assert.assertTrue(readIntoReusable(header, out).isLive());
+        }
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            DeletionTime deletion = DeletionTime.build(5, 1_700_000_001L);
+            header.writeDeletionTime(deletion, out);
+            Assert.assertEquals(deletion, readIntoReusable(header, out));
+        }
+
+        SerializationHeader after2038 = headerWithMinLocalDeletionTime(3_000_000_000L);
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            after2038.writeDeletionTime(DeletionTime.LIVE, out);
+            Assert.assertTrue(readIntoReusable(after2038, out).isLive());
+        }
+    }
+
+    private static SerializationHeader headerWithMinLocalDeletionTime(long minLocalDeletionTime)
+    {
+        TableMetadata schema = TableMetadata.builder(KEYSPACE, "testReadLiveDeletionTimeIntoReusable")
+                                            .addPartitionKeyColumn("k", Int32Type.instance)
+                                            .build();
+        return new SerializationHeader(true, schema, schema.regularAndStaticColumns(), new EncodingStats(0, minLocalDeletionTime, 0));
+    }
+
+    /** Reads into a reusable deletion that holds a real deletion. */
+    private static DeletionTime readIntoReusable(SerializationHeader header, DataOutputBuffer out) throws Exception
+    {
+        DeletionTime.ReusableDeletionTime reusable = DeletionTime.ReusableDeletionTime.copy(DeletionTime.build(4, 1_700_000_000L));
+        try (DataInputBuffer in = new DataInputBuffer(out.getData(), 0, out.getLength()))
+        {
+            header.readDeletionTime(in, reusable);
+            Assert.assertEquals(0, in.available());
+        }
+        return reusable;
     }
 
     private static TableMetadata schemaWithClusteringColumns(int clusteringColumns)
