@@ -150,13 +150,16 @@ public final class DseFixtures
 
     /**
      * The single DSE nodes, of cluster {@code dse_fixture}, DC {@code dc1}, rack {@code rack1} and one token, whose
-     * files {@link #nodeDirectory} holds, with the schema version each gossiped and kept in {@code nodes/local} when it
-     * was drained.
+     * files {@link #nodeDirectory} holds, with the schema version each gossiped and kept in {@code nodes/local}, or
+     * {@code system.local} on DSE 5.1, when it was drained.
      */
     public enum DseNode
     {
         DSE_6_8_66("dse-6.8.66", "3f0179e5-7392-3511-b750-42d27289ad9a", "-6861081860080457808"),
-        DSE_6_9_26("dse-6.9.26", "3da32da5-2169-3944-a3b5-3d6fe59047a7", "7474621833036052821");
+        DSE_6_9_26("dse-6.9.26", "3da32da5-2169-3944-a3b5-3d6fe59047a7", "7474621833036052821"),
+        DSE_5_1_51("dse-5.1.51", "c316bafa-02ec-375c-ad58-849458c03c6c", "-9000000000000000000"),
+        // of cluster Test Cluster, which ran Analytics and Graph: see the README
+        DSE_5_1_51_FEATURES("dse-5.1.51-features", "734fb5a2-7e7a-393c-95e6-ba9d328b9989", "0");
 
         public final String dir;
         public final UUID schemaVersion;
@@ -173,7 +176,9 @@ public final class DseFixtures
     /**
      * What a single DSE node left after a drain: the data directories of its {@code system_schema},
      * {@code system_auth} and of the test keyspace {@code ks}, and {@code nodes/local} of its metadata directory. The
-     * schema has no view and no DSE Graph keyspace.
+     * schema has no view and no DSE Graph keyspace. DSE 5.1.51's also has the keyspaces {@code ks_nts} and {@code v},
+     * with legacy views, and the {@code system} tables {@code local}, {@code peers}, {@code built_views},
+     * {@code views_builds_in_progress} and {@code IndexInfo}, and no {@code nodes} directory.
      */
     public static Path nodeDirectory(DseNode node)
     {
