@@ -379,6 +379,11 @@ public class SSTableWithZeroCopyMetadataTest
                 {
                     assertThat(cursor.advance()).isEqualTo(SSTableCursor.Type.EXHAUSTED);
                 }
+                try (ISSTableScanner scanner = sstable.getScanner(afterLast))
+                {
+                    assertThat(scanner.hasNext()).isFalse();
+                    assertThat(scanner.getBytesScanned()).isZero();
+                }
             }
 
             realm.addSSTables(sstables);
@@ -546,7 +551,11 @@ public class SSTableWithZeroCopyMetadataTest
                 if (idx == 0)
                     assertThat(key).isEqualTo(sstable.first);
                 if (idx == keys.size() - 1)
+                {
                     assertThat(key).isEqualTo(sstable.last);
+                    assertThat(gtPos).isNegative();
+                    assertThat(sstable.firstKeyBeyond(key)).isNull();
+                }
 
                 try (UnfilteredRowIterator it = sstable.simpleIterator(dataReader, key, sstable.getDataFileSliceDescriptor().dataStart, false))
                 {
