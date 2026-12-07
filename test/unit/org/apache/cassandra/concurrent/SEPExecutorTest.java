@@ -21,6 +21,8 @@ package org.apache.cassandra.concurrent;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
@@ -31,11 +33,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.Pair;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
@@ -304,5 +309,46 @@ public class SEPExecutorTest
         {
             sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
         }
+    }
+
+    @Test
+    public void testWorkerThreadNameFollowsExecutor() throws Exception
+    {
+        Assume.assumeTrue(CassandraRelevantProperties.SET_SEP_THREAD_NAME.getBoolean());
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool");
+        try
+        {
+            LocalAwareExecutorPlus first = sharedPool.newExecutor(1, "TEST", "FIRST");
+            LocalAwareExecutorPlus second = sharedPool.newExecutor(1, "TEST", "SECOND");
+            Set<Thread> firstThreads = new HashSet<>();
+            boolean moved = false;
+            for (int i = 0; i < 10 && !moved; i++)
+            {
+                for (int j = 0; j < 2; j++)
+                {
+                    Pair<Thread, String> worker = first.submit(() -> Pair.create(Thread.currentThread(), Thread.currentThread().getName())).get();
+                    assertThat(worker.right).contains("FIRST-");
+                    firstThreads.add(worker.left);
+                    awaitIdleWorker(sharedPool);
+                }
+                Pair<Thread, String> worker = second.submit(() -> Pair.create(Thread.currentThread(), Thread.currentThread().getName())).get();
+                assertThat(worker.right).contains("SECOND-");
+                awaitIdleWorker(sharedPool);
+                moved = firstThreads.contains(worker.left);
+            }
+            assertThat(moved).isTrue();
+        }
+        finally
+        {
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
+
+    // a task's result is available before its worker returns to the pool
+    private static void awaitIdleWorker(SharedExecutorPool pool)
+    {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (pool.spinningCount.get() + pool.descheduled.size() == 0 && System.nanoTime() < deadline)
+            Thread.yield();
     }
 }
