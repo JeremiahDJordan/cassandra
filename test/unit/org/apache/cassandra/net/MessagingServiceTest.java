@@ -28,6 +28,7 @@ import java.nio.channels.AsynchronousSocketChannel;
 import java.security.cert.Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -49,22 +50,28 @@ import com.codahale.metrics.Timer;
 import org.apache.cassandra.auth.IInternodeAuthenticator;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DseModeChecks;
 import org.apache.cassandra.config.EncryptionOptions.ServerEncryptionOptions;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.MessagingMetrics;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.awaitility.Awaitility;
 import org.caffinitas.ohc.histo.EstimatedHistogram;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -405,6 +412,36 @@ public class MessagingServiceTest
     }
 
     @Test
+    public void listenRequiredSecureConnectionInDseMode() throws InterruptedException
+    {
+        ServerEncryptionOptions serverEncryptionOptions = new ServerEncryptionOptions()
+                                                          .withInternodeEncryption(ServerEncryptionOptions.InternodeEncryption.all)
+                                                          .withOptional(false)
+                                                          .withLegacySslStoragePort(false);
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        File record = new File(DatabaseDescriptor.getMetadataDirectory(), ApacheUpgradePath.FILE);
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+            assertTrue(DseModeChecks.listensOnSslStoragePort(serverEncryptionOptions));
+            listen(serverEncryptionOptions, false);
+
+            // in UPGRADING after a DSE mode, whose record the listeners are set up before the node reads
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
+            record.deleteIfExists();
+            assertFalse(DseModeChecks.listensOnSslStoragePort(serverEncryptionOptions));
+            FileUtils.write(record, Collections.singletonList(StorageCompatibilityMode.DSE_6_8.name()));
+            assertTrue(DseModeChecks.listensOnSslStoragePort(serverEncryptionOptions));
+            listen(serverEncryptionOptions, false);
+        }
+        finally
+        {
+            record.deleteIfExists();
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
+    @Test
     public void listenOptionalSecureConnection() throws InterruptedException
     {
         for (int i = 0; i < 500; i++) // test used to be flaky, so run in a loop to make sure stable (see CASSANDRA-17033)
@@ -437,6 +474,7 @@ public class MessagingServiceTest
         InboundConnectionSettings settings = new InboundConnectionSettings()
                                              .withEncryption(serverEncryptionOptions);
         InboundSockets connections = new InboundSockets(settings);
+        boolean sslStoragePort = serverEncryptionOptions.legacy_ssl_storage_port_enabled || DseModeChecks.listensOnSslStoragePort(serverEncryptionOptions);
         try
         {
             connections.open().sync();
@@ -444,12 +482,12 @@ public class MessagingServiceTest
 
             Set<InetAddressAndPort> expect = new HashSet<>();
             expect.add(InetAddressAndPort.getByAddressOverrideDefaults(listenAddress, DatabaseDescriptor.getStoragePort()));
-            if (settings.encryption.legacy_ssl_storage_port_enabled)
+            if (sslStoragePort)
                 expect.add(InetAddressAndPort.getByAddressOverrideDefaults(listenAddress, DatabaseDescriptor.getSSLStoragePort()));
             if (listenOnBroadcastAddr)
             {
                 expect.add(InetAddressAndPort.getByAddressOverrideDefaults(FBUtilities.getBroadcastAddressAndPort().getAddress(), DatabaseDescriptor.getStoragePort()));
-                if (settings.encryption.legacy_ssl_storage_port_enabled)
+                if (sslStoragePort)
                     expect.add(InetAddressAndPort.getByAddressOverrideDefaults(FBUtilities.getBroadcastAddressAndPort().getAddress(), DatabaseDescriptor.getSSLStoragePort()));
             }
 

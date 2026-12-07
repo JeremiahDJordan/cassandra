@@ -180,8 +180,9 @@ Prepare each node's cassandra.yaml and JVM options from DSE's:
 DseSimpleSnitch (<<dse-settings>>), which this release doesn't have. For Ec2Snitch and Ec2MultiRegionSnitch, add
 `ec2_naming_scheme=legacy` to cassandra-rackdc.properties.
 * Set `paxos_variant: v1`, with the default `paxos_state_purging`.
-* With internode encryption, set `server_encryption_options.legacy_ssl_storage_port_enabled: true`, without
-`optional: true`. Keep it until every node runs in `NONE`.
+* With internode encryption, don't set `server_encryption_options.optional: true`. A node in a DSE mode, or in
+`UPGRADING` after one, listens for TLS on `ssl_storage_port`, where DSE nodes and nodes in a DSE mode connect, also
+without `legacy_ssl_storage_port_enabled`. A node in a DSE mode doesn't retry a connection or a stream in plain text.
 * Set `storage_compatibility_mode` to `DSE_6_8` or `DSE_6_9`, as the node's DSE release.
 * Set `roles_validity`, `permissions_validity` and `credentials_validity` to the values wanted. Upgraded nodes keep
 `roles_validity_in_ms` and `permissions_validity_in_ms` from DSE's cassandra.yaml, by default 120000 ms, so a role

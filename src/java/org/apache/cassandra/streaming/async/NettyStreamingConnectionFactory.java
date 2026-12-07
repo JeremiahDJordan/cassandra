@@ -30,6 +30,7 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.EventLoop;
 import io.netty.util.concurrent.Future; // checkstyle: permit this import
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.net.ConnectionCategory;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.OutboundConnectionInitiator.Result;
@@ -48,13 +49,20 @@ public class NettyStreamingConnectionFactory implements StreamingChannel.Factory
     @VisibleForTesting
     public static int MAX_CONNECT_ATTEMPTS = 3;
 
+    @VisibleForTesting
+    static List<SslFallbackConnectionType> sslFallbacks(OutboundConnectionSettings settings)
+    {
+        // DSE 6 nodes accept no plain text where they expect TLS
+        return settings.withEncryption() && settings.encryption.getOptional() && !DatabaseDescriptor.getStorageCompatibilityMode().isDse()
+               ? Arrays.asList(SslFallbackConnectionType.values())
+               : Collections.singletonList(SERVER_CONFIG);
+    }
+
     public static NettyStreamingChannel connect(OutboundConnectionSettings template, int messagingVersion, StreamingChannel.Kind kind) throws IOException
     {
         EventLoop eventLoop = MessagingService.instance().socketFactory.outboundStreamingGroup().next();
         OutboundConnectionSettings settings = template.withDefaults(ConnectionCategory.STREAMING).withLegacyPortIfNecessary();
-        List<SslFallbackConnectionType> sslFallbacks = settings.withEncryption() && settings.encryption.getOptional()
-                                                       ? Arrays.asList(SslFallbackConnectionType.values())
-                                                       : Collections.singletonList(SERVER_CONFIG);
+        List<SslFallbackConnectionType> sslFallbacks = sslFallbacks(settings);
 
         Throwable cause = null;
         for (final SslFallbackConnectionType sslFallbackConnectionType : sslFallbacks)
