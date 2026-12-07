@@ -188,7 +188,17 @@ public class ActionSchedule implements CloseableIterator<Object>, LongConsumer
     // so we can simplify checking if they're all that's running
     // TODO (cleanup): we can do better than this, probably most straightforwardly by ensuring daemon actions
     //                 have a consistent but unique id(), and managing the set of these.
-    private int activeDaemonWaveCount;
+    private final Set<Action> activeDaemonWave = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final ActionListener onActiveDaemonDone = new ActionListener()
+    {
+        // performed, dropped or invalidated; a released daemon cancelled before it runs is only ever invalidated
+        @Override
+        public void before(Action daemon, Before before)
+        {
+            if (activeDaemonWave.remove(daemon) && activeDaemonWave.isEmpty() && pendingDaemonWave != null)
+                pendingDaemonWaveCountDown = Math.max(128, 16 * (scheduled.size() + pendingDaemonWave.size()));
+        }
+    };
     private int pendingDaemonWaveCountDown;
     private DefaultPriorityQueue<Action> pendingDaemonWave;
 
@@ -422,7 +432,7 @@ public class ActionSchedule implements CloseableIterator<Object>, LongConsumer
         if (!runnableByDeadline.remove(perform) && perform.deadline() > 0)
             throw new IllegalStateException();
         time.tick(perform.deadline());
-        maybeScheduleDaemons(perform);
+        maybeScheduleDaemons();
 
         ActionList consequences = perform.perform();
         add(consequences);
@@ -445,21 +455,23 @@ public class ActionSchedule implements CloseableIterator<Object>, LongConsumer
         }
     }
 
-    private void maybeScheduleDaemons(Action perform)
+    private void maybeScheduleDaemons()
     {
-        if (pendingDaemonWave != null)
+        if (pendingDaemonWave != null && activeDaemonWave.isEmpty() && --pendingDaemonWaveCountDown <= 0)
         {
-            if (perform.is(DAEMON) && --activeDaemonWaveCount == 0)
-            {
-                pendingDaemonWaveCountDown = Math.max(128, 16 * (scheduled.size() + pendingDaemonWave.size()));
-            }
-            else if (activeDaemonWaveCount == 0 && --pendingDaemonWaveCountDown <= 0)
-            {
-                activeDaemonWaveCount = pendingDaemonWave.size();
-                while (!pendingDaemonWave.isEmpty())
-                    advance(pendingDaemonWave.poll());
-                if (activeDaemonWaveCount == 0) pendingDaemonWaveCountDown = Math.max(128, 16 * scheduled.size());
-            }
+            releaseDaemonWave();
+            if (activeDaemonWave.isEmpty()) pendingDaemonWaveCountDown = Math.max(128, 16 * scheduled.size());
+        }
+    }
+
+    private void releaseDaemonWave()
+    {
+        while (!pendingDaemonWave.isEmpty())
+        {
+            Action daemon = pendingDaemonWave.poll();
+            activeDaemonWave.add(daemon);
+            daemon.register(onActiveDaemonDone);
+            advance(daemon);
         }
     }
 
@@ -494,9 +506,7 @@ public class ActionSchedule implements CloseableIterator<Object>, LongConsumer
         if (++idleDaemonWaves > MAX_IDLE_DAEMON_WAVES)
             throw failToMakeProgress();
 
-        activeDaemonWaveCount += pendingDaemonWave.size();
-        while (!pendingDaemonWave.isEmpty())
-            advance(pendingDaemonWave.poll());
+        releaseDaemonWave();
         return true;
     }
 
