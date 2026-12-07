@@ -290,6 +290,14 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     }
 
     /**
+     * Whether this node runs in DSE_5_1, or in UPGRADING after it.
+     */
+    public static boolean isOnDse51Path()
+    {
+        return dseMode() == DSE_5_1;
+    }
+
+    /**
      * The DSE mode this node runs in, or ran in before UPGRADING; null if it is not on the DSE upgrade path.
      */
     @Nullable

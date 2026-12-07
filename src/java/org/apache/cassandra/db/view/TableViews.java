@@ -238,10 +238,10 @@ public class TableViews extends AbstractCollection<View>
 
     /**
      * As {@link #generateViewUpdates(Collection, UnfilteredRowIterator, UnfilteredRowIterator, long, boolean)}, with
-     * the mutations that go to every replica of the view, as DSE sends them, in {@code allReplicaMutations}: for views
-     * in DSE's format, and for every view on the DSE upgrade path, the deletions of old entries, and every update when
-     * the base write doesn't use paired view replication. Without {@code allReplicaMutations} they are with the
-     * others.
+     * the mutations that go to every replica of the view, as DSE 6 sends them, in {@code allReplicaMutations}: for
+     * views in DSE's format, and for every view on the upgrade path from DSE 6, the deletions of old entries, and every
+     * update when the base write doesn't use paired view replication. Without {@code allReplicaMutations} they are
+     * with the others.
      */
     private Iterator<Collection<Mutation>> generateViewUpdates(Collection<View> views,
                                                                UnfilteredRowIterator updates,
@@ -254,11 +254,12 @@ public class TableViews extends AbstractCollection<View>
         assert updates.metadata().id.equals(baseTableMetadata.id);
 
         List<ViewUpdateGenerator> generators = new ArrayList<>(views.size());
-        boolean onDsePath = ApacheUpgradePath.isOnDsePath();
+        // DSE 5.1 sends every view update to the paired view replica
+        boolean onDse6Path = ApacheUpgradePath.isOnDsePath() && !ApacheUpgradePath.isOnDse51Path();
         boolean anyToAllReplicas = false;
         for (View view : views)
         {
-            boolean toAllReplicas = allReplicaMutations != null && (onDsePath || view.getDefinition().isDseFormat());
+            boolean toAllReplicas = allReplicaMutations != null && (onDse6Path || view.getDefinition().isDseFormat());
             anyToAllReplicas |= toAllReplicas;
             generators.add(new ViewUpdateGenerator(view, updates.partitionKey(), nowInSec, toAllReplicas, toAllReplicas && !usePairedViewReplication));
         }
