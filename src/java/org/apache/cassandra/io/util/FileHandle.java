@@ -215,17 +215,22 @@ public class FileHandle extends SharedCloseableImpl
      */
     public void dropPageCache(long before)
     {
+        if (before == 0)
+        {
+            channel.trySkipCache(0, onDiskLength);
+            return;
+        }
+
         long position = compressionMetadata.map(metadata -> {
-            if (before >= metadata.dataLength)
-                return 0L;
+            if (before >= metadata.dataLength + sliceDescriptor.sliceStart)
+                return onDiskLength;
             else
                 return metadata.chunkFor(before).offset - metadata.chunkFor(sliceDescriptor.sliceStart).offset;
         }).orElse(before - sliceDescriptor.sliceStart);
 
+        // nothing to drop when before is in the first chunk
         if (position > 0)
             channel.trySkipCache(0, position);
-        else
-            channel.trySkipCache(0, onDiskLength);
     }
 
     public Rebufferer instantiateRebufferer(RateLimiter limiter, ReadPattern accessPattern)
