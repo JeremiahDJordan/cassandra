@@ -286,14 +286,16 @@ public final class DseModeChecks
 
         List<String> found = new ArrayList<>();
         TableMetadata permissions = Schema.instance.getTableMetadata(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
-        if (permissions != null && permissions.getColumn(ColumnIdentifier.getInterned(DSE_RESTRICTED, true)) != null)
+        if (permissions != null)
         {
-            String query = String.format("SELECT role, resource, permissions, %s FROM %s.%s",
-                                         DSE_RESTRICTED, SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
+            // DSE 5.1 has row-level grants but no RESTRICT
+            boolean restricts = permissions.getColumn(ColumnIdentifier.getInterned(DSE_RESTRICTED, true)) != null;
+            String query = String.format("SELECT role, resource, permissions%s FROM %s.%s",
+                                         restricts ? ", " + DSE_RESTRICTED : "", SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
             for (UntypedResultSet.Row row : QueryProcessor.executeInternalWithPaging(query, PageSize.inRows(1000)))
             {
                 String grant = " on " + row.getString("resource") + " of role " + row.getString("role");
-                if (row.has(DSE_RESTRICTED) && !row.getSet(DSE_RESTRICTED, UTF8Type.instance).isEmpty())
+                if (restricts && row.has(DSE_RESTRICTED) && !row.getSet(DSE_RESTRICTED, UTF8Type.instance).isEmpty())
                     found.add("RESTRICT " + String.join(", ", row.getSet(DSE_RESTRICTED, UTF8Type.instance)) + grant);
                 if (row.getString("resource").startsWith(DSE_ROWS_RESOURCE) && row.has("permissions") && !row.getSet("permissions", UTF8Type.instance).isEmpty())
                     found.add("row-level grant of " + String.join(", ", row.getSet("permissions", UTF8Type.instance)) + grant);
