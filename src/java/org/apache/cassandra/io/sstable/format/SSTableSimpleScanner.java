@@ -77,8 +77,9 @@ implements ISSTableScanner
         this.sizeInBytes = boundsList.stream().mapToLong(ppb -> ppb.upperPosition - ppb.lowerPosition).sum();
         this.compressedSizeInBytes = sstable.compression ? sstable.onDiskSizeForPartitionPositions(boundsList) : sizeInBytes;
         this.rangeIterator = boundsList.iterator();
-        this.currentEndPosition = 0;
-        this.currentStartPosition = 0;
+        // a slice's data file starts at its first partition (see ZeroCopyMetadata)
+        this.currentStartPosition = dfile.getFilePointer();
+        this.currentEndPosition = currentStartPosition;
         this.bytesScannedInPreviousRanges = 0;
         this.currentIterator = null;
         this.lastKey = null;
