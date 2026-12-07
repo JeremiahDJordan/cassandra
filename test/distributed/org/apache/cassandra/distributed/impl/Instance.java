@@ -82,7 +82,7 @@ import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.QueryHandler;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
-import org.apache.cassandra.cql3.functions.JavaBasedUDFunction;
+import org.apache.cassandra.cql3.functions.UDFunction;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
@@ -1167,7 +1167,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 Timer.INSTANCE::shutdown,
                                 DiskErrorsHandlerService::close,
                                 () -> ThreadLocalMetrics.shutdownCleaner(1L, MINUTES),
-                                () -> JavaBasedUDFunction.shutdownAndWait(1L, MINUTES)
+                                () -> UDFunction.shutdownAndWait(1L, MINUTES)
             );
 
             internodeMessagingStarted = false;
