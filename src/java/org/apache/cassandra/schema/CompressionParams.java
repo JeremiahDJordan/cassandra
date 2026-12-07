@@ -25,6 +25,8 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
+import javax.annotation.Nullable;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Objects;
 import com.google.common.collect.ImmutableMap;
@@ -251,9 +253,8 @@ public final class CompressionParams
         if (strict && compressorClass != null && Encryptor.class.isAssignableFrom(compressorClass) && maxCompressedLength != Integer.MAX_VALUE)
             throw minCompressRatioWithEncryptionException(compressorClass);
 
-        // DSE's transparent data encryption has the name of this release's Encryptor, which can't read what DSE encrypted
         if (!strict && Encryptor.class.equals(compressorClass) && DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse())
-            throw new ConfigurationException("DSE's transparent data encryption (" + sstableCompressionClass + ')');
+            throw new ConfigurationException(dseEncryption(sstableCompressionClass));
 
         ICompressor compressor = createCompressor(compressorClass, options);
 
@@ -530,6 +531,30 @@ public final class CompressionParams
             return simpleName;
         else
             return compressorName;
+    }
+
+    /**
+     * Why a node in a DSE mode can't read what DSE compressed with the compressor named {@code className}, found
+     * without creating the compressor: DSE's transparent data encryption, or a class this release doesn't have; null
+     * if it can.
+     */
+    @Nullable
+    public static String dseCompressorProblem(String className)
+    {
+        try
+        {
+            return Encryptor.class.equals(parseCompressorClass(className)) ? dseEncryption(className) : null;
+        }
+        catch (ConfigurationException e)
+        {
+            return "a compressor this release doesn't have (" + className + ')';
+        }
+    }
+
+    // DSE's transparent data encryption has the name of this release's Encryptor, which can't read what DSE encrypted
+    private static String dseEncryption(String className)
+    {
+        return "DSE's transparent data encryption (" + className + ')';
     }
 
     public static String expandCompressorName(String className)

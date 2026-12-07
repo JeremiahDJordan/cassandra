@@ -32,12 +32,15 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import java.util.zip.CRC32;
+import javax.annotation.Nullable;
 import javax.crypto.Cipher;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Objects;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 import com.google.common.io.ByteStreams;
 import com.google.common.io.CountingOutputStream;
 import org.slf4j.Logger;
@@ -69,7 +72,7 @@ import static org.apache.cassandra.utils.FBUtilities.updateChecksumInt;
  *
  * Written in the beginning of each hints file.
  */
-final class HintsDescriptor
+public final class HintsDescriptor
 {
     private static final Logger logger = LoggerFactory.getLogger(HintsDescriptor.class);
 
@@ -377,7 +380,7 @@ final class HintsDescriptor
     /**
      * Whether {@code path} names a hints file this node reads, of this release or of DSE 6.8 or 6.9.
      */
-    static boolean isHintFileName(Path path)
+    public static boolean isHintFileName(Path path)
     {
         String name = path.getFileName().toString();
         return pattern.matcher(name).matches() || DSE_PATTERN.matcher(name).matches();
@@ -540,6 +543,51 @@ final class HintsDescriptor
 
     static HintsDescriptor deserialize(DataInput in) throws IOException
     {
+        return deserialize(in, HintsDescriptor::new);
+    }
+
+    /**
+     * Why this release can't deliver the hints of the file at {@code path}, found from its descriptor without building
+     * its compression or encryption: a version it doesn't read, encryption, a compressor it doesn't have or parameters
+     * it doesn't know; null if it can.
+     *
+     * @throws IOException if the descriptor can't be read or doesn't match its checksums
+     */
+    @Nullable
+    public static String deliveryProblem(Path path) throws IOException
+    {
+        try (FileInputStreamPlus in = new FileInputStreamPlus(path))
+        {
+            return deserialize(in, (hostId, version, timestamp, parameters) -> deliveryProblem(version, parameters));
+        }
+    }
+
+    @Nullable
+    private static String deliveryProblem(int version, ImmutableMap<String, Object> parameters)
+    {
+        try
+        {
+            messagingVersion(version);
+        }
+        catch (AssertionError e)
+        {
+            return "hints version " + version + ", which this release doesn't read";
+        }
+        if (parameters.containsKey(ENCRYPTION))
+            return "encrypted";
+        if (!Sets.difference(parameters.keySet(), ImmutableSet.of(COMPRESSION)).isEmpty())
+            return "parameters this release doesn't know: " + parameters.keySet();
+        ParameterizedClass compression = createCompressionConfig(parameters);
+        return compression == null ? null : CompressionParams.dseCompressorProblem(compression.class_name);
+    }
+
+    private interface DescriptorFactory<T>
+    {
+        T create(UUID hostId, int version, long timestamp, ImmutableMap<String, Object> parameters);
+    }
+
+    private static <T> T deserialize(DataInput in, DescriptorFactory<T> factory) throws IOException
+    {
         CRC32 crc = new CRC32();
 
         int version = in.readInt();
@@ -564,7 +612,7 @@ final class HintsDescriptor
         crc.update(paramsBytes, 0, paramsLength);
         validateCRC(in.readInt(), (int) crc.getValue());
 
-        return new HintsDescriptor(hostId, version, timestamp, decodeJSONBytes(paramsBytes));
+        return factory.create(hostId, version, timestamp, decodeJSONBytes(paramsBytes));
     }
 
     @SuppressWarnings("unchecked")

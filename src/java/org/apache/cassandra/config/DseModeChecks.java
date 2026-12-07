@@ -17,8 +17,10 @@
 package org.apache.cassandra.config;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 
 import com.google.common.base.Strings;
@@ -160,8 +162,24 @@ public final class DseModeChecks
         if (recorded == null || DatabaseDescriptor.isDseTableFeaturesEnabled())
             return;
 
+        List<String> found = dseTableFeatures(Schema.instance.distributedKeyspaces());
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (!found.isEmpty())
+            throw new ConfigurationException(String.format("storage_compatibility_mode %s doesn't start with %s without " +
+                                                           "dse_table_features_enabled: true, which keeps them as they are; keep it once the node " +
+                                                           "runs in storage_compatibility_mode NONE",
+                                                           mode == recorded ? mode : mode + " after " + recorded, String.join("; ", found)),
+                                             false);
+    }
+
+    /**
+     * The tables and views of {@code keyspaces} on DSE's TieredCompactionStrategy, MemoryOnlyStrategy or
+     * CFSCompactionStrategy, and DSE's SASI indexes, each named: what dse_table_features_enabled keeps.
+     */
+    public static List<String> dseTableFeatures(Iterable<KeyspaceMetadata> keyspaces)
+    {
         List<String> found = new ArrayList<>();
-        for (KeyspaceMetadata keyspace : Schema.instance.distributedKeyspaces())
+        for (KeyspaceMetadata keyspace : keyspaces)
         {
             for (TableMetadata table : keyspace.tablesAndViews())
             {
@@ -175,14 +193,7 @@ public final class DseModeChecks
                 }
             }
         }
-
-        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (!found.isEmpty())
-            throw new ConfigurationException(String.format("storage_compatibility_mode %s doesn't start with %s without " +
-                                                           "dse_table_features_enabled: true, which keeps them as they are; keep it once the node " +
-                                                           "runs in storage_compatibility_mode NONE",
-                                                           mode == recorded ? mode : mode + " after " + recorded, String.join("; ", found)),
-                                             false);
+        return found;
     }
 
     private static boolean isDseCompressor(ParameterizedClass compression)
@@ -203,16 +214,9 @@ public final class DseModeChecks
         if (!ApacheUpgradePath.isOnDsePath())
             return;
 
-        List<String> refused = new ArrayList<>();
-        for (KeyspaceMetadata keyspace : Schema.instance.distributedKeyspaces())
-        {
-            for (ViewMetadata view : keyspace.views)
-            {
-                String problem = viewProblem(keyspace, view);
-                if (problem != null)
-                    refused.add("materialized view " + keyspace.name + '.' + view.name() + ' ' + problem);
-            }
-        }
+        List<String> refused = viewProblems(Schema.instance.distributedKeyspaces(),
+                                            SystemKeyspace::isViewBuilt,
+                                            (keyspace, view) -> !SystemKeyspace.getViewBuildStatus(keyspace, view).isEmpty());
         if (!(DatabaseDescriptor.getNetworkAuthorizer() instanceof AllowAllNetworkAuthorizer))
             refused.add("network_authorizer " + DatabaseDescriptor.getNetworkAuthorizer().getClass().getName());
         if (!(DatabaseDescriptor.getCIDRAuthorizer() instanceof AllowAllCIDRAuthorizer))
@@ -234,6 +238,26 @@ public final class DseModeChecks
     }
 
     /**
+     * The materialized views of {@code keyspaces} a node on the DSE upgrade path doesn't start with, each named with
+     * why; {@code built} and {@code building} tell, by keyspace and view name, whether the node has built the view and
+     * whether it is building it.
+     */
+    public static List<String> viewProblems(Iterable<KeyspaceMetadata> keyspaces, BiPredicate<String, String> built, BiPredicate<String, String> building)
+    {
+        List<String> problems = new ArrayList<>();
+        for (KeyspaceMetadata keyspace : keyspaces)
+        {
+            for (ViewMetadata view : keyspace.views)
+            {
+                String problem = viewProblem(keyspace, view, built, building);
+                if (problem != null)
+                    problems.add("materialized view " + keyspace.name + '.' + view.name() + ' ' + problem);
+            }
+        }
+        return problems;
+    }
+
+    /**
      * Why this node can't keep maintaining a view as DSE did, or null if it can. It maintains the views of DSE's legacy
      * format, which DSE 6.0 and earlier created, as Apache Cassandra does, and those of DSE 6.7's format as DSE does,
      * when their stored hidden and required columns are those DSE derives from the view's definition, but not legacy
@@ -241,11 +265,11 @@ public final class DseModeChecks
      * or OR. It doesn't start building a view either.
      */
     @Nullable
-    private static String viewProblem(KeyspaceMetadata keyspace, ViewMetadata view)
+    private static String viewProblem(KeyspaceMetadata keyspace, ViewMetadata view, BiPredicate<String, String> built, BiPredicate<String, String> building)
     {
-        if (!SystemKeyspace.isViewBuilt(keyspace.name, view.name()))
+        if (!built.test(keyspace.name, view.name()))
             return "isn't built on this node";
-        if (!SystemKeyspace.getViewBuildStatus(keyspace.name, view.name()).isEmpty())
+        if (building.test(keyspace.name, view.name()))
             return "is being built on this node";
 
         TableMetadata base = keyspace.tables.getNullable(view.baseTableId);
@@ -284,31 +308,12 @@ public final class DseModeChecks
         if (!mode.isAnyDse())
             return;
 
-        List<String> found = new ArrayList<>();
         TableMetadata permissions = Schema.instance.getTableMetadata(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
-        if (permissions != null)
-        {
-            // DSE 5.1 has row-level grants but no RESTRICT
-            boolean restricts = permissions.getColumn(ColumnIdentifier.getInterned(DSE_RESTRICTED, true)) != null;
-            String query = String.format("SELECT role, resource, permissions%s FROM %s.%s",
-                                         restricts ? ", " + DSE_RESTRICTED : "", SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
-            for (UntypedResultSet.Row row : QueryProcessor.executeInternalWithPaging(query, PageSize.inRows(1000)))
-            {
-                String grant = " on " + row.getString("resource") + " of role " + row.getString("role");
-                if (restricts && row.has(DSE_RESTRICTED) && !row.getSet(DSE_RESTRICTED, UTF8Type.instance).isEmpty())
-                    found.add("RESTRICT " + String.join(", ", row.getSet(DSE_RESTRICTED, UTF8Type.instance)) + grant);
-                if (row.getString("resource").startsWith(DSE_ROWS_RESOURCE) && row.has("permissions") && !row.getSet("permissions", UTF8Type.instance).isEmpty())
-                    found.add("row-level grant of " + String.join(", ", row.getSet("permissions", UTF8Type.instance)) + grant);
-            }
-        }
-        for (KeyspaceMetadata keyspace : Schema.instance.distributedKeyspaces())
-        {
-            for (TableMetadata table : keyspace.tablesAndViews())
-            {
-                if (table.params.extensions.containsKey(DSE_ROW_LEVEL_ACCESS_CONTROL))
-                    found.add("RESTRICT ROWS on " + table);
-            }
-        }
+        Iterable<UntypedResultSet.Row> rows = permissions == null
+                                              ? Collections.emptyList()
+                                              : QueryProcessor.executeInternalWithPaging(permissionsQuery(permissions.getColumn(ColumnIdentifier.getInterned(DSE_RESTRICTED, true)) != null),
+                                                                                         PageSize.inRows(1000));
+        List<String> found = accessRestrictions(rows, Schema.instance.distributedKeyspaces());
 
         if (!found.isEmpty())
             throw new ConfigurationException(String.format("storage_compatibility_mode %s doesn't start while DSE access restrictions, which this release " +
@@ -316,6 +321,42 @@ public final class DseModeChecks
                                                            "REVOKE ... ROWS and UNRESTRICT ROWS before the upgrade: %s",
                                                            mode, String.join("; ", found)),
                                              false);
+    }
+
+    /**
+     * The query of the grants {@link #accessRestrictions} reads, with DSE's {@code restricted} column if the table has
+     * it: DSE 5.1 has row-level grants but no RESTRICT.
+     */
+    public static String permissionsQuery(boolean restricts)
+    {
+        return String.format("SELECT role, resource, permissions%s FROM %s.%s",
+                             restricts ? ", " + DSE_RESTRICTED : "", SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
+    }
+
+    /**
+     * The DSE access restrictions in the rows of {@link #permissionsQuery} and the tables and views of
+     * {@code keyspaces}, each named: a RESTRICT, a row-level grant or a table or view restricted to rows.
+     */
+    public static List<String> accessRestrictions(Iterable<UntypedResultSet.Row> permissions, Iterable<KeyspaceMetadata> keyspaces)
+    {
+        List<String> found = new ArrayList<>();
+        for (UntypedResultSet.Row row : permissions)
+        {
+            String grant = " on " + row.getString("resource") + " of role " + row.getString("role");
+            if (row.has(DSE_RESTRICTED) && !row.getSet(DSE_RESTRICTED, UTF8Type.instance).isEmpty())
+                found.add("RESTRICT " + String.join(", ", row.getSet(DSE_RESTRICTED, UTF8Type.instance)) + grant);
+            if (row.getString("resource").startsWith(DSE_ROWS_RESOURCE) && row.has("permissions") && !row.getSet("permissions", UTF8Type.instance).isEmpty())
+                found.add("row-level grant of " + String.join(", ", row.getSet("permissions", UTF8Type.instance)) + grant);
+        }
+        for (KeyspaceMetadata keyspace : keyspaces)
+        {
+            for (TableMetadata table : keyspace.tablesAndViews())
+            {
+                if (table.params.extensions.containsKey(DSE_ROW_LEVEL_ACCESS_CONTROL))
+                    found.add("RESTRICT ROWS on " + table);
+            }
+        }
+        return found;
     }
 
     /**

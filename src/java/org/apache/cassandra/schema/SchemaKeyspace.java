@@ -2362,7 +2362,7 @@ public final class SchemaKeyspace
      * Fetches the given keyspaces as they would be after writing {@code mutations}, from the current rows of the schema
      * tables merged in memory with the mutations, or from the mutations alone if {@code replace}, without writing them.
      */
-    static Keyspaces fetchKeyspaces(Set<String> toFetch, Collection<Mutation> mutations, boolean replace)
+    public static Keyspaces fetchKeyspaces(Set<String> toFetch, Collection<Mutation> mutations, boolean replace)
     {
         if (toFetch.isEmpty())
             return org.apache.cassandra.schema.Keyspaces.none();

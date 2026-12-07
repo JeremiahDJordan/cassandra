@@ -562,6 +562,50 @@ public class StartupChecks
                                                                                   "org.apache.cassandra.io.compress.EncryptingSnappyCompressor",
                                                                                   "org.apache.cassandra.io.compress.EncryptingDeflateCompressor");
 
+    /**
+     * How {@link #checkSSTablesFormat} classifies a file of a data directory.
+     */
+    public enum SSTableFileFormat
+    {
+        NOT_AN_SSTABLE, READABLE, NEWER_THAN_MODE, REFUSED_BY_MODE, UNREADABLE
+    }
+
+    /**
+     * Whether {@code file} is an sstable component, and if so whether this node reads it in its storage_compatibility_mode.
+     */
+    public static SSTableFileFormat sstableFileFormat(File file)
+    {
+        if (!Descriptor.isValidFile(file))
+            return SSTableFileFormat.NOT_AN_SSTABLE;
+        try
+        {
+            Descriptor desc = Descriptor.fromFileWithComponent(file, false).left;
+            if (!desc.isCompatible())
+                return SSTableFileFormat.UNREADABLE;
+            return desc.version.isNewerThanStorageCompatibilityMode() ? SSTableFileFormat.NEWER_THAN_MODE : SSTableFileFormat.READABLE;
+        }
+        catch (Exception e)
+        {
+            return Descriptor.isRefusedByStorageCompatibilityMode(file) ? SSTableFileFormat.REFUSED_BY_MODE : SSTableFileFormat.UNREADABLE;
+        }
+    }
+
+    /**
+     * Whether {@code dir} is a table directory of the system keyspace for a table this release doesn't have, which
+     * {@link #checkSSTablesFormat} skips. In very old versions of Cassandra, we wouldn't necessarily delete sstables from
+     * dropped system tables which were removed in various major version upgrades (e.g system.Versions in 1.2).
+     */
+    public static boolean isUnknownSystemTableDirectory(Path dir)
+    {
+        String[] nameParts = FileUtils.getCanonicalPath(new File(dir)).split(java.io.File.separator);
+        if (nameParts.length < 2)
+            return false;
+        String tablePart = nameParts[nameParts.length - 1];
+        if (tablePart.contains("-"))
+            tablePart = tablePart.split("-")[0];
+        return nameParts[nameParts.length - 2].equals(SchemaConstants.SYSTEM_KEYSPACE_NAME) && !SystemKeyspace.ALL_TABLE_NAMES.contains(tablePart);
+    }
+
     public static final StartupCheck checkSSTablesFormat = new StartupCheck()
     {
         @Override
@@ -585,68 +629,59 @@ public class StartupChecks
                 public FileVisitResult visitFile(Path path, BasicFileAttributes attrs)
                 {
                     File file = new File(path);
-                    if (!Descriptor.isValidFile(file))
-                        return FileVisitResult.CONTINUE;
-
-                    try
+                    SSTableFileFormat format = sstableFileFormat(file);
+                    if (format == SSTableFileFormat.UNREADABLE)
                     {
-                        Pair<Descriptor, Component> parsed = Descriptor.fromFileWithComponent(file, false);
-                        Descriptor desc = parsed.left;
-                        if (!desc.isCompatible())
-                            invalid.add(file.toString());
-                        else if (desc.version.isNewerThanStorageCompatibilityMode())
-                            newerThanCompatibilityMode.add(desc);
-
-                        if (dseMode && parsed.right.equals(Components.COMPRESSION_INFO) && isEncryptedByDse(path))
-                            encryptedByDse.add(desc.baseFile().toString());
-
-                        if (!DatabaseDescriptor.isUUIDSSTableIdentifiersEnabled() && desc.id instanceof UUIDBasedSSTableId)
-                            withIllegalGenId.add(file.toString());
+                        invalid.add(file.toString());
                     }
-                    catch (Exception e)
+                    else if (format == SSTableFileFormat.REFUSED_BY_MODE)
                     {
-                        if (Descriptor.isRefusedByStorageCompatibilityMode(file))
-                            refusedByCompatibilityMode.add(file.toString());
-                        else
+                        refusedByCompatibilityMode.add(file.toString());
+                    }
+                    else if (format != SSTableFileFormat.NOT_AN_SSTABLE)
+                    {
+                        try
+                        {
+                            Pair<Descriptor, Component> parsed = Descriptor.fromFileWithComponent(file, false);
+                            Descriptor desc = parsed.left;
+                            if (format == SSTableFileFormat.NEWER_THAN_MODE)
+                                newerThanCompatibilityMode.add(desc);
+                            if (dseMode && parsed.right.equals(Components.COMPRESSION_INFO) && isEncryptedByDse(path))
+                                encryptedByDse.add(desc.baseFile().toString());
+                            if (!DatabaseDescriptor.isUUIDSSTableIdentifiersEnabled() && desc.id instanceof UUIDBasedSSTableId)
+                                withIllegalGenId.add(file.toString());
+                        }
+                        catch (Exception e)
+                        {
                             invalid.add(file.toString());
+                        }
                     }
                     return FileVisitResult.CONTINUE;
                 }
 
                 public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException
                 {
-                    String[] nameParts = FileUtils.getCanonicalPath(new File(dir)).split(java.io.File.separator);
-                    if (nameParts.length >= 2)
+                    if (isUnknownSystemTableDirectory(dir))
                     {
-                        String tablePart = nameParts[nameParts.length - 1];
-                        String ksPart = nameParts[nameParts.length - 2];
+                        String canonicalPath = FileUtils.getCanonicalPath(new File(dir));
+                        String tablePart = dir.getFileName().toString().split("-")[0];
 
-                        if (tablePart.contains("-"))
-                            tablePart = tablePart.split("-")[0];
-
-                        // In very old versions of Cassandra, we wouldn't necessarily delete sstables from dropped system tables
-                        // which were removed in various major version upgrades (e.g system.Versions in 1.2)
-                        if (ksPart.equals(SchemaConstants.SYSTEM_KEYSPACE_NAME) && !SystemKeyspace.ALL_TABLE_NAMES.contains(tablePart))
+                        // We can have snapshots of our system tables or snapshots created with a -t tag of "system" that would trigger
+                        // this potential warning, so we warn more softly in the case that it's probably a snapshot.
+                        if (canonicalPath.contains("snapshot"))
                         {
-                            String canonicalPath = FileUtils.getCanonicalPath(new File(dir));
-
-                            // We can have snapshots of our system tables or snapshots created with a -t tag of "system" that would trigger
-                            // this potential warning, so we warn more softly in the case that it's probably a snapshot.
-                            if (canonicalPath.contains("snapshot"))
-                            {
-                                logger.info("Found unknown system directory {}.{} at {} that contains the word snapshot. " +
-                                            "This may be left over from a previous version of Cassandra or may be normal. " +
-                                            " Consider removing after inspection if determined to be unnecessary.",
-                                            ksPart, tablePart, canonicalPath);
-                            }
-                            else
-                            {
-                                logger.warn("Found unknown system directory {}.{} at {} - this is likely left over from a previous " +
-                                            "version of Cassandra and should be removed after inspection.",
-                                            ksPart, tablePart, canonicalPath);
-                            }
-                            return FileVisitResult.SKIP_SUBTREE;
+                            logger.info("Found unknown system directory {}.{} at {} that contains the word snapshot. " +
+                                        "This may be left over from a previous version of Cassandra or may be normal. " +
+                                        " Consider removing after inspection if determined to be unnecessary.",
+                                        SchemaConstants.SYSTEM_KEYSPACE_NAME, tablePart, canonicalPath);
                         }
+                        else
+                        {
+                            logger.warn("Found unknown system directory {}.{} at {} - this is likely left over from a previous " +
+                                        "version of Cassandra and should be removed after inspection.",
+                                        SchemaConstants.SYSTEM_KEYSPACE_NAME, tablePart, canonicalPath);
+                        }
+                        return FileVisitResult.SKIP_SUBTREE;
                     }
 
                     String name = dir.getFileName().toString();
@@ -737,7 +772,7 @@ public class StartupChecks
      * Whether the compression info at {@code path} names one of the compressors of DSE's transparent data encryption,
      * whose Encryptor has the name of this release's but can't be read by it.
      */
-    private static boolean isEncryptedByDse(Path path)
+    public static boolean isEncryptedByDse(Path path)
     {
         try (DataInputStream in = new DataInputStream(Files.newInputStream(path)))
         {
