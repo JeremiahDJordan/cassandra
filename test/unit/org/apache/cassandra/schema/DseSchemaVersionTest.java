@@ -41,7 +41,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * The schema version computed over the {@code system_schema} a DSE node wrote equals the one that node gossiped, in
- * storage_compatibility_mode DSE_6_8 and DSE_6_9 only.
+ * the storage_compatibility_mode of its release only.
  */
 public class DseSchemaVersionTest
 {
@@ -75,6 +75,12 @@ public class DseSchemaVersionTest
         testSchemaVersion(DseNode.DSE_6_9_26, StorageCompatibilityMode.DSE_6_9);
     }
 
+    @Test
+    public void testDse51() throws IOException
+    {
+        testSchemaVersion(DseNode.DSE_5_1_51, StorageCompatibilityMode.DSE_5_1);
+    }
+
     private static void testSchemaVersion(DseNode node, StorageCompatibilityMode dseMode) throws IOException
     {
         loadSchemaTables(DseFixtures.nodeKeyspaceDirectory(node, SchemaConstants.SCHEMA_KEYSPACE_NAME));
@@ -82,7 +88,8 @@ public class DseSchemaVersionTest
         DatabaseDescriptor.setStorageCompatibilityMode(dseMode);
         assertThat(SchemaKeyspace.calculateSchemaDigest()).isEqualTo(node.schemaVersion);
 
-        for (StorageCompatibilityMode other : new StorageCompatibilityMode[]{ StorageCompatibilityMode.HCD_1, StorageCompatibilityMode.NONE })
+        for (StorageCompatibilityMode other : new StorageCompatibilityMode[]{ StorageCompatibilityMode.HCD_1, StorageCompatibilityMode.NONE,
+                                                                              dseMode == StorageCompatibilityMode.DSE_5_1 ? StorageCompatibilityMode.DSE_6_8 : StorageCompatibilityMode.DSE_5_1 })
         {
             DatabaseDescriptor.setStorageCompatibilityMode(other);
             assertThat(SchemaKeyspace.calculateSchemaDigest()).isNotEqualTo(node.schemaVersion);

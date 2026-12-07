@@ -46,6 +46,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_5;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_5_1;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
 
@@ -276,6 +277,16 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     public static boolean mayHaveAnyDseModeNodes()
     {
         return mode().isAnyDse() || (isOnDsePath() && instance.dseOrUnknownPeer);
+    }
+
+    /**
+     * Whether a node in DSE_5_1 may be in the ring: this node runs in it, or in UPGRADING after it beside a ring member
+     * that runs in a DSE mode or doesn't advertise its mode. While one may, this node computes its schema version over
+     * the schema tables and columns DSE 5.1 hashes.
+     */
+    public static boolean mayHaveDse51ModeNodes()
+    {
+        return dseMode() == DSE_5_1 && mayHaveAnyDseModeNodes();
     }
 
     /**

@@ -651,6 +651,74 @@ public final class SchemaKeyspace
                                                                                         ViewsDse,
                                                                                         Keyspaces);
 
+    // DSE 5.1's tables and views, whose columns differ from those above (Apache Cassandra 3.11's SchemaKeyspace)
+    private static final TableMetadata TablesDse51 =
+        parse(TABLES,
+              "table definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "table_name text,"
+              + "bloom_filter_fp_chance double,"
+              + "caching frozen<map<text, text>>,"
+              + "comment text,"
+              + "compaction frozen<map<text, text>>,"
+              + "compression frozen<map<text, text>>,"
+              + "crc_check_chance double,"
+              + "dclocal_read_repair_chance double,"
+              + "default_time_to_live int,"
+              + "extensions frozen<map<text, blob>>,"
+              + "flags frozen<set<text>>,"
+              + "gc_grace_seconds int,"
+              + "id uuid,"
+              + "max_index_interval int,"
+              + "memtable_flush_period_in_ms int,"
+              + "min_index_interval int,"
+              + "read_repair_chance double,"
+              + "speculative_retry text,"
+              + "cdc boolean,"
+              + "PRIMARY KEY ((keyspace_name), table_name))");
+
+    private static final TableMetadata ViewsDse51 =
+        parse(VIEWS,
+              "view definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "view_name text,"
+              + "base_table_id uuid,"
+              + "base_table_name text,"
+              + "where_clause text,"
+              + "bloom_filter_fp_chance double,"
+              + "caching frozen<map<text, text>>,"
+              + "comment text,"
+              + "compaction frozen<map<text, text>>,"
+              + "compression frozen<map<text, text>>,"
+              + "crc_check_chance double,"
+              + "dclocal_read_repair_chance double,"
+              + "default_time_to_live int,"
+              + "extensions frozen<map<text, blob>>,"
+              + "gc_grace_seconds int,"
+              + "id uuid,"
+              + "include_all_columns boolean,"
+              + "max_index_interval int,"
+              + "memtable_flush_period_in_ms int,"
+              + "min_index_interval int,"
+              + "read_repair_chance double,"
+              + "speculative_retry text,"
+              + "cdc boolean,"
+              + "PRIMARY KEY ((keyspace_name), view_name))");
+
+    // the tables DSE 5.1 hashes for the schema version, in its order, Apache Cassandra 3.11's: without dropped_columns,
+    // which it skips
+    private static final List<TableMetadata> DSE_51_DIGEST_TABLE_METADATA = ImmutableList.of(KeyspacesCassandra5,
+                                                                                           TablesDse51,
+                                                                                           ColumnsCassandra5,
+                                                                                           Triggers,
+                                                                                           ViewsDse51,
+                                                                                           Types,
+                                                                                           FunctionsCassandra4,
+                                                                                           AggregatesCassandra4,
+                                                                                           Indexes);
+
     /**
      * Returns the list of schema table metadata based on current storage compatibility mode.
      */
@@ -873,15 +941,15 @@ public final class SchemaKeyspace
      * will be converted into UUID which would act as content-based version of the schema.
      * While this node uses Apache's schema columns (see {@link ApacheUpgradePath#usesApacheSchemaColumns()}), only the
      * columns of Apache Cassandra 5.0's schema tables are read, so that the digest equals the one Apache Cassandra 5.0
-     * nodes compute. While it uses DSE's (see {@link ApacheUpgradePath#mayHaveDseModeNodes()}), the tables DSE 6.8 and
-     * 6.9 hash are read in DSE's order over DSE's columns, so that the digest equals the one DSE nodes compute.
+     * nodes compute. While it uses DSE's (see {@link ApacheUpgradePath#mayHaveAnyDseModeNodes()}), the tables the DSE
+     * release hashes are read in its order over its columns, so that the digest equals the one DSE nodes compute.
      */
     public static UUID calculateSchemaDigest()
     {
         Digest digest = Digest.forSchema();
-        if (ApacheUpgradePath.mayHaveDseModeNodes())
+        if (ApacheUpgradePath.mayHaveAnyDseModeNodes())
         {
-            for (TableMetadata dseTable : DSE_DIGEST_TABLE_METADATA)
+            for (TableMetadata dseTable : ApacheUpgradePath.mayHaveDse51ModeNodes() ? DSE_51_DIGEST_TABLE_METADATA : DSE_DIGEST_TABLE_METADATA)
                 digest(getReadCommandForTableSchema(dseTable), digest);
             return UUID.nameUUIDFromBytes(digest.digest());
         }
