@@ -79,6 +79,10 @@ public class BtiSSTableVersionTest extends TestBaseImpl
         {
             assertFlushedVersion(StorageCompatibilityMode.HCD_1, "da");
         }
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION, "aa"))
+        {
+            assertFlushedVersion(StorageCompatibilityMode.NONE, "aa");
+        }
     }
 
     /**
