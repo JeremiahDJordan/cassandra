@@ -33,6 +33,7 @@ import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -188,6 +189,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.repair.RepairCoordinator;
 import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.nodes.DseTruncationRecords;
+import org.apache.cassandra.nodes.IPeerInfo;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.repair.autorepair.AutoRepairUtils;
 import org.apache.cassandra.repair.messages.RepairOption;
@@ -222,6 +224,7 @@ import org.apache.cassandra.streaming.StreamState;
 import org.apache.cassandra.tracing.TraceKeyspace;
 import org.apache.cassandra.transport.ClientResourceLimits;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
@@ -229,6 +232,7 @@ import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MBeanWrapper;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.WrappedRunnable;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -1221,6 +1225,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                 DseModeChecks.refuseStartInDseMode("Replacing a node");
             else if (shouldBootstrap())
                 DseModeChecks.refuseStartInDseMode("Bootstrap");
+            seedDsePeerVersions();
             Map<ApplicationState, VersionedValue> appStates = new EnumMap<>(ApplicationState.class);
 
             if (SystemKeyspace.wasDecommissioned())
@@ -3030,6 +3035,29 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     private void updateIndexStatus(InetAddressAndPort endpoint, VersionedValue versionedValue)
     {
         IndexStatusManager.instance.receivePeerIndexStatus(endpoint, versionedValue);
+    }
+
+    /**
+     * In a DSE mode, takes the saved peers whose release is the mode's DSE release, as DSE gossips it (4.0.0.6866 for
+     * DSE 6.8.66), for nodes that speak the 3.0.14 dialect, so that this node doesn't first try its own handshake with
+     * them, which DSE logs as an error. A peer that runs this release since answers in the dialect too, until its
+     * gossiped version replaces this one.
+     */
+    @VisibleForTesting
+    static void seedDsePeerVersions()
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (!mode.isDse())
+            return;
+        String dseRelease = "4.0.0." + mode.dseRelease.replace(".", "");
+        for (Iterator<IPeerInfo> iter = Nodes.peers().get().iterator(); iter.hasNext(); )
+        {
+            IPeerInfo peer = iter.next();
+            CassandraVersion release = peer.getReleaseVersion();
+            InetAddressAndPort endpoint = peer.getPeerAddressAndPort();
+            if (release != null && release.toString().startsWith(dseRelease) && !MessagingService.instance().versions.knows(endpoint))
+                MessagingService.instance().versions.set(endpoint, MessagingService.VERSION_3014);
+        }
     }
 
     private void updateNetVersion(InetAddressAndPort endpoint, VersionedValue value)

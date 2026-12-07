@@ -49,19 +49,19 @@ public enum StorageCompatibilityMode
      *       {@link #UPGRADING} or {@link #NONE}, and warns that a downgrade isn't possible while they exist.</li>
      * </ul>
      */
-    HCD_1(4, BigFormat.STORAGE_COMPATIBILITY_4_VERSION, BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION, null),
+    HCD_1(4, BigFormat.STORAGE_COMPATIBILITY_4_VERSION, BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION, null, null),
 
     /**
      * Write the sstables, system tables, commit log segments and hints DSE 6.8 reads, so that a cluster upgraded in
      * place from DSE 6.8 can go back to it as NEWS.txt describes. Use it to upgrade from DSE 6.8, then move to
      * {@link #UPGRADING} and {@link #NONE}.
      */
-    DSE_6_8(4, BigFormat.STORAGE_COMPATIBILITY_DSE_VERSION, BtiFormat.STORAGE_COMPATIBILITY_DSE_VERSION, "aa"),
+    DSE_6_8(4, BigFormat.STORAGE_COMPATIBILITY_DSE_VERSION, BtiFormat.STORAGE_COMPATIBILITY_DSE_VERSION, "aa", "6.8"),
 
     /**
      * As {@link #DSE_6_8}, for a cluster upgraded in place from DSE 6.9.
      */
-    DSE_6_9(4, BigFormat.STORAGE_COMPATIBILITY_DSE_VERSION, BtiFormat.STORAGE_COMPATIBILITY_DSE_VERSION, "ca"),
+    DSE_6_9(4, BigFormat.STORAGE_COMPATIBILITY_DSE_VERSION, BtiFormat.STORAGE_COMPATIBILITY_DSE_VERSION, "ca", "6.9"),
 
     /**
      * Write only what Apache Cassandra 5.0 reads, and talk to the other nodes as Apache Cassandra 5.0 does, so that
@@ -96,17 +96,21 @@ public enum StorageCompatibilityMode
     /** The newest SAI version the DSE release of a DSE mode reads, which the mode writes. */
     public final String saiVersion;
 
+    /** The DSE release of a DSE mode: 6.8 and 6.9 for any of their patch releases. */
+    public final String dseRelease;
+
     StorageCompatibilityMode(int major)
     {
-        this(major, null, null, null);
+        this(major, null, null, null, null);
     }
 
-    StorageCompatibilityMode(int major, String newestBigVersion, String newestBtiVersion, String saiVersion)
+    StorageCompatibilityMode(int major, String newestBigVersion, String newestBtiVersion, String saiVersion, String dseRelease)
     {
         this.major = major;
         this.newestBigVersion = newestBigVersion;
         this.newestBtiVersion = newestBtiVersion;
         this.saiVersion = saiVersion;
+        this.dseRelease = dseRelease;
     }
 
     public static StorageCompatibilityMode current()

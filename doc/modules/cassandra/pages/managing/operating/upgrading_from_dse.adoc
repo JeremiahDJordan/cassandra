@@ -251,9 +251,9 @@ left in every `storage_compatibility_mode`, `UPGRADING` and `NONE` included, and
 hints are kept if DSE was killed or its drain failed, except those of DSE's own tables this release doesn't have, such
 as NodeSync's.
 
-At each start in a DSE mode, DSE nodes the node connects to before it learns their messaging version may log
-"Unexpected error while negotiating internode protocol handshake" with an IndexOutOfBoundsException; the node then
-connects at DSE's version.
+A node in a DSE mode connects to the nodes it has saved as nodes of the DSE release of the mode at DSE's messaging
+version. A DSE node it hasn't saved as one may log "Unexpected error while negotiating internode protocol handshake"
+with an IndexOutOfBoundsException when the node first connects; the node then connects at DSE's version.
 
 [#during-the-upgrade]
 == During the upgrade
