@@ -398,6 +398,13 @@ public abstract class Message
         @SuppressWarnings("unchecked")
         Codec<Message> codec = (Codec<Message>)this.type.codec;
         ByteBuf body = null;
+        // if the driver attempted to connect with a protocol version lower than the minimum supported
+        // version, respond with a protocol error message with the correct message header for that version
+        ProtocolVersion responseVersion = forcedProtocolVersion == null
+                                          ? version
+                                          : forcedProtocolVersion;
+        // in V3 and V4 the header goes into the body's buffer, in front of the body
+        boolean bodyHasHeaderRoom = false;
         try
         {
             int messageSize = codec.encodedSize(this, version);
@@ -428,7 +435,16 @@ public abstract class Message
                         throw new ProtocolException("Must not send frame with CUSTOM_PAYLOAD flag for native protocol version < 4");
                     messageSize += CBUtil.sizeOfBytesMap(customPayload);
                 }
-                body = CBUtil.allocator.buffer(messageSize);
+                bodyHasHeaderRoom = responseVersion.isGreaterOrEqualTo(ProtocolVersion.V3) && responseVersion.isSmallerThan(ProtocolVersion.V5);
+                if (bodyHasHeaderRoom)
+                {
+                    body = CBUtil.allocator.buffer(Envelope.Header.LENGTH + messageSize);
+                    body.writerIndex(Envelope.Header.LENGTH).readerIndex(Envelope.Header.LENGTH);
+                }
+                else
+                {
+                    body = CBUtil.allocator.buffer(messageSize);
+                }
                 if (tracingId != null)
                 {
                     CBUtil.writeUUID(tracingId, body);
@@ -463,16 +479,10 @@ public abstract class Message
 
             codec.encode(this, body, version);
 
-            // if the driver attempted to connect with a protocol version lower than the minimum supported
-            // version, respond with a protocol error message with the correct message header for that version
-            ProtocolVersion responseVersion = forcedProtocolVersion == null
-                                              ? version
-                                              : forcedProtocolVersion;
-
             if (responseVersion.isBeta())
                 flags.add(Envelope.Header.Flag.USE_BETA);
 
-            return Envelope.create(type, streamId, responseVersion, flags, body);
+            return Envelope.create(type, streamId, responseVersion, flags, body, bodyHasHeaderRoom);
         }
         catch (Throwable e)
         {
