@@ -5406,7 +5406,6 @@ public class DatabaseDescriptor
         return conf.dse_table_features_enabled;
     }
 
-    @VisibleForTesting
     public static void setDseTableFeaturesEnabled(boolean enabled)
     {
         conf.dse_table_features_enabled = enabled;
@@ -5647,7 +5646,6 @@ public class DatabaseDescriptor
                : StorageCompatibilityMode.NONE;
     }
 
-    @VisibleForTesting
     public static void setStorageCompatibilityMode(StorageCompatibilityMode mode)
     {
         storageCompatibilityMode = mode;
