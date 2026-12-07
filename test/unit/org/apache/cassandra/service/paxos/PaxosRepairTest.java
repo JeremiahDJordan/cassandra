@@ -134,6 +134,8 @@ public class PaxosRepairTest
     public void singleDcHasSufficientLiveNodesTest()
     {
         assertTrue(topology(DC0, 1).hasSufficientLiveNodes(NORMAL));
+        assertFalse(topology(DC0, 1).dead(1).hasSufficientLiveNodes(NORMAL));
+        assertFalse(topology(DC0, 1).dead(1).hasSufficientLiveNodes(NO_DC_CHECKS));
         assertTrue(topology(DC0, 1, 2).hasSufficientLiveNodes(NORMAL));
         assertTrue(topology(DC0, 1, 2).dead(1).hasSufficientLiveNodes(NORMAL));
         assertFalse(topology(DC0, 1, 2).dead(1, 2).hasSufficientLiveNodes(NORMAL));
@@ -146,6 +148,12 @@ public class PaxosRepairTest
     public void multiDcHasSufficientLiveNodesTest()
     {
         assertTrue(topology(DC0, 1, 2, 3).alive(DC1, 4, 5, 6).hasSufficientLiveNodes(NORMAL));
+        assertTrue(topology(DC0, 1, 2, 3).alive(DC1, 4).dead(4).hasSufficientLiveNodes(NORMAL));
+        assertTrue(topology(DC0, 1).alive(DC1, 2).dead(2).hasSufficientLiveNodes(NORMAL));
+        assertFalse(topology(DC0, 1, 2, 3).alive(DC1, 4).dead(4).hasSufficientLiveNodes(STRICT_QUORUM));
+        assertTrue(topology(DC0, 1, 2, 3).alive(DC1, 4).dead(4).hasSufficientLiveNodes(STRICT_QUORUM_AND_NO_DC_CHECKS));
+        assertFalse(topology(DC0, 1).alive(DC1, 2).dead(2).hasSufficientLiveNodes(STRICT_QUORUM));
+        assertFalse(topology(DC0, 1).alive(DC1, 2).dead(1, 2).hasSufficientLiveNodes(NORMAL));
         assertTrue(topology(DC0, 1, 2, 3).alive(DC1, 4, 5, 6).dead(1, 4).hasSufficientLiveNodes(NORMAL));
         assertFalse(topology(DC0, 1, 2, 3).alive(DC1, 4, 5, 6).dead(4, 5).hasSufficientLiveNodes(NORMAL));
         assertTrue(topology(DC0, 1, 2, 3).alive(DC1, 4, 5, 6).dead(4, 5).hasSufficientLiveNodes(NO_DC_CHECKS));
