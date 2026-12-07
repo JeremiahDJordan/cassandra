@@ -19,7 +19,9 @@
 package org.apache.cassandra.concurrent;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -32,6 +34,8 @@ import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.concurrent.DebuggableTask.RunnableDebuggableTask;
+import org.apache.cassandra.concurrent.DebuggableTask.RunningDebuggableTask;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.awaitility.Awaitility;
@@ -106,6 +110,44 @@ public class StageTimeMeasurementTest
         testExecutionAndQueueTimeAreCounted(r -> TESTED_STAGE.submit(() -> { r.run(); return null; }));
     }
 
+    @Test
+    public void debuggableTaskIsListedOnExecute()
+    {
+        testDebuggableTaskIsListed(TESTED_STAGE::execute, false, 1);
+    }
+
+    @Test
+    public void debuggableTaskIsListedOnMaybeExecuteImmediately()
+    {
+        testDebuggableTaskIsListed(r -> TESTED_STAGE.execute(() -> TESTED_STAGE.maybeExecuteImmediately(r)), true, 2);
+    }
+
+    private void testDebuggableTaskIsListed(Consumer<Runnable> runnableRunner, boolean immediate, int tasks)
+    {
+        // both work permits are free, so that a task can run immediately
+        Awaitility.await().until(() -> TESTED_STAGE.getActiveTaskCount() == 0);
+        CountDownLatch release = new CountDownLatch(1);
+        BlockingDebuggableTask task = new BlockingDebuggableTask(release);
+        runnableRunner.accept(task);
+        try
+        {
+            RunningDebuggableTask running = Awaitility.await().until(() -> SharedExecutorPool.SHARED.runningTasks()
+                                                                                                   .stream()
+                                                                                                   .filter(t -> t.description().equals(task.description()))
+                                                                                                   .findFirst(),
+                                                                     Optional::isPresent)
+                                                              .get();
+            assertEquals(immediate, running.threadId().endsWith("(immediate)"));
+            assertEquals(task.creationTimeNanos(), running.creationTimeNanos());
+            assertEquals(task.startTimeNanos(), running.startTimeNanos());
+        }
+        finally
+        {
+            release.countDown();
+            Awaitility.await().until(() -> callback.executionTimes.size() == tasks);
+        }
+    }
+
     public void testExecutionAndQueueTimeAreCounted(Consumer<Runnable> runnableRunner)
     {
         int NUM_TASKS = 10;
@@ -157,6 +199,40 @@ public class StageTimeMeasurementTest
         {
             assertEquals(TESTED_STAGE, stage);
             enqueuedTimes.add(enqueuedDurationNanos);
+        }
+    }
+
+    private static class BlockingDebuggableTask implements RunnableDebuggableTask
+    {
+        private final CountDownLatch release;
+
+        BlockingDebuggableTask(CountDownLatch release)
+        {
+            this.release = release;
+        }
+
+        @Override
+        public void run()
+        {
+            Uninterruptibles.awaitUninterruptibly(release);
+        }
+
+        @Override
+        public long creationTimeNanos()
+        {
+            return 1;
+        }
+
+        @Override
+        public long startTimeNanos()
+        {
+            return 2;
+        }
+
+        @Override
+        public String description()
+        {
+            return "blocking debuggable task";
         }
     }
 
