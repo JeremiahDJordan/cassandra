@@ -66,7 +66,8 @@ public class DataComponent
                                                       checksumType,
                                                   options,
                                                   compressionParams,
-                                                  metadataCollector);
+                                                  metadataCollector,
+                                                  descriptor.version.hasMaxCompressedLength());
         }
         else
         {

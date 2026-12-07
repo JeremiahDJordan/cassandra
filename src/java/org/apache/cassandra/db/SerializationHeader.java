@@ -351,6 +351,11 @@ public class SerializationHeader
         skipLocalDeletionTime(in);
     }
 
+    public SerializationHeader withKeyType(AbstractType<?> keyType)
+    {
+        return new SerializationHeader(isForSSTable, keyType, clusteringTypes, columns, stats, typeMap, udtColumnsAsWritten);
+    }
+
     public Component toComponent()
     {
         LinkedHashMap<ByteBuffer, AbstractType<?>> staticColumns = new LinkedHashMap<>();

@@ -5623,8 +5623,8 @@ public class DatabaseDescriptor
      * @return the storage compatibility mode that decides the sstable versions written by default and their expiration
      * limit. Clients run in {@link StorageCompatibilityMode#NONE}, as in Apache Cassandra, unless their configuration
      * sets {@link StorageCompatibilityMode#HCD_1} or no mode, which a node runs in by default: then they write for
-     * HCD_1. A client whose configuration sets {@link StorageCompatibilityMode#CASSANDRA_5},
-     * {@link StorageCompatibilityMode#DSE_6_8} or {@link StorageCompatibilityMode#DSE_6_9} writes for it.
+     * HCD_1. A client whose configuration sets {@link StorageCompatibilityMode#CASSANDRA_5} or a DSE mode writes for
+     * it.
      */
     public static StorageCompatibilityMode getStorageCompatibilityModeForWrites()
     {
