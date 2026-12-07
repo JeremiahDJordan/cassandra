@@ -3980,7 +3980,7 @@ public class StorageProxy implements StorageProxyMBean
                 MessagingService.instance().metrics.recordSelfDroppedMessage(Verb.MUTATION_REQ, timeTakenNanos, NANOSECONDS);
 
                 // Don't submit a hint if this replica is transient
-                if (localReplica.isTransient())
+                if (localReplica.isTransient() || !requestTime.shouldSendHints())
                     return;
 
                 HintRunnable runnable = new HintRunnable(ImmutableSet.of(localReplica.endpoint()))

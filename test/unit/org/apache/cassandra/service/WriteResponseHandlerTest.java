@@ -396,6 +396,26 @@ public class WriteResponseHandlerTest
     }
 
     @Test
+    public void testNoHintAfterTheNativeDeadline() throws Throwable
+    {
+        Mutation mutation = new RowUpdateBuilder(cfs.metadata(), FBUtilities.timestampMicros(), "key").clustering("c").add("val", "v").build();
+        Dispatcher.RequestTime requestTime = new Dispatcher.RequestTime(nanoTime() - DAYS.toNanos(1));
+        AbstractWriteResponseHandler<?> awr = createWriteResponseHandler(ConsistencyLevel.ONE, ConsistencyLevel.ONE, requestTime, () -> mutation);
+        assertThat(hintOnFailure(awr, 0, RequestFailure.UNKNOWN)).isNotNull();
+
+        DatabaseDescriptor.setEnforceNativeDeadlineForHints(true);
+        try
+        {
+            awr = createWriteResponseHandler(ConsistencyLevel.ONE, ConsistencyLevel.ONE, requestTime, () -> mutation);
+            assertThat(hintOnFailure(awr, 0, RequestFailure.UNKNOWN)).isNull();
+        }
+        finally
+        {
+            DatabaseDescriptor.setEnforceNativeDeadlineForHints(false);
+        }
+    }
+
+    @Test
     public void testIsCompleted() throws Throwable
     {
         Dispatcher.RequestTime requestTime = Dispatcher.RequestTime.forImmediateExecution();
