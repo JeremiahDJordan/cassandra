@@ -99,6 +99,7 @@ import org.apache.cassandra.distributed.shared.Metrics;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.ShutdownException;
 import org.apache.cassandra.distributed.shared.Versions;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.utils.AssertionUtils;
@@ -1191,12 +1192,16 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
         FBUtilities.closeQuietly(instanceInitializer);
 
         List<Future<?>> futures = new ArrayList<>();
-        futures = instances.stream()
-                           .filter(i -> !i.isShutdown())
-                           .map(IInstance::shutdown)
-                           .collect(Collectors.toList());
-        try
+        try (WithProperties properties = new WithProperties())
         {
+            // A closed cluster is not restarted, so its nodes skip declaring their Accord SHUTDOWN status, which would
+            // wait on CMS members that are stopping too. A test that needs the declaration sets the property itself.
+            if (!CassandraRelevantProperties.TEST_ACCORD_SKIP_SHUTDOWN_DECLARATION.isPresent())
+                properties.set(CassandraRelevantProperties.TEST_ACCORD_SKIP_SHUTDOWN_DECLARATION, true);
+            futures = instances.stream()
+                               .filter(i -> !i.isShutdown())
+                               .map(IInstance::shutdown)
+                               .collect(Collectors.toList());
             FBUtilities.waitOnFutures(futures, 1L, TimeUnit.MINUTES);
         }
         catch (Throwable t)
