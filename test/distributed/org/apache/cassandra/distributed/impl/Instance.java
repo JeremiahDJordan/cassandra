@@ -1148,9 +1148,11 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             try
             {
                 future.get();
-                List<Thread> alive = awaitInstanceThreadsExit(Thread.currentThread().getThreadGroup(), 10, TimeUnit.SECONDS);
-                Invariants.expect(alive.isEmpty() || CassandraRelevantProperties.DTEST_IGNORE_SHUTDOWN_THREADCOUNT.getBoolean(),
-                                  "Instance %d did not terminate %d of its threads: %s", config.num(), alive.size(), describe(alive));
+                if (!CassandraRelevantProperties.DTEST_IGNORE_SHUTDOWN_THREADCOUNT.getBoolean())
+                {
+                    List<Thread> alive = awaitInstanceThreadsExit(Thread.currentThread().getThreadGroup(), 10, TimeUnit.SECONDS);
+                    Invariants.expect(alive.isEmpty(), "Instance %d did not terminate %d of its threads: %s", config.num(), alive.size(), describe(alive));
+                }
                 return null;
             }
             finally
