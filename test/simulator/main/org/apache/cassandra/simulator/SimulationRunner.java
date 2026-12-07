@@ -81,6 +81,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.RING_DELAY
 import static org.apache.cassandra.config.CassandraRelevantProperties.SHUTDOWN_ANNOUNCE_DELAY_IN_MS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SIMULATOR_STARTED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SYSTEM_AUTH_DEFAULT_RF;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_ACCORD_SKIP_SHUTDOWN_DECLARATION;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_CASSANDRA_SUITENAME;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_CASSANDRA_TESTTAG;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_JVM_DTEST_DISABLE_SSL;
@@ -128,6 +129,8 @@ public class SimulationRunner
             property.setString("org.apache.cassandra.simulator.systems.SimulatedTime$Global");
 
         RING_DELAY.setInt(0);
+        // simulations stop their nodes only when done, often the CMS first, and nothing checks the SHUTDOWN declaration then
+        TEST_ACCORD_SKIP_SHUTDOWN_DECLARATION.setBoolean(true);
         PAXOS_REPAIR_RETRY_TIMEOUT_IN_MS.setLong(NANOSECONDS.toMillis(Long.MAX_VALUE));
         SHUTDOWN_ANNOUNCE_DELAY_IN_MS.setInt(0);
         DETERMINISM_UNSAFE_UUID_NODE.setBoolean(true);
