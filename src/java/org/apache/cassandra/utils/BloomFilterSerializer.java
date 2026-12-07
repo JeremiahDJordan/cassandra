@@ -31,10 +31,13 @@ public final class BloomFilterSerializer
     {
     }
 
-    public static void serialize(BloomFilter bf, DataOutputPlus out) throws IOException
+    public static void serialize(BloomFilter bf, DataOutputPlus out, boolean oldBfFormat) throws IOException
     {
         out.writeInt(bf.hashCount);
-        bf.bitset.serialize(out);
+        if (oldBfFormat)
+            bf.bitset.serializeOldBfFormat(out);
+        else
+            bf.bitset.serialize(out);
     }
 
     @SuppressWarnings("resource")
