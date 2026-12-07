@@ -168,6 +168,10 @@ public class Keyspace
 
     public static Keyspace open(String keyspaceName, SchemaProvider schema, boolean loadSSTables) throws UnknownKeyspaceException
     {
+        Keyspace keyspace = schema.getKeyspaceInstance(keyspaceName);
+        if (keyspace != null)
+            return keyspace;
+
         return schema.maybeAddKeyspaceInstance(keyspaceName, () -> {
             logger.debug("New instance created for keyspace {}", keyspaceName);
             return new Keyspace(keyspaceName, schema, loadSSTables);
