@@ -46,7 +46,11 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.UnavailableException;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.IndexStatusManager;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Tables;
@@ -55,10 +59,12 @@ import org.apache.cassandra.service.reads.NeverSpeculativeRetryPolicy;
 import org.apache.cassandra.utils.FBUtilities;
 import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
+import org.mockito.Mockito;
 
 import static org.apache.cassandra.db.ConsistencyLevel.ANY;
 import static org.apache.cassandra.db.ConsistencyLevel.LOCAL_ONE;
 import static org.apache.cassandra.db.ConsistencyLevel.LOCAL_QUORUM;
+import static org.apache.cassandra.db.ConsistencyLevel.ONE;
 import static org.apache.cassandra.db.ConsistencyLevel.QUORUM;
 import static org.apache.cassandra.locator.Replica.fullReplica;
 import static org.apache.cassandra.locator.ReplicaUtils.EP1;
@@ -360,9 +366,31 @@ public class ReplicaPlansTest
 
             // a read that can use the other datacenter puts a replica without timings first, so that it gets timed
             assertTrue(dc2.contains(ReplicaPlans.forRead(keyspace, token, null, QUORUM, NeverSpeculativeRetryPolicy.INSTANCE).contacts().get(0).endpoint()));
+
+            // the other datacenter's indexes are not queryable, so an indexed read compares only the local replicas
+            Index index = Mockito.mock(Index.class);
+            Mockito.when(index.getIndexMetadata()).thenReturn(IndexMetadata.fromSchemaMetadata("idx", IndexMetadata.Kind.CUSTOM, null));
+            Mockito.when(index.isQueryable(Mockito.any())).thenAnswer(invocation -> invocation.getArgument(0) != Index.Status.BUILD_FAILED);
+            Index.QueryPlan indexQueryPlan = Mockito.mock(Index.QueryPlan.class);
+            Mockito.when(indexQueryPlan.getIndexes()).thenReturn(ImmutableSet.of(index));
+            dc1.forEach(endpoint -> IndexStatusManager.instance.peerIndexStatus.put(endpoint, ImmutableMap.of("sorted.idx", Index.Status.BUILD_SUCCEEDED)));
+            dc2.forEach(endpoint -> IndexStatusManager.instance.peerIndexStatus.put(endpoint, ImmutableMap.of("sorted.idx", Index.Status.BUILD_FAILED)));
+            Assert.assertEquals(dc1, ReplicaPlans.forRead(keyspace, token, indexQueryPlan, ONE, NeverSpeculativeRetryPolicy.INSTANCE).readCandidates().endpointList());
+            Assert.assertEquals(dc1, ReplicaPlans.forRangeRead(keyspace, indexQueryPlan, ONE, range, 1).readCandidates().endpointList());
+
+            // live replicas whose indexes are not queryable fail a read they keep short of its consistency level
+            assertThatThrownBy(() -> ReplicaPlans.forRead(keyspace, token, indexQueryPlan, QUORUM, NeverSpeculativeRetryPolicy.INSTANCE)).isInstanceOf(ReadFailureException.class);
+
+            // replicas whose index is queryable but not built go last
+            IndexStatusManager.instance.peerIndexStatus.put(self, ImmutableMap.of("sorted.idx", Index.Status.UNKNOWN));
+            Assert.assertEquals(ImmutableList.of(dc1.get(1), dc1.get(2), self),
+                                ReplicaPlans.forRead(keyspace, token, indexQueryPlan, ONE, NeverSpeculativeRetryPolicy.INSTANCE).readCandidates().endpointList());
+            Assert.assertEquals(ImmutableList.of(dc1.get(1), dc1.get(2), self),
+                                ReplicaPlans.forRangeRead(keyspace, indexQueryPlan, ONE, range, 1).readCandidates().endpointList());
         }
         finally
         {
+            IndexStatusManager.instance.peerIndexStatus.clear();
             dsnitch.close();
             DatabaseDescriptor.setDynamicBadnessThreshold(savedBadnessThreshold);
             tokenMetadata.clearUnsafe();

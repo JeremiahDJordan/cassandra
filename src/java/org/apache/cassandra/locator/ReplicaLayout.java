@@ -32,6 +32,7 @@ import org.apache.cassandra.utils.FBUtilities;
 
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 
 /**
  * The relevant replicas for an operation over a given range or token.
@@ -329,13 +330,12 @@ public abstract class ReplicaLayout<E extends Endpoints<E>>
      * and not marked down by the failure detector, that the read can use. these are then sorted by the configured
      * snitch, so that it only compares replicas the read can use
      */
-    public static ReplicaLayout.ForTokenRead forTokenReadLiveSorted(AbstractReplicationStrategy replicationStrategy, Token token, Predicate<Replica> readable)
+    public static ReplicaLayout.ForTokenRead forTokenReadLiveSorted(AbstractReplicationStrategy replicationStrategy, Token token, UnaryOperator<EndpointsForToken> readable)
     {
         IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
         EndpointsForToken replicas = replicationStrategy.getNaturalReplicasForToken(token);
-        replicas = replicas.filter(readable)
-                           .filter(snitch.filterByAffinityForReads(replicationStrategy.keyspaceName))
-                           .filter(IFailureDetector.isReplicaAlive);
+        replicas = readable.apply(replicas.filter(snitch.filterByAffinityForReads(replicationStrategy.keyspaceName))
+                                          .filter(IFailureDetector.isReplicaAlive));
         replicas = snitch.sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
         return new ReplicaLayout.ForTokenRead(replicationStrategy, replicas);
     }
@@ -358,13 +358,12 @@ public abstract class ReplicaLayout<E extends Endpoints<E>>
      * and not marked down by the failure detector, that the read can use. these are then sorted by the configured
      * snitch, so that it only compares replicas the read can use
      */
-    static ReplicaLayout.ForRangeRead forRangeReadLiveSorted(AbstractReplicationStrategy replicationStrategy, AbstractBounds<PartitionPosition> range, Predicate<Replica> readable)
+    static ReplicaLayout.ForRangeRead forRangeReadLiveSorted(AbstractReplicationStrategy replicationStrategy, AbstractBounds<PartitionPosition> range, UnaryOperator<EndpointsForRange> readable)
     {
         IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
         EndpointsForRange replicas = replicationStrategy.getNaturalReplicas(range.right);
-        replicas = replicas.filter(readable)
-                           .filter(snitch.filterByAffinityForReads(replicationStrategy.keyspaceName))
-                           .filter(IFailureDetector.isReplicaAlive);
+        replicas = readable.apply(replicas.filter(snitch.filterByAffinityForReads(replicationStrategy.keyspaceName))
+                                          .filter(IFailureDetector.isReplicaAlive));
         replicas = snitch.sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
         return new ReplicaLayout.ForRangeRead(replicationStrategy, range, replicas);
     }

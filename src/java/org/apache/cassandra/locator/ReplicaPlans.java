@@ -675,18 +675,22 @@ public class ReplicaPlans
         return new ReplicaPlan.ForPaxosWrite(keyspace, consistencyForPaxos, liveAndDown.pending(), liveAndDown.all(), live.all(), contacts, requiredParticipants);
     }
 
-    // the replicas a read at this consistency level can use, filtered before the snitch sorts them
-    private static Predicate<Replica> readableReplicas(ConsistencyLevel consistencyLevel)
+    // the live replicas a read can use, filtered before the snitch sorts them
+    private static <E extends Endpoints<E>> E readableReplicas(Keyspace keyspace,
+                                                               @Nullable Index.QueryPlan indexQueryPlan,
+                                                               ConsistencyLevel consistencyLevel,
+                                                               E liveNaturalReplicas)
     {
-        return consistencyLevel.isDatacenterLocal() ? InOurDc.replicas() : replica -> true;
+        E replicas = consistencyLevel.isDatacenterLocal() ? liveNaturalReplicas.filter(InOurDc.replicas()) : liveNaturalReplicas;
+
+        return indexQueryPlan != null ? IndexStatusManager.instance.filterForQuery(replicas, keyspace, indexQueryPlan, consistencyLevel) : replicas;
     }
 
     private static <E extends Endpoints<E>> E candidatesForRead(Keyspace keyspace,
                                                                 @Nullable Index.QueryPlan indexQueryPlan,
-                                                                ConsistencyLevel consistencyLevel,
-                                                                E liveNaturalReplicas)
+                                                                E sortedReplicas)
     {
-        return indexQueryPlan != null ? IndexStatusManager.instance.filterForQuery(liveNaturalReplicas, keyspace, indexQueryPlan, consistencyLevel) : liveNaturalReplicas;
+        return indexQueryPlan != null ? IndexStatusManager.instance.prioritizeForQuery(sortedReplicas, keyspace, indexQueryPlan) : sortedReplicas;
     }
 
     private static <E extends Endpoints<E>> E contactForEachQuorumRead(NetworkTopologyStrategy replicationStrategy, E candidates)
@@ -753,7 +757,7 @@ public class ReplicaPlans
                                                    SpeculativeRetryPolicy retry)
     {
         AbstractReplicationStrategy replicationStrategy = keyspace.getReplicationStrategy();
-        EndpointsForToken candidates = candidatesForRead(keyspace, indexQueryPlan, consistencyLevel, ReplicaLayout.forTokenReadLiveSorted(replicationStrategy, token, readableReplicas(consistencyLevel)).natural());
+        EndpointsForToken candidates = candidatesForRead(keyspace, indexQueryPlan, ReplicaLayout.forTokenReadLiveSorted(replicationStrategy, token, replicas -> readableReplicas(keyspace, indexQueryPlan, consistencyLevel, replicas)).natural());
         EndpointsForToken contacts = contactForRead(replicationStrategy, consistencyLevel, retry.equals(AlwaysSpeculativeRetryPolicy.INSTANCE), candidates);
 
         assureSufficientLiveReplicasForRead(replicationStrategy, consistencyLevel, contacts);
@@ -774,7 +778,7 @@ public class ReplicaPlans
                                                         int vnodeCount)
     {
         AbstractReplicationStrategy replicationStrategy = keyspace.getReplicationStrategy();
-        EndpointsForRange candidates = candidatesForRead(keyspace, indexQueryPlan, consistencyLevel, ReplicaLayout.forRangeReadLiveSorted(replicationStrategy, range, readableReplicas(consistencyLevel)).natural());
+        EndpointsForRange candidates = candidatesForRead(keyspace, indexQueryPlan, ReplicaLayout.forRangeReadLiveSorted(replicationStrategy, range, replicas -> readableReplicas(keyspace, indexQueryPlan, consistencyLevel, replicas)).natural());
         EndpointsForRange contacts = contactForRead(replicationStrategy, consistencyLevel, false, candidates);
 
         assureSufficientLiveReplicasForRead(replicationStrategy, consistencyLevel, contacts);
