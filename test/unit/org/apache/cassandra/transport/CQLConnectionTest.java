@@ -1135,6 +1135,30 @@ public class CQLConnectionTest
         assertThat(errors).isEmpty();
     }
 
+    @Test
+    public void testRefusedLargeMessageCompletedByFirstFrameReleasesCapacityOnce() throws Throwable
+    {
+        // a whole request, refused by the rate limiter, in a frame not marked self-contained; once it is answered and
+        // the connection closes, the endpoint reserve holds only the first request's bytes
+        boolean rateLimitingEnabled = DatabaseDescriptor.getNativeTransportRateLimitingEnabled();
+        try
+        {
+            DatabaseDescriptor.setNativeTransportRateLimitingEnabled(true);
+            HoldingConsumer consumer = new HoldingConsumer();
+            List<ErrorMessage> errors = sendWhileHoldingRequest(consumer, true, observer -> observer.rejectRequests = true, Function.identity(), client -> {
+                client.sendFramePerEnvelopeInOneWrite(Collections.singletonList(randomEnvelope(2, Message.Type.OPTIONS, 500, 500)), false);
+                client.awaitResponses();
+                consumer.channel.eventLoop().execute(consumer.channel::close);
+            });
+            assertThat(errors).hasSize(1);
+            assertThat(errors.get(0).error).isInstanceOf(OverloadedException.class);
+        }
+        finally
+        {
+            DatabaseDescriptor.setNativeTransportRateLimitingEnabled(rateLimitingEnabled);
+        }
+    }
+
     // Sends the whole envelope in a single frame that is not marked self-contained, as a misbehaving client may
     private static void sendInUncontainedFrame(Client client, Envelope envelope)
     {
