@@ -56,6 +56,14 @@ public class DseCompactionStrategiesTest extends CQLTester
         assertReplacedAndRefused("MemoryOnlyStrategy", "{'class': 'MemoryOnlyStrategy'}", "{'class': '" + MemoryOnlyStrategy.class.getName() + "'}");
     }
 
+    @Test
+    public void testTieredCompactionStrategy() throws Throwable
+    {
+        String options = ", 'tiering_strategy': 'TimeWindowStorageStrategy', 'config': 'missing', 'max_tier_ages': '3600'}";
+        assertReplacedAndRefused("TieredCompactionStrategy", "{'class': 'TieredCompactionStrategy'" + options,
+                                 "{'class': '" + TieredCompactionStrategy.class.getName() + "'" + options);
+    }
+
     /**
      * @param shortCompaction the compaction of the strategy by its short name, which CREATE TABLE uses
      * @param fullCompaction the same by its full class name, which ALTER TABLE uses

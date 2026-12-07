@@ -242,9 +242,26 @@ public final class SchemaCompatibility
                                                                            "max_window_size_seconds",
                                                                            "expired_sstable_check_frequency_seconds");
 
+    // DSE 6.8.66 and 6.9.26 TieredCompactionStrategy takes only the options of its tiering strategy:
+    // TimeWindowStorageStrategy those of TimeWindowCompactionStrategyOptions and SizeTieredCompactionStrategyOptions,
+    // DateTieredStorageStrategy those of DateTieredCompactionStrategyOptions
+    private static final String DSE_TIERED_COMPACTION_STRATEGY = "org.apache.cassandra.db.compaction.TieredCompactionStrategy";
+    private static final Set<String> DSE_TIERED_OPTIONS = ImmutableSet.of("class", "config", "tiering_strategy", "max_tier_ages");
+    private static final Set<String> DSE_TIME_WINDOW_STORAGE_OPTIONS = ImmutableSet.<String>builder().addAll(DSE_TIERED_OPTIONS)
+                                                                                                    .add("timestamp_resolution",
+                                                                                                         "compaction_window_unit",
+                                                                                                         "compaction_window_size",
+                                                                                                         "expired_sstable_check_frequency_seconds",
+                                                                                                         "unsafe_aggressive_sstable_expiration",
+                                                                                                         "split_during_flush")
+                                                                                                    .addAll(SIZE_TIERED_OPTIONS)
+                                                                                                    .build();
+    private static final Set<String> DSE_DATE_TIERED_STORAGE_OPTIONS = Sets.union(DSE_TIERED_OPTIONS, DATE_TIERED_OPTIONS);
+
     // the options of DSE's strategies are Apache's, with split_during_flush of TimeWindowCompactionStrategy, and those
-    // of DSE's DateTieredCompactionStrategy and MemoryOnlyStrategy; DSE loads UnifiedCompactionStrategy only with
-    // -Ddse.ucs.enabled=true (DSE 6.8.66 and 6.9.26 CompactionParams#classFromName and the strategies' validateOptions)
+    // of DSE's DateTieredCompactionStrategy, MemoryOnlyStrategy and TieredCompactionStrategy; DSE loads
+    // UnifiedCompactionStrategy only with -Ddse.ucs.enabled=true (DSE 6.8.66 and 6.9.26 CompactionParams#classFromName
+    // and the strategies' validateOptions)
     private static final Map<String, Set<String>> DSE_COMPACTION_STRATEGY_OPTIONS =
         ImmutableMap.<String, Set<String>>builder()
                     .putAll(Maps.transformEntries(Maps.filterKeys(COMPACTION_STRATEGY_OPTIONS, strategy -> !strategy.equals(UNIFIED_COMPACTION_STRATEGY)),
@@ -258,6 +275,7 @@ public final class SchemaCompatibility
                                                        .build())
                     .put("org.apache.cassandra.db.compaction.MemoryOnlyStrategy",
                          ImmutableSet.of("mos_min_threshold", "mos_max_threshold", "mos_max_active_compactions"))
+                    .put(DSE_TIERED_COMPACTION_STRATEGY, DSE_TIME_WINDOW_STORAGE_OPTIONS)
                     .build();
 
     // io/compress (DSE 6.8.66 and 6.9.26), apart from DSE's encrypting compressors
@@ -515,9 +533,16 @@ public final class SchemaCompatibility
             return;
 
         Set<String> strategyOptions = strategies.get(strategy);
+        Set<String> commonOptions = COMPACTION_OPTIONS;
+        if (target.isDse() && strategy.equals(DSE_TIERED_COMPACTION_STRATEGY))
+        {
+            commonOptions = ImmutableSet.of();
+            if (options.getOrDefault("tiering_strategy", "").endsWith("DateTieredStorageStrategy"))
+                strategyOptions = DSE_DATE_TIERED_STORAGE_OPTIONS;
+        }
         for (String option : options.keySet())
         {
-            if (!COMPACTION_OPTIONS.contains(option) && !strategyOptions.contains(option))
+            if (!commonOptions.contains(option) && !strategyOptions.contains(option))
                 incompatibilities.add(String.format("%s: compaction option '%s' of %s", element, option, compaction.klass().getSimpleName()));
         }
 

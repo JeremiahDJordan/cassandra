@@ -17,28 +17,55 @@
 package org.apache.cassandra.db.compaction;
 
 import com.google.common.collect.ImmutableMap;
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * DSE's split_during_flush option of TimeWindowCompactionStrategy loads, and is ignored, in a table DSE created with it,
- * and is refused in CQL.
+ * DSE's split_during_flush option of TimeWindowCompactionStrategy, and of its tiers in TieredCompactionStrategy,
+ * loads, and is ignored, in a table DSE created with it, and is refused in CQL.
  */
 public class SplitDuringFlushTest extends CQLTester
 {
+    private StorageCompatibilityMode mode;
+
+    @Before
+    public void setMode()
+    {
+        mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        DatabaseDescriptor.setDseTableFeaturesEnabled(true);
+    }
+
+    @After
+    public void restoreMode()
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        DatabaseDescriptor.setDseTableFeaturesEnabled(false);
+    }
+
     @Test
     public void testStoredByDse() throws Throwable
     {
+        testStoredByDse(ImmutableMap.of("class", TimeWindowCompactionStrategy.class.getName(), "split_during_flush", "true",
+                                        "min_threshold", "4", "max_threshold", "32"));
+        testStoredByDse(ImmutableMap.of("class", TieredCompactionStrategy.class.getName(), "tiering_strategy", "TimeWindowStorageStrategy",
+                                        "config", "strategy1", "max_tier_ages", "3600", "split_during_flush", "true"));
+    }
+
+    private void testStoredByDse(ImmutableMap<String, String> stored) throws Throwable
+    {
         String table = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
-        ImmutableMap<String, String> stored = ImmutableMap.of("class", TimeWindowCompactionStrategy.class.getName(), "split_during_flush", "true",
-                                                              "min_threshold", "4", "max_threshold", "32");
         QueryProcessor.executeInternal("UPDATE system_schema.tables SET compaction = ? WHERE keyspace_name = ? AND table_name = ?", stored, KEYSPACE, table);
         Schema.instance.reloadSchemaAndAnnounceVersion();
         assertThat(getCurrentColumnFamilyStore().metadata().params.compaction.asMap()).isEqualTo(stored);
@@ -61,9 +88,13 @@ public class SplitDuringFlushTest extends CQLTester
         assertThat(CompactionParams.fromMap(ImmutableMap.of("class", "TimeWindowCompactionStrategy", "split_during_flush", "true")).klass())
         .isEqualTo(TimeWindowCompactionStrategy.class);
 
-        // a DSE TieredCompactionStrategy with the option, which CREATE replaces with the default compaction
-        createTable("CREATE TABLE %s (k int PRIMARY KEY) WITH compaction = {'class': 'TieredCompactionStrategy', " +
-                    "'tiering_strategy': 'TimeWindowStorageStrategy', 'config': 'strategy1', 'split_during_flush': 'true'}");
+        String tiered = "CREATE TABLE %s (k int PRIMARY KEY) WITH compaction = {'class': 'TieredCompactionStrategy', " +
+                        "'tiering_strategy': 'TimeWindowStorageStrategy', 'config': 'strategy1', 'max_tier_ages': '3600', 'split_during_flush': 'true'}";
+        assertThatThrownBy(() -> createTable(tiered)).hasStackTraceContaining("split_during_flush is a DSE option");
+
+        // unless the strategy is replaced with the default compaction
+        DatabaseDescriptor.setDseTableFeaturesEnabled(false);
+        createTable(tiered);
         assertThat(getCurrentColumnFamilyStore().metadata().params.compaction).isEqualTo(CompactionParams.defaultCompaction());
     }
 }

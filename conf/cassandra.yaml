@@ -395,6 +395,24 @@ partitioner: org.apache.cassandra.dht.Murmur3Partitioner
 # data_file_directories:
 #     - /var/lib/cassandra/data
 
+# The tier sets of DSE's TieredCompactionStrategy, as in DSE's dse.yaml: the paths of each tier, fastest first, and
+# local_options, which override the compaction options of the tables that use the tier set on this node. Every table
+# reads sstables in these paths, and only the tables on TieredCompactionStrategy write there. With the file system
+# ownership check on, each path needs its token file too.
+# tiered_storage_options:
+#     strategy1:
+#         tiers:
+#             - paths:
+#                 - /mnt1
+#             - paths:
+#                 - /mnt2
+
+# Whether DSE's table features load: SASI indexes DSE created as indexes that maintain nothing, and DSE's
+# TieredCompactionStrategy and MemoryOnlyStrategy in CREATE and ALTER TABLE, which otherwise get the default compaction.
+# A cluster upgraded from DSE with such tables or indexes sets it before the first node starts in a DSE mode and keeps
+# it after the upgrade.
+# dse_table_features_enabled: false
+
 # Metadata directory that holds information about the cluster, local node and its peers.
 # Currently, only a single subdirectory called 'nodes' will be used.
 # If not set, the default directory is $CASSANDRA_HOME/data/metadata.

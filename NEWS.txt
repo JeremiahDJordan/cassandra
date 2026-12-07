@@ -177,6 +177,10 @@ need (-Ddse.disable_endpoint_group_range_reads=true with SAI indexes), the cassa
 upgrade, which schema changes the cluster takes while DSE nodes remain, what it can't do until every node runs in NONE
 with one schema version, such as repair, how materialized views behave through the upgrade and after it, and going back.
 
+DSE's SASI indexes load, as indexes that maintain nothing, and CREATE and ALTER TABLE take DSE's TieredCompactionStrategy
+and MemoryOnlyStrategy, only with the new cassandra.yaml setting dse_table_features_enabled, which a cluster from DSE
+with such tables or indexes sets and keeps after the upgrade.
+
 UPGRADING FROM HCD 1.2 (HCD-632)
 ================================
 

@@ -68,6 +68,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.datastax.bdp.cassandra.db.tiered.TieredStorageConfigurations;
 import com.googlecode.concurrenttrees.common.Iterables;
 import org.apache.cassandra.audit.AuditLogOptions;
 import org.apache.cassandra.auth.AllowAllInternodeAuthenticator;
@@ -2117,6 +2118,8 @@ public class DatabaseDescriptor
             if (conf.cdc_raw_directory != null) {
                 cdcRawDirectory = StorageProvider.instance.createDirectory(conf.cdc_raw_directory, StorageProvider.DirectoryType.CDC);
             }
+
+            setExtraDataFileLocations(TieredStorageConfigurations.init(conf.tiered_storage_options));
 
             boolean created = maybeCreateHeapDumpPath();
             if (!created && conf.dump_heap_on_uncaught_exception)

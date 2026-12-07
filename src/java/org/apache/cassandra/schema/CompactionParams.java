@@ -37,6 +37,7 @@ import org.apache.cassandra.db.compaction.CompactionStrategy;
 import org.apache.cassandra.db.compaction.CompactionStrategyOptions;
 import org.apache.cassandra.db.compaction.LeveledCompactionStrategy;
 import org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy;
+import org.apache.cassandra.db.compaction.TieredCompactionStrategy;
 import org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy;
 import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy;
 import org.apache.cassandra.exceptions.ConfigurationException;
@@ -258,6 +259,17 @@ public final class CompactionParams
         String className = fullClassName(name);
         if (DSE_TABLE_STRATEGIES.contains(className) && (current == null || !current.klass().getName().equals(className)))
             throw new ConfigurationException(format("%s is only for the tables DSE 6.8 and 6.9 created with it", name));
+    }
+
+    /**
+     * Throws if the compaction a schema change or the JMX setter gives a table can't be set on this node: a tier set of
+     * TieredCompactionStrategy it doesn't have, which a node loading the schema doesn't check.
+     */
+    public static void validateOptionsForChange(Map<String, String> options)
+    {
+        String name = options.get(Option.CLASS.toString());
+        if (name != null && fullClassName(name).equals(TieredCompactionStrategy.class.getName()))
+            TieredCompactionStrategy.validateOptionsForChange(options);
     }
 
     public Map<String, String> asMap()

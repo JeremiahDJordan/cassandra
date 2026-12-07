@@ -62,10 +62,6 @@ public final class TableAttributes extends PropertyDefinitions
         "dse_edge_label_property"
     );
 
-    private static final Set<String> UNSUPPORTED_DSE_COMPACTION_STRATEGIES = ImmutableSet.of(
-        "org.apache.cassandra.db.compaction.TieredCompactionStrategy",
-        "TieredCompactionStrategy"
-    );
     private static final Set<String> DSE_COMPACTION_STRATEGIES = ImmutableSet.of(
         "org.apache.cassandra.db.compaction.TieredCompactionStrategy",
         "TieredCompactionStrategy",
@@ -147,6 +143,7 @@ public final class TableAttributes extends PropertyDefinitions
             throw new ConfigurationException(String.format("%s is a DSE option, which this release ignores in the tables DSE created with it",
                                                            TimeWindowCompactionStrategyOptions.SPLIT_DURING_FLUSH_KEY));
         CompactionParams.checkNoNewDseStrategy(compaction.get(CompactionParams.Option.CLASS.toString()), current);
+        CompactionParams.validateOptionsForChange(compaction);
     }
 
     public TableId getId() throws ConfigurationException
@@ -182,7 +179,7 @@ public final class TableAttributes extends PropertyDefinitions
         {
             Map<String, String> compactionOptions = getMap(Option.COMPACTION);
             String strategy = compactionOptions.get(CompactionParams.Option.CLASS.toString());
-            return (DatabaseDescriptor.isDseTableFeaturesEnabled() ? UNSUPPORTED_DSE_COMPACTION_STRATEGIES : DSE_COMPACTION_STRATEGIES).contains(strategy);
+            return !DatabaseDescriptor.isDseTableFeaturesEnabled() && DSE_COMPACTION_STRATEGIES.contains(strategy);
         }
         else
         {
