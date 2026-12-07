@@ -18,6 +18,7 @@ package org.apache.cassandra.distributed.test;
 
 import java.net.InetSocketAddress;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.Test;
 
@@ -119,6 +120,30 @@ public class ApacheUpgradePathBridgeTest extends TestBaseImpl
 
             gossipModes(cluster.get(1), cluster.get(2), "mode=UPGRADING;compat=CASSANDRA_5", 1_000_001);
             cluster.get(2).nodetoolResult("repair", "-full", KEYSPACE).asserts().success();
+        }
+    }
+
+    @Test
+    public void testRepairRefusedBeforeAnyPrepare() throws Throwable
+    {
+        try (Cluster cluster = start("CASSANDRA_5", "UPGRADING", "UPGRADING"))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int PRIMARY KEY, v int)"));
+            AtomicInteger prepares = new AtomicInteger();
+            cluster.filters().verbs(Verb.PREPARE_MSG.id).from(1).messagesMatching((from, to, message) -> {
+                prepares.incrementAndGet();
+                return false;
+            }).drop();
+
+            // refusing each participant in turn puts the refused one second in one of the two repairs, whatever the iteration order
+            for (int refused = 2; refused <= 3; refused++)
+            {
+                gossipModes(cluster.get(1), cluster.get(refused), "mode=NONE;compat=none", 1_000_000);
+                cluster.get(1).nodetoolResult("repair", "-full", KEYSPACE).asserts().failure()
+                       .notificationContains("isn't identified as a node on the Apache upgrade path");
+                gossipModes(cluster.get(1), cluster.get(refused), "mode=UPGRADING;compat=CASSANDRA_5", 1_000_001);
+            }
+            assertThat(prepares.get()).isZero();
         }
     }
 

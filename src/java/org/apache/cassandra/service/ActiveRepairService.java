@@ -684,6 +684,16 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
         if (!verifyCompactionsPendingThreshold(parentRepairSession, options.getPreviewKind()))
             failRepair(parentRepairSession, "Rejecting incoming repair, pending compactions above threshold"); // failRepair throws exception
 
+        if (!CassandraRelevantProperties.ALLOW_MIXED_REPAIR.getBoolean())
+        {
+            for (InetAddressAndPort neighbour : endpoints)
+            {
+                String refusal = ApacheUpgradePath.repairRefusal(neighbour);
+                if (refusal != null)
+                    failRepair(parentRepairSession, "Rejecting repair: " + refusal); // failRepair throws exception
+            }
+        }
+
         long repairedAt = getRepairedAt(options, isForcedRepair);
         registerParentRepairSession(parentRepairSession, coordinator, columnFamilyStores, options.getRanges(), options.isIncremental(), repairedAt, options.isGlobal(), options.getPreviewKind());
         AtomicInteger pending = new AtomicInteger(endpoints.size());
@@ -698,10 +708,6 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
         register(new ParticipateState(ctx.clock(), ctx.broadcastAddressAndPort(), message));
         for (InetAddressAndPort neighbour : endpoints)
         {
-            String refusal = CassandraRelevantProperties.ALLOW_MIXED_REPAIR.getBoolean() ? null : ApacheUpgradePath.repairRefusal(neighbour);
-            if (refusal != null)
-                failRepair(parentRepairSession, "Rejecting repair: " + refusal); // failRepair throws exception
-
             if (ctx.failureDetector().isAlive(neighbour))
             {
                 sendPrepareWithRetries(parentRepairSession, pending, failedNodes, promise, neighbour, message);
