@@ -22,28 +22,41 @@ package org.apache.cassandra.service;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+
+import javax.annotation.Nullable;
 
 import com.google.common.base.Predicates;
 
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.Util;
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.IMutation;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.RequestFailure;
+import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.hints.Hint;
+import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.locator.BaseProximity;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.NodeProximity;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaCollection;
+import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.locator.ReplicaUtils;
 import org.apache.cassandra.net.Message;
@@ -52,12 +65,21 @@ import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static java.util.concurrent.TimeUnit.DAYS;
 import static org.apache.cassandra.net.NoPayload.noPayload;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.Mockito.atMost;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 public class WriteResponseHandlerTest
 {
@@ -296,6 +318,45 @@ public class WriteResponseHandlerTest
         assertEquals(startingCountForIdealCLWriteLatency, ks.metric.idealCLWriteLatency.totalLatency.getCount());
     }
 
+    @Test
+    public void testNoHintAfterTheNativeDeadline()
+    {
+        Mutation mutation = new RowUpdateBuilder(cfs.metadata(), FBUtilities.timestampMicros(), "key").clustering("c").add("val", "v").build();
+        Dispatcher.RequestTime requestTime = new Dispatcher.RequestTime(nanoTime() - DAYS.toNanos(1));
+        RequestFailure retryOnDifferentSystem = RequestFailure.forReason(RequestFailureReason.RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM);
+        assertNotNull(hintOnFailure(createWriteResponseHandler(ConsistencyLevel.ONE, ConsistencyLevel.ONE, requestTime, () -> mutation), 0, RequestFailure.UNKNOWN));
+        assertNotNull(hintOnFailure(createWriteResponseHandler(ConsistencyLevel.ONE, ConsistencyLevel.ONE, requestTime, () -> mutation), 0, retryOnDifferentSystem));
+
+        DatabaseDescriptor.setEnforceNativeDeadlineForHints(true);
+        try
+        {
+            assertNull(hintOnFailure(createWriteResponseHandler(ConsistencyLevel.ONE, ConsistencyLevel.ONE, requestTime, () -> mutation), 0, RequestFailure.UNKNOWN));
+            assertNull(hintOnFailure(createWriteResponseHandler(ConsistencyLevel.ONE, ConsistencyLevel.ONE, requestTime, () -> mutation), 0, retryOnDifferentSystem));
+        }
+        finally
+        {
+            DatabaseDescriptor.setEnforceNativeDeadlineForHints(false);
+        }
+    }
+
+    @Test
+    public void testNoLocalWriteRequeuedAfterTheNativeDeadline()
+    {
+        Dispatcher.RequestTime requestTime = new Dispatcher.RequestTime(nanoTime() - DAYS.toNanos(1));
+        writeLocally("requeued", requestTime);
+        Util.getOnlyRow(Util.cmd(cfs, "requeued").build());
+
+        DatabaseDescriptor.setEnforceNativeDeadlineForHints(true);
+        try
+        {
+            writeLocally("dropped", requestTime);
+            Util.assertEmpty(Util.cmd(cfs, "dropped").build());
+        }
+        finally
+        {
+            DatabaseDescriptor.setEnforceNativeDeadlineForHints(false);
+        }
+    }
 
     private static AbstractWriteResponseHandler createWriteResponseHandler(ConsistencyLevel cl, ConsistencyLevel ideal)
     {
@@ -304,8 +365,56 @@ public class WriteResponseHandlerTest
 
     private static AbstractWriteResponseHandler createWriteResponseHandler(ConsistencyLevel cl, ConsistencyLevel ideal, Dispatcher.RequestTime requestTime)
     {
+        return createWriteResponseHandler(cl, ideal, requestTime, null);
+    }
+
+    private static AbstractWriteResponseHandler createWriteResponseHandler(ConsistencyLevel cl, ConsistencyLevel ideal, Dispatcher.RequestTime requestTime, @Nullable Supplier<Mutation> hintOnFailure)
+    {
         return ks.getReplicationStrategy().getWriteResponseHandler(ReplicaPlans.forWrite(ks, cl, (cm) -> targets, (cm) -> pending, Epoch.FIRST, Predicates.alwaysTrue(), ReplicaPlans.writeAll),
-                                                                   null, WriteType.SIMPLE, null, requestTime, ideal);
+                                                                   null, WriteType.SIMPLE, hintOnFailure, requestTime, ideal);
+    }
+
+    /**
+     * The hint written by the handler on the failure of the given replica, or null if none is written, the hint
+     * service's writes stubbed.
+     */
+    private static Hint hintOnFailure(AbstractWriteResponseHandler<?> handler, int target, RequestFailure failure)
+    {
+        HintsService hintsService = HintsService.instance;
+        HintsService.instance = spy(hintsService);
+        try
+        {
+            doNothing().when(HintsService.instance).write(anyCollection(), any(Hint.class));
+            handler.onFailure(targets.get(target).endpoint(), failure);
+            awaitMutationStage();
+            ArgumentCaptor<Hint> hint = ArgumentCaptor.forClass(Hint.class);
+            verify(HintsService.instance, atMost(1)).write(anyCollection(), hint.capture());
+            return hint.getAllValues().isEmpty() ? null : hint.getValue();
+        }
+        finally
+        {
+            HintsService.instance = hintsService;
+        }
+    }
+
+    /**
+     * Writes a row to the given partition through StorageProxy with the local replica as the only replica, and waits for
+     * the mutation stage.
+     */
+    private static void writeLocally(String key, Dispatcher.RequestTime requestTime)
+    {
+        Mutation mutation = new RowUpdateBuilder(cfs.metadata(), FBUtilities.timestampMicros(), key).clustering("c").add("val", "v").build();
+        EndpointsForToken self = EndpointsForToken.of(mutation.key().getToken(), ReplicaUtils.full(FBUtilities.getBroadcastAddressAndPort()));
+        ReplicaPlan.ForWrite plan = ReplicaPlans.forWrite(ks, ConsistencyLevel.ONE, (cm) -> self, (cm) -> EndpointsForToken.empty(self.token()), Epoch.FIRST, Predicates.alwaysTrue(), ReplicaPlans.writeAll);
+        AbstractWriteResponseHandler<IMutation> handler = ks.getReplicationStrategy().getWriteResponseHandler(plan, null, WriteType.SIMPLE, null, requestTime);
+        StorageProxy.sendToHintedReplicas(mutation, plan, handler, DatabaseDescriptor.getLocalDataCenter(), Stage.MUTATION, requestTime);
+        awaitMutationStage();
+    }
+
+    /** Waits for the mutation stage, which writes the hints and runs the requeued local writes, to run its tasks. */
+    private static void awaitMutationStage()
+    {
+        Util.spinUntilTrue(() -> Stage.MUTATION.executor().getPendingTaskCount() == 0 && Stage.MUTATION.executor().getActiveTaskCount() == 0);
     }
 
     private static Message createDummyMessage(int target)

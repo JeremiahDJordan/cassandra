@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Check the native transport deadline before hinting a failed write or a dropped local write (CASSANDRA-XXXXX)
  * Fix SASI queries missing rows that a concurrent flush moves out of the memtable (CASSANDRA-21809)
  * Fix SASI queries with restrictions SASI doesn't evaluate (CASSANDRA-XXXXX)
  * Require ALLOW FILTERING for a restriction that needs filtering when it is merged with an indexed restriction on the same column (CASSANDRA-XXXXX)
