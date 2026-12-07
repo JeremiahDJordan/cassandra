@@ -1177,7 +1177,18 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 // can only shutdown message once, so if the test shutsdown an instance, then ignore the failure
                                 // NOTE: the executors must be shut down even if NETWORK is not enabled, as SocketFactory
                                 // and its event loop group are always created, and streaming uses the executor even with mocked networking
-                                (IgnoreThrowingRunnable) () -> MessagingService.instance().shutdown(1L, MINUTES, shutdownMessagingGracefully, true)
+                                (IgnoreThrowingRunnable) () -> {
+                                    boolean awaitSocketFactory = !CassandraRelevantProperties.DTEST_SKIP_SOCKET_FACTORY_TERMINATION_WAIT.getBoolean();
+                                    try
+                                    {
+                                        MessagingService.instance().shutdown(1L, MINUTES, shutdownMessagingGracefully, awaitSocketFactory);
+                                    }
+                                    finally
+                                    {
+                                        if (!awaitSocketFactory)
+                                            MessagingService.instance().socketFactory.shutdownNow();
+                                    }
+                                }
             );
             error = parallelRun(error, executor,
                                 // as with the socket factory above, GlobalEventExecutor is created (and its non-daemon
