@@ -114,6 +114,7 @@ import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.journal.Descriptor;
 import org.apache.cassandra.journal.Params;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.metrics.AccordCoordinatorMetrics;
 import org.apache.cassandra.metrics.AccordExecutorMetrics;
 import org.apache.cassandra.metrics.AccordReplicaMetrics;
 import org.apache.cassandra.metrics.AccordSystemMetrics;
@@ -414,11 +415,13 @@ public class AccordService implements IAccordService, Shutdownable
             nodeId = new Node.Id(tcmId.id());
             AccordService as = new AccordService(tcmIdToAccord(tcmId));
             unsafeInstance = replyInstance = as;
-            as.localStartup();
-
+            // before local startup, which can already run Accord work that uses them
+            AccordCoordinatorMetrics.touch();
             AccordReplicaMetrics.touch();
             AccordSystemMetrics.touch();
             AccordExecutorMetrics.touch();
+            as.localStartup();
+
             AccordViolationHandler.setup();
         }
     }
