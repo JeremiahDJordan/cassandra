@@ -40,6 +40,8 @@ import com.google.common.util.concurrent.FutureCallback;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import accord.utils.async.AsyncChain;
+
 import org.apache.cassandra.auth.PasswordSaltSupplier;
 import org.apache.cassandra.concurrent.ExecutorFactory;
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -137,7 +139,9 @@ public class ClusterSimulation<S extends Simulation> implements AutoCloseable
                                             io.netty.util.concurrent.GenericFutureListener.class,
                                             io.netty.channel.FileRegion.class,
                                             io.netty.util.ReferenceCounted.class,
-                                            io.netty.util.concurrent.FastThreadLocal.class
+                                            io.netty.util.concurrent.FastThreadLocal.class,
+                                            // AsyncChain is shared (via Future), and its default methods pass the instance's chains as a Head
+                                            AsyncChain.Head.class
                                         };
 
     public static final Class<?>[] ISOLATE = new Class<?>[0];

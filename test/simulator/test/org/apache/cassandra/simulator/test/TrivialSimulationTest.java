@@ -25,6 +25,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.Assert;
 import org.junit.Test;
 
+import accord.utils.async.AsyncChains;
+import accord.utils.async.AsyncResults;
+
 import org.apache.cassandra.concurrent.ExecutorFactory;
 import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
@@ -60,6 +63,16 @@ public class TrivialSimulationTest extends SimulationTestBase
                              .nodes(3, 3)
                              .dcs(1, 1),
                  DEFAULT_ITERATIONS);
+    }
+
+    @Test
+    public void asyncChainDefaultMethodTest()
+    {
+        simulate(arr(() -> AsyncChains.success(1).flatMapResult(AsyncResults::success).begin((success, failure) -> {
+                     if (failure != null)
+                         throw new AssertionError(failure);
+                 })),
+                 () -> {}, DEFAULT_ITERATIONS);
     }
 
     @Test
