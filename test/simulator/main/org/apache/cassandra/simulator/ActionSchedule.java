@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 import java.util.stream.Stream;
@@ -82,7 +83,8 @@ public class ActionSchedule implements CloseableIterator<Object>, LongConsumer
     {
         /**
          * Definition: Runs the simulation for a specific duration (specified by {@link Work#runForNanos})
-         * Behavior: After the time limit is reached, cancels both daemon tasks and stream actions
+         * Behavior: After the time limit is reached, cancels stream actions, and daemon tasks once no strictly ordered
+         * work is in flight or an hour has passed without a finite stream item starting
          */
         TIME_LIMITED,
         /**
@@ -92,7 +94,8 @@ public class ActionSchedule implements CloseableIterator<Object>, LongConsumer
         STREAM_LIMITED,
         /**
          * Definition: Combines both time and stream limitations
-         * Behavior: Cancels daemon tasks if either all finite streams complete OR the time limit is reached
+         * Behavior: Cancels daemon tasks if either all finite streams complete OR the time limit is reached (then as
+         * in TIME_LIMITED)
          */
         TIME_AND_STREAM_LIMITED,
         /**
@@ -178,8 +181,12 @@ public class ActionSchedule implements CloseableIterator<Object>, LongConsumer
 
     private Mode mode;
 
-    // if running in TIME_LIMITED mode, stop ALL streams (finite or infinite) and daemon tasks once we pass this point
+    // if running in TIME_LIMITED mode, stop ALL streams (finite or infinite) once we pass this point, and daemon tasks
+    // once no strictly ordered work is in flight or KEEP_DAEMONS_NANOS have passed since this point or the last finite
+    // stream item started
     private long runUntilNanos;
+    private long lastFiniteStreamItemAtNanos;
+    private static final long KEEP_DAEMONS_NANOS = TimeUnit.HOURS.toNanos(1);
 
     // if running in STREAM_LIMITED mode, stop infinite streams once we have no more finite streams to process
     private int activeFiniteStreamCount;
@@ -239,14 +246,14 @@ public class ActionSchedule implements CloseableIterator<Object>, LongConsumer
         {
             default: throw new AssertionError();
             case TIME_AND_STREAM_LIMITED:
-                if ((activeFiniteStreamCount == 0 || time.nanoTime() >= runUntilNanos) && action.is(DAEMON))
+                if (action.is(DAEMON) && (activeFiniteStreamCount == 0 || (time.nanoTime() >= runUntilNanos && (action.is(STREAM) || !keepDaemons()))))
                 {
                     action.cancel();
                     return;
                 }
                 break;
             case TIME_LIMITED:
-                if (time.nanoTime() >= runUntilNanos && (action.is(DAEMON) || action.is(STREAM)))
+                if (time.nanoTime() >= runUntilNanos && (action.is(STREAM) || (action.is(DAEMON) && !keepDaemons())))
                 {
                     action.cancel();
                     return;
@@ -274,6 +281,29 @@ public class ActionSchedule implements CloseableIterator<Object>, LongConsumer
         }
         action.advanceTo(READY_TO_SCHEDULE);
         advance(action);
+    }
+
+    /**
+     * Whether a strictly ordered action that isn't a daemon, such as a cluster action, has yet to finish, so the daemons
+     * of the nodes keep running past the time limit, as it may depend on them
+     */
+    private boolean keepDaemons()
+    {
+        if (time.nanoTime() - Math.max(runUntilNanos, lastFiniteStreamItemAtNanos) >= KEEP_DAEMONS_NANOS)
+            return false;
+
+        for (Sequence sequence : sequences.values())
+        {
+            if (!sequence.on.isStrict())
+                continue;
+
+            for (Ordered ordered : sequence.maybeRunning)
+            {
+                if (!ordered.action.is(DAEMON))
+                    return true;
+            }
+        }
+        return false;
     }
 
     void advance(Action action)
@@ -437,7 +467,10 @@ public class ActionSchedule implements CloseableIterator<Object>, LongConsumer
         ActionList consequences = perform.perform();
         add(consequences);
         if (perform.is(STREAM) && !perform.is(DAEMON))
+        {
             --activeFiniteStreamCount;
+            lastFiniteStreamItemAtNanos = time.nanoTime();
+        }
 
         long end = time.nanoTime();
         return new ReconcileItem(now, end, perform, consequences);
@@ -541,6 +574,7 @@ public class ActionSchedule implements CloseableIterator<Object>, LongConsumer
     {
         if (runUntilNanos > 0)
             runUntilNanos += discontinuity;
+        lastFiniteStreamItemAtNanos += discontinuity;
     }
 
 }

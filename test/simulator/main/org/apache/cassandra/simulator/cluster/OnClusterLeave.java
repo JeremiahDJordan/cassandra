@@ -72,7 +72,7 @@ class OnClusterLeave extends OnClusterChangeTopology
         actionList.add(Actions.of(Modifiers.STRICT, Modifiers.RELIABLE_NO_TIMEOUTS, "Finish Leave", () -> {
             List<Action> local = new ArrayList<>();
             local.add(new ExecuteNextStep(actions, leaving, Transformation.Kind.FINISH_LEAVE));
-            local.addAll(Quiesce.all(actions));
+            local.addAll(Quiesce.allAccordReady(actions));
             return ActionList.of(local);
         }));
 
