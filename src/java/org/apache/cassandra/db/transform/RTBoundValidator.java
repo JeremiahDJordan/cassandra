@@ -48,11 +48,16 @@ public final class RTBoundValidator extends Transformation<UnfilteredRowIterator
 
     public static UnfilteredPartitionIterator validate(UnfilteredPartitionIterator partitions, Stage stage, boolean enforceIsClosed)
     {
+        // a table without clustering columns has no range tombstones
+        if (partitions.metadata().comparator.size() == 0)
+            return partitions;
         return Transformation.apply(partitions, new RTBoundValidator(stage, enforceIsClosed));
     }
 
     public static UnfilteredRowIterator validate(UnfilteredRowIterator partition, Stage stage, boolean enforceIsClosed)
     {
+        if (partition.metadata().comparator.size() == 0)
+            return partition;
         return Transformation.apply(partition, new RowsTransformation(stage, partition, enforceIsClosed));
     }
 
