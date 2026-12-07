@@ -39,6 +39,7 @@ import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.concurrent.ImmediateExecutor;
 import org.apache.cassandra.config.*;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
@@ -498,6 +499,21 @@ public class PaxosRepairTest extends TestBaseImpl
             Assert.assertFalse(hasUncommittedQuorum(cluster, KEYSPACE, TABLE));
 
             assertLowBoundPurged(cluster);
+        }
+    }
+
+    @Test
+    public void paxosCleanupWithoutParticipants() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(1).withConfig(WITHOUT_NETWORK).withoutVNodes().start()))
+        {
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + '.' + TABLE + " (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+            cluster.get(1).runOnInstance(() -> {
+                TableMetadata metadata = Schema.instance.getTableMetadata(KEYSPACE, TABLE);
+                PaxosCleanup cleanup = PaxosCleanup.cleanup(Collections.emptySet(), metadata, StorageService.instance.getLocalRanges(KEYSPACE), false, ImmediateExecutor.INSTANCE);
+                Assert.assertTrue(cleanup.awaitUninterruptibly(10, SECONDS));
+                Assert.assertFalse(cleanup.isSuccess());
+            });
         }
     }
 

@@ -84,7 +84,11 @@ public class PaxosCleanup extends AsyncFuture<Void> implements Runnable
     public static PaxosCleanup cleanup(Collection<InetAddressAndPort> endpoints, TableMetadata table, Collection<Range<Token>> ranges, boolean skippedReplicas, Executor executor)
     {
         PaxosCleanup cleanup = new PaxosCleanup(endpoints, table, ranges, skippedReplicas, executor);
-        executor.execute(cleanup);
+        // with no participants nobody can run the cleanup, and no response would ever complete it
+        if (endpoints.isEmpty())
+            cleanup.tryFailure(new PaxosCleanupException("No live participants to clean up Paxos state for " + table + " in " + ranges));
+        else
+            executor.execute(cleanup);
         return cleanup;
     }
 
