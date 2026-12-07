@@ -385,7 +385,7 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
 
         // If the failure was RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM then we only want to hint once
         // and not for each instance since odds are it will be applied as a transaction at all replicas
-        if (hintOnFailure != null && StorageProxy.shouldHint(replicaPlan.lookup(from)) )
+        if (hintOnFailure != null && StorageProxy.shouldHint(replicaPlan.lookup(from)) && requestTime.shouldSendHints())
         {
             if (failure.reason == RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM)
             {
