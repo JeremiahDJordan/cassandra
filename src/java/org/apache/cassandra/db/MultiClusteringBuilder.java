@@ -367,8 +367,11 @@ public class MultiClusteringBuilder
                 containsNull = true;
             // Cannot use `value.contains(UNSET_BYTE_BUFFER)`
             // because UNSET_BYTE_BUFFER.equals(EMPTY_BYTE_BUFFER) but UNSET_BYTE_BUFFER != EMPTY_BYTE_BUFFER
-            if (suffix.values.stream().anyMatch(b -> b == ByteBufferUtil.UNSET_BYTE_BUFFER))
-                containsUnset = true;
+            for (ByteBuffer value : suffix.values)
+            {
+                if (value == ByteBufferUtil.UNSET_BYTE_BUFFER)
+                    containsUnset = true;
+            }
         }
 
         this.clusterings = columns.isEmpty() ? suffixes : cartesianProduct(clusterings, suffixes);
