@@ -292,6 +292,18 @@ public final class DseModeChecks
     }
 
     /**
+     * Whether this node listens for TLS on ssl_storage_port, as with legacy_ssl_storage_port_enabled: nodes in a DSE
+     * mode dial it for every encrypted connection, so a node in a DSE mode, or in UPGRADING after one, listens there
+     * when it encrypts internode connections and the port isn't storage_port.
+     */
+    public static boolean listensOnSslStoragePort(EncryptionOptions.ServerEncryptionOptions encryption)
+    {
+        return ApacheUpgradePath.isOnDsePathByRecord()
+               && encryption.internode_encryption != EncryptionOptions.ServerEncryptionOptions.InternodeEncryption.none
+               && DatabaseDescriptor.getSSLStoragePort() != DatabaseDescriptor.getStoragePort();
+    }
+
+    /**
      * Throws if this node runs in a DSE mode, in which {@code operation} isn't available, as {@code reason} says.
      */
     public static void refuseInDseMode(String operation, String reason)

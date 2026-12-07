@@ -188,6 +188,20 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     }
 
     /**
+     * {@link #isOnDsePath()} by the record on disk, for what this node sets up before {@link #initialize()} reads it,
+     * such as its internode listeners.
+     */
+    public static boolean isOnDsePathByRecord()
+    {
+        StorageCompatibilityMode mode = mode();
+        if (mode != UPGRADING)
+            return mode.isDse();
+        File file = file();
+        StorageCompatibilityMode recorded = file.exists() ? read(file) : null;
+        return recorded != null && recorded.isDse();
+    }
+
+    /**
      * Throws if this node is on the DSE upgrade path (see {@link #isOnDsePath()}), where the identities and the network
      * and CIDR restrictions of roles don't have their tables until NONE.
      *
