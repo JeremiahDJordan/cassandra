@@ -1668,12 +1668,18 @@ public abstract class DataLimits
 
     public static class Serializer
     {
+        // below 4.0, DSE 6 numbers the kinds without THRIFT_LIMIT and SUPER_COLUMN_COUNTING_LIMIT, DSE 5.1 as here
+        private static boolean hasDse6Ordinals(int version)
+        {
+            return version < MessagingService.VERSION_40 && !MessagingService.isDse51Version(version);
+        }
+
         public void serialize(DataLimits limits, DataOutputPlus out, int version, ClusteringComparator comparator) throws IOException
         {
             // Versions before 4.0 are spoken with DSE: VERSION_30 for migration (DSE <-> CC compatibility is required),
             // VERSION_3014 with DSE 6 nodes in the DSE modes.
-            // DSE doesn't know THRIFT_LIMIT(2) and SUPER_COLUMN_COUNTING_LIMIT(3), so DSE ordinals must be used here.
-            if (version < MessagingService.VERSION_40)
+            // DSE 6 doesn't know THRIFT_LIMIT(2) and SUPER_COLUMN_COUNTING_LIMIT(3), so DSE ordinals must be used here.
+            if (hasDse6Ordinals(version))
                 out.writeByte(limits.kind().dseCompatibilityOrdinal());
             else
                 out.writeByte(limits.kind().ordinal());
@@ -1731,7 +1737,7 @@ public abstract class DataLimits
         private DataLimits deserializeLimits(DataInputPlus in, int version, TableMetadata metadata) throws IOException
         {
             int ordinal = in.readUnsignedByte();
-            Kind kind = version < MessagingService.VERSION_40 ?
+            Kind kind = hasDse6Ordinals(version) ?
                         Kind.DSE_COMPATIBILITY_VALUES[ordinal] :
                         Kind.values()[ordinal];
 

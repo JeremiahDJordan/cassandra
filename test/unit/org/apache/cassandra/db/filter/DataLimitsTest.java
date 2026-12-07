@@ -50,6 +50,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.db.filter.DataLimits.NO_LIMIT;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -123,6 +124,36 @@ public class DataLimitsTest
                     assertThat(DataLimits.serializer.deserialize(in, MessagingService.VERSION_3014, metadata).kind()).isEqualTo(limits[ordinal].kind());
                 }
             }
+        }
+    }
+
+    @Test
+    public void testPre40KindsInDse51() throws IOException
+    {
+        TableMetadata metadata = SchemaLoader.standardCFMD("ks", "cf", 1, IntegerType.instance, IntegerType.instance, IntegerType.instance).build();
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
+        // DSE 5.1's ordinals, those of Apache Cassandra 3.11, with THRIFT_LIMIT and SUPER_COLUMN_COUNTING_LIMIT
+        DataLimits[] limits = { cqlLimits, cqlLimitsForPagingInRowsWithLastRow, groupByLimits, groupByLimitsForPagingInRowsWithLastRow };
+        int[] ordinals = { 0, 1, 4, 5 };
+        try
+        {
+            for (int i = 0; i < limits.length; i++)
+            {
+                try (DataOutputBuffer out = new DataOutputBuffer())
+                {
+                    DataLimits.serializer.serialize(limits[i], out, MessagingService.VERSION_3014, metadata.comparator);
+                    assertThat(out.getData()[0]).isEqualTo((byte) ordinals[i]);
+                    try (DataInputBuffer in = new DataInputBuffer(out.getData()))
+                    {
+                        assertThat(DataLimits.serializer.deserialize(in, MessagingService.VERSION_3014, metadata).kind()).isEqualTo(limits[i].kind());
+                    }
+                }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
         }
     }
 
