@@ -50,10 +50,9 @@ public class Timer
 
     private Timer()
     {
+        // starts its thread at the first timeout
         this.timer = new HashedWheelTimer(new ThreadFactoryBuilder().setDaemon(true).setNameFormat(THREAD_NAME).build(),
                                           100, TimeUnit.MILLISECONDS);
-
-        this.timer.start();
     }
 
     /**
