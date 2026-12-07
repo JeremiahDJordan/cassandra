@@ -26,13 +26,14 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A node in NONE whose system_auth came from DSE (role_permissions has DSE's grantables column) fills
- * resource_role_permissons_index once with the grants of role_permissions and records it: until then the grants on a
- * dropped resource are found by filtering role_permissions, then through the index.
+ * A node in NONE whose system_auth came from DSE (role_permissions has DSE's grantables column, or the node ran in
+ * DSE_5_1) fills resource_role_permissons_index once with the grants of role_permissions and records it: until then
+ * the grants on a dropped resource are found by filtering role_permissions, then through the index.
  */
 public class CassandraAuthorizerDseIndexTest extends CQLTester
 {
@@ -52,6 +53,18 @@ public class CassandraAuthorizerDseIndexTest extends CQLTester
         useSuperUser();
         executeNet("CREATE ROLE " + ROLE);
         assertThat(CassandraAuthorizer.fillsDseResourceIndex()).isFalse();
+
+        // a node that ran in DSE_5_1, whose role_permissions has no column of DSE's, owes the fill until it makes it
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
+        CassandraAuthorizer dse51 = new CassandraAuthorizer();
+        dse51.setup();
+        assertThat(CassandraAuthorizer.fillsDseResourceIndex()).isFalse();
+        DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        assertThat(CassandraAuthorizer.fillsDseResourceIndex()).isTrue();
+        dse51.fillDseResourceIndex();
+        assertThat(CassandraAuthorizer.fillsDseResourceIndex()).isFalse();
+        SystemKeyspace.setIndexRemoved(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.RESOURCE_ROLE_INDEX);
 
         DseFixtures.addDseRolePermissionsColumns();
         assertThat(CassandraAuthorizer.fillsDseResourceIndex()).isTrue();
