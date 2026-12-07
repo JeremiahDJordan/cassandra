@@ -28,6 +28,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.collect.Sets;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.Test;
 
@@ -163,6 +164,18 @@ public class NewGossiperTest
         delivery.sentTo.clear();
         srh.resendToUnanswered();
         assertEquals(Collections.singleton(second), delivery.sentTo);
+
+        // an answer from another thread wakes a thread already waiting
+        round = srh.snapshot(false);
+        Thread answering = new Thread(() -> {
+            Uninterruptibles.sleepUninterruptibly(100, TimeUnit.MILLISECONDS);
+            srh.onAck(second, Collections.emptyMap());
+        });
+        answering.start();
+        start = System.nanoTime();
+        assertTrue(srh.awaitAnswer(round.version, TimeUnit.SECONDS.toNanos(10)));
+        assertTrue(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(5));
+        Uninterruptibles.joinUninterruptibly(answering);
     }
 
     private static class RecordingMessageDelivery extends NoOpMessageDelivery

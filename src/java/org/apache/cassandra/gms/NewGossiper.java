@@ -42,6 +42,7 @@ import org.apache.cassandra.net.MessageDelivery;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.utils.concurrent.Condition;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
 import static org.apache.cassandra.config.DatabaseDescriptor.getClusterName;
@@ -49,6 +50,7 @@ import static org.apache.cassandra.config.DatabaseDescriptor.getPartitionerName;
 import static org.apache.cassandra.net.Verb.GOSSIP_DIGEST_SYN;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
+import static org.apache.cassandra.utils.concurrent.Condition.newOneTimeCondition;
 
 public class NewGossiper
 {
@@ -194,6 +196,8 @@ public class NewGossiper
         // the answers by peer, empty for an empty acknowledgement, and their count; both guarded by this handler
         private final Map<InetAddressAndPort, Map<InetAddressAndPort, EndpointState>> answers = new HashMap<>();
         private long version;
+        // signalled and replaced at each answer; guarded by this handler
+        private Condition nextAnswer = newOneTimeCondition();
         private final MessageDelivery messageDelivery;
 
         public ShadowRoundHandler(Set<InetAddressAndPort> peers)
@@ -252,16 +256,22 @@ public class NewGossiper
             }
         }
 
-        public synchronized void onAck(InetAddressAndPort from, Map<InetAddressAndPort, EndpointState> epStateMap)
+        public void onAck(InetAddressAndPort from, Map<InetAddressAndPort, EndpointState> epStateMap)
         {
-            if (isDone)
-                return;
-            // a peer that answered with states and then empty, as one restarting, keeps the states
-            answers.merge(from, epStateMap, (previous, next) -> next.isEmpty() ? previous : next);
-            peers.addAll(epStateMap.keySet()); // when retrying we should query the endpoints we learned about in the previous round
-            version++;
-            logger.debug("Received {} answers", answers.size());
-            notifyAll();
+            Condition answered;
+            synchronized (this)
+            {
+                if (isDone)
+                    return;
+                // a peer that answered with states and then empty, as one restarting, keeps the states
+                answers.merge(from, epStateMap, (previous, next) -> next.isEmpty() ? previous : next);
+                peers.addAll(epStateMap.keySet()); // when retrying we should query the endpoints we learned about in the previous round
+                version++;
+                logger.debug("Received {} answers", answers.size());
+                answered = nextAnswer;
+                nextAnswer = newOneTimeCondition();
+            }
+            answered.signalAll();
         }
 
         /**
@@ -269,19 +279,18 @@ public class NewGossiper
          *
          * @return whether an answer arrived
          */
-        synchronized boolean awaitAnswer(long sinceVersion, long nanos)
+        boolean awaitAnswer(long sinceVersion, long nanos)
         {
-            long deadline = nanoTime() + nanos;
+            Condition answer;
+            synchronized (this)
+            {
+                if (version != sinceVersion)
+                    return true;
+                answer = nextAnswer;
+            }
             try
             {
-                while (version == sinceVersion)
-                {
-                    long remaining = deadline - nanoTime();
-                    if (remaining <= 0)
-                        return false;
-                    TimeUnit.NANOSECONDS.timedWait(this, remaining);
-                }
-                return true;
+                return answer.await(nanos, TimeUnit.NANOSECONDS);
             }
             catch (InterruptedException e)
             {
