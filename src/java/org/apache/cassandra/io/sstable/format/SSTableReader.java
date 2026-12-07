@@ -755,7 +755,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         File filterFile = new File(descriptor.filenameFor(Component.FILTER));
         try (DataOutputStreamPlus stream = new FileOutputStreamPlus(filterFile))
         {
-            BloomFilterSerializer.serialize((BloomFilter) filter, stream);
+            BloomFilterSerializer.serialize((BloomFilter) filter, stream, descriptor.version.hasOldBfFormat());
             stream.flush();
         }
         catch (IOException e)
