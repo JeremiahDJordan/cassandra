@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.auth;
 
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.Map;
@@ -29,6 +30,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dsecompat.DseFixtures;
+import org.apache.cassandra.dsecompat.DseFixtures.DseNode;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.utils.Pair;
 
@@ -39,12 +41,11 @@ import static org.apache.cassandra.auth.Permission.DROP;
 import static org.apache.cassandra.auth.Permission.MODIFY;
 import static org.apache.cassandra.auth.Permission.SELECT;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * The rows DSE leaves in system_auth.role_permissions, whose table has DSE's grantables column: permission names and
- * resources this release doesn't have are ignored, UPDATE and TRUNCATE together on a data resource are read as
- * MODIFY, one alone is ignored, and REVOKE MODIFY removes them. Without the column, such rows fail.
+ * The rows DSE leaves in system_auth.role_permissions: permission names and resources this release doesn't have are
+ * ignored; when the table has DSE 6's grantables column, UPDATE and TRUNCATE together on a data resource are read as
+ * MODIFY, one alone is ignored, and REVOKE MODIFY removes them.
  */
 public class CassandraAuthorizerDseTest extends CQLTester
 {
@@ -72,7 +73,8 @@ public class CassandraAuthorizerDseTest extends CQLTester
 
         IAuthorizer authorizer = DatabaseDescriptor.getAuthorizer();
         AuthenticatedUser user = new AuthenticatedUser(ROLE);
-        assertThatThrownBy(() -> authorizer.authorize(user, DataResource.table(KEYSPACE, table))).isInstanceOf(IllegalArgumentException.class);
+        assertThat(authorizer.authorize(user, DataResource.table(KEYSPACE, table))).containsExactly(SELECT);
+        assertThat(authorizer.authorize(user, RoleResource.role("cassandra"))).containsExactly(DESCRIBE);
 
         DseFixtures.addDseRolePermissionsColumns();
         assertThat(authorizer.authorize(user, DataResource.table(KEYSPACE, table))).containsExactlyInAnyOrder(SELECT, MODIFY);
@@ -108,6 +110,33 @@ public class CassandraAuthorizerDseTest extends CQLTester
         assertThat(authorizer.list(AuthenticatedUser.SYSTEM_USER, Permission.ALL, RoleResource.role("dseadmin"), RoleResource.role("cassandra")))
         .extracting(details -> details.permission)
         .containsExactlyInAnyOrder(ALTER, AUTHORIZE, DESCRIBE, DROP);
+    }
+
+    @Test
+    public void testDse51Grants() throws Throwable
+    {
+        useSuperUser();
+        executeNet("CREATE ROLE app");
+        executeNet("CREATE ROLE ops");
+        Path fixture = DseFixtures.nodeKeyspaceDirectory(DseNode.DSE_5_1_51, SchemaConstants.AUTH_KEYSPACE_NAME)
+                                  .resolve("role_permissions-" + DseFixtures.ROLE_PERMISSIONS_TABLE_ID.toString().replace("-", ""));
+        assertThat(Keyspace.open(SchemaConstants.AUTH_KEYSPACE_NAME).getColumnFamilyStore(AuthKeyspace.ROLE_PERMISSIONS)
+                           .importNewSSTables(Collections.singleton(fixture.toString()), false, false, false, false, false, false, true)).isEmpty();
+
+        // without the PROXY.EXECUTE and PROXY.LOGIN DSE 5.1 grants the creator of a role and on roles, and the grant on
+        // DSE 5.1's authentication scheme; DESCRIBE is from the CREATE ROLE above
+        IAuthorizer authorizer = DatabaseDescriptor.getAuthorizer();
+        AuthenticatedUser app = new AuthenticatedUser("app");
+        assertThat(authorizer.authorize(app, DataResource.table("ks", "t"))).containsExactly(SELECT);
+        assertThat(authorizer.authorize(app, DataResource.keyspace("ks_nts"))).containsExactly(MODIFY);
+        assertThat(authorizer.authorize(app, RoleResource.role("ops"))).containsExactly(ALTER);
+        assertThat(authorizer.list(AuthenticatedUser.SYSTEM_USER, Permission.ALL, RoleResource.role("app"), RoleResource.role("cassandra")))
+        .extracting(details -> details.permission)
+        .containsExactlyInAnyOrder(ALTER, AUTHORIZE, DROP, DESCRIBE);
+        assertThat(authorizer.list(AuthenticatedUser.SYSTEM_USER, Permission.ALL, null, RoleResource.role("app")))
+        .containsExactlyInAnyOrder(new PermissionDetails("app", DataResource.table("ks", "t"), SELECT),
+                                   new PermissionDetails("app", DataResource.keyspace("ks_nts"), MODIFY),
+                                   new PermissionDetails("app", RoleResource.role("ops"), ALTER));
     }
 
     private void insertGrant(String role, String resource, String permissions) throws Throwable

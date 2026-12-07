@@ -649,30 +649,27 @@ public class CassandraAuthorizer implements IAuthorizer
     }
 
     /**
-     * The permissions of a role_permissions row. In a system_auth that came from DSE (see {@link #hasDseRows()}), the
-     * names this release doesn't have are ignored, and logged once each, except DSE's {@code UPDATE} and
-     * {@code TRUNCATE} on a data resource: together they are read as {@code MODIFY}, which grants what they grant, and
-     * one alone, which grants less than {@code MODIFY}, is ignored.
+     * The permissions of a role_permissions row. The names this release doesn't have, which only DSE writes, such as
+     * those it grants every role's creator, are ignored and logged once each. In a system_auth that came from DSE 6
+     * (see {@link #hasDseRows()}), DSE's {@code UPDATE} and {@code TRUNCATE} on a data resource together are read as
+     * {@code MODIFY}, which grants what they grant, and one alone, which grants less than {@code MODIFY}, is ignored.
      */
     private static Set<Permission> permissions(String role, String resource, Set<String> permissionNames)
     {
-        if (!hasDseRows())
-            return permissionNames.stream().map(Permission::valueOf).collect(Collectors.toSet());
-
         Set<Permission> permissions = EnumSet.noneOf(Permission.class);
-        boolean dataResource = resource.startsWith(DataResource.root().getName());
+        boolean dsePair = resource.startsWith(DataResource.root().getName()) && hasDseRows();
         for (String name : permissionNames)
         {
             Permission permission = Enums.getIfPresent(Permission.class, name).orNull();
             if (permission != null)
                 permissions.add(permission);
-            else if (!(dataResource && (DSE_UPDATE.equals(name) || DSE_TRUNCATE.equals(name))) && loggedDseNames.add(name))
-                logger.warn("Ignoring the permission {} of role {} on {} in {}.{}, which DSE granted and this release doesn't have (logged once per permission)",
+            else if (!(dsePair && (DSE_UPDATE.equals(name) || DSE_TRUNCATE.equals(name))) && loggedDseNames.add(name))
+                logger.warn("Ignoring the permission {} of role {} on {} in {}.{}, which this release doesn't have (logged once per permission)",
                             name, role, resource, SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
         }
-        if (dataResource && permissionNames.contains(DSE_UPDATE) && permissionNames.contains(DSE_TRUNCATE))
+        if (dsePair && permissionNames.contains(DSE_UPDATE) && permissionNames.contains(DSE_TRUNCATE))
             permissions.add(Permission.MODIFY);
-        else if (dataResource && (permissionNames.contains(DSE_UPDATE) || permissionNames.contains(DSE_TRUNCATE)) && !permissions.contains(Permission.MODIFY)
+        else if (dsePair && (permissionNames.contains(DSE_UPDATE) || permissionNames.contains(DSE_TRUNCATE)) && !permissions.contains(Permission.MODIFY)
                  && loggedDseNames.add(DSE_UPDATE + '|' + DSE_TRUNCATE))
             logger.warn("Ignoring DSE's permission {} of role {} on {} in {}.{}, granted without {}: grant MODIFY instead (logged once)",
                         permissionNames.contains(DSE_UPDATE) ? DSE_UPDATE : DSE_TRUNCATE, role, resource, SchemaConstants.AUTH_KEYSPACE_NAME,
@@ -681,8 +678,8 @@ public class CassandraAuthorizer implements IAuthorizer
     }
 
     /**
-     * The resource of a role_permissions row; null, logged once per resource type, for a resource of a system_auth
-     * that came from DSE that this release doesn't have or can't parse, such as a function of a type it doesn't have.
+     * The resource of a role_permissions row; null, logged once per resource type, for a resource this release doesn't
+     * have or can't parse, which only DSE writes, such as a function of a type this release doesn't have.
      */
     @Nullable
     private static IResource resource(String role, String name)
@@ -693,18 +690,16 @@ public class CassandraAuthorizer implements IAuthorizer
         }
         catch (RuntimeException e)
         {
-            if (!hasDseRows())
-                throw e;
             String type = name.contains("/") ? name.substring(0, name.indexOf('/')) : name;
             if (loggedDseNames.add(type + '/'))
-                logger.warn("Ignoring the permissions of role {} on {} in {}.{}, which DSE granted on a resource this release doesn't have " +
+                logger.warn("Ignoring the permissions of role {} on {} in {}.{}, on a resource this release doesn't have " +
                             "(logged once per resource type)", role, name, SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
             return null;
         }
     }
 
     /**
-     * Whether role_permissions has DSE's grantables column: system_auth came from DSE.
+     * Whether role_permissions has DSE's grantables column: system_auth came from DSE 6.
      */
     private static boolean hasDseRows()
     {
