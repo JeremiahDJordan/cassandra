@@ -76,8 +76,12 @@ final class PartitionKeySingleRestrictionSet extends RestrictionSetWrapper imple
     @Override
     public List<ByteBuffer> values(QueryOptions options, ClientState state)
     {
-        MultiClusteringBuilder builder = MultiClusteringBuilder.create(comparator);
         List<SingleRestriction> restrictions = restrictions();
+        // the key of a single column partition key restricted by = is the column's value
+        if (comparator.size() == 1 && restrictions.size() == 1 && restrictions.get(0) instanceof SingleColumnRestriction.EQRestriction)
+            return Collections.singletonList(((SingleColumnRestriction.EQRestriction) restrictions.get(0)).value(options));
+
+        MultiClusteringBuilder builder = MultiClusteringBuilder.create(comparator);
         for (int i = 0; i < restrictions.size(); i++)
         {
             SingleRestriction r = restrictions.get(i);
