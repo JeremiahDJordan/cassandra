@@ -108,14 +108,14 @@ public class DataMovements implements IVerbHandler<DataMovement.Status>
             logger.info("Received stream completion from {}", from);
             expected.remove(from);
             if (expected.isEmpty())
-                promise.setSuccess(null);
+                promise.trySuccess(null);
         }
 
         public void failure(InetAddressAndPort from)
         {
             logger.warn("Received stream failure from {}", from);
             if (expected.contains(from))
-                promise.setFailure(new RuntimeException());
+                promise.tryFailure(new RuntimeException());
         }
 
         public void await()
