@@ -23,6 +23,9 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Random;
 
+import org.openjdk.jmh.annotations.Level;
+import org.openjdk.jmh.annotations.TearDown;
+
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
@@ -34,6 +37,7 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.TestHelper;
 
 public abstract class AbstractMemtableIndexBench extends CQLTester
 {
@@ -56,6 +60,12 @@ public abstract class AbstractMemtableIndexBench extends CQLTester
         setupCfsAndIndex();
         setupPartitionKeys(numberOfTerms, rowsPerPartition);
         setupTerms(numberOfTerms);
+    }
+
+    @TearDown(Level.Trial)
+    public void teardown() throws Exception
+    {
+        TestHelper.teardown();
     }
 
     public void setupServer()
