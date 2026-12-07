@@ -25,6 +25,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -97,6 +98,8 @@ import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Pair;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION;
+import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.DONE;
+import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.PARTITION_START;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 
@@ -392,6 +395,11 @@ public class SSTableWithZeroCopyMetadataTest
                 {
                     assertThat(cursor.advance()).isEqualTo(SSTableCursor.Type.EXHAUSTED);
                 }
+                try (SSTableCursorReader cursorReader = new SSTableCursorReader(sstable, sstable.getPositionsForRanges(Collections.singleton(afterLast)), null))
+                {
+                    assertThat(cursorReader.state()).isEqualTo(DONE);
+                    assertThat(cursorReader.bytesRead()).isZero();
+                }
                 try (ISSTableScanner scanner = sstable.getScanner(afterLast))
                 {
                     assertThat(scanner.hasNext()).isFalse();
@@ -572,6 +580,7 @@ public class SSTableWithZeroCopyMetadataTest
         {
             checkAllKeysIterator(sstable, dataReader, keys);
             checkKeyReaderFromKey(sstable, keys);
+            checkCursorReader(sstable, keys);
             checkSrubPartitionsIterator(sstable, dataReader, keys);
 
             // test getting and iterating over a single partition
@@ -669,6 +678,24 @@ public class SSTableWithZeroCopyMetadataTest
             }
         }
         return read;
+    }
+
+    private static void checkCursorReader(SSTableReader sstable, List<DecoratedKey> keys)
+    {
+        List<DecoratedKey> cursorKeys = new ArrayList<>();
+        try (SSTableCursorReader cursor = new SSTableCursorReader(sstable))
+        {
+            PartitionDescriptor header = new PartitionDescriptor(sstable.getPartitioner().createReusableKey(0));
+            int state = cursor.state();
+            while (state == PARTITION_START)
+            {
+                cursor.readPartitionHeader(header);
+                cursorKeys.add(sstable.decorateKey(ByteBuffer.wrap(Arrays.copyOf(header.keyBytes(), header.keyLength()))));
+                state = cursor.skipPartition();
+            }
+            assertThat(state).isEqualTo(DONE);
+        }
+        assertThat(cursorKeys).isEqualTo(keys);
     }
 
     private static void checkAllKeysIterator(SSTableReader sstable, RandomAccessReader dataReader, List<DecoratedKey> keys) throws IOException

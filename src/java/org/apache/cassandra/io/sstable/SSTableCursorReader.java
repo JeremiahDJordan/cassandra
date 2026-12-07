@@ -553,6 +553,8 @@ public class SSTableCursorReader implements AutoCloseable
     // The [start, end) data-file segments this cursor reads, in ascending order. Each starts and
     // ends on a partition boundary. The cursor is DONE once the last one is read, EOF or not.
     private final PartitionPositionBounds[] segments;
+    // the start of the first partition: 0, or where a slice of another sstable's data starts (see ZeroCopyMetadata)
+    private final long firstPartitionStart;
     private int segmentIndex;
     private long segmentStart;
     private long segmentEnd;
@@ -614,9 +616,13 @@ public class SSTableCursorReader implements AutoCloseable
         // columns but older sstables legitimately still carry static rows
         hasStaticColumns = serializationHeader.hasStatic();
 
+        firstPartitionStart = reader.getDataFileSliceDescriptor().dataStart;
         segments = bounds == null
-                   ? new PartitionPositionBounds[]{ new PartitionPositionBounds(0, dataReader.length()) }
+                   ? new PartitionPositionBounds[]{ new PartitionPositionBounds(firstPartitionStart, dataReader.length()) }
                    : bounds.toArray(new PartitionPositionBounds[0]);
+        // the scan reader starts at the first partition, so a cursor that enters no segment has read nothing
+        segmentStart = firstPartitionStart;
+        segmentEnd = firstPartitionStart;
         try
         {
             state = advanceSegment();
@@ -705,15 +711,15 @@ public class SSTableCursorReader implements AutoCloseable
     }
 
     /**
-     * Seeks to the start of a partition. Every partition but the file's first follows an
+     * Seeks to the start of a partition. Every partition but the first follows an
      * end-of-partition marker, and reading that byte leaves the reader at the partition start.
      */
     private void seekPartition(long position) throws IOException
     {
-        if (position == 0)
+        if (position == firstPartitionStart)
         {
-            if (dataReader.getPosition() != 0)
-                dataReader.seek(0);
+            if (dataReader.getPosition() != position)
+                dataReader.seek(position);
             return;
         }
         dataReader.seek(position - 1);
