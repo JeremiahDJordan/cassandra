@@ -22,6 +22,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
+import javax.annotation.Nullable;
+
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.index.Index;
@@ -190,13 +192,13 @@ public final class SingleColumnRelation extends Relation
     }
 
     @Override
-    protected Restriction newEQRestriction(TableMetadata table, VariableSpecifications boundNames, IndexHints indexHints)
+    protected Restriction newEQRestriction(TableMetadata table, VariableSpecifications boundNames, IndexRegistry indexRegistry, IndexHints indexHints)
     {
         ColumnMetadata columnDef = table.getExistingColumn(entity);
         if (mapKey == null)
         {
             Term term = toTerm(toReceivers(columnDef), value, table.keyspace, boundNames);
-            return newEQRestriction(table, columnDef, term, indexHints);
+            return newEQRestriction(columnDef, term, indexRegistry, indexHints);
         }
         List<? extends ColumnSpecification> receivers = toReceivers(columnDef);
         Term entryKey = toTerm(Collections.singletonList(receivers.get(0)), mapKey, table.keyspace, boundNames);
@@ -204,12 +206,12 @@ public final class SingleColumnRelation extends Relation
         return new SingleColumnRestriction.ContainsRestriction(columnDef, entryKey, entryValue, false);
     }
 
-    private static Restriction newEQRestriction(TableMetadata table, ColumnMetadata columnDef, Term term, IndexHints indexHints)
+    private static Restriction newEQRestriction(ColumnMetadata columnDef, Term term, @Nullable IndexRegistry indexRegistry, IndexHints indexHints)
     {
         // The primary key always has ambiguous EQ behavior and we have to defer to later logic to decide
         // whether the EQ is analayzed or not. This is a legacy behavior that "does the right thing" when
         // there is a fully restricted partition key or not.
-        if (columnDef.isPrimaryKeyColumn() || eqBehavior(table, columnDef, indexHints) == IndexRegistry.EqBehavior.EQ)
+        if (columnDef.isPrimaryKeyColumn() || eqBehavior(indexRegistry, columnDef, indexHints) == IndexRegistry.EqBehavior.EQ)
             return new SingleColumnRestriction.EQRestriction(columnDef, term);
 
         // the index is configured to transform EQ into MATCH for backwards compatibility
@@ -218,12 +220,15 @@ public final class SingleColumnRelation extends Relation
 
     /**
      * Returns whether the indexes of the given non-primary-key column serve EQ as EQ or as MATCH, warning about MATCH,
-     * and rejecting the query if they are ambiguous.
+     * and rejecting the query if they are ambiguous; EQ if the statement uses no index.
      */
-    private static IndexRegistry.EqBehavior eqBehavior(TableMetadata table, ColumnMetadata columnDef, IndexHints indexHints)
+    private static IndexRegistry.EqBehavior eqBehavior(@Nullable IndexRegistry indexRegistry, ColumnMetadata columnDef, IndexHints indexHints)
     {
+        if (indexRegistry == null)
+            return IndexRegistry.EqBehavior.EQ;
+
         // Leave the restriction as EQ if no analyzed index in backwards compatibility mode is present
-        IndexRegistry.EqBehaviorIndexes ebi = IndexRegistry.obtain(table).getEqBehavior(columnDef, indexHints);
+        IndexRegistry.EqBehaviorIndexes ebi = indexRegistry.getEqBehavior(columnDef, indexHints);
         if (ebi.behavior == IndexRegistry.EqBehavior.EQ)
             return ebi.behavior;
 
@@ -263,7 +268,7 @@ public final class SingleColumnRelation extends Relation
     }
 
     @Override
-    protected Restriction newINRestriction(TableMetadata table, VariableSpecifications boundNames, IndexHints indexHints)
+    protected Restriction newINRestriction(TableMetadata table, VariableSpecifications boundNames, IndexRegistry indexRegistry, IndexHints indexHints)
     {
         ColumnMetadata columnDef = table.getExistingColumn(entity);
         List<? extends ColumnSpecification> receivers = toReceivers(columnDef);
@@ -271,14 +276,14 @@ public final class SingleColumnRelation extends Relation
 
         // An IN restrictions with only one element is the same than an EQ restriction
         if (terms != null && terms.size() == 1)
-            return newEQRestriction(table, columnDef, terms.get(0), indexHints);
+            return newEQRestriction(columnDef, terms.get(0), indexRegistry, indexHints);
 
         MarkerOrTerms values = terms == null
                                ? new MarkerOrTerms.Marker((Lists.Marker) toTerm(receivers, value, table.keyspace, boundNames))
                                : new MarkerOrTerms.Terms(terms);
 
         // IN is a disjunction of EQs, served by the indexes as EQ is
-        if (!columnDef.isPrimaryKeyColumn() && eqBehavior(table, columnDef, indexHints) == IndexRegistry.EqBehavior.MATCH)
+        if (!columnDef.isPrimaryKeyColumn() && eqBehavior(indexRegistry, columnDef, indexHints) == IndexRegistry.EqBehavior.MATCH)
             return new SingleColumnRestriction.AnalyzerMatchesINRestriction(columnDef, values);
 
         return new SingleColumnRestriction.INRestriction(columnDef, values);
