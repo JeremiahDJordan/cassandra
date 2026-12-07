@@ -119,4 +119,41 @@ public class DigestTest
         assertArrayEquals(digests[2].digest(), Arrays.copyOfRange(h, 16, 32));
     }
 
+    @Test
+    public void testDigestValues()
+    {
+        Digest readDigest = update(Digest.forReadResponse());
+        assertEquals(update(Digest.forValidator()).inputBytes(), readDigest.inputBytes());
+        assertEquals("d7479d6295170c3fdf0dbdea9237ecea", Hex.bytesToHex(readDigest.digest()));
+        assertEquals("d7479d6295170c3fdf0dbdea9237ecea", Hex.bytesToHex(update(Digest.forSchema()).digest()));
+        assertEquals("6584afc3d63081c1a17bf24adfb48ca6c078175270a2a757ed446f7674793d4d", Hex.bytesToHex(update(Digest.forValidator()).digest()));
+        assertEquals("63e40123", Hex.bytesToHex(update(Digest.forRepairedDataTracking()).digest()));
+    }
+
+    private static Digest update(Digest digest)
+    {
+        byte[] bytes = new byte[10000];
+        for (int i = 0; i < bytes.length; i++)
+            bytes[i] = (byte) (i * 31);
+        ByteBuffer direct = ByteBuffer.allocateDirect(bytes.length);
+        direct.put(bytes).flip();
+
+        digest.updateWithByte(0xAB)
+              .updateWithInt(0x01020304)
+              .updateWithLong(0x0A0B0C0D0E0F1011L)
+              .updateWithBoolean(true)
+              .update(bytes, 7, 5000)
+              .update(ByteBuffer.wrap(bytes, 3, 100))
+              .update(direct, 1, 9000)
+              .update(direct);
+        for (int i = 0; i < 2000; i++)
+        {
+            digest.updateWithInt(i * 7919)
+                  .updateWithLong(-i * 104729L)
+                  .updateWithByte(i)
+                  .updateWithBoolean(i % 3 == 0);
+        }
+        return digest;
+    }
+
 }
