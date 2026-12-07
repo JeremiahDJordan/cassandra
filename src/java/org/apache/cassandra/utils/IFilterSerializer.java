@@ -24,5 +24,5 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 
 public interface IFilterSerializer
 {
-    void serialize(IFilter bf, DataOutputPlus stream) throws IOException;
+    void serialize(IFilter bf, DataOutputPlus stream, boolean oldBfFormat) throws IOException;
 }

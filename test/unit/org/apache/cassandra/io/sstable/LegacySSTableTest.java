@@ -70,13 +70,16 @@ import org.apache.cassandra.io.sstable.format.trieindex.TrieIndexFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.apache.cassandra.io.util.FileOutputStreamPlus;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.streaming.OutgoingStream;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamPlan;
+import org.apache.cassandra.utils.BloomFilter;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.IFilter;
 import org.apache.cassandra.utils.UUIDGen;
 import org.quicktheories.generators.SourceDSL;
 
@@ -401,6 +404,53 @@ public class LegacySSTableTest
         cfs.loadNewSSTables();
         int s1 = cfs.getLiveSSTables().size();
         assertThat(s1).isGreaterThan(s0);
+    }
+
+    @Test
+    public void testRebuildMissingFilter() throws IOException
+    {
+        // sstables before big na and bti ba keep their filter in the old layout, and it is saved in that layout
+        File root = new File(Files.createTempDirectory("legacy-filter"));
+        try
+        {
+            for (String legacyVersion : legacyVersions)
+            {
+                String table = String.format("legacy_%s_simple", legacyVersion);
+                File dir = new File(root, "legacy_tables/" + table);
+                dir.tryCreateDirectories();
+                copySstablesToTestData(legacyVersion, table, dir);
+                for (File dataFile : dir.tryList(f -> f.name().endsWith("-Data.db")))
+                {
+                    Descriptor descriptor = Descriptor.fromFilename(dataFile);
+                    descriptor.fileFor(Component.FILTER).delete();
+                    SSTableReader sstable = descriptor.formatType.info.getReaderFactory().open(descriptor);
+                    try (FileInputStreamPlus in = new FileInputStreamPlus(descriptor.fileFor(Component.FILTER));
+                         IFilter saved = BloomFilter.getDeserializer().deserialize(in, descriptor.version.hasOldBfFormat()))
+                    {
+                        assertFilterHasAllKeys(sstable, sstable.getBloomFilter());
+                        assertFilterHasAllKeys(sstable, saved);
+                    }
+                    finally
+                    {
+                        sstable.selfRef().release();
+                    }
+                }
+            }
+        }
+        finally
+        {
+            FileUtils.deleteRecursive(root);
+        }
+    }
+
+    private static void assertFilterHasAllKeys(SSTableReader sstable, IFilter filter) throws IOException
+    {
+        assertTrue(sstable.descriptor.toString(), filter instanceof BloomFilter);
+        try (KeyIterator keys = KeyIterator.forSSTable(sstable))
+        {
+            while (keys.hasNext())
+                assertTrue(sstable.descriptor.toString(), filter.isPresent(keys.next()));
+        }
     }
 
     @Test
