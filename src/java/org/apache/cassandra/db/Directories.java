@@ -1227,7 +1227,10 @@ public class Directories
                             return false;
 
                     case FINAL:
-                        Pair<Descriptor, Component> pair = SSTable.tryComponentFromFilename(file);
+                        // the directories of foreign tables don't have to match, but the file names do
+                        boolean anyDirectory = includeForeignTables
+                                               && Descriptor.SSTABLE_FILE_NAME_PATTERN.matcher(file.name()).matches();
+                        Pair<Descriptor, Component> pair = SSTable.tryComponentFromFilename(file, !anyDirectory);
                         if (pair == null)
                             return false;
 
