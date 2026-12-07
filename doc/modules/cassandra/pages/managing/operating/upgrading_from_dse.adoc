@@ -17,8 +17,8 @@ in a DSE mode can go back to the DSE release it came from. There is no going bac
 
 The upgrade has these stages:
 
-. Before the first node upgrades, prepare DSE, the clients and the configuration of this release, and stop the
-operations the upgrade doesn't allow (<<before-you-start>>).
+. Before the first node upgrades, prepare DSE, the clients and the configuration of this release, stop the
+operations the upgrade doesn't allow, and check every node (<<before-you-start>>).
 . Upgrade the nodes one at a time, each into the DSE mode of its release (<<upgrading-each-node>>).
 . Until every node runs in `NONE`, some queries and operations aren't available (<<during-the-upgrade>>).
 . When every node runs in a DSE mode, do a rolling restart to `UPGRADING`, then one to `NONE` (<<finishing>>).
@@ -242,6 +242,32 @@ a removal already started, which a node in a DSE mode doesn't start.
 back: bti up to `bb` or big up to `me`, with CRC32 checksums and DSE's compressors, and SAI files of version `aa`, or on
 DSE 6.9 also `ba` and `ca`, named as DSE names them. They refuse any other sstable, naming the file and what DSE can't
 read, before loading any.
+
+[#preflight]
+=== Checking every node
+
+After the changes above, and before the first node upgrades, run `tools/bin/dsepreflight` of this release on every
+DSE node, with this release's Java (11 or 17) and DSE running. It reads, and changes nothing: the node over CQL and
+JMX, DSE's cassandra.yaml and dse.yaml, and the headers of the node's sstables, commit log segments and hints files.
+
+[source,bash]
+----
+JAVA_HOME=<Java 11 or 17> tools/bin/dsepreflight --credentials <credentials file> \
+    --cassandra-yaml <DSE's cassandra.yaml> --dse-yaml <DSE's dse.yaml>
+----
+
+`--credentials` takes a superuser's login in cqlsh's credentials file (`conf/credentials.sample`), `username` and
+`password` under `[PlainTextAuthProvider]`, owned by the user running the check and readable by no one else; `-u` and `-pw` give it on the
+command line instead. `-h` and `-p` give the node's CQL address and port (localhost and 9042 by default), and
+`--jmx-port`, `-ju` and `-jpwf` its JMX port, user and password file, in the form of nodetool's `--password-file`
+(`-jpw` gives the password instead). `--ssl` and `--jmx-ssl` connect with TLS, with a trust store given in a file
+readable only by its owner, holding `-Djavax.net.ssl.trustStore=<file> -Djavax.net.ssl.trustStorePassword=<password>`,
+as `JDK_JAVA_OPTIONS=@<that file>`. It names what the node's DSE release, its schema, its grants, its settings and files, and its peers' releases
+and workloads hold that this page asks to change, and checks the schema with the checks a node in the mode makes at
+its start. Each finding is blocking or a warning. It exits with 0 without blocking findings, 1 with some, and 2 when
+it can't complete the check. Run it on every node `nodetool status` lists, and again after any change it asks for. It
+reads `system_auth` at consistency ONE, from one replica: a node in a DSE mode still checks its own replica at its
+start, and its own configuration.
 
 [#upgrading-each-node]
 == Upgrading each node
