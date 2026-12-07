@@ -15,10 +15,7 @@
  */
 package org.apache.cassandra.sensors;
 
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
-
-import com.google.common.util.concurrent.AtomicDouble;
 
 /**
  * Per-request accumulator for execution-time sensors.
@@ -44,8 +41,8 @@ public class ExecutionTimeSensorAccumulator
     private final int threshold;
     private final AtomicInteger responseCount = new AtomicInteger(0);
 
-    /** Running max per (context, type) pair — populated by accumulate(). */
-    private final ConcurrentHashMap<ContextTypePair, AtomicDouble> maxByContextType = new ConcurrentHashMap<>();
+    /** Running max per (context, type) pair — populated by accumulate(), usually a single pair. */
+    private Entry maxByContextType; // guarded by this
 
     /**
      * @param threshold number of {@link #onResponse} calls after which the accumulated maxes are
@@ -65,10 +62,17 @@ public class ExecutionTimeSensorAccumulator
      * @param type    the execution-time sensor type
      * @param value   the execution-time value reported by this replica for this context
      */
-    public void accumulate(Context context, Type type, double value)
+    public synchronized void accumulate(Context context, Type type, double value)
     {
-        maxByContextType.computeIfAbsent(new ContextTypePair(context, type), k -> new AtomicDouble(0))
-                        .updateAndGet(current -> Math.max(value, current));
+        for (Entry entry = maxByContextType; entry != null; entry = entry.next)
+        {
+            if (entry.type == type && entry.context.equals(context))
+            {
+                entry.max = Math.max(value, entry.max);
+                return;
+            }
+        }
+        maxByContextType = new Entry(context, type, Math.max(value, 0), maxByContextType);
     }
 
     /**
@@ -85,35 +89,29 @@ public class ExecutionTimeSensorAccumulator
 
         if (responseCount.incrementAndGet() == threshold)
         {
-            for (ConcurrentHashMap.Entry<ContextTypePair, AtomicDouble> entry : maxByContextType.entrySet())
-                sensors.incrementSensor(entry.getKey().context, entry.getKey().type, entry.getValue().get());
+            Entry entries;
+            synchronized (this)
+            {
+                entries = maxByContextType;
+            }
+            for (Entry entry = entries; entry != null; entry = entry.next)
+                sensors.incrementSensor(entry.context, entry.type, entry.max);
         }
     }
 
-    private static final class ContextTypePair
+    private static final class Entry
     {
         final Context context;
         final Type type;
+        final Entry next;
+        volatile double max; // written under the accumulator's lock
 
-        ContextTypePair(Context context, Type type)
+        Entry(Context context, Type type, double max, Entry next)
         {
             this.context = context;
             this.type = type;
-        }
-
-        @Override
-        public boolean equals(Object o)
-        {
-            if (this == o) return true;
-            if (!(o instanceof ContextTypePair)) return false;
-            ContextTypePair that = (ContextTypePair) o;
-            return context.equals(that.context) && type == that.type;
-        }
-
-        @Override
-        public int hashCode()
-        {
-            return 31 * context.hashCode() + type.hashCode();
+            this.max = max;
+            this.next = next;
         }
     }
 }
