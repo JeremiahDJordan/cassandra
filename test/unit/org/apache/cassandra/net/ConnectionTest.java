@@ -865,6 +865,11 @@ public class ConnectionTest
             Assert.assertFalse(outbound.isConnected());
             // TODO: count corruptions
 
+            // a delivery run that saw the channel open would drop the next message without reconnecting
+            CountDownLatch deliveryDone = new CountDownLatch(1);
+            outbound.unsafeRunOnDelivery(deliveryDone::countDown);
+            Assert.assertTrue(deliveryDone.await(10, SECONDS));
+
             connect(outbound);
         });
     }
