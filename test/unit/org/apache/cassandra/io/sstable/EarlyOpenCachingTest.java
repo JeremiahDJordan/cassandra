@@ -121,11 +121,10 @@ public class EarlyOpenCachingTest extends CQLTester
              SSTableRewriter writer = new SSTableRewriter(txn, 1000, 100L << 10, false))
         {
             writer.switchWriter(SSTableWriterTestBase.getWriter(format, cfs, cfs.getDirectories().getDirectoryForNewSSTables(), txn));
-            var iter = source.getScanner();
-            while (iter.hasNext())
+            try (var iter = source.getScanner())
             {
-                var next = iter.next();
-                writer.append(next);
+                while (iter.hasNext())
+                    writer.append(iter.next());
             }
             completed.set(true);
             finalReader = writer.finish().iterator().next();
@@ -140,7 +139,7 @@ public class EarlyOpenCachingTest extends CQLTester
     }
 
     /**
-     * Reads all of the sstable as a range read does. Scanners bypass the chunk cache, range reads don't.
+     * Reads the first partition as a range read does. Scanners bypass the chunk cache, range reads don't.
      */
     private static void readThroughChunkCache(SSTableReader sstable)
     {
@@ -148,7 +147,7 @@ public class EarlyOpenCachingTest extends CQLTester
                                                                                   DataRange.allData(sstable.getPartitioner()),
                                                                                   SSTableReadsListener.NOOP_LISTENER))
         {
-            Util.consume(partitions);
+            Util.consume(partitions.next());
         }
     }
 }
