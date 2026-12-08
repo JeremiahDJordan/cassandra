@@ -123,6 +123,21 @@ public class PrefetchingRebuffererTest
     }
 
     @Test
+    public void testPositionsAreForwardedToSource()
+    {
+        when(source.adjustPosition(10L)).thenReturn(20L);
+        when(source.positionForSkip(10L, 5)).thenReturn(30L);
+        when(source.remainingBytes(10L)).thenReturn(7L);
+
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source);
+        assertEquals(20L, rebufferer.adjustPosition(10L));
+        assertEquals(30L, rebufferer.positionForSkip(10L, 5));
+        assertEquals(7L, rebufferer.remainingBytes(10L));
+        rebufferer.closeReader();
+        rebufferer.close();
+    }
+
+    @Test
     public void testPrefetchAtPageBoundaries()
     {
         final int prefetchSize = 8;
