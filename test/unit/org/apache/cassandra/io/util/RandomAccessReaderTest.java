@@ -20,6 +20,7 @@
  */
 package org.apache.cassandra.io.util;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -995,6 +996,94 @@ public class RandomAccessReaderTest
             {
                 reader.close();
                 reader.skipBytes(31415);
+            }
+        }
+    }
+
+    /**
+     * A reader with a length override in the middle of a buffer stops at it, although the buffer holds data after it:
+     * reads and skips end there, and seeking past length() is an error.
+     */
+    @Test(timeout = 60_000)
+    public void testReadsStopAtLengthOverride() throws IOException
+    {
+        int bufferSize = 4096;
+        final File f = writeFile(writer -> {
+            try
+            {
+                for (int i = 0; i < 3 * bufferSize; ++i)
+                    writer.writeByte(i);
+            }
+            catch (IOException e)
+            {
+                throw new AssertionError(e);
+            }
+            return false;
+        });
+
+        long lengthOverride = bufferSize + 50;
+        for (boolean mmapped : new boolean[]{ false, true })
+        {
+            try (FileHandle.Builder builder = new FileHandle.Builder(f).bufferSize(bufferSize)
+                                                                       .mmapped(mmapped)
+                                                                       .withLength(lengthOverride);
+                 FileHandle fh = builder.complete();
+                 RandomAccessReader reader = fh.createReader())
+            {
+                assertEquals(lengthOverride, reader.length());
+
+                reader.seek(lengthOverride - 10);
+                assertEquals(10, reader.bytesRemaining());
+                byte[] read = new byte[20];
+                assertEquals(10, reader.read(read, 0, 20));
+                for (int i = 0; i < 10; ++i)
+                    assertEquals((byte) (lengthOverride - 10 + i), read[i]);
+                assertEquals(lengthOverride, reader.getFilePointer());
+                assertTrue(reader.isEOF());
+                assertEquals(-1, reader.read());
+
+                reader.seek(lengthOverride - 1);
+                reader.readByte();
+                reader.seek(lengthOverride);
+                assertTrue(reader.isEOF());
+                assertEquals(-1, reader.read());
+
+                reader.seek(lengthOverride - 10);
+                try
+                {
+                    reader.readFully(new byte[11]);
+                    fail("Expected EOFException");
+                }
+                catch (EOFException e)
+                {
+                    // expected
+                }
+
+                reader.seek(lengthOverride - 8);
+                try
+                {
+                    reader.readFully(new long[2]);
+                    fail("Expected EOFException");
+                }
+                catch (EOFException e)
+                {
+                    // expected
+                }
+
+                reader.seek(lengthOverride - 10);
+                assertEquals(10, reader.skipBytes(bufferSize));
+                assertEquals(lengthOverride, reader.getFilePointer());
+
+                reader.seek(lengthOverride - 10);
+                try
+                {
+                    reader.seek(lengthOverride + 1);
+                    fail("Expected IllegalArgumentException");
+                }
+                catch (IllegalArgumentException e)
+                {
+                    // expected
+                }
             }
         }
     }
