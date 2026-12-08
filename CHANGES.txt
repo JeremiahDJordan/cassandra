@@ -120,6 +120,7 @@ Merged from 4.1:
  * Fix races deleting CDC files and commit log segments (CASSANDRA-19039)
  * PreV5Handlers.toFlushItem may leak memory on disconnected channel (CASSANDRA-21766)
 Merged from 4.0:
+ * Close the base table read of a legacy index query when handling its partition fails (CASSANDRA-XXXXX)
  * Close the base table read of a stale index entry on a static column (CASSANDRA-XXXXX)
  * Release error frame payload once in PostV5 exception handler (CASSANDRA-21929)
  * Verify that the decompressed length matches the frame header in FrameDecoderLZ4 (CASSANDRA-21921)
