@@ -77,8 +77,8 @@ public final class DseModeChecks
 {
     private static final Logger logger = LoggerFactory.getLogger(DseModeChecks.class);
 
-    /** Why the operations that stream with other nodes, other than repair, aren't available in the DSE modes. */
-    public static final String STREAMS_ONLY_FOR_REPAIR = "DSE 6.8 and 6.9 nodes stream with this release only for repair";
+    // why a stream session other than repair isn't available in the DSE modes, whatever the peer
+    public static final String STREAMS_ONLY_FOR_REPAIR = "nodes in a DSE mode stream only for repair";
 
     // what DSE's RESTRICT, row-level grants and RESTRICT ROWS leave in system_auth and the schema
     private static final String DSE_RESTRICTED = "restricted";
@@ -346,6 +346,16 @@ public final class DseModeChecks
     }
 
     /**
+     * Why the operations that stream with other nodes, other than repair, aren't available in the DSE modes.
+     */
+    public static String streamingRefusal()
+    {
+        return DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.DSE_5_1
+               ? "DSE 5.1 nodes don't stream with this release"
+               : "DSE 6.8 and 6.9 nodes stream with this release only for repair";
+    }
+
+    /**
      * Throws if this node runs in a DSE mode, in which {@code operation} isn't available, as {@code reason} says.
      */
     public static void refuseInDseMode(String operation, String reason)
@@ -361,16 +371,19 @@ public final class DseModeChecks
      */
     public static void refuseStartInDseMode(String operation)
     {
-        String refusal = refusalInDseMode(operation, STREAMS_ONLY_FOR_REPAIR);
+        String refusal = refusalInDseMode(operation, streamingRefusal());
         if (refusal != null)
             throw new ConfigurationException(refusal, false);
     }
 
+    /**
+     * Why {@code operation} isn't available, as {@code reason} says, if this node runs in a DSE mode; null otherwise.
+     */
     @Nullable
-    private static String refusalInDseMode(String operation, String reason)
+    public static String refusalInDseMode(String operation, String reason)
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (!mode.isDse())
+        if (!mode.isAnyDse())
             return null;
         return String.format("%s isn't available in storage_compatibility_mode %s, as %s: run it once every node runs in " +
                              "storage_compatibility_mode %s", operation, mode, reason, StorageCompatibilityMode.NONE);
@@ -382,7 +395,7 @@ public final class DseModeChecks
     public static void warnInDseMode(String operation, Object nodes)
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (mode.isDse())
+        if (mode.isAnyDse())
             logger.warn("{} of {} in storage_compatibility_mode {}: nothing is streamed, so the ranges of the removed nodes " +
                         "keep fewer replicas until a full repair", operation, nodes, mode);
     }

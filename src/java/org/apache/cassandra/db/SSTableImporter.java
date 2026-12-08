@@ -29,7 +29,6 @@ import java.util.Set;
 import java.util.UUID;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.collect.ImmutableSet;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -70,10 +69,6 @@ import org.apache.cassandra.utils.concurrent.Refs;
 public class SSTableImporter
 {
     private static final Logger logger = LoggerFactory.getLogger(ColumnFamilyStore.class);
-
-    // the SAI versions DSE 6.8 and 6.9 read, which they name without a build generation
-    private static final Set<Version> DSE_6_8_SAI_VERSIONS = ImmutableSet.of(Version.AA);
-    private static final Set<Version> DSE_6_9_SAI_VERSIONS = ImmutableSet.of(Version.AA, Version.BA, Version.CA);
 
     private final ColumnFamilyStore cfs;
 
@@ -117,7 +112,7 @@ public class SSTableImporter
         List<String> failedDirectories = new ArrayList<>();
 
         // in a DSE mode, the whole import fails before loading anything if DSE can't read one of its sstables
-        if (DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+        if (DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse())
         {
             for (Pair<Directories.SSTableLister, String> listerPair : listers)
             {
@@ -477,12 +472,14 @@ public class SSTableImporter
         }
         if (compression != null)
             unreadable.addAll(SchemaCompatibility.compressionIncompatibilities(SchemaCompatibility.Target.dse(mode), "compression", compression));
-        Set<Version> saiVersions = mode == StorageCompatibilityMode.DSE_6_8 ? DSE_6_8_SAI_VERSIONS : DSE_6_9_SAI_VERSIONS;
+        // the DSE release reads the SAI versions up to the mode's, named without a build generation
         for (Component component : components)
         {
             Optional<Version.ParsedFileName> sai = Version.tryParseFileName(component.name);
             if (Version.isApacheComponentFileName(component.name)
-                || sai.isPresent() && (!saiVersions.contains(sai.get().buildId.version()) || sai.get().buildId.generation() != 0))
+                || sai.isPresent() && (mode.saiVersion == null
+                                       || sai.get().buildId.version().after(Version.parse(mode.saiVersion))
+                                       || sai.get().buildId.generation() != 0))
                 unreadable.add("SAI component " + component.name);
         }
         if (!unreadable.isEmpty())
