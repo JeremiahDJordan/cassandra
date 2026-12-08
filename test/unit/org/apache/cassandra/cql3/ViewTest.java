@@ -727,7 +727,14 @@ public class ViewTest extends ViewAbstractTest
         cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
 
         long reads = cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount();
+        long sstableReads = sstableReads(cfs);
         assertRows(executeView("SELECT k, c, y FROM %s WHERE v = 1"));
         assertEquals(reads + 1, cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount());
+        assertEquals(sstableReads + 2, sstableReads(cfs));
+    }
+
+    private static long sstableReads(ColumnFamilyStore cfs)
+    {
+        return cfs.getLiveSSTables().stream().mapToLong(sstable -> sstable.getReadMeter().count()).sum();
     }
 }
