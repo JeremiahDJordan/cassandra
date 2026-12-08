@@ -1220,7 +1220,7 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
             {
                 TableMetadata table = Schema.instance.getExistingTableMetadata(TableId.deserialize(in));
                 DecoratedKey partitionKey = (DecoratedKey) DecoratedKey.serializer.deserialize(in, table.partitioner, version);
-                return construct(param, ballot, electorate, partitionKey, table, (flag & 2) != 0);
+                return construct(param, ballot, electorate, partitionKey, table, (flag & 2) == 0);
             }
         }
 
