@@ -17,6 +17,7 @@
 package org.apache.cassandra.distributed.test;
 
 import java.net.InetAddress;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Set;
@@ -187,6 +188,30 @@ public class AsyncReadCompletionTest extends TestBaseImpl
                                                                .metric.coordinatorReadLatency.tableOrKeyspaceTimer().getCount())).isEqualTo(1);
         assertThat(maxReadLatencyMicros("t_latency")).isBetween(TimeUnit.MILLISECONDS.toMicros(READ_TIMEOUT_SECONDS * 800L),
                                                                  TimeUnit.MILLISECONDS.toMicros(READ_TIMEOUT_SECONDS * 1500L));
+    }
+
+    @Test
+    public void testNoMismatchOfUnchangedData() throws Throwable
+    {
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.t_unchanged (k int PRIMARY KEY, v int) WITH speculative_retry = 'ALWAYS'"));
+        for (int k = 0; k < 100; k++)
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t_unchanged (k, v) VALUES (?, ?)"), ConsistencyLevel.ALL, k, k);
+        long mismatches = digestMismatches();
+        long repairRequests = readRepairRequests("t_unchanged");
+
+        for (ConsistencyLevel consistencyLevel : List.of(ConsistencyLevel.QUORUM, ConsistencyLevel.ALL))
+        {
+            for (int round = 0; round < 5; round++)
+            {
+                List<ResultSetFuture> reads = new ArrayList<>();
+                for (int k = 0; k < 100; k++)
+                    reads.add(session.executeAsync(read("SELECT v FROM %s.t_unchanged WHERE k = " + k, consistencyLevel)));
+                for (int k = 0; k < 100; k++)
+                    assertThat(reads.get(k).getUninterruptibly(1, TimeUnit.MINUTES).one().getInt("v")).isEqualTo(k);
+            }
+        }
+        assertThat(digestMismatches()).isEqualTo(mismatches);
+        assertThat(readRepairRequests("t_unchanged")).isEqualTo(repairRequests);
     }
 
     @Test
@@ -552,6 +577,11 @@ public class AsyncReadCompletionTest extends TestBaseImpl
     private static long digestMismatches()
     {
         return cluster.get(1).callOnInstance(() -> ReadRepairMetrics.repairedBlocking.getCount());
+    }
+
+    private static long readRepairRequests(String table)
+    {
+        return cluster.get(1).callOnInstance(() -> Keyspace.open(KEYSPACE).getColumnFamilyStore(table).metric.readRepairRequests.getCount());
     }
 
     private static int asyncReadsInFlight()
