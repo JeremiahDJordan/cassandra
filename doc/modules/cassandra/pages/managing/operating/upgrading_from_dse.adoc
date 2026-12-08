@@ -364,6 +364,18 @@ non-key column, can bring back on a node an older value of a row deleted and wri
 `gc_grace_seconds` has passed; a repair restores the newer value only from a replica that still has it. This isn't
 fixed yet.
 
+=== Legacy views
+
+Legacy views that filter on a column outside their primary key keep working, with the rules DSE has for them: as on DSE,
+a base row whose filtered column is updated, deleted or expires can keep its view row, and a row that leaves the filter
+and comes back can stay missing from the view. Creating such a view again in `NONE` needs
+`-Dcassandra.mv.allow_filtering_nonkey_columns_unsafe=true` on the coordinator, and a restriction, such as
+`IS NOT NULL`, on every column of the view's primary key, also on a single-column partition key, which DSE let a view
+leave out.
+
+In a view of either format, CONTAINS on a frozen collection of decimals matches an element of equal value with another
+scale (`1.0` and `1.00`) on this release, and not on DSE.
+
 === Views of DSE's format
 
 A view of DSE's format keeps DSE's behaviour in `NONE` too:
