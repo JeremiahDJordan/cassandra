@@ -1401,6 +1401,26 @@ public class SecondaryIndexTest extends CQLTester
     }
 
     @Test
+    public void testIndexOnStaticColumnWithStaleEntry() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, c int, s int static, v int, PRIMARY KEY(pk, c))");
+        createIndex("CREATE INDEX ON %s (s)");
+
+        execute("INSERT INTO %s (pk, c, s, v) VALUES (?, ?, ?, ?)", 1, 1, 9, 1);
+        flush();
+        execute("UPDATE %s SET s = ? WHERE pk = ?", 10, 1);
+
+        // the base table read of the stale entry's partition is closed, and counted on close
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        long reads = cfs.metric.sstablesPerReadHistogram.cf.getCount();
+        assertEmpty(execute("SELECT * FROM %s WHERE s = ?", 9));
+        assertEquals(reads + 1, cfs.metric.sstablesPerReadHistogram.cf.getCount());
+
+        assertRows(execute("SELECT * FROM %s WHERE s = ?", 10),
+                   row(1, 1, 10, 1));
+    }
+
+    @Test
     public void testIndexOnRegularColumnWithPartitionWithoutRows() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, c int, s int static, v int, PRIMARY KEY(pk, c))");
