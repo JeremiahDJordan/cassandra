@@ -224,6 +224,24 @@ public class TopPartitionsTest extends CQLTester
     }
 
     @Test
+    public void testReadOfMissingPartitionRecordedOncePerRead() throws Exception
+    {
+        createTable("CREATE TABLE %s (k text, c text, v text, PRIMARY KEY (k, c))");
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(KEYSPACE, currentTable());
+
+        long reads = cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount();
+        cfs.beginLocalSampling("READS", 5, 240000);
+
+        executeInternal(format("SELECT v FROM %s.%s WHERE k='a' AND c='a'", KEYSPACE, currentTable()));
+        assertEquals(reads + 1, cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount());
+        executeInternal(format("SELECT v FROM %s.%s WHERE k='a'", KEYSPACE, currentTable()));
+        assertEquals(reads + 2, cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount());
+        Sampler.samplerExecutor.submit(() -> {}).get(60, TimeUnit.SECONDS);
+
+        assertEquals(0, cfs.finishLocalSampling("READS", 5).size());
+    }
+
+    @Test
     public void testStartAndStopScheduledSampling()
     {
         List<String> allSamplers = Arrays.stream(Sampler.SamplerType.values()).map(Enum::toString).collect(Collectors.toList());
