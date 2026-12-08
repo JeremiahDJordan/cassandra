@@ -28,6 +28,7 @@ import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import com.datastax.bdp.hadoop.cfs.compaction.CFSCompactionStrategy;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.compaction.DateTieredCompactionStrategy;
@@ -60,6 +61,10 @@ public class DseSchemaCompatibilityTest extends CQLTester
 {
     // the test configuration's default_compaction is UnifiedCompactionStrategy, which DSE doesn't load
     private static final String STCS = " WITH compaction = {'class': 'SizeTieredCompactionStrategy'}";
+
+    private static final SchemaCompatibility.Target[] DSE_6 = { SchemaCompatibility.Target.DSE_6_8, SchemaCompatibility.Target.DSE_6_9 };
+    private static final SchemaCompatibility.Target[] DSE_51 = { SchemaCompatibility.Target.DSE_5_1 };
+    private static final SchemaCompatibility.Target[] DSE = { SchemaCompatibility.Target.DSE_6_8, SchemaCompatibility.Target.DSE_6_9, SchemaCompatibility.Target.DSE_5_1 };
 
     private static InetAddressAndPort member;
 
@@ -222,24 +227,6 @@ public class DseSchemaCompatibilityTest extends CQLTester
     }
 
     @Test
-    public void testDse51TableSettings()
-    {
-        // as DSE 5.1 stores them, and LCS's thresholds at their defaults, which this release gives every LCS table
-        for (TableMetadata.Builder table : Arrays.asList(table().compaction(CompactionParams.create(DateTieredCompactionStrategy.class, ImmutableMap.of("max_window_size_seconds", "3600"))),
-                                                         tiered("TimeWindowStorageStrategy", "compaction_window_unit", "HOURS"),
-                                                         tiered("DateTieredStorageStrategy", "base_time_seconds", "60"),
-                                                         table().compaction(CompactionParams.lcs(ImmutableMap.of())),
-                                                         table().indexes(Indexes.of(customIndex("sasi", ImmutableMap.of("class_name", NoopIndex.DSE_SASI_INDEX, "target", "v")),
-                                                                                    customIndex("search", ImmutableMap.of("class_name", "com.datastax.bdp.search.solr.Cql3SolrSecondaryIndex", "target", "v")))),
-                                                         table().flags(EnumSet.noneOf(TableMetadata.Flag.class))))
-            assertDse51Incompatibilities(table);
-        assertDse51Incompatibilities(table().compaction(CompactionParams.twcs(ImmutableMap.of("split_during_flush", "true"))),
-                                     "table dse_settings.t: compaction option 'split_during_flush' of TimeWindowCompactionStrategy");
-        assertDse51Incompatibilities(tiered("TimeWindowStorageStrategy", "split_during_flush", "true"),
-                                     "table dse_settings.t: compaction option 'split_during_flush' of TieredCompactionStrategy");
-    }
-
-    @Test
     public void testUpgradingBesideNodeInDseMode() throws Throwable
     {
         for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ DSE_6_9, DSE_5_1 })
@@ -278,23 +265,36 @@ public class DseSchemaCompatibilityTest extends CQLTester
     public void testDseTableSettings()
     {
         // as DSE stores them
-        assertDseIncompatibilities(table().compaction(CompactionParams.create(DateTieredCompactionStrategy.class, ImmutableMap.of("max_window_size_seconds", "3600"))));
-        assertDseIncompatibilities(table().compaction(CompactionParams.create(MemoryOnlyStrategy.class, ImmutableMap.of("mos_min_threshold", "4"))));
-        assertDseIncompatibilities(tiered("TimeWindowStorageStrategy", "compaction_window_unit", "HOURS"));
-        assertDseIncompatibilities(tiered("DateTieredStorageStrategy", "base_time_seconds", "60"));
-        assertDseIncompatibilities(table().compaction(CompactionParams.twcs(ImmutableMap.of("split_during_flush", "true"))));
-        assertDseIncompatibilities(table().indexes(Indexes.of(customIndex("sasi", ImmutableMap.of("class_name", NoopIndex.DSE_SASI_INDEX, "target", "v")),
-                                                              customIndex("config", ImmutableMap.of("class_name", NoopIndex.DSE_CONFIG_ONLY_INDEX)),
-                                                              customIndex("search", ImmutableMap.of("class_name", "com.datastax.bdp.search.solr.Cql3SolrSecondaryIndex", "target", "v")))));
-        // options of this release that DSE doesn't have
-        assertDseIncompatibilities(table().compaction(CompactionParams.create(DateTieredCompactionStrategy.class, ImmutableMap.of("log", "all"))),
-                                   "table dse_settings.t: compaction option 'log' of DateTieredCompactionStrategy");
-        assertDseIncompatibilities(table().compaction(CompactionParams.create(MemoryOnlyStrategy.class, ImmutableMap.of("log", "all"))),
-                                   "table dse_settings.t: compaction option 'log' of MemoryOnlyStrategy");
-        assertDseIncompatibilities(tiered("TimeWindowStorageStrategy", "enabled", "true"),
-                                   "table dse_settings.t: compaction option 'enabled' of TieredCompactionStrategy");
-        assertDseIncompatibilities(tiered("DateTieredStorageStrategy", "bucket_low", "0.5"),
-                                   "table dse_settings.t: compaction option 'bucket_low' of TieredCompactionStrategy");
+        for (TableMetadata.Builder table : Arrays.asList(table().compaction(CompactionParams.create(DateTieredCompactionStrategy.class, ImmutableMap.of("max_window_size_seconds", "3600"))),
+                                                         tiered("TimeWindowStorageStrategy", "compaction_window_unit", "HOURS"),
+                                                         tiered("DateTieredStorageStrategy", "base_time_seconds", "60"),
+                                                         table().indexes(Indexes.of(customIndex("sasi", ImmutableMap.of("class_name", NoopIndex.DSE_SASI_INDEX, "target", "v")),
+                                                                                    customIndex("search", ImmutableMap.of("class_name", "com.datastax.bdp.search.solr.Cql3SolrSecondaryIndex", "target", "v"))))))
+            assertIncompatibilities(DSE, table);
+        assertIncompatibilities(DSE_6, table().compaction(CompactionParams.create(MemoryOnlyStrategy.class, ImmutableMap.of("mos_min_threshold", "4"))));
+        assertIncompatibilities(DSE_6, cfs("max_sstable_fragmentation", "10"));
+        assertIncompatibilities(DSE_6, table().compaction(CompactionParams.twcs(ImmutableMap.of("split_during_flush", "true"))));
+        assertIncompatibilities(DSE_6, table().indexes(Indexes.of(customIndex("config", ImmutableMap.of("class_name", NoopIndex.DSE_CONFIG_ONLY_INDEX)))));
+        // as DSE 5.1 stores them, and LCS's thresholds at their defaults, which this release gives every LCS table
+        for (TableMetadata.Builder table : Arrays.asList(cfs("max_multirow_sstable_count", "10"),
+                                                         table().compaction(CompactionParams.lcs(ImmutableMap.of())),
+                                                         table().flags(EnumSet.noneOf(TableMetadata.Flag.class))))
+            assertIncompatibilities(DSE_51, table);
+
+        // options the DSE release doesn't have
+        assertIncompatibilities(DSE, cfs("log", "all"), "table dse_settings.t: compaction option 'log' of CFSCompactionStrategy");
+        assertIncompatibilities(DSE_6, table().compaction(CompactionParams.create(DateTieredCompactionStrategy.class, ImmutableMap.of("log", "all"))),
+                                "table dse_settings.t: compaction option 'log' of DateTieredCompactionStrategy");
+        assertIncompatibilities(DSE_6, table().compaction(CompactionParams.create(MemoryOnlyStrategy.class, ImmutableMap.of("log", "all"))),
+                                "table dse_settings.t: compaction option 'log' of MemoryOnlyStrategy");
+        assertIncompatibilities(DSE_6, tiered("TimeWindowStorageStrategy", "enabled", "true"),
+                                "table dse_settings.t: compaction option 'enabled' of TieredCompactionStrategy");
+        assertIncompatibilities(DSE_6, tiered("DateTieredStorageStrategy", "bucket_low", "0.5"),
+                                "table dse_settings.t: compaction option 'bucket_low' of TieredCompactionStrategy");
+        assertIncompatibilities(DSE_51, table().compaction(CompactionParams.twcs(ImmutableMap.of("split_during_flush", "true"))),
+                                "table dse_settings.t: compaction option 'split_during_flush' of TimeWindowCompactionStrategy");
+        assertIncompatibilities(DSE_51, tiered("TimeWindowStorageStrategy", "split_during_flush", "true"),
+                                "table dse_settings.t: compaction option 'split_during_flush' of TieredCompactionStrategy");
     }
 
     /**
@@ -308,24 +308,15 @@ public class DseSchemaCompatibilityTest extends CQLTester
     }
 
     /**
-     * Asserts that both DSE releases find {@code incompatibilities} in an ALTER TABLE of the table {@code table} builds.
+     * Asserts that each of {@code targets} finds {@code incompatibilities} in an ALTER TABLE of the table {@code table}
+     * builds.
      */
-    private static void assertDseIncompatibilities(TableMetadata.Builder table, String... incompatibilities)
+    private static void assertIncompatibilities(SchemaCompatibility.Target[] targets, TableMetadata.Builder table, String... incompatibilities)
     {
         TableMetadata before = table.build();
         Keyspaces altered = keyspace(before.unbuild().comment("altered").build());
-        for (SchemaCompatibility.Target target : new SchemaCompatibility.Target[]{ SchemaCompatibility.Target.DSE_6_8, SchemaCompatibility.Target.DSE_6_9 })
+        for (SchemaCompatibility.Target target : targets)
             assertThat(SchemaCompatibility.incompatibilities(target, keyspace(before), altered)).as(target.toString()).containsExactly(incompatibilities);
-    }
-
-    /**
-     * Asserts that DSE 5.1 finds {@code incompatibilities} in an ALTER TABLE of the table {@code table} builds.
-     */
-    private static void assertDse51Incompatibilities(TableMetadata.Builder table, String... incompatibilities)
-    {
-        TableMetadata before = table.build();
-        Keyspaces altered = keyspace(before.unbuild().comment("altered").build());
-        assertThat(SchemaCompatibility.incompatibilities(SchemaCompatibility.Target.DSE_5_1, keyspace(before), altered)).containsExactly(incompatibilities);
     }
 
     private static Keyspaces keyspace(TableMetadata table)
@@ -336,6 +327,11 @@ public class DseSchemaCompatibilityTest extends CQLTester
     private static IndexMetadata customIndex(String name, Map<String, String> options)
     {
         return IndexMetadata.fromSchemaMetadata(name, IndexMetadata.Kind.CUSTOM, options);
+    }
+
+    private static TableMetadata.Builder cfs(String option, String value)
+    {
+        return table().compaction(CompactionParams.create(CFSCompactionStrategy.class, ImmutableMap.of("min_threshold", "2", option, value)));
     }
 
     private static TableMetadata.Builder tiered(String tieringStrategy, String option, String value)

@@ -85,7 +85,7 @@ public final class DseModeChecks
     private static final String DSE_ROWS_RESOURCE = "rows/";
     private static final String DSE_ROW_LEVEL_ACCESS_CONTROL = "DSE_RLACA";
     // the compaction strategies of DSE that dse_table_features_enabled keeps
-    private static final Set<String> DSE_TABLE_FEATURE_STRATEGIES = ImmutableSet.of("TieredCompactionStrategy", "MemoryOnlyStrategy");
+    private static final Set<String> DSE_TABLE_FEATURE_STRATEGIES = ImmutableSet.of("TieredCompactionStrategy", "MemoryOnlyStrategy", "CFSCompactionStrategy");
     // the compressors DSE has
     private static final Set<String> DSE_COMPRESSORS = ImmutableSet.of(LZ4Compressor.class.getName(),
                                                                        SnappyCompressor.class.getName(),
@@ -151,8 +151,8 @@ public final class DseModeChecks
 
     /**
      * Throws, naming them, if a node from DSE (see {@link ApacheUpgradePath#dseModeRecorded()}), starting after its
-     * schema has loaded, has tables on DSE's TieredCompactionStrategy or MemoryOnlyStrategy or DSE's SASI indexes
-     * without dse_table_features_enabled, which keeps them as they are once the node runs in NONE.
+     * schema has loaded, has tables on DSE's TieredCompactionStrategy, MemoryOnlyStrategy or CFSCompactionStrategy or
+     * DSE's SASI indexes without dse_table_features_enabled, which keeps them as they are once the node runs in NONE.
      */
     public static void validateDseTableFeatures()
     {

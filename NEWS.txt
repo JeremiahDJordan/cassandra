@@ -178,9 +178,9 @@ upgrade, full repair and which schema changes the cluster takes while DSE and up
 until every node runs in NONE with one schema version, such as incremental repair, how materialized views behave
 through the upgrade and after it, and going back.
 
-DSE's SASI indexes load, as indexes that maintain nothing, and CREATE and ALTER TABLE take DSE's TieredCompactionStrategy
-and MemoryOnlyStrategy, only with the new cassandra.yaml setting dse_table_features_enabled, which a cluster from DSE
-with such tables or indexes sets and keeps after the upgrade.
+DSE's SASI indexes load, as indexes that maintain nothing, and CREATE and ALTER TABLE take DSE's TieredCompactionStrategy,
+MemoryOnlyStrategy and the CFSCompactionStrategy of the CFS keyspaces left from DSE 5.1, only with the new cassandra.yaml
+setting dse_table_features_enabled, which a cluster from DSE with such tables or indexes sets and keeps after the upgrade.
 
 UPGRADING FROM HCD 1.2 (HCD-632)
 ================================

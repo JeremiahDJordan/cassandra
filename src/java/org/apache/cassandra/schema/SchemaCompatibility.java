@@ -122,6 +122,8 @@ public final class SchemaCompatibility
     }
 
     private static final String APACHE_PACKAGE = "org.apache.cassandra.";
+    // DSE's CFSCompactionStrategy, which this release has, checked as the strategies of its own package are
+    private static final String DSE_CFS_COMPACTION_STRATEGY = "com.datastax.bdp.hadoop.cfs.compaction.CFSCompactionStrategy";
 
     // SchemaConstants.NAME_LENGTH (cassandra-5.0.9)
     private static final int NAME_LENGTH = 48;
@@ -257,7 +259,7 @@ public final class SchemaCompatibility
     private static final Set<String> DSE_DATE_TIERED_STORAGE_OPTIONS = Sets.union(DSE_TIERED_OPTIONS, DATE_TIERED_OPTIONS);
 
     // the options of DSE's strategies are Apache's, with split_during_flush of TimeWindowCompactionStrategy, and those
-    // of DSE's DateTieredCompactionStrategy, MemoryOnlyStrategy and TieredCompactionStrategy; DSE loads
+    // of DSE's DateTieredCompactionStrategy, MemoryOnlyStrategy, TieredCompactionStrategy and CFSCompactionStrategy; DSE loads
     // UnifiedCompactionStrategy only with -Ddse.ucs.enabled=true (DSE 6.8.66 and 6.9.26 CompactionParams#classFromName
     // and the strategies' validateOptions)
     private static final Map<String, Set<String>> DSE_COMPACTION_STRATEGY_OPTIONS =
@@ -274,6 +276,11 @@ public final class SchemaCompatibility
                     .put("org.apache.cassandra.db.compaction.MemoryOnlyStrategy",
                          ImmutableSet.of("mos_min_threshold", "mos_max_threshold", "mos_max_active_compactions"))
                     .put(DSE_TIERED_COMPACTION_STRATEGY, DSE_TIME_WINDOW_STORAGE_OPTIONS)
+                    .put(DSE_CFS_COMPACTION_STRATEGY,
+                         ImmutableSet.<String>builder().addAll(THRESHOLD_OPTIONS)
+                                                       .addAll(SIZE_TIERED_OPTIONS)
+                                                       .add("max_sstable_fragmentation", "max_multirow_sstable_count")
+                                                       .build())
                     .build();
 
     // io/compress (DSE 6.8.66 and 6.9.26), apart from DSE's encrypting compressors
@@ -561,9 +568,14 @@ public final class SchemaCompatibility
         String strategy = compaction.klass().getName();
         Map<String, Set<String>> strategies = target == Target.DSE_5_1 ? DSE_51_COMPACTION_STRATEGY_OPTIONS
                                               : target.isDse() ? DSE_COMPACTION_STRATEGY_OPTIONS : COMPACTION_STRATEGY_OPTIONS;
-        if (!checkClass(element, "compaction strategy", strategy, strategies.keySet(), incompatibilities)
-            || !strategy.startsWith(APACHE_PACKAGE))
+        boolean checked = strategy.startsWith(APACHE_PACKAGE) || strategy.equals(DSE_CFS_COMPACTION_STRATEGY);
+        if (!checked)
             return;
+        if (!strategies.containsKey(strategy))
+        {
+            incompatibilities.add(String.format("%s: compaction strategy %s", element, strategy));
+            return;
+        }
 
         Set<String> strategyOptions = strategies.get(strategy);
         Set<String> commonOptions = COMPACTION_OPTIONS;

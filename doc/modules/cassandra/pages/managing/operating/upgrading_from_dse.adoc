@@ -51,7 +51,9 @@ replica. After going back to DSE 6.8, DSE builds the SASI index of the sstables 
 (`enabled: false` under `dsefs_options` and `alwayson_sql_options` in dse.yaml), and the summary statistics of the
 performance service (`enabled: false` under `cluster_summary_stats_options` and `db_summary_stats_options`). The Spark
 master and the summary statistics run under DSE leases, which upgraded nodes don't serve: the Spark master stops when a
-node with a replica of its lease upgrades.
+node with a replica of its lease upgrades. CFS keyspaces left from DSE 5.1 stay with Analytics turned off: their
+`sblocks` tables, on DSE's CFSCompactionStrategy, compact as size-tiered, as in DSE, with `dse_table_features_enabled:
+true`, kept while the CFS keyspaces exist.
 * NodeSync and the backup service, in the rolling restart described in <<dse-settings>>.
 * Transparent data encryption. Turn `system_info_encryption` off with a restart of each DSE node, with DSE's
 `system_key_directory` left in place. The restart puts `system.batches`, `system.paxos` and the `system_backups`
@@ -192,8 +194,8 @@ without `legacy_ssl_storage_port_enabled`. A node in a DSE mode doesn't retry a 
 change can take that long to show on them, also after the upgrade. DSE nodes cache passwords for `roles_validity_in_ms`,
 upgraded nodes for `credentials_validity` (2000 ms by default).
 * Copy `tiered_storage_options` from dse.yaml.
-* Set `dse_table_features_enabled: true` if the cluster has tables on TieredCompactionStrategy or MemoryOnlyStrategy, or
-SASI indexes, and keep it after the upgrade. Without it a node doesn't load SASI indexes, and CREATE and ALTER TABLE
+* Set `dse_table_features_enabled: true` if the cluster has tables on TieredCompactionStrategy, MemoryOnlyStrategy or
+CFSCompactionStrategy, or SASI indexes, and keep it after the upgrade. Without it a node doesn't load SASI indexes, and CREATE and ALTER TABLE
 replace these strategies with the default compaction. A node in a DSE mode, in `UPGRADING` after one, or at its first
 start in `NONE` doesn't start without it while such a table or index exists, and names them. Without it, don't create
 such a table or index on DSE nodes during the upgrade.
@@ -552,8 +554,8 @@ first. It doesn't start either, naming each, while DSE's node files in the metad
 DSE release than the mode's, or that it or a node it knew as a DSE node runs DSE Graph or Analytics.
 
 A node in a DSE mode, in `UPGRADING` after one, or at its first start in `NONE` doesn't start without
-`dse_table_features_enabled: true` while a table is on TieredCompactionStrategy or MemoryOnlyStrategy or a SASI index
-exists, and names them.
+`dse_table_features_enabled: true` while a table is on TieredCompactionStrategy, MemoryOnlyStrategy or
+CFSCompactionStrategy or a SASI index exists, and names them.
 
 === storage_compatibility_mode values
 

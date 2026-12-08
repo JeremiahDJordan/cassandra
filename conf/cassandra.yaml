@@ -408,7 +408,8 @@ partitioner: org.apache.cassandra.dht.Murmur3Partitioner
 #                 - /mnt2
 
 # Whether DSE's table features load: SASI indexes DSE created as indexes that maintain nothing, and DSE's
-# TieredCompactionStrategy and MemoryOnlyStrategy in CREATE and ALTER TABLE, which otherwise get the default compaction.
+# TieredCompactionStrategy, MemoryOnlyStrategy and CFSCompactionStrategy in CREATE and ALTER TABLE, which otherwise get
+# the default compaction.
 # A cluster upgraded from DSE with such tables or indexes sets it before the first node starts in a DSE mode and keeps
 # it after the upgrade.
 # dse_table_features_enabled: false

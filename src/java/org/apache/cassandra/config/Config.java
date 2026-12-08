@@ -1482,9 +1482,9 @@ public class Config
     public StorageCompatibilityMode storage_compatibility_mode;
 
     /**
-     * Whether DSE's table features load: its SASI indexes as indexes that maintain nothing, and its MemoryOnlyStrategy
-     * and TieredCompactionStrategy in CREATE and ALTER TABLE, which otherwise get the default compaction. A cluster
-     * upgraded from DSE keeps it on.
+     * Whether DSE's table features load: its SASI indexes as indexes that maintain nothing, and its MemoryOnlyStrategy,
+     * TieredCompactionStrategy and CFSCompactionStrategy in CREATE and ALTER TABLE, which otherwise get the default
+     * compaction. A cluster upgraded from DSE keeps it on.
      */
     public boolean dse_table_features_enabled = false;
 
