@@ -31,10 +31,12 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.SetType;
@@ -86,15 +88,24 @@ public class ColumnFilterTest
     private final CellPath path4 = CellPath.create(ByteBufferUtil.bytes(4));
 
 
+    private static final String CURRENT_VERSION = SystemKeyspace.CURRENT_VERSION.toString();
+
     @Parameterized.Parameters(name = "{index}: clusterMinVersion={0}")
     public static Collection<Object[]> data()
     {
-        return Arrays.asList(new Object[]{ "3.0" }, new Object[]{ "3.11" }, new Object[]{ "4.0-rc1" }, new Object[]{ "4.0" });
+        return Arrays.asList(new Object[]{ "3.0" }, new Object[]{ "3.11" }, new Object[]{ "4.0-rc1" }, new Object[]{ "4.0.0" }, new Object[]{ CURRENT_VERSION });
+    }
+
+    // a pre-4.0 node or a node on an older 4.0 release may widen a filter of queried statics to all statics
+    private boolean fetchesAllStatics(boolean returnStaticContentOnPartitionWithNoRows)
+    {
+        return "3.11".equals(clusterMinVersion) || "4.0.0".equals(clusterMinVersion) || (returnStaticContentOnPartitionWithNoRows && CURRENT_VERSION.equals(clusterMinVersion));
     }
 
     @BeforeClass
     public static void beforeClass()
     {
+        CassandraRelevantProperties.CLUSTER_VERSION_PROVIDER_MIN_STABLE_DURATION.setLong(0);
         DatabaseDescriptor.setConfig(new Config());
         DatabaseDescriptor.setSeedProvider(Arrays::asList);
         DatabaseDescriptor.setEndpointSnitch(new SimpleSnitch());
@@ -364,7 +375,7 @@ public class ColumnFilterTest
                 assertCellFetchedQueried(true, true, filter, v2, path0, path1, path2, path3, path4);
                 assertCellFetchedQueried(true, true, filter, s2, path0, path1, path2, path3, path4);
             }
-            else if ("3.11".equals(clusterMinVersion) || (returnStaticContentOnPartitionWithNoRows && "4.0".equals(clusterMinVersion)))
+            else if (fetchesAllStatics(returnStaticContentOnPartitionWithNoRows))
             {
                 assertEquals("*/[v1]", filter.toString());
                 assertEquals("v1", filter.toCQLString(Redaction.NONE));
@@ -415,7 +426,7 @@ public class ColumnFilterTest
                 assertCellFetchedQueried(true, true, filter, v2, path0, path1, path2, path3, path4);
                 assertCellFetchedQueried(true, true, filter, s2, path0, path1, path2, path3, path4);
             }
-            else if ("3.11".equals(clusterMinVersion) || (returnStaticContentOnPartitionWithNoRows && "4.0".equals(clusterMinVersion)))
+            else if (fetchesAllStatics(returnStaticContentOnPartitionWithNoRows))
             {
                 assertEquals("*/[s1]", filter.toString());
                 assertEquals("s1", filter.toCQLString(Redaction.NONE));
@@ -468,7 +479,7 @@ public class ColumnFilterTest
             assertCellFetchedQueried(true, true, filter, v2, path0, path1, path2, path3, path4);
             assertCellFetchedQueried(true, true, filter, s2, path0, path1, path2, path3, path4);
         }
-        else if ("3.11".equals(clusterMinVersion) || (returnStaticContentOnPartitionWithNoRows && "4.0".equals(clusterMinVersion)))
+        else if (fetchesAllStatics(returnStaticContentOnPartitionWithNoRows))
         {
             assertEquals("*/[v2[1]]", filter.toString());
             assertEquals("v2[1]", filter.toCQLString(Redaction.NONE));
@@ -519,7 +530,7 @@ public class ColumnFilterTest
             assertCellFetchedQueried(true, true, filter, v2, path0, path1, path2, path3, path4);
             assertCellFetchedQueried(true, true, filter, s2, path1, path0, path2, path3, path4);
         }
-        else if ("3.11".equals(clusterMinVersion) || (returnStaticContentOnPartitionWithNoRows && "4.0".equals(clusterMinVersion)))
+        else if (fetchesAllStatics(returnStaticContentOnPartitionWithNoRows))
         {
             assertEquals("*/[s2[1]]", filter.toString());
             assertEquals("s2[1]", filter.toCQLString(Redaction.NONE));
@@ -540,6 +551,25 @@ public class ColumnFilterTest
             assertCellFetchedQueried(true, true, filter, s2, path1);
             assertCellFetchedQueried(false, false, filter, s2, path0, path2, path3, path4);
         }
+    }
+
+    @Test
+    public void testRoundTripFrom40WhileOlderVersionsSeemPresent()
+    {
+        // built by a coordinator that only knows nodes on its own version
+        Util.setUpgradeFromVersion(CURRENT_VERSION);
+        ColumnFilter filter = ColumnFilter.selection(metadata, RegularAndStaticColumns.builder().add(s1).build(), false);
+        assertEquals("<all regulars>+[s1]/[s1]", filter.toString());
+
+        // decoded by a replica that considers the cluster as upgrading from an older version
+        Util.setUpgradeFromVersion("3.0");
+        testRoundTrip(filter, MessagingService.VERSION_40);
+
+        Util.setUpgradeFromVersion(CURRENT_VERSION);
+        filter = ColumnFilter.selection(metadata, RegularAndStaticColumns.builder().add(s1).build(), true);
+        assertEquals("*/[s1]", filter.toString());
+        Util.setUpgradeFromVersion("4.0-rc1");
+        testRoundTrip(filter, MessagingService.VERSION_40);
     }
 
     private void testRoundTrips(ColumnFilter cf)
