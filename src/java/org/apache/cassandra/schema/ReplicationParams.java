@@ -63,7 +63,7 @@ public final class ReplicationParams
     {
         this.klass = klass;
         this.options = ImmutableMap.copyOf(options);
-        this.hashCode = Objects.hashCode(this.klass, this.options);
+        this.hashCode = Objects.hashCode(this.klass.getName(), this.options);
     }
 
     @VisibleForTesting

@@ -173,7 +173,7 @@ public abstract class ConstraintFunction
     @Override
     public int hashCode()
     {
-        return Objects.hash(getClass(), name, columnName, args);
+        return Objects.hash(getClass().getName(), name, columnName, args);
     }
 
     protected void maybeThrowOnNonEmptyArguments(String constraintName)
