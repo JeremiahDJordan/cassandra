@@ -98,6 +98,7 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
         {
             bh.release();
             bh = Rebufferer.EMPTY; // prevents double release if the call below fails
+            buf = bh.buffer();
             bh = source.rebuffer(position);
             buf = bh.buffer();
             curOffset = position - bh.offset();
