@@ -369,20 +369,24 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
      */
     static <R extends AbstractRequest<R>> void start(PaxosPrepare prepare, Participants participants, Message<R> send, BiFunction<R, InetAddressAndPort, Response> selfHandler)
     {
-        boolean executeOnSelf = false;
+        R toSelf = null;
         for (int i = 0, size = participants.sizeOfPoll() ; i < size ; ++i)
         {
             InetAddressAndPort destination = participants.voter(i);
             boolean isPending = participants.electorate.isPending(destination);
+            Message<R> message = isPending ? withoutRead(send) : send;
             logger.trace("{} to {}", send.payload, destination);
             if (shouldExecuteOnSelf(destination))
-                executeOnSelf = true;
+                toSelf = message.payload;
             else
-                MessagingService.instance().sendWithCallback(isPending ? withoutRead(send) : send, destination, prepare);
+                MessagingService.instance().sendWithCallback(message, destination, prepare);
         }
 
-        if (executeOnSelf)
-            send.verb().stage.execute(() -> prepare.executeOnSelf(send.payload, selfHandler));
+        if (toSelf != null)
+        {
+            R request = toSelf;
+            send.verb().stage.execute(() -> prepare.executeOnSelf(request, selfHandler));
+        }
     }
 
     // TODO: extend Sync?
