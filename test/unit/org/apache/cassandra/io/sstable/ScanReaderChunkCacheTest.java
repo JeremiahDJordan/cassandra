@@ -28,6 +28,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -36,7 +37,6 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
-import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.compaction.IteratorFromCursor;
@@ -251,13 +251,7 @@ public class ScanReaderChunkCacheTest extends CQLTester
     {
         try (partitions)
         {
-            while (partitions.hasNext())
-            {
-                try (UnfilteredRowIterator partition = partitions.next())
-                {
-                    partition.forEachRemaining(unfiltered -> {});
-                }
-            }
+            Util.consume(partitions);
         }
     }
 }
