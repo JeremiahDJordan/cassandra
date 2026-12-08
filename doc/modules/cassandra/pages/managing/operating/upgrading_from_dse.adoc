@@ -62,12 +62,13 @@ encrypting compressor, run `nodetool upgradesstables -a <keyspace> <table>` on e
 encrypted until rewritten, and this release can't read them. A node in a DSE mode doesn't start while such an sstable is
 left, and names it.
 * Legacy materialized views (`system_schema.views.version` 0 or null) with more than one regular base column in their
-primary key, and materialized views of either format that filter with LIKE or OR, which this release doesn't maintain:
-DSE evaluates OR in a view's filter as AND, this release as OR. Create them again once every node runs in `NONE` with
-one schema version, without LIKE, which this release doesn't take in a view; a view created again with OR selects the
-rows that match either side. A node in a DSE mode, or in `UPGRADING` after one, doesn't start while one exists. Let the
-builds of the other views finish: such a node doesn't start while one of its views isn't built (`nodetool
-viewbuildstatus` shows every view built on every node). The other views keep working (<<materialized-views>>).
+primary key, which DSE can't maintain either: drop them as <<legacy-views-several-key-columns>> says. Materialized views
+of either format that filter with LIKE or OR, which this release doesn't maintain: DSE evaluates OR in a view's filter
+as AND, this release as OR. Create these again once every node runs in `NONE` with one schema version, without LIKE,
+which this release doesn't take in a view; a view created again with OR selects the rows that match either side. A node
+in a DSE mode, or in `UPGRADING` after one, doesn't start while one of these views exists. Let the builds of the other
+views finish: such a node doesn't start while one of its views isn't built (`nodetool viewbuildstatus` shows every view
+built on every node). The other views keep working (<<materialized-views>>).
 * Keyspaces on OldNetworkTopologyStrategy: ALTER them to NetworkTopologyStrategy.
 * NoopCompactionStrategy, which this release doesn't have: ALTER its tables to another strategy. Also remove the options
 `adaptive_starting_w`, `adaptive_min_w`, `adaptive_max_w` and `adaptive_gain` of UnifiedCompactionStrategy, which it
@@ -375,6 +376,30 @@ leave out.
 
 In a view of either format, CONTAINS on a frozen collection of decimals matches an element of equal value with another
 scale (`1.0` and `1.00`) on this release, and not on DSE.
+
+[#legacy-views-several-key-columns]
+=== Legacy views with several regular base columns in their key
+
+DSE 6.8 and 6.9 can't maintain a legacy view with more than one regular base column in its primary key: its build
+fails, and so does every write of the base table that reaches the view on a replica. Drop such a view on DSE before the
+upgrade:
+
+. Drop it with `DROP MATERIALIZED VIEW`, and check on every node that `system_schema.views` no longer has it: the drop
+can return an error after it is applied.
+. Restart each DSE node: until then, the writes to the base table keep failing on it. The restart replays the failed
+writes still in its commit log, also after a drain: before making a failed write again, check whether it was applied, as
+a list append or a counter update would apply twice.
+. Let the batchlog deliver the view updates of the replayed writes: wait until `system.batches` is empty on each node,
+which delivers a batch once it is old enough (twice the write request timeout by default; `nodetool replaybatchlog`
+delivers those due), and until no node's hints directory holds a hints file other than a `-Statistics.hints` file: the
+batchlog hands the updates for a view replica that is down to hints.
+Let the builds of the keyspace's other views finish (`nodetool viewbuildstatus`).
+. If any write to the base table failed, repair it on every node
+(`nodetool repair --full <keyspace> <table>`). DSE's repair leaves out a table with NodeSync on: turn NodeSync off on it
+for the repair (`ALTER TABLE ... WITH nodesync = {'enabled': 'false'}`).
+
+A view that replaces it in `NONE` can have at most one regular base column in its primary key. A view of DSE's format,
+created on DSE before the upgrade, can have more than one (<<views-several-key-columns>>).
 
 === Views of DSE's format
 
