@@ -597,7 +597,7 @@ public class StatementRestrictions
 
                 if (!clusteringColumnsRestrictions.isEmpty() && clusteringColumnsRestrictions.needFiltering())
                 {
-                    if (hasQueryableIndex || forView)
+                    if (hasQueryableIndex)
                     {
                         usesSecondaryIndexing = true;
                     }
