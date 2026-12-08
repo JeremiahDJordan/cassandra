@@ -27,6 +27,7 @@ import org.mockito.Mockito;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verify;
@@ -126,5 +127,38 @@ public class TailOverridingRebuffererTest
         assertEquals(0.123d, tor.getCrcCheckChance(), 0);
         verify(r).getCrcCheckChance();
         reset(r);
+    }
+
+    /**
+     * Before the cutoff, skips and counts use the source's arithmetic (here a file with holes); the tail from the
+     * cutoff on is contiguous.
+     */
+    @Test
+    public void testPositionForSkipAndRemainingBytes()
+    {
+        // a source of 32 bytes in chunks of 8, each holding 6 bytes of content followed by a hole of 2
+        when(r.remainingBytes(anyLong())).thenAnswer(inv -> Math.max(0, toLogical(32) - toLogical(inv.getArgument(0))));
+        when(r.positionForSkip(anyLong(), anyInt())).thenAnswer(inv -> {
+            long logical = toLogical(inv.getArgument(0)) + inv.<Integer>getArgument(1);
+            return (logical - 1) / 6 * 8 + (logical - 1) % 6 + 1;
+        });
+        Rebufferer tor = new TailOverridingRebufferer(r, 16, ByteBuffer.allocate(10));
+        assertEquals(26, tor.fileLength());
+
+        assertEquals(22, tor.remainingBytes(0));
+        assertEquals(14, tor.remainingBytes(10));
+        assertEquals(10, tor.remainingBytes(16));
+        assertEquals(6, tor.remainingBytes(20));
+        assertEquals(0, tor.remainingBytes(26));
+
+        assertEquals(10, tor.positionForSkip(4, 4));
+        assertEquals(24, tor.positionForSkip(10, 4 + 8));
+        assertEquals(26, tor.positionForSkip(10, (int) tor.remainingBytes(10)));
+        assertEquals(23, tor.positionForSkip(20, 3));
+    }
+
+    private static long toLogical(long position)
+    {
+        return position / 8 * 6 + Math.min(position % 8, 6);
     }
 }

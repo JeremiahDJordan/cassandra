@@ -323,6 +323,48 @@ public class EncryptedSequentialWriterTest extends SequentialWriterTest
     }
 
     @Test
+    public void testSkipAndBytesRemainingAcrossHoles() throws IOException
+    {
+        File tempFile = createTempFile("skip_across_holes", ".txt");
+        int maxBytesInPage = EncryptedSequentialWriter.maxBytesInPage(AESEncryptor);
+        try
+        {
+            try (EncryptedSequentialWriter writer = new EncryptedSequentialWriter(tempFile, SequentialWriterOption.DEFAULT, AESEncryptor))
+            {
+                byte[] data = new byte[2 * maxBytesInPage];
+                new Random(42).nextBytes(data);
+                writer.write(data);
+                writer.finish();
+            }
+
+            for (boolean mmapped : new boolean[]{ false, true })
+            {
+                try (FileHandle.Builder builder = new FileHandle.Builder(tempFile)
+                .withCompressionMetadata(CompressionMetadata.encryptedOnly(AESEncryptorParams))
+                .mmapped(mmapped);
+                     FileHandle fh = builder.complete();
+                     RandomAccessReader reader = fh.createReader())
+                {
+                    assertEquals(2 * maxBytesInPage, reader.bytesRemaining());
+
+                    // one byte left in the first chunk, then the whole second chunk, then the end of the data
+                    reader.seek(maxBytesInPage - 1);
+                    assertEquals(maxBytesInPage + 1, reader.bytesRemaining());
+                    assertEquals(maxBytesInPage + 1, reader.skipBytes(maxBytesInPage + 2));
+                    assertEquals(reader.length(), reader.getFilePointer());
+                    assertEquals(0, reader.bytesRemaining());
+                    assertEquals(0, reader.skipBytes(1));
+                    assertEquals(reader.length(), reader.getFilePointer());
+                }
+            }
+        }
+        finally
+        {
+            tempFile.delete();
+        }
+    }
+
+    @Test
     public void emptyFileTest() throws IOException
     {
         File tempFile = createTempFile("empty", ".txt");

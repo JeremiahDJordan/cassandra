@@ -46,6 +46,18 @@ public interface ReaderFileProxy extends AutoCloseable
     }
 
     /**
+     * Returns the number of bytes of content between {@code position} and {@link #fileLength()}, not counting holes
+     * (see {@link #adjustPosition}), or 0 if {@code position} is not before {@link #fileLength()}. For an encrypted
+     * file this is only an upper bound when a chunk is partially filled and padded on disk (e.g. the last chunk of
+     * the row index).
+     * Overridden by EncryptedChunkReader to properly account for holes.
+     */
+    default long remainingBytes(long position)
+    {
+        return Math.max(0, fileLength() - position);
+    }
+
+    /**
      * Needed for tests. Returns the table's CRC check chance, which is only set for compressed tables.
      */
     double getCrcCheckChance();

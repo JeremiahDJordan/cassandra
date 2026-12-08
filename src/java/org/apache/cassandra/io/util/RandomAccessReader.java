@@ -293,9 +293,13 @@ public class RandomAccessReader extends RebufferingInputStream implements FileDa
         return current() == length();
     }
 
+    /**
+     * @return the number of bytes between the file pointer and {@link #length()}, not counting holes (see
+     * {@link ReaderFileProxy#remainingBytes})
+     */
     public long bytesRemaining()
     {
-        return length() - getFilePointer();
+        return rebufferer.remainingBytes(getFilePointer());
     }
 
     @Override
@@ -374,10 +378,13 @@ public class RandomAccessReader extends RebufferingInputStream implements FileDa
         }
 
         long current = getFilePointer();
-        long newPosition = rebufferer.positionForSkip(current, n);
-        long adjustedForSize = Math.min(newPosition, length());
-        seek(adjustedForSize);
-        return n + (int) (adjustedForSize - newPosition);
+        long remaining = rebufferer.remainingBytes(current);
+        if (remaining <= 0)
+            return 0;
+        if (n > remaining)
+            n = (int) remaining;
+        seek(rebufferer.positionForSkip(current, n));
+        return n;
     }
 
     /**

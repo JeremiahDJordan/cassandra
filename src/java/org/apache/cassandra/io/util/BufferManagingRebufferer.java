@@ -96,6 +96,12 @@ public abstract class BufferManagingRebufferer implements Rebufferer, Rebufferer
     }
 
     @Override
+    public long remainingBytes(long position)
+    {
+        return source.remainingBytes(position);
+    }
+
+    @Override
     public BufferHolder rebuffer(long position)
     {
         offset = alignedPosition(position);

@@ -94,6 +94,23 @@ public abstract class EncryptedChunkReader extends AbstractReaderFileProxy imple
         return currentPosition + bytesToSkip;
     }
 
+    @Override
+    public long remainingBytes(long position)
+    {
+        if (position >= fileLength())
+            return 0;
+        return toLogical(fileLength()) - toLogical(position);
+    }
+
+    /**
+     * Converts a file position to the number of usable bytes before it. A position inside a hole maps to the usable end
+     * of its chunk.
+     */
+    private long toLogical(long position)
+    {
+        return position / CHUNK_SIZE * maxBytesInPage + Math.min(inChunkOffset(position), maxBytesInPage);
+    }
+
     private static long inChunkOffset(long position)
     {
         return position & (CHUNK_SIZE - 1);
