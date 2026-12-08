@@ -68,7 +68,7 @@ public class RMIServerSocketFactoryImpl implements RMIServerSocketFactory
 
     public int hashCode()
     {
-        return RMIServerSocketFactoryImpl.class.hashCode();
+        return RMIServerSocketFactoryImpl.class.getName().hashCode();
     }
 }
 
