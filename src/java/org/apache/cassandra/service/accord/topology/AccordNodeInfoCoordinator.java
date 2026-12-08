@@ -284,6 +284,8 @@ public class AccordNodeInfoCoordinator implements TopologyListener, IEndpointSta
     {
         synchronized (this)
         {
+            if (shutdown)
+                return;
             shutdown = true;
         }
 

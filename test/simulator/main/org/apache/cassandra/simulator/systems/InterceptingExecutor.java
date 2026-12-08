@@ -36,6 +36,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 
 import org.apache.cassandra.concurrent.ExecutorPlus;
+import org.apache.cassandra.concurrent.Interruptible;
 import org.apache.cassandra.concurrent.LocalAwareExecutorPlus;
 import org.apache.cassandra.concurrent.LocalAwareSequentialExecutorPlus;
 import org.apache.cassandra.concurrent.ScheduledExecutorPlus;
@@ -1075,6 +1076,37 @@ public interface InterceptingExecutor extends OrderOn
         public ScheduledFuture<?> scheduleWithFixedDelay(Runnable command, long initialDelay, long delay, TimeUnit unit)
         {
             return new NotScheduledFuture<>();
+        }
+    }
+
+    static class DiscardingInterruptible implements Interruptible
+    {
+        @Override
+        public void interrupt()
+        {
+        }
+
+        @Override
+        public boolean isTerminated()
+        {
+            return true;
+        }
+
+        @Override
+        public void shutdown()
+        {
+        }
+
+        @Override
+        public Object shutdownNow()
+        {
+            return null;
+        }
+
+        @Override
+        public boolean awaitTermination(long timeout, TimeUnit units)
+        {
+            return true;
         }
     }
 }

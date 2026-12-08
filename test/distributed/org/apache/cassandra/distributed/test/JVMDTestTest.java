@@ -37,6 +37,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.LogAction;
+import org.apache.cassandra.service.accord.AccordService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 
@@ -93,6 +94,41 @@ public class JVMDTestTest extends TestBaseImpl
                       .as("Unable to find 'ERROR', 'isolatedExecutor', and 'Exception in thread'")
                       .isNotEmpty();
         }
+    }
+
+    @Test
+    public void shutdownDeclaresAccordStatus() throws Throwable
+    {
+        LogAction node3Logs;
+        long node3Mark;
+        int node3Id;
+        try (Cluster cluster = init(Cluster.build(3).withConfig(c -> c.set("accord.enabled", "true")).start()))
+        {
+            LogAction node2Logs = cluster.get(2).logs();
+            node3Logs = cluster.get(3).logs();
+            int node2Id = cluster.get(2).callOnInstance(() -> AccordService.nodeId().id);
+            node3Id = cluster.get(3).callOnInstance(() -> AccordService.nodeId().id);
+            // read the logs while the nodes run too: a node's log reader comes from its class loader, which closes
+            // when the node stops, so its classes must be loaded by then
+            long node2Mark = node2Logs.mark();
+            node3Mark = node3Logs.mark();
+            assertDeclaredShutdown(node2Logs, node2Mark, node2Id, false);
+            assertDeclaredShutdown(node3Logs, node3Mark, node3Id, false);
+
+            cluster.get(2).shutdown().get(1, TimeUnit.MINUTES);
+            assertDeclaredShutdown(node2Logs, node2Mark, node2Id, true);
+        }
+        assertDeclaredShutdown(node3Logs, node3Mark, node3Id, true);
+    }
+
+    private static void assertDeclaredShutdown(LogAction logs, long mark, int accordId, boolean declared)
+    {
+        Assertions.assertThat(logs.grep(mark, "Could not apply update").getResult()).isEmpty();
+        List<String> enacted = logs.grep(mark, "Enacted AccordChangeNodeInfo\\{node=" + accordId + ", delta=\\{status=SHUTDOWN").getResult();
+        if (declared)
+            Assertions.assertThat(enacted).isNotEmpty();
+        else
+            Assertions.assertThat(enacted).isEmpty();
     }
 
     @Test

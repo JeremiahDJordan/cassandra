@@ -51,8 +51,9 @@ public class InfiniteLoopExecutor implements Interruptible
     @Shared(scope = Shared.Scope.SIMULATION)
     public enum InternalState { SHUTTING_DOWN_NOW, TERMINATED }
 
+    /** SAFE loops run as simulated threads, UNSAFE ones as real threads, and DISCARD ones don't run in simulations */
     @Shared(scope = Shared.Scope.SIMULATION)
-    public enum SimulatorSafe { SAFE, UNSAFE }
+    public enum SimulatorSafe { SAFE, UNSAFE, DISCARD }
 
     @Shared(scope = Shared.Scope.SIMULATION)
     public enum Interrupts    { SYNCHRONIZED, UNSYNCHRONIZED }

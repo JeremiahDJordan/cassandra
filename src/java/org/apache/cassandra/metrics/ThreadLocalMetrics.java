@@ -47,7 +47,7 @@ import io.netty.util.concurrent.FastThreadLocalThread;
 
 import static com.google.common.collect.ImmutableList.of;
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
-import static org.apache.cassandra.concurrent.InfiniteLoopExecutor.SimulatorSafe.UNSAFE;
+import static org.apache.cassandra.concurrent.InfiniteLoopExecutor.SimulatorSafe.DISCARD;
 import static org.apache.cassandra.utils.ExecutorUtils.shutdownAndWait;
 
 /**
@@ -120,7 +120,8 @@ public class ThreadLocalMetrics
 
     static
     {
-        cleaner = executorFactory().infiniteLoop("ThreadLocalMetrics-Cleaner", ThreadLocalMetrics::cleanupOneReference, UNSAFE);
+        // runs when the garbage collector frees a metric, which a simulation can't reproduce
+        cleaner = executorFactory().infiniteLoop("ThreadLocalMetrics-Cleaner", ThreadLocalMetrics::cleanupOneReference, DISCARD);
     }
 
     // we assume that counterValues can be only extended
@@ -181,11 +182,16 @@ public class ThreadLocalMetrics
 
     static void destroyWhenUnreachable(Object referent, int metricId)
     {
+        // nothing drains the queue once the cleaner has stopped, or in simulations, where it never runs
+        if (cleaner.isTerminated())
+            return;
         phantomReferences.add(new MetricIdReference(referent, referenceQueue, metricId));
     }
 
     static void destroyWhenUnreachable(Object referent, MetricCleaner metricCleaner)
     {
+        if (cleaner.isTerminated())
+            return;
         phantomReferences.add(new MetricCleanerReference(referent, referenceQueue, metricCleaner));
     }
 

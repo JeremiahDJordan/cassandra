@@ -22,8 +22,10 @@ import java.net.ConnectException;
 import java.net.InetSocketAddress;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.spi.SelectorProvider;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeoutException;
 
@@ -33,7 +35,6 @@ import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSession;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.collect.ImmutableList;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -181,11 +182,13 @@ public final class SocketFactory
     }
 
     private final Provider provider;
-    private final EventLoopGroup acceptGroup;
-    private final EventLoopGroup defaultGroup;
+    // created on first use: shutting down a group starts its threads even if the group was never used
+    private EventLoopGroup acceptGroup;
+    private EventLoopGroup defaultGroup;
     // we need a separate EventLoopGroup for outbound streaming because sendFile is blocking
-    private final EventLoopGroup outboundStreamingGroup;
+    private EventLoopGroup outboundStreamingGroup;
     private volatile NonBlockingRateLimiter outboundConnectionRateLimiter;
+    private boolean isShutdown;
     final ExecutorService synchronousWorkExecutor = executorFactory().pooled("Messaging-SynchronousWork", Integer.MAX_VALUE);
 
     SocketFactory()
@@ -202,9 +205,6 @@ public final class SocketFactory
     public SocketFactory(Provider provider, NonBlockingRateLimiter rateLimiter)
     {
         this.provider = provider;
-        this.acceptGroup = provider.makeEventLoopGroup(1, "Messaging-AcceptLoop");
-        this.defaultGroup = provider.makeEventLoopGroup(EVENT_THREADS, NamedThreadFactory.globalPrefix() + "Messaging-EventLoop");
-        this.outboundStreamingGroup = provider.makeEventLoopGroup(EVENT_THREADS, "Streaming-EventLoop");
         this.outboundConnectionRateLimiter = rateLimiter;
     }
 
@@ -222,6 +222,20 @@ public final class SocketFactory
         }
     }
 
+    private EventLoopGroup newEventLoopGroup(int threadCount, String threadNamePrefix)
+    {
+        if (isShutdown)
+            throw new RejectedExecutionException("SocketFactory is shut down");
+        return provider.makeEventLoopGroup(threadCount, threadNamePrefix);
+    }
+
+    private synchronized EventLoopGroup acceptGroup()
+    {
+        if (acceptGroup == null)
+            acceptGroup = newEventLoopGroup(1, "Messaging-AcceptLoop");
+        return acceptGroup;
+    }
+
     Bootstrap newClientBootstrap(EventLoop eventLoop, int tcpUserTimeoutInMS)
     {
         if (eventLoop == null)
@@ -237,7 +251,7 @@ public final class SocketFactory
 
     ServerBootstrap newServerBootstrap()
     {
-        return new ServerBootstrap().group(acceptGroup, defaultGroup).channelFactory(provider.serverChannelFactory());
+        return new ServerBootstrap().group(acceptGroup(), defaultGroup()).channelFactory(provider.serverChannelFactory());
     }
 
     /**
@@ -295,13 +309,17 @@ public final class SocketFactory
                 ')';
     }
 
-    EventLoopGroup defaultGroup()
+    synchronized EventLoopGroup defaultGroup()
     {
+        if (defaultGroup == null)
+            defaultGroup = newEventLoopGroup(EVENT_THREADS, NamedThreadFactory.globalPrefix() + "Messaging-EventLoop");
         return defaultGroup;
     }
 
-    public EventLoopGroup outboundStreamingGroup()
+    public synchronized EventLoopGroup outboundStreamingGroup()
     {
+        if (outboundStreamingGroup == null)
+            outboundStreamingGroup = newEventLoopGroup(EVENT_THREADS, "Streaming-EventLoop");
         return outboundStreamingGroup;
     }
 
@@ -325,18 +343,34 @@ public final class SocketFactory
         }
     }
 
+    private synchronized List<EventLoopGroup> eventLoopGroups()
+    {
+        List<EventLoopGroup> groups = new ArrayList<>(3);
+        if (acceptGroup != null)
+            groups.add(acceptGroup);
+        if (defaultGroup != null)
+            groups.add(defaultGroup);
+        if (outboundStreamingGroup != null)
+            groups.add(outboundStreamingGroup);
+        return groups;
+    }
+
     public void shutdownNow()
     {
-        acceptGroup.shutdownGracefully(0, 2, SECONDS);
-        defaultGroup.shutdownGracefully(0, 2, SECONDS);
-        outboundStreamingGroup.shutdownGracefully(0, 2, SECONDS);
+        synchronized (this)
+        {
+            isShutdown = true;
+        }
+        for (EventLoopGroup group : eventLoopGroups())
+            group.shutdownGracefully(0, 2, SECONDS);
         synchronousWorkExecutor.shutdownNow();
     }
 
     void awaitTerminationUntil(long deadlineNanos) throws InterruptedException, TimeoutException
     {
-        List<ExecutorService> groups = ImmutableList.of(acceptGroup, defaultGroup, outboundStreamingGroup, synchronousWorkExecutor);
-        ExecutorUtils.awaitTerminationUntil(deadlineNanos, groups);
+        List<ExecutorService> executors = new ArrayList<>(eventLoopGroups());
+        executors.add(synchronousWorkExecutor);
+        ExecutorUtils.awaitTerminationUntil(deadlineNanos, executors);
     }
 
     static boolean isConnectionReset(Throwable t)

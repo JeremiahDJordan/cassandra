@@ -20,6 +20,7 @@ package org.apache.cassandra.distributed.impl;
 
 import java.io.IOException;
 import java.lang.annotation.Annotation;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
@@ -44,6 +45,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.BiPredicate;
@@ -101,6 +103,7 @@ import org.apache.cassandra.distributed.shared.ShutdownException;
 import org.apache.cassandra.distributed.shared.Versions;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.AssertionUtils;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Isolated;
@@ -320,6 +323,9 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
     {
         private final IInstanceConfig config;
         private volatile IInvokableInstance delegate;
+        // a node that is shutting down still receives responses, so its own requests complete, until its shutdown
+        // completes; weak, so a stopped node's class loader can still be collected
+        private volatile WeakReference<IInvokableInstance> stopping;
         private volatile Versions.Version version;
         @GuardedBy("this")
         private volatile boolean isShutdown = true;
@@ -446,6 +452,7 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
             if (isRunning())
                 throw new IllegalStateException("Can not start a instance that is already running");
             isShutdown = false;
+            stopping = null;
             // if the delegate isn't running, remove so it can be recreated
             if (delegate != null && delegate.isShutdown())
                 delegate = null;
@@ -502,6 +509,7 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
         {
             if (isShutdown())
                 throw new IllegalStateException("Instance is not running, so can not be shutdown");
+            stopping = new WeakReference<>(delegate);
             isShutdown = true;
             Future<Void> future = delegate.shutdown(graceful);
             delegate = null;
@@ -543,7 +551,24 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
         {
             IInvokableInstance delegate = this.delegate;
             if (isRunning() && delegate != null) // since we sync directly on the other node, we drop messages immediately if we are shutdown
+            {
                 delegate.receiveMessage(message);
+                return;
+            }
+
+            WeakReference<IInvokableInstance> ref = this.stopping;
+            IInvokableInstance stopping = ref == null ? null : ref.get();
+            if (stopping == null || stopping.isShutdown())
+                return;
+            try
+            {
+                if (Verb.fromId(message.verb()).isResponse())
+                    stopping.receiveMessage(message);
+            }
+            catch (RejectedExecutionException | IllegalArgumentException ignore)
+            {
+                // the node finished shutting down, or the verb is unknown to this version
+            }
         }
 
         @Override
@@ -1190,36 +1215,95 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
         logger.info("Closing cluster {}", this.clusterId);
         FBUtilities.closeQuietly(instanceInitializer);
 
+        try
+        {
+            runPreShutdownHooks();
+            List<Future<?>> futures = new ArrayList<>();
+            futures = instances.stream()
+                               .filter(i -> !i.isShutdown())
+                               .map(IInstance::shutdown)
+                               .collect(Collectors.toList());
+            try
+            {
+                FBUtilities.waitOnFutures(futures, 1L, TimeUnit.MINUTES);
+            }
+            catch (Throwable t)
+            {
+                IllegalStateException leak = checkForThreadLeaks();
+                if (leak != null)
+                {
+                    leak.initCause(t);
+                    throw leak;
+                }
+                throw t;
+            }
+            instances.clear();
+            instanceMap.clear();
+            PathUtils.setDeletionListener(ignore -> {});
+            // Make sure to only delete directory when threads are stopped
+            if (Files.exists(root) && futures.stream().allMatch(f -> f.isDone()))
+                PathUtils.deleteRecursive(root);
+            else
+                logger.error("Not removing directories, as some instances haven't fully stopped.");
+            checkAndResetUncaughtExceptions();
+            //checkForThreadLeaks();
+            //withThreadLeakCheck(futures);
+        }
+        finally
+        {
+            // before JDK 19, until destroyed, the thread group stays in its parent and keeps the cluster and its nodes'
+            // classes reachable; a thread still running in a node's group fails the destroy, but only after the node
+            // groups are detached from it
+            try
+            {
+                clusterThreadGroup.destroy();
+            }
+            catch (IllegalThreadStateException ignore)
+            {
+            }
+        }
+    }
+
+    /**
+     * Runs the nodes' pre-shutdown hooks while all of them, CMS members included, are still up. Run during the parallel
+     * shutdown, a node's Accord SHUTDOWN declaration would wait on CMS members that are stopping too. Each node's
+     * shutdown runs the hooks again, and they don't declare again.
+     */
+    private void runPreShutdownHooks()
+    {
         List<Future<?>> futures = new ArrayList<>();
-        futures = instances.stream()
-                           .filter(i -> !i.isShutdown())
-                           .map(IInstance::shutdown)
-                           .collect(Collectors.toList());
+        for (I instance : instances)
+        {
+            try
+            {
+                // older versions have no pre-shutdown hooks
+                if (instance instanceof IInvokableInstance && !instance.isShutdown()
+                    && instance.getReleaseVersionString().equals(FBUtilities.getReleaseVersionString()))
+                    futures.add(((IInvokableInstance) instance).asyncRunsOnInstance(new RunPreShutdownHooks()).call());
+            }
+            catch (Throwable t)
+            {
+                logger.warn("Failed to run the pre-shutdown hooks of node {} before shutting it down", instance.config().num(), t);
+            }
+        }
         try
         {
             FBUtilities.waitOnFutures(futures, 1L, TimeUnit.MINUTES);
         }
         catch (Throwable t)
         {
-            IllegalStateException leak = checkForThreadLeaks();
-            if (leak != null)
-            {
-                leak.initCause(t);
-                throw leak;
-            }
-            throw t;
+            logger.warn("Failed to run the nodes' pre-shutdown hooks before shutting them down", t);
         }
-        instances.clear();
-        instanceMap.clear();
-        PathUtils.setDeletionListener(ignore -> {});
-        // Make sure to only delete directory when threads are stopped
-        if (Files.exists(root) && futures.stream().allMatch(f -> f.isDone()))
-            PathUtils.deleteRecursive(root);
-        else
-            logger.error("Not removing directories, as some instances haven't fully stopped.");
-        checkAndResetUncaughtExceptions();
-        //checkForThreadLeaks();
-        //withThreadLeakCheck(futures);
+    }
+
+    // not a lambda, which would load AbstractCluster in the node's class loader
+    private static class RunPreShutdownHooks implements IIsolatedExecutor.SerializableRunnable
+    {
+        @Override
+        public void run()
+        {
+            StorageService.instance.runPreShutdownHooks();
+        }
     }
 
     @Override
