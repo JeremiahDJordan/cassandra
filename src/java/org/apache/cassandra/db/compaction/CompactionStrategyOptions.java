@@ -208,7 +208,7 @@ public class CompactionStrategyOptions
     @Override
     public int hashCode()
     {
-        return Objects.hash(klass, options);
+        return Objects.hash(klass.getName(), options);
     }
 
     private Map<String, String> validate()
