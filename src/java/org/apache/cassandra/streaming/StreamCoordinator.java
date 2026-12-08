@@ -25,6 +25,7 @@ import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.DseModeChecks;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.utils.TimeUUID;
@@ -101,19 +102,14 @@ public class StreamCoordinator
 
     public void connect(StreamResultFuture future)
     {
-        try
+        String refusal = streamOperation == StreamOperation.REPAIR
+                         ? null
+                         : DseModeChecks.refusalInDseMode(streamOperation.getDescription() + " stream", DseModeChecks.STREAMS_ONLY_FOR_REPAIR);
+        if (refusal != null)
         {
-            for (StreamSession session : getAllStreamSessions())
-            {
-                if (session.isWithDse6Node())
-                    StreamSession.checkOperationWithDse6Node(streamOperation, session.peer);
-            }
-        }
-        catch (IllegalStateException e)
-        {
-            logger.error("[Stream #{}] {}", future.planId, e.getMessage());
+            logger.error("[Stream #{}] {}", future.planId, refusal);
             // failing every session releases what they hold
-            getAllStreamSessions().forEach(session -> session.failUnstarted(e.getMessage()));
+            getAllStreamSessions().forEach(session -> session.failUnstarted(refusal));
             return;
         }
 

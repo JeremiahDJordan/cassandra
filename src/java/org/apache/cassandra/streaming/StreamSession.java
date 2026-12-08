@@ -279,16 +279,6 @@ public class StreamSession
         this.previewKind = previewKind;
     }
 
-    /**
-     * Throws unless {@code operation} is a repair: this release streams with a DSE 6 node only for repair.
-     */
-    static void checkOperationWithDse6Node(StreamOperation operation, InetAddressAndPort peer)
-    {
-        if (operation != StreamOperation.REPAIR)
-            throw new IllegalStateException(String.format("Refusing a %s stream session with DSE 6 node %s: only repair streams with DSE 6 nodes",
-                                                          operation.getDescription(), peer));
-    }
-
     public boolean isFollower()
     {
         return isFollower;
