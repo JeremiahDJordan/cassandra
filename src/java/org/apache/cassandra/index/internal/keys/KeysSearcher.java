@@ -31,6 +31,7 @@ import org.apache.cassandra.db.rows.*;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.index.internal.CassandraIndexSearcher;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.Throwables;
 
 public class KeysSearcher extends CassandraIndexSearcher
 {
@@ -104,7 +105,18 @@ public class KeysSearcher extends CassandraIndexSearcher
 
                     if (dataIter != null)
                     {
-                        if (dataIter.isEmpty())
+                        boolean isEmpty;
+                        try
+                        {
+                            isEmpty = dataIter.isEmpty();
+                        }
+                        catch (RuntimeException | Error e)
+                        {
+                            Throwables.perform(e, dataIter::close);
+                            throw e;
+                        }
+
+                        if (isEmpty)
                             dataIter.close();
                         else
                             next = dataIter;
@@ -120,9 +132,11 @@ public class KeysSearcher extends CassandraIndexSearcher
 
             public void close()
             {
-                indexHits.close();
-                if (next != null)
-                    next.close();
+                try (UnfilteredRowIterator toClose = next)
+                {
+                    next = null;
+                    indexHits.close();
+                }
             }
         };
     }
@@ -144,20 +158,24 @@ public class KeysSearcher extends CassandraIndexSearcher
                                                 WriteContext ctx,
                                                 int nowInSec)
     {
-        Row data = iterator.staticRow();
-        if (index.isStale(data, indexedValue, nowInSec))
+        try
         {
+            Row data = iterator.staticRow();
+            if (!index.isStale(data, indexedValue, nowInSec))
+                return iterator;
+
             // Index is stale, remove the index entry and ignore
             index.deleteStaleEntry(index.getIndexCfs().decorateKey(indexedValue),
                                    makeIndexClustering(iterator.partitionKey().getKey(), Clustering.EMPTY),
                                    new DeletionTime(indexHit.primaryKeyLivenessInfo().timestamp(), nowInSec),
                                    ctx);
-            iterator.close();
-            return null;
         }
-        else
+        catch (RuntimeException | Error e)
         {
-            return iterator;
+            Throwables.perform(e, iterator::close);
+            throw e;
         }
+        iterator.close();
+        return null;
     }
 }
