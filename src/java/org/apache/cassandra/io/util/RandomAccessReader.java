@@ -69,7 +69,10 @@ public class RandomAccessReader extends RebufferingInputStream implements FileDa
 
     private void reBufferAt(long position)
     {
-        position = rebufferer.adjustPosition(position);
+        // For files with holes (see EncryptedChunkReader) length() may be the start of the last chunk's hole, which
+        // adjustPosition would move to the physical end of the file, where there is no chunk to read.
+        if (position != length())
+            position = rebufferer.adjustPosition(position);
         bufferHolder.release();
         if (position == length())
         {

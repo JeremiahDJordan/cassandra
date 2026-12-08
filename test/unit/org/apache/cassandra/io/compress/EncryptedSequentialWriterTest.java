@@ -285,6 +285,44 @@ public class EncryptedSequentialWriterTest extends SequentialWriterTest
     }
 
     @Test
+    public void testSeekToLengthAtHoleStart() throws IOException
+    {
+        File tempFile = createTempFile("seek_to_length", ".txt");
+        int maxBytesInPage = EncryptedSequentialWriter.maxBytesInPage(AESEncryptor);
+        try
+        {
+            try (EncryptedSequentialWriter writer = new EncryptedSequentialWriter(tempFile, SequentialWriterOption.DEFAULT, AESEncryptor))
+            {
+                // two full chunks: the length of the data is the start of the hole at the end of the second chunk
+                byte[] data = new byte[2 * maxBytesInPage];
+                new Random(42).nextBytes(data);
+                writer.write(data);
+                writer.finish();
+            }
+
+            for (boolean mmapped : new boolean[]{ false, true })
+            {
+                try (FileHandle.Builder builder = new FileHandle.Builder(tempFile)
+                .withCompressionMetadata(CompressionMetadata.encryptedOnly(AESEncryptorParams))
+                .mmapped(mmapped);
+                     FileHandle fh = builder.complete();
+                     RandomAccessReader reader = fh.createReader())
+                {
+                    assertEquals(CHUNK_SIZE + maxBytesInPage, reader.length());
+                    reader.seek(reader.length());
+                    assertEquals(reader.length(), reader.getFilePointer());
+                    assertTrue(reader.isEOF());
+                    assertEquals(-1, reader.read());
+                }
+            }
+        }
+        finally
+        {
+            tempFile.delete();
+        }
+    }
+
+    @Test
     public void emptyFileTest() throws IOException
     {
         File tempFile = createTempFile("empty", ".txt");
