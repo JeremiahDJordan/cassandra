@@ -150,6 +150,19 @@ public class TableMetricsTest
     }
 
     @Test
+    public void testSSTablesPerReadOfMissingPartition()
+    {
+        ColumnFamilyStore cfs = recreateTable();
+        assertEquals(0, cfs.metric.sstablesPerReadHistogram.cf.getCount());
+
+        session.execute(String.format("SELECT * FROM %s.%s WHERE id = 1 AND val1 = 'a'", KEYSPACE, TABLE));
+        assertEquals(1, cfs.metric.sstablesPerReadHistogram.cf.getCount());
+
+        session.execute(String.format("SELECT * FROM %s.%s WHERE id = 1", KEYSPACE, TABLE));
+        assertEquals(2, cfs.metric.sstablesPerReadHistogram.cf.getCount());
+    }
+
+    @Test
     public void testPreparedStatementsExecuted()
     {
         ColumnFamilyStore cfs = recreateTable();
