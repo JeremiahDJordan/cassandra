@@ -53,6 +53,7 @@ public class PercentileSpeculativeRetryPolicy implements SpeculativeRetryPolicy
         return calculateThreshold(latency.getPercentileSnapshot(), existingValue);
     }
 
+    @Override
     public long calculateThreshold(Snapshot snapshot, long existingValue)
     {
         if (snapshot.size() <= 0)

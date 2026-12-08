@@ -619,6 +619,9 @@ public class DatabaseDescriptor
 
         validateUpperBoundStreamingConfig();
 
+        if (!(conf.speculative_retry_budget_percent >= 0 && conf.speculative_retry_budget_percent <= 100))
+            throw new ConfigurationException("speculative_retry_budget_percent must be between 0 and 100, was " + conf.speculative_retry_budget_percent, false);
+
         if (conf.auto_snapshot_ttl != null)
         {
             try
@@ -4299,6 +4302,27 @@ public class DatabaseDescriptor
     public static double getDynamicBadnessThreshold()
     {
         return conf.dynamic_snitch_badness_threshold;
+    }
+
+    public static boolean getSpeculativeRetryReplicaLatencyEnabled()
+    {
+        return conf.speculative_retry_replica_latency_enabled;
+    }
+
+    public static void setSpeculativeRetryReplicaLatencyEnabled(boolean enabled)
+    {
+        conf.speculative_retry_replica_latency_enabled = enabled;
+    }
+
+    public static double getSpeculativeRetryBudgetPercent()
+    {
+        return conf.speculative_retry_budget_percent;
+    }
+
+    public static void setSpeculativeRetryBudgetPercent(double percent)
+    {
+        Preconditions.checkArgument(percent >= 0 && percent <= 100, "speculative_retry_budget_percent must be between 0 and 100, was %s", percent);
+        conf.speculative_retry_budget_percent = percent;
     }
 
     public static void setDynamicBadnessThreshold(double dynamicBadnessThreshold)

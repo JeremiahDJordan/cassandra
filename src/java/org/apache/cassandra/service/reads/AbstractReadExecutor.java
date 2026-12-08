@@ -23,6 +23,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.Stage;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
@@ -79,6 +80,10 @@ public abstract class AbstractReadExecutor
 
     private   final int initialDataRequestCount;
     protected volatile PartitionIterator result = null;
+    // whether this read uses the replica response times and the budget of speculative_retry_replica_latency_enabled
+    protected final boolean replicaLatency = DatabaseDescriptor.getSpeculativeRetryReplicaLatencyEnabled();
+    protected ReadCallback.ReplicaTiming replicaTiming;
+    private boolean inFlight;
 
     AbstractReadExecutor(ReadCoordinator coordinator, ColumnFamilyStore cfs, ReadCommand command, ReplicaPlan.ForTokenRead replicaPlan, int initialDataRequestCount, Dispatcher.RequestTime requestTime)
     {
@@ -158,6 +163,8 @@ public abstract class AbstractReadExecutor
             if (null == message)
                 message = readCommand.createMessage(false, requestTime).withEpoch(ClusterMetadata.current().epoch);
 
+            if (replicaTiming != null)
+                replicaTiming.sent(endpoint);
             coordinator.sendReadCommand(message, endpoint, handler);
         }
 
@@ -165,6 +172,8 @@ public abstract class AbstractReadExecutor
         if (hasLocalEndpoint)
         {
             logger.trace("reading {} locally", readCommand.isDigestQuery() ? "digest" : "data");
+            if (replicaTiming != null)
+                replicaTiming.sent(FBUtilities.getBroadcastAddressAndPort());
             Stage.READ.maybeExecuteImmediately(new LocalReadRunnable(readCommand, handler, requestTime));
         }
     }
@@ -180,6 +189,12 @@ public abstract class AbstractReadExecutor
      */
     public void executeAsync()
     {
+        if (replicaLatency)
+        {
+            SpeculationBudget.instance.readStarted();
+            inFlight = true;
+            replicaTiming = handler.startReplicaTiming();
+        }
         EndpointsForToken selected = replicaPlan().contacts();
         EndpointsForToken fullDataRequests = selected.filter(Replica::isFull, initialDataRequestCount);
         makeFullDataRequests(fullDataRequests);
@@ -188,6 +203,9 @@ public abstract class AbstractReadExecutor
         EndpointsForToken digestRequests = selected.filter(r -> r.isFull() && !fullDataRequests.contains(r));
         makeDigestRequests(digestRequests);
         coordinator.notifyOfInitialContacts(fullDataRequests, transientRequests, digestRequests);
+        // a local read may have run before the last requests were sent
+        if (replicaTiming != null)
+            replicaTiming.requestsSent();
     }
 
     /**
@@ -243,13 +261,23 @@ public abstract class AbstractReadExecutor
     boolean shouldSpeculateAndMaybeWait()
     {
         long now = preciseTime.now();
-        long sampleLatencyNanos = MICROSECONDS.toNanos(cfs.sampleReadLatencyMicros);
+        long sampleLatencyNanos = MICROSECONDS.toNanos(cfs.speculationThresholdMicros(replicaLatency));
         // no latency information, or we're overloaded
         if (sampleLatencyNanos > command.getTimeout(NANOSECONDS))
         {
             if (logger.isTraceEnabled())
                 logger.trace("Decided not to speculate as {}ns > {}ns", sampleLatencyNanos, command.getTimeout(NANOSECONDS));
             return false;
+        }
+
+        if (replicaTiming != null)
+        {
+            // the replica response times the threshold follows are measured from when the requests were sent
+            long speculateAt = replicaTiming.requestsSentAtNanos() + sampleLatencyNanos;
+            long deadline = requestTime.computeDeadline(command.getTimeout(NANOSECONDS));
+            if (speculateAt >= deadline || now >= deadline)
+                return false;
+            return !handler.awaitUntil(speculateAt) && preciseTime.now() < deadline;
         }
 
         if (now + sampleLatencyNanos > requestTime.clientDeadline())
@@ -264,6 +292,19 @@ public abstract class AbstractReadExecutor
             logger.trace("Awaiting {}ns before speculating", sampleLatencyNanos);
 
         return !handler.awaitUntil(requestTime.startedAtNanos() + sampleLatencyNanos);
+    }
+
+    /**
+     * Called once the read no longer waits for its first responses, so it no longer counts as a read in flight for
+     * {@link SpeculationBudget}. Can be called more than once.
+     */
+    public void onResponsesDone()
+    {
+        if (!inFlight)
+            return;
+
+        inFlight = false;
+        SpeculationBudget.instance.readFinished();
     }
 
     ReplicaPlan.ForTokenRead replicaPlan()
@@ -322,6 +363,12 @@ public abstract class AbstractReadExecutor
         {
             if (shouldSpeculateAndMaybeWait())
             {
+                if (replicaTiming != null)
+                {
+                    speculateWithinBudget();
+                    return;
+                }
+
                 //Handle speculation stats first in case the callback fires immediately
                 cfs.metric.speculativeRetries.inc();
                 speculated = true;
@@ -361,17 +408,77 @@ public abstract class AbstractReadExecutor
                 if (traceState != null)
                     traceState.trace("speculating read retry on {}", extraReplica);
                 logger.trace("speculating read retry on {}", extraReplica);
+
                 MessagingService.instance().sendWithCallback(retryCommand.createMessage(false, requestTime), extraReplica.endpoint(), handler);
             }
+        }
+
+        /**
+         * Speculates as {@link #maybeTryAdditionalReplicas()} does, if {@link SpeculationBudget} allows it, with the
+         * permit held by {@link #replicaTiming} until the extra replica answers or fails.
+         */
+        private void speculateWithinBudget()
+        {
+            boolean dataPresent = handler.resolver.isDataPresent();
+            ReplicaPlan.ForTokenRead replicaPlan = replicaPlan();
+            Replica extraReplica = dataPresent ? replicaPlan.firstUncontactedCandidate(replica -> true)
+                                               : replicaPlan.firstUncontactedCandidate(Replica::isFull);
+            if (extraReplica == null)
+            {
+                cfs.metric.speculativeInsufficientReplicas.inc();
+                return;
+            }
+
+            // a coordinator's own reads are often the only ones of a read at ONE, slow or not
+            InetAddressAndPort around = replicaTiming.onlyPending();
+            if (around != null && around.equals(FBUtilities.getBroadcastAddressAndPort()))
+                around = null;
+            SpeculationBudget.Permit permit = SpeculationBudget.instance.tryAcquire(around);
+            if (permit == SpeculationBudget.Permit.REFUSED)
+            {
+                cfs.metric.speculativeRetriesOverBudget.inc();
+                return;
+            }
+            if (permit == SpeculationBudget.Permit.AROUND_SLOW_REPLICA)
+                cfs.metric.speculativeRetriesAroundSlowReplica.inc();
+
+            Message<ReadCommand> message;
+            try
+            {
+                ReadCommand retryCommand;
+                if (!dataPresent)
+                    retryCommand = command;
+                else if (extraReplica.isTransient())
+                    retryCommand = command.copyAsTransientQuery(extraReplica);
+                else
+                    retryCommand = command.copyAsDigestQuery(extraReplica);
+                message = retryCommand.createMessage(false, requestTime);
+            }
+            catch (Throwable t)
+            {
+                SpeculationBudget.instance.release(around);
+                throw t;
+            }
+
+            cfs.metric.speculativeRetries.inc();
+            speculated = true;
+            super.replicaPlan.addToContacts(extraReplica);
+            if (traceState != null)
+                traceState.trace("speculating read retry on {}", extraReplica);
+            logger.trace("speculating read retry on {}", extraReplica);
+
+            replicaTiming.speculated(extraReplica.endpoint(), true, around);
+            MessagingService.instance().sendWithCallback(message, extraReplica.endpoint(), handler);
         }
 
         @Override
         void onReadTimeout()
         {
             //Shouldn't be possible to get here without first attempting to speculate even if the
-            //timing is bad
-            assert speculated;
-            cfs.metric.speculativeFailedRetries.inc();
+            //timing is bad, unless the speculation budget was used up or it was too late to speculate
+            assert speculated || replicaLatency;
+            if (speculated || !replicaLatency)
+                cfs.metric.speculativeFailedRetries.inc();
         }
     }
 
@@ -427,6 +534,9 @@ public abstract class AbstractReadExecutor
         {
             handler.awaitResults();
             assert digestResolver.isDataPresent() : "awaitResults returned with no data present.";
+            // reads that can't speculate, such as at ALL or EACH_QUORUM, would raise the threshold of those that can
+            if (replicaTiming != null && this instanceof SpeculatingReadExecutor && replicaTiming.latencyNanos() >= 0)
+                cfs.recordReplicaReadLatency(replicaTiming.latencyNanos());
         }
         catch (ReadTimeoutException e)
         {
@@ -438,6 +548,10 @@ public abstract class AbstractReadExecutor
             {
                 throw e;
             }
+        }
+        finally
+        {
+            onResponsesDone();
         }
 
         // return immediately, or begin a read repair

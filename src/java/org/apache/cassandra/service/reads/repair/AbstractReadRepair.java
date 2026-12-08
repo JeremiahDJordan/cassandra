@@ -176,13 +176,13 @@ public abstract class AbstractReadRepair<E extends Endpoints<E>, P extends Repli
         repair.resultConsumer.accept(digestRepair.dataResolver.resolve());
     }
 
-    private boolean shouldSpeculate()
+    private boolean shouldSpeculate(long sampleLatencyMicros)
     {
         ConsistencyLevel consistency = replicaPlan().consistencyLevel();
         ConsistencyLevel speculativeCL = consistency.isDatacenterLocal() ? ConsistencyLevel.LOCAL_QUORUM : ConsistencyLevel.QUORUM;
         return  consistency != ConsistencyLevel.EACH_QUORUM
                 && consistency.satisfies(speculativeCL, replicaPlan.get().replicationStrategy())
-                && cfs.sampleReadLatencyMicros <= command.getTimeout(MICROSECONDS);
+                && sampleLatencyMicros <= command.getTimeout(MICROSECONDS);
     }
 
     public void maybeSendAdditionalReads()
@@ -193,7 +193,8 @@ public abstract class AbstractReadRepair<E extends Endpoints<E>, P extends Repli
         if (repair == null)
             return;
 
-        if (shouldSpeculate() && !repair.readCallback.awaitUntil(requestTime.startedAtNanos() + MICROSECONDS.toNanos(cfs.sampleReadLatencyMicros)))
+        long sampleLatencyMicros = cfs.speculationThresholdMicros(DatabaseDescriptor.getSpeculativeRetryReplicaLatencyEnabled());
+        if (shouldSpeculate(sampleLatencyMicros) && !repair.readCallback.awaitUntil(requestTime.startedAtNanos() + MICROSECONDS.toNanos(sampleLatencyMicros)))
         {
             Replica uncontacted = replicaPlan().firstUncontactedCandidate(replica -> true);
             if (uncontacted == null)

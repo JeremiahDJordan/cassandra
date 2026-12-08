@@ -1736,6 +1736,30 @@ dynamic_snitch_reset_interval: 600000ms
 # until the pinned host was 20% worse than the fastest.
 dynamic_snitch_badness_threshold: 1.0
 
+# How the percentile speculative_retry of a table (such as the default '99p') sets how long a read waits before it
+# sends a speculative retry to another replica.
+# When false, the time is that percentile of the table's coordinator read latency, which decays over minutes and
+# includes the reads that already speculated. A replica that is slow on a few percent of reads can raise it until
+# speculation stops.
+# When true, each read that can speculate records the response time of the slowest replica it waited for, from when
+# that replica's request was sent, and the time is that percentile of the reads recorded over the last three threshold
+# updates (one every read_request_timeout as set at startup), or stays as it was while none are. A read waits from when
+# its requests were sent.
+# Speculative retries in flight, until their replica answers or fails, are limited to speculative_retry_budget_percent
+# (0 to 100) of the coordinator's single-partition reads in flight, but one per available processor is always allowed; a
+# read over the limit waits for its replicas. A speculative retry over the limit is still sent when its read waits for
+# one replica only, other than this node, and more than three quarters of the speculative retries in flight wait for
+# that same replica: they take the place of a slow replica's reads rather than add load. While speculative retries win,
+# a replica that is slow on a few percent of reads no longer raises the time. For the first four updates with response
+# times after the node starts or this is turned on, the percentile is lowered by speculative_retry_budget_percent, but
+# not below half of it (99p is taken as 94p by default), so that when few enough reads are slow the time starts below
+# the slow replica's latency, even when it was above it before; it stays below while the speculative retries get around
+# that replica. A fixed time, alone or as part of MIN/MAX, keeps its value but also counts from when the requests were
+# sent and is subject to the limit; ALWAYS is unchanged, and read repair's additional reads use the time but not the
+# limit. Both can be changed at runtime through the StorageProxy MBean.
+# speculative_retry_replica_latency_enabled: false
+# speculative_retry_budget_percent: 5
+
 # Paxos variant for lightweight transactions (LWTs)
 # Options:
 #   v1

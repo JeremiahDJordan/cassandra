@@ -61,13 +61,17 @@ public class HybridSpeculativeRetryPolicy implements SpeculativeRetryPolicy
     @Override
     public long calculateThreshold(SnapshottingTimer latency, long existingValue)
     {
-        Snapshot snapshot = latency.getPercentileSnapshot();
-        
+        return calculateThreshold(latency.getPercentileSnapshot(), existingValue);
+    }
+
+    @Override
+    public long calculateThreshold(Snapshot snapshot, long existingValue)
+    {
         if (snapshot.size() <= 0)
             return existingValue;
         
         return function.call(percentilePolicy.calculateThreshold(snapshot, existingValue), 
-                             fixedPolicy.calculateThreshold(null, existingValue));
+                             fixedPolicy.calculateThreshold((SnapshottingTimer) null, existingValue));
     }
 
     @Override
