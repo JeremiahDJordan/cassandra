@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.io.util;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -29,6 +30,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.assertj.core.api.Assertions;
@@ -40,6 +42,7 @@ import accord.utils.Gens;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.compress.CompressedSequentialWriter;
 import org.apache.cassandra.io.compress.CompressionMetadata;
 import org.apache.cassandra.io.filesystem.ListenableFileSystem;
@@ -201,6 +204,47 @@ public class CompressedChunkReaderTest
                 default: throw new UnsupportedOperationException(kind.name());
             }
         };
+    }
+
+    @Test
+    public void readErrorDuringRebufferDoesNotServeThePreviousChunk() throws Exception
+    {
+        SequentialWriterOption writerOption = SequentialWriterOption.newBuilder().finishOnClose(false).bufferSize(1 << 10).build();
+        CompressionParams params = CompressionParams.snappy(4096, 1.1);
+
+        ListenableFileSystem fs = FileSystems.newGlobalInMemoryFileSystem();
+        File f = new File("/read_error_rebuffer.db");
+        File offsets = new File("/read_error_rebuffer.offset");
+        File digest = new File("/read_error_rebuffer.digest");
+        AtomicBoolean failReads = new AtomicBoolean();
+        fs.onPreRead(f.path::equals, (p, c, pos, dst) -> {
+            if (failReads.get())
+                throw new IOException("injected read error");
+        });
+
+        long longsToWrite = 2048; // 4 chunks
+        CompressionMetadata metadata;
+        try (CompressedSequentialWriter writer = new CompressedSequentialWriter(f, offsets, digest, ChecksumType.CRC32, writerOption, params, new MetadataCollector(new ClusteringComparator())))
+        {
+            for (long i = 0; i < longsToWrite; i++)
+                writer.writeLong(i);
+
+            writer.sync();
+            metadata = writer.open(0);
+        }
+
+        try (FileHandle fh = new FileHandle.Builder(f).withCompressionMetadata(metadata).complete();
+             RandomAccessReader reader = fh.createReader();
+             metadata)
+        {
+            int chunkLength = metadata.chunkLength();
+            Assert.assertEquals(0, reader.readLong());
+            failReads.set(true);
+            Assertions.assertThatThrownBy(() -> reader.seek(chunkLength)).isInstanceOf(FSReadError.class);
+            failReads.set(false);
+            reader.seek(chunkLength + Long.BYTES);
+            Assert.assertEquals(chunkLength / Long.BYTES + 1, reader.readLong());
+        }
     }
 
     @Test(timeout = 10_000)
