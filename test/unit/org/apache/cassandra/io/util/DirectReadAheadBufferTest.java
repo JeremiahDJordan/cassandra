@@ -19,6 +19,7 @@ package org.apache.cassandra.io.util;
 
 import java.lang.management.BufferPoolMXBean;
 import java.lang.management.ManagementFactory;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
@@ -138,6 +139,49 @@ public class DirectReadAheadBufferTest extends ReadAheadBufferTest
                 // CorruptBlockException, not CorruptSSTableException, so that CompressedChunkReader.Direct.readChunk
                 // resets its output buffer before rethrowing
                 Assert.assertTrue(e.getMessage().contains(file.name()));
+            }
+            finally
+            {
+                rab.close();
+            }
+        }
+    }
+
+    @Test
+    public void testFailedFillDoesNotKeepThePreviousBlock() throws Exception
+    {
+        int blockSize = FileUtils.getFileBlockSize(files[0]);
+        File file = new File(tempFolder.newFile("direct_read_ahead_failed_fill.bin"));
+        byte[] data = new byte[blockSize * 4];
+        new Random(seed).nextBytes(data);
+        Files.write(file.toPath(), data);
+
+        try (ChannelProxy channel = new ChannelProxy(file, ChannelProxy.IOMode.DIRECT))
+        {
+            DirectReadAheadBuffer rab = new DirectReadAheadBuffer(channel, blockSize * 2, blockSize);
+            try
+            {
+                rab.fill(0);
+                // the buffer keeps the channel size it was created with, so loading the second block comes up short
+                try (FileChannel fileChannel = FileChannel.open(file.toPath(), StandardOpenOption.WRITE))
+                {
+                    fileChannel.truncate(blockSize * 3);
+                }
+                try
+                {
+                    rab.fill(blockSize * 2);
+                    Assert.fail("Expected CorruptBlockException for a short read");
+                }
+                catch (CorruptBlockException e)
+                {
+                    // expected
+                }
+
+                rab.fill(0);
+                ByteBuffer actual = ByteBuffer.allocate(100);
+                rab.read(actual, 100);
+                actual.flip();
+                Assert.assertEquals(ByteBuffer.wrap(data, 0, 100), actual);
             }
             finally
             {
