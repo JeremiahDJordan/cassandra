@@ -95,6 +95,27 @@ New features
     - Storage-attached indexes (SAI) on non-tokenized string columns support LIKE restrictions with the '%' and
       '_' wildcards and optional escaping with ESCAPE, e.g. LIKE 'a!_%' ESCAPE '!'. No index rebuild, new index
       version or messaging change is needed.
+    - speculative_retry_replica_latency_enabled (false by default, also settable through the StorageProxy MBean) changes
+      what a percentile speculative_retry, such as the default '99p', measures. Off, the threshold is that percentile of
+      the table's CoordinatorReadLatency, which decays over minutes and includes the reads that already speculated, so a
+      replica that is slow on a few percent of reads can raise it until speculation stops. On, each read records the
+      response time of the slowest replica it waited for, from when that replica's request was sent, for reads that can
+      speculate, and the threshold is that percentile of the reads recorded over the last three threshold updates (one
+      every read_request_timeout), or stays as it was while none are; a read waits from when its requests were sent, as
+      HCD 1.2 did. While speculative retries win, a slow replica no longer raises the threshold, so thresholds and
+      SpeculativeSampleLatencyNanos are usually lower and more reads speculate. For the first four updates with response
+      times after the node starts or the setting is turned on, the percentile is lowered by
+      speculative_retry_budget_percent, but not below half of it (99p is taken as 94p by default), so that when few
+      enough reads are slow the threshold starts below the slow replica's latency, even when it was above it before.
+      speculative_retry_budget_percent (5 by default) limits the speculative retries in flight, until their replica
+      answers or fails, to that share of the coordinator's single-partition reads in flight, but always allows one per
+      available processor; ReadCoordination.SpeculativeRetriesOverBudget counts the ones skipped. A speculative retry
+      over the limit is still sent when its read waits for one replica only, other than this node, and more than three
+      quarters of the speculative retries in flight wait for that same replica, as when a replica pauses: they take the
+      place of its reads rather than add load; ReadCoordination.SpeculativeRetriesAroundSlowReplica counts them. A fixed
+      threshold, alone or in MIN/MAX, keeps its value but also counts from when the requests were sent and is subject to
+      the limit; ALWAYS is unchanged, read repair's additional reads use the threshold but not the limit, and
+      CoordinatorReadLatency itself is unchanged.
 
 Upgrading
 ---------

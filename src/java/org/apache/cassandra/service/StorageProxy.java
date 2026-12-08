@@ -2729,26 +2729,36 @@ public class StorageProxy implements StorageProxyMBean
                 metrics.readMetrics.remoteRequests.mark();
         }
 
-        // sends a data request to the closest replica, and a digest request to the others. If we have a speculating
-        // read executor, we'll only send read requests to enough replicas to satisfy the consistency level
-        for (int i=0; i<cmdCount; i++)
+        try
         {
-            reads[i].executeAsync();
-        }
+            // sends a data request to the closest replica, and a digest request to the others. If we have a speculating
+            // read executor, we'll only send read requests to enough replicas to satisfy the consistency level
+            for (int i=0; i<cmdCount; i++)
+            {
+                reads[i].executeAsync();
+            }
 
-        // if we have a speculating read executor, and it looks like we may not receive a response from the initial
-        // set of replicas we sent messages to, speculatively send an additional messages to an un-contacted replica
-        for (int i=0; i<cmdCount; i++)
-        {
-            reads[i].maybeTryAdditionalReplicas();
-        }
+            // if we have a speculating read executor, and it looks like we may not receive a response from the initial
+            // set of replicas we sent messages to, speculatively send an additional messages to an un-contacted replica
+            for (int i=0; i<cmdCount; i++)
+            {
+                reads[i].maybeTryAdditionalReplicas();
+            }
 
-        // wait for enough responses to meet the consistency level. If there's a digest mismatch, begin the read
-        // repair process by sending full data reads to all replicas we received responses from.
-        boolean logBlockingRepairAttempts = instance.isLoggingReadRepairs();
-        for (int i=0; i<cmdCount; i++)
+            // wait for enough responses to meet the consistency level. If there's a digest mismatch, begin the read
+            // repair process by sending full data reads to all replicas we received responses from.
+            boolean logBlockingRepairAttempts = instance.isLoggingReadRepairs();
+            for (int i=0; i<cmdCount; i++)
+            {
+                reads[i].awaitResponses(logBlockingRepairAttempts);
+            }
+        }
+        finally
         {
-            reads[i].awaitResponses(logBlockingRepairAttempts);
+            for (int i=0; i<cmdCount; i++)
+            {
+                reads[i].onResponsesDone();
+            }
         }
 
         // read repair - if it looks like we may not receive enough full data responses to meet CL, send
@@ -3991,6 +4001,35 @@ public class StorageProxy implements StorageProxyMBean
     public void setClientRequestSizeMetricsEnabled(boolean enabled)
     {
         DatabaseDescriptor.setClientRequestSizeMetricsEnabled(enabled);
+    }
+
+    @Override
+    public boolean getSpeculativeRetryReplicaLatencyEnabled()
+    {
+        return DatabaseDescriptor.getSpeculativeRetryReplicaLatencyEnabled();
+    }
+
+    @Override
+    public void setSpeculativeRetryReplicaLatencyEnabled(boolean enabled)
+    {
+        if (enabled == DatabaseDescriptor.getSpeculativeRetryReplicaLatencyEnabled())
+            return;
+
+        if (enabled)
+            Keyspace.allExisting().forEach(keyspace -> keyspace.getColumnFamilyStores().forEach(ColumnFamilyStore::resetReplicaReadLatency));
+        DatabaseDescriptor.setSpeculativeRetryReplicaLatencyEnabled(enabled);
+    }
+
+    @Override
+    public double getSpeculativeRetryBudgetPercent()
+    {
+        return DatabaseDescriptor.getSpeculativeRetryBudgetPercent();
+    }
+
+    @Override
+    public void setSpeculativeRetryBudgetPercent(double percent)
+    {
+        DatabaseDescriptor.setSpeculativeRetryBudgetPercent(percent);
     }
 
 }

@@ -84,6 +84,8 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.service.StorageProxy;
+import org.apache.cassandra.service.reads.ReplicaLatencyWindow;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.snapshot.SnapshotManifest;
 import org.apache.cassandra.service.snapshot.TableSnapshot;
@@ -110,6 +112,7 @@ public class ColumnFamilyStoreTest
     public static final String CF_STANDARD2 = "Standard2";
     public static final String CF_INDEX1 = "Indexed1";
     public static final String CF_SPEC_RETRY1 = "SpeculativeRetryTest1";
+    public static final String CF_SPEC_RETRY2 = "SpeculativeRetryTest2";
 
     @BeforeClass
     public static void defineSchema() throws ConfigurationException
@@ -127,7 +130,9 @@ public class ColumnFamilyStoreTest
                                     KeyspaceParams.simple(1),
                                     SchemaLoader.standardCFMD(KEYSPACE3, CF_SPEC_RETRY1)
                                                 .speculativeRetry(SpeculativeRetryPolicy.fromString("50PERCENTILE"))
-                                                .additionalWritePolicy(SpeculativeRetryPolicy.fromString("75PERCENTILE")));
+                                                .additionalWritePolicy(SpeculativeRetryPolicy.fromString("75PERCENTILE")),
+                                    SchemaLoader.standardCFMD(KEYSPACE3, CF_SPEC_RETRY2)
+                                                .speculativeRetry(SpeculativeRetryPolicy.fromString("50PERCENTILE")));
     }
 
     @Before
@@ -479,6 +484,101 @@ public class ColumnFamilyStoreTest
 
         assertThat(cfs.sampleReadLatencyMicros).isBetween(TimeUnit.MILLISECONDS.toMicros(5839), TimeUnit.MILLISECONDS.toMicros(5840));
         assertThat(cfs.additionalWriteLatencyMicros).isBetween(TimeUnit.MILLISECONDS.toMicros(8409), TimeUnit.MILLISECONDS.toMicros(8410));
+    }
+
+    @Test
+    public void testSpeculationThresholdFromReplicaLatency()
+    {
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE3).getColumnFamilyStore(CF_SPEC_RETRY2);
+        for (int millis = 0; millis < 100; millis++)
+            cfs.metric.coordinatorReadLatency.update(millis, TimeUnit.MILLISECONDS);
+
+        try
+        {
+            StorageProxy.instance.setSpeculativeRetryReplicaLatencyEnabled(true);
+            cfs.sampleReplicaLatencyMicros = 123000;
+
+            // no replica response times yet
+            cfs.updateSpeculationThreshold();
+            assertThat(cfs.sampleReplicaLatencyMicros).isEqualTo(123000);
+
+            for (int millis = 0; millis < 10; millis++)
+                cfs.recordReplicaReadLatency(TimeUnit.MILLISECONDS.toNanos(millis));
+            cfs.updateSpeculationThreshold();
+            // the 45th percentile of 0-9ms while it starts (the 50th would be the same), not of the coordinator latency
+            assertThat(cfs.sampleReplicaLatencyMicros).isBetween(TimeUnit.MILLISECONDS.toMicros(4), TimeUnit.MILLISECONDS.toMicros(6));
+
+            // the response times leave the window after as many updates as it has slots, and the threshold stays
+            for (int update = 0; update < ReplicaLatencyWindow.SLOTS; update++)
+                cfs.updateSpeculationThreshold();
+            assertThat(cfs.sampleReplicaLatencyMicros).isBetween(TimeUnit.MILLISECONDS.toMicros(4), TimeUnit.MILLISECONDS.toMicros(6));
+
+            for (int i = 0; i < 10; i++)
+                cfs.recordReplicaReadLatency(TimeUnit.MILLISECONDS.toNanos(80));
+            // turned off, the threshold is the coordinator latency's at once, which was kept up to date
+            StorageProxy.instance.setSpeculativeRetryReplicaLatencyEnabled(false);
+            assertThat(cfs.metric.speculativeSampleLatencyNanos.getValue()).isBetween(TimeUnit.MILLISECONDS.toNanos(49), TimeUnit.MILLISECONDS.toNanos(60));
+
+            // turned back on, the 80ms response times from before are gone
+            StorageProxy.instance.setSpeculativeRetryReplicaLatencyEnabled(true);
+            cfs.recordReplicaReadLatency(TimeUnit.MILLISECONDS.toNanos(1));
+            cfs.updateSpeculationThreshold();
+            assertThat(cfs.sampleReplicaLatencyMicros).isLessThan(TimeUnit.MILLISECONDS.toMicros(2));
+        }
+        finally
+        {
+            StorageProxy.instance.setSpeculativeRetryReplicaLatencyEnabled(false);
+        }
+    }
+
+    @Test
+    public void testSpeculationThresholdFromReplicaLatencyStartsLow()
+    {
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE3).getColumnFamilyStore(CF_SPEC_RETRY2);
+        // the window has 3 slots; a 4th update keeps out the reads that began before the first lowered threshold
+        int startingUpdates = 4;
+        try
+        {
+            StorageProxy.instance.setSpeculativeRetryReplicaLatencyEnabled(true);
+            for (int update = 0; update <= startingUpdates; update++)
+                assertThreshold(cfs, true, update < startingUpdates);
+
+            // turned off and on again, it starts low again, counting only updates while the window has response times
+            StorageProxy.instance.setSpeculativeRetryReplicaLatencyEnabled(false);
+            StorageProxy.instance.setSpeculativeRetryReplicaLatencyEnabled(true);
+            for (int update = 0; update < startingUpdates; update++)
+                cfs.updateSpeculationThreshold();
+            assertThreshold(cfs, true, true);
+            // the response times stay in the window for 2 more updates, then leave it
+            for (int update = 0; update < startingUpdates + 3; update++)
+                assertThreshold(cfs, false, true);
+            assertThreshold(cfs, true, true);
+            assertThreshold(cfs, true, false);
+        }
+        finally
+        {
+            StorageProxy.instance.setSpeculativeRetryReplicaLatencyEnabled(false);
+        }
+    }
+
+    /**
+     * Updates the threshold, after recording 47 reads that waited 1ms and 53 that waited for a 100ms replica if asked,
+     * and checks it is low (the 45th percentile while it starts) or high (the 50th percentile).
+     */
+    private static void assertThreshold(ColumnFamilyStore cfs, boolean record, boolean low)
+    {
+        if (record)
+        {
+            for (int i = 0; i < 47; i++)
+                cfs.recordReplicaReadLatency(TimeUnit.MILLISECONDS.toNanos(1));
+            for (int i = 0; i < 53; i++)
+                cfs.recordReplicaReadLatency(TimeUnit.MILLISECONDS.toNanos(100));
+        }
+        cfs.updateSpeculationThreshold();
+        if (low)
+            assertThat(cfs.sampleReplicaLatencyMicros).isLessThan(TimeUnit.MILLISECONDS.toMicros(2));
+        else
+            assertThat(cfs.sampleReplicaLatencyMicros).isGreaterThanOrEqualTo(TimeUnit.MILLISECONDS.toMicros(100));
     }
 
     // TODO: Fix once we have working supercolumns in 8099
