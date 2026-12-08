@@ -251,6 +251,7 @@ Merged from 4.1:
  * Fix races deleting CDC files and commit log segments (CASSANDRA-19039)
  * PreV5Handlers.toFlushItem may leak memory on disconnected channel (CASSANDRA-21766)
 Merged from 4.0:
+ * Don't mark a materialized view's clustering filter as an index query (CASSANDRA-XXXXX)
  * Close the base table read of a stale index entry on a static column (CASSANDRA-XXXXX)
  * Record sstables per read for a single-partition slice read that selects no memtable or sstable (CASSANDRA-XXXXX)
  * Prepare a materialized view's select without indexes, as its creation validates it (CASSANDRA-XXXXX)

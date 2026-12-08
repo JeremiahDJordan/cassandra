@@ -297,7 +297,6 @@ public final class StatementRestrictions
 
         processClusteringColumnsRestrictions(hasQueriableIndex,
                                              selectsOnlyStaticColumns,
-                                             forView,
                                              allowFiltering);
 
         // Covers indexes on the first clustering column (among others).
@@ -661,7 +660,6 @@ public final class StatementRestrictions
      */
     private void processClusteringColumnsRestrictions(boolean hasQueriableIndex,
                                                       boolean selectsOnlyStaticColumns,
-                                                      boolean forView,
                                                       boolean allowFiltering)
     {
         checkFalse(!type.allowClusteringColumnSlices() && clusteringColumnsRestrictions.hasSlice(),
@@ -686,7 +684,7 @@ public final class StatementRestrictions
 
             if (hasClusteringColumnsRestrictions() && clusteringColumnsRestrictions.needFiltering())
             {
-                if (hasQueriableIndex || forView)
+                if (hasQueriableIndex)
                 {
                     usesSecondaryIndexing = true;
                 }
