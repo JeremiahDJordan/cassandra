@@ -223,6 +223,12 @@ public interface InterceptorOfSystemMethods
             return identityHashCode.applyAsInt(object);
         }
 
+        // Class.hashCode() is the identity hash, which can't be made deterministic, so hash a class by its name
+        public static int hashCode(Object object)
+        {
+            return object instanceof Class ? ((Class<?>) object).getName().hashCode() : object.hashCode();
+        }
+
         public static Unsafe getUnsafe()
         {
             try
