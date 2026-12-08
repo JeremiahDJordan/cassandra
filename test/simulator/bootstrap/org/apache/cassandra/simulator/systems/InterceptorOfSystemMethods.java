@@ -19,6 +19,7 @@
 package org.apache.cassandra.simulator.systems;
 
 import java.lang.reflect.Field;
+import java.net.InetAddress;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
@@ -221,6 +222,12 @@ public interface InterceptorOfSystemMethods
         public static int identityHashCode(Object object)
         {
             return identityHashCode.applyAsInt(object);
+        }
+
+        // the JDK resolves the local host through an address cache shared by every simulated node
+        public static InetAddress getLocalHost()
+        {
+            return InetAddress.getLoopbackAddress();
         }
 
         public static Unsafe getUnsafe()

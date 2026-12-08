@@ -84,6 +84,7 @@ class GlobalMethodTransformer extends MethodVisitor
                      || (owner.equals("org/apache/cassandra/utils/concurrent/Awaitable$SyncAwaitable") && name.equals("waitUntil")))
                 || !deterministic && owner.equals("java/lang/System") && name.equals("identityHashCode")
                 || owner.equals("java/util/UUID") && name.equals("randomUUID")
+                || owner.equals("java/net/InetAddress") && name.equals("getLocalHost")
                 || owner.equals("com/google/common/util/concurrent/Uninterruptibles") && name.equals("sleepUninterruptibly")
                 || owner.equals("sun/misc/Unsafe") && name.equals("getUnsafe"))))
         )
