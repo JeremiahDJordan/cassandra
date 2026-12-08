@@ -77,7 +77,7 @@ public class ChunkCache
             final int prime = 31;
             int result = 1;
             result = prime * result + path.hashCode();
-            result = prime * result + file.getClass().hashCode();
+            result = prime * result + file.getClass().getName().hashCode();
             result = prime * result + Long.hashCode(position);
             return result;
         }
