@@ -54,7 +54,9 @@ master and the summary statistics run under DSE leases, which upgraded nodes don
 node with a replica of its lease upgrades.
 * NodeSync and the backup service, in the rolling restart described in <<dse-settings>>.
 * Transparent data encryption. Turn `system_info_encryption` off with a restart of each DSE node, with DSE's
-`system_key_directory` left in place. Once every node runs with it off, run
+`system_key_directory` left in place. The restart puts `system.batches`, `system.paxos` and the `system_backups`
+tables back on DSE's default compression, LZ4Compressor unless it was changed (DSE refuses to ALTER the
+`system_backups` tables). Once every node runs with it off, run
 `nodetool upgradesstables -a system batches paxos` and `nodetool upgradesstables -a system_backups` on each node, and
 wait until no node's hints directory holds a hints file older than that restart, other than a `-Statistics.hints`
 file, so that no sstable, commit log segment or hints file it encrypted is left. After altering a table off an
