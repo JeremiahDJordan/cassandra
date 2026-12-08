@@ -101,6 +101,50 @@ public class ChecksummedRandomAccessReaderTest
         }
     }
 
+    @Test
+    public void retryAfterRepairedCorruption() throws IOException
+    {
+        final File data = FileUtils.createTempFile("retryAfterRepairedCorruption", "data");
+        final File crc = FileUtils.createTempFile("retryAfterRepairedCorruption", "crc");
+
+        final byte[] expected = new byte[5 * 1024];   // a single crc chunk
+        ThreadLocalRandom.current().nextBytes(expected);
+
+        try (SequentialWriter writer = new ChecksummedSequentialWriter(data, crc, null, SequentialWriterOption.DEFAULT))
+        {
+            writer.write(expected);
+            writer.finish();
+        }
+
+        try (RandomAccessReader reader = ChecksummedRandomAccessReader.open(data, crc))
+        {
+            try (RandomAccessFile dataFile = new RandomAccessFile(data, "rw"))
+            {
+                dataFile.seek(1024);
+                dataFile.write((byte) ~expected[1024]);
+            }
+            try
+            {
+                reader.readByte();
+                fail("Expected CorruptFileException");
+            }
+            catch (CorruptFileException e)
+            {
+                // expected
+            }
+
+            // the next read loads and validates the first chunk again
+            try (RandomAccessFile dataFile = new RandomAccessFile(data, "rw"))
+            {
+                dataFile.seek(1024);
+                dataFile.write(expected[1024]);
+            }
+            byte[] b = new byte[expected.length];
+            reader.readFully(b);
+            assertArrayEquals(expected, b);
+        }
+    }
+
     @Test(expected = CorruptFileException.class)
     public void corruptionDetection() throws IOException
     {
