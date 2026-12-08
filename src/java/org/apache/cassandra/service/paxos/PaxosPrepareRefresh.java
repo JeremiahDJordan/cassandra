@@ -128,8 +128,6 @@ public class PaxosPrepareRefresh implements RequestCallbackWithFailure<PaxosPrep
         try
         {
             response = RequestHandler.execute(send.payload, getBroadcastAddressAndPort());
-            if (response == null)
-                return;
         }
         catch (Exception ex)
         {
@@ -140,7 +138,11 @@ public class PaxosPrepareRefresh implements RequestCallbackWithFailure<PaxosPrep
             onFailure(getBroadcastAddressAndPort(), reason);
             return;
         }
-        onResponse(response, getBroadcastAddressAndPort());
+        // a replica answers a request that returns no response, e.g. for a key it doesn't replicate, with a failure
+        if (response == null)
+            onFailure(getBroadcastAddressAndPort(), UNKNOWN);
+        else
+            onResponse(response, getBroadcastAddressAndPort());
     }
 
     private void onResponse(Response response, InetAddressAndPort from)
