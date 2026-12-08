@@ -24,6 +24,7 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
 import java.util.function.LongToIntFunction;
 import java.util.function.Supplier;
@@ -34,6 +35,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.agrona.collections.IntArrayList;
+import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.TailOverridingRebufferer;
@@ -45,6 +47,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 
 @SuppressWarnings({"unchecked", "RedundantSuppression"})
 public class WalkerTest extends AbstractTrieTestBase
@@ -549,6 +552,28 @@ public class WalkerTest extends AbstractTrieTestBase
                 bh1.release();
             }
         }
+    }
+
+    @Test
+    public void testConstructorClosesReaderOnError()
+    {
+        AtomicInteger readerCloses = new AtomicInteger();
+        Rebufferer source = new ByteBufRebufferer(ByteBuffer.allocate(0))
+        {
+            @Override
+            public BufferHolder rebuffer(long position)
+            {
+                throw new FSReadError(new IOException("injected"), "test");
+            }
+
+            @Override
+            public void closeReader()
+            {
+                readerCloses.incrementAndGet();
+            }
+        };
+        assertThrows(FSReadError.class, () -> new Walker<>(source, 0, version));
+        assertEquals(1, readerCloses.get());
     }
 
     @Test
