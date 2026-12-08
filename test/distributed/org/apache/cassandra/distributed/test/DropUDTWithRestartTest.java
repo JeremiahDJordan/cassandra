@@ -65,6 +65,7 @@ import org.apache.cassandra.distributed.api.IInstance;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.io.FSWriteError;
+import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.schema.Schema;
@@ -655,7 +656,7 @@ public class DropUDTWithRestartTest extends TestBaseImpl
     {
         // given there is a table with a UDT column and some additional non-UDT columns, and there are rows with
         // different combinations of values and nulls for all columns
-        try (Cluster cluster = Cluster.build(1).withConfig(c -> c.with(GOSSIP, NATIVE_PROTOCOL)).start())
+        try (Cluster cluster = startCluster(config -> config.with(GOSSIP)))
         {
             IInvokableInstance node = cluster.get(1);
             node.executeInternal("CREATE KEYSPACE " + KS + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
@@ -705,14 +706,20 @@ public class DropUDTWithRestartTest extends TestBaseImpl
 
             checkData(cluster);
 
-            // verify that the sstable can be read with sstabledump
-            String sstable = node.callOnInstance(() -> Keyspace.open(KS).getColumnFamilyStore("tab")
-                                                               .getDirectories().getCFDirectories()
-                                                               .get(0).tryList()[0].toString());
-            ToolRunner.ToolResult tool = ToolRunner.invokeClass(SSTableExport.class, sstable);
-            tool.assertCleanStdErr();
-            tool.assertOnExitCode();
-            assertThat(tool.getStdout())
+            // verify that the sstables can be read with sstabledump
+            List<String> sstables = node.callOnInstance(() -> Keyspace.open(KS).getColumnFamilyStore("tab")
+                                                                     .getLiveSSTables().stream()
+                                                                     .map(SSTable::getFilename)
+                                                                     .collect(Collectors.toList()));
+            StringBuilder dump = new StringBuilder();
+            for (String sstable : sstables)
+            {
+                ToolRunner.ToolResult tool = ToolRunner.invokeClass(SSTableExport.class, sstable);
+                tool.assertCleanStdErr();
+                tool.assertOnExitCode();
+                dump.append(tool.getStdout());
+            }
+            assertThat(dump.toString())
             .contains("\"key\" : [ \"1\" ],")
             .contains("\"key\" : [ \"2\" ],")
             .contains("{ \"name\" : \"c\", \"value\" : \"c_value\" }")
