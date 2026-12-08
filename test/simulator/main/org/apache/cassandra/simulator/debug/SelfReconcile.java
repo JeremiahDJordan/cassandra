@@ -336,6 +336,11 @@ public class SelfReconcile
             if (t instanceof SimulationException) throw (SimulationException)t;
             throw new SimulationException(seed, "Failure creating the simulation", t);
         }
+        finally
+        {
+            // the pool's threads keep the thread locals the nodes set on them, and with them the nodes' class loaders
+            executor.shutdown();
+        }
     }
 
     private static String normalise(String input)

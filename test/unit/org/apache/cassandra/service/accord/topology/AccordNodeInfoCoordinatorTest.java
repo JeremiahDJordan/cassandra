@@ -39,6 +39,7 @@ import accord.topology.Topology;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.accord.topology.AccordNodeInfos.AccordNodeInfo;
 import org.apache.cassandra.service.accord.topology.AccordNodeInfos.Status;
@@ -56,6 +57,7 @@ import org.apache.cassandra.tcm.transformations.AccordMarkStale;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_ACCORD_SKIP_SHUTDOWN_DECLARATION;
 import static org.apache.cassandra.service.accord.AccordTestUtils.id;
 import static org.apache.cassandra.service.accord.AccordTestUtils.idList;
 import static org.apache.cassandra.service.accord.AccordTestUtils.idSet;
@@ -353,6 +355,22 @@ public class AccordNodeInfoCoordinatorTest
         // only we can say we are shutting down, so it is a declaration rather than an inferred down status
         Assert.assertEquals(declaration(id(0), AccordNodeInfo.Delta.status(Status.SHUTDOWN)),
                             Iterables.getOnlyElement(coordinator.capturedDeclarations));
+        Assert.assertTrue(coordinator.capturedUpdates.isEmpty());
+    }
+
+    /**
+     * with TEST_ACCORD_SKIP_SHUTDOWN_DECLARATION set, a node does not declare itself shut down
+     */
+    @Test
+    public void selfShutdownSkippedByProperty()
+    {
+        ClusterMetadata metadata = metadataWithMinVersion(AccordNodeInfos.MIN_VERSION.toString());
+        InstrumentedNodeInfoCoordinator coordinator = new InstrumentedNodeInfoCoordinator(id(0)).currentMetadata(metadata);
+        try (WithProperties properties = new WithProperties().set(TEST_ACCORD_SKIP_SHUTDOWN_DECLARATION, true))
+        {
+            coordinator.onShutdown();
+        }
+        Assert.assertTrue(coordinator.capturedDeclarations.isEmpty());
         Assert.assertTrue(coordinator.capturedUpdates.isEmpty());
     }
 
