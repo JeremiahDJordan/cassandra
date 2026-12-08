@@ -1866,6 +1866,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                           boolean selectsOnlyStaticColumns,
                                                           boolean forView) throws InvalidRequestException
         {
+            // a view selects and filters its rows without indexes, as CreateViewStatement validates it
             return StatementRestrictions.create(state,
                                              StatementType.SELECT,
                                                 metadata,
@@ -1874,6 +1875,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                 orderings,
                                                 indexHints,
                                                 selectsOnlyStaticColumns,
+                                                !forView,
                                                 parameters.allowFiltering,
                                                 forView);
         }

@@ -503,4 +503,32 @@ public class ViewFiltering1Test extends ViewAbstractParameterizedTest
                    row(1, 1, 3)
         );
     }
+
+    @Test
+    public void testFilterWithPartitionKeyInAndIndexedColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b int, c int, PRIMARY KEY (a, b))");
+        createIndex("CREATE INDEX ON %s(c)");
+
+        execute("INSERT INTO %s (a, b, c) VALUES (?, ?, ?)", 0, 0, 1);
+        execute("INSERT INTO %s (a, b, c) VALUES (?, ?, ?)", 1, 0, 1);
+        execute("INSERT INTO %s (a, b, c) VALUES (?, ?, ?)", 1, 1, 2);
+        execute("INSERT INTO %s (a, b, c) VALUES (?, ?, ?)", 2, 0, 1);
+
+        createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
+                   "WHERE a IN (1, 2) AND b IS NOT NULL AND c = 1 " +
+                   "PRIMARY KEY (a, b, c)");
+
+        assertRowsIgnoringOrder(executeView("SELECT a, b, c FROM %s"),
+                                row(1, 0, 1),
+                                row(2, 0, 1));
+
+        updateView("INSERT INTO %s (a, b, c) VALUES (?, ?, ?)", 2, 1, 1);
+        updateView("INSERT INTO %s (a, b, c) VALUES (?, ?, ?)", 3, 0, 1);
+        updateView("UPDATE %s SET c = 2 WHERE a = ? AND b = ?", 1, 0);
+
+        assertRowsIgnoringOrder(executeView("SELECT a, b, c FROM %s"),
+                                row(2, 0, 1),
+                                row(2, 1, 1));
+    }
 }
