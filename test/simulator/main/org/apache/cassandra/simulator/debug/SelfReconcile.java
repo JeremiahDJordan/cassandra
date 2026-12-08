@@ -35,6 +35,7 @@ import org.apache.cassandra.simulator.OrderOn;
 import org.apache.cassandra.simulator.RandomSource;
 import org.apache.cassandra.simulator.Simulation;
 import org.apache.cassandra.simulator.SimulationException;
+import org.apache.cassandra.simulator.SimulationRunner;
 import org.apache.cassandra.simulator.SimulationRunner.RecordOption;
 import org.apache.cassandra.simulator.systems.InterceptedExecution;
 import org.apache.cassandra.simulator.systems.InterceptedWait;
@@ -259,9 +260,11 @@ public class SelfReconcile
         HeapPool.Logged.Listener memoryListener = withAllocations ? reconciler::interceptAllocation : null;
         ExecutorService executor = ExecutorFactory.Global.executorFactory().pooled("Reconcile", 2);
 
+        boolean created = false;
         try (ClusterSimulation<?> cluster1 = builder.unique(0).memoryListener(memoryListener).create(seed);
              ClusterSimulation<?> cluster2 = builder.unique(1).memoryListener(memoryListener).create(seed))
         {
+            created = true;
             try
             {
 
@@ -333,8 +336,7 @@ public class SelfReconcile
         }
         catch (Throwable t)
         {
-            if (t instanceof SimulationException) throw (SimulationException)t;
-            throw new SimulationException(seed, "Failure creating the simulation", t);
+            throw SimulationRunner.failure(seed, created, t);
         }
     }
 

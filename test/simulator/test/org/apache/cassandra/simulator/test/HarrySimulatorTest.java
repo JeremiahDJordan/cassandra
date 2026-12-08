@@ -584,23 +584,31 @@ public class HarrySimulatorTest implements Runnable
             long seed = SimulationRunner.parseHex(Optional.ofNullable(this.seed)).orElseGet(() -> new Random().nextLong());
             logger.info("Seed 0x{}", Long.toHexString(seed));
             configure.accept(factory);
+            boolean created = false;
             try (ClusterSimulation<HarrySimulation> clusterSimulation = factory.create(seed))
             {
-                HarrySimulation simulation = clusterSimulation.simulation();
-
-                // For better determinism during startup, we allow instances to fully start (including daemon work)
-                for (int i = 0; i < phases.length; i++)
+                created = true;
+                try
                 {
-                    HarrySimulation current = simulation;
-                    if (i == 0)
-                        current = current.withScheduler(new RunnableActionScheduler.Immediate()).withSchedulers((s) -> Collections.emptyMap());
-                    current.withSchedule(phases[i]).run();
+                    HarrySimulation simulation = clusterSimulation.simulation();
+
+                    // For better determinism during startup, we allow instances to fully start (including daemon work)
+                    for (int i = 0; i < phases.length; i++)
+                    {
+                        HarrySimulation current = simulation;
+                        if (i == 0)
+                            current = current.withScheduler(new RunnableActionScheduler.Immediate()).withSchedulers((s) -> Collections.emptyMap());
+                        current.withSchedule(phases[i]).run();
+                    }
+                }
+                catch (Throwable t)
+                {
+                    throw new SimulationException(seed, t);
                 }
             }
             catch (Throwable t)
             {
-                if (t instanceof SimulationException) throw t;
-                throw new SimulationException(seed, "Failure creating the simulation", t);
+                throw SimulationRunner.failure(seed, created, t);
             }
         }
     }
