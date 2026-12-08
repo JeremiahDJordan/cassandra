@@ -310,6 +310,8 @@ public abstract class AbstractCommitLogService
     public void shutdown()
     {
         executor.shutdown();
+        // the sync thread clears its interrupt before syncing, so the interrupt alone may not wake it
+        haveWork.release(1);
     }
 
     /**
