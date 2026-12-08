@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.io.util;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -145,7 +146,11 @@ public class RandomAccessReader extends RebufferingInputStream implements FileDa
                 --count;
             }
             else
+            {
                 reBuffer();
+                if (!buffer.hasRemaining())
+                    throw new EOFException();
+            }
         }
 
         readFloats(buffer, order, dest, offset, count);
@@ -178,7 +183,11 @@ public class RandomAccessReader extends RebufferingInputStream implements FileDa
                 --count;
             }
             else
+            {
                 reBuffer();
+                if (!buffer.hasRemaining())
+                    throw new EOFException();
+            }
         }
 
         readLongs(buffer, order, dest, offset, count);
@@ -206,7 +215,11 @@ public class RandomAccessReader extends RebufferingInputStream implements FileDa
                 --count;
             }
             else
+            {
                 reBuffer();
+                if (!buffer.hasRemaining())
+                    throw new EOFException();
+            }
         }
 
         readInts(buffer, order, dest, offset, count);
