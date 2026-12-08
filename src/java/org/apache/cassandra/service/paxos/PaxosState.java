@@ -23,6 +23,7 @@ package org.apache.cassandra.service.paxos;
 import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
@@ -362,8 +363,10 @@ public class PaxosState implements PaxosOperationLock
     @Nemesis private volatile Snapshot current;
     @Nemesis private volatile Thread lockedBy;
     @Nemesis private volatile int waiting;
+    @Nemesis private volatile int unsavedAccepts; // accepts that may be visible in current but are not yet saved
 
     private static final AtomicReferenceFieldUpdater<PaxosState, Thread> lockedByUpdater = AtomicReferenceFieldUpdater.newUpdater(PaxosState.class, Thread.class, "lockedBy");
+    private static final AtomicIntegerFieldUpdater<PaxosState> unsavedAcceptsUpdater = AtomicIntegerFieldUpdater.newUpdater(PaxosState.class, "unsavedAccepts");
 
     private PaxosState(Key key, Snapshot current)
     {
@@ -553,7 +556,7 @@ public class PaxosState implements PaxosOperationLock
                 return cur;
 
             Snapshot stash = cur.current;
-            if (stash != null && stash.getClass() == Snapshot.class)
+            if (stash != null && stash.getClass() == Snapshot.class && cur.unsavedAccepts == 0)
                 RECENT.put(key, stash);
             return null;
         });
@@ -654,6 +657,23 @@ public class PaxosState implements PaxosOperationLock
      * Record an acceptance of the proposal if there is no newer promise; otherwise inform the caller of the newer ballot
      */
     public Ballot acceptIfLatest(Proposal proposal)
+    {
+        unsavedAcceptsUpdater.incrementAndGet(this);
+        Ballot result = acceptIfLatestInternal(proposal);
+        // if the accept throws, it may be visible but unsaved, so the count stays raised while this state is active
+        unsavedAcceptsUpdater.decrementAndGet(this);
+        return result;
+    }
+
+    /**
+     * @return true if an accepted proposal visible in the current snapshot may not have been saved yet
+     */
+    public boolean hasUnsavedAccept()
+    {
+        return unsavedAccepts > 0;
+    }
+
+    private Ballot acceptIfLatestInternal(Proposal proposal)
     {
         if (paxosStatePurging() == legacy && !(proposal instanceof AcceptedWithTTL))
             proposal = AcceptedWithTTL.withDefaultTTL(proposal);
@@ -863,6 +883,7 @@ public class PaxosState implements PaxosOperationLock
                 unsafeState.maybeLoad();
                 assert unsafeState.current != null;
 
+                unsavedAcceptsUpdater.incrementAndGet(unsafeState);
                 while (true)
                 {
                     Snapshot realBefore = unsafeState.current;
@@ -877,12 +898,14 @@ public class PaxosState implements PaxosOperationLock
                         {
                             Tracing.trace("Accepting proposal {}", proposal);
                             SystemKeyspace.savePaxosProposal(proposal);
+                            unsavedAcceptsUpdater.decrementAndGet(unsafeState);
                             return true;
                         }
                     }
                     else
                     {
                         Tracing.trace("Rejecting proposal for {} because inProgress is now {}", proposal, before.promised);
+                        unsavedAcceptsUpdater.decrementAndGet(unsafeState);
                         return false;
                     }
                 }
