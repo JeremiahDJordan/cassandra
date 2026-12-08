@@ -95,10 +95,8 @@ public class StreamSummary implements Serializable
             summary.tableId.serialize(out);
             out.writeInt(summary.files);
             out.writeLong(summary.totalSize);
-            Token.logPartitioner = true;
             if (MessagingService.isVersion60OrLater(version))
                 CollectionSerializers.serializeCollection(summary.ranges, out, version, Range.rangeSerializer);
-            Token.logPartitioner = false;
         }
 
         public StreamSummary deserialize(DataInputPlus in, int version) throws IOException
@@ -112,9 +110,7 @@ public class StreamSummary implements Serializable
             {
                 TableMetadata tableMetadata = Schema.instance.getTableMetadata(tableId);
                 IPartitioner p = tableMetadata != null ? tableMetadata.partitioner : IPartitioner.global();
-                Token.logPartitioner = true;
                 ranges = CollectionSerializers.deserializeList(in, p, version, Range.rangeSerializer);
-                Token.logPartitioner = false;
             }
             return new StreamSummary(tableId, ranges, files, totalSize);
         }
