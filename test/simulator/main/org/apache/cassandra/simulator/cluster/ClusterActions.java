@@ -40,6 +40,7 @@ import org.apache.cassandra.config.Config.PaxosVariant;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.distributed.Cluster;
@@ -282,6 +283,8 @@ public class ClusterActions extends SimulatedSystems
                                                                                  .commit(new UnsafeJoin(ClusterMetadata.current().myNodeId(),
                                                                                                         new HashSet<>(BootStrapper.getBootstrapTokens(ClusterMetadata.current(), getBroadcastAddressAndPort())),
                                                                                                         ClusterMetadataService.instance().placementProvider()));
+                                                           // as Startup and the in-JVM dtest Instance do after UnsafeJoin
+                                                           SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.COMPLETED);
                                                        })));
     }
 
