@@ -71,8 +71,6 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.DETERMINIS
 import static org.apache.cassandra.config.CassandraRelevantProperties.DISABLE_GOSSIP_ENDPOINT_REMOVAL;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DISABLE_SSTABLE_ACTIVITY_TRACKING;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_API_LOG_TOPOLOGY;
-import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_IGNORE_SHUTDOWN_THREADCOUNT;
-import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_SKIP_SOCKET_FACTORY_TERMINATION_WAIT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIPER_SKIP_WAITING_TO_SETTLE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORE_MISSING_NATIVE_FILE_HINTS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.LIBJEMALLOC;
@@ -87,7 +85,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_ACCOR
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_CASSANDRA_SUITENAME;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_CASSANDRA_TESTTAG;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_JVM_DTEST_DISABLE_SSL;
-import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_THREAD_LOCAL_METRICS_CLEANER_ENABLED;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_SIMULATOR_RUNNING;
 import static org.apache.cassandra.simulator.debug.Reconcile.reconcileWith;
 import static org.apache.cassandra.simulator.debug.Record.record;
 import static org.apache.cassandra.simulator.debug.SelfReconcile.reconcileWithSelf;
@@ -131,13 +129,12 @@ public class SimulationRunner
         for (CassandraRelevantProperties property : Arrays.asList(CLOCK_GLOBAL, CLOCK_MONOTONIC_APPROX, CLOCK_MONOTONIC_PRECISE))
             property.setString("org.apache.cassandra.simulator.systems.SimulatedTime$Global");
 
+        TEST_SIMULATOR_RUNNING.setBoolean(true);
         RING_DELAY.setInt(0);
         // simulations stop their nodes only when done, often the CMS first, and nothing checks the SHUTDOWN declaration then
         TEST_ACCORD_SKIP_SHUTDOWN_DECLARATION.setBoolean(true);
         PAXOS_REPAIR_RETRY_TIMEOUT_IN_MS.setLong(NANOSECONDS.toMillis(Long.MAX_VALUE));
         SHUTDOWN_ANNOUNCE_DELAY_IN_MS.setInt(0);
-        // a simulated thread waiting for real Netty threads to terminate observes them at a point that depends on real time
-        DTEST_SKIP_SOCKET_FACTORY_TERMINATION_WAIT.setBoolean(true);
         DETERMINISM_UNSAFE_UUID_NODE.setBoolean(true);
         GOSSIPER_SKIP_WAITING_TO_SETTLE.setInt(0);
         BATCH_COMMIT_LOG_SYNC_INTERVAL.setInt(-1);
@@ -146,12 +143,9 @@ public class SimulationRunner
         CONSISTENT_DIRECTORY_LISTINGS.setBoolean(true);
         SYSTEM_AUTH_DEFAULT_RF.setInt(3);
         DISABLE_GOSSIP_ENDPOINT_REMOVAL.setBoolean(true);
-        TEST_THREAD_LOCAL_METRICS_CLEANER_ENABLED.setBoolean(false);
         MEMTABLE_OVERHEAD_SIZE.setInt(100);
         IGNORE_MISSING_NATIVE_FILE_HINTS.setBoolean(true);
         ORG_APACHE_CASSANDRA_DISABLE_MBEAN_REGISTRATION.setBoolean(true);
-        // the per-instance shutdown thread check relies on each executor having its own thread group; simulated ones don't
-        DTEST_IGNORE_SHUTDOWN_THREADCOUNT.setBoolean(true);
         TEST_JVM_DTEST_DISABLE_SSL.setBoolean(true); // to support easily running without netty from dtest-jar
         SIMULATOR_STARTED.setString(Long.toString(TimeUnit.MILLISECONDS.toSeconds(System.currentTimeMillis())));
 

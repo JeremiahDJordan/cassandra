@@ -1178,7 +1178,8 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 // NOTE: the executors must be shut down even if NETWORK is not enabled, as SocketFactory
                                 // and its event loop group are always created, and streaming uses the executor even with mocked networking
                                 (IgnoreThrowingRunnable) () -> {
-                                    boolean awaitSocketFactory = !CassandraRelevantProperties.DTEST_SKIP_SOCKET_FACTORY_TERMINATION_WAIT.getBoolean();
+                                    // a simulated thread waiting for real Netty threads to terminate sees them at a point that depends on real time
+                                    boolean awaitSocketFactory = !CassandraRelevantProperties.TEST_SIMULATOR_RUNNING.getBoolean();
                                     try
                                     {
                                         MessagingService.instance().shutdown(1L, MINUTES, shutdownMessagingGracefully, awaitSocketFactory);
@@ -1255,7 +1256,8 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             try
             {
                 future.get();
-                if (!CassandraRelevantProperties.DTEST_IGNORE_SHUTDOWN_THREADCOUNT.getBoolean())
+                // the check relies on each executor having its own thread group, which simulated executors don't
+                if (!CassandraRelevantProperties.DTEST_IGNORE_SHUTDOWN_THREADCOUNT.getBoolean() && !CassandraRelevantProperties.TEST_SIMULATOR_RUNNING.getBoolean())
                 {
                     List<Thread> alive = awaitInstanceThreadsExit(Thread.currentThread().getThreadGroup(), 10, TimeUnit.SECONDS);
                     Invariants.expect(alive.isEmpty(), "Instance %d did not terminate %d of its threads: %s", config.num(), alive.size(), describe(alive));

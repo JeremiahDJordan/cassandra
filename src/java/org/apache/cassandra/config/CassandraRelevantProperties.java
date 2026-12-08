@@ -526,8 +526,6 @@ public enum CassandraRelevantProperties
     DTEST_IS_IN_JVM_DTEST("org.apache.cassandra.dtest.is_in_jvm_dtest"),
     /** In_JVM dtest property indicating that the test should use "latest" configuration */
     DTEST_JVM_DTESTS_USE_LATEST("jvm_dtests.latest"),
-    /** Instances shut down the socket factory's executors without waiting for them to terminate. */
-    DTEST_SKIP_SOCKET_FACTORY_TERMINATION_WAIT("jvm_dtests.skip_socket_factory_termination_wait"),
     // The quantile used by the dynamic endpoint snitch to compute the score for a replica.
     DYNAMIC_ENDPOINT_SNITCH_QUANTILE("cassandra.dynamic_endpoint_snitch_quantile", "0.5"),
 
@@ -1353,6 +1351,8 @@ public enum CassandraRelevantProperties
     TEST_SIMULATOR_PRINT_ASM_CLASSES("cassandra.test.simulator.print_asm_classes", ""),
     TEST_SIMULATOR_PRINT_ASM_OPTS("cassandra.test.simulator.print_asm_opts", ""),
     TEST_SIMULATOR_PRINT_ASM_TYPES("cassandra.test.simulator.print_asm_types", ""),
+    /** Set by the simulator before nodes start: they skip threads and shutdown steps a simulation can't schedule. */
+    TEST_SIMULATOR_RUNNING("cassandra.test.simulator.running"),
     TEST_SKIP_CRYPTO_PROVIDER_INSTALLATION("cassandra.test.security.skip.provider.installation", "false"),
     TEST_SSTABLE_FORMAT_DEVELOPMENT("cassandra.test.sstableformatdevelopment"),
     /**
@@ -1366,8 +1366,6 @@ public enum CassandraRelevantProperties
     TEST_STRICT_LCS_CHECKS("cassandra.test.strict_lcs_checks"),
     /** Turns some warnings into exceptions for testing. */
     TEST_STRICT_RUNTIME_CHECKS("cassandra.strict.runtime.checks"),
-    /** The simulator turns off the ThreadLocalMetrics cleaner, as it cannot schedule that thread. */
-    TEST_THREAD_LOCAL_METRICS_CLEANER_ENABLED("cassandra.test.thread_local_metrics.cleaner_enabled", "true"),
     /** Not to be used in production, this causes a Netty logging handler to be added to the pipeline, which will throttle a system under any normal load. */
     TEST_UNSAFE_VERBOSE_DEBUG_CLIENT_PROTOCOL("cassandra.unsafe_verbose_debug_client_protocol"),
     TEST_USE_PREPARED("cassandra.test.use_prepared", "true"),

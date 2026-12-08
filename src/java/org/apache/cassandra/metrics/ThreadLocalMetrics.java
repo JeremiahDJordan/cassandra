@@ -48,7 +48,7 @@ import io.netty.util.concurrent.FastThreadLocalThread;
 import static com.google.common.collect.ImmutableList.of;
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
 import static org.apache.cassandra.concurrent.InfiniteLoopExecutor.SimulatorSafe.UNSAFE;
-import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_THREAD_LOCAL_METRICS_CLEANER_ENABLED;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_SIMULATOR_RUNNING;
 import static org.apache.cassandra.utils.ExecutorUtils.shutdownAndWait;
 
 /**
@@ -121,9 +121,10 @@ public class ThreadLocalMetrics
 
     static
     {
-        cleaner = TEST_THREAD_LOCAL_METRICS_CLEANER_ENABLED.getBoolean()
-                  ? executorFactory().infiniteLoop("ThreadLocalMetrics-Cleaner", ThreadLocalMetrics::cleanupOneReference, UNSAFE)
-                  : null;
+        // the simulator can't schedule this thread, which releases the summary lock to simulated threads
+        cleaner = TEST_SIMULATOR_RUNNING.getBoolean()
+                  ? null
+                  : executorFactory().infiniteLoop("ThreadLocalMetrics-Cleaner", ThreadLocalMetrics::cleanupOneReference, UNSAFE);
     }
 
     // we assume that counterValues can be only extended

@@ -1231,8 +1231,8 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
             PathUtils.deleteRecursive(root);
         else
             logger.error("Not removing directories, as some instances haven't fully stopped.");
-        // until destroyed, the thread group stays in its parent and keeps the cluster and its nodes' classes reachable;
-        // a thread still running in it fails the destroy, which still detaches its subgroups
+        // before JDK 19, until destroyed, the thread group stays in its parent and keeps the cluster and its nodes'
+        // classes reachable; a thread still running in it fails the destroy, which still detaches its subgroups
         try
         {
             clusterThreadGroup.destroy();
