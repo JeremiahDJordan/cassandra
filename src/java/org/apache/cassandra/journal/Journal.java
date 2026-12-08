@@ -114,7 +114,8 @@ public class Journal<K, V>
     private volatile ActiveSegment<K, V> currentSegment = null;
 
     // segment that is ready to be used; allocator thread fills this and blocks until consumed
-    private volatile ActiveSegment<K, V> availableSegment = null;
+    @VisibleForTesting
+    volatile ActiveSegment<K, V> availableSegment = null;
 
     private final AtomicReference<Segments<K, V>> segments = new AtomicReference<>();
 
@@ -122,7 +123,8 @@ public class Journal<K, V>
     private static final AtomicReferenceFieldUpdater<Journal, State> stateUpdater = AtomicReferenceFieldUpdater.newUpdater(Journal.class, State.class, "state");
 
     private final WaitQueue segmentPrepared = newWaitQueue();
-    private volatile Thread waitingAllocatorThread;
+    @VisibleForTesting
+    volatile Thread waitingAllocatorThread;
 
     private final FlusherCallbacks flusherCallbacks;
 
@@ -690,11 +692,29 @@ public class Journal<K, V>
 
         private void runNormal() throws InterruptedException
         {
+            // an interrupt can end an earlier run before the segment it offered was taken
+            if (availableSegment == null)
+                allocate();
+
+            // If we offered a segment, wait for it to be taken before reentering the loop.
+            // There could be a new segment in next not offered, but only on failure to discard it while
+            // shutting down-- nothing more can or needs to be done in that case.
+            if (availableSegment != null)
+            {
+                waitingAllocatorThread = Thread.currentThread();
+                boolean interrupted = false;
+                while (availableSegment != null && !(interrupted = Thread.interrupted()))
+                    LockSupport.park();
+                waitingAllocatorThread = null;
+                if (interrupted)
+                    throw new InterruptedException();
+            }
+        }
+
+        private void allocate() throws InterruptedException
+        {
             try
             {
-                if (availableSegment != null)
-                    throw new IllegalStateException("availableSegment is not null");
-
                 // synchronized to prevent thread interrupts while performing IO operations and also
                 // clear interrupted status to prevent ClosedByInterruptException in createSegment()
                 boolean interrupted;
@@ -716,6 +736,11 @@ public class Journal<K, V>
                 if (!(e.getCause() instanceof ClosedByInterruptException))
                     throw e;
             }
+            catch (InterruptedException e)
+            {
+                // an interrupt, or the TerminateException of a stopping journal, is not an allocation failure
+                throw e;
+            }
             catch (Throwable t)
             {
                 if (!handleError("Failed allocating journal segments", t))
@@ -724,20 +749,6 @@ public class Journal<K, V>
                     throw new TerminateException();
                 }
                 TimeUnit.SECONDS.sleep(1L); // sleep for a second to avoid log spam
-            }
-
-            // If we offered a segment, wait for it to be taken before reentering the loop.
-            // There could be a new segment in next not offered, but only on failure to discard it while
-            // shutting down-- nothing more can or needs to be done in that case.
-            if (availableSegment != null)
-            {
-                waitingAllocatorThread = Thread.currentThread();
-                boolean interrupted = false;
-                while (availableSegment != null && !(interrupted = Thread.interrupted()))
-                    LockSupport.park();
-                waitingAllocatorThread = null;
-                if (interrupted)
-                    throw new InterruptedException();
             }
         }
     }
