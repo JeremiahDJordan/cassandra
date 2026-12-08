@@ -19,6 +19,7 @@
 package org.apache.cassandra.simulator.systems;
 
 import java.lang.reflect.Field;
+import java.net.InetAddress;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
@@ -247,6 +248,12 @@ public interface InterceptorOfSystemMethods
         public static int hashCode(Object object)
         {
             return object instanceof Class ? ((Class<?>) object).getName().hashCode() : object.hashCode();
+        }
+
+        // the JDK resolves the local host through an address cache shared by every simulated node
+        public static InetAddress getLocalHost()
+        {
+            return InetAddress.getLoopbackAddress();
         }
 
         public static Unsafe getUnsafe()
