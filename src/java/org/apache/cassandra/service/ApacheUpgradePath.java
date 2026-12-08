@@ -426,7 +426,7 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
         File file = file();
         StorageCompatibilityMode recorded = file.exists() ? read(file) : null;
         // read in NONE too, whose first start deletes the record
-        dseModeRecorded = mode.isDse() ? mode : recorded != null && recorded.isDse() ? recorded : null;
+        dseModeRecorded = mode.isAnyDse() ? mode : recorded != null && recorded.isAnyDse() ? recorded : null;
         StorageCompatibilityMode previous = mode == NONE ? null : recorded;
         lastCompatibilityMode = recordAfterStart(mode, previous);
         recordChanged = lastCompatibilityMode != previous || (lastCompatibilityMode == null && file.exists());
