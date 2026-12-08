@@ -1,4 +1,5 @@
 4.0.22
+ * Don't mark a materialized view's clustering filter as an index query (CASSANDRA-XXXXX)
  * Prepare a materialized view's select without indexes, as its creation validates it (CASSANDRA-XXXXX)
  * Release error frame payload once in PostV5 exception handler (CASSANDRA-21929)
  * Verify that the decompressed length matches the frame header in FrameDecoderLZ4 (CASSANDRA-21921)
