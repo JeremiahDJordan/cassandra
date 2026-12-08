@@ -21,10 +21,17 @@ package org.apache.cassandra.service;
 
 import java.net.InetAddress;
 import java.net.UnknownHostException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 
 import com.google.common.base.Predicates;
@@ -451,6 +458,18 @@ public class WriteResponseHandlerTest
         assertThat(publishedWarnings(awr)).containsExactly("w0");
     }
 
+    @Test
+    public void testReplicaWarningsOfWriteThatDoesNotWait()
+    {
+        AbstractWriteResponseHandler<?> awr = createWriteResponseHandler(ConsistencyLevel.LOCAL_QUORUM, ConsistencyLevel.LOCAL_QUORUM);
+        List<String> published = new ArrayList<>();
+        awr.whenSignalled(() -> published.addAll(publishedWarnings(awr::checkResults)));
+
+        respond(awr, createDummyMessage(0, "first"));
+        respond(awr, createDummyMessage(1, "completing"));
+        assertThat(published).containsExactly("first", "completing");
+    }
+
     // what ResponseVerbHandler does with a reply
     @SuppressWarnings({ "unchecked", "rawtypes" })
     private static void respond(AbstractWriteResponseHandler handler, Message<?> message)
@@ -461,10 +480,15 @@ public class WriteResponseHandlerTest
 
     private static List<String> publishedWarnings(AbstractWriteResponseHandler<?> handler)
     {
+        return publishedWarnings(handler::get);
+    }
+
+    private static List<String> publishedWarnings(Runnable resultCheck)
+    {
         ClientWarn.instance.captureWarnings();
         try
         {
-            handler.get();
+            resultCheck.run();
             return ClientWarn.instance.getWarnings();
         }
         catch (WriteTimeoutException e)
@@ -474,6 +498,115 @@ public class WriteResponseHandlerTest
         finally
         {
             ClientWarn.instance.resetWarnings();
+        }
+    }
+
+    @Test
+    public void testWhenSignalledRunsOnceOnSignal()
+    {
+        AbstractWriteResponseHandler<?> awr = createWriteResponseHandler(ConsistencyLevel.LOCAL_QUORUM, ConsistencyLevel.LOCAL_QUORUM);
+        AtomicInteger runs = new AtomicInteger();
+        awr.whenSignalled(runs::incrementAndGet);
+
+        awr.onResponse(createDummyMessage(0));
+        assertThat(runs.get()).isZero();
+        awr.onResponse(createDummyMessage(1));
+        assertThat(runs.get()).isEqualTo(1);
+        awr.onResponse(createDummyMessage(2));
+        awr.expire();
+        assertThat(runs.get()).isEqualTo(1);
+        awr.checkResults();
+    }
+
+    @Test
+    public void testWhenSignalledRunsAtOnceIfSignalled()
+    {
+        AbstractWriteResponseHandler<?> awr = createWriteResponseHandler(ConsistencyLevel.LOCAL_QUORUM, ConsistencyLevel.LOCAL_QUORUM);
+        awr.onResponse(createDummyMessage(0));
+        awr.onResponse(createDummyMessage(1));
+
+        AtomicInteger runs = new AtomicInteger();
+        awr.whenSignalled(runs::incrementAndGet);
+        assertThat(runs.get()).isEqualTo(1);
+        awr.checkResults();
+    }
+
+    @Test
+    public void testExpireBeforeAcknowledgements()
+    {
+        AbstractWriteResponseHandler<?> awr = createWriteResponseHandler(ConsistencyLevel.LOCAL_QUORUM, ConsistencyLevel.LOCAL_QUORUM);
+        AtomicInteger runs = new AtomicInteger();
+        awr.whenSignalled(runs::incrementAndGet);
+        awr.onResponse(createDummyMessage(0));
+
+        awr.expire();
+        assertThat(runs.get()).isEqualTo(1);
+        awr.onResponse(createDummyMessage(1));
+        assertThat(runs.get()).isEqualTo(1);
+        assertThatThrownBy(awr::checkResults).isInstanceOfSatisfying(WriteTimeoutException.class, e -> {
+            assertThat(e.received).isEqualTo(1);
+            assertThat(e.blockFor).isEqualTo(2);
+        });
+    }
+
+    @Test
+    public void testFailuresBeforeExpire()
+    {
+        AbstractWriteResponseHandler<?> awr = createWriteResponseHandler(ConsistencyLevel.LOCAL_QUORUM, ConsistencyLevel.LOCAL_QUORUM);
+        AtomicInteger runs = new AtomicInteger();
+        awr.whenSignalled(runs::incrementAndGet);
+
+        awr.onFailure(targets.get(0).endpoint(), RequestFailureReason.UNKNOWN);
+        awr.onFailure(targets.get(1).endpoint(), RequestFailureReason.UNKNOWN);
+        assertThat(runs.get()).isEqualTo(1);
+        awr.expire();
+        assertThat(runs.get()).isEqualTo(1);
+        assertThatThrownBy(awr::checkResults).isInstanceOf(WriteFailureException.class);
+    }
+
+    @Test
+    public void testAcknowledgementRacesExpiry() throws Throwable
+    {
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try
+        {
+            for (int i = 0; i < 1000; i++)
+            {
+                AbstractWriteResponseHandler<?> awr = createWriteResponseHandler(ConsistencyLevel.LOCAL_QUORUM, ConsistencyLevel.LOCAL_QUORUM);
+                awr.onResponse(createDummyMessage(0));
+                AtomicReference<Thread> listenerThread = new AtomicReference<>();
+                AtomicInteger runs = new AtomicInteger();
+                awr.whenSignalled(() -> {
+                    listenerThread.set(Thread.currentThread());
+                    runs.incrementAndGet();
+                });
+
+                CyclicBarrier start = new CyclicBarrier(2);
+                AtomicReference<Thread> expiryThread = new AtomicReference<>();
+                Future<?> responding = executor.submit(() -> {
+                    start.await(30, TimeUnit.SECONDS);
+                    awr.onResponse(createDummyMessage(1));
+                    return null;
+                });
+                Future<?> expiring = executor.submit(() -> {
+                    expiryThread.set(Thread.currentThread());
+                    start.await(30, TimeUnit.SECONDS);
+                    awr.expire();
+                    return null;
+                });
+                responding.get(30, TimeUnit.SECONDS);
+                expiring.get(30, TimeUnit.SECONDS);
+
+                assertThat(runs.get()).isEqualTo(1);
+                if (listenerThread.get() == expiryThread.get())
+                    assertThatThrownBy(awr::checkResults).isInstanceOf(WriteTimeoutException.class);
+                else
+                    awr.checkResults();
+            }
+        }
+        finally
+        {
+            executor.shutdownNow();
         }
     }
 

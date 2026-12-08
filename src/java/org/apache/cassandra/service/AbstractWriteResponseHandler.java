@@ -99,6 +99,16 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
         AtomicReferenceFieldUpdater.newUpdater(AbstractWriteResponseHandler.class, ReplicaWarnings.Received.class, "replicaWarnings");
     private volatile ReplicaWarnings.Received replicaWarnings;
 
+    // taken and run by the first thread to see the condition signalled with it set (see whenSignalled)
+    private volatile Runnable onSignal;
+    private static final AtomicReferenceFieldUpdater<AbstractWriteResponseHandler, Runnable> onSignalUpdater =
+        AtomicReferenceFieldUpdater.newUpdater(AbstractWriteResponseHandler.class, Runnable.class, "onSignal");
+    // whether the acknowledgements (or failures) or expire() signalled the condition first
+    private static final int WAITING = 0, SIGNALLED = 1, EXPIRED = 2;
+    private volatile int state = WAITING;
+    private static final AtomicIntegerFieldUpdater<AbstractWriteResponseHandler> stateUpdater =
+        AtomicIntegerFieldUpdater.newUpdater(AbstractWriteResponseHandler.class, "state");
+
     /**
       * Delegate to another WriteResponseHandler or possibly this one to track if the ideal consistency level was reached.
       * Will be set to null if ideal CL was not configured
@@ -144,27 +154,92 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
     {
         try
         {
-            boolean signaled = await();
-
-            if (!signaled)
-                throwTimeout();
-
-            if (blockFor() + failures > candidateReplicaCount())
-            {
-                if (RequestCallback.isTimeout(this.failureReasonByEndpoint.keySet().stream()
-                                                                          .filter(this::waitingFor) // DatacenterWriteResponseHandler filters errors from remote DCs
-                                                                          .collect(Collectors.toMap(Function.identity(), this.failureReasonByEndpoint::get))))
-                    throwTimeout();
-
-                throw new WriteFailureException(replicaPlan.consistencyLevel(), ackCount(), blockFor(), writeType, this.failureReasonByEndpoint);
-            }
+            throwIfFailed(await());
         }
         finally
         {
-            ReplicaWarnings.Received received = replicaWarnings;
-            if (received != null)
-                ReplicaWarnings.publish(received.snapshot());
+            publishReplicaWarnings();
         }
+    }
+
+    /**
+     * Runs the given task once, on the thread that signals this handler, or on this thread if it is signalled
+     * already. The task calls {@link #checkResults()} instead of {@link #get()}.
+     */
+    public void whenSignalled(Runnable task)
+    {
+        onSignal = task;
+        if (condition.isSignalled())
+            runOnSignal();
+    }
+
+    /**
+     * Signals this handler as if the wait for it had timed out; {@link #checkResults()} then throws a timeout. Unlike
+     * {@link #expired()}, which counts an expired request to one replica, this ends the wait for all of them.
+     */
+    public void expire()
+    {
+        if (stateUpdater.compareAndSet(this, WAITING, EXPIRED))
+        {
+            condition.signalAll();
+            runOnSignal();
+        }
+    }
+
+    boolean isSignalled()
+    {
+        return condition.isSignalled();
+    }
+
+    /**
+     * Whether {@link #checkResults()} throws, once this handler is signalled.
+     */
+    boolean hasFailed()
+    {
+        return state == EXPIRED || hasTooManyFailures();
+    }
+
+    private boolean hasTooManyFailures()
+    {
+        return blockFor() + failures > candidateReplicaCount();
+    }
+
+    /**
+     * Throws as {@link #get()} would once this handler is signalled.
+     */
+    public void checkResults() throws WriteTimeoutException, WriteFailureException
+    {
+        try
+        {
+            throwIfFailed(state != EXPIRED);
+        }
+        finally
+        {
+            publishReplicaWarnings();
+        }
+    }
+
+    private void throwIfFailed(boolean signaled) throws WriteTimeoutException, WriteFailureException
+    {
+        if (!signaled)
+            throwTimeout();
+
+        if (hasTooManyFailures())
+        {
+            if (RequestCallback.isTimeout(this.failureReasonByEndpoint.keySet().stream()
+                                                                      .filter(this::waitingFor) // DatacenterWriteResponseHandler filters errors from remote DCs
+                                                                      .collect(Collectors.toMap(Function.identity(), this.failureReasonByEndpoint::get))))
+                throwTimeout();
+
+            throw new WriteFailureException(replicaPlan.consistencyLevel(), ackCount(), blockFor(), writeType, this.failureReasonByEndpoint);
+        }
+    }
+
+    private void publishReplicaWarnings()
+    {
+        ReplicaWarnings.Received received = replicaWarnings;
+        if (received != null)
+            ReplicaWarnings.publish(received.snapshot());
     }
 
     public boolean await() throws UncheckedInterruptedException
@@ -376,9 +451,22 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
             }
         }
 
+        if (state != SIGNALLED && !stateUpdater.compareAndSet(this, WAITING, SIGNALLED))
+            return;
+
         condition.signalAll();
         if (callback != null)
             callback.run();
+        runOnSignal();
+    }
+
+    private void runOnSignal()
+    {
+        if (onSignal == null)
+            return;
+        Runnable task = onSignalUpdater.getAndSet(this, null);
+        if (task != null)
+            task.run();
     }
 
     /**
