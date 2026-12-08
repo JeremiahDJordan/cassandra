@@ -28,6 +28,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -112,6 +113,8 @@ public class GossiperTest
     @After
     public void tearDown()
     {
+        Gossiper.instance.clusterVersionProvider.reset();
+        Gossiper.instance.invalidateMinVersionOfKnownNodes();
         DatabaseDescriptor.setSeedProvider(originalSeedProvider);
         Gossiper.instance.endpointStateMap.clear();
     }
@@ -230,6 +233,62 @@ public class GossiperTest
         setLiveEndpoint("127.0.0.2", "3.0.0");
         assertThat(cvp.getMinClusterVersion()).isEqualTo(new CassandraVersion("3.0.0"));
         assertThat(cvp.isUpgradeInProgress()).isTrue();
+    }
+
+    @Test
+    public void testMinVersionOfKnownNodes() throws UnknownHostException
+    {
+        Gossiper g = Gossiper.instance;
+        g.stop();
+        g.liveEndpoints.clear();
+        g.endpointStateMap.clear();
+
+        boolean skipWaitForGossip = CassandraRelevantProperties.CLUSTER_VERSION_PROVIDER_SKIP_WAIT_FOR_GOSSIP.getBoolean();
+        try
+        {
+            CassandraRelevantProperties.CLUSTER_VERSION_PROVIDER_SKIP_WAIT_FOR_GOSSIP.setBoolean(false);
+            assertThat(g.getMinVersionOfKnownNodes()).isEqualTo(CassandraVersion.NULL_VERSION);
+        }
+        finally
+        {
+            CassandraRelevantProperties.CLUSTER_VERSION_PROVIDER_SKIP_WAIT_FOR_GOSSIP.setBoolean(skipWaitForGossip);
+        }
+
+        g.start(0);
+
+        // every version is known, but the cluster is not yet considered stable
+        g.clusterVersionProvider.reset();
+        setLiveEndpoint("127.0.0.1", CURRENT_VERSION.toString());
+        setLiveEndpoint("127.0.0.2", CURRENT_VERSION.toString());
+        g.invalidateMinVersionOfKnownNodes();
+        assertThat(g.getMinVersion()).isEqualTo(CassandraVersion.NULL_VERSION);
+        assertThat(g.getMinVersionOfKnownNodes()).isEqualTo(CURRENT_VERSION);
+
+        setLiveEndpoint("127.0.0.2", "4.0.1");
+        g.invalidateMinVersionOfKnownNodes();
+        assertThat(g.getMinVersionOfKnownNodes()).isEqualTo(new CassandraVersion("4.0.1"));
+
+        g.endpointStateMap.put(InetAddressAndPort.getByName("127.0.0.3"), new EndpointState((HeartBeatState) null));
+        g.invalidateMinVersionOfKnownNodes();
+        assertThat(g.getMinVersionOfKnownNodes()).isEqualTo(CassandraVersion.NULL_VERSION);
+
+        // the result is read again once it is a second old
+        g.invalidateMinVersionOfKnownNodes();
+        assertThat(g.getMinVersionOfKnownNodes(0)).isEqualTo(CassandraVersion.NULL_VERSION);
+        setLiveEndpoint("127.0.0.3", CURRENT_VERSION.toString());
+        assertThat(g.getMinVersionOfKnownNodes(TimeUnit.MILLISECONDS.toNanos(999))).isEqualTo(CassandraVersion.NULL_VERSION);
+        assertThat(g.getMinVersionOfKnownNodes(TimeUnit.SECONDS.toNanos(1))).isEqualTo(new CassandraVersion("4.0.1"));
+    }
+
+    @Test
+    public void testMinVersionOfKnownNodesWithCustomProvider()
+    {
+        IClusterVersionProvider cvp = Mockito.mock(IClusterVersionProvider.class);
+        Gossiper g = new Gossiper(false, cvp);
+
+        when(cvp.isUpgradeInProgress()).thenReturn(true);
+        when(cvp.getMinClusterVersion()).thenReturn(CURRENT_VERSION);
+        assertThat(g.getMinVersionOfKnownNodes()).isEqualTo(CassandraVersion.NULL_VERSION);
     }
 
     @Test
