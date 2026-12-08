@@ -112,8 +112,9 @@ public class SimulatedFailureDetector
 
     public SimulatedFailureDetector(Cluster cluster)
     {
+        // simulations don't run gossip, so the wrapped detector can lack state for live peers
         cluster.forEach(i -> i.unsafeAcceptOnThisThread(Instance::setup,
-                override::get,
+                ep -> override.getOrDefault(ep, Boolean.TRUE),
                 consumer -> listeners.add(e -> i.unsafeAcceptOnThisThread(Consumer::accept, consumer, e)))
         );
     }

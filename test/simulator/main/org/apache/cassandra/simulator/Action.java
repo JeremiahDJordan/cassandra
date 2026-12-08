@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Queue;
 
 import com.google.common.base.Preconditions;
+import com.google.common.math.LongMath;
 
 import org.apache.cassandra.simulator.Ordered.StrictlyOrdered;
 import org.apache.cassandra.simulator.systems.SimulatedTime;
@@ -841,7 +842,7 @@ public abstract class Action implements PriorityQueueNode
         if (is(THREAD_SIGNAL) || deadline == 0)
         {
             long newDeadline = deadline == 0 ? time.nanoTime() : deadline;
-            newDeadline += future.schedulerDelayNanos();
+            newDeadline = LongMath.saturatedAdd(newDeadline, future.schedulerDelayNanos());
             deadline = newDeadline;
             time.onTimeEvent("ResetDeadline", newDeadline);
         }
