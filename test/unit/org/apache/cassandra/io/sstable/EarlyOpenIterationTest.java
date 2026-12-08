@@ -117,11 +117,10 @@ public class EarlyOpenIterationTest extends CQLTester
              SSTableRewriter writer = new SSTableRewriter(txn, 1000, 100L << 10, false))
         {
             writer.switchWriter(SSTableWriterTestBase.getWriter(format, cfs, cfs.getDirectories().getDirectoryForNewSSTables(), txn));
-            var iter = source.getScanner();
-            while (iter.hasNext())
+            try (var iter = source.getScanner())
             {
-                var next = iter.next();
-                writer.append(next);
+                while (iter.hasNext())
+                    writer.append(iter.next());
             }
             finalReader = writer.finish().iterator().next();
         }
