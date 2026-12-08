@@ -1347,7 +1347,7 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
                 boolean isForRecovery = false;
                 if (MessagingService.isVersion60OrLater(version))
                     isForRecovery = in.readBoolean();
-                return construct(param, ballot, electorate, partitionKey, table, (flag & 2) != 0, isForRecovery);
+                return construct(param, ballot, electorate, partitionKey, table, (flag & 2) == 0, isForRecovery);
             }
         }
 
