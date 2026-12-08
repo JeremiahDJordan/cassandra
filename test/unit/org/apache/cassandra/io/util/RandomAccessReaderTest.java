@@ -619,6 +619,92 @@ public class RandomAccessReaderTest
         }
     }
 
+    /**
+     * The int, long and float array reads end with EOFException at length(), at the end of the file and at a length
+     * override inside a loaded buffer.
+     */
+    @Test(timeout = 60_000)
+    public void testArrayReadsEndAtLength() throws IOException
+    {
+        int bufferSize = 4096;
+        final File f = writeFile(writer -> {
+            try
+            {
+                for (int i = 0; i < 3 * bufferSize; ++i)
+                    writer.writeByte(i);
+            }
+            catch (IOException e)
+            {
+                throw new AssertionError(e);
+            }
+            return false;
+        });
+        byte[] data = new byte[3 * bufferSize];
+        for (int i = 0; i < data.length; ++i)
+            data[i] = (byte) i;
+        ByteBuffer expected = ByteBuffer.wrap(data);
+
+        for (int length : new int[]{ 3 * bufferSize, bufferSize + 48 })
+        {
+            for (boolean mmapped : new boolean[]{ false, true })
+            {
+                FileHandle.Builder builder = new FileHandle.Builder(f).bufferSize(bufferSize).mmapped(mmapped);
+                if (length < 3 * bufferSize)
+                    builder = builder.withLengthOverride(length);
+                try (FileHandle fh = builder.complete();
+                     RandomAccessReader reader = fh.createReader())
+                {
+                    assertEquals(length, reader.length());
+
+                    long[] longs = { Long.MIN_VALUE, Long.MIN_VALUE };
+                    reader.seek(length - Long.BYTES);
+                    try
+                    {
+                        reader.readFully(longs);
+                        fail("Expected EOFException");
+                    }
+                    catch (EOFException e)
+                    {
+                        // expected
+                    }
+                    assertEquals(expected.getLong(length - Long.BYTES), longs[0]);
+                    assertEquals(Long.MIN_VALUE, longs[1]);
+                    assertEquals(length, reader.getFilePointer());
+
+                    int[] ints = { Integer.MIN_VALUE, Integer.MIN_VALUE };
+                    reader.seek(length - Integer.BYTES);
+                    try
+                    {
+                        reader.read(ints, 0, 2);
+                        fail("Expected EOFException");
+                    }
+                    catch (EOFException e)
+                    {
+                        // expected
+                    }
+                    assertEquals(expected.getInt(length - Integer.BYTES), ints[0]);
+                    assertEquals(Integer.MIN_VALUE, ints[1]);
+                    assertEquals(length, reader.getFilePointer());
+
+                    float[] floats = { Float.MAX_VALUE, Float.MAX_VALUE };
+                    reader.seek(length - Float.BYTES);
+                    try
+                    {
+                        reader.read(floats, 0, 2);
+                        fail("Expected EOFException");
+                    }
+                    catch (EOFException e)
+                    {
+                        // expected
+                    }
+                    assertEquals(Float.floatToRawIntBits(expected.getFloat(length - Float.BYTES)), Float.floatToRawIntBits(floats[0]));
+                    assertEquals(Float.MAX_VALUE, floats[1], 0.0f);
+                    assertEquals(length, reader.getFilePointer());
+                }
+            }
+        }
+    }
+
     private static File writeFile(Parameters params) throws IOException
     {
         File f = writeFile(new Function<>()
