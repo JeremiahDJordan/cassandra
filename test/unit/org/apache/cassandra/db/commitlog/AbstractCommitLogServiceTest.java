@@ -18,24 +18,37 @@
 
 package org.apache.cassandra.db.commitlog;
 
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.runner.RunWith;
 
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.commitlog.AbstractCommitLogService.SyncRunnable;
 import org.apache.cassandra.utils.FreeRunningClock;
+import org.jboss.byteman.contrib.bmunit.BMRule;
+import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
 import static org.apache.cassandra.concurrent.Interruptible.State.NORMAL;
 import static org.apache.cassandra.concurrent.Interruptible.State.SHUTTING_DOWN;
 import static org.apache.cassandra.db.commitlog.AbstractCommitLogService.DEFAULT_MARKER_INTERVAL_MILLIS;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
+@RunWith(BMUnitRunner.class)
 public class AbstractCommitLogServiceTest
 {
+    private static final AtomicBoolean pause = new AtomicBoolean();
+    private static final CountDownLatch paused = new CountDownLatch(1);
+    private static final CountDownLatch shutDown = new CountDownLatch(1);
+
     @BeforeClass
     public static void before()
     {
@@ -102,7 +115,12 @@ public class AbstractCommitLogServiceTest
     {
         FakeCommitLogService(long syncIntervalMillis)
         {
-            super(new FakeCommitLog(), "This is not a real commit log", syncIntervalMillis, true);
+            this(syncIntervalMillis, true);
+        }
+
+        FakeCommitLogService(long syncIntervalMillis, boolean markHeadersFaster)
+        {
+            super(new FakeCommitLog(), "This is not a real commit log", syncIntervalMillis, markHeadersFaster);
             lastSyncedAt = 0;
         }
 
@@ -143,6 +161,41 @@ public class AbstractCommitLogServiceTest
         syncRunnable.run(SHUTTING_DOWN);
         Assert.assertEquals(2, commitLog.markCount.get());
         Assert.assertEquals(2, commitLog.syncCount.get());
+    }
+
+    public static void pauseSyncThread()
+    {
+        if (pause.compareAndSet(true, false))
+        {
+            paused.countDown();
+            Uninterruptibles.awaitUninterruptibly(shutDown);
+        }
+    }
+
+    @Test
+    @BMRule(name = "Pause the sync thread before it clears its interrupt",
+            targetClass = "AbstractCommitLogService$SyncRunnable",
+            targetMethod = "run",
+            targetLocation = "AT ENTRY",
+            action = "org.apache.cassandra.db.commitlog.AbstractCommitLogServiceTest.pauseSyncThread()")
+    public void testShutdownBeforeSyncClearsInterrupt() throws InterruptedException
+    {
+        // the shutdown interrupt arrives after the sync thread has read its state and before it clears its interrupt
+        long syncTimeMillis = TimeUnit.MINUTES.toMillis(1);
+        FakeCommitLogService commitLogService = new FakeCommitLogService(syncTimeMillis, false);
+        // without its initial permit, the sync thread waits out its marker interval after its first sync
+        commitLogService.haveWork.acquire(1);
+        pause.set(true);
+        commitLogService.start();
+        Assert.assertTrue(paused.await(1, TimeUnit.MINUTES));
+
+        long start = nanoTime();
+        commitLogService.shutdown();
+        shutDown.countDown();
+        commitLogService.awaitTermination();
+        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(nanoTime() - start);
+        Assert.assertTrue("Expected the sync thread to stop before its next sync, but it took " + elapsedMillis + "ms",
+                          elapsedMillis < syncTimeMillis / 2);
     }
 
     private static class FakeCommitLog extends CommitLog
