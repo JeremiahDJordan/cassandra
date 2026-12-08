@@ -32,6 +32,7 @@ import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.index.internal.CassandraIndexSearcher;
 import org.apache.cassandra.index.internal.IndexEntry;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.btree.BTreeSet;
 
 
@@ -175,7 +176,18 @@ public class CompositesSearcher extends CassandraIndexSearcher
                                            executionController.getWriteContext(),
                                            command.nowInSec());
 
-                    if (dataIter.isEmpty())
+                    boolean isEmpty;
+                    try
+                    {
+                        isEmpty = dataIter.isEmpty();
+                    }
+                    catch (RuntimeException | Error e)
+                    {
+                        Throwables.perform(e, dataIter::close);
+                        throw e;
+                    }
+
+                    if (isEmpty)
                     {
                         dataIter.close();
                         continue;
@@ -193,9 +205,11 @@ public class CompositesSearcher extends CassandraIndexSearcher
 
             public void close()
             {
-                indexHits.close();
-                if (next != null)
-                    next.close();
+                try (UnfilteredRowIterator toClose = next)
+                {
+                    next = null;
+                    indexHits.close();
+                }
             }
         };
     }
@@ -234,18 +248,27 @@ public class CompositesSearcher extends CassandraIndexSearcher
         if (isStaticColumn())
         {
             iteratorToReturn = dataIter;
-            if (index.isStale(dataIter.staticRow(), indexValue, nowInSec))
+            try
             {
-                // The entry is staled, we return no rows in this partition.
-                staleEntries.addAll(entries);
-                iteratorToReturn = UnfilteredRowIterators.noRowsIterator(dataIter.metadata(),
-                                                                         dataIter.partitionKey(),
-                                                                         Rows.EMPTY_STATIC_ROW,
-                                                                         dataIter.partitionLevelDeletion(),
-                                                                         dataIter.isReverseOrder());
-                dataIter.close();
+                if (index.isStale(dataIter.staticRow(), indexValue, nowInSec))
+                {
+                    // The entry is staled, we return no rows in this partition.
+                    staleEntries.addAll(entries);
+                    iteratorToReturn = UnfilteredRowIterators.noRowsIterator(dataIter.metadata(),
+                                                                             dataIter.partitionKey(),
+                                                                             Rows.EMPTY_STATIC_ROW,
+                                                                             dataIter.partitionLevelDeletion(),
+                                                                             dataIter.isReverseOrder());
+                    dataIter.close();
+                }
+                deleteAllEntries(staleEntries, ctx, nowInSec);
             }
-            deleteAllEntries(staleEntries, ctx, nowInSec);
+            catch (RuntimeException | Error e)
+            {
+                // dataIter, or its replacement if dataIter is already closed
+                Throwables.perform(e, iteratorToReturn::close);
+                throw e;
+            }
         }
         else
         {
@@ -319,7 +342,16 @@ public class CompositesSearcher extends CassandraIndexSearcher
                     deleteAllEntries(staleEntries, ctx, nowInSec);
                 }
             }
-            iteratorToReturn = Transformation.apply(dataIter, new Transform());
+            try
+            {
+                // applies Transform to the first row if the base read has already read it
+                iteratorToReturn = Transformation.apply(dataIter, new Transform());
+            }
+            catch (RuntimeException | Error e)
+            {
+                Throwables.perform(e, dataIter::close);
+                throw e;
+            }
         }
 
         return iteratorToReturn;
