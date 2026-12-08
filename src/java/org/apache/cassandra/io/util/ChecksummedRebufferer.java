@@ -37,8 +37,8 @@ class ChecksummedRebufferer extends BufferManagingRebufferer
     @Override
     public BufferHolder rebuffer(long desiredPosition)
     {
-        if (desiredPosition != offset + buffer.position())
-            validator.seek(desiredPosition);
+        // always seek: a failed validation leaves the validator past the checksum of the chunk it checked
+        validator.seek(desiredPosition);
 
         // align with buffer size, as checksums were computed in chunks of buffer size each.
         offset = alignedPosition(desiredPosition);
