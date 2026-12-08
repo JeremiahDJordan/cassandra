@@ -183,7 +183,7 @@ public abstract class AbstractType<T> implements Comparator<ByteBuffer>, Assignm
             }
         });
 
-        hashCode = Objects.hash(getClass(), this.isMultiCell, this.subTypes);
+        hashCode = Objects.hash(getClass().getName(), this.isMultiCell, this.subTypes);
     }
 
     static <VL, VR, T extends Comparable<T>> int compareComposed(VL left, ValueAccessor<VL> accessorL, VR right, ValueAccessor<VR> accessorR, AbstractType<T> type)

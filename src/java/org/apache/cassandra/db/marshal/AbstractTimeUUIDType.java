@@ -226,6 +226,6 @@ public abstract class AbstractTimeUUIDType<T> extends TemporalType<T>
     @Override
     public final int hashCode()
     {
-        return AbstractTimeUUIDType.class.hashCode();
+        return AbstractTimeUUIDType.class.getName().hashCode();
     }
 }
