@@ -57,6 +57,7 @@ import org.apache.cassandra.distributed.api.IIsolatedExecutor.SerializableSuppli
 import org.apache.cassandra.distributed.impl.IsolatedExecutor;
 import org.apache.cassandra.simulator.systems.InterceptibleThreadFactory.ConcreteInterceptibleThreadFactory;
 import org.apache.cassandra.simulator.systems.InterceptibleThreadFactory.PlainThreadFactory;
+import org.apache.cassandra.simulator.systems.InterceptingExecutor.DiscardingInterruptible;
 import org.apache.cassandra.simulator.systems.InterceptingExecutor.DiscardingSequentialExecutor;
 import org.apache.cassandra.simulator.systems.InterceptingExecutor.InterceptingLocalAwareSequentialExecutor;
 import org.apache.cassandra.simulator.systems.InterceptingExecutor.InterceptingPooledExecutor;
@@ -359,6 +360,9 @@ public class InterceptingExecutorFactory implements ExecutorFactory, Closeable
     @Override
     public Interruptible infiniteLoop(String name, Task task, SimulatorSafe simulatorSafe, SystemThreadTag systemTag, Interrupts interrupts)
     {
+        if (simulatorSafe == SimulatorSafe.DISCARD)
+            return new DiscardingInterruptible();
+
         if (simulatorSafe != SimulatorSafe.SAFE)
         {
             // avoid use rewritten classes here (so use system class loader's ILE), as we cannot fully control the thread's execution

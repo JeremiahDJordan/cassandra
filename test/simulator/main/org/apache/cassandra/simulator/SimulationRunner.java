@@ -71,6 +71,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.DETERMINIS
 import static org.apache.cassandra.config.CassandraRelevantProperties.DISABLE_GOSSIP_ENDPOINT_REMOVAL;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DISABLE_SSTABLE_ACTIVITY_TRACKING;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_API_LOG_TOPOLOGY;
+import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_IGNORE_SHUTDOWN_THREADCOUNT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIPER_SKIP_WAITING_TO_SETTLE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORE_MISSING_NATIVE_FILE_HINTS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.LIBJEMALLOC;
@@ -119,6 +120,8 @@ public class SimulationRunner
         // TODO (cleanup): disable unnecessary things like compaction logger threads etc
         LIBJEMALLOC.setString("-");
         DTEST_API_LOG_TOPOLOGY.setBoolean(false);
+        // The shutdown threadcount invariant for normal tests does not apply to the Simulator
+        DTEST_IGNORE_SHUTDOWN_THREADCOUNT.setBoolean(true);
 
         // this property is used to allow non-members of the ring to exist in gossip without breaking RF changes
         // it would be nice not to rely on this, but hopefully we'll have consistent range movements before it matters
