@@ -17,19 +17,13 @@
  */
 package org.apache.cassandra.service.reads;
 
-import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
 import com.google.common.base.Preconditions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import io.netty.util.HashedWheelTimer;
-import io.netty.util.Timeout;
-import io.netty.util.internal.ThreadExecutorMap;
-import org.apache.cassandra.concurrent.NamedThreadFactory;
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
@@ -39,7 +33,6 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.transform.DuplicateRowChecker;
-import org.apache.cassandra.exceptions.OverloadedException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.UnavailableException;
@@ -52,7 +45,9 @@ import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.metrics.ReadCoordinationMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.service.AsyncCompletion;
 import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.RequestContext;
 import org.apache.cassandra.service.StorageProxy.LocalReadRunnable;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
 import org.apache.cassandra.tracing.TraceState;
@@ -64,9 +59,7 @@ import org.apache.cassandra.utils.concurrent.Future;
 
 import static com.google.common.collect.Iterables.all;
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
-import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.MonotonicClock.Global.preciseTime;
 
 /**
@@ -82,9 +75,6 @@ public abstract class AbstractReadExecutor
     private static final Logger logger = LoggerFactory.getLogger(AbstractReadExecutor.class);
 
     private static final long NO_SPECULATION = Long.MIN_VALUE;
-    // speculation and timeouts of reads that complete without a waiting thread (see completeAsync), created on first use
-    private static volatile HashedWheelTimer timer;
-    private static volatile Thread timerThread;
 
     protected final ReadCommand command;
     private   final ReplicaPlan.SharedForTokenRead replicaPlan;
@@ -98,10 +88,9 @@ public abstract class AbstractReadExecutor
     private   final int initialDataRequestCount;
     protected volatile PartitionIterator result = null;
     protected final QueryInfoTracker.ReadTracker readTracker;
-    // the armed timeouts of completeAsync, or CANCELLED once the read has completed
+    // the timeouts of completeAsync (see AsyncCompletion#arm)
     private volatile Object deadlineTimer;
     private volatile Object speculationTimer;
-    private static final Object CANCELLED = new Object();
     private static final AtomicReferenceFieldUpdater<AbstractReadExecutor, Object> deadlineTimerUpdater
         = AtomicReferenceFieldUpdater.newUpdater(AbstractReadExecutor.class, Object.class, "deadlineTimer");
     private static final AtomicReferenceFieldUpdater<AbstractReadExecutor, Object> speculationTimerUpdater
@@ -577,7 +566,7 @@ public abstract class AbstractReadExecutor
      * completes the read, in the given context. A digest mismatch, which may block, and a completion that the timer
      * would run, run on {@code executor}. The returned future completes once {@link #getResult()} is set.
      */
-    public Future<Void> completeAsync(RequestContext context, Executor executor, boolean logBlockingReadRepairAttempt)
+    public Future<Void> completeAsync(RequestContext context, ExecutorService executor, boolean logBlockingReadRepairAttempt)
     {
         AsyncPromise<Void> done = new AsyncPromise<>();
         long deadline = requestTime.computeDeadline(command.getTimeout(NANOSECONDS));
@@ -587,25 +576,29 @@ public abstract class AbstractReadExecutor
             maybeTryAdditionalReplicas(false);
 
         handler.whenSignalled(() -> {
-            cancel(deadlineTimerUpdater);
-            cancel(speculationTimerUpdater);
-            Runnable completion = () -> context.run(() -> onResponses(done, context, executor, logBlockingReadRepairAttempt));
-            // the timer thread and the netty event loops (messaging and native) only signal reads
-            if (Thread.currentThread() == timerThread || ThreadExecutorMap.currentExecutor() != null)
-                execute(executor, countingWait(completion), context, done);
-            else
-                completion.run();
+            AsyncCompletion.cancel(deadlineTimerUpdater, this);
+            AsyncCompletion.cancel(speculationTimerUpdater, this);
+            AsyncCompletion.complete(() -> context.run(() -> onResponses(done, context, executor, logBlockingReadRepairAttempt)),
+                                     executor, context, done, this::addCompletionWait);
         });
         if (handler.isSignalled())
             return done;
 
-        arm(deadlineTimerUpdater, deadline, handler::expire);
-        if (speculateAt != NO_SPECULATION)
+        try
         {
-            if (speculateAt > preciseTime.now())
-                arm(speculationTimerUpdater, speculateAt, () -> speculate(deadline, context));
-            else
-                speculate(deadline, context);
+            AsyncCompletion.arm(deadlineTimerUpdater, this, deadline, handler::expire);
+            if (speculateAt != NO_SPECULATION)
+            {
+                if (speculateAt > preciseTime.now())
+                    AsyncCompletion.arm(speculationTimerUpdater, this, speculateAt, () -> speculate(deadline, context));
+                else
+                    speculate(deadline, context);
+            }
+        }
+        catch (Throwable t)
+        {
+            AsyncCompletion.cancel(deadlineTimerUpdater, this);
+            done.tryFailure(t);
         }
         return done;
     }
@@ -619,87 +612,9 @@ public abstract class AbstractReadExecutor
         return completionWaitNanos;
     }
 
-    private Runnable countingWait(Runnable task)
+    private void addCompletionWait(long nanos)
     {
-        long handedOffAt = nanoTime();
-        return () -> {
-            completionWaitNanos += nanoTime() - handedOffAt;
-            task.run();
-        };
-    }
-
-    /**
-     * Runs the task on the executor, or fails the read if the executor doesn't take it or is shut down: a SEP
-     * executor that is shut down still accepts tasks, but may not run them.
-     */
-    private static void execute(Executor executor, Runnable task, RequestContext context, AsyncPromise<Void> done)
-    {
-        AtomicBoolean claimed = new AtomicBoolean();
-        try
-        {
-            executor.execute(() -> {
-                if (claimed.compareAndSet(false, true))
-                    task.run();
-            });
-        }
-        catch (Throwable t)
-        {
-            if (claimed.compareAndSet(false, true))
-                context.run(() -> done.tryFailure(new OverloadedException("Unable to complete the read: " + t.getMessage())));
-            return;
-        }
-
-        if (executor instanceof ExecutorService && ((ExecutorService) executor).isShutdown() && claimed.compareAndSet(false, true))
-            context.run(() -> done.tryFailure(new OverloadedException("Server is shutting down")));
-    }
-
-    private static HashedWheelTimer timer()
-    {
-        HashedWheelTimer current = timer;
-        if (current != null)
-            return current;
-
-        synchronized (AbstractReadExecutor.class)
-        {
-            if (timer == null)
-            {
-                NamedThreadFactory threadFactory = new NamedThreadFactory("ReadTimer");
-                timer = new HashedWheelTimer(task -> {
-                    Thread thread = threadFactory.newThread(task);
-                    timerThread = thread;
-                    return thread;
-                }, 1, MILLISECONDS);
-            }
-            return timer;
-        }
-    }
-
-    /**
-     * Stops the timer of {@link #completeAsync}; reads still waiting for it don't time out or speculate. The next
-     * read that needs it starts a new one.
-     */
-    public static void shutdownTimer()
-    {
-        synchronized (AbstractReadExecutor.class)
-        {
-            if (timer != null)
-                timer.stop();
-            timer = null;
-        }
-    }
-
-    private void cancel(AtomicReferenceFieldUpdater<AbstractReadExecutor, Object> timerUpdater)
-    {
-        Object armed = timerUpdater.getAndSet(this, CANCELLED);
-        if (armed instanceof Timeout)
-            ((Timeout) armed).cancel();
-    }
-
-    private void arm(AtomicReferenceFieldUpdater<AbstractReadExecutor, Object> timerUpdater, long at, Runnable task)
-    {
-        Timeout armed = timer().newTimeout(ignored -> task.run(), Math.max(0, at - preciseTime.now()), NANOSECONDS);
-        if (!timerUpdater.compareAndSet(this, null, armed))
-            armed.cancel();
+        completionWaitNanos += nanos;
     }
 
     private void speculate(long deadline, RequestContext context)
@@ -723,7 +638,7 @@ public abstract class AbstractReadExecutor
         }
     }
 
-    private void onResponses(AsyncPromise<Void> done, RequestContext context, Executor executor, boolean logBlockingReadRepairAttempt)
+    private void onResponses(AsyncPromise<Void> done, RequestContext context, ExecutorService executor, boolean logBlockingReadRepairAttempt)
     {
         try
         {
@@ -745,7 +660,7 @@ public abstract class AbstractReadExecutor
                 return;
             }
 
-            execute(executor, countingWait(() -> context.run(() -> {
+            AsyncCompletion.execute(executor, () -> context.run(() -> {
                 try
                 {
                     // the read is signalled, so no speculation starts after this; wait for one in progress
@@ -759,7 +674,7 @@ public abstract class AbstractReadExecutor
                 {
                     done.tryFailure(t);
                 }
-            })), context, done);
+            }), context, done, this::addCompletionWait);
         }
         catch (Throwable t)
         {

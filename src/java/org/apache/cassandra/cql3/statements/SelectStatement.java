@@ -33,7 +33,6 @@ import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -145,6 +144,7 @@ import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.serializers.MarshalException;
+import org.apache.cassandra.service.AsyncCompletion;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
@@ -643,33 +643,21 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         if (aggregationSpec == null && canSkipPaging(query.limits(), pageSize, query.isTopK()))
             // a top-K query reads at the consistency level getQuery set in the options
             return rowsOf(async ? query.executeAsync(options.getConsistency(), state.getClientState(), requestTime)
-                                : completed(() -> query.execute(options.getConsistency(), state.getClientState(), requestTime)),
+                                : AsyncCompletion.completed(() -> query.execute(options.getConsistency(), state.getClientState(), requestTime)),
                           data -> resultOf(data, options, selectors, nowInSec, userLimit, userOffset, null, unmask,
                                            state.getClientState()));
 
         QueryPager pager = getPager(query, options);
         Pager distributedPager = Pager.forDistributedQuery(pager, cl, state.getClientState());
         if (userOffset != NO_OFFSET)
-            return completed(() -> recordResponseMetrics(execute(state, distributedPager, options, selectors, pageSize, nowInSec,
+            return AsyncCompletion.completed(() -> recordResponseMetrics(execute(state, distributedPager, options, selectors, pageSize, nowInSec,
                                                                  userLimit, userOffset, aggregationSpec, requestTime, unmask)));
 
         beforePaging(state, pageSize, aggregationSpec);
         return rowsOf(async ? pager.fetchPageAsync(pageSize, cl, state.getClientState(), requestTime)
-                            : completed(() -> pager.fetchPage(pageSize, cl, state.getClientState(), requestTime)),
+                            : AsyncCompletion.completed(() -> pager.fetchPage(pageSize, cl, state.getClientState(), requestTime)),
                       partitions -> pageOf(distributedPager, partitions, options, selectors, nowInSec, userLimit,
                                            userOffset, aggregationSpec, unmask, state.getClientState()));
-    }
-
-    private static <V> Future<V> completed(Supplier<? extends V> read)
-    {
-        try
-        {
-            return ImmediateFuture.success(read.get());
-        }
-        catch (Throwable t)
-        {
-            return ImmediateFuture.failure(t);
-        }
     }
 
     private Future<ResultMessage> rowsOf(Future<PartitionIterator> partitions,

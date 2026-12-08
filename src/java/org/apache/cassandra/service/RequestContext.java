@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.apache.cassandra.service.reads;
+package org.apache.cassandra.service;
 
 import java.util.Map;
 
@@ -26,7 +26,7 @@ import org.apache.cassandra.utils.Closeable;
 
 /**
  * The thread-local state of a client request ({@link ExecutorLocals} and {@link CoordinatorWarnings}), for running
- * the rest of the request on the thread that completes its read.
+ * the rest of the request on the thread that completes it.
  */
 public final class RequestContext
 {
