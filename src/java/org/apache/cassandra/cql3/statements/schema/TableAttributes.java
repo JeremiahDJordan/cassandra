@@ -66,7 +66,8 @@ public final class TableAttributes extends PropertyDefinitions
         "org.apache.cassandra.db.compaction.TieredCompactionStrategy",
         "TieredCompactionStrategy",
         "org.apache.cassandra.db.compaction.MemoryOnlyStrategy",
-        "MemoryOnlyStrategy"
+        "MemoryOnlyStrategy",
+        "com.datastax.bdp.hadoop.cfs.compaction.CFSCompactionStrategy"
     );
 
     static

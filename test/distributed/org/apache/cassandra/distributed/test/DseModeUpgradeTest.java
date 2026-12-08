@@ -19,14 +19,17 @@ package org.apache.cassandra.distributed.test;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import com.google.common.collect.ImmutableMap;
@@ -46,6 +49,8 @@ import org.apache.cassandra.auth.CassandraAuthorizer;
 import org.apache.cassandra.auth.DataResource;
 import org.apache.cassandra.auth.RoleResource;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.distributed.Cluster;
@@ -62,6 +67,7 @@ import org.apache.cassandra.distributed.util.SingleHostLoadBalancingPolicy;
 import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.DseFixtures.DseNode;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.nodes.Nodes;
@@ -70,6 +76,7 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.msgpack.jackson.dataformat.MessagePackFactory;
 
@@ -100,6 +107,17 @@ public class DseModeUpgradeTest extends TestBaseImpl
     public void testDse69() throws Throwable
     {
         testUpgrade(DseNode.DSE_6_9_26, "DSE_6_9");
+    }
+
+    /**
+     * As {@link #testDse68()}, on the files a DSE 5.1.51 node left, its system.local included, with its secondary index,
+     * legacy views and grants: the views are maintained, and the node fills in NONE the reverse index of grants it owed
+     * since DSE_5_1.
+     */
+    @Test
+    public void testDse51() throws Throwable
+    {
+        testUpgrade(DseNode.DSE_5_1_51, "DSE_5_1");
     }
 
     /**
@@ -471,61 +489,51 @@ public class DseModeUpgradeTest extends TestBaseImpl
     }
 
     /**
-     * A node starts in DSE_5_1 on the files a DSE 5.1.51 node left, its system.local included, with DSE 5.1's schema
-     * version, data, secondary index, legacy views and grants, takes schema changes DSE 5.1 loads, and moves to UPGRADING
-     * and NONE, where it fills the reverse index of grants it owed since DSE_5_1.
+     * A node starts in DSE_5_1 with dse_table_features_enabled on the files of a DSE 5.1.51 node that ran Analytics and
+     * Graph, whose CFS sblocks tables are on DSE's CFSCompactionStrategy. It compacts them as size-tiered, keeps DSE's
+     * class and options, and moves to UPGRADING and NONE.
      */
     @Test
-    public void testDse51() throws Throwable
+    public void testDse51Cfs() throws Throwable
     {
-        DseNode dse = DseNode.DSE_5_1_51;
-        try (WithProperties properties = new WithProperties().set(SUPERUSER_SETUP_DELAY_MS, 1000);
-             Cluster cluster = cluster(dse, "DSE_5_1", config -> config.set("sstable", ImmutableMap.of("selected_format", "big"))
-                                                                      .set("authenticator", "PasswordAuthenticator")
-                                                                      .set("authorizer", "CassandraAuthorizer")
-                                                                      .set("role_manager", "CassandraRoleManager")))
+        DseNode dse = DseNode.DSE_5_1_51_FEATURES;
+        try (Cluster cluster = cluster(dse, "DSE_5_1", c -> c.set("sstable", ImmutableMap.of("selected_format", "big"))
+                                                             .set("cluster_name", "Test Cluster")
+                                                             .set("dse_table_features_enabled", true)))
         {
             IInvokableInstance node = cluster.get(1);
             node.startup();
             assertThat(node.callOnInstance(() -> Schema.instance.getVersion())).isEqualTo(dse.schemaVersion);
-            assertDse51Data(node);
-            assertThat(isDse51FillOwed(node)).isTrue();
-            // DSE 5.1's views are maintained
-            cluster.coordinator(1).execute("INSERT INTO v.lt (k, c, v, a, b) VALUES (100, 1, 70, 1, 1)", ConsistencyLevel.ONE);
-            assertRows(cluster.coordinator(1).execute("SELECT k, c FROM v.lt_v WHERE v = 70", ConsistencyLevel.ONE), row(100, 1));
-            cluster.coordinator(1).execute("DELETE FROM v.lt WHERE k = 100 AND c = 1", ConsistencyLevel.ONE);
-            assertRows(cluster.coordinator(1).execute("SELECT k, c FROM v.lt_v WHERE v = 70", ConsistencyLevel.ONE));
-            cluster.coordinator(1).execute("CREATE TABLE ks.checked (k int PRIMARY KEY, v text)", ConsistencyLevel.ONE);
-            assertCompaction(cluster, "ks.checked", "SizeTieredCompactionStrategy");
-            assertThatThrownBy(() -> cluster.coordinator(1).execute("CREATE INDEX ON ks.checked (v) USING 'StorageAttachedIndex'", ConsistencyLevel.ONE))
-            .hasMessage("Refused in storage_compatibility_mode DSE_5_1, as DSE 5.1 doesn't support: table ks.checked index checked_v_idx: index class 'StorageAttachedIndex'");
+            assertCfs(node, "me");
+            node.executeInternal("INSERT INTO cfs.sblocks (key, column1, value) VALUES (0x01, 0x01, 0x01)");
+            node.flush("cfs");
+            node.forceCompact("cfs", "sblocks");
+            assertCfs(node, "me");
 
             restart(node, "UPGRADING");
-            assertDse51Data(node);
-            assertThat(isDse51FillOwed(node)).isTrue();
+            assertCfs(node, "me");
             restart(node, "NONE");
-            assertDse51Data(node);
-            Util.spinAssertEquals(false, () -> isDse51FillOwed(node), 60);
-            assertThat(isResourceIndexFilled(node)).isTrue();
-            assertRows(node.executeInternal("SELECT role FROM system_auth.resource_role_permissons_index WHERE resource = 'data/ks/t' AND role = 'app'"), row("app"));
+            node.forceCompact("cfs", "sblocks");
+            assertCfs(node, node.callOnInstance(() -> BigFormat.getInstance().getLatestVersion().version));
         }
     }
 
-    private static void assertDse51Data(IInvokableInstance node)
+    /**
+     * Asserts that cfs.sblocks has the block of the file CFS wrote and one sstable of {@code version}, and runs on DSE's
+     * CFSCompactionStrategy with DSE's options.
+     */
+    private static void assertCfs(IInvokableInstance node, String version)
     {
-        assertRows(node.executeInternal("SELECT count(*) FROM ks.t"), row(20L));
-        assertRows(node.executeInternal("SELECT count(*) FROM ks.t WHERE n = 2"), row(7L));
-        assertRows(node.executeInternal("SELECT c FROM ks.c WHERE k = 7"), row(7L));
-        assertRows(node.executeInternal("SELECT count(*) FROM ks.me"), row(1000L));
-        // the rows DSE 5.1 printed for its legacy views
-        assertRows(node.executeInternal("SELECT count(*) FROM v.lt_v WHERE v < 70 ALLOW FILTERING"), row(12L));
-        assertRows(node.executeInternal("SELECT count(*) FROM v.lt_sub"), row(17L));
-        assertRows(node.executeInternal("SELECT count(*) FROM v.lt_keyonly"), row(14L));
-        // DSE 5.1's grants, without its PROXY.LOGIN on ops
-        assertThat(node.callOnInstance(() -> DatabaseDescriptor.getAuthorizer().authorize(new AuthenticatedUser("app"), DataResource.table("ks", "t")).toString()))
-        .isEqualTo("[SELECT]");
-        assertThat(node.callOnInstance(() -> DatabaseDescriptor.getAuthorizer().authorize(new AuthenticatedUser("app"), RoleResource.role("ops")).toString()))
-        .isEqualTo("[ALTER]");
+        // the start of the block of /etc/hosts, which CFS compressed
+        assertThat(Arrays.stream(node.executeInternal("SELECT value FROM cfs.sblocks")).map(row -> ByteBufferUtil.bytesToHex((ByteBuffer) row[0])))
+        .anyMatch(value -> value.startsWith("8802543132372e302e302e31"));
+        assertThat(node.callOnInstance(() -> {
+            ColumnFamilyStore cfs = Keyspace.open("cfs").getColumnFamilyStore("sblocks");
+            return cfs.getLiveSSTables().stream().map(sstable -> sstable.descriptor.version.version).collect(Collectors.toList())
+                   + " " + cfs.getCompactionStrategyContainer().getStrategies().get(0).getClass().getName()
+                   + " " + new TreeMap<>(cfs.metadata().params.compaction.asMap());
+        })).isEqualTo("[" + version + "] com.datastax.bdp.hadoop.cfs.compaction.CFSCompactionStrategy " +
+                      "{class=com.datastax.bdp.hadoop.cfs.compaction.CFSCompactionStrategy, max_threshold=64, min_threshold=2}");
     }
 
     private static boolean isDse51FillOwed(IInvokableInstance node)
@@ -535,7 +543,13 @@ public class DseModeUpgradeTest extends TestBaseImpl
 
     private static void testUpgrade(DseNode dse, String mode) throws Throwable
     {
-        try (Cluster cluster = cluster(dse, mode, config -> {}))
+        boolean dse51 = dse == DseNode.DSE_5_1_51;
+        Consumer<IInstanceConfig> auth = config -> config.set("authenticator", "PasswordAuthenticator")
+                                                         .set("authorizer", "CassandraAuthorizer")
+                                                         .set("role_manager", "CassandraRoleManager");
+        // DSE 5.1 reads no bti
+        try (WithProperties properties = new WithProperties().set(SUPERUSER_SETUP_DELAY_MS, 1000);
+             Cluster cluster = cluster(dse, mode, dse51 ? auth.andThen(config -> config.set("sstable", ImmutableMap.of("selected_format", "big"))) : auth))
         {
             IInvokableInstance node = cluster.get(1);
             node.startup();
@@ -543,20 +557,32 @@ public class DseModeUpgradeTest extends TestBaseImpl
             assertThat(node.callOnInstance(() -> Schema.instance.getVersion())).isEqualTo(dse.schemaVersion);
             assertDseData(node, dse);
             assertResourceIndex(node, false);
-            assertSchemaChecked(cluster, 1, "storage_compatibility_mode " + mode, mode.equals("DSE_6_8") ? "DSE 6.8" : "DSE 6.9");
+            assertSchemaChecked(cluster, 1, "storage_compatibility_mode " + mode, dse51 ? "DSE 5.1" : mode.equals("DSE_6_8") ? "DSE 6.8" : "DSE 6.9");
+            if (dse51)
+            {
+                assertThat(isDse51FillOwed(node)).isTrue();
+                cluster.coordinator(1).execute("INSERT INTO v.lt (k, c, v, a, b) VALUES (100, 1, 70, 1, 1)", ConsistencyLevel.ONE);
+                assertRows(cluster.coordinator(1).execute("SELECT k, c FROM v.lt_v WHERE v = 70", ConsistencyLevel.ONE), row(100, 1));
+                cluster.coordinator(1).execute("DELETE FROM v.lt WHERE k = 100 AND c = 1", ConsistencyLevel.ONE);
+                assertRows(cluster.coordinator(1).execute("SELECT k, c FROM v.lt_v WHERE v = 70", ConsistencyLevel.ONE));
+            }
 
-            node.shutdown().get();
-            node.config().set("storage_compatibility_mode", "UPGRADING");
-            node.startup();
+            restart(node, "UPGRADING");
             assertDseData(node, dse);
             assertResourceIndex(node, false);
             assertSchemaUnchecked(cluster, 1);
+            if (dse51)
+                assertThat(isDse51FillOwed(node)).isTrue();
 
-            node.shutdown().get();
-            node.config().set("storage_compatibility_mode", "NONE");
-            node.startup();
+            restart(node, "NONE");
             assertDseData(node, dse);
             assertResourceIndex(node, true);
+            if (dse51)
+            {
+                Util.spinAssertEquals(false, () -> isDse51FillOwed(node), 60);
+                assertThat(isResourceIndexFilled(node)).isTrue();
+                assertRows(node.executeInternal("SELECT role FROM system_auth.resource_role_permissons_index WHERE resource = 'data/ks/t' AND role = 'app'"), row("app"));
+            }
         }
     }
 
@@ -582,8 +608,23 @@ public class DseModeUpgradeTest extends TestBaseImpl
     private static void assertDseData(IInvokableInstance node, DseNode dse)
     {
         assertRows(node.executeInternal("SELECT count(*) FROM ks.t"), row(20L));
-        assertRows(node.executeInternal("SELECT id FROM ks.t WHERE v = 'val5'"), row(5));
         assertRows(node.executeInternal("SELECT c FROM ks.c WHERE k = 7"), row(7L));
+        if (dse == DseNode.DSE_5_1_51)
+        {
+            assertRows(node.executeInternal("SELECT count(*) FROM ks.t WHERE n = 2"), row(7L));
+            assertRows(node.executeInternal("SELECT count(*) FROM ks.me"), row(1000L));
+            // the rows DSE 5.1 printed for its legacy views
+            assertRows(node.executeInternal("SELECT count(*) FROM v.lt_v WHERE v < 70 ALLOW FILTERING"), row(12L));
+            assertRows(node.executeInternal("SELECT count(*) FROM v.lt_sub"), row(17L));
+            assertRows(node.executeInternal("SELECT count(*) FROM v.lt_keyonly"), row(14L));
+            // DSE 5.1's grants, without its PROXY.LOGIN on ops
+            assertThat(node.callOnInstance(() -> DatabaseDescriptor.getAuthorizer().authorize(new AuthenticatedUser("app"), DataResource.table("ks", "t")).toString()))
+            .isEqualTo("[SELECT]");
+            assertThat(node.callOnInstance(() -> DatabaseDescriptor.getAuthorizer().authorize(new AuthenticatedUser("app"), RoleResource.role("ops")).toString()))
+            .isEqualTo("[ALTER]");
+            return;
+        }
+        assertRows(node.executeInternal("SELECT id FROM ks.t WHERE v = 'val5'"), row(5));
         // DSE 6.9's vector index: e = [k, 1.0, 0.5]
         if (dse == DseNode.DSE_6_9_26)
             assertRows(node.executeInternal("SELECT k FROM ks.vec ORDER BY e ANN OF [3.0, 1.0, 0.5] LIMIT 1"), row(3));
