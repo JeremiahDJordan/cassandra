@@ -357,6 +357,23 @@ public class AccordNodeInfoCoordinatorTest
     }
 
     /**
+     * a node declares itself shut down once, even if its shutdown hook runs again after the declaration failed
+     */
+    @Test
+    public void selfShutdownDeclaredOnce()
+    {
+        ClusterMetadata metadata = metadataWithMinVersion(AccordNodeInfos.MIN_VERSION.toString());
+        InstrumentedNodeInfoCoordinator coordinator = new InstrumentedNodeInfoCoordinator(id(0)).currentMetadata(metadata);
+        // the declaration fails: the metadata doesn't record it
+        coordinator.applyUpdates = false;
+
+        coordinator.onShutdown();
+        coordinator.onShutdown();
+        Assert.assertEquals(declaration(id(0), AccordNodeInfo.Delta.status(Status.SHUTDOWN)),
+                            Iterables.getOnlyElement(coordinator.capturedDeclarations));
+    }
+
+    /**
      * On startup a node declares itself recovering - it can receive transactions but must not be read from - and only
      * marks itself normal once Accord is ready to serve
      */

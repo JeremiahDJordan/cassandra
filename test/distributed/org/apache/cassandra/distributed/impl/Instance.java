@@ -1093,13 +1093,13 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             error = parallelRun(error, executor, () -> ScheduledExecutors.shutdownNowAndWait(1L, MINUTES));
             error = parallelRun(error, executor,
                                 // can only shutdown message once, so if the test shutsdown an instance, then ignore the failure
-                                // NOTE: the executors must be shut down even if NETWORK is not enabled, as SocketFactory
-                                // and its event loop group are always created, and streaming uses the executor even with mocked networking
+                                // NOTE: the executors must be shut down even if NETWORK is not enabled, as streaming uses
+                                // them even with mocked networking
                                 (IgnoreThrowingRunnable) () -> MessagingService.instance().shutdown(1L, MINUTES, shutdownMessagingGracefully, true)
             );
             error = parallelRun(error, executor,
-                                // as with the socket factory above, GlobalEventExecutor is created (and its non-daemon
-                                // thread started) whether or not NETWORK is enabled
+                                // GlobalEventExecutor is created (and its non-daemon thread started) whether or not
+                                // NETWORK is enabled
                                 () -> { try { GlobalEventExecutor.INSTANCE.awaitInactivity(1L, MINUTES); } catch (IllegalStateException ignore) {} },
                                 () -> Stage.shutdownAndWait(1L, MINUTES),
                                 () -> SharedExecutorPool.SHARED.shutdownAndWait(1L, MINUTES)
@@ -1148,9 +1148,11 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             try
             {
                 future.get();
-                List<Thread> alive = awaitInstanceThreadsExit(Thread.currentThread().getThreadGroup(), 10, TimeUnit.SECONDS);
-                Invariants.expect(alive.isEmpty() || CassandraRelevantProperties.DTEST_IGNORE_SHUTDOWN_THREADCOUNT.getBoolean(),
-                                  "Instance %d did not terminate %d of its threads: %s", config.num(), alive.size(), describe(alive));
+                if (!CassandraRelevantProperties.DTEST_IGNORE_SHUTDOWN_THREADCOUNT.getBoolean())
+                {
+                    List<Thread> alive = awaitInstanceThreadsExit(Thread.currentThread().getThreadGroup(), 10, TimeUnit.SECONDS);
+                    Invariants.expect(alive.isEmpty(), "Instance %d did not terminate %d of its threads: %s", config.num(), alive.size(), describe(alive));
+                }
                 return null;
             }
             finally
