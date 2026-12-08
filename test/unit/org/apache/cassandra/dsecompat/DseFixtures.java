@@ -203,8 +203,7 @@ public final class DseFixtures
         DSE_6_9_26("views", "dse-6.9.26", "72d6cd33-3d0a-3de8-987c-bd8abaf8ec84", "1054942250772450058"),
         FILTERED_DSE_6_8_66("views-filtered", "dse-6.8.66", "c391bbdd-978a-3356-a3c4-e69d672d0f73", "1198511599491486965"),
         FILTERED_DSE_6_9_26("views-filtered", "dse-6.9.26", "c167a0ab-4341-3d86-abf2-e69c4f9fde12", "1521647563984483274"),
-        ANALYZED_DSE_6_8_66("views-analyzed", "dse-6.8.66", "54ca3d66-1c0f-305f-9cf3-8551af1ce0be", "-4029876375561503780"),
-        ANALYZED_DSE_6_9_26("views-analyzed", "dse-6.9.26", "cd44ea66-5548-381f-b834-5377c4d80315", "-8081376001022851187");
+        FILTERED_DSE_5_1_51("views-filtered", "dse-5.1.51", "332864a9-3ea8-3653-ae52-c8251b0b2f1b", "-9000000000000000000");
 
         public final String fixture;
         public final String dir;
