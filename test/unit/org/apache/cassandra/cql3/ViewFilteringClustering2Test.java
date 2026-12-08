@@ -246,4 +246,49 @@ public class ViewFilteringClustering2Test extends ViewAbstractParameterizedTest
             dropTable("DROP TABLE %s");
         }
     }
+
+    @Test
+    public void testClusteringKeyFilteringRestrictionsWithPartitionKeyIN() throws Throwable
+    {
+        testClusteringKeyFilteringRestrictionsWithPartitionKeyIN(false);
+    }
+
+    @Test
+    public void testClusteringKeyFilteringRestrictionsWithPartitionKeyINAndIndex() throws Throwable
+    {
+        testClusteringKeyFilteringRestrictionsWithPartitionKeyIN(true);
+    }
+
+    private void testClusteringKeyFilteringRestrictionsWithPartitionKeyIN(boolean indexed) throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b int, c int, d int, PRIMARY KEY (a, b, c))");
+        if (indexed)
+            createIndex("CREATE INDEX ON %s(c)");
+
+        execute("INSERT INTO %s (a, b, c, d) VALUES (?, ?, ?, ?)", 0, 0, 1, 0);
+        execute("INSERT INTO %s (a, b, c, d) VALUES (?, ?, ?, ?)", 1, 0, 0, 0);
+        execute("INSERT INTO %s (a, b, c, d) VALUES (?, ?, ?, ?)", 1, 0, 1, 0);
+        execute("INSERT INTO %s (a, b, c, d) VALUES (?, ?, ?, ?)", 2, 1, 1, 0);
+
+        createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
+                   "WHERE a IN (1, 2) AND b IS NOT NULL AND c = 1 " +
+                   "PRIMARY KEY (a, b, c)");
+
+        assertRowsIgnoringOrder(executeView("SELECT a, b, c, d FROM %s"),
+                                row(1, 0, 1, 0),
+                                row(2, 1, 1, 0));
+
+        // insert new rows that do not match the filter
+        execute("INSERT INTO %s (a, b, c, d) VALUES (?, ?, ?, ?)", 0, 1, 1, 0);
+        execute("INSERT INTO %s (a, b, c, d) VALUES (?, ?, ?, ?)", 2, 2, 0, 0);
+
+        // insert, update and delete rows that match the filter
+        execute("INSERT INTO %s (a, b, c, d) VALUES (?, ?, ?, ?)", 2, 2, 1, 0);
+        execute("UPDATE %s SET d = ? WHERE a = ? AND b = ? AND c = ?", 1, 1, 0, 1);
+        execute("DELETE FROM %s WHERE a = ? AND b = ? AND c = ?", 2, 1, 1);
+
+        assertRowsIgnoringOrder(executeView("SELECT a, b, c, d FROM %s"),
+                                row(1, 0, 1, 1),
+                                row(2, 2, 1, 0));
+    }
 }
