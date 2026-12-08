@@ -19,6 +19,10 @@
 package org.apache.cassandra.simulator.systems;
 
 import java.lang.reflect.Field;
+import java.net.InetAddress;
+import java.util.Collections;
+import java.util.List;
+import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
@@ -196,6 +200,12 @@ public interface InterceptorOfSystemMethods
             return methods.randomUUID();
         }
 
+        // Collections.shuffle(List) draws from a Random shared by the whole JVM; method references to it are not rewritten
+        public static void shuffle(List<?> list)
+        {
+            Collections.shuffle(list, new Random(methods.randomSeed()));
+        }
+
         public static int threadLocalRandomCheck(int seed)
         {
             methods.threadLocalRandomCheck(seed);
@@ -221,6 +231,18 @@ public interface InterceptorOfSystemMethods
         public static int identityHashCode(Object object)
         {
             return identityHashCode.applyAsInt(object);
+        }
+
+        // the JDK resolves the local host through an address cache shared by every simulated node
+        public static InetAddress getLocalHost()
+        {
+            return InetAddress.getLoopbackAddress();
+        }
+
+        // Class.hashCode() is the identity hash, which can't be made deterministic, so hash a class by its name
+        public static int hashCode(Object object)
+        {
+            return object instanceof Class ? ((Class<?>) object).getName().hashCode() : object.hashCode();
         }
 
         public static Unsafe getUnsafe()

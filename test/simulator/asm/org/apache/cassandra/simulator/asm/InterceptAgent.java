@@ -94,9 +94,6 @@ public class InterceptAgent
                 if (className.equals("java/lang/Object"))
                     return transformObject(bytecode);
 
-                if (className.equals("java/lang/Class"))
-                    return transformClass(bytecode);
-
                 if (className.equals("java/lang/Enum"))
                     return transformEnum(bytecode);
 
@@ -178,29 +175,6 @@ public class InterceptAgent
             }
         }
         return transform(bytes, ObjectVisitor::new);
-    }
-
-    /**
-     * We don't want Object.toString() to invoke our overridden identityHashCode by virtue of invoking some overridden hashCode()
-     * So we overwrite Object.toString() to replace calls to Object.hashCode() with direct calls to System.identityHashCode()
-     */
-    private static byte[] transformClass(byte[] bytes)
-    {
-        class ClazzVisitor extends ClassVisitor
-        {
-            public ClazzVisitor(int api, ClassVisitor classVisitor)
-            {
-                super(api, classVisitor);
-            }
-
-            @Override
-            public void visitEnd()
-            {
-                new StringHashcode(api).accept(this);
-                super.visitEnd();
-            }
-        }
-        return transform(bytes, ClazzVisitor::new);
     }
 
     /**
