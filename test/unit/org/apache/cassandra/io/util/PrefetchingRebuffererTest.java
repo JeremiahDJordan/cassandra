@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -246,6 +247,41 @@ public class PrefetchingRebuffererTest
 
         verify(source, atLeastOnce()).instantiateRebufferer(false);
         verify(source, never()).instantiateRebufferer(true);
+    }
+
+    @Test
+    public void testReadsAfterFailedReadDoNotShareRebufferers()
+    {
+        AtomicBoolean failNextRead = new AtomicBoolean(true);
+        Mockito.doAnswer(__ -> {
+            // like BufferManagingRebufferer, a rebufferer has one buffer, at the offset of its last read
+            TestBufferHolder holder = new TestBufferHolder(ByteBuffer.allocate(PAGE_SIZE), -1);
+            Rebufferer mock = Mockito.mock(Rebufferer.class);
+            when(mock.rebuffer(anyLong())).thenAnswer(inv -> {
+                long pos = inv.getArgument(0);
+                if (pos == PAGE_SIZE && failNextRead.getAndSet(false))
+                    throw new FSReadError(new IOException("Failed"), "fakeFile");
+                holder.offset = pos;
+                return holder;
+            });
+            rebufferers.add(mock);
+            return mock;
+        }).when(source).instantiateRebufferer(false);
+
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
+        rebufferer.rebuffer(0).release();
+        assertThrows(FSReadError.class, () -> rebufferer.rebuffer(PAGE_SIZE));
+        for (long pos = PAGE_SIZE; pos < 8 * PAGE_SIZE; pos += PAGE_SIZE)
+        {
+            Rebufferer.BufferHolder buf = rebufferer.rebuffer(pos);
+            assertEquals(pos, buf.offset());
+            buf.release();
+        }
+        rebufferer.closeReader();
+        rebufferer.close();
+
+        for (Rebufferer r : rebufferers)
+            verify(r).closeReader();
     }
 
     @Test
