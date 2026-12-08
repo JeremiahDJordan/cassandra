@@ -25,6 +25,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.exceptions.RequestExecutionException;
+import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -114,7 +116,18 @@ public class FetchCMSLog
             // If both we and the other node believe it should be caught up with a linearizable read
             boolean consistentFetch = request.consistentFetch && !ClusterMetadataService.instance().isCurrentMember(message.from());
 
-            LogState delta = logStateSupplier.apply(message.payload.lowerBound, consistentFetch);
+            LogState delta;
+            try
+            {
+                delta = logStateSupplier.apply(message.payload.lowerBound, consistentFetch);
+            }
+            catch (RequestExecutionException e)
+            {
+                // the read can fail while the CMS membership changes; the requester retries
+                logger.warn("Could not read the metadata log to respond to {}({}): {}", message.from(), request, e.getMessage());
+                MessagingService.instance().respondWithFailure(RequestFailure.forException(e), message);
+                return;
+            }
             TCMMetrics.instance.cmsLogEntriesServed(message.payload.lowerBound, delta.latestEpoch());
             logger.info("Responding to {}({}) with log delta: {}", message.from(), request, delta);
             MessagingService.instance().send(message.responseWith(delta), message.from());
