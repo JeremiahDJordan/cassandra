@@ -25,6 +25,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.collect.Collections2;
 
+import org.apache.cassandra.concurrent.ImmediateExecutor;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
@@ -35,7 +36,10 @@ public class SystemReplicas
                                                               DatabaseDescriptor.getPartitioner().getMinimumToken());
 
     // System replicas cache: entries expire after 1 day of being unused to avoid growing indefinitely
-    private static final Cache<InetAddressAndPort, Replica> systemReplicas = Caffeine.newBuilder().expireAfterAccess(1, TimeUnit.DAYS).build();
+    private static final Cache<InetAddressAndPort, Replica> systemReplicas = Caffeine.newBuilder()
+                                                                                     .expireAfterAccess(1, TimeUnit.DAYS)
+                                                                                     .executor(ImmediateExecutor.INSTANCE)
+                                                                                     .build();
 
 
     private static Replica createSystemReplica(InetAddressAndPort endpoint)
