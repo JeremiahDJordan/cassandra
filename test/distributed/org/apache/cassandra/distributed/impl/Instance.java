@@ -1095,7 +1095,19 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 // can only shutdown message once, so if the test shutsdown an instance, then ignore the failure
                                 // NOTE: the executors must be shut down even if NETWORK is not enabled, as SocketFactory
                                 // and its event loop group are always created, and streaming uses the executor even with mocked networking
-                                (IgnoreThrowingRunnable) () -> MessagingService.instance().shutdown(1L, MINUTES, shutdownMessagingGracefully, true)
+                                (IgnoreThrowingRunnable) () -> {
+                                    // a simulated thread waiting for real Netty threads to terminate sees them at a point that depends on real time
+                                    boolean awaitSocketFactory = !CassandraRelevantProperties.TEST_SIMULATOR_RUNNING.getBoolean();
+                                    try
+                                    {
+                                        MessagingService.instance().shutdown(1L, MINUTES, shutdownMessagingGracefully, awaitSocketFactory);
+                                    }
+                                    finally
+                                    {
+                                        if (!awaitSocketFactory)
+                                            MessagingService.instance().socketFactory.shutdownNow();
+                                    }
+                                }
             );
             error = parallelRun(error, executor,
                                 // as with the socket factory above, GlobalEventExecutor is created (and its non-daemon
@@ -1148,9 +1160,12 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             try
             {
                 future.get();
-                List<Thread> alive = awaitInstanceThreadsExit(Thread.currentThread().getThreadGroup(), 10, TimeUnit.SECONDS);
-                Invariants.expect(alive.isEmpty() || CassandraRelevantProperties.DTEST_IGNORE_SHUTDOWN_THREADCOUNT.getBoolean(),
-                                  "Instance %d did not terminate %d of its threads: %s", config.num(), alive.size(), describe(alive));
+                // the check relies on each executor having its own thread group, which simulated executors don't
+                if (!CassandraRelevantProperties.DTEST_IGNORE_SHUTDOWN_THREADCOUNT.getBoolean() && !CassandraRelevantProperties.TEST_SIMULATOR_RUNNING.getBoolean())
+                {
+                    List<Thread> alive = awaitInstanceThreadsExit(Thread.currentThread().getThreadGroup(), 10, TimeUnit.SECONDS);
+                    Invariants.expect(alive.isEmpty(), "Instance %d did not terminate %d of its threads: %s", config.num(), alive.size(), describe(alive));
+                }
                 return null;
             }
             finally
