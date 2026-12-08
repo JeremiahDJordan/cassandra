@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.io.util;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -81,6 +82,11 @@ public class RandomAccessReader extends RebufferingInputStream implements FileDa
             bufferHolder = Rebufferer.EMPTY; // prevents double release if the call below fails
             bufferHolder = rebufferer.rebuffer(position);
             buffer = bufferHolder.buffer();
+            // The buffer may hold data past length(), e.g. a chunk read in full when length() is in its middle. Reads
+            // stop at length(); the limit of the buffer, which is this reader's own view, is the place to enforce it.
+            long lengthInBuffer = length() - bufferHolder.offset();
+            if (buffer.limit() > lengthInBuffer)
+                buffer.limit(Ints.checkedCast(lengthInBuffer));
             buffer.position(Ints.checkedCast(position - bufferHolder.offset()));
             buffer.order(order);
         }
@@ -113,7 +119,11 @@ public class RandomAccessReader extends RebufferingInputStream implements FileDa
                 --count;
             }
             else
+            {
                 reBuffer();
+                if (!buffer.hasRemaining())
+                    throw new EOFException();
+            }
         }
 
         readFloats(buffer, order, dest, offset, count);
@@ -146,7 +156,11 @@ public class RandomAccessReader extends RebufferingInputStream implements FileDa
                 --count;
             }
             else
+            {
                 reBuffer();
+                if (!buffer.hasRemaining())
+                    throw new EOFException();
+            }
         }
 
         readLongs(buffer, order, dest, offset, count);
@@ -174,7 +188,11 @@ public class RandomAccessReader extends RebufferingInputStream implements FileDa
                 --count;
             }
             else
+            {
                 reBuffer();
+                if (!buffer.hasRemaining())
+                    throw new EOFException();
+            }
         }
 
         readInts(buffer, order, dest, offset, count);
