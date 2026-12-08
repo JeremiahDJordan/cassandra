@@ -197,6 +197,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
         endpointStateMap.clear();
         endpointShadowStateMap.clear();
         seedsInShadowRound.clear();
+        minVersionOfKnownNodes = null;
     }
 
     private class DefaultClusterVersionProvider implements IClusterVersionProvider
@@ -302,6 +303,9 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
 
     @VisibleForTesting
     public final IClusterVersionProvider clusterVersionProvider;
+
+    // the minimum version of the known nodes and the time it was read at, reused for a second
+    private volatile Pair<Long, CassandraVersion> minVersionOfKnownNodes;
 
     private static IClusterVersionProvider maybeCustomClusterVersionProvider()
     {
@@ -1993,6 +1997,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
         EndpointState localState = endpointStateMap.get(FBUtilities.getBroadcastAddressAndPort());
         localState.addApplicationStates(preloadLocalStates);
         clusterVersionProvider.reset();
+        minVersionOfKnownNodes = null;
 
         //notify snitches that Gossiper is about to start
         DatabaseDescriptor.getEndpointSnitch().gossiperStarting();
@@ -2547,6 +2552,65 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean
     public boolean isUpgradingFromVersionLowerThan(CassandraVersion referenceVersion)
     {
         return getMinVersion().compareTo(referenceVersion) < 0;
+    }
+
+    /**
+     * Returns the minimum version of the nodes in the cluster as soon as the version of every node is known, without
+     * waiting for the default cluster version provider to consider the cluster stable, or NULL_VERSION while the
+     * version of some node is unknown. The result can be up to a second old. With a custom cluster version provider,
+     * this is {@link #getMinVersion()}.
+     */
+    public CassandraVersion getMinVersionOfKnownNodes()
+    {
+        return getMinVersionOfKnownNodes(System.nanoTime());
+    }
+
+    @VisibleForTesting
+    CassandraVersion getMinVersionOfKnownNodes(long nowNanos)
+    {
+        if (!(clusterVersionProvider instanceof DefaultClusterVersionProvider))
+            return getMinVersion();
+
+        // before gossip starts, the other nodes are not known
+        if (!isEnabled())
+            return DatabaseDescriptor.isDaemonInitialized() && !CassandraRelevantProperties.CLUSTER_VERSION_PROVIDER_SKIP_WAIT_FOR_GOSSIP.getBoolean()
+                   ? CassandraVersion.NULL_VERSION
+                   : SystemKeyspace.CURRENT_VERSION;
+
+        Pair<Long, CassandraVersion> cached = minVersionOfKnownNodes;
+        if (cached != null && nowNanos - cached.left < TimeUnit.SECONDS.toNanos(1))
+            return cached.right;
+
+        CassandraVersion minVersion = SystemKeyspace.CURRENT_VERSION;
+        for (Map.Entry<InetAddressAndPort, EndpointState> entry : endpointStateMap.entrySet())
+        {
+            InetAddressAndPort endpoint = entry.getKey();
+            EndpointState state = entry.getValue();
+            if (justRemovedEndpoints.containsKey(endpoint))
+                continue;
+            // a hibernating node is still a member, unlike a node that left, was removed or was replaced
+            boolean hibernatingMember = VersionedValue.HIBERNATE.equals(getGossipStatus(state))
+                                        && (liveEndpoints.contains(endpoint) || unreachableEndpoints.containsKey(endpoint) || inflightEcho.contains(endpoint));
+            if (isDeadState(state) && !hibernatingMember)
+                continue;
+
+            CassandraVersion version = getReleaseVersion(endpoint);
+            if (version == null)
+            {
+                minVersion = CassandraVersion.NULL_VERSION;
+                break;
+            }
+            if (version.compareTo(minVersion) < 0)
+                minVersion = version;
+        }
+        minVersionOfKnownNodes = Pair.create(nowNanos, minVersion);
+        return minVersion;
+    }
+
+    @VisibleForTesting
+    void invalidateMinVersionOfKnownNodes()
+    {
+        minVersionOfKnownNodes = null;
     }
 
     /**
