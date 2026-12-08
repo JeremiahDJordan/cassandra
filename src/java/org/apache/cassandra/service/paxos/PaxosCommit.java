@@ -112,6 +112,8 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
     final ConsistencyLevel consistencyForCommit;
 
     final EndpointsForToken replicas;
+    // the number of replicas whose responses count towards consistencyForCommit
+    final int counted;
     final int required;
     final OnDone onDone;
 
@@ -136,6 +138,7 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
         this.consistencyForConsensus = consistencyForConsensus;
         this.consistencyForCommit = consistencyForCommit;
         this.replicas = participants.all;
+        this.counted = consistencyForCommit.isDatacenterLocal() ? replicas.count(InOurDc.replicas()) : replicas.size();
         this.onDone = onDone;
         this.required = participants.requiredFor(consistencyForCommit);
         this.requestSensors = RequestTracker.instance.get();
@@ -194,7 +197,7 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
             catch (InterruptedException e)
             {
                 Thread.currentThread().interrupt();
-                return new Status(new Paxos.MaybeFailure(true, replicas.size(), required, 0, emptyMap()));
+                return new Status(new Paxos.MaybeFailure(true, counted, required, 0, emptyMap()));
             }
             finally
             {
@@ -328,7 +331,7 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
             beforeDone();
             onDone.accept(status());
         }
-        else if (replicas.size() - failures(responses) == required - 1) // if we are _unable_ to receive the required accepts, we have failed
+        else if (counted - failures(responses) == required - 1) // if we are _unable_ to receive the required accepts, we have failed
         {
             beforeDone();
             onDone.accept(status());
@@ -359,7 +362,8 @@ public class PaxosCommit<OnDone extends Consumer<? super PaxosCommit.Status>> ex
         if (isSuccessful(responses))
             return success;
 
-        return new Status(new Paxos.MaybeFailure(replicas.size(), required, accepts(responses), failureReasonsAsMap()));
+        // a commit that can't complete is decided anyway, so it's reported as a timeout
+        return new Status(new Paxos.MaybeFailure(false, counted, required, accepts(responses), failureReasonsAsMap()));
     }
 
     private boolean isSuccessful(long responses)
