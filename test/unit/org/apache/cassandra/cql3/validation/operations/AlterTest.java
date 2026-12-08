@@ -29,6 +29,7 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.FieldIdentifier;
 import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.schema.AlterKeyspaceStatement;
 import org.apache.cassandra.cql3.statements.schema.AlterSchemaStatement;
 import org.apache.cassandra.cql3.statements.schema.AlterTableStatement;
 import org.apache.cassandra.cql3.statements.schema.AlterViewStatement;
@@ -574,6 +575,21 @@ public class AlterTest extends CQLTester
                                         "",
                                         "ALTER KEYSPACE %s WITH replication = {'class' : 'NetworkTopologyStrategy', '" + DATA_CENTER + "' : 2, '" + DATA_CENTER + "' : 3 }");
         alterKeyspace("ALTER KEYSPACE %s WITH replication = {'class' : 'NetworkTopologyStrategy', '" + DATA_CENTER + "' : 3}");
+    }
+
+    @Test
+    public void testAlterKeyspaceToMetaStrategy() throws Throwable
+    {
+        createKeyspace("CREATE KEYSPACE %s WITH replication = {'class' : 'SimpleStrategy', 'replication_factor' : 1}");
+        assertAlterKeyspaceThrowsException(InvalidRequestException.class,
+                                           "Can not alter a keyspace to use MetaReplicationStrategy",
+                                           "ALTER KEYSPACE %s WITH replication = {'class' : 'MetaStrategy'}");
+        alterKeyspace("ALTER KEYSPACE %s WITH replication = {'class' : 'SimpleStrategy', 'replication_factor' : 2}");
+
+        // a committed ALTER is rebuilt from the metadata log without a client state
+        String alterToMeta = format("ALTER KEYSPACE %s WITH replication = {'class' : 'MetaStrategy'}", currentKeyspace());
+        AlterKeyspaceStatement replayed = (AlterKeyspaceStatement) QueryProcessor.getStatement(alterToMeta, ClientState.forInternalCalls());
+        assertTrue(replayed.apply(ClusterMetadata.current()).getNullable(currentKeyspace()).params.replication.isMeta());
     }
 
     /**
