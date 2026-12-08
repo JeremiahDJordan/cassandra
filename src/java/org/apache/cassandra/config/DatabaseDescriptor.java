@@ -1221,6 +1221,8 @@ public class DatabaseDescriptor
     {
         if (config.native_transport_max_concurrent_async_reads == null)
             config.native_transport_max_concurrent_async_reads = 128 * FBUtilities.getAvailableProcessors();
+        if (config.native_transport_max_concurrent_async_writes == null)
+            config.native_transport_max_concurrent_async_writes = 128 * FBUtilities.getAvailableProcessors();
     }
 
     @VisibleForTesting
@@ -3765,6 +3767,23 @@ public class DatabaseDescriptor
     public static int getNativeTransportMaxConcurrentAsyncReads()
     {
         return conf.native_transport_max_concurrent_async_reads;
+    }
+
+    public static boolean getNativeTransportAsyncWriteCompletionEnabled()
+    {
+        return conf.native_transport_async_write_completion_enabled;
+    }
+
+    @VisibleForTesting
+    public static void setNativeTransportMaxConcurrentAsyncWrites(int maxConcurrentAsyncWrites)
+    {
+        logger.info("native_transport_max_concurrent_async_writes set to {}", maxConcurrentAsyncWrites);
+        conf.native_transport_max_concurrent_async_writes = maxConcurrentAsyncWrites;
+    }
+
+    public static int getNativeTransportMaxConcurrentAsyncWrites()
+    {
+        return conf.native_transport_max_concurrent_async_writes;
     }
 
     public static int getCommitLogSyncPeriod()

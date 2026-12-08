@@ -636,13 +636,16 @@ public class DatabaseDescriptorTest
     {
         Config conf = new Config();
         conf.native_transport_max_concurrent_async_reads = 7;
+        conf.native_transport_max_concurrent_async_writes = 9;
         DatabaseDescriptor.applyAsyncCompletionLimits(conf);
         assertThat(conf.native_transport_max_concurrent_async_reads).isEqualTo(7);
+        assertThat(conf.native_transport_max_concurrent_async_writes).isEqualTo(9);
 
         conf = new Config();
         DatabaseDescriptor.applyAsyncCompletionLimits(conf);
         int processors = FBUtilities.getAvailableProcessors();
         assertThat(conf.native_transport_max_concurrent_async_reads).isGreaterThanOrEqualTo(processors);
+        assertThat(conf.native_transport_max_concurrent_async_writes).isGreaterThanOrEqualTo(processors);
     }
 
     @Test

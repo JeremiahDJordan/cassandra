@@ -1156,7 +1156,8 @@ native_transport_allow_older_protocols: true
 # reads that use an index, filtering, a user-defined function or an aggregate, paged reads with an OFFSET, reads of
 # tables with masked columns or of keyspaces with transient replicas, reads that contact only this node, traced
 # requests, all requests while audit or full query logging is on, and reads of a custom query handler that doesn't
-# implement the asynchronous methods.
+# implement the asynchronous methods. The setting has no effect with -Dcassandra.transport.async.read_write=true, nor
+# does the one for writes below.
 # native_transport_max_concurrent_async_reads bounds such reads; reads above it, or all of them if it is 0, wait on a
 # request thread, as all reads do with this off. Without the bound, a burst of requests would start all its reads at
 # once and wait in the replicas' read stages instead of for a request thread, which raises the coordinator read
@@ -1165,6 +1166,19 @@ native_transport_allow_older_protocols: true
 # Reads that the trie read path may take (see trie_read_path_enabled) always wait on a request thread.
 # native_transport_async_read_completion_enabled: false
 # native_transport_max_concurrent_async_reads:
+
+# When enabled, a CQL INSERT, UPDATE or DELETE, an unlogged batch, or a logged batch of one partition, without
+# conditions, doesn't hold a native transport request thread while it waits for replica acknowledgements. The thread
+# that receives the last acknowledgement needed completes it. Writes at consistency level ANY, of counters, to
+# keyspaces with transient replicas, through the batchlog (for a trigger or a materialized view) or with a custom
+# mutator or query handler are not affected, nor are traced requests and requests that start while audit or full query
+# logging is on.
+# native_transport_max_concurrent_async_writes bounds such writes; writes above it, or all of them if it is 0, wait on
+# a request thread, as all writes do with this off, so that a burst of requests waits for a request thread instead of
+# loading the replicas all at once. It defaults to 128 per available processor, above the writes a node keeps in
+# flight under load.
+# native_transport_async_write_completion_enabled: false
+# native_transport_max_concurrent_async_writes:
 
 # The address or interface to bind the native transport server to.
 #

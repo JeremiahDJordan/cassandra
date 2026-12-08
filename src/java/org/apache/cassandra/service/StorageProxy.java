@@ -35,8 +35,10 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
@@ -401,6 +403,8 @@ public class StorageProxy implements StorageProxyMBean
 
     // reads that readAsync started and that haven't completed yet
     private static final AtomicInteger asyncReadsInFlight = new AtomicInteger();
+    // writes that mutateAsync started and that haven't completed yet
+    private static final AtomicInteger asyncWritesInFlight = new AtomicInteger();
 
     private StorageProxy()
     {
@@ -1318,42 +1322,15 @@ public class StorageProxy implements StorageProxyMBean
                               ClientState state)
     throws UnavailableException, OverloadedException, WriteTimeoutException, WriteFailureException
     {
-        Tracing.trace("Determining replicas for mutation");
-        final String localDataCenter = DatabaseDescriptor.getEndpointSnitch().getLocalDatacenter();
-
         QueryInfoTracker.WriteTracker writeTracker = queryTracker().onWrite(state, false, mutations, consistencyLevel);
-
-        // Request sensors are utilized to track usages from replicas serving a write request
-        RequestSensors sensors = createRequestSensors(mutations);
-        RequestTracker.instance.set(sensors);
-
+        RequestSensors sensors = registerWriteSensors(mutations);
         List<AbstractWriteResponseHandler<IMutation>> responseHandlers = new ArrayList<>(mutations.size());
-        WriteType plainWriteType = mutations.size() <= 1 ? WriteType.SIMPLE : WriteType.UNLOGGED_BATCH;
-
-        Context requestContext = Context.from(sensors);
-        sensors.registerSensor(requestContext, Type.WRITE_COST);
-        sensors.registerSensor(requestContext, Type.TOTAL_COST);
         try
         {
-            for (IMutation mutation : mutations)
-            {
-                // register the sensors for the mutation before the actual write is performed
-                for (PartitionUpdate pu: mutation.getPartitionUpdates())
-                {
-                    if (pu.metadata().isIndex()) continue;
-                    sensors.registerSensor(Context.from(pu.metadata()), Type.WRITE_BYTES);
-                    sensors.registerSensor(Context.from(pu.metadata()), Type.INDEX_WRITE_BYTES);
-                    sensors.registerSensor(Context.from(pu.metadata()), Type.WRITE_EXECUTION_TIME);
-                    sensors.registerSensor(Context.from(pu.metadata()), Type.INTERNODE_BYTES);
-                }
-
-                if (mutation instanceof CounterMutation)
-                    responseHandlers.add(mutateCounter((CounterMutation)mutation, localDataCenter, requestTime));
-                else
-                    responseHandlers.add(mutator.mutateStandard((Mutation)mutation, consistencyLevel, localDataCenter, standardWritePerformer, null, plainWriteType, requestTime));
-            }
+            sendMutations(mutations, consistencyLevel, requestTime, sensors, responseHandlers);
 
             // upgrade to full quorum any failed cheap quorums
+            String localDataCenter = DatabaseDescriptor.getEndpointSnitch().getLocalDatacenter();
             for (int i = 0 ; i < mutations.size() ; ++i)
             {
                 if (!(mutations.get(i) instanceof CounterMutation) && mutator instanceof DefaultMutator) // at the moment, only non-counter writes support cheap quorums
@@ -1378,53 +1355,336 @@ public class StorageProxy implements StorageProxyMBean
             }
             else
             {
-                if (ex instanceof WriteFailureException)
-                {
-                    metrics.writeMetrics.failures.mark();
-                    metrics.writeMetricsForLevel(consistencyLevel).failures.mark();
-                    WriteFailureException fe = (WriteFailureException)ex;
-                    Tracing.trace("Write failure; received {} of {} required replies, failed {} requests",
-                                  fe.received, fe.blockFor, fe.failureReasonByEndpoint.size());
-                }
-                else
-                {
-                    metrics.writeMetrics.timeouts.mark();
-                    metrics.writeMetricsForLevel(consistencyLevel).timeouts.mark();
-                    WriteTimeoutException te = (WriteTimeoutException)ex;
-                    Tracing.trace("Write timeout; received {} of {} required replies", te.received, te.blockFor);
-                }
-                writeTracker.onError(ex);
+                onMutateFailure(ex, consistencyLevel, metrics, writeTracker);
                 throw ex;
             }
         }
-        catch (UnavailableException e)
+        catch (UnavailableException | OverloadedException e)
         {
-            metrics.writeMetrics.unavailables.mark();
-            metrics.writeMetricsForLevel(consistencyLevel).unavailables.mark();
-            Tracing.trace("Unavailable");
-            writeTracker.onError(e);
-            throw e;
-        }
-        catch (OverloadedException e)
-        {
-            metrics.writeMetrics.unavailables.mark();
-            metrics.writeMetricsForLevel(consistencyLevel).unavailables.mark();
-            Tracing.trace(OVERLOADED_TRACE_MESSAGE);
-            writeTracker.onError(e);
+            onMutateFailure(e, consistencyLevel, metrics, writeTracker);
             throw e;
         }
         finally
         {
-            // We track latency based on request processing time, since the amount of time that request spends in the queue
-            // is not a representative metric of replica performance.
-            long latency = nanoTime() - requestTime.startedAtNanos();
-            metrics.writeMetrics.executionTimeMetrics.addNano(latency);
-            metrics.writeMetrics.serviceTimeMetrics.addNano(latency);
-            metrics.writeMetricsForLevel(consistencyLevel).executionTimeMetrics.addNano(latency);
-            metrics.writeMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(latency);
-            updateCoordinatorWriteLatencyTableMetric(mutations, latency);
-            CostCalculator.populateCostSensors(sensors);
+            afterMutate(mutations, consistencyLevel, requestTime, metrics, sensors);
         }
+    }
+
+    /**
+     * Whether {@link #mutateWithTriggersAsync} completes the given write from the replica acknowledgements, as far as
+     * the mutations and the consistency level tell. A write that only this node serves is no exception, because it can
+     * wait for the mutation stage.
+     */
+    private static boolean canMutateAsync(List<? extends IMutation> mutations, ConsistencyLevel consistencyLevel)
+    {
+        if (!DatabaseDescriptor.getNativeTransportAsyncWriteCompletionEnabled()
+            || consistencyLevel == ConsistencyLevel.ANY
+            || consistencyLevel.isSerialConsistency()
+            || mutator.getClass() != DefaultMutator.class)
+            return false;
+
+        for (IMutation mutation : mutations)
+        {
+            if (mutation instanceof CounterMutation
+                || Keyspace.open(mutation.getKeyspaceName()).getReplicationStrategy().hasTransientReplicas())
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * As {@link #mutate}, but without waiting for the replicas. The returned future completes on the thread of the
+     * acknowledgement or failure that completes the write, with the thread-local state of the calling thread. Above
+     * {@link DatabaseDescriptor#getNativeTransportMaxConcurrentAsyncWrites()} such writes, the calling thread waits
+     * as {@code mutate} does.
+     */
+    private static org.apache.cassandra.utils.concurrent.Future<Void> mutateAsync(List<? extends IMutation> mutations,
+                                                                                  ConsistencyLevel consistencyLevel,
+                                                                                  Dispatcher.RequestTime requestTime,
+                                                                                  ClientRequestsMetrics metrics,
+                                                                                  ClientState state)
+    {
+        if (asyncWritesInFlight.incrementAndGet() > DatabaseDescriptor.getNativeTransportMaxConcurrentAsyncWrites())
+        {
+            asyncWritesInFlight.decrementAndGet();
+            StorageMetrics.asyncWritesOverLimit.inc();
+            return AsyncCompletion.completed(() -> {
+                mutate(mutations, consistencyLevel, requestTime, metrics, state);
+                return null;
+            });
+        }
+
+        try
+        {
+            return mutateRegularAsync(mutations, consistencyLevel, requestTime, metrics, state);
+        }
+        catch (Throwable t)
+        {
+            asyncWritesInFlight.decrementAndGet();
+            return ImmediateFuture.failure(t);
+        }
+    }
+
+    private static org.apache.cassandra.utils.concurrent.Future<Void> mutateRegularAsync(List<? extends IMutation> mutations,
+                                                                                         ConsistencyLevel consistencyLevel,
+                                                                                         Dispatcher.RequestTime requestTime,
+                                                                                         ClientRequestsMetrics metrics,
+                                                                                         ClientState state)
+    {
+        QueryInfoTracker.WriteTracker writeTracker = queryTracker().onWrite(state, false, mutations, consistencyLevel);
+        RequestSensors sensors = registerWriteSensors(mutations);
+        List<AbstractWriteResponseHandler<IMutation>> responseHandlers = new ArrayList<>(mutations.size());
+        try
+        {
+            sendMutations(mutations, consistencyLevel, requestTime, sensors, responseHandlers);
+        }
+        catch (Throwable t)
+        {
+            try
+            {
+                onMutateFailure(t, consistencyLevel, metrics, writeTracker);
+            }
+            finally
+            {
+                afterMutate(mutations, consistencyLevel, requestTime, metrics, sensors);
+            }
+            throw t;
+        }
+
+        // succeeds once the write is decided (see AsyncWrite), or fails if the completion can't be handed to the request stage
+        AsyncPromise<Void> signalled = new AsyncPromise<>();
+        AsyncPromise<Void> result = new AsyncPromise<>();
+        RequestContext context = RequestContext.capture();
+        AsyncWrite write = new AsyncWrite(responseHandlers);
+        signalled.addCallback((ignored, handoffFailure) -> context.run(() -> {
+            // the in-flight slot covers the completion work that the result's listeners run on this thread
+            try
+            {
+                Throwable failure = handoffFailure;
+                try
+                {
+                    if (failure != null)
+                        throw failure;
+                    for (AbstractWriteResponseHandler<IMutation> responseHandler : responseHandlers)
+                        responseHandler.checkResults();
+                    writeTracker.onDone();
+                }
+                catch (Throwable t)
+                {
+                    failure = t;
+                    onMutateFailure(t, consistencyLevel, metrics, writeTracker);
+                }
+                finally
+                {
+                    // a write that waits on its own thread doesn't wait for the request executor
+                    afterMutate(mutations, consistencyLevel, requestTime, nanoTime() - write.completionWaitNanos, metrics, sensors);
+                }
+
+                if (failure != null)
+                    result.tryFailure(failure);
+                else
+                    result.trySuccess(null);
+            }
+            catch (Throwable t)
+            {
+                result.tryFailure(t);
+            }
+            finally
+            {
+                asyncWritesInFlight.decrementAndGet();
+            }
+        }));
+
+        for (AbstractWriteResponseHandler<IMutation> responseHandler : responseHandlers)
+        {
+            responseHandler.whenSignalled(() -> {
+                Runnable completion = () -> signalled.trySuccess(null);
+                try
+                {
+                    if (!write.tryComplete())
+                        return;
+                }
+                catch (Throwable t)
+                {
+                    // this handler doesn't call again, so the write may have no other chance to complete
+                    if (!write.completed.compareAndSet(false, true))
+                        return;
+                    completion = () -> signalled.tryFailure(t);
+                }
+                AsyncCompletion.cancel(AsyncWrite.deadlineTimerUpdater, write);
+                AsyncCompletion.complete(completion, Stage.NATIVE_TRANSPORT_REQUESTS.executor(), context, signalled,
+                                         waited -> write.completionWaitNanos = waited);
+            });
+        }
+        if (!write.completed.get())
+        {
+            long deadline = requestTime.computeDeadline(DatabaseDescriptor.getWriteRpcTimeout(NANOSECONDS));
+            try
+            {
+                AsyncCompletion.arm(AsyncWrite.deadlineTimerUpdater, write, deadline, () -> responseHandlers.forEach(AbstractWriteResponseHandler::expire));
+            }
+            catch (Throwable t)
+            {
+                signalled.tryFailure(t);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * The handlers of a write that completes from the replica acknowledgements, its deadline's timeout, and the time its
+     * completion waited for the request executor.
+     */
+    private static final class AsyncWrite
+    {
+        private static final AtomicReferenceFieldUpdater<AsyncWrite, Object> deadlineTimerUpdater
+            = AtomicReferenceFieldUpdater.newUpdater(AsyncWrite.class, Object.class, "deadlineTimer");
+
+        private final List<AbstractWriteResponseHandler<IMutation>> responseHandlers;
+        private final AtomicBoolean completed = new AtomicBoolean();
+        // the handlers before this one have succeeded
+        private volatile int firstUndecided;
+        private volatile Object deadlineTimer;
+        // the time the completion waited for the request executor once the write was signalled
+        private volatile long completionWaitNanos;
+
+        private AsyncWrite(List<AbstractWriteResponseHandler<IMutation>> responseHandlers)
+        {
+            this.responseHandlers = responseHandlers;
+        }
+
+        /**
+         * Returns {@code true} once, when a thread that waits for the handlers one after the other would be done, as all
+         * have succeeded, or one has failed and all before it have succeeded.
+         */
+        private boolean tryComplete()
+        {
+            for (int i = firstUndecided; i < responseHandlers.size(); i++)
+            {
+                AbstractWriteResponseHandler<IMutation> responseHandler = responseHandlers.get(i);
+                if (!responseHandler.isSignalled())
+                    return false;
+                if (responseHandler.hasFailed())
+                    break;
+                firstUndecided = i + 1;
+            }
+            return completed.compareAndSet(false, true);
+        }
+    }
+
+    /**
+     * The writes {@link #mutateAsync} has started that haven't completed yet, including the work their completion
+     * does.
+     */
+    public static int asyncWritesInFlight()
+    {
+        return asyncWritesInFlight.get();
+    }
+
+    private static RequestSensors registerWriteSensors(List<? extends IMutation> mutations)
+    {
+        // Request sensors are utilized to track usages from replicas serving a write request
+        RequestSensors sensors = createRequestSensors(mutations);
+        RequestTracker.instance.set(sensors);
+
+        Context requestContext = Context.from(sensors);
+        sensors.registerSensor(requestContext, Type.WRITE_COST);
+        sensors.registerSensor(requestContext, Type.TOTAL_COST);
+        return sensors;
+    }
+
+    private static void sendMutations(List<? extends IMutation> mutations,
+                                      ConsistencyLevel consistencyLevel,
+                                      Dispatcher.RequestTime requestTime,
+                                      RequestSensors sensors,
+                                      List<AbstractWriteResponseHandler<IMutation>> responseHandlers)
+    {
+        Tracing.trace("Determining replicas for mutation");
+        String localDataCenter = DatabaseDescriptor.getEndpointSnitch().getLocalDatacenter();
+        WriteType plainWriteType = mutations.size() <= 1 ? WriteType.SIMPLE : WriteType.UNLOGGED_BATCH;
+        for (IMutation mutation : mutations)
+        {
+            // register the sensors for the mutation before the actual write is performed
+            for (PartitionUpdate pu: mutation.getPartitionUpdates())
+            {
+                if (pu.metadata().isIndex()) continue;
+                sensors.registerSensor(Context.from(pu.metadata()), Type.WRITE_BYTES);
+                sensors.registerSensor(Context.from(pu.metadata()), Type.INDEX_WRITE_BYTES);
+                sensors.registerSensor(Context.from(pu.metadata()), Type.WRITE_EXECUTION_TIME);
+                sensors.registerSensor(Context.from(pu.metadata()), Type.INTERNODE_BYTES);
+            }
+
+            if (mutation instanceof CounterMutation)
+                responseHandlers.add(mutateCounter((CounterMutation)mutation, localDataCenter, requestTime));
+            else
+                responseHandlers.add(mutator.mutateStandard((Mutation)mutation, consistencyLevel, localDataCenter, standardWritePerformer, null, plainWriteType, requestTime));
+        }
+    }
+
+    private static void onMutateFailure(Throwable e,
+                                        ConsistencyLevel consistencyLevel,
+                                        ClientRequestsMetrics metrics,
+                                        QueryInfoTracker.WriteTracker writeTracker)
+    {
+        if (e instanceof WriteFailureException)
+        {
+            metrics.writeMetrics.failures.mark();
+            metrics.writeMetricsForLevel(consistencyLevel).failures.mark();
+            WriteFailureException fe = (WriteFailureException) e;
+            Tracing.trace("Write failure; received {} of {} required replies, failed {} requests",
+                          fe.received, fe.blockFor, fe.failureReasonByEndpoint.size());
+        }
+        else if (e instanceof WriteTimeoutException)
+        {
+            metrics.writeMetrics.timeouts.mark();
+            metrics.writeMetricsForLevel(consistencyLevel).timeouts.mark();
+            WriteTimeoutException te = (WriteTimeoutException) e;
+            Tracing.trace("Write timeout; received {} of {} required replies", te.received, te.blockFor);
+        }
+        else if (e instanceof UnavailableException)
+        {
+            metrics.writeMetrics.unavailables.mark();
+            metrics.writeMetricsForLevel(consistencyLevel).unavailables.mark();
+            Tracing.trace("Unavailable");
+        }
+        else if (e instanceof OverloadedException)
+        {
+            metrics.writeMetrics.unavailables.mark();
+            metrics.writeMetricsForLevel(consistencyLevel).unavailables.mark();
+            Tracing.trace(OVERLOADED_TRACE_MESSAGE);
+        }
+        else
+        {
+            return;
+        }
+        writeTracker.onError(e);
+    }
+
+    private static void afterMutate(List<? extends IMutation> mutations,
+                                    ConsistencyLevel consistencyLevel,
+                                    Dispatcher.RequestTime requestTime,
+                                    ClientRequestsMetrics metrics,
+                                    RequestSensors sensors)
+    {
+        afterMutate(mutations, consistencyLevel, requestTime, nanoTime(), metrics, sensors);
+    }
+
+    private static void afterMutate(List<? extends IMutation> mutations,
+                                    ConsistencyLevel consistencyLevel,
+                                    Dispatcher.RequestTime requestTime,
+                                    long endTime,
+                                    ClientRequestsMetrics metrics,
+                                    RequestSensors sensors)
+    {
+        // We track latency based on request processing time, since the amount of time that request spends in the queue
+        // is not a representative metric of replica performance.
+        long latency = endTime - requestTime.startedAtNanos();
+        metrics.writeMetrics.executionTimeMetrics.addNano(latency);
+        metrics.writeMetrics.serviceTimeMetrics.addNano(latency);
+        metrics.writeMetricsForLevel(consistencyLevel).executionTimeMetrics.addNano(latency);
+        metrics.writeMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(latency);
+        updateCoordinatorWriteLatencyTableMetric(mutations, latency);
+        CostCalculator.populateCostSensors(sensors);
     }
 
     private static RequestSensors createRequestSensors(Collection<? extends IMutation> mutations)
@@ -1618,6 +1878,68 @@ public class StorageProxy implements StorageProxyMBean
                                           ClientState state)
     throws WriteTimeoutException, WriteFailureException, UnavailableException, OverloadedException, InvalidRequestException
     {
+        checkDenylist(mutations);
+        Collection<Mutation> augmented = TriggerExecutor.instance.execute(mutations);
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(mutations.iterator().next().getKeyspaceName());
+        boolean updatesView = Keyspace.open(mutations.iterator().next().getKeyspaceName())
+                              .viewManager
+                              .updatesAffectView(mutations, true);
+        recordMutationSize(mutations, consistencyLevel, metrics);
+
+        if (augmented != null)
+            mutateAtomically(augmented, consistencyLevel, updatesView, requestTime, metrics, state);
+        else
+        {
+            if (mutateAtomically || updatesView)
+                mutateAtomically((Collection<Mutation>) mutations, consistencyLevel, updatesView, requestTime, metrics, state);
+            else
+                mutate(mutations, consistencyLevel, requestTime, metrics, state);
+        }
+    }
+
+    /**
+     * As {@link #mutateWithTriggers}, but a write that it would send with {@link #mutate} (not atomic, no mutation
+     * added by triggers, no view update through the batchlog) and that {@link #canMutateAsync} allows completes from
+     * the replica acknowledgements (see {@link #mutateAsync}). Other writes return a completed future.
+     */
+    @SuppressWarnings("unchecked")
+    public static org.apache.cassandra.utils.concurrent.Future<Void> mutateWithTriggersAsync(List<? extends IMutation> mutations,
+                                                                                          ConsistencyLevel consistencyLevel,
+                                                                                          boolean mutateAtomically,
+                                                                                          Dispatcher.RequestTime requestTime,
+                                                                                          ClientState state)
+    {
+        if (mutateAtomically || !canMutateAsync(mutations, consistencyLevel))
+        {
+            return AsyncCompletion.completed(() -> {
+                mutateWithTriggers(mutations, consistencyLevel, mutateAtomically, requestTime, state);
+                return null;
+            });
+        }
+
+        try
+        {
+            checkDenylist(mutations);
+            Collection<Mutation> augmented = TriggerExecutor.instance.execute(mutations);
+            ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(mutations.iterator().next().getKeyspaceName());
+            boolean updatesView = Keyspace.open(mutations.iterator().next().getKeyspaceName())
+                                  .viewManager
+                                  .updatesAffectView(mutations, true);
+            recordMutationSize(mutations, consistencyLevel, metrics);
+            if (augmented == null && !updatesView)
+                return mutateAsync(mutations, consistencyLevel, requestTime, metrics, state);
+
+            mutateAtomically(augmented != null ? augmented : (Collection<Mutation>) mutations, consistencyLevel, updatesView, requestTime, metrics, state);
+            return ImmediateFuture.success(null);
+        }
+        catch (Throwable t)
+        {
+            return ImmediateFuture.failure(t);
+        }
+    }
+
+    private static void checkDenylist(List<? extends IMutation> mutations)
+    {
         if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistWritesEnabled())
         {
             for (final IMutation mutation : mutations)
@@ -1636,28 +1958,13 @@ public class StorageProxy implements StorageProxyMBean
                 }
             }
         }
+    }
 
-        Collection<Mutation> augmented = TriggerExecutor.instance.execute(mutations);
-        String keyspaceName = mutations.iterator().next().getKeyspaceName();
-        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(keyspaceName);
-
-        boolean updatesView = Keyspace.open(mutations.iterator().next().getKeyspaceName())
-                              .viewManager
-                              .updatesAffectView(mutations, true);
-
+    private static void recordMutationSize(List<? extends IMutation> mutations, ConsistencyLevel consistencyLevel, ClientRequestsMetrics metrics)
+    {
         long size = IMutation.dataSize(mutations);
         metrics.writeMetrics.mutationSize.update(size);
         metrics.writeMetricsForLevel(consistencyLevel).mutationSize.update(size);
-
-        if (augmented != null)
-            mutateAtomically(augmented, consistencyLevel, updatesView, requestTime, metrics, state);
-        else
-        {
-            if (mutateAtomically || updatesView)
-                mutateAtomically((Collection<Mutation>) mutations, consistencyLevel, updatesView, requestTime, metrics, state);
-            else
-                mutate(mutations, consistencyLevel, requestTime, metrics, state);
-        }
     }
 
     /**

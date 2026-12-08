@@ -575,7 +575,8 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
     public boolean isDone()
     {
         return requestExecutor.getPendingTaskCount() == 0 && requestExecutor.getActiveTaskCount() == 0
-               && StorageProxy.asyncReadsInFlight() == 0;
+               && StorageProxy.asyncReadsInFlight() == 0
+               && StorageProxy.asyncWritesInFlight() == 0;
     }
 
     public static void shutdown()

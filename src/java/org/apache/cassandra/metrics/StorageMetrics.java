@@ -49,6 +49,9 @@ public class StorageMetrics
     public static final Gauge<Integer> asyncReadsInFlight = Metrics.register(factory.createMetricName("AsyncReadsInFlight"),
                                                                              (Gauge<Integer>) StorageProxy::asyncReadsInFlight);
     public static final Counter asyncReadsOverLimit = Metrics.counter(factory.createMetricName("AsyncReadsOverLimit"));
+    public static final Gauge<Integer> asyncWritesInFlight = Metrics.register(factory.createMetricName("AsyncWritesInFlight"),
+                                                                              (Gauge<Integer>) StorageProxy::asyncWritesInFlight);
+    public static final Counter asyncWritesOverLimit = Metrics.counter(factory.createMetricName("AsyncWritesOverLimit"));
     public static final Counter repairExceptions = Metrics.counter(factory.createMetricName("RepairExceptions"));
 
     /**
