@@ -34,7 +34,6 @@ import java.util.concurrent.CompletableFuture; // checkstyle: permit this import
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
@@ -46,7 +45,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ImmediateExecutor;
-import org.apache.cassandra.concurrent.NamedThreadFactory;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -64,13 +62,11 @@ import org.apache.cassandra.schema.CQLTypeParser;
 import org.apache.cassandra.schema.Difference;
 import org.apache.cassandra.schema.Types;
 import org.apache.cassandra.schema.UserFunctions;
-import org.apache.cassandra.security.SecurityThreadGroup;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.tcm.serialization.UDTAwareMetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.ProtocolVersion;
-import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
@@ -223,48 +219,6 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
 
     // setup the UDF class loader with a context class loader as a parent so that we have full control about what class/resource UDF uses
     static final ClassLoader udfClassLoader = new UDFClassLoader();
-
-    // use a JVM standard ExecutorService as ExecutorPlus references internal
-    // classes, which triggers AccessControlException from the UDF sandbox
-    private static volatile UDFExecutorService udfExecutor;
-    private static boolean udfExecutorShutdown; // guarded by UDFunction.class
-
-    static ExecutorService udfExecutor()
-    {
-        if (udfExecutor == null)
-        {
-            synchronized (UDFunction.class)
-            {
-                if (udfExecutor == null)
-                {
-                    if (udfExecutorShutdown)
-                        throw new RejectedExecutionException("The UDF executor has been shut down");
-                    udfExecutor = new UDFExecutorService(new NamedThreadFactory("UserDefinedFunctions",
-                                                                                Thread.MIN_PRIORITY,
-                                                                                udfClassLoader,
-                                                                                new SecurityThreadGroup("UserDefinedFunctions", null, UDFunction::initializeThread)),
-                                                         "userfunction");
-                }
-            }
-        }
-        return udfExecutor;
-    }
-
-    /**
-     * Shuts down the UDF executor if it has been created. Does not initialize {@link JavaBasedUDFunction},
-     * which loads the Java compiler.
-     */
-    public static void shutdownAndWait(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
-    {
-        UDFExecutorService executor;
-        synchronized (UDFunction.class)
-        {
-            udfExecutorShutdown = true;
-            executor = udfExecutor;
-        }
-        if (executor != null)
-            ExecutorUtils.shutdownAndWait(timeout, unit, executor);
-    }
 
     protected UDFunction(FunctionName name,
                          List<ColumnIdentifier> argNames,
