@@ -1,4 +1,5 @@
 4.0.22
+ * Close the base table read of a stale index entry on a static column (CASSANDRA-XXXXX)
  * Release error frame payload once in PostV5 exception handler (CASSANDRA-21929)
  * Verify that the decompressed length matches the frame header in FrameDecoderLZ4 (CASSANDRA-21921)
  * Do not reset load time for hot reloaded certificates until they have been successfully loaded (CASSANDRA-21490)
