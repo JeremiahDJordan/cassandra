@@ -87,6 +87,14 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
     private final int initialContacts;
     private final RequestSensors requestSensors;
     private final ExecutionTimeSensorAccumulator execTimeAccumulator;
+    // taken and run by the first thread to see the condition signalled with it set (see whenSignalled)
+    private volatile Runnable onSignal;
+    private static final AtomicReferenceFieldUpdater<ReadCallback, Runnable> onSignalUpdater
+        = AtomicReferenceFieldUpdater.newUpdater(ReadCallback.class, Runnable.class, "onSignal");
+    // whether responses or expire() signalled the condition first
+    private static final int WAITING = 0, SIGNALLED = 1, EXPIRED = 2;
+    private volatile int state = WAITING;
+    private static final AtomicIntegerFieldUpdater<ReadCallback> stateUpdater = newUpdater(ReadCallback.class, "state");
 
     public ReadCallback(ResponseResolver<E, P> resolver, ReadCommand command, ReplicaPlan.Shared<E, P> replicaPlan, Dispatcher.RequestTime requestTime)
     {
@@ -181,7 +189,48 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
 
     public void awaitResults() throws ReadFailureException, ReadTimeoutException
     {
-        boolean signaled = await(command.getTimeout(MILLISECONDS), TimeUnit.MILLISECONDS);
+        checkResults(await(command.getTimeout(MILLISECONDS), TimeUnit.MILLISECONDS));
+    }
+
+    /**
+     * Runs the given task once, on the thread that signals the condition, or on this thread if it is signalled
+     * already. The task calls {@link #checkResults()} instead of {@link #awaitResults()}.
+     */
+    public void whenSignalled(Runnable task)
+    {
+        onSignal = task;
+        if (condition.isSignalled())
+            runOnSignal();
+    }
+
+    /**
+     * Signals the condition as if the wait for it had timed out; {@link #checkResults()} then throws a timeout
+     * unless it fails first.
+     */
+    public void expire()
+    {
+        if (stateUpdater.compareAndSet(this, WAITING, EXPIRED))
+        {
+            condition.signalAll();
+            runOnSignal();
+        }
+    }
+
+    public boolean isSignalled()
+    {
+        return condition.isSignalled();
+    }
+
+    /**
+     * Throws as {@link #awaitResults()} would once the condition is signalled.
+     */
+    public void checkResults() throws ReadFailureException, ReadTimeoutException
+    {
+        checkResults(state != EXPIRED);
+    }
+
+    private void checkResults(boolean signaled) throws ReadFailureException, ReadTimeoutException
+    {
         /**
          * Here we are checking isDataPresent in addition to the responses size because there is a possibility
          * that an asynchronous speculative execution request could be returning after a local failure already
@@ -264,7 +313,24 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
          * be accessible when we do signal. (see CASSANDRA-16807)
          */
         if (resolver.isDataPresent() && resolver.responses.size() >= blockFor)
-            condition.signalAll();
+            signal();
+    }
+
+    private void signal()
+    {
+        if (state != SIGNALLED && !stateUpdater.compareAndSet(this, WAITING, SIGNALLED))
+            return;
+        condition.signalAll();
+        runOnSignal();
+    }
+
+    private void runOnSignal()
+    {
+        if (onSignal == null)
+            return;
+        Runnable task = onSignalUpdater.getAndSet(this, null);
+        if (task != null)
+            task.run();
     }
 
     private WarningContext getWarningContext()
@@ -328,7 +394,7 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         // nodes we wait for in case of failures. It requests at most one more than the replicas it contacted first.
         int failFastPoint = (initialContacts < numCandidates && couldSpeculate) ? Math.max(numContacts, initialContacts + 1) : numContacts;
         if (blockFor + failed > failFastPoint)
-            condition.signalAll();
+            signal();
     }
 
     /**
@@ -339,7 +405,7 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
     {
         couldSpeculate = false;
         if (blockFor + failures > replicaPlan().contacts().size())
-            condition.signalAll();
+            signal();
     }
 
     @Override

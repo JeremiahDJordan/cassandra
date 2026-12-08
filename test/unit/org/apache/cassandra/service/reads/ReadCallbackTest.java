@@ -19,6 +19,13 @@ package org.apache.cassandra.service.reads;
 
 import java.nio.ByteBuffer;
 import java.util.Collections;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -29,6 +36,7 @@ import org.apache.cassandra.db.MultiRangeReadCommand;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.ReadResponse;
 import org.apache.cassandra.db.SimpleBuilders;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
@@ -37,6 +45,9 @@ import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.exceptions.ReadFailureException;
+import org.apache.cassandra.exceptions.ReadTimeoutException;
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.ReplicaPlan;
@@ -48,6 +59,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.locator.ReplicaUtils.full;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.*;
 
 /**
@@ -222,6 +234,151 @@ public class ReadCallbackTest extends AbstractReadResponseTest
                    ReplicaResponseSizeMetrics.readResponseBytesReceived.getCount() > initialReadBytes);
     }
     
+    @Test
+    public void testWhenSignalledRunsOnceOnSignal()
+    {
+        ReplicaPlan.SharedForTokenRead plan = plan(ConsistencyLevel.QUORUM, targetReplicas);
+        ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback =
+            new ReadCallback<>(new DigestResolver<>(command, plan, queryStartNanoTime(), noopReadTracker()), command, plan, queryStartNanoTime());
+        AtomicInteger runs = new AtomicInteger();
+        callback.whenSignalled(runs::incrementAndGet);
+
+        callback.onResponse(createReadResponseMessage(dataResponse(), EP1));
+        assertEquals(0, runs.get());
+        callback.onResponse(createReadResponseMessage(dataResponse(), EP2));
+        assertEquals(1, runs.get());
+        callback.onResponse(createReadResponseMessage(dataResponse(), EP3));
+        callback.expire();
+        assertEquals(1, runs.get());
+        callback.checkResults();
+    }
+
+    @Test
+    public void testWhenSignalledRunsAtOnceIfSignalled()
+    {
+        ReplicaPlan.SharedForTokenRead plan = plan(ConsistencyLevel.QUORUM, targetReplicas);
+        ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback =
+            new ReadCallback<>(new DigestResolver<>(command, plan, queryStartNanoTime(), noopReadTracker()), command, plan, queryStartNanoTime());
+        callback.onResponse(createReadResponseMessage(dataResponse(), EP1));
+        callback.onResponse(createReadResponseMessage(dataResponse(), EP2));
+
+        AtomicInteger runs = new AtomicInteger();
+        callback.whenSignalled(runs::incrementAndGet);
+        assertEquals(1, runs.get());
+        callback.checkResults();
+    }
+
+    @Test
+    public void testExpireBeforeResponses()
+    {
+        ReplicaPlan.SharedForTokenRead plan = plan(ConsistencyLevel.QUORUM, targetReplicas);
+        ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback =
+            new ReadCallback<>(new DigestResolver<>(command, plan, queryStartNanoTime(), noopReadTracker()), command, plan, queryStartNanoTime());
+        AtomicInteger runs = new AtomicInteger();
+        callback.whenSignalled(runs::incrementAndGet);
+        callback.onResponse(createReadResponseMessage(dataResponse(), EP1));
+
+        callback.expire();
+        assertEquals(1, runs.get());
+        callback.onResponse(createReadResponseMessage(dataResponse(), EP2));
+        assertEquals(1, runs.get());
+        assertThatThrownBy(callback::checkResults).isInstanceOf(ReadTimeoutException.class);
+    }
+
+    @Test
+    public void testFailureSignalsBeforeExpire()
+    {
+        ReplicaPlan.SharedForTokenRead plan = plan(ConsistencyLevel.QUORUM, targetReplicas);
+        ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback =
+            new ReadCallback<>(new DigestResolver<>(command, plan, queryStartNanoTime(), noopReadTracker()), command, plan, queryStartNanoTime());
+        AtomicInteger runs = new AtomicInteger();
+        callback.whenSignalled(runs::incrementAndGet);
+
+        callback.onFailure(EP1, RequestFailureReason.READ_TOO_MANY_TOMBSTONES);
+        callback.onFailure(EP2, RequestFailureReason.READ_TOO_MANY_TOMBSTONES);
+        assertEquals(1, runs.get());
+        callback.expire();
+        assertEquals(1, runs.get());
+        assertThatThrownBy(callback::checkResults).isInstanceOf(ReadFailureException.class);
+    }
+
+    @Test
+    public void testNoSpeculativeRetrySignalsAfterFailure()
+    {
+        EndpointsForToken candidates = EndpointsForToken.of(dk.getToken(), full(EP1), full(EP2), full(EP3));
+        ReplicaPlan.SharedForTokenRead plan =
+            ReplicaPlan.shared(new ReplicaPlan.ForTokenRead(ks, ks.getReplicationStrategy(), ConsistencyLevel.QUORUM, candidates, candidates.subList(0, 2)));
+        ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback =
+            new ReadCallback<>(new DigestResolver<>(command, plan, queryStartNanoTime(), noopReadTracker()), command, plan, queryStartNanoTime(), true);
+        AtomicInteger runs = new AtomicInteger();
+        callback.whenSignalled(runs::incrementAndGet);
+
+        callback.onFailure(EP2, RequestFailureReason.READ_TOO_MANY_TOMBSTONES);
+        assertEquals(0, runs.get());
+        callback.onNoSpeculativeRetry();
+        assertEquals(1, runs.get());
+        assertThatThrownBy(callback::checkResults).isInstanceOf(ReadFailureException.class);
+    }
+
+    @Test
+    public void testResponseRacesExpiry() throws Throwable
+    {
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try
+        {
+            for (int i = 0; i < 1000; i++)
+            {
+                ReplicaPlan.SharedForTokenRead plan = plan(ConsistencyLevel.QUORUM, targetReplicas);
+                ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback =
+                    new ReadCallback<>(new DigestResolver<>(command, plan, queryStartNanoTime(), noopReadTracker()), command, plan, queryStartNanoTime());
+                callback.onResponse(createReadResponseMessage(dataResponse(), EP1));
+                AtomicReference<Thread> listenerThread = new AtomicReference<>();
+                AtomicInteger runs = new AtomicInteger();
+                callback.whenSignalled(() -> {
+                    runs.incrementAndGet();
+                    listenerThread.set(Thread.currentThread());
+                });
+
+                ReadResponse response = dataResponse();
+                CyclicBarrier start = new CyclicBarrier(2);
+                AtomicReference<Thread> expiryThread = new AtomicReference<>();
+                Future<?> responding = executor.submit(() -> {
+                    start.await(30, TimeUnit.SECONDS);
+                    callback.onResponse(createReadResponseMessage(response, EP2));
+                    return null;
+                });
+                Future<?> expiring = executor.submit(() -> {
+                    expiryThread.set(Thread.currentThread());
+                    start.await(30, TimeUnit.SECONDS);
+                    callback.expire();
+                    return null;
+                });
+                responding.get(30, TimeUnit.SECONDS);
+                expiring.get(30, TimeUnit.SECONDS);
+
+                assertEquals(1, runs.get());
+                if (listenerThread.get() == expiryThread.get())
+                    assertThatThrownBy(callback::checkResults).isInstanceOf(ReadTimeoutException.class);
+                else
+                    callback.checkResults();
+            }
+        }
+        finally
+        {
+            executor.shutdownNow();
+        }
+    }
+
+    private ReadResponse dataResponse()
+    {
+        PartitionUpdate.Builder builder = PartitionUpdate.builder(cfm, dk, cfm.regularAndStaticColumns(), 1);
+        builder.add(createRow(1000, 1, "value1"));
+        try (ReadExecutionController controller = command.executionController())
+        {
+            return command.createResponse(iter(builder.build()), controller.getRepairedDataInfo());
+        }
+    }
+
     // Helper methods
     
     private Message<ReadResponse> createReadResponseMessage(ReadResponse response, InetAddressAndPort from)
