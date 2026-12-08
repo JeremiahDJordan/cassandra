@@ -304,21 +304,33 @@ public class PrefetchingRebufferer implements Rebufferer
             // prefetched entry we didn't wait on before release (we discarded the entry). But even though we didn't
             // need the prefetched value, the prefetching was triggered, and we need to make certain it is done before
             // we reuse the underlying buffer.
-            executor.execute(() -> {
-                if (prevUseFuture != null)
-                {
-                    try
+            try
+            {
+                executor.execute(() -> {
+                    if (prevUseFuture != null)
                     {
-                        prevUseFuture.join();
+                        try
+                        {
+                            prevUseFuture.join();
+                        }
+                        catch (Exception e)
+                        {
+                            // We ignore expections here because it has already been handling (_including_ being logged
+                            // within `PrefetchedEntry#release`.
+                        }
                     }
-                    catch (Exception e)
-                    {
-                        // We ignore expections here because it has already been handling (_including_ being logged
-                        // within `PrefetchedEntry#release`.
-                    }
-                }
-                newEntry.triggerPrefetch();
-            });
+                    newEntry.triggerPrefetch();
+                });
+            }
+            catch (Throwable t)
+            {
+                // The entry is queued, so it must complete, but not before the previous use of its rebufferer
+                if (prevUseFuture == null)
+                    newEntry.future.completeExceptionally(t);
+                else
+                    prevUseFuture.whenComplete((r, e) -> newEntry.future.completeExceptionally(t));
+                break;
+            }
         }
     }
 

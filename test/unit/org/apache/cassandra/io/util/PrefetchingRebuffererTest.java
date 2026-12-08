@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -31,11 +32,14 @@ import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.runner.RunWith;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.jboss.byteman.contrib.bmunit.BMRule;
+import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 import org.mockito.Mockito;
 
 import static org.junit.Assert.assertSame;
@@ -49,6 +53,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.assertFalse;
 
+@RunWith(BMUnitRunner.class)
 public class PrefetchingRebuffererTest
 {
     private static final int PAGE_SIZE = 4096;
@@ -178,6 +183,25 @@ public class PrefetchingRebuffererTest
         assertThrows(FSReadError.class, () -> rebufferer.rebuffer(PAGE_SIZE));
         rebufferer.closeReader(); // discards the failed prefetches of pages 2 and 3
         rebufferer.close();
+    }
+
+    @Test(timeout = 60_000)
+    @BMRule(name = "Reject prefetches",
+            targetClass = "DebuggableThreadPoolExecutor",
+            targetMethod = "execute(Runnable)",
+            targetLocation = "AT ENTRY",
+            condition = "callerEquals(\"PrefetchingRebufferer.prefetch\", true)",
+            action = "throw new java.util.concurrent.RejectedExecutionException(\"rejected\");")
+    public void testRejectedPrefetch()
+    {
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source);
+        assertThrows(RejectedExecutionException.class, () -> rebufferer.rebuffer(0));
+        rebufferer.closeReader();
+        rebufferer.close();
+
+        assertFalse(rebufferers.isEmpty());
+        for (Rebufferer r : rebufferers)
+            verify(r).closeReader();
     }
 
     @Test
