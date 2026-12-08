@@ -224,6 +224,23 @@ public abstract class ColumnFilter
     }
 
     /**
+     * Returns {@code true} if there are nodes on a lower version than this one in the cluster (or the version of some
+     * nodes is not known yet), {@code false} otherwise.
+     *
+     * <p>A node of an older release that decodes filters according to the cluster's minimum version can, for a while
+     * after any node joins or changes its version, see no lower release and consider the cluster as upgrading from a
+     * pre-3.4 version. Meanwhile it turns the filters it receives into wildcard filters that fetch all static columns,
+     * even when the sender only asked for the queried ones. The static row it reads then contains columns that are
+     * not part of the fetched columns used to serialize the response header, which fails the read. To avoid it, the
+     * queried statics are not narrowed while nodes on a lower version can be involved, so all the static columns are
+     * fetched instead (the {@link FetchingStrategy#ALL_COLUMNS} strategy).</p>
+     */
+    private static boolean isUpgradingFromLowerVersion()
+    {
+        return Gossiper.instance.isUpgradingFromVersionLowerThan(SystemKeyspace.CURRENT_VERSION);
+    }
+
+    /**
      * Returns {@code true} if there are pre-3.4 nodes in the cluster, {@code false} otherwise.
      *
      * When fetchAll is enabled on pre CASSANDRA-10657 (3.4-), queried columns are not considered at all, and it
@@ -292,7 +309,7 @@ public abstract class ColumnFilter
 
         // pre CASSANDRA-16686 (4.0-RC2-) static columns were not fetched unless queried which led to some wrong
         // results for some queries
-        if (!returnStaticContentOnPartitionWithNoRows || isUpgradingFromVersionLowerThan40RC2())
+        if ((!returnStaticContentOnPartitionWithNoRows && !isUpgradingFromLowerVersion()) || isUpgradingFromVersionLowerThan40RC2())
         {
             return SelectionColumnFilter.newInstance(FetchingStrategy.ALL_REGULARS_AND_QUERIED_STATICS_COLUMNS, metadata, queried, null);
         }
@@ -593,7 +610,7 @@ public abstract class ColumnFilter
 
                 // pre CASSANDRA-16686 (4.0-RC2-) static columns where not fetched unless queried witch lead to some wrong results
                 // for some queries
-                if (!returnStaticContentOnPartitionWithNoRows || isUpgradingFromVersionLowerThan40RC2())
+                if ((!returnStaticContentOnPartitionWithNoRows && !isUpgradingFromLowerVersion()) || isUpgradingFromVersionLowerThan40RC2())
                 {
                     return SelectionColumnFilter.newInstance(FetchingStrategy.ALL_REGULARS_AND_QUERIED_STATICS_COLUMNS, metadata, queried, s);
                 }
@@ -1056,22 +1073,24 @@ public abstract class ColumnFilter
 
             if (isFetchAll)
             {
+                // a 4.0+ sender has already taken the versions of the cluster into account when it built the filter
+                boolean fromPre40 = version < MessagingService.VERSION_40;
+
                 // pre CASSANDRA-10657 (3.4-), when fetchAll is enabled, queried columns are not considered at all, and it
                 // is assumed that all columns are queried.
-                if (!hasQueried || isUpgradingFromVersionLowerThan34())
+                if (!hasQueried || (fromPre40 && isUpgradingFromVersionLowerThan34()))
                 {
                     return new WildCardColumnFilter(fetched);
                 }
 
                 // pre CASSANDRA-12768 (4.0-) all static columns should be fetched along with all regular columns.
-                if (isUpgradingFromVersionLowerThan40())
+                if (fromPre40 && isUpgradingFromVersionLowerThan40())
                 {
                     return new SelectionColumnFilter(FetchingStrategy.ALL_COLUMNS, queried, fetched, subSelections);
                 }
 
-                // pre CASSANDRA-16686 (4.0-RC2-) static columns where not fetched unless queried witch lead to some wrong results
-                // for some queries
-                if (!isFetchAllStatics || isUpgradingFromVersionLowerThan40RC2())
+                // pre CASSANDRA-16686 (4.0-RC2-) senders don't set isFetchAllStatics
+                if (!isFetchAllStatics)
                 {
                     return new SelectionColumnFilter(FetchingStrategy.ALL_REGULARS_AND_QUERIED_STATICS_COLUMNS, queried, fetched, subSelections);
                 }
