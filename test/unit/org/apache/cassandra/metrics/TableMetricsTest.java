@@ -453,6 +453,23 @@ public class TableMetricsTest
     }
 
     @Test
+    public void testReadOfMissingPartitionRecordedOncePerRead() throws Exception
+    {
+        ColumnFamilyStore cfs = recreateTable();
+
+        long reads = cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount();
+        cfs.metric.topReadPartitionFrequency.beginSampling(5, 240_000);
+
+        session.execute(String.format("SELECT val2 FROM %s.%s WHERE id = 1 AND val1 = 'a'", KEYSPACE, TABLE));
+        assertEquals(reads + 1, cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount());
+        session.execute(String.format("SELECT val2 FROM %s.%s WHERE id = 1", KEYSPACE, TABLE));
+        assertEquals(reads + 2, cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount());
+        Sampler.samplerExecutor.submit(() -> {}).get(60, TimeUnit.SECONDS);
+
+        assertEquals(0, cfs.metric.topReadPartitionFrequency.finishSampling(5).size());
+    }
+
+    @Test
     public void testWriteRequestsCounter()
     {
         ColumnFamilyStore cfs = recreateTable();
