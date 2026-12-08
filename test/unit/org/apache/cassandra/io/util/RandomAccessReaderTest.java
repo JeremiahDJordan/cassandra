@@ -46,6 +46,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
@@ -713,6 +714,84 @@ public class RandomAccessReaderTest
 
             assertTrue(reader.isEOF());
             assertEquals(0, reader.bytesRemaining());
+        }
+    }
+
+    @Test
+    public void testFailedRebufferIsNotReleasedOrReadFrom() throws IOException
+    {
+        File f = FileUtils.createTempFile("testFailedRebuffer", "1");
+        byte[] data = new byte[3 * 4096];
+        new Random(0).nextBytes(data);
+        try (SequentialWriter writer = new SequentialWriter(f))
+        {
+            writer.write(data);
+            writer.finish();
+        }
+
+        try (FileHandle fh = new FileHandle.Builder(f).bufferSize(4096).complete())
+        {
+            FailingRebufferer rebufferer = new FailingRebufferer(fh.instantiateRebufferer(null, ReadPattern.RANDOM));
+            try (RandomAccessReader reader = new RandomAccessReader(rebufferer, ByteOrder.BIG_ENDIAN, Rebufferer.EMPTY))
+            {
+                assertEquals(data[0], reader.readByte());
+                rebufferer.failAt = 4196;
+                try
+                {
+                    reader.seek(4196);
+                    fail("Expected FSReadError");
+                }
+                catch (FSReadError e)
+                {
+                    // expected
+                }
+                assertEquals(4196, reader.getFilePointer());
+                // a read loads the chunk the seek failed to load
+                try
+                {
+                    reader.readByte();
+                    fail("Expected FSReadError");
+                }
+                catch (FSReadError e)
+                {
+                    // expected
+                }
+
+                rebufferer.failAt = -1;
+                assertEquals(data[4196], reader.readByte());
+                reader.seek(100);
+                assertEquals(data[100], reader.readByte());
+            }
+            assertEquals(rebufferer.acquired, rebufferer.released);
+        }
+    }
+
+    private static final class FailingRebufferer extends WrappingRebufferer
+    {
+        long failAt = -1;
+        int acquired;
+        int released;
+
+        FailingRebufferer(Rebufferer wrapped)
+        {
+            super(wrapped);
+        }
+
+        @Override
+        public BufferHolder rebuffer(long position)
+        {
+            if (position == failAt)
+                throw new FSReadError(new IOException("injected read error"), "test");
+            BufferHolder holder = super.rebuffer(position);
+            acquired++;
+            return holder;
+        }
+
+        @Override
+        public void release()
+        {
+            released++;
+            super.release();
         }
     }
 
