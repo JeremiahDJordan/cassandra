@@ -55,6 +55,7 @@ import org.apache.cassandra.tcm.transformations.AccordChangeDownStatus;
 import org.apache.cassandra.tcm.transformations.AccordChangeNodeInfo;
 import org.apache.cassandra.utils.Clock;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_ACCORD_SKIP_SHUTDOWN_DECLARATION;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 /**
@@ -286,6 +287,9 @@ public class AccordNodeInfoCoordinator implements TopologyListener, IEndpointSta
         {
             shutdown = true;
         }
+
+        if (TEST_ACCORD_SKIP_SHUTDOWN_DECLARATION.getBoolean())
+            return;
 
         // Best effort: the CMS may be unreachable or slow, which should not unduly delay or interfere with a clean shutdown
         try { declareSelf(Delta.status(Status.SHUTDOWN), nanoTime() + TimeUnit.SECONDS.toNanos(15L)); }
