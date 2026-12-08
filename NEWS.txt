@@ -118,7 +118,9 @@ It is tested against Apache Cassandra 5.0.9 and the latest 5.0.x at release time
       directory refuse new vector indexes, as Apache does, and report existing ones at startup; those keep working.
     - Materialized views whose WHERE clause has NOT IN, NOT CONTAINS, NOT CONTAINS KEY, `!=`, OR, GEO_DISTANCE or
       conditions in parentheses are refused: Apache parses the stored WHERE clause when it loads its schema, and
-      prepares it as a SELECT when it first uses the view.
+      prepares it as a SELECT when it first uses the view. Don't create a view with IN on the partition key and a
+      restriction on a clustering column that follows an unrestricted one, such as `a IN (1, 2) AND b IS NOT NULL
+      AND c = 1`: this release accepts it, but Apache refuses to prepare it, so its base table writes fail there.
     - Durations as set elements or map keys, also inside frozen types, non-frozen collections or user types inside a
       non-frozen collection, as in a user type field or a function or aggregate type, and counters as map keys, in
       tuples or in nested collections, as in a function or aggregate type, are refused: Apache refuses them when it
