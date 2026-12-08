@@ -238,6 +238,10 @@ public class TableMetrics
     public final Counter speculativeRetries;
     public final Counter speculativeFailedRetries;
     public final Counter speculativeInsufficientReplicas;
+    /** Needed to speculate, but speculative_retry_budget_percent was used up */
+    public final Counter speculativeRetriesOverBudget;
+    /** Sent above speculative_retry_budget_percent because most speculative retries in flight wait for the same replica */
+    public final Counter speculativeRetriesAroundSlowReplica;
     public final Gauge<Long> speculativeSampleLatencyNanos;
 
     public final Counter additionalWrites;
@@ -820,7 +824,9 @@ public class TableMetrics
         speculativeRetries = createTableCounter("SpeculativeRetries");
         speculativeFailedRetries = createTableCounter("SpeculativeFailedRetries");
         speculativeInsufficientReplicas = createTableCounter("SpeculativeInsufficientReplicas");
-        speculativeSampleLatencyNanos = createTableGauge("SpeculativeSampleLatencyNanos", () -> MICROSECONDS.toNanos(cfs.sampleReadLatencyMicros));
+        speculativeRetriesOverBudget = createTableCounter("SpeculativeRetriesOverBudget");
+        speculativeRetriesAroundSlowReplica = createTableCounter("SpeculativeRetriesAroundSlowReplica");
+        speculativeSampleLatencyNanos = createTableGauge("SpeculativeSampleLatencyNanos", () -> MICROSECONDS.toNanos(cfs.speculationThresholdMicros(DatabaseDescriptor.getSpeculativeRetryReplicaLatencyEnabled())));
 
         additionalWrites = createTableCounter("AdditionalWrites");
         additionalWriteLatencyNanos = createTableGauge("AdditionalWriteLatencyNanos", () -> MICROSECONDS.toNanos(cfs.additionalWriteLatencyMicros));

@@ -22,7 +22,10 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+
+import javax.annotation.Nullable;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -53,6 +56,7 @@ import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.atomic.AtomicIntegerFieldUpdater.newUpdater;
 import static org.apache.cassandra.tracing.Tracing.isTracing;
+import static org.apache.cassandra.utils.MonotonicClock.Global.preciseTime;
 import static org.apache.cassandra.utils.concurrent.Condition.newOneTimeCondition;
 
 public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<E, P>> implements RequestCallback<ReadResponse>
@@ -74,6 +78,8 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
     private volatile WarningContext warningContext;
     private static final AtomicReferenceFieldUpdater<ReadCallback, WarningContext> warningsUpdater
         = AtomicReferenceFieldUpdater.newUpdater(ReadCallback.class, WarningContext.class, "warningContext");
+    // set with speculative_retry_replica_latency_enabled
+    private volatile ReplicaTiming replicaTiming;
 
     public ReadCallback(ResponseResolver<E, P> resolver, ReadCommand command, ReplicaPlan.Shared<E, P> replicaPlan, Dispatcher.RequestTime requestTime)
     {
@@ -198,6 +204,9 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
                 return;
             }
         }
+        ReplicaTiming timing = replicaTiming;
+        if (timing != null)
+            timing.onResponse(from, condition.isSignalled());
         resolver.preprocess(message);
 
         /*
@@ -208,6 +217,12 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
          */
         if (resolver.isDataPresent() && resolver.responses.size() >= blockFor)
             condition.signalAll();
+    }
+
+    ReplicaTiming startReplicaTiming()
+    {
+        replicaTiming = new ReplicaTiming();
+        return replicaTiming;
     }
 
     private WarningContext getWarningContext()
@@ -242,6 +257,9 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
     public void onFailure(InetAddressAndPort from, RequestFailureReason failureReason)
     {
         assertWaitingFor(from);
+        ReplicaTiming timing = replicaTiming;
+        if (timing != null)
+            timing.onFailure(from);
                 
         failureReasonByEndpoint.put(from, failureReason);
 
@@ -263,5 +281,132 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         assert !replicaPlan().consistencyLevel().isDatacenterLocal()
                || DatabaseDescriptor.getLocalDataCenter().equals(DatabaseDescriptor.getEndpointSnitch().getDatacenter(from))
                : "Received read response from unexpected replica: " + from;
+    }
+
+    /**
+     * When a read's requests were sent, for the speculative retry threshold of speculative_retry_replica_latency_enabled:
+     * the longest response time among the responses the read waited for, each from when its own request was sent,
+     * and the {@link SpeculationBudget} permit of its speculative retry, held until that replica answers or fails.
+     */
+    static final class ReplicaTiming
+    {
+        private static final AtomicLongFieldUpdater<ReplicaTiming> latencyUpdater
+            = AtomicLongFieldUpdater.newUpdater(ReplicaTiming.class, "latencyNanos");
+        private static final AtomicIntegerFieldUpdater<ReplicaTiming> permitUpdater
+            = AtomicIntegerFieldUpdater.newUpdater(ReplicaTiming.class, "permit");
+
+        // only the coordinating thread sets these, before each request is sent
+        private volatile Sent sent;
+        private volatile long requestsSentAtNanos;
+        private volatile long latencyNanos = -1;
+        private volatile InetAddressAndPort speculatedTo;
+        private volatile int permit;
+        private volatile InetAddressAndPort permitAround;
+
+        void sent(InetAddressAndPort to)
+        {
+            sent = new Sent(to, preciseTime.now(), sent);
+        }
+
+        /**
+         * Called once the read has sent its first requests: the speculation wait starts then.
+         */
+        void requestsSent()
+        {
+            requestsSentAtNanos = preciseTime.now();
+        }
+
+        long requestsSentAtNanos()
+        {
+            return requestsSentAtNanos;
+        }
+
+        void speculated(InetAddressAndPort to, boolean holdsPermit, @Nullable InetAddressAndPort around)
+        {
+            permit = holdsPermit ? 1 : 0;
+            permitAround = around;
+            speculatedTo = to;
+            sent(to);
+        }
+
+        /**
+         * @return the one replica sent a request that hasn't answered or failed, or null if there are none or several
+         */
+        @Nullable
+        InetAddressAndPort onlyPending()
+        {
+            InetAddressAndPort pending = null;
+            for (Sent s = sent; s != null; s = s.next)
+            {
+                if (s.done != 0)
+                    continue;
+                if (pending != null)
+                    return null;
+                pending = s.to;
+            }
+            return pending;
+        }
+
+        /**
+         * @return the longest response time among the responses the read waited for, or -1 if there was none
+         */
+        long latencyNanos()
+        {
+            return latencyNanos;
+        }
+
+        private void onResponse(InetAddressAndPort from, boolean afterEnoughResponses)
+        {
+            maybeReleasePermit(from);
+            Sent s = markDone(from);
+            if (s != null && !afterEnoughResponses)
+                latencyUpdater.accumulateAndGet(this, preciseTime.now() - s.atNanos, Math::max);
+        }
+
+        private void onFailure(InetAddressAndPort from)
+        {
+            maybeReleasePermit(from);
+            markDone(from);
+        }
+
+        /**
+         * @return the request to {@code from}, if this is the first time it is answered or fails
+         */
+        private Sent markDone(InetAddressAndPort from)
+        {
+            for (Sent s = sent; s != null; s = s.next)
+            {
+                if (s.to.equals(from))
+                {
+                    if (!Sent.doneUpdater.compareAndSet(s, 0, 1))
+                        return null;
+                    return s;
+                }
+            }
+            return null;
+        }
+
+        private void maybeReleasePermit(InetAddressAndPort from)
+        {
+            if (from.equals(speculatedTo) && permitUpdater.compareAndSet(this, 1, 0))
+                SpeculationBudget.instance.release(permitAround);
+        }
+
+        private static final class Sent
+        {
+            private static final AtomicIntegerFieldUpdater<Sent> doneUpdater = AtomicIntegerFieldUpdater.newUpdater(Sent.class, "done");
+
+            final InetAddressAndPort to;
+            final long atNanos;
+            final Sent next;
+            volatile int done;
+
+            Sent(InetAddressAndPort to, long atNanos, Sent next)
+            {
+                this.to = to;
+                this.atNanos = atNanos;
+                this.next = next;
+            }
+        }
     }
 }

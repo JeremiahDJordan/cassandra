@@ -110,6 +110,10 @@ public class KeyspaceMetrics
     public final Counter speculativeFailedRetries;
     /** Needed to speculate, but didn't have enough replicas **/
     public final Counter speculativeInsufficientReplicas;
+    /** Needed to speculate, but speculative_retry_budget_percent was used up **/
+    public final Counter speculativeRetriesOverBudget;
+    /** Sent above speculative_retry_budget_percent because most speculative retries in flight wait for the same replica **/
+    public final Counter speculativeRetriesAroundSlowReplica;
     /** Needed to write to a transient replica to satisfy quorum **/
     public final Counter additionalWrites;
     /** Number of started repairs as coordinator on this keyspace */
@@ -258,6 +262,8 @@ public class KeyspaceMetrics
         speculativeRetries = createKeyspaceCounter("SpeculativeRetries", metric -> metric.speculativeRetries.getCount());
         speculativeFailedRetries = createKeyspaceCounter("SpeculativeFailedRetries", metric -> metric.speculativeFailedRetries.getCount());
         speculativeInsufficientReplicas = createKeyspaceCounter("SpeculativeInsufficientReplicas", metric -> metric.speculativeInsufficientReplicas.getCount());
+        speculativeRetriesOverBudget = createKeyspaceCounter("SpeculativeRetriesOverBudget", metric -> metric.speculativeRetriesOverBudget.getCount());
+        speculativeRetriesAroundSlowReplica = createKeyspaceCounter("SpeculativeRetriesAroundSlowReplica", metric -> metric.speculativeRetriesAroundSlowReplica.getCount());
         additionalWrites = createKeyspaceCounter("AdditionalWrites", metric -> metric.additionalWrites.getCount());
         repairsStarted = createKeyspaceCounter("RepairJobsStarted", metric -> metric.repairsStarted.getCount());
         repairsCompleted = createKeyspaceCounter("RepairJobsCompleted", metric -> metric.repairsCompleted.getCount());
