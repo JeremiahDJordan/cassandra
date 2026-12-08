@@ -123,7 +123,7 @@ public final class ReplicationParams
     @Override
     public int hashCode()
     {
-        return Objects.hashCode(klass, options);
+        return Objects.hashCode(klass.getName(), options);
     }
 
     @Override
