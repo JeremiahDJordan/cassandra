@@ -1084,6 +1084,43 @@ public class QueryProcessor implements QueryHandler
                                       Dispatcher.RequestTime requestTime)
                                               throws RequestExecutionException, RequestValidationException
     {
+        ResultMessage intercepted = beforeBatch(batch, queryState, options, customPayload, requestTime);
+        if (intercepted != null)
+            return intercepted;
+
+        return batch.execute(queryState, options, requestTime);
+    }
+
+    @Override
+    public Future<ResultMessage> processBatchAsync(BatchStatement batch,
+                                                   QueryState queryState,
+                                                   BatchQueryOptions options,
+                                                   Map<String, ByteBuffer> customPayload,
+                                                   Dispatcher.RequestTime requestTime)
+    {
+        // a subclass may override processBatch
+        if (getClass() != QueryProcessor.class)
+            return QueryHandler.super.processBatchAsync(batch, queryState, options, customPayload, requestTime);
+
+        try
+        {
+            ResultMessage intercepted = beforeBatch(batch, queryState, options, customPayload, requestTime);
+            if (intercepted != null)
+                return ImmediateFuture.success(intercepted);
+
+            return batch.executeAsync(queryState, options, requestTime);
+        }
+        catch (Throwable t)
+        {
+            return ImmediateFuture.failure(t);
+        }
+    }
+
+    /**
+     * Authorizes and validates the batch, and returns the result of the first interceptor that has one.
+     */
+    private ResultMessage beforeBatch(BatchStatement batch, QueryState queryState, BatchQueryOptions options, Map<String, ByteBuffer> customPayload, Dispatcher.RequestTime requestTime)
+    {
         ClientState clientState = queryState.getClientState().cloneWithKeyspaceIfSet(options.getKeyspace());
         Tracing.setupTracedKeyspace(batch);
 
@@ -1100,7 +1137,7 @@ public class QueryProcessor implements QueryHandler
         batch.validate();
         batch.validate(clientState);
         Tracing.trace("Executing batch");
-        return batch.execute(queryState, options, requestTime);
+        return null;
     }
 
     public ResultMessage processBatch(BatchStatement batch, QueryState queryState, BatchQueryOptions options, Dispatcher.RequestTime requestTime)

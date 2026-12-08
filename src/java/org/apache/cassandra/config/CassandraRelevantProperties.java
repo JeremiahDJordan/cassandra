@@ -1266,6 +1266,8 @@ public enum CassandraRelevantProperties
     TEST_APACHE_DTEST_JAR_DIR("cassandra.test.apache_dtest_jar_dir"),
     /** Synchronous SELECTs wait on the asynchronous read path, so that tests through them exercise it. */
     TEST_ASYNC_READ_COMPLETION_FOR_SYNC_CALLERS("cassandra.test.async_read_completion.sync_callers", "false"),
+    /** Synchronous writes wait on the asynchronous write path, so that tests through them exercise it. */
+    TEST_ASYNC_WRITE_COMPLETION_FOR_SYNC_CALLERS("cassandra.test.async_write_completion.sync_callers", "false"),
     TEST_BBFAILHELPER_ENABLED("test.bbfailhelper.enabled"),
     TEST_BLOB_SHARED_SEED("cassandra.test.blob.shared.seed"),
     TEST_BYTEMAN_TRANSFORMATIONS_DEBUG("cassandra.test.byteman.transformations.debug"),

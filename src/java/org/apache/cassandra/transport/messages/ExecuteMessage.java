@@ -221,10 +221,10 @@ public class ExecuteMessage extends Message.Request
                                                    }
                                                });
             }
-            else if (AsyncSelects.executesAsync(statement, traceRequest))
+            else if (AsyncStatements.executesAsync(statement, traceRequest))
             {
                 QueryHandler.Prepared finalPrepared = prepared;
-                return AsyncSelects.respond(handler.processPreparedAsync(statement, queryState, queryOptions, getCustomPayload(), requestTime),
+                return AsyncStatements.respond(handler.processPreparedAsync(statement, queryState, queryOptions, getCustomPayload(), requestTime),
                                             response -> afterProcess(queryState, statement, finalPrepared, requestStartMillisTime, response),
                                             e -> handleException(queryState, finalPrepared, e),
                                             "Executing prepared message completed",

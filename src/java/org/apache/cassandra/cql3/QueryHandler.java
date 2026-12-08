@@ -99,6 +99,26 @@ public interface QueryHandler
                                Map<String, ByteBuffer> customPayload,
                                Dispatcher.RequestTime requestTime) throws RequestExecutionException, RequestValidationException;
 
+    /**
+     * As {@link #processBatch}, but the returned future may complete on another thread, with the calling thread's
+     * thread-local state.
+     */
+    default Future<ResultMessage> processBatchAsync(BatchStatement statement,
+                                                    QueryState state,
+                                                    BatchQueryOptions options,
+                                                    Map<String, ByteBuffer> customPayload,
+                                                    Dispatcher.RequestTime requestTime)
+    {
+        try
+        {
+            return ImmediateFuture.success(processBatch(statement, state, options, customPayload, requestTime));
+        }
+        catch (Throwable t)
+        {
+            return ImmediateFuture.failure(t);
+        }
+    }
+
     public static class Prepared
     {
         // CASSANDRA-19986 Precomputed size might be available

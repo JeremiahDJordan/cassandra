@@ -21,7 +21,11 @@ import java.util.function.Function;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.QueryEvents;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.BatchStatement;
+import org.apache.cassandra.cql3.statements.ModificationStatement;
 import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Message;
@@ -29,12 +33,13 @@ import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 
 /**
- * The SELECTs of QUERY and EXECUTE messages that may complete on the thread that receives a replica response (see
- * {@link org.apache.cassandra.service.StorageProxy#readAsync}).
+ * The statements of QUERY, EXECUTE and BATCH messages that may complete on the thread that receives a replica
+ * response (see {@link org.apache.cassandra.service.StorageProxy#readAsync} and
+ * {@link org.apache.cassandra.service.StorageProxy#mutateWithTriggersAsync}).
  */
-final class AsyncSelects
+final class AsyncStatements
 {
-    private AsyncSelects() {}
+    private AsyncStatements() {}
 
     /**
      * Whether to execute the given statement asynchronously. Query listeners (the audit and full query logs) and
@@ -42,10 +47,15 @@ final class AsyncSelects
      */
     static boolean executesAsync(CQLStatement statement, boolean traceRequest)
     {
-        return DatabaseDescriptor.getNativeTransportAsyncReadCompletionEnabled()
-               && statement instanceof SelectStatement
-               && !traceRequest
-               && !QueryEvents.instance.hasListeners();
+        if (traceRequest || QueryEvents.instance.hasListeners())
+            return false;
+        if (statement instanceof SelectStatement)
+            return DatabaseDescriptor.getNativeTransportAsyncReadCompletionEnabled();
+        // a custom query handler that completes reads asynchronously doesn't expect writes that way
+        if (statement instanceof ModificationStatement || statement instanceof BatchStatement)
+            return DatabaseDescriptor.getNativeTransportAsyncWriteCompletionEnabled()
+                   && ClientState.getCQLQueryHandler().getClass() == QueryProcessor.class;
+        return false;
     }
 
     /**
@@ -106,12 +116,14 @@ final class AsyncSelects
         }
         catch (Exception e)
         {
-            processed.release();
+            if (processed != null)
+                processed.release();
             return handleException.apply(e);
         }
         catch (Throwable t)
         {
-            processed.release();
+            if (processed != null)
+                processed.release();
             throw t;
         }
     }

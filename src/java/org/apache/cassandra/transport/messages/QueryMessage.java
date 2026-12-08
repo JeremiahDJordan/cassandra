@@ -175,10 +175,10 @@ public class QueryMessage extends Message.Request
                                                    }
                                                });
             }
-            else if (AsyncSelects.executesAsync(statement, traceRequest))
+            else if (AsyncStatements.executesAsync(statement, traceRequest))
             {
                 CQLStatement finalStatement = statement;
-                return AsyncSelects.respond(queryHandler.processAsync(statement, state, options, getCustomPayload(), requestTime),
+                return AsyncStatements.respond(queryHandler.processAsync(statement, state, options, getCustomPayload(), requestTime),
                                             response -> afterProcess(state, finalStatement, requestStartMillisTime, response),
                                             e -> handleException(state, finalStatement, e),
                                             "Executing query completed",

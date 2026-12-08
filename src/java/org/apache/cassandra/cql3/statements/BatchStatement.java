@@ -81,8 +81,12 @@ import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.concurrent.AsyncPromise;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 import static java.util.function.Predicate.isEqual;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_ASYNC_WRITE_COMPLETION_FOR_SYNC_CALLERS;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 
 /**
@@ -112,6 +116,9 @@ public class BatchStatement implements CQLStatement
     private final boolean updatesVirtualTables;
 
     private static final Logger logger = LoggerFactory.getLogger(BatchStatement.class);
+
+    // whether synchronous batches wait on the asynchronous write path, so that tests of them exercise it
+    private static final boolean ASYNC_FOR_SYNC_CALLERS = TEST_ASYNC_WRITE_COMPLETION_FOR_SYNC_CALLERS.getBoolean();
 
     private static final String LOGGED_BATCH_LOW_GCGS_WARNING = "Executing a LOGGED BATCH on table{} {}, configured with a " +
                                                                 "gc_grace_seconds of 0. The gc_grace_seconds is used to TTL " +
@@ -455,9 +462,94 @@ public class BatchStatement implements CQLStatement
 
     public ResultMessage execute(QueryState queryState, BatchQueryOptions options, Dispatcher.RequestTime requestTime)
     {
+        if (ASYNC_FOR_SYNC_CALLERS)
+            return executeAsync(queryState, options, requestTime).syncUninterruptibly().getNow();
+
+        return executeBlocking(queryState, options, requestTime);
+    }
+
+    @Override
+    public Future<ResultMessage> executeAsync(QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
+    {
+        return executeAsync(queryState, BatchQueryOptions.withoutPerStatementVariables(options), requestTime);
+    }
+
+    /**
+     * As {@link #execute(QueryState, BatchQueryOptions, Dispatcher.RequestTime)}, but a batch without conditions may
+     * complete on the thread that receives the replica acknowledgement completing it (see
+     * {@link StorageProxy#mutateWithTriggersAsync}).
+     */
+    public Future<ResultMessage> executeAsync(QueryState queryState, BatchQueryOptions options, Dispatcher.RequestTime requestTime)
+    {
+        try
+        {
+            if (hasConditions || updatesVirtualTables)
+                return ImmediateFuture.success(executeBlocking(queryState, options, requestTime));
+
+            long timestamp = options.getTimestamp(queryState);
+            long nowInSeconds = options.getNowInSeconds(queryState);
+            ClientState clientState = queryState.getClientState();
+            validateExecution(queryState, options);
+            List<? extends IMutation> mutations = getMutations(clientState, options, false, timestamp, nowInSeconds, requestTime, recordsRows());
+            if (mutations.isEmpty())
+                return ImmediateFuture.success(withSensors(new ResultMessage.Void(), options));
+
+            beforeWrite(mutations, clientState);
+            AsyncPromise<ResultMessage> result = new AsyncPromise<>();
+            StorageProxy.mutateWithTriggersAsync(mutations, options.getConsistency(), mutatesAtomically(mutations), requestTime, clientState)
+                        .addCallback((ignored, failure) -> {
+                            if (failure != null)
+                            {
+                                result.tryFailure(failure);
+                                return;
+                            }
+
+                            ResultMessage response;
+                            try
+                            {
+                                ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(mutations);
+                                response = withSensors(new ResultMessage.Void(), options);
+                            }
+                            catch (Throwable t)
+                            {
+                                result.tryFailure(t);
+                                return;
+                            }
+                            result.trySuccess(response);
+                        });
+            return result;
+        }
+        catch (Throwable t)
+        {
+            return ImmediateFuture.failure(t);
+        }
+    }
+
+    private ResultMessage executeBlocking(QueryState queryState, BatchQueryOptions options, Dispatcher.RequestTime requestTime)
+    {
         long timestamp = options.getTimestamp(queryState);
         long nowInSeconds = options.getNowInSeconds(queryState);
+        ClientState clientState = queryState.getClientState();
+        validateExecution(queryState, options);
 
+        ResultMessage<?> result;
+        if (hasConditions)
+            result = executeWithConditions(options, queryState, requestTime);
+        else
+        {
+            if (updatesVirtualTables)
+                executeInternalWithoutCondition(queryState, options, requestTime);
+            else
+                executeWithoutConditions(getMutations(clientState, options, false, timestamp, nowInSeconds, requestTime, recordsRows()),
+                                         clientState, options.getConsistency(), requestTime);
+            result = new ResultMessage.Void();
+        }
+
+        return withSensors(result, options);
+    }
+
+    private void validateExecution(QueryState queryState, BatchQueryOptions options)
+    {
         ConsistencyLevel cl = options.getConsistency();
         if (cl == null)
             throw new InvalidRequestException("Invalid empty consistency level");
@@ -475,20 +567,10 @@ public class BatchStatement implements CQLStatement
             statement.validateConsistency(cl, clientState);
             statement.validateDiskUsage(options.forStatement(i), clientState);
         }
+    }
 
-        ResultMessage<?> result;
-        if (hasConditions)
-            result = executeWithConditions(options, queryState, requestTime);
-        else
-        {
-            if (updatesVirtualTables)
-                executeInternalWithoutCondition(queryState, options, requestTime);
-            else
-                executeWithoutConditions(getMutations(clientState, options, false, timestamp, nowInSeconds, requestTime, recordsRows()),
-                                         clientState, options.getConsistency(), requestTime);
-            result = new ResultMessage.Void();
-        }
-
+    private ResultMessage withSensors(ResultMessage<?> result, BatchQueryOptions options)
+    {
         Map<TableId, TableMetadata> tableMetadataById = statements.stream()
                                                                   .map(ModificationStatement::metadata)
                                                                   .collect(Collectors.toMap(metadata -> metadata.id, Function.identity(), (existing, replacement) -> existing));
@@ -528,14 +610,22 @@ public class BatchStatement implements CQLStatement
         if (mutations.isEmpty())
             return;
 
+        beforeWrite(mutations, clientState);
+        StorageProxy.mutateWithTriggers(mutations, cl, mutatesAtomically(mutations), requestTime, clientState);
+        ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(mutations);
+    }
+
+    private void beforeWrite(List<? extends IMutation> mutations, ClientState clientState)
+    {
         verifyBatchSize(mutations, clientState);
         verifyBatchType(mutations, clientState);
 
         updatePerBatchMetrics(mutations);
+    }
 
-        boolean mutateAtomic = (isLogged() && mutations.size() > 1);
-        StorageProxy.mutateWithTriggers(mutations, cl, mutateAtomic, requestTime, clientState);
-        ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(mutations);
+    private boolean mutatesAtomically(List<? extends IMutation> mutations)
+    {
+        return isLogged() && mutations.size() > 1;
     }
 
     private void updatePerBatchMetrics(Collection<? extends IMutation> mutations)

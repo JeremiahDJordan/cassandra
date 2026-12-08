@@ -122,7 +122,11 @@ import org.apache.cassandra.triggers.TriggerExecutor;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MD5Digest;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.concurrent.AsyncPromise;
+import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_ASYNC_WRITE_COMPLETION_FOR_SYNC_CALLERS;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkNull;
 import static org.apache.cassandra.service.paxos.Ballot.Flag.NONE;
@@ -133,6 +137,9 @@ import static org.apache.cassandra.service.paxos.Ballot.Flag.NONE;
 public abstract class ModificationStatement implements CQLStatement.SingleKeyspaceCqlStatement
 {
     protected static final Logger logger = LoggerFactory.getLogger(ModificationStatement.class);
+
+    // whether synchronous writes wait on the asynchronous path, so that tests of them exercise it
+    private static final boolean ASYNC_FOR_SYNC_CALLERS = TEST_ASYNC_WRITE_COMPLETION_FOR_SYNC_CALLERS.getBoolean();
 
     private final static MD5Digest EMPTY_HASH = MD5Digest.wrap(new byte[] {});
 
@@ -582,15 +589,83 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
     public ResultMessage execute(QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
     throws RequestExecutionException, RequestValidationException
     {
+        if (ASYNC_FOR_SYNC_CALLERS)
+            return executeAsync(queryState, options, requestTime).syncUninterruptibly().getNow();
+
+        return afterExecute(executeBlocking(queryState, options, requestTime), options);
+    }
+
+    /**
+     * As {@link #execute}, but a write without conditions may complete on the thread that receives the replica
+     * acknowledgement completing it (see {@link StorageProxy#mutateWithTriggersAsync}).
+     */
+    @Override
+    public Future<ResultMessage> executeAsync(QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
+    {
+        try
+        {
+            if (hasConditions() || isVirtual())
+                return ImmediateFuture.success(afterExecute(executeBlocking(queryState, options, requestTime), options));
+
+            checkConsistencyLevels(queryState, options);
+            List<? extends IMutation> mutations = getMutationsWithoutCondition(queryState, options, requestTime);
+            if (mutations.isEmpty())
+                return ImmediateFuture.success(afterExecute(null, options));
+
+            AsyncPromise<ResultMessage> result = new AsyncPromise<>();
+            StorageProxy.mutateWithTriggersAsync(mutations, options.getConsistency(), false, requestTime, queryState.getClientState())
+                        .addCallback((ignored, failure) -> {
+                            if (failure != null)
+                            {
+                                result.tryFailure(failure);
+                                return;
+                            }
+
+                            ResultMessage response;
+                            try
+                            {
+                                recordWriteMetrics(mutations);
+                                response = afterExecute(null, options);
+                            }
+                            catch (Throwable t)
+                            {
+                                result.tryFailure(t);
+                                return;
+                            }
+                            result.trySuccess(response);
+                        });
+            return result;
+        }
+        catch (Throwable t)
+        {
+            return ImmediateFuture.failure(t);
+        }
+    }
+
+    /**
+     * Returns the response to the client, given the one the write returned, which is {@code null} for a write without
+     * conditions.
+     */
+    protected ResultMessage afterExecute(ResultMessage result, QueryOptions options)
+    {
+        return result;
+    }
+
+    private ResultMessage executeBlocking(QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
+    {
+        checkConsistencyLevels(queryState, options);
+        return hasConditions()
+             ? executeWithCondition(queryState, options, requestTime)
+             : executeWithoutCondition(queryState, options, requestTime);
+    }
+
+    private void checkConsistencyLevels(QueryState queryState, QueryOptions options)
+    {
         if (options.getConsistency() == null)
             throw new InvalidRequestException("Invalid empty consistency level");
 
         Guardrails.writeConsistencyLevels.guard(EnumSet.of(options.getConsistency(), options.getSerialConsistency(queryState)),
                                                 queryState.getClientState());
-
-        return hasConditions()
-             ? executeWithCondition(queryState, options, requestTime)
-             : executeWithoutCondition(queryState, options, requestTime);
     }
 
     private ResultMessage executeWithoutCondition(QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
@@ -599,29 +674,36 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
         if (isVirtual())
             return executeInternalWithoutCondition(queryState, options, requestTime);
 
-        ConsistencyLevel cl = options.getConsistency();
-        validateConsistency(cl, queryState.getClientState());
+        List<? extends IMutation> mutations = getMutationsWithoutCondition(queryState, options, requestTime);
+        if (!mutations.isEmpty())
+        {
+            StorageProxy.mutateWithTriggers(mutations, options.getConsistency(), false, requestTime, queryState.getClientState());
+            recordWriteMetrics(mutations);
+        }
+
+        return null;
+    }
+
+    private List<? extends IMutation> getMutationsWithoutCondition(QueryState queryState, QueryOptions options, Dispatcher.RequestTime requestTime)
+    {
+        validateConsistency(options.getConsistency(), queryState.getClientState());
 
         validateDiskUsage(options, queryState.getClientState());
         validateTimestamp(queryState, options);
 
-        List<? extends IMutation> mutations =
-            getMutations(queryState.getClientState(),
-                         options,
-                         false,
-                         options.getTimestamp(queryState),
-                         options.getNowInSeconds(queryState),
-                         requestTime,
-                         recordsRows());
-        if (!mutations.isEmpty())
-        {
-            StorageProxy.mutateWithTriggers(mutations, cl, false, requestTime, queryState.getClientState());
+        return getMutations(queryState.getClientState(),
+                            options,
+                            false,
+                            options.getTimestamp(queryState),
+                            options.getNowInSeconds(queryState),
+                            requestTime,
+                            recordsRows());
+    }
 
-            if (!SchemaConstants.isSystemKeyspace(metadata.keyspace))
-                ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(mutations);
-        }
-
-        return null;
+    private void recordWriteMetrics(List<? extends IMutation> mutations)
+    {
+        if (!SchemaConstants.isSystemKeyspace(metadata.keyspace))
+            ClientRequestSizeMetrics.recordRowAndColumnCountMetrics(mutations);
     }
 
     public void validateConsistency(ConsistencyLevel cl, ClientState clientState)
