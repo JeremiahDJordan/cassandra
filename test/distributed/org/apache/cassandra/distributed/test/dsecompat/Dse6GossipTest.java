@@ -37,7 +37,9 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.dsecompat.DseFixtures.DseVersion;
 import org.apache.cassandra.dsecompat.SlowDseUpgradeTests;
+import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.EndpointMessagingVersions;
 import org.apache.cassandra.net.MessagingService;
@@ -278,17 +280,26 @@ public class Dse6GossipTest extends TestBaseImpl
             String[] addresses = { hostAddressAndPort(cluster, 1), hostAddressAndPort(cluster, 2) };
             String staleRelease = DseVersion.DSE_6_8_65.releaseVersion;
             long[] marks = new long[2];
-            for (int node = 1; node <= 2; node++)
+            // node 1's record of node 2 once node 1 has taken the state node 2 sends as it shuts down, which updates it
+            for (int node = 2; node >= 1; node--)
             {
                 String other = addresses[2 - node];
+                if (node == 1)
+                {
+                    // the shutdown state itself, not a conviction by the failure detector that can come first
+                    IInvokableInstance first = cluster.get(1);
+                    await().atMost(1, TimeUnit.MINUTES).until(() -> first.callOnInstance(() -> {
+                        EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(address(other));
+                        return state != null && VersionedValue.SHUTDOWN.equals(state.getStatus());
+                    }));
+                }
                 cluster.get(node).runOnInstance(() -> {
                     CassandraVersion stale = new CassandraVersion(staleRelease);
                     Nodes.peers().update(address(other), p -> p.setReleaseVersion(stale), true);
                 });
                 marks[node - 1] = cluster.get(node).logs().mark();
+                cluster.get(node).shutdown().get();
             }
-            cluster.get(2).shutdown().get();
-            cluster.get(1).shutdown().get();
             cluster.get(1).startup();
             cluster.get(2).startup();
 
