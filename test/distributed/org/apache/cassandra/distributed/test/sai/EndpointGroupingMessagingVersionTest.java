@@ -26,6 +26,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.api.ICluster;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -49,26 +50,6 @@ public class EndpointGroupingMessagingVersionTest extends TestBaseImpl
     private static final String QUERY = "SELECT k FROM %s.t WHERE v = 0";
 
     @Test
-    public void testReplicaBelowDS10() throws Throwable
-    {
-        try (WithProperties properties = new WithProperties().set(MAX_CONCURRENT_RANGE_REQUESTS, 1);
-             Cluster cluster = init(Cluster.build(3)
-                                           .withTokenCount(1)
-                                           .withInstanceInitializer(SAIUtil.pinMessagingVersion(MessagingService.VERSION_50, 3))
-                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK))
-                                           .start(), 2))
-        {
-            createSchema(cluster);
-            Set<String> requests = recordRangeRequests(cluster);
-
-            assertQuery(cluster);
-
-            Assertions.assertThat(requests).contains("RANGE_REQ to 3", "MULTI_RANGE_REQ to 1", "MULTI_RANGE_REQ to 2")
-                      .doesNotContain("MULTI_RANGE_REQ to 3");
-        }
-    }
-
-    @Test
     public void testReplicaOfUnknownVersion() throws Throwable
     {
         try (WithProperties properties = new WithProperties().set(MAX_CONCURRENT_RANGE_REQUESTS, 1);
@@ -90,19 +71,21 @@ public class EndpointGroupingMessagingVersionTest extends TestBaseImpl
     }
 
     /**
-     * A batch of several ranges, one of which has node 3 as a replica, isn't grouped, and limits and paging still work.
+     * A batch of several ranges, one of which has a replica whose version node 1 doesn't know, isn't grouped, and
+     * limits and paging still work.
      */
     @Test
-    public void testBatchOfSeveralRangesWithReplicaBelowDS10() throws Throwable
+    public void testBatchOfSeveralRangesWithReplicaOfUnknownVersion() throws Throwable
     {
         try (WithProperties properties = new WithProperties().set(MAX_CONCURRENT_RANGE_REQUESTS, 100);
              Cluster cluster = init(Cluster.build(3)
                                            .withTokenCount(1)
-                                           .withInstanceInitializer(SAIUtil.pinMessagingVersion(MessagingService.VERSION_50, 3))
                                            .withConfig(config -> config.with(GOSSIP).with(NETWORK))
                                            .start(), 2))
         {
             createSchema(cluster);
+            InetSocketAddress node3 = cluster.get(3).broadcastAddress();
+            cluster.get(1).runOnInstance(() -> MessagingService.instance().versions.reset(InetAddressAndPort.getByAddress(node3)));
             Set<String> requests = recordRangeRequests(cluster);
 
             assertQuery(cluster);
@@ -112,26 +95,6 @@ public class EndpointGroupingMessagingVersionTest extends TestBaseImpl
             cluster.coordinator(1).executeWithPaging(withKeyspace(QUERY), ConsistencyLevel.ALL, 3)
                    .forEachRemaining(row -> keys.add((Integer) row[0]));
             Assertions.assertThat(keys).containsExactlyInAnyOrderElementsOf(expectedKeys());
-
-            Assertions.assertThat(requests).contains("RANGE_REQ to 2", "RANGE_REQ to 3")
-                      .noneMatch(request -> request.startsWith("MULTI_RANGE_REQ"));
-        }
-    }
-
-    @Test
-    public void testCoordinatorBelowDS10() throws Throwable
-    {
-        try (WithProperties properties = new WithProperties().set(MAX_CONCURRENT_RANGE_REQUESTS, 1);
-             Cluster cluster = init(Cluster.build(3)
-                                           .withTokenCount(1)
-                                           .withInstanceInitializer(SAIUtil.pinMessagingVersion(MessagingService.VERSION_50, 1))
-                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK))
-                                           .start(), 2))
-        {
-            createSchema(cluster);
-            Set<String> requests = recordRangeRequests(cluster);
-
-            assertQuery(cluster);
 
             Assertions.assertThat(requests).contains("RANGE_REQ to 2", "RANGE_REQ to 3")
                       .noneMatch(request -> request.startsWith("MULTI_RANGE_REQ"));
@@ -156,7 +119,7 @@ public class EndpointGroupingMessagingVersionTest extends TestBaseImpl
     /**
      * Records the range read requests of node 1, as "verb to node".
      */
-    private static Set<String> recordRangeRequests(Cluster cluster)
+    public static Set<String> recordRangeRequests(ICluster<?> cluster)
     {
         Set<String> requests = ConcurrentHashMap.newKeySet();
         cluster.filters()
