@@ -121,11 +121,8 @@ class MonitorMethodTransformer extends MethodNode
             }
         }
 
-        int invokeCode;
-        if (isInstanceMethod && (access & Opcodes.ACC_PRIVATE) != 0) invokeCode = Opcodes.INVOKESPECIAL;
-        else if (isInstanceMethod) invokeCode = Opcodes.INVOKEVIRTUAL;
-        else invokeCode = Opcodes.INVOKESTATIC;
-        return invokeCode;
+        // non-virtual, so a synchronized override calling its synchronized super method doesn't recurse
+        return isInstanceMethod ? Opcodes.INVOKESPECIAL : Opcodes.INVOKESTATIC;
     }
 
     void pushRef()
