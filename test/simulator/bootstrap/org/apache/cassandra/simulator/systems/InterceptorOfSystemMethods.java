@@ -172,6 +172,15 @@ public interface InterceptorOfSystemMethods
             methods.nemesis(chance);
         }
 
+        /**
+         * Replaces {@link Thread#yield()}, so that a thread yielding until another makes progress lets that one run.
+         */
+        public static void yieldThread()
+        {
+            Thread.yield();
+            methods.nemesis(1.0f);
+        }
+
         public static int advanceProbe(int probe)
         {
             return probe + 1;
