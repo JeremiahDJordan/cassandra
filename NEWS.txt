@@ -314,6 +314,9 @@ Upgrading
       that grouped the same rows into different sstables no longer mismatch and run a blocking read repair. During the
       upgrade, upgraded and older replicas compute different digests for such rows and may see extra read repairs until
       every replica is upgraded.
+    - With disk_access_mode: standard and an uncompressed commit log, a segment is fsynced only when a sync flushes,
+      as compressed and encrypted ones are, not each time a sync marker is written (about every 100 ms in periodic
+      mode), as earlier DataStax 4.0 builds did.
 
 4.0.20
 ======
