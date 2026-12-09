@@ -99,7 +99,16 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
             while (true)
             {
                 if (pool.shuttingDown)
+                {
+                    // once WORKING nobody can hand us work; work handed to us before holds a work and a task permit
+                    Work work = getAndSet(Work.WORKING);
+                    if (work.assigned != null)
+                    {
+                        work.assigned.returnClaim();
+                        work.assigned.maybeSignalTermination();
+                    }
                     return;
+                }
 
                 if (isSpinning() && !selfAssign())
                 {
@@ -129,8 +138,7 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
                 // if we do have tasks assigned, nobody will change our state so we can simply set it to WORKING
                 // (which is also a state that will never be interrupted externally)
                 set(Work.WORKING);
-                boolean shutdown;
-                SEPExecutor.TakeTaskPermitResult status = null; // make sure set if shutdown check short circuits
+                SEPExecutor.TakeTaskPermitResult status = null; // make sure set if the abort check short circuits
                 while (true)
                 {
                     // before we process any task, we maybe schedule a new worker _to our executor only_; this
@@ -143,7 +151,8 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
                     assigned.onCompletion();
                     task = null;
 
-                    if (shutdown = assigned.shuttingDown)
+                    // after shutdown() we keep taking queued tasks until none is left, but not after shutdownNow()
+                    if (assigned.aborted)
                         break;
 
                     if (TOOK_PERMIT != (status = assigned.takeTaskPermit(true)))
@@ -159,13 +168,13 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
                 if (status != RETURNED_WORK_PERMIT)
                     assigned.returnWorkPermit();
 
-                if (shutdown)
-                {
-                    if (assigned.getActiveTaskCount() == 0)
-                        assigned.shutdown.signalAll();
-                    return;
-                }
+                boolean shutdown = assigned.shuttingDown;
+                SEPExecutor executor = assigned;
                 assigned = null;
+                // shutdown() may have run while we still held our work permit
+                executor.maybeSignalTermination();
+                if (shutdown)
+                    return;
 
 
                 // try to immediately reassign ourselves some work; if we fail, start spinning
@@ -187,7 +196,10 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
                     break;
             }
             if (assigned != null)
+            {
                 assigned.returnWorkPermit();
+                assigned.maybeSignalTermination();
+            }
             if (task != null)
             {
                 logger.error("Failed to execute task, unexpected exception killed worker", t);
