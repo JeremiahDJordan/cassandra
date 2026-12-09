@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.db.commitlog;
 
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -42,10 +43,12 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.security.EncryptionContextGenerator;
 import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.KillerForTests;
+import org.assertj.core.api.Assertions;
 
 import static org.apache.cassandra.db.ColumnFamilyStore.FlushReason.UNIT_TESTS;
 import static org.apache.cassandra.utils.ByteBufferUtil.EMPTY_BYTE_BUFFER;
@@ -304,5 +307,27 @@ public class CommitLogReaderTest extends CQLTester
                 .getColumnFamilyStore(currentTable())
                 .forceBlockingFlush(UNIT_TESTS);
         return result;
+    }
+
+    @Test
+    public void testSegmentWithOnlyItsHeaderIsSkipped() throws IOException
+    {
+        ByteBuffer header = ByteBuffer.allocate(DatabaseDescriptor.getCommitLogSegmentSize());
+        CommitLogDescriptor descriptor = new CommitLogDescriptor(111L, null, EncryptionContextGenerator.createDisabledContext());
+        CommitLogDescriptor.writeHeader(header, descriptor);
+        File file = new File(DatabaseDescriptor.getCommitLogLocation(), descriptor.fileName());
+        try (FileOutputStream fos = new FileOutputStream(file.toJavaIOFile()))
+        {
+            fos.write(header.array(), 0, header.position());
+        }
+
+        try
+        {
+            Assertions.assertThat(CommitLogReader.filterCommitLogFiles(new File[]{ file })).isEmpty();
+        }
+        finally
+        {
+            file.delete();
+        }
     }
 }
