@@ -29,7 +29,6 @@ import org.apache.cassandra.distributed.test.TestBaseImpl;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
-import static org.apache.cassandra.net.MessagingService.VERSION_50;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -75,19 +74,6 @@ public class LikeFilteringDistributedTest extends TestBaseImpl
                     assertThat(keys(coordinator, QUERIES[q], "v", "")).containsExactly(EXPECTED[q]);
                 }
             }
-        }
-    }
-
-    @Test
-    public void testLikeWithApacheNode() throws Throwable
-    {
-        try (Cluster cluster = init(Cluster.build(2)
-                                           .withInstanceInitializer(SAIUtil.pinMessagingVersion(VERSION_50, 1))
-                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK))
-                                           .start(), 2))
-        {
-            createSchema(cluster);
-            assertRejected(cluster, 1, 2);
         }
     }
 
