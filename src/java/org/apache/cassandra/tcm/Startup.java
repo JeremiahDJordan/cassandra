@@ -515,13 +515,18 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         initMessaging.run();
         try
         {
-            CommitLog.instance.recoverSegmentsOnDisk();
+            // the shadow round can fall back to the stored peers the replay restores, and the replayed tables are
+            // flushed once the cluster metadata has the tokens that set the disk boundaries
+            CommitLog.instance.recoverSegmentsOnDisk(() -> initializeFromEndpointStates(emptyFromSystemTables));
         }
         catch (IOException e)
         {
             throw new RuntimeException(e);
         }
+    }
 
+    private static void initializeFromEndpointStates(ClusterMetadata emptyFromSystemTables)
+    {
         logger.debug("Starting to initialize ClusterMetadata from gossip");
         Map<InetAddressAndPort, EndpointState> epStates = NewGossiper.instance.doShadowRound();
         InetAddressAndPort switchIp = null;
@@ -551,6 +556,9 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         ClusterMetadata initial = fromEndpointStates(emptyFromSystemTables.schema, epStates);
         logger.info("Created initial ClusterMetadata {}", initial.conciseToString());
         ClusterMetadataService.instance().setFromGossip(initial);
+        // disk boundaries computed since the tables were opened, by a flush during the replay for example, don't have the
+        // tokens, and setting the metadata from gossip doesn't notify the listeners that invalidate them
+        StorageService.instance.invalidateLocalRanges();
         Gossiper.instance.clearUnsafe();
 
         // find any endpoints that were ignored on upgrade and make sure they don't get re-added in gossip

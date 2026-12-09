@@ -242,12 +242,21 @@ public class CommitLogReplayer implements CommitLogReadHandler
      */
     public int blockForWrites()
     {
+        return blockForWrites(() -> {});
+    }
+
+    /**
+     * As {@link #blockForWrites()}, running {@code beforeFlush} once the writes are done.
+     */
+    public int blockForWrites(Runnable beforeFlush)
+    {
         for (Map.Entry<TableId, AtomicInteger> entry : commitLogReader.getInvalidMutations())
             logger.warn("Skipped {} mutations from unknown (probably removed) CF with id {}", entry.getValue(), entry.getKey());
 
         // wait for all the writes to finish on the mutation stage
         FBUtilities.waitOnFutures(futures);
         logger.trace("Finished waiting on mutations from recovery");
+        beforeFlush.run();
 
         // flush replayed keyspaces
         futures.clear();
