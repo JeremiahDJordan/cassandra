@@ -91,7 +91,10 @@ public class CommitLogReader
     {
         try(RandomAccessReader reader = RandomAccessReader.open(file))
         {
-            CommitLogDescriptor.readHeader(reader, DatabaseDescriptor.getEncryptionContext());
+            CommitLogDescriptor descriptor = CommitLogDescriptor.readHeader(reader, DatabaseDescriptor.getEncryptionContext());
+            // a compressed, encrypted or standard segment that was created but never written holds only its header
+            if (descriptor != null && reader.isEOF())
+                return true;
             int end = reader.readInt();
             long filecrc = reader.readInt() & 0xffffffffL;
             return end == 0 && filecrc == 0;
