@@ -20,6 +20,7 @@ package org.apache.cassandra.db.commitlog;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -29,6 +30,7 @@ import java.util.concurrent.locks.LockSupport;
 import java.util.zip.CRC32;
 
 import com.google.common.annotations.VisibleForTesting;
+import net.openhft.chronicle.core.util.ThrowingFunction;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileWriter;
 import org.cliffc.high_scale_lib.NonBlockingHashMap;
@@ -121,11 +123,11 @@ public abstract class CommitLogSegment
     {
         Configuration config = commitLog.configuration;
         CommitLogSegment segment = config.useEncryption()
-                                   ? new EncryptedSegment(commitLog, manager)
+                                   ? new EncryptedSegment(commitLog, manager, CommitLogSegment::openChannel)
                                    : config.useCompression()
-                                     ? new CompressedSegment(commitLog, manager)
+                                     ? new CompressedSegment(commitLog, manager, CommitLogSegment::openChannel)
                                      : DatabaseDescriptor.getDiskAccessMode() == Config.DiskAccessMode.standard
-                                       ? new UncompressedSegment(commitLog, manager)
+                                       ? new UncompressedSegment(commitLog, manager, CommitLogSegment::openChannel)
                                        : new MemoryMappedSegment(commitLog, manager);
         segment.writeLogHeader();
         return segment;
@@ -149,6 +151,11 @@ public abstract class CommitLogSegment
      */
     CommitLogSegment(CommitLog commitLog, AbstractCommitLogSegmentManager manager)
     {
+        this(commitLog, manager, CommitLogSegment::openChannel);
+    }
+
+    CommitLogSegment(CommitLog commitLog, AbstractCommitLogSegmentManager manager, ThrowingFunction<Path, FileChannel, IOException> channelFactory)
+    {
         this.manager = manager;
 
         id = manager.getNextId();
@@ -159,12 +166,7 @@ public abstract class CommitLogSegment
 
         try
         {
-            // We need both READ and WRITE for Memory mapped segments (there is no write only shared mapping) but
-            // some storage type doesn't support mmapped segments
-            if (DatabaseDescriptor.getDiskAccessMode() == Config.DiskAccessMode.standard)
-                channel = FileChannel.open(logFile.toPath(), StandardOpenOption.WRITE, StandardOpenOption.CREATE);
-            else
-                channel = FileChannel.open(logFile.toPath(), StandardOpenOption.WRITE, StandardOpenOption.READ, StandardOpenOption.CREATE);
+            channel = channelFactory.apply(logFile.toPath());
             fd = INativeLibrary.instance.getfd(channel);
         }
         catch (IOException e)
@@ -174,6 +176,16 @@ public abstract class CommitLogSegment
 
         SyncUtil.trySyncDir(logFile.parent());
         buffer = createBuffer(commitLog);
+    }
+
+    static FileChannel openChannel(Path path) throws IOException
+    {
+        // We need both READ and WRITE for Memory mapped segments (there is no write only shared mapping) but
+        // some storage type doesn't support mmapped segments
+        if (DatabaseDescriptor.getDiskAccessMode() == Config.DiskAccessMode.standard)
+            return FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.CREATE);
+        else
+            return FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.READ, StandardOpenOption.CREATE);
     }
 
     /**
