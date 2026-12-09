@@ -968,11 +968,12 @@ public abstract class Task extends IntrusiveHeapNode implements Cancellable, Deb
         info |= queue.ordinal() << EXECUTOR_QUEUE_SHIFT;
     }
 
-    // supersedes priority, in whichever order they're called
+    // supersedes priority, in whichever order they're called; a pre-set-up consequence is given its fifo order before it
+    // joins its cache queues, so this leaves the validation bit to setCacheQueuedExclusive
     final void setCacheQueuedFifoExclusive()
     {
         Invariants.require(isAtomic() || isIncremental());
-        info |= SEQUENCED_ATOMIC_AND_QUEUED | VALIDATE_CACHE_QUEUED_BIT;
+        info |= SEQUENCED_ATOMIC_AND_QUEUED;
     }
 
     final void setCacheQueuedExclusive()
@@ -1068,7 +1069,9 @@ public abstract class Task extends IntrusiveHeapNode implements Cancellable, Deb
     {
         Invariants.require(!(this instanceof ExclusiveExecutorTask));
         Task prev = next;
-        Invariants.require(prev == null || prev.is(UNREGISTERED));
+        // a consequence can be cancelled before its parent submits it
+        State prevState = prev == null ? null : prev.state();
+        Invariants.require(prevState == null || prevState == UNREGISTERED || prevState == CANCELLED_UNREGISTERED);
         task.inherit(this);
         task.next = prev;
         next = task;
@@ -1109,7 +1112,8 @@ public abstract class Task extends IntrusiveHeapNode implements Cancellable, Deb
     {
         while (cur != null)
         {
-            if (Invariants.expect(cur.is(UNREGISTERED)) && ((isSafeParent && cur instanceof SafeTask<?>) || cur.isContinuation()))
+            State state = cur.state();
+            if (state != CANCELLED_UNREGISTERED && Invariants.expect(state == UNREGISTERED) && ((isSafeParent && cur instanceof SafeTask<?>) || cur.isContinuation()))
             {
                 cur.setStateExclusive(CANCELLED_UNREGISTERED);
                 cur.reportFailureExclusiveNoExcept(new CancellationException("Parent task failed"), true);
