@@ -194,6 +194,15 @@ public class CommitLogReader
                 // desc outside this block and set it to null in the exception case.
                 desc = CommitLogDescriptor.readHeader(reader, DatabaseDescriptor.getEncryptionContext());
             }
+            catch (ConfigurationException e)
+            {
+                // the descriptor passed its CRC check, but the node can't load its key provider to read the segment
+                handler.handleUnrecoverableError(new CommitLogReadException(
+                    String.format("Could not read commit log descriptor in file %s: %s", file, e),
+                    CommitLogReadErrorReason.UNRECOVERABLE_DESCRIPTOR_ERROR,
+                    false));
+                return;
+            }
             catch (Exception e)
             {
                 desc = null;
@@ -230,10 +239,11 @@ public class CommitLogReader
             }
             catch(Exception e)
             {
+                // the descriptor passed its CRC check and the segment's data is read only later, so this is a configuration error
                 handler.handleUnrecoverableError(new CommitLogReadException(
                     String.format("Unable to create segment reader for commit log file: %s", e),
                     CommitLogReadErrorReason.UNRECOVERABLE_UNKNOWN_ERROR,
-                    tolerateTruncation));
+                    false));
                 return;
             }
 
