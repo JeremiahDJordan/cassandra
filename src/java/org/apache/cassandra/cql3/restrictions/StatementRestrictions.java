@@ -335,6 +335,9 @@ public final class StatementRestrictions
                 // We do not allow ANN queries using partition key restrictions that need filtering
                 if (partitionKeyRestrictions.needFiltering())
                     throw invalidRequest(ANN_REQUIRES_INDEXED_FILTERING_MESSAGE);
+                // The ANN column can't also be filtered by a clustering restriction
+                if (clusteringColumnsRestrictions.needFiltering(annColumn))
+                    throw invalidRequest("%s cannot be restricted by more than one relation in an ANN ordering", annColumn.name);
                 // We do not allow ANN query filtering using non-indexed columns
                 List<ColumnMetadata> nonAnnColumns = Streams.stream(nonPrimaryKeyRestrictions)
                                                             .filter(r -> !r.isANN())

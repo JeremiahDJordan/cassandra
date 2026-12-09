@@ -509,11 +509,8 @@ public class StorageAttachedIndex implements Index
     @Override
     public boolean supportsExpression(RowFilter.Expression expression)
     {
-        if (expression.isMapElementExpression() &&
-            indexTermType.isFrozenCollection() &&
-            indexTermType.indexTargetType() == IndexTarget.Type.FULL)
-
-            return false;
+        if (expression.isMapElementExpression())
+            return dependsOn(expression.column()) && supportsMapElementExpression() && expression.operator() == Operator.EQ;
 
         return supportsExpression(expression.column(), expression.operator());
     }
