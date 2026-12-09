@@ -18,7 +18,10 @@ package org.apache.cassandra.db.filter;
 
 import java.util.Collections;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 
 import ch.qos.logback.classic.Level;
@@ -30,16 +33,20 @@ import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.EndpointMessagingVersions;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -50,20 +57,75 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 
 /**
- * Tests which ring members make {@link RowFilter#validateForPeers} reject a DataStax-only query (an OR), depending on
- * what is known of them.
+ * Tests which nodes that a query can contact make {@link RowFilter#validateForPeers} reject a DataStax-only query (an
+ * OR), and make the coordinator let replicas relax its filters (see {@link RowFilter#withReplicaFilteringStrictness}),
+ * depending on what is known of them.
  */
 public class RowFilterPeerGateTest extends CQLTester
 {
     private static final String TABLE = "CREATE TABLE %s (k int PRIMARY KEY, a int, b int)";
     private static final String OR = "SELECT k FROM %s WHERE a = 1 OR b = 2 ALLOW FILTERING";
 
+    private String replicatedTable;
+    private boolean previousNonStrict;
+
+    @Before
+    public void setup() throws Throwable
+    {
+        previousNonStrict = DatabaseDescriptor.getSAINonStrictReplicaFilteringEnabled();
+        DatabaseDescriptor.setSAINonStrictReplicaFilteringEnabled(false);
+        String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication = " +
+                                         "{'class': 'SimpleStrategy', 'replication_factor': '2'}");
+        replicatedTable = keyspace + '.' + createTable(keyspace, TABLE);
+        createTable(TABLE);
+        execute("INSERT INTO %s (k, a, b) VALUES (1, 1, 2)");
+    }
+
+    @After
+    public void restoreNonStrictFiltering()
+    {
+        DatabaseDescriptor.setSAINonStrictReplicaFilteringEnabled(previousNonStrict);
+    }
+
+    /**
+     * A node below DS 10 that refuses a filter counts for a second, after which the nodes a query can contact decide
+     * again.
+     */
+    @Test
+    public void testRefusalMarkExpires() throws Throwable
+    {
+        RowFilter strict = rowFilter();
+        assertThat(strict.isStrict()).isTrue();
+        assertThatThrownBy(() -> RowFilter.serializer.serialize(strict, new DataOutputBuffer(), MessagingService.VERSION_50))
+            .isInstanceOf(IncompatibleMessagingVersionException.class);
+        assertStrictness(false);
+
+        TimeUnit.MILLISECONDS.sleep(1100);
+        assertStrictness(true);
+    }
+
+    /**
+     * A node below DS 10 that refuses a filter doesn't count for a NODE_LOCAL query, which only reads this node.
+     */
+    @Test
+    public void testRefusalMarkAtNodeLocal()
+    {
+        RowFilter strict = rowFilter();
+        assertThatThrownBy(() -> RowFilter.serializer.serialize(strict, new DataOutputBuffer(), MessagingService.VERSION_50))
+            .isInstanceOf(IncompatibleMessagingVersionException.class);
+
+        String or = "SELECT k FROM " + replicatedTable + " WHERE a = 1 OR b = 2 ALLOW FILTERING";
+        SelectStatement select = (SelectStatement) QueryProcessor.parseStatement(or, ClientState.forInternalCalls());
+        select.getQuery(QueryOptions.forInternalCalls(ConsistencyLevel.NODE_LOCAL, Collections.emptyList()), FBUtilities.nowInSeconds());
+        assertThatThrownBy(() -> select.getQuery(QueryOptions.forInternalCalls(ConsistencyLevel.LOCAL_ONE, Collections.emptyList()),
+                                                 FBUtilities.nowInSeconds()))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("The OR operator is not supported");
+    }
+
     @Test
     public void testPeers() throws Throwable
     {
-        createTable(TABLE);
-        execute("INSERT INTO %s (k, a, b) VALUES (1, 1, 2)");
-
         // with gossip enabled, the failure detector logs an error when asked about an endpoint gossip doesn't know
         ListAppender<ILoggingEvent> failureDetectorLog = new ListAppender<>();
         failureDetectorLog.start();
@@ -145,8 +207,6 @@ public class RowFilterPeerGateTest extends CQLTester
     @Test
     public void testUnsatisfiableFilterBelowDS10() throws Throwable
     {
-        createTable(TABLE);
-        execute("INSERT INTO %s (k, a, b) VALUES (1, 1, 2)");
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
         addToRing(peer);
         MessagingService.instance().versions.set(peer, MessagingService.VERSION_50);
@@ -193,8 +253,6 @@ public class RowFilterPeerGateTest extends CQLTester
     @Test
     public void testDseNode() throws Throwable
     {
-        createTable(TABLE);
-        execute("INSERT INTO %s (k, a, b) VALUES (1, 1, 2)");
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
         StorageCompatibilityMode previous = DatabaseDescriptor.getStorageCompatibilityMode();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
@@ -219,8 +277,6 @@ public class RowFilterPeerGateTest extends CQLTester
     @Test
     public void testNoRejectionWithoutPeerVersionCheck() throws Throwable
     {
-        createTable(TABLE);
-        execute("INSERT INTO %s (k, a, b) VALUES (1, 1, 2)");
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
         Config.NewFeaturePeerVersionCheck previous = DatabaseDescriptor.getNewFeaturePeerVersionCheck();
         addToRing(peer);
@@ -256,11 +312,29 @@ public class RowFilterPeerGateTest extends CQLTester
     private void assertAccepted()
     {
         assertEquals(1, execute(OR).size());
+        assertStrictness(true);
     }
 
     private void assertRejected()
     {
         assertThatThrownBy(() -> execute(OR)).isInstanceOf(InvalidRequestException.class)
                                              .hasMessageContaining("The OR operator is not supported");
+        assertStrictness(false);
+    }
+
+    /** Asserts whether the coordinator makes a QUORUM filter of several mutable columns strict. */
+    private void assertStrictness(boolean strict)
+    {
+        RowFilter filter = rowFilter();
+        assertThat(filter.needsReconciliation()).isTrue();
+        assertThat(filter.isStrict()).isEqualTo(strict);
+    }
+
+    private RowFilter rowFilter()
+    {
+        String query = "SELECT * FROM " + replicatedTable + " WHERE a = 1 AND b = 2 ALLOW FILTERING";
+        SelectStatement select = (SelectStatement) QueryProcessor.parseStatement(query, ClientState.forInternalCalls());
+        return select.getRowFilter(QueryOptions.forInternalCalls(ConsistencyLevel.QUORUM, Collections.emptyList()),
+                                   ClientState.forInternalCalls());
     }
 }
