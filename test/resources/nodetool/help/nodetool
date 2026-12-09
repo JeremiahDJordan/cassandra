@@ -58,6 +58,7 @@ The most commonly used nodetool commands are:
     getbatchlogreplaythrottle           Print batchlog replay throttle in KB/s. This is reduced proportionally to the number of nodes in the cluster.
     getcidrgroupsofip                   Print CIDR groups associated with given IP
     getcolumnindexsize                  Print the granularity of the collation index of rows within a partition in KiB
+    getcompactionthreadpriority         Print the priority of the compaction threads: low, normal, or normal with how many running threads are still at low priority
     getcompactionthreshold              Print min and max compaction thresholds for a given table
     getcompactionthroughput             Print the MiB/s throughput cap for compaction in the system as a rounded number
     getconcurrency                      Get maximum concurrency for processing stages
@@ -127,6 +128,7 @@ The most commonly used nodetool commands are:
     setcachecapacity                    Set global key, row, and counter cache capacities (in MB units)
     setcachekeystosave                  Set number of keys saved by each cache for faster post-restart warmup. 0 to disable
     setcolumnindexsize                  Set the granularity of the collation index of rows within a partition in KiB
+    setcompactionthreadpriority         Set the priority of the compaction threads to low, below the threads serving requests, or normal
     setcompactionthreshold              Set min and max compaction thresholds for a given table
     setcompactionthroughput             Set the MiB/s throughput cap for compaction in the system, or 0 to disable throttling
     setconcurrency                      Set maximum concurrency for processing stage
