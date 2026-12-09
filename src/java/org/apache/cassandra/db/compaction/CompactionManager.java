@@ -2424,6 +2424,19 @@ public class CompactionManager implements CompactionManagerMBean
                                           boolean interruptValidation,
                                           TableOperation.StopTrigger trigger)
     {
+        return interruptCompactionFor(columnFamilies, sstablePredicate, interruptValidation, true, trigger);
+    }
+
+    /**
+     * As {@link #interruptCompactionFor(Iterable, Predicate, boolean, TableOperation.StopTrigger)}, but leaves the
+     * builds of materialized views unless interruptViewBuilds is true.
+     */
+    public boolean interruptCompactionFor(Iterable<TableMetadata> columnFamilies,
+                                          Predicate<SSTableReader> sstablePredicate,
+                                          boolean interruptValidation,
+                                          boolean interruptViewBuilds,
+                                          TableOperation.StopTrigger trigger)
+    {
         assert columnFamilies != null;
 
         // interrupt in-progress compactions
@@ -2432,6 +2445,9 @@ public class CompactionManager implements CompactionManagerMBean
         {
             TableOperation.Progress info = operationSource.getProgress();
             if ((info.operationType() == OperationType.VALIDATION) && !interruptValidation)
+                continue;
+
+            if ((info.operationType() == OperationType.VIEW_BUILD) && !interruptViewBuilds)
                 continue;
 
             if (info.metadata() == null || Iterables.contains(columnFamilies, info.metadata()))
@@ -2479,11 +2495,20 @@ public class CompactionManager implements CompactionManagerMBean
                                           boolean interruptValidation,
                                           TableOperation.StopTrigger trigger)
     {
+        interruptCompactionForCFs(cfss, sstablePredicate, interruptValidation, true, trigger);
+    }
+
+    public void interruptCompactionForCFs(Iterable<ColumnFamilyStore> cfss,
+                                          Predicate<SSTableReader> sstablePredicate,
+                                          boolean interruptValidation,
+                                          boolean interruptViewBuilds,
+                                          TableOperation.StopTrigger trigger)
+    {
         List<TableMetadata> metadata = new ArrayList<>();
         for (ColumnFamilyStore cfs : cfss)
             metadata.add(cfs.metadata());
 
-        interruptCompactionFor(metadata, sstablePredicate, interruptValidation, trigger);
+        interruptCompactionFor(metadata, sstablePredicate, interruptValidation, interruptViewBuilds, trigger);
     }
 
     public void waitForCessation(Iterable<ColumnFamilyStore> cfss, Predicate<SSTableReader> sstablePredicate)
