@@ -147,6 +147,14 @@ class PartitionIterator extends PartitionIndex.IndexPosIterator implements KeyRe
         Throwables.maybeFail(accum);
     }
 
+    /**
+     * The number of keys in the partition index, whatever range this iterates over.
+     */
+    long keyCount()
+    {
+        return partitionIndex.size();
+    }
+
     public DecoratedKey decoratedKey()
     {
         return currentKey;
