@@ -83,6 +83,13 @@ public class MonitorMethodTransformerTest extends SimulationTestBase
                  () -> checkInterleavings());
     }
 
+    @Test
+    public void testSynchronizedMethodCallingSynchronizedSuperMethod()
+    {
+        simulate(() -> Assert.assertEquals(2, new ClassWithSynchronizedMethods.Derived().depth()),
+                 () -> {});
+    }
+
     public static void checkInterleavings()
     {
         List<Integer> seenThreads = new ArrayList<>();

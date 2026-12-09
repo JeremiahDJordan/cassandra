@@ -966,6 +966,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             error = parallelRun(error, executor, () -> waitForDeletions(1L, MINUTES));
             error = parallelRun(error, executor, () -> SSTableReader.shutdownBlocking(1L, MINUTES));
 
+            // before the commit log, which its writes go through
+            error = parallelRun(error, executor, () -> Nodes.getInstance().shutdownNowAndWait(1L, MINUTES));
+
             // CommitLog must shut down after Stage, or threads from the latter may attempt to use the former.
             // (ex. A Mutation stage thread may attempt to add a mutation to the CommitLog.)
             error = parallelRun(error, executor, CommitLog.instance::shutdownBlocking);
@@ -1209,6 +1212,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     private static void waitForDeletions(long timeout, TimeUnit unit) throws InterruptedException, ExecutionException, TimeoutException
     {
         if (ScheduledExecutors.nonPeriodicTasks.isShutdown())
+            return;
+        // the simulator's executors run tasks only when the simulation schedules them, so a timed wait can expire there
+        if (ScheduledExecutors.nonPeriodicTasks.getClass().getName().startsWith("org.apache.cassandra.simulator."))
             return;
         Future<?> barrier = ScheduledExecutors.nonPeriodicTasks.schedule(Runnables.doNothing(), 0, TimeUnit.MILLISECONDS);
         try
