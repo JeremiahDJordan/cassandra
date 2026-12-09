@@ -40,6 +40,7 @@ import accord.local.LoadKeys;
 import accord.local.Node.Id;
 import accord.local.SafeCommandStore;
 import accord.local.cfk.CommandsForKey;
+import accord.primitives.Ranges;
 import accord.primitives.RoutingKeys;
 import accord.primitives.TxnId;
 import accord.primitives.Unseekables;
@@ -50,8 +51,11 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.accord.AccordCommandStore;
 import org.apache.cassandra.service.accord.AccordFailedKeyTestHarness;
+import org.apache.cassandra.service.accord.ControllableRangeIndex;
+import org.apache.cassandra.service.accord.TokenRange;
 import org.apache.cassandra.service.accord.api.TokenKey;
 import org.apache.cassandra.utils.concurrent.Condition;
+import org.apache.cassandra.utils.concurrent.CountDownLatch;
 
 import static accord.local.ExecutionContext.ExecutionSequence.ATOMIC;
 import static org.apache.cassandra.service.accord.execution.AccordExecutionTestUtils.anyInconsistentIntersecting;
@@ -560,9 +564,10 @@ public class AccordFailedKeyTest
                 });
                 if (rounds.get() != keys.length || inconsistent.size() != 1)
                     return false;
-                for (RoutingKey k : applied)
+                // a round's key is offered before its body runs, and released once its round has finished
+                for (RoutingKey k : offered)
                 {
-                    if (!Integer.valueOf(0).equals(references.get(k)))
+                    if (!k.equals(failedIn.get()) && !Integer.valueOf(0).equals(references.get(k)))
                         return false;
                 }
                 return true;
@@ -705,33 +710,197 @@ public class AccordFailedKeyTest
 
     /**
      * A task already queued on a key when an INCR round fails for it is not served - it would read a state the update
-     * never reached - and keeps its claim, which is the order a retry has to preserve and, for an ATOMIC task, the
-     * isolation it was promised. Its caller is told now ({@code InconsistentEntryException}) and it leaves its tranche,
-     * so durability reports and quiescence are not stalled behind it.
+     * never reached - while the failed fan-out keeps its claim, which is the order a retry has to preserve and, for an
+     * ATOMIC task, the isolation it was promised. Its caller is told now ({@code InconsistentEntryException}), and it
+     * releases the entry and leaves its tranche, so durability reports and quiescence are not stalled behind it.
      *
      * <p>The retained claim is what makes not-serving work: a round locks its batch with RELEASE_QUEUE, so a failed
      * round holds the lock and no position, and the task behind it was told NEWLY_RUNNABLE when that lock was taken -
      * it was therefore scheduled and died on {@code Invariants.require(!isLocked())} in {@code lockExclusive}.
      *
-     * <p>Four assertions: the blocked task's body never runs, it is told the outstanding update rather than an internal
-     * error, it still holds its claim, and the store still runs work on an unrelated key. Its tranche release is
-     * {@link #blockedTaskDoesNotStallTheTrancheBarrier}.
+     * <p>The assertions: the blocked task's body never runs, it is told the outstanding update rather than an internal
+     * error, it releases the entry while the failed fan-out still holds its claim, and the store still runs work on an
+     * unrelated key. Its tranche release is {@link #blockedTaskDoesNotStallTheTrancheBarrier}.
      */
     @Test
     public void oneTaskQueuedBehindFailedRoundBlocks() throws InterruptedException
     {
         // one waiter: the entry's claims are the lock holder plus a single task, an AccordCacheEntryMiniQueue
-        taskQueuedBehindFailedRoundBlocks(10, 1);
+        taskQueuedBehindFailedRoundBlocks(10, 1, false, LoadKeys.SYNC);
+    }
+
+    /**
+     * A task set up on the key before the round failed for it, but still loading its own txnId then, is not yet queued
+     * on the key when it is marked, and must still be told.
+     */
+    @Test
+    public void taskLoadingWhenRoundFailsBlocks() throws InterruptedException
+    {
+        taskQueuedBehindFailedRoundBlocks(12, 1, true, LoadKeys.SYNC);
+    }
+
+    /**
+     * An incremental task that has not started holds no claim for a retry, so it releases the key when told.
+     */
+    @Test
+    public void incrementalTaskQueuedBehindFailedRoundBlocks() throws InterruptedException
+    {
+        taskQueuedBehindFailedRoundBlocks(13, 1, false, LoadKeys.INCR);
+    }
+
+    @Test
+    public void incrementalTaskLoadingWhenRoundFailsBlocks() throws InterruptedException
+    {
+        taskQueuedBehindFailedRoundBlocks(14, 1, true, LoadKeys.INCR);
     }
 
     @Test
     public void twoTasksQueuedBehindFailedRoundBlock() throws InterruptedException
     {
         // two waiters force a full AccordCacheEntryQueue, so the retained claim must go back into the fifo region
-        taskQueuedBehindFailedRoundBlocks(11, 2);
+        taskQueuedBehindFailedRoundBlocks(11, 2, false, LoadKeys.SYNC);
     }
 
-    private void taskQueuedBehindFailedRoundBlocks(int tableIdSuffix, int waiters) throws InterruptedException
+    /**
+     * A range task whose scan finds a key that a round failed for is told the outstanding update.
+     */
+    @Test
+    public void rangeScanFindsMarkedKey() throws InterruptedException
+    {
+        rangeScanFindsMarkedKey(22, false);
+    }
+
+    @Test
+    public void rangeScanFindsKeyMarkedWhileScanning() throws InterruptedException
+    {
+        rangeScanFindsMarkedKey(23, true);
+    }
+
+    private void rangeScanFindsMarkedKey(int tableIdSuffix, boolean markWhileScanning) throws InterruptedException
+    {
+        TableId tableId = TableId.fromUUID(new java.util.UUID(0, tableIdSuffix));
+        IPartitioner partitioner = DatabaseDescriptor.getPartitioner();
+        RoutingKey[] keys = { key(tableId, partitioner, 0), key(tableId, partitioner, 1) };
+        TxnId rangeTxnId = TxnId.fromValues(1, 2, 0, new Id(1));
+
+        Condition scanStarted = Condition.newOneTimeCondition();
+        Condition releaseScan = Condition.newOneTimeCondition();
+        if (!markWhileScanning)
+            releaseScan.signal();
+        AccordFailedKeyTestHarness.RecordingAgent agent = new AccordFailedKeyTestHarness.RecordingAgent();
+        // the scan and the held round each occupy a loop thread
+        AccordExecutor executor = new AccordExecutorSignalLoop(0, RUN_WITHOUT_LOCK, 4, -1, -1, TimeUnit.MICROSECONDS, i -> "Loop" + i, agent);
+        executor.cacheUnsafe().types().forEach(AccordFailedKeyTestHarness::setInMemoryFunctions);
+        AccordCommandStore store;
+        try
+        {
+            AccordCommandStore.unsafeOverrideRangeIndexFactory = cs -> new ControllableRangeIndex(cs, primaryTxnId -> {
+                if (rangeTxnId.equals(primaryTxnId))
+                {
+                    scanStarted.signal();
+                    releaseScan.awaitUninterruptibly();
+                }
+                return ControllableRangeIndex.Outcome.NOTHING;
+            });
+            store = commandStore(tableId, partitioner, executor, agent);
+        }
+        finally
+        {
+            AccordCommandStore.unsafeOverrideRangeIndexFactory = null;
+        }
+        executor.executeDirectlyWithLock(() -> {
+            executor.setCapacity(8 << 20);
+            executor.setWorkingSetSize(4 << 20);
+        });
+
+        AtomicInteger rounds = new AtomicInteger();
+        AtomicReference<RoutingKey> failingIn = new AtomicReference<>();
+        Condition failRound = Condition.newOneTimeCondition();
+        if (!markWhileScanning)
+            failRound.signal();
+        Condition fanOutDone = Condition.newOneTimeCondition();
+        Condition rangeDone = Condition.newOneTimeCondition();
+        AtomicReference<Object> rangeReport = new AtomicReference<>();
+        Map<RoutingKey, Integer> references = new ConcurrentHashMap<>();
+        boolean rangeWasNotified;
+        RoutingKey marked;
+        try
+        {
+            store.execute(fanOut(TxnId.fromValues(1, 1, 0, new Id(1)), LoadKeys.INCR, true, true, keys),
+                          (Consumer<? super SafeCommandStore>) safeStore -> {
+                              Unseekables<?> batch = safeStore.context().keys();
+                              if (batch.isEmpty() || rounds.incrementAndGet() != 2)
+                                  return;
+                              RoutingKey k = (RoutingKey) batch.get(0);
+                              failingIn.set(k);
+                              failRound.awaitUninterruptibly();
+                              throw new InjectedBodyFailure(k);
+                          },
+                          (success, fail) -> fanOutDone.signal());
+            assertTrue("the second round never ran", await(() -> failingIn.get() != null));
+            marked = failingIn.get();
+            if (!markWhileScanning)
+                awaitMarked(executor, store, marked, fanOutDone);
+
+            // the scan finds the keys that are in the cache when it starts
+            ExecutionContext rangeContext = ExecutionContext.contextFor(rangeTxnId, null, Ranges.of(TokenRange.fullRange(tableId, partitioner)),
+                                                                        LoadKeys.SYNC, FindKeys.SUPERSEDING, "range");
+            store.execute(rangeContext, (Consumer<? super SafeCommandStore>) ignore -> rangeReport.set("ran"),
+                          (success, fail) -> { rangeReport.compareAndSet(null, fail == null ? "success" : fail); rangeDone.signal(); });
+            assertTrue("the range scan never started", scanStarted.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+
+            if (markWhileScanning)
+            {
+                failRound.signal();
+                awaitMarked(executor, store, marked, fanOutDone);
+                releaseScan.signal();
+            }
+            rangeWasNotified = rangeDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+            // the range task has released what it held, and only the failed fan-out still holds the marked key
+            await(() -> {
+                executor.executeDirectlyWithLock(() -> {
+                    for (RoutingKey k : keys)
+                    {
+                        AccordCacheEntry<?, ?, ?> entry = store.cachesUnsafe().commandsForKeys().getUnsafe(k);
+                        references.put(k, entry == null ? 0 : entry.references());
+                    }
+                });
+                return references.get(marked) == 1 && references.values().stream().mapToInt(Integer::intValue).sum() == 1;
+            });
+        }
+        finally
+        {
+            failRound.signal();
+            releaseScan.signal();
+            executor.shutdown();
+            executor.awaitTermination(10, TimeUnit.SECONDS);
+        }
+
+        assertTrue("the range task must be told, or it waits on a scan that has finished", rangeWasNotified);
+        assertTrue("the range task must be told the outstanding update, and not be served: it was told " + rangeReport.get(),
+                   rangeReport.get() instanceof InconsistentEntryException);
+        assertEquals("only the failed fan-out may still hold a key: " + references, Integer.valueOf(1), references.get(marked));
+        assertEquals("only the failed fan-out may still hold a key: " + references, 1, references.values().stream().mapToInt(Integer::intValue).sum());
+        assertTrue("nothing but the body failure may reach the agent: " + agent.exceptions,
+                   agent.exceptions.stream().allMatch(t -> isInjected(t, InjectedBodyFailure.class)));
+    }
+
+    private static void awaitMarked(AccordExecutor executor, AccordCommandStore store, RoutingKey key, Condition fanOutDone) throws InterruptedException
+    {
+        assertTrue("the fan-out never completed", fanOutDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        assertTrue("the failed round never marked " + key,
+                   await(() -> {
+                       AtomicReference<Boolean> unsafe = new AtomicReference<>();
+                       executor.executeDirectlyWithLock(() -> {
+                           AccordCacheEntry<?, ?, ?> entry = store.cachesUnsafe().commandsForKeys().getUnsafe(key);
+                           unsafe.set(entry != null && entry.isUnsafeToRead());
+                       });
+                       return unsafe.get();
+                   }));
+    }
+
+    private void taskQueuedBehindFailedRoundBlocks(int tableIdSuffix, int waiters, boolean loadingWhenRoundFails, LoadKeys waiterLoadKeys) throws InterruptedException
     {
         TableId tableId = TableId.fromUUID(new java.util.UUID(0, tableIdSuffix));
         IPartitioner partitioner = DatabaseDescriptor.getPartitioner();
@@ -741,6 +910,12 @@ public class AccordFailedKeyTest
         AccordFailedKeyTestHarness.RecordingAgent agent = new AccordFailedKeyTestHarness.RecordingAgent();
         AccordExecutor executor = new AccordExecutorSignalLoop(0, RUN_WITHOUT_LOCK, 2, -1, -1, TimeUnit.MICROSECONDS, i -> "Loop" + i, agent);
         executor.cacheUnsafe().types().forEach(AccordFailedKeyTestHarness::setInMemoryFunctions);
+        Condition releaseTxnLoad = Condition.newOneTimeCondition();
+        if (loadingWhenRoundFails)
+        {
+            TxnId behindTxnId = TxnId.fromValues(1, 2, 0, new Id(1));
+            executor.cacheUnsafe().types().forEach(type -> setLoadFunction(type, behindTxnId, releaseTxnLoad));
+        }
         AccordCommandStore store = commandStore(tableId, partitioner, executor, agent);
         executor.executeDirectlyWithLock(() -> {
             executor.setCapacity(8 << 20);
@@ -753,8 +928,10 @@ public class AccordFailedKeyTest
         Condition queuedBehind = Condition.newOneTimeCondition();
         AtomicReference<Throwable> fanOutFailure = new AtomicReference<>();
         Condition fanOutDone = Condition.newOneTimeCondition();
-        AtomicReference<Object> blockedReport = new AtomicReference<>();
-        Condition blockedDone = Condition.newOneTimeCondition();
+        List<Task> behind = new CopyOnWriteArrayList<>();
+        List<AtomicReference<Object>> blockedReports = new CopyOnWriteArrayList<>();
+        CountDownLatch blockedDone = CountDownLatch.newCountDownLatch(waiters);
+        AtomicInteger finalReferences = new AtomicInteger(-1);
         AtomicReference<Throwable> unrelatedFailure = new AtomicReference<>();
         Condition unrelatedDone = Condition.newOneTimeCondition();
         AtomicReference<Boolean> stillClaimed = new AtomicReference<>();
@@ -782,15 +959,20 @@ public class AccordFailedKeyTest
             RoutingKey blocked = failingIn.get();
             for (int i = 0 ; i < waiters ; ++i)
             {
-                store.execute(ExecutionContext.contextFor(TxnId.fromValues(1, 2 + i, 0, new Id(1)), null, RoutingKeys.of(blocked),
-                                                          LoadKeys.SYNC, FindKeys.CONFLICTS, "behind"),
-                              (Consumer<? super SafeCommandStore>) ignore -> blockedReport.set("ran"),
-                              (success, fail) -> { blockedReport.compareAndSet(null, fail == null ? "success" : fail); blockedDone.signal(); });
+                TxnId txnId = TxnId.fromValues(1, 2 + i, 0, new Id(1));
+                ExecutionContext context = waiterLoadKeys == LoadKeys.SYNC
+                                           ? ExecutionContext.contextFor(txnId, null, RoutingKeys.of(blocked), LoadKeys.SYNC, FindKeys.CONFLICTS, "behind")
+                                           : fanOut(txnId, waiterLoadKeys, false, true, blocked);
+                AtomicReference<Object> report = new AtomicReference<>();
+                blockedReports.add(report);
+                behind.add((Task) store.execute(context,
+                                                (Consumer<? super SafeCommandStore>) ignore -> report.set("ran"),
+                                                (success, fail) -> { report.compareAndSet(null, fail == null ? "success" : fail); blockedDone.decrement(); }));
                 // "ran" would overwrite the failure, so a body that runs is visible in the assertion below
             }
 
-            // each has taken its own reference on the entry once it is set up and queued behind the running round
-            assertTrue("the tasks behind the round never queued on " + blocked,
+            // each takes a reference on the entry when set up, and joins its queue once its own txnId has loaded
+            assertTrue("the tasks behind the round never took their references on " + blocked,
                        await(() -> {
                            AtomicInteger references = new AtomicInteger();
                            executor.executeDirectlyWithLock(() -> {
@@ -799,6 +981,21 @@ public class AccordFailedKeyTest
                            });
                            return references.get() >= 1 + waiters;
                        }));
+            if (loadingWhenRoundFails)
+            {
+                AtomicReference<Boolean> queued = new AtomicReference<>();
+                executor.executeDirectlyWithLock(() -> queued.set(behind.stream().anyMatch(t -> t.compareTo(Task.State.WAITING_ON_TXN) >= 0)));
+                assertEquals("the task behind the round must still be loading its txnId", Boolean.FALSE, queued.get());
+            }
+            else
+            {
+                assertTrue("the tasks behind the round never queued on " + blocked,
+                           await(() -> {
+                               AtomicReference<Boolean> queued = new AtomicReference<>();
+                               executor.executeDirectlyWithLock(() -> queued.set(behind.stream().allMatch(t -> t.compareTo(Task.State.WAITING_ON_TXN) >= 0)));
+                               return queued.get();
+                           }));
+            }
 
             queuedBehind.signal();
             assertTrue("the fan-out never completed", fanOutDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
@@ -820,12 +1017,22 @@ public class AccordFailedKeyTest
                           (Consumer<? super SafeCommandStore>) ignore -> {},
                           (success, fail) -> { unrelatedFailure.set(fail); unrelatedDone.signal(); });
             unrelatedRan = unrelatedDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            releaseTxnLoad.signal();
 
             blockedWasNotified = blockedDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            // once told, the tasks behind the round have released the entry, which only the dead fan-out still holds
+            await(() -> {
+                executor.executeDirectlyWithLock(() -> {
+                    AccordCacheEntry<?, ?, ?> entry = store.cachesUnsafe().commandsForKeys().getUnsafe(blocked);
+                    finalReferences.set(entry == null ? 0 : entry.references());
+                });
+                return finalReferences.get() == 1;
+            });
         }
         finally
         {
             queuedBehind.signal();
+            releaseTxnLoad.signal();
             executor.shutdown();
             executor.awaitTermination(10, TimeUnit.SECONDS);
         }
@@ -834,10 +1041,13 @@ public class AccordFailedKeyTest
                    fanOutFailure.get() != null && isInjected(fanOutFailure.get(), InjectedBodyFailure.class));
         assertTrue("an unrelated key must still be served: the block is per key, and was " + unrelatedFailure.get(),
                    unrelatedRan && unrelatedFailure.get() == null);
-        assertTrue("a task queued on the key before the round failed for it must be told the outstanding update, and "
-                   + "not be served: it was told " + blockedReport.get(),
-                   blockedReport.get() instanceof InconsistentEntryException);
+        for (AtomicReference<Object> report : blockedReports)
+            assertTrue("a task queued on the key before the round failed for it must be told the outstanding update, and "
+                       + "not be served: it was told " + report.get(),
+                       report.get() instanceof InconsistentEntryException);
         assertTrue("its caller must be told, or it waits on something that cannot happen", blockedWasNotified);
+        assertEquals("the tasks behind the round must release the entry, which only the dead fan-out still holds",
+                     1, finalReferences.get());
         assertTrue("and nothing may reach the agent as an internal error: " + agent.exceptions,
                    agent.exceptions.stream().allMatch(t -> isInjected(t, InjectedBodyFailure.class)));
         assertTrue("the dead fan-out must still hold the entry it marked", Boolean.TRUE.equals(stillClaimed.get()));
@@ -2001,6 +2211,7 @@ public class AccordFailedKeyTest
         });
 
         AtomicInteger rounds = new AtomicInteger();
+        AtomicReference<RoutingKey> applied = new AtomicReference<>();
         Condition done = Condition.newOneTimeCondition();
         Condition afterDone = Condition.newOneTimeCondition();
         AtomicReference<Throwable> after = new AtomicReference<>();
@@ -2013,6 +2224,7 @@ public class AccordFailedKeyTest
                                   return;
                               if (rounds.incrementAndGet() == 2)
                                   throw new InjectedBodyFailure(batch.get(0));
+                              applied.compareAndSet(null, (RoutingKey) batch.get(0));
                           },
                           (success, fail) -> done.signal());
             assertTrue("the fan-out never completed", done.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
@@ -2020,8 +2232,9 @@ public class AccordFailedKeyTest
             // now let the load of the key nobody is waiting for fail
             releaseLoad.signal();
 
-            // and require the store still works: a later operation on an unrelated key must run
-            store.execute(ExecutionContext.contextFor(TxnId.fromValues(1, 2, 0, new Id(1)), null, RoutingKeys.of(first),
+            // and require the store still works: a later operation on the key the first round applied must run (the
+            // two keys that load at once can run in either order)
+            store.execute(ExecutionContext.contextFor(TxnId.fromValues(1, 2, 0, new Id(1)), null, RoutingKeys.of(applied.get()),
                                                       LoadKeys.SYNC, FindKeys.CONFLICTS, "after"),
                           (Consumer<? super SafeCommandStore>) ignore -> {},
                           (success, fail) -> { after.set(fail); afterDone.signal(); });
@@ -2042,6 +2255,17 @@ public class AccordFailedKeyTest
                        isInjected(t) || isInjected(t, InjectedBodyFailure.class)
                        || t instanceof InconsistentEntryException);
         }
+    }
+
+    /** in-memory loads, except that the load of {@code blockOn} waits for {@code release} */
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    private static void setLoadFunction(AccordCache.Type type, TxnId blockOn, Condition release)
+    {
+        type.unsafeSetLoadFunction((java.util.function.BiFunction<AccordCommandStore, Object, Object>) (ignoreStore, k) -> {
+            if (blockOn.equals(k))
+                release.awaitUninterruptibly();
+            return k instanceof RoutingKey ? new CommandsForKey((RoutingKey) k) : null;
+        });
     }
 
     /** as {@link #setLoadFunction(AccordCache.Type, RoutingKey, AtomicInteger)}, but the key blocks and then fails */
