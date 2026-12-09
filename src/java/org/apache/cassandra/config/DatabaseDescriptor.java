@@ -2499,6 +2499,16 @@ public class DatabaseDescriptor
         return conf == null ? -1 : conf.available_processors;
     }
 
+    public static boolean isCompactionLowThreadPriorityEnabled()
+    {
+        return conf.compaction_low_thread_priority_enabled;
+    }
+
+    public static void setCompactionLowThreadPriorityEnabled(boolean enabled)
+    {
+        conf.compaction_low_thread_priority_enabled = enabled;
+    }
+
     public static int getConcurrentCompactors()
     {
         return conf.concurrent_compactors;
