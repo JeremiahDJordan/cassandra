@@ -39,6 +39,7 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 /**
  * @see org.apache.cassandra.tools.nodetool.RelocateSSTables
@@ -51,7 +52,10 @@ public class MultipleDataDirectoryTest extends TestBaseImpl
     @BeforeClass
     public static void before() throws IOException
     {
-        CLUSTER = init(Cluster.build().withNodes(1).withDataDirCount(3).start());
+        // gossip mode, whose restarts replay the commit log before setting the cluster metadata
+        CLUSTER = init(Cluster.build().withNodes(1).withDataDirCount(3)
+                              .withConfig(config -> config.set("storage_compatibility_mode", StorageCompatibilityMode.HCD_2.toString()))
+                              .start());
         NODE = CLUSTER.get(1);
         CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.cf (k text, c1 text, c2 text, PRIMARY KEY (k)) WITH compaction = {'class': 'LeveledCompactionStrategy', 'enabled': 'false'}"));
         Assert.assertEquals(3, NODE.callsOnInstance(() -> DatabaseDescriptor.getAllDataFileLocations().length).call().intValue());
@@ -90,6 +94,23 @@ public class MultipleDataDirectoryTest extends TestBaseImpl
     {
         NODE.runOnInstance(() -> {
             ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore("cf");
+            Assert.assertFalse("All SSTables should be in the correct location",
+                               cfs.hasMisplacedSSTables());
+        });
+    }
+
+    @Test
+    public void testReplayedSSTablesAreInCorrectLocation() throws Exception
+    {
+        cleanupData();
+        for (int i = 0; i < 500; ++i)
+            NODE.executeInternal(withKeyspace("INSERT INTO %s.cf (k, c1, c2) VALUES (?, 'value1', 'value2');"), Integer.toString(i));
+        NODE.shutdown().get();
+        NODE.startup();
+        NODE.runOnInstance(() -> {
+            ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore("cf");
+            Assert.assertEquals("SSTables should be split across the data directories",
+                                3, cfs.getLiveSSTables().stream().map(sstable -> sstable.descriptor.directory).distinct().count());
             Assert.assertFalse("All SSTables should be in the correct location",
                                cfs.hasMisplacedSSTables());
         });

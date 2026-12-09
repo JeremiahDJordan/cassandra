@@ -556,8 +556,10 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
     /**
      * This should only be called during startup. The schema tables keep the rows of the release the node upgrades
      * from, those of the distributed system keyspaces included, so that the schema digest agrees with the nodes of that
-     * release. The node is admitted on what its peers show before the commit log replay, and again after it, on the
-     * stored peers it restored; the peers keep the gossip states they showed.
+     * release. The node is admitted on what its peers show before the commit log replay, and again on the stored peers
+     * the replay restored before the replay flushes them; only then does it write its record and gossip generation and
+     * set the cluster metadata, whose tokens give the disk boundaries the replayed tables are flushed at. The peers keep
+     * the gossip states they showed.
      */
     public static void initializeFromGossip(Function<Processor, Processor> wrapProcessor, Runnable initMessaging) throws StartupException
     {
@@ -581,28 +583,50 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         StartupAdmission admission = Admission.admission();
         StartupAdmission.LocalState local = Admission.localState(StartupAdmission.LocalLog.NONE);
         Set<InetAddressAndPort> storedPeers = new HashSet<>(SystemKeyspace.loadHostIds().keySet());
-        Admission.Admitted admitted = Admission.admit(admission, local);
-        if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(6))
-            UpgradeSourceRecord.record(DatabaseDescriptor.getStorageCompatibilityMode());
-        int generation = SystemKeyspace.incrementAndGetGeneration();
+        Admission.Admitted beforeReplay = Admission.admit(admission, local);
+        // the replayed tables are flushed once the cluster metadata has the tokens that set the disk boundaries
         try
         {
-            CommitLog.instance.recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason.STARTUP);
+            CommitLog.instance.recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason.STARTUP, () -> {
+                // refused once the replay has flushed the restored log, which the next start then reads
+                if (IncompleteLocalLog.read().log != StartupAdmission.LocalLog.NONE)
+                    return;
+                try
+                {
+                    // the replay may have changed the node information, whose peers the shadow round contacts
+                    Nodes.getInstance().reload();
+                    Admission.Admitted admitted;
+                    if (SystemKeyspace.loadHostIds().keySet().equals(storedPeers))
+                        admitted = Admission.reclassify(admission, local, beforeReplay);
+                    else
+                        admitted = Admission.admit(admission, local);
+                    if (admitted.decision.fromStoredPeers)
+                        GossipTopologyDriver.checkStartFromStoredPeers();
+                    CC4UpgradeNodesPersistence.archiveIfDue();
+                    initializeFromAdmission(emptyFromSystemTables, admitted);
+                }
+                catch (StartupException e)
+                {
+                    throw new StartupRefusal(e);
+                }
+            });
+        }
+        catch (StartupRefusal e)
+        {
+            throw (StartupException) e.getCause();
         }
         catch (IOException e)
         {
             throw new RuntimeException(e);
         }
         checkLocalLogAfterReplay();
-        // the replay may have changed the node information, whose peers the shadow round contacts
-        Nodes.getInstance().reload();
-        if (SystemKeyspace.loadHostIds().keySet().equals(storedPeers))
-            admitted = Admission.reclassify(admission, local, admitted);
-        else
-            admitted = Admission.admit(admission, local);
-        CC4UpgradeNodesPersistence.archiveIfDue();
-        if (admitted.decision.fromStoredPeers)
-            GossipTopologyDriver.checkStartFromStoredPeers();
+    }
+
+    private static void initializeFromAdmission(ClusterMetadata emptyFromSystemTables, Admission.Admitted admitted)
+    {
+        if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(6))
+            UpgradeSourceRecord.record(DatabaseDescriptor.getStorageCompatibilityMode());
+        int generation = SystemKeyspace.incrementAndGetGeneration();
 
         Map<InetAddressAndPort, EndpointState> epStates = admitted.decision.fromStoredPeers
                                                           ? GossipHelper.storedEpstate(generation)
@@ -634,6 +658,9 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         ClusterMetadata initial = fromEndpointStates(emptyFromSystemTables.schema, epStates);
         logger.info("Created initial ClusterMetadata {}", initial.conciseToString());
         ClusterMetadataService.instance().setFromGossip(initial);
+        // disk boundaries computed since the tables were opened, by a flush during the replay for example, don't have the
+        // tokens, and setting the metadata from gossip doesn't notify the listeners that invalidate them
+        StorageService.instance.invalidateLocalRanges();
         populateGossip(initial, epStates, switchIp);
         Gossiper.instance.maybeInitializeLocalState(generation);
         NodeId self = initial.directory.peerId(getBroadcastAddressAndPort());
@@ -710,7 +737,8 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 
     /**
      * Stops a start without a local metadata log if the commit log replay restored entries of one, as from an
-     * initialization of the metadata service whose first entry wasn't flushed.
+     * initialization of the metadata service whose first entry wasn't flushed. The replay has flushed them, so the next
+     * start reads them.
      */
     private static void checkLocalLogAfterReplay() throws StartupException
     {

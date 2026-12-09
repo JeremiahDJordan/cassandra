@@ -242,6 +242,17 @@ public class CommitLog implements CommitLogMBean
      */
     public Map<Keyspace, Integer> recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason flushReason) throws IOException
     {
+        return recoverSegmentsOnDiskWithArchive(flushReason, () -> {});
+    }
+
+    /**
+     * As {@link #recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason)}, running {@code beforeFlush} once the
+     * mutations are applied, before the replayed tables are flushed and the segments are removed. If it throws, the
+     * replay's flush doesn't run and no segment is removed, so the next start replays the segments again; flushes that
+     * memory pressure started during the replay, or that {@code beforeFlush} ran, may have written sstables.
+     */
+    public Map<Keyspace, Integer> recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason flushReason, Runnable beforeFlush) throws IOException
+    {
         File unflushedDirectory = new File(segmentManager.storageDirectory, UNFLUSHED_REPLAY_DIRECTORY);
         File[] unflushed = unflushedDirectory.tryList();
         if (unflushed != null && unflushed.length > 0)
@@ -258,7 +269,7 @@ public class CommitLog implements CommitLogMBean
         archiver.maybeRestoreArchive();
 
         // List the files again as archiver may have added segments.
-        return recoverSegmentsOnDiskNoArchive(flushReason, getFilteredFiles(Optional.empty()));
+        return recoverSegmentsOnDiskNoArchive(flushReason, beforeFlush, getFilteredFiles(Optional.empty()));
     }
 
     /**
@@ -277,23 +288,34 @@ public class CommitLog implements CommitLogMBean
      */
     public Map<Keyspace, Integer> recoverSegmentsOnDiskNoArchive(ColumnFamilyStore.FlushReason flushReason, File[] files) throws IOException
     {
+        return recoverSegmentsOnDiskNoArchive(flushReason, () -> {}, files);
+    }
+
+    private Map<Keyspace, Integer> recoverSegmentsOnDiskNoArchive(ColumnFamilyStore.FlushReason flushReason, Runnable beforeFlush, File[] files) throws IOException
+    {
         Map<Keyspace, Integer> replayedKeyspaces = Collections.emptyMap();
         if (files.length == 0)
         {
             logger.info("No commitlog files found; skipping replay");
+            beforeFlush.run();
         }
         else
         {
             Arrays.sort(files, new CommitLogSegment.CommitLogSegmentFileComparator());
             logger.info("Replaying {}", StringUtils.join(files, ", "));
             long startTime = nanoTime();
+            long[] beforeFlushTime = new long[1];
             CommitLogReplayer replayer = CommitLogReplayer.construct(this, getLocalHostIds());
             replayer.replayFiles(files);
-            replayedKeyspaces = replayer.blockForWrites(flushReason);
+            replayedKeyspaces = replayer.blockForWrites(flushReason, () -> {
+                long start = nanoTime();
+                beforeFlush.run();
+                beforeFlushTime[0] = nanoTime() - start;
+            });
             long endTime = nanoTime();
             logger.info("Log replay complete, {} replayed mutations in {} ms",
                         replayedKeyspaces.values().stream().reduce(Integer::sum).orElse(0),
-                        TimeUnit.NANOSECONDS.toMillis(endTime - startTime));
+                        TimeUnit.NANOSECONDS.toMillis(endTime - startTime - beforeFlushTime[0]));
 
             // the replay's final flush doesn't report an earlier failed flush of replayed data
             boolean flushFailed = replayer.flushFailed();
@@ -332,10 +354,15 @@ public class CommitLog implements CommitLogMBean
     @VisibleForTesting
     public Map<Keyspace, Integer> recoverFiles(ColumnFamilyStore.FlushReason flushReason, File... clogs) throws IOException
     {
+        return recoverFiles(flushReason, () -> {}, clogs);
+    }
+
+    private Map<Keyspace, Integer> recoverFiles(ColumnFamilyStore.FlushReason flushReason, Runnable beforeFlush, File... clogs) throws IOException
+    {
         CommitLogReplayer replayer = CommitLogReplayer.construct(this, getLocalHostIds());
         replayer.replayFiles(clogs);
 
-        return replayer.blockForWrites(flushReason);
+        return replayer.blockForWrites(flushReason, beforeFlush);
     }
 
     public void recoverPath(String path, boolean tolerateTruncation) throws IOException
