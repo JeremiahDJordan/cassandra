@@ -22,6 +22,7 @@ import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
@@ -33,6 +34,7 @@ import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.distributed.shared.NetworkTopology.dcAndRack;
 import static org.apache.cassandra.distributed.shared.NetworkTopology.networkTopology;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Filtering reads that need reconciliation and restrict a static column and a regular column get, from each replica,
@@ -76,5 +78,24 @@ public class StaticCandidatesTest extends TestBaseImpl
         String select = "SELECT pk, ck FROM " + table + " WHERE s = 5 AND sx = 5 AND v = 1 ALLOW FILTERING";
         assertRows(CLUSTER.coordinator(1).execute(select, ALL), row(0, 1));
         assertRows(CLUSTER.coordinator(1).executeWithPaging(select, ALL, 1), row(0, 1));
+    }
+
+    @Test
+    public void testShortReadProtectionGrowsItsRequests()
+    {
+        String table = ALL_NODES + ".grows";
+        CLUSTER.schemaChange("CREATE TABLE " + table + " (pk int, ck int, s int static, v int, PRIMARY KEY (pk, ck)) WITH read_repair = 'NONE'");
+        for (int pk = 0; pk < 1000; pk++)
+            CLUSTER.coordinator(1).execute("INSERT INTO " + table + " (pk, ck, s, v) VALUES (?, 1, 5, 0)", ALL, pk);
+
+        long before = shortReadProtectionRequestsOnNode1("grows");
+        assertRows(CLUSTER.coordinator(1).execute("SELECT pk FROM " + table + " WHERE s = 5 AND v = 1 LIMIT 1 ALLOW FILTERING", ALL));
+        long requests = shortReadProtectionRequestsOnNode1("grows") - before;
+        assertTrue("short read protection requests: " + requests, requests < 100);
+    }
+
+    private static long shortReadProtectionRequestsOnNode1(String table)
+    {
+        return CLUSTER.get(1).callOnInstance(() -> Keyspace.open(ALL_NODES).getColumnFamilyStore(table).metric.shortReadProtectionRequests.getCount());
     }
 }

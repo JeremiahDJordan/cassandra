@@ -213,7 +213,11 @@ class ShortReadRowsProtection extends Transformation implements MoreRows<Unfilte
          *
          * See CASSANDRA-13794 for more details.
          */
-        lastQueried = Math.min(command.limits().count(), command.limits().perPartitionCount());
+        int missing = Math.min(command.limits().count(), command.limits().perPartitionCount());
+        lastQueried = ShortReadProtection.fetchSize(command, missing, lastQueried > 0 ? lastQueried : missing);
+        // The request keeps the per-partition limit (see DataLimits#forShortReadRetry), so the replica never returns more
+        // rows than that. Asking for more would make the check above take a full response for the end of the partition.
+        lastQueried = Math.min(lastQueried, command.limits().perPartitionCount());
 
         ColumnFamilyStore.metricsFor(metadata.id).shortReadProtectionRequests.mark();
         Tracing.trace("Requesting {} extra rows from {} for short read protection", lastQueried, source);
