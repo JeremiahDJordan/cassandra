@@ -61,6 +61,7 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.RequestCallbacks;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.CassandraGenerators;
 import org.apache.cassandra.utils.CassandraVersion;
@@ -983,6 +984,41 @@ public class GossiperTest
             for (Message<?> echo : echoes)
                 MessagingService.instance().callbacks.remove(echo.id(), remote);
             Gossiper.instance.markDead(remote, Gossiper.instance.getEndpointStateForEndpoint(remote));
+        }
+    }
+
+    @Test
+    public void testShutdownStateIsWiredToNodes() throws UnknownHostException
+    {
+        Util.createInitialRing(ss, partitioner, endpointTokens, keyTokens, hosts, hostIds, 2);
+        try
+        {
+            InetAddressAndPort remoteHostAddress = hosts.get(1);
+            EndpointState initialRemoteState = Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress);
+
+            UUID schemaAtShutdown = UUID.randomUUID();
+            EndpointState shutdownState = new EndpointState(new HeartBeatState(initialRemoteState.getHeartBeatState().getGeneration()));
+            shutdownState.addApplicationState(ApplicationState.STATUS_WITH_PORT, factory.shutdown(true));
+            shutdownState.addApplicationState(ApplicationState.SCHEMA, factory.schema(schemaAtShutdown));
+            Gossiper.instance.markAsShutdown(remoteHostAddress, shutdownState);
+
+            assertFalse(Gossiper.instance.isAlive(remoteHostAddress));
+            // the state from the shutdown message reaches Nodes...
+            assertEquals(schemaAtShutdown, Nodes.getSchemaVersion(remoteHostAddress, null));
+
+            // ...and so do later changes to it
+            UUID laterSchema = UUID.randomUUID();
+            Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress).addApplicationState(ApplicationState.SCHEMA, factory.schema(laterSchema));
+            assertEquals(laterSchema, Nodes.getSchemaVersion(remoteHostAddress, null));
+
+            // while the state it replaced no longer updates Nodes
+            initialRemoteState.addApplicationState(ApplicationState.SCHEMA, factory.schema(UUID.randomUUID()));
+            assertEquals(laterSchema, Nodes.getSchemaVersion(remoteHostAddress, null));
+        }
+        finally
+        {
+            // clean up the gossip states
+            Gossiper.instance.endpointStateMap.clear();
         }
     }
 }
