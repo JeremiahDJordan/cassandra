@@ -276,6 +276,9 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         if (guardRails == IndexGuardrails.SAI)
             StorageAttachedIndex.validateSupportedByAllNodes(table, index);
 
+        if (StorageAttachedIndex.isStorageAttachedIndexClass(className))
+            StorageAttachedIndex.validateNoBuildOfDroppedIndex(table, index.name);
+
         return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.tables.withSwapped(newTable)));
     }
 

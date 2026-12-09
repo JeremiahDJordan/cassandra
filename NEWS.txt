@@ -493,7 +493,9 @@ Upgrading
       another definition on sstables imported or streamed once it exists, after a restart that follows a CREATE
       INDEX that couldn't list the sstable files (an error is logged), and on a node that crashed after persisting a
       schema change that replaces the index with a new one of the same name and before applying it: run nodetool
-      rebuild_index on the nodes concerned. Older versions ignore the content of the marker.
+      rebuild_index on the nodes concerned. Older versions ignore the content of the marker. CREATE INDEX of a
+      storage-attached index is rejected while a build of a dropped index of the same name on the table is still running
+      on the node that runs the statement: retry once the build has stopped.
     - Storage-attached indexes (SAI) read the index files Apache Cassandra 5.0 wrote (on-disk version "aa", files
       named SAI+aa+...) instead of rebuilding them: after an in-place upgrade from Apache Cassandra 5.0, the indexes
       that exist when the node starts use them, as do these indexes for sstables imported (nodetool import) or

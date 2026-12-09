@@ -103,7 +103,6 @@ import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.AnalyzerEqOperatorSupport;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.NonTokenizingOptions;
-import org.apache.cassandra.index.sai.disk.PerIndexFilesOwner;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.ComponentsBuildId;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
@@ -112,7 +111,6 @@ import org.apache.cassandra.index.sai.disk.format.IndexDefinitionDigest;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
-import org.apache.cassandra.index.sai.disk.v1.SSTableIndexWriter;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.index.sai.view.View;
@@ -163,6 +161,8 @@ public class StorageAttachedIndex implements Index
     public static final int MAX_COMPOSITE_FIRST_COMPONENT_SIZE = FBUtilities.MAX_UNSIGNED_SHORT - 1;
     public static final String VECTOR_NON_FLOAT_ERROR = "SAI ANN indexes are only allowed on vector columns with float elements";
     public static final String VECTOR_ELEMENTS_ERROR = "Cannot create %s() index on column %s, whose %s are vectors";
+    public static final String DROPPED_INDEX_STILL_BUILDING_MESSAGE =
+    "Cannot create index %s while a build of a dropped index of the same name is still running on this node; retry once it has stopped";
     public static final String BLOB_INDEX_UNSUPPORTED_BY_NODES_MESSAGE =
     "Cannot create a storage-attached index on the blob values of column %s while there are nodes on a messaging " +
     "version below DS 21 (5.0.10): nodes %s don't support it";
@@ -352,39 +352,12 @@ public class StorageAttachedIndex implements Index
     // Used to build indexes on newly added SSTables:
     private static final StorageAttachedIndexBuildingSupport INDEX_BUILDER_SUPPORT = new StorageAttachedIndexBuildingSupport();
 
-    // the locks of sameNameFilesLock, by SSTable
-    private static final Object[] SAME_NAME_FILES_LOCKS = new Object[64];
-    static
-    {
-        for (int i = 0; i < SAME_NAME_FILES_LOCKS.length; i++)
-            SAME_NAME_FILES_LOCKS[i] = new Object();
-    }
-
     /**
-     * @return the lock that serializes, for the provided SSTable, the discarding of the components of an index name
-     * ({@link #onAddedToExistingTable}, which goes over the SSTables of a table and takes the locks of all of them) with
-     * the deletion of the files of a dropped index once its last reader is released ({@link SSTableIndex#release}), with
-     * the completion of the components an index builds ({@link SSTableIndexWriter#complete}), and with the builds and
-     * writers that own the files of an index on an SSTable ({@link PerIndexFilesOwner}): all go by file names, which an
-     * index created again with the same name reuses.
+     * Serializes the discarding of the components of an index name ({@link #onAddedToExistingTable}) with the deletion
+     * of the files of a dropped index once its last reader is released ({@link SSTableIndex#release}): both go by file
+     * names, which an index created again with the same name reuses.
      */
-    public static Object sameNameFilesLock(Descriptor descriptor)
-    {
-        return SAME_NAME_FILES_LOCKS[Math.floorMod(descriptor.hashCode(), SAME_NAME_FILES_LOCKS.length)];
-    }
-
-    private static void withAllSameNameFilesLocks(int from, Runnable task)
-    {
-        if (from == SAME_NAME_FILES_LOCKS.length)
-        {
-            task.run();
-            return;
-        }
-        synchronized (SAME_NAME_FILES_LOCKS[from])
-        {
-            withAllSameNameFilesLocks(from + 1, task);
-        }
-    }
+    public static final Object SAME_NAME_FILES_LOCK = new Object();
 
     /** How many times the initial build of an index builds the sstables it missed, see buildSSTablesMissedByInitialBuild. */
     @VisibleForTesting
@@ -520,6 +493,16 @@ public class StorageAttachedIndex implements Index
         Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesNotSupporting(nodes, true);
         if (!unsupported.isEmpty())
             throw new InvalidRequestException(String.format(BLOB_INDEX_UNSUPPORTED_BY_NODES_MESSAGE, target.left.name, unsupported));
+    }
+
+    /**
+     * Rejects the creation of an index while a build of a dropped SAI index of the same name on the table is still
+     * running on this node, as it writes files of the names the new index uses. The other nodes aren't checked.
+     */
+    public static void validateNoBuildOfDroppedIndex(TableMetadata table, String indexName)
+    {
+        if (StorageAttachedIndexBuilder.isBuildingDroppedIndex(table.id, indexName))
+            throw new InvalidRequestException(String.format(DROPPED_INDEX_STILL_BUILDING_MESSAGE, indexName));
     }
 
     /**
@@ -754,7 +737,8 @@ public class StorageAttachedIndex implements Index
     public void onAddedToExistingTable()
     {
         addedToExistingTable = true;
-        withAllSameNameFilesLocks(0, () -> {
+        synchronized (SAME_NAME_FILES_LOCK)
+        {
             // The live SSTables, and the sources a running compaction has written out of the live set: it restores them
             // if it is stopped. The instances of the canonical set first, as those are the ones it restores.
             Set<SSTableReader> sstables = Sets.newHashSet(baseCfs.getSSTables(SSTableSet.CANONICAL));
@@ -795,7 +779,7 @@ public class StorageAttachedIndex implements Index
             StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
             if (group != null)
                 group.forgetCachedComponentsOfName(indexContext.getIndexName());
-        });
+        }
     }
 
     /**
@@ -829,20 +813,16 @@ public class StorageAttachedIndex implements Index
         // Components built for this definition are what a build of this index would write. Those the TOC lists are
         // kept, and so is the build the SSTable's descriptor holds for an index of this definition: DROP INDEX unlisted
         // it while a reader kept its files, and this index loads it. Others, e.g. a generation an earlier rebuild
-        // replaced, are discarded, and so is everything while a build or writer of a dropped index of this name may
-        // still write or delete these files.
+        // replaced, are discarded.
         IndexDescriptor descriptor = IndexDescriptor.empty(sstable.descriptor, sstable.metadata().comparator);
         Set<ComponentsBuildId> listedBuilds = new HashSet<>(listed.values());
         ComponentsBuildId loaded = listedBuilds.isEmpty() ? loadedBuild(sstable) : null;
         Set<ComponentsBuildId> kept = new HashSet<>();
-        if (!PerIndexFilesOwner.hasOwnerOfDroppedIndex(sstable.descriptor, name))
+        for (ComponentsBuildId buildId : builds)
         {
-            for (ComponentsBuildId buildId : builds)
-            {
-                boolean used = listedBuilds.contains(buildId) || buildId.equals(loaded);
-                if (used && isBuiltForDefinition(descriptor, buildId))
-                    kept.add(buildId);
-            }
+            boolean used = listedBuilds.contains(buildId) || buildId.equals(loaded);
+            if (used && isBuiltForDefinition(descriptor, buildId))
+                kept.add(buildId);
         }
         builds.removeAll(kept);
         if (loaded != null && kept.contains(loaded))

@@ -989,16 +989,14 @@ public class SAITester extends CQLTester
         });
     }
 
-    /** Builds the provided indexes on the provided SSTable as a partial build, and returns what it threw, if anything. */
-    protected static Throwable partialBuild(StorageAttachedIndexGroup group, SSTableReader sstable, String... indexNames)
+    /** Builds the provided index on the provided SSTable as a partial build, and returns what it threw, if anything. */
+    protected static Throwable partialBuild(StorageAttachedIndexGroup group, SSTableReader sstable, String indexName)
     {
         try
         {
-            Set<StorageAttachedIndex> indexes = new HashSet<>();
-            for (String indexName : indexNames)
-                indexes.add((StorageAttachedIndex) group.table().indexManager.getIndexByName(indexName));
+            StorageAttachedIndex index = (StorageAttachedIndex) group.table().indexManager.getIndexByName(indexName);
             TreeMap<SSTableReader, Set<StorageAttachedIndex>> sstables = new TreeMap<>(SSTableReader.idComparator);
-            sstables.put(sstable, indexes);
+            sstables.put(sstable, Set.of(index));
             new StorageAttachedIndexBuilder(group, sstables, false, false, false).build();
             return null;
         }

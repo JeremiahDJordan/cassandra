@@ -1053,7 +1053,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         {
             try
             {
-                synchronized (StorageAttachedIndex.sameNameFilesLock(sstable.descriptor))
+                synchronized (StorageAttachedIndex.SAME_NAME_FILES_LOCK)
                 {
                     if (!StorageAttachedIndex.hasStorageAttachedIndexNamed(sstable.metadata(), indexName))
                         deleteFiles(sstable, components);
