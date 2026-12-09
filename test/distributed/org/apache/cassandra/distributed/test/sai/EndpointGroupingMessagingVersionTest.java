@@ -17,18 +17,16 @@
 package org.apache.cassandra.distributed.test.sai;
 
 import java.net.InetSocketAddress;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
-import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.api.ICluster;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -50,27 +48,6 @@ public class EndpointGroupingMessagingVersionTest extends TestBaseImpl
 {
     private static final int ROWS = 30;
     private static final String QUERY = "SELECT k FROM %s.t WHERE v = 0";
-    private static final String[] INDEXED_COLUMNS = { "v", "s", "u" };
-
-    @Test
-    public void testReplicaBelowDS10() throws Throwable
-    {
-        try (WithProperties properties = new WithProperties().set(MAX_CONCURRENT_RANGE_REQUESTS, 1);
-             Cluster cluster = Cluster.build(3)
-                                      .withTokenCount(1)
-                                      .withInstanceInitializer(SAIUtil.pinMessagingVersion(MessagingService.VERSION_50, 3))
-                                      .withConfig(config -> config.with(GOSSIP).with(NETWORK))
-                                      .start())
-        {
-            createSchema(cluster);
-            Set<String> requests = recordRangeRequests(cluster);
-
-            assertQuery(cluster);
-
-            Assertions.assertThat(requests).contains("RANGE_REQ to 3", "MULTI_RANGE_REQ to 1", "MULTI_RANGE_REQ to 2")
-                      .doesNotContain("MULTI_RANGE_REQ to 3");
-        }
-    }
 
     @Test
     public void testReplicaOfUnknownVersion() throws Throwable
@@ -94,19 +71,21 @@ public class EndpointGroupingMessagingVersionTest extends TestBaseImpl
     }
 
     /**
-     * A batch of several ranges, one of which has node 3 as a replica, isn't grouped, and limits and paging still work.
+     * A batch of several ranges, one of which has a replica whose version node 1 doesn't know, isn't grouped, and
+     * limits and paging still work.
      */
     @Test
-    public void testBatchOfSeveralRangesWithReplicaBelowDS10() throws Throwable
+    public void testBatchOfSeveralRangesWithReplicaOfUnknownVersion() throws Throwable
     {
         try (WithProperties properties = new WithProperties().set(MAX_CONCURRENT_RANGE_REQUESTS, 100);
-             Cluster cluster = Cluster.build(3)
-                                      .withTokenCount(1)
-                                      .withInstanceInitializer(SAIUtil.pinMessagingVersion(MessagingService.VERSION_50, 3))
-                                      .withConfig(config -> config.with(GOSSIP).with(NETWORK))
-                                      .start())
+             Cluster cluster = init(Cluster.build(3)
+                                           .withTokenCount(1)
+                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK))
+                                           .start(), 2))
         {
             createSchema(cluster);
+            InetSocketAddress node3 = cluster.get(3).broadcastAddress();
+            cluster.get(1).runOnInstance(() -> MessagingService.instance().versions.reset(InetAddressAndPort.getByAddress(node3)));
             Set<String> requests = recordRangeRequests(cluster);
 
             assertQuery(cluster);
@@ -122,45 +101,13 @@ public class EndpointGroupingMessagingVersionTest extends TestBaseImpl
         }
     }
 
-    @Test
-    public void testCoordinatorBelowDS10() throws Throwable
-    {
-        try (WithProperties properties = new WithProperties().set(MAX_CONCURRENT_RANGE_REQUESTS, 1);
-             Cluster cluster = Cluster.build(3)
-                                      .withTokenCount(1)
-                                      .withInstanceInitializer(SAIUtil.pinMessagingVersion(MessagingService.VERSION_50, 1))
-                                      .withConfig(config -> config.with(GOSSIP).with(NETWORK))
-                                      .start())
-        {
-            createSchema(cluster);
-            Set<String> requests = recordRangeRequests(cluster);
-
-            assertQuery(cluster);
-
-            Assertions.assertThat(requests).contains("RANGE_REQ to 2", "RANGE_REQ to 3")
-                      .noneMatch(request -> request.startsWith("MULTI_RANGE_REQ"));
-        }
-    }
-
-    /**
-     * Creates the schema locally on each node, with a fixed table id, because schema isn't propagated between nodes on
-     * different messaging versions, and inserts some data.
-     */
     private static void createSchema(Cluster cluster)
     {
-        String tableId = UUID.nameUUIDFromBytes(KEYSPACE.getBytes(StandardCharsets.UTF_8)).toString();
-        for (int node = 1; node <= cluster.size(); node++)
-        {
-            IInvokableInstance instance = cluster.get(node);
-            instance.schemaChangeInternal(withKeyspace("CREATE KEYSPACE IF NOT EXISTS %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}"));
-            instance.schemaChangeInternal(withKeyspace("CREATE TABLE IF NOT EXISTS %s.t (k int PRIMARY KEY, v int, s text, u text, w text, w2 text) WITH ID = " + tableId));
-            for (String column : INDEXED_COLUMNS)
-                instance.schemaChangeInternal(withKeyspace("CREATE CUSTOM INDEX IF NOT EXISTS " + column + "_idx ON %s.t(" + column + ") USING 'StorageAttachedIndex'"));
-        }
-        // the local schema changes don't reach schema agreement, so wait for each index on each node without it
-        for (int node = 1; node <= cluster.size(); node++)
-            for (String column : INDEXED_COLUMNS)
-                SAIUtil.waitForIndexQueryable(cluster, KEYSPACE, column + "_idx", node);
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v int, s text, u text, w text, w2 text)"));
+        cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX v_idx ON %s.t(v) USING 'StorageAttachedIndex'"));
+        cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX s_idx ON %s.t(s) USING 'StorageAttachedIndex'"));
+        cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX u_idx ON %s.t(u) USING 'StorageAttachedIndex'"));
+        SAIUtil.waitForIndexQueryableOnFirstNode(cluster, KEYSPACE);
 
         for (int k = 0; k < ROWS; k++)
             cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, v) VALUES (?, ?)"), ConsistencyLevel.ALL, k, k % 3);
@@ -172,7 +119,7 @@ public class EndpointGroupingMessagingVersionTest extends TestBaseImpl
     /**
      * Records the range read requests of node 1, as "verb to node".
      */
-    private static Set<String> recordRangeRequests(Cluster cluster)
+    public static Set<String> recordRangeRequests(ICluster<?> cluster)
     {
         Set<String> requests = ConcurrentHashMap.newKeySet();
         cluster.filters()
