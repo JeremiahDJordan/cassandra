@@ -20,13 +20,16 @@ package org.apache.cassandra.transport;
 
 import java.io.IOException;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.security.SecureRandom;
 import java.util.*;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.*;
 
@@ -40,6 +43,7 @@ import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.*;
+import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.handler.codec.MessageToMessageDecoder;
 import org.apache.cassandra.auth.AllowAllAuthenticator;
@@ -66,6 +70,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -218,6 +224,84 @@ public class CQLConnectionTest
     }
 
     @Test
+    public void releasesStartupAllocationWhenResponseWriteFails() throws Exception
+    {
+        // no other test connects from this address
+        InetAddress peer = InetAddress.getByName("127.0.0.2");
+        FailingOutboundHandler failing = new FailingOutboundHandler();
+        EmbeddedChannel channel = initialChannel(peer, failing);
+
+        // held across the STARTUP, so the connection allocates from this instance
+        ClientResourceLimits.Allocator allocator = ClientResourceLimits.getAllocatorForEndpoint(peer);
+        Map<String, String> options = new HashMap<>();
+        options.put(StartupMessage.CQL_VERSION, QueryProcessor.CQL_VERSION.toString());
+        writeStartup(channel, options);
+
+        assertEquals(Message.Type.READY, failing.written.get(0));
+        assertFalse(channel.isOpen());
+        assertReleased(peer, allocator);
+    }
+
+    @Test
+    public void releasesStartupAllocationWhenStartupFails() throws Exception
+    {
+        // no other test connects from this address
+        InetAddress peer = InetAddress.getByName("127.0.0.3");
+        EmbeddedChannel channel = initialChannel(peer);
+
+        // held across the STARTUP, so the connection allocates from this instance
+        ClientResourceLimits.Allocator allocator = ClientResourceLimits.getAllocatorForEndpoint(peer);
+        Map<String, String> options = new HashMap<>();
+        options.put(StartupMessage.CQL_VERSION, QueryProcessor.CQL_VERSION.toString());
+        options.put(StartupMessage.COMPRESSION, "unknown");
+        writeStartup(channel, options);
+
+        assertReleased(peer, allocator);
+    }
+
+    private static EmbeddedChannel initialChannel(InetAddress peer, ChannelHandler... outbound)
+    {
+        // handling the STARTUP records client metrics
+        ClientMetrics.instance.init(Collections.emptyList());
+        EmbeddedChannel channel = new EmbeddedChannel()
+        {
+            @Override
+            protected SocketAddress remoteAddress0()
+            {
+                return new InetSocketAddress(peer, 9042);
+            }
+        };
+        channel.pipeline().addLast(outbound);
+        channel.pipeline().addLast(new InitialConnectionHandler(new Envelope.Decoder(),
+                                                                (ch, version) -> new ServerConnection(ch, version, (c, connection) -> {}),
+                                                                ServerConfigurator.builder().build()));
+        channel.pipeline().addLast(PreV5Handlers.ExceptionHandler.instance);
+        return channel;
+    }
+
+    private static void writeStartup(EmbeddedChannel channel, Map<String, String> options)
+    {
+        Envelope startup = new StartupMessage(options).encode(ProtocolVersion.V5);
+        channel.writeInbound(Unpooled.wrappedBuffer(startup.encodeHeader(), startup.body));
+    }
+
+    private static void assertReleased(InetAddress peer, ClientResourceLimits.Allocator allocator)
+    {
+        assertEquals(0, allocator.endpointUsing());
+
+        // the test's own reference keeps the allocator
+        ClientResourceLimits.Allocator same = ClientResourceLimits.getAllocatorForEndpoint(peer);
+        same.release();
+        assertSame(allocator, same);
+
+        // releasing the last reference removes the allocator, so the next lookup creates a new one
+        allocator.release();
+        ClientResourceLimits.Allocator next = ClientResourceLimits.getAllocatorForEndpoint(peer);
+        next.release();
+        assertNotSame(allocator, next);
+    }
+
+    @Test
     public void testAquireAndRelease()
     {
         acquireAndRelease(10, 100, Codec.crc(alloc));
@@ -309,6 +393,57 @@ public class CQLConnectionTest
 
         Predicate<ErrorMessage> errorCheck = error -> error.error.getMessage().contains("Unknown opcode 99");
         testFrameCorruption(100, Codec.crc(alloc), envelopeProvider, Function.identity(), 0, errorCheck);
+    }
+
+    @Test
+    public void testUnrecoverableEnvelopeDecodingErrorInLargeMessage()
+    {
+        // An error while decoding the Envelope header of a large message
+        // is fatal, as its subsequent frames can't be skipped. The client
+        // expects a second response, so it waits until the server has closed
+        // the connection.
+        int totalBytesPerEnvelope = MAX_FRAMED_PAYLOAD_SIZE + 1024;
+        IntFunction<Envelope> envelopeProvider = mutatedEnvelopeProvider(i -> i == 0, b -> b.put(4, (byte)99),
+                                                                         totalBytesPerEnvelope, totalBytesPerEnvelope);
+        Predicate<ErrorMessage> errorCheck = error -> error.error.getMessage().contains("Unknown opcode 99");
+        testFrameCorruption(2, Codec.crc(alloc), envelopeProvider, Function.identity(), 0, errorCheck);
+    }
+
+    @Test
+    public void testNoProcessingAfterCorruptFrame()
+    {
+        // Each message is in a frame of its own and both frames are written at once, so the server
+        // reads them together. The second isn't processed once the corrupt first frame has failed
+        // the connection.
+        IntFunction<Envelope> envelopeProvider = i -> i == 0 ? randomEnvelope(i, Message.Type.OPTIONS, 200, 200)
+                                                             : randomEnvelope(i, Message.Type.OPTIONS, 100, 100);
+        Function<ByteBuf, ByteBuf> corruptor = new Function<ByteBuf, ByteBuf>()
+        {
+            boolean corrupted = false;
+            public ByteBuf apply(ByteBuf msg)
+            {
+                if (!corrupted)
+                {
+                    flipBit(msg, msg.readerIndex() + 100);
+                    corrupted = true;
+                }
+                return msg;
+            }
+        };
+        AtomicInteger decoded = new AtomicInteger();
+        Message.Decoder<Message.Request> decoder = new FixedDecoder()
+        {
+            @Override
+            Message.Request decode(Channel channel, Envelope source)
+            {
+                decoded.incrementAndGet();
+                return super.decode(channel, source);
+            }
+        };
+        Predicate<ErrorMessage> errorCheck =
+            error -> error.error.getMessage().contains("unrecoverable CRC mismatch detected in frame body");
+        testFrameCorruption(2, Codec.crc(alloc), envelopeProvider, corruptor, 0, decoder, true, errorCheck);
+        assertEquals(0, decoded.get());
     }
 
     @Test
@@ -454,6 +589,18 @@ public class CQLConnectionTest
                                      Message.Decoder<Message.Request> requestDecoder,
                                      Predicate<ErrorMessage> errorPredicate)
     {
+        testFrameCorruption(messageCount, codec, envelopeProvider, transform, expectedBytesAllocated, requestDecoder, false, errorPredicate);
+    }
+
+    private void testFrameCorruption(int messageCount,
+                                     Codec codec,
+                                     IntFunction<Envelope> envelopeProvider,
+                                     Function<ByteBuf, ByteBuf> transform,
+                                     long expectedBytesAllocated,
+                                     Message.Decoder<Message.Request> requestDecoder,
+                                     boolean framePerEnvelopeInOneWrite,
+                                     Predicate<ErrorMessage> errorPredicate)
+    {
         AllocationObserver observer = new AllocationObserver(false);
         InboundProxyHandler.Controller controller = new InboundProxyHandler.Controller();
 
@@ -476,8 +623,18 @@ public class CQLConnectionTest
             // Only install the transform after protocol negotiation is complete
             controller.withPayloadTransform(transform);
 
-            for (int i = 0; i < messageCount; i++)
-                client.send(envelopeProvider.apply(i));
+            if (framePerEnvelopeInOneWrite)
+            {
+                List<Envelope> envelopes = new ArrayList<>();
+                for (int i = 0; i < messageCount; i++)
+                    envelopes.add(envelopeProvider.apply(i));
+                client.sendFramePerEnvelopeInOneWrite(envelopes);
+            }
+            else
+            {
+                for (int i = 0; i < messageCount; i++)
+                    client.send(envelopeProvider.apply(i));
+            }
 
             client.awaitResponses();
             // Client has disconnected
@@ -490,6 +647,8 @@ public class CQLConnectionTest
             assertTrue(errorPredicate.test((ErrorMessage) response));
 
             observer.verifier().accept(expectedBytesAllocated);
+            // the server closed the connection and released its resources
+            assertTrue(observer.released.await(10, TimeUnit.SECONDS));
         }
         catch (Exception e)
         {
@@ -529,11 +688,16 @@ public class CQLConnectionTest
 
     private IntFunction<Envelope> mutatedEnvelopeProvider(IntPredicate streamIdMatcher, Consumer<ByteBuffer> headerMutator)
     {
+        return mutatedEnvelopeProvider(streamIdMatcher, headerMutator, 100, 1024);
+    }
+
+    private IntFunction<Envelope> mutatedEnvelopeProvider(IntPredicate streamIdMatcher, Consumer<ByteBuffer> headerMutator, int minSize, int maxSize)
+    {
         // enables tests to mutate Envelope headers as they're serialized into a Frame
         // payload. For instance, a test may modify the header length or set the opcode
         // to something invalid to simulate a buggy client. Frame level CRCs will remain
         // valid, so this can be used to exercise the CQL encoding layer.
-        return (i) -> new MutableEnvelope(randomEnvelope(i, Message.Type.OPTIONS))
+        return (i) -> new MutableEnvelope(randomEnvelope(i, Message.Type.OPTIONS, minSize, maxSize))
         {
             @Override
             Consumer<ByteBuffer> headerTransform()
@@ -549,6 +713,20 @@ public class CQLConnectionTest
     private void flipBit(ByteBuf buf, int index)
     {
         buf.setByte(index, buf.getByte(index) ^ (1 << 4));
+    }
+
+    private static class FailingOutboundHandler extends ChannelOutboundHandlerAdapter
+    {
+        final List<Message.Type> written = new ArrayList<>();
+
+        @Override
+        public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise)
+        {
+            Envelope envelope = (Envelope) msg;
+            written.add(envelope.header.type);
+            envelope.release();
+            promise.setFailure(new IOException("write failed"));
+        }
     }
 
     private static class MutableEnvelope extends Envelope
@@ -775,6 +953,7 @@ public class CQLConnectionTest
                 public void release()
                 {
                     delegate.release();
+                    allocationObserver.released.signalAll();
                 }
             };
         }
@@ -789,6 +968,7 @@ public class CQLConnectionTest
     {
         volatile InstrumentedLimit endpoint;
         volatile InstrumentedLimit global;
+        final SimpleCondition released = new SimpleCondition();
 
         final boolean strict;
 
@@ -1096,6 +1276,20 @@ public class CQLConnectionTest
         {
             flusher.enqueue(request);
             sendSize += request.header.bodySizeInBytes;
+        }
+
+        void sendFramePerEnvelopeInOneWrite(List<Envelope> requests)
+        {
+            for (Envelope request : requests)
+            {
+                FrameEncoder.Payload payload = codec.encoder.allocator().allocate(true, CQLMessageHandler.envelopeSize(request.header));
+                request.encodeInto(payload.buffer);
+                payload.finish();
+                request.release();
+                channel.write(payload);
+                sendSize += request.header.bodySizeInBytes;
+            }
+            channel.flush();
         }
 
         private void awaitResponses() throws InterruptedException
