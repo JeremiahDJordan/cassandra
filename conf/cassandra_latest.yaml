@@ -1225,6 +1225,12 @@ concurrent_compactors: 8
 # Number of simultaneous materialized view builder tasks to allow.
 concurrent_materialized_view_builders: 1
 
+# Whether the threads of compactions, repair validations, materialized view builds, cache cleanups and secondary index
+# builds run at a lower priority than the threads serving requests, so that requests take precedence when the CPUs are
+# busy, at the cost of compaction falling behind under sustained load. Set it to false to give compaction the same
+# priority as requests. It depends on -XX:ThreadPriorityPolicy=1, which the shipped jvm options set. Applied at startup.
+compaction_low_thread_priority_enabled: true
+
 # Throttles compaction to the given total throughput across the entire
 # system. The faster you insert data, the faster you need to compact in
 # order to keep the sstable count down, but in general, setting this to
