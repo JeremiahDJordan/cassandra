@@ -1505,6 +1505,16 @@ public class NodeProbe implements AutoCloseable
         return ssProxy.getConcurrentCompactors();
     }
 
+    public String getCompactionThreadPriority()
+    {
+        return ssProxy.getCompactionThreadPriority();
+    }
+
+    public String setCompactionThreadPriority(String priority)
+    {
+        return ssProxy.setCompactionThreadPriority(priority);
+    }
+
     public void setConcurrentViewBuilders(int value)
     {
         ssProxy.setConcurrentViewBuilders(value);
