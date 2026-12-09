@@ -182,7 +182,7 @@ public class BtiTableReaderLoadingBuilder extends SortedTableReaderLoadingBuilde
 
         try (KeyReader keyReader = createKeyReader(statsMetadata))
         {
-            bf = FilterFactory.getFilter(filterKeys(statsMetadata.zeroCopyMetadata, statsMetadata.totalRows),
+            bf = FilterFactory.getFilter(filterKeys(statsMetadata.zeroCopyMetadata, statsMetadata.estimatedPartitionSize.count()),
                                          tableMetadataRef.getLocal().params.bloomFilterFpChance);
 
             while (!keyReader.isExhausted())
@@ -203,16 +203,16 @@ public class BtiTableReaderLoadingBuilder extends SortedTableReaderLoadingBuilde
     }
 
     /**
-     * The number of keys to size a rebuilt filter for: the row counts in the stats of a zero-copy slice are those of
-     * the original sstable, so use the key estimate of the slice when it is positive, the total rows otherwise. The
+     * The number of keys to size a rebuilt filter for: the counts in the stats of a zero-copy slice are those of the
+     * original sstable, so use the key estimate of the slice when it is positive, the partition count otherwise. The
      * estimate may be slightly below the actual key count, which only raises the false positive rate a little.
      */
     @VisibleForTesting
-    static long filterKeys(ZeroCopyMetadata zeroCopyMetadata, long totalRows)
+    static long filterKeys(ZeroCopyMetadata zeroCopyMetadata, long partitions)
     {
         if (zeroCopyMetadata.exists() && zeroCopyMetadata.estimatedKeys() > 0)
             return zeroCopyMetadata.estimatedKeys();
-        return totalRows;
+        return partitions;
     }
 
     /**
