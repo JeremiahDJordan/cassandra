@@ -19,17 +19,28 @@ package org.apache.cassandra.distributed.test;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.test.sai.SAIUtil;
 import org.apache.cassandra.metrics.TableMetrics;
+import org.apache.cassandra.service.StorageService;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
@@ -355,6 +366,62 @@ public class GroupByShortReadProtectionTest extends TestBaseImpl
                 mismatches.add(query + ": " + requests + " short read or replica filtering protection requests");
         }
         assertThat(mismatches).isEmpty();
+    }
+
+    /**
+     * With endpoint grouping, a replica that stops at the byte size of an aggregation sub-page in a token range doesn't
+     * read its later ranges. In a keyspace with RF 2, a node has the rows of a partition that the other replica of its
+     * range deletes, and the only copy of a partition of a later range whose other replica is another node.
+     */
+    @Test
+    public void testReplicaStoppedAtSubPageSizeBeforeLaterRanges()
+    {
+        String keyspace = KEYSPACE + "_rf2";
+        String table = keyspace + ".sub_page_groups";
+        CLUSTER.schemaChange("CREATE KEYSPACE " + keyspace + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
+        CLUSTER.schemaChange("CREATE TABLE " + table + " (k int, c int, a int, PRIMARY KEY (k, c)) WITH read_repair = 'NONE'");
+        CLUSTER.schemaChange("CREATE INDEX ON " + table + "(a) USING 'sai'");
+        SAIUtil.waitForIndexQueryableOnFirstNode(CLUSTER, keyspace);
+
+        // keys in token order, and the nodes replicating each
+        List<Integer> keys = CLUSTER.get(1).callOnInstance(() -> IntStream.range(0, 20).boxed()
+                                                                           .sorted(Comparator.comparing(k -> DatabaseDescriptor.getPartitioner().getToken(Int32Type.instance.decompose(k))))
+                                                                           .collect(Collectors.toList()));
+        Map<Integer, Set<Integer>> replicas = new HashMap<>();
+        for (int node : ALL_NODES)
+            for (int k : CLUSTER.get(node).callOnInstance(() -> keys.stream()
+                                                                    .filter(key -> StorageService.instance.getNaturalReplicasForToken(keyspace, "sub_page_groups", String.valueOf(key)).selfIfPresent() != null)
+                                                                    .collect(Collectors.toList())))
+                replicas.computeIfAbsent(k, key -> new HashSet<>()).add(node);
+
+        // the first key, and the next one with other replicas, which have a node in common
+        int deleted = keys.get(0);
+        int later = keys.stream().filter(k -> !replicas.get(k).equals(replicas.get(deleted))).findFirst().get();
+        Set<Integer> common = new HashSet<>(replicas.get(deleted));
+        common.retainAll(replicas.get(later));
+        int node = common.iterator().next();
+        for (int c = 0; c < 100; c++)
+            CLUSTER.get(node).executeInternal("INSERT INTO " + table + " (k, c, a) VALUES (?, ?, 1) USING TIMESTAMP 1", deleted, c);
+        for (int replica : replicas.get(deleted))
+            if (replica != node)
+                CLUSTER.get(replica).executeInternal("DELETE FROM " + table + " USING TIMESTAMP 2 WHERE k = ?", deleted);
+        CLUSTER.get(node).executeInternal("INSERT INTO " + table + " (k, c, a) VALUES (?, 0, 1) USING TIMESTAMP 1", later);
+
+        int subPageBytes = CLUSTER.get(1).callOnInstance(() -> DatabaseDescriptor.getAggregationSubPageSize().bytes());
+        CLUSTER.get(1).runOnInstance(() -> DatabaseDescriptor.setAggregationSubPageSize(PageSize.inBytes(1024)));
+        try
+        {
+            List<String> mismatches = new ArrayList<>();
+            for (int pageSize : new int[]{ 0, 100 })
+                check("SELECT k, count(*) FROM " + table + " WHERE a = 1 GROUP BY k", "", ConsistencyLevel.ALL, pageSize,
+                      new Object[][]{ row(later, 1L) }, mismatches);
+            assertThat(mismatches).isEmpty();
+        }
+        finally
+        {
+            CLUSTER.get(1).runOnInstance(() -> DatabaseDescriptor.setAggregationSubPageSize(PageSize.inBytes(subPageBytes)));
+            CLUSTER.schemaChange("DROP KEYSPACE " + keyspace);
+        }
     }
 
     private static long protectionRequests(String table)
