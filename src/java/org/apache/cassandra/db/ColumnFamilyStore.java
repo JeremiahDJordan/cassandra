@@ -1699,7 +1699,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
                 return session != null && sessions.contains(session);
             };
             CleanupSummary summary = runWithCompactionsDisabled(() -> compactionStrategyManager.releaseRepairData(sessions),
-                                                                predicate, false, true, true);
+                                                                predicate, false, false, true);
             if (summary == null)
             {
                 logger.warn("Unable to cancel in-progress compactions for {}.{}, could not force release repair data for sessions {}",
@@ -2448,7 +2448,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
      * @param callable what to do when compactions are paused
      * @param sstablesPredicate which sstables should we cancel compactions for
      * @param interruptValidation if we should interrupt validation compactions
-     * @param interruptViews if we should interrupt view compactions
+     * @param interruptViews if we should interrupt view compactions and view builds
      * @param interruptIndexes if we should interrupt compactions on indexes. NOTE: if you set this to true your sstablePredicate
      *                         must be able to handle LocalPartitioner sstables!
      */
@@ -2471,7 +2471,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
                  CompactionManager.CompactionPauser pausedStrategies = pauseCompactionStrategies(toInterruptFor))
             {
                 // interrupt in-progress compactions
-                CompactionManager.instance.interruptCompactionForCFs(toInterruptFor, sstablesPredicate, interruptValidation);
+                CompactionManager.instance.interruptCompactionForCFs(toInterruptFor, sstablesPredicate, interruptValidation, interruptViews);
                 CompactionManager.instance.waitForCessation(toInterruptFor, sstablesPredicate);
 
                 // doublecheck that we finished, instead of timing out
