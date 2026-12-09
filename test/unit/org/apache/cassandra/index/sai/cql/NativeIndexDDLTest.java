@@ -764,6 +764,78 @@ public class NativeIndexDDLTest extends SAITester
     }
 
     @Test
+    public void shouldRejectQueriesAfterTruncateThatKeepsUnindexedSSTable() throws Throwable
+    {
+        verifyTruncateAfterIndexInitializationFailure(KeptSSTable.NOT_INDEXED);
+    }
+
+    @Test
+    public void shouldMakeIndexQueryableAfterTruncateThatKeepsIndexedSSTable() throws Throwable
+    {
+        verifyTruncateAfterIndexInitializationFailure(KeptSSTable.INDEXED);
+    }
+
+    private enum KeptSSTable
+    {
+        NOT_INDEXED,
+        INDEXED
+    }
+
+    private void verifyTruncateAfterIndexInitializationFailure(KeptSSTable kept) throws Throwable
+    {
+        createTable(CREATE_TABLE_TEMPLATE);
+        disableCompaction(KEYSPACE);
+
+        int rowCount = 10;
+        for (int i = 0; i < rowCount; i++)
+            execute("INSERT INTO %s (id1, v1, v2) VALUES ('" + i + "', " + i + ", '0')");
+        flush();
+
+        String index = kept == KeptSSTable.NOT_INDEXED ? null : createIndexWithFailedInitialBuild();
+
+        // hold the truncation after it has picked the time before which it drops SSTables
+        Injections.Barrier delayTruncate = Injections.newBarrier("delayTruncate", 2, false)
+                                                     .add(InvokePointBuilder.newInvokePoint().onClass(ColumnFamilyStore.class).onMethod("runWithCompactionsDisabled"))
+                                                     .build();
+        Injections.inject(delayTruncate);
+        try
+        {
+            CompletableFuture<Void> truncate = CompletableFuture.runAsync(() -> truncate(false));
+            waitForAssert(() -> assertEquals(1, delayTruncate.getCount()));
+
+            for (int i = rowCount; i < rowCount * 2; i++)
+                execute("INSERT INTO %s (id1, v1, v2) VALUES ('" + i + "', " + i + ", '0')");
+            flush();
+
+            if (kept == KeptSSTable.NOT_INDEXED)
+                index = createIndexWithFailedInitialBuild();
+
+            assertFalse(truncate.isDone());
+            delayTruncate.countDown();
+            truncate.get(30, TimeUnit.SECONDS);
+            assertEquals(1, getCurrentColumnFamilyStore().getLiveSSTables().size());
+
+            if (kept == KeptSSTable.NOT_INDEXED)
+                assertThatThrownBy(() -> executeNet("SELECT id1 FROM %s WHERE v1>=0")).isInstanceOf(ReadFailureException.class);
+            else
+                assertEquals(rowCount, executeNet("SELECT id1 FROM %s WHERE v1>=0").all().size());
+        }
+        finally
+        {
+            delayTruncate.countDown();
+        }
+    }
+
+    private String createIndexWithFailedInitialBuild() throws Throwable
+    {
+        Injections.inject(failNDIInitialializaion);
+        String index = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v1"));
+        waitForIndexBuilds(index);
+        assertThatThrownBy(() -> executeNet("SELECT id1 FROM %s WHERE v1>=0")).isInstanceOf(ReadFailureException.class);
+        return index;
+    }
+
+    @Test
     public void testAwaitInitialIndexBuilds() throws Throwable
     {
         // setup table and SAI
