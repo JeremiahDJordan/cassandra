@@ -881,6 +881,19 @@ public interface StorageServiceMBean extends NotificationEmitter
     public int getConcurrentCompactors();
     public void setConcurrentCompactors(int value);
 
+    /**
+     * @return the priority of the compaction threads: "low", "normal", or how many running threads stay at low
+     * priority after it was raised
+     */
+    public String getCompactionThreadPriority();
+
+    /**
+     * Sets the priority of the compaction threads, "low" (below request threads) or "normal".
+     *
+     * @return the priority after the change, as {@link #getCompactionThreadPriority()} reports it
+     */
+    public String setCompactionThreadPriority(String priority);
+
     public void bypassConcurrentValidatorsLimit();
     public void enforceConcurrentValidatorsLimit();
     public boolean isConcurrentValidatorsLimitEnforced();
