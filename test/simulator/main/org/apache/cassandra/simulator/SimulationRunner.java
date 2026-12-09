@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.ToDoubleFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -325,6 +326,7 @@ public class SimulationRunner
         public void run(B builder) throws IOException
         {
             beforeAll();
+            AtomicReference<Throwable> uncaughtError = new AtomicReference<>();
             Thread.setDefaultUncaughtExceptionHandler((th, e) -> {
                 boolean isInterrupt = false;
                 Throwable t = e;
@@ -334,7 +336,11 @@ public class SimulationRunner
                     t = t.getCause();
                 }
                 if (!isInterrupt)
+                {
+                    if (e instanceof Error)
+                        uncaughtError.compareAndSet(null, e);
                     logger.error("Uncaught exception on {}", th, e);
+                }
                 if (e instanceof Error)
                     throw (Error) e;
             });
@@ -345,7 +351,12 @@ public class SimulationRunner
             for (int i = 0 ; i < simulationCount ; ++i)
             {
                 cleanup();
+                uncaughtError.set(null);
                 run(seed, builder);
+                // an error on a thread outside the simulation, e.g. a JDK pool, doesn't reach the simulation's failures
+                Throwable error = uncaughtError.getAndSet(null);
+                if (error != null)
+                    throw new SimulationException(seed, "Uncaught error during the simulation", error);
                 ++seed;
             }
         }
