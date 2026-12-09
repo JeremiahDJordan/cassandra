@@ -534,6 +534,14 @@ Upgrading
       created, and every node fails to load it at a restart. Before restarting a node with such a view, save the
       view's definition, drop the view and wait for schema agreement; create it again once every node runs this
       release.
+    - To take fewer round trips, short read protection asks the replicas of filtering queries for twice as many rows
+      as the previous time, up to 4096 rows per request whatever their size, and each request also stops at the byte
+      limit of the read, if it has one (a page size in bytes, or the page weight guardrail). This applies to the
+      queries whose candidate rows the coordinator caches by whole partitions (replica filtering protection): queries
+      over several partitions, queries without a limit or page size, and partition-restricted queries with a
+      per-partition limit, GROUP BY or a restriction on a static column, including those that filter on a single
+      column. It also applies to the queries whose row filter replicas may relax (CASSANDRA-19018), as Apache
+      Cassandra 5.0 replicas do.
     - Storage-attached indexes (SAI) on DESC clustering columns of type inet, varint or decimal now index their values
       in non-reversed order, as Apache Cassandra 5.0 does, so range queries through them return the right rows, and
       flushing an inet or varint index and querying a flushed decimal one work (CASSANDRA-20100). The
