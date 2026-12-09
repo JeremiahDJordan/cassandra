@@ -18,12 +18,15 @@ package org.apache.cassandra.distributed.test.sai;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
@@ -46,7 +49,9 @@ import static org.junit.Assert.assertTrue;
  * static values. With RF 2 the deletion is on node 2; with RF 3 on nodes 2 and 3, so that any QUORUM has it. Each query
  * is run at QUORUM and ALL, unpaged and paged, with LIMIT and PER PARTITION LIMIT, with and without indexes, with and
  * without read repair, from memtables and SSTables, against the same query on a table that holds only the live data.
+ * The tests run with non-strict replica filtering disabled and enabled.
  */
+@RunWith(Parameterized.class)
 public class StaticDisjunctionReplicaDivergenceTest extends TestBaseImpl
 {
     private static final String SCHEMA = " (pk int, ck int, v int, r set<int>, st int static, sx int static, " +
@@ -149,6 +154,15 @@ public class StaticDisjunctionReplicaDivergenceTest extends TestBaseImpl
         "INSERT INTO %s (pk, st, sx) VALUES (48, 5, 1)",
     };
 
+    @Parameterized.Parameter
+    public boolean nonStrict;
+
+    @Parameterized.Parameters(name = "nonStrict={0}")
+    public static Collection<Object[]> parameters()
+    {
+        return SAIUtil.nonStrictReplicaFilteringModes();
+    }
+
     @Test
     public void testTwoReplicas() throws Throwable
     {
@@ -165,11 +179,11 @@ public class StaticDisjunctionReplicaDivergenceTest extends TestBaseImpl
     {
         try (Cluster cluster = init(Cluster.build(replicas)
                                            .withConfig(config ->
-                                                       config
-                                                             .set("hinted_handoff_enabled", false)
-                                                             .set("read_request_timeout", "60s")
-                                                             .set("range_request_timeout", "60s")
-                                                             .with(GOSSIP).with(NETWORK))
+                                                       SAIUtil.withNonStrictReplicaFiltering(config, nonStrict)
+                                                              .set("hinted_handoff_enabled", false)
+                                                              .set("read_request_timeout", "60s")
+                                                              .set("range_request_timeout", "60s")
+                                                              .with(GOSSIP).with(NETWORK))
                                            .start(), replicas))
         {
             List<String> tables = new ArrayList<>();
