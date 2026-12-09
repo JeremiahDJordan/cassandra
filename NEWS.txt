@@ -535,6 +535,14 @@ Upgrading
       created, and every node fails to load it at a restart. Before restarting a node with such a view, save the
       view's definition, drop the view and wait for schema agreement; create it again once every node runs this
       release.
+    - To take fewer round trips, short read protection asks the replicas of filtering queries for twice as many rows
+      as the previous time, up to 4096 rows per request whatever their size, and each request also stops at the byte
+      limit of the read, if it has one (a page size in bytes, or the page weight guardrail), except for GROUP BY
+      queries. This applies to the queries whose candidate rows the coordinator caches by whole partitions (replica
+      filtering protection): queries over several partitions, queries without a limit or page size, and
+      partition-restricted queries with a per-partition limit, GROUP BY or a restriction on a static column, including
+      those that filter on a single column. It also applies to the queries whose row filter replicas may relax
+      (CASSANDRA-19018), as Apache Cassandra 5.0 replicas do.
     - Storage-attached indexes (SAI) enforce the sai_string_term_size_*, sai_frozen_term_size_* and
       sai_vector_term_size_* guardrails (CASSANDRA-19493): by default a client write of an indexed string or frozen
       term over 1KiB gets a warning and one over 8KiB fails, as does a vector over 32KiB, instead of being left
