@@ -95,8 +95,17 @@ New features
     - Compaction threads run at a lower priority than the threads serving requests again, as they did before Apache
       Cassandra 4.1, so that requests take precedence when the CPUs are busy. This covers compactions, repair
       validations, materialized view builds, cache cleanups and secondary index builds. The new cassandra.yaml setting
-      compaction_low_thread_priority_enabled (true by default) set to false gives them the same priority as requests.
-      The lower priority depends on -XX:ThreadPriorityPolicy=1, which the shipped jvm options set.
+      compaction_low_thread_priority_enabled (true by default) set to false gives them the same priority as requests. On
+      Linux the lower priority is nice 4 instead of 0, with -XX:ThreadPriorityPolicy=1, which the shipped jvm options
+      set. nodetool getcompactionthreadpriority and setcompactionthreadpriority read and change it at runtime. Lowering
+      applies to running threads. Raising gives new compaction threads normal priority, but where the operating system
+      doesn't let a process raise the priority of its threads (Linux without CAP_SYS_NICE), running compaction threads,
+      and threads they start, stay at the lower priority until they exit; nodetool getcompactionthreadpriority then
+      reports "normal; N running compaction threads still at low priority until they exit". Unless the process may raise
+      the priority of its threads, a thread of another pool that a compaction thread at the lower priority starts keeps
+      the lower priority for as long as it lives: for example a request thread started by a materialized view build's
+      local write, or a memtable flush thread started by the flush before a repair validation. DataStax 4.0 behaves the
+      same way.
     - Storage-attached indexes (SAI) on non-tokenized string columns support LIKE restrictions with the '%' and
       '_' wildcards and optional escaping with ESCAPE, e.g. LIKE 'a!_%' ESCAPE '!'. No index rebuild, new index
       version or messaging change is needed.
