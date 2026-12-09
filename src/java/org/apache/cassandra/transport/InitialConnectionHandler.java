@@ -40,6 +40,7 @@ import org.apache.cassandra.net.AsyncChannelPromise;
 import org.apache.cassandra.transport.messages.ErrorMessage;
 import org.apache.cassandra.transport.messages.StartupMessage;
 import org.apache.cassandra.transport.messages.SupportedMessage;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 
 /**
  * Added to the Netty pipeline whenever a new Channel is initialized. This handler only processes
@@ -171,9 +172,9 @@ public class InitialConnectionHandler extends ByteToMessageDecoder
                         }
                         else
                         {
-                            ErrorMessage message = ErrorMessage.fromTransportException(new ProtocolException(String.format("Unexpected error %s", error.getMessage())));
-                            Envelope encoded = message.encode(version, streamId);
-                            ctx.writeAndFlush(encoded);
+                            JVMStabilityInspector.inspectThrowable(error);
+                            // the exception handler answers on the STARTUP's stream, and counts and logs the error
+                            ctx.fireExceptionCaught(ErrorMessage.wrap(error, streamId));
                         }
                     });
                     break;
