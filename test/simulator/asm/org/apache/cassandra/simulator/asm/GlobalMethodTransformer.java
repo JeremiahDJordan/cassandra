@@ -112,6 +112,11 @@ class GlobalMethodTransformer extends MethodVisitor
             transformer.witness(TransformationKind.LOCK_SUPPORT);
             super.visitMethodInsn(Opcodes.INVOKESTATIC, "org/apache/cassandra/simulator/systems/InterceptorOfSystemMethods$Global", name, descriptor, false);
         }
+        else if (globalMethods && opcode == Opcodes.INVOKESTATIC && owner.equals("java/lang/Thread") && name.equals("yield"))
+        {
+            transformer.witness(GLOBAL_METHOD);
+            super.visitMethodInsn(Opcodes.INVOKESTATIC, "org/apache/cassandra/simulator/systems/InterceptorOfSystemMethods$Global", "yieldThread", descriptor, false);
+        }
         else if (globalClock && opcode == Opcodes.INVOKESTATIC && name.equals("timestampMicros") && owner.equals("org/apache/cassandra/utils/FBUtilities"))
         {
             transformer.witness(GLOBAL_METHOD);
