@@ -562,7 +562,19 @@ public class BackgroundCompactionRunner implements Runnable
 
     private CompletableFuture<Void> startUpgradeTasks(ColumnFamilyStore cfs)
     {
+        // as for compaction tasks, don't modify sstable lists while compactions are paused
+        if (!cfs.isCompactionActive())
+            return null;
+
         AbstractCompactionTask upgradeTask = getUpgradeSSTableTask(cfs);
+
+        if (upgradeTask != null && !cfs.isCompactionActive())
+        {
+            logger.debug("Upgrade task not issued because compaction is not active.");
+            ongoingUpgrades.decrementAndGet();
+            Throwables.maybeFail(upgradeTask.rejected(null));
+            return null;
+        }
 
         if (upgradeTask != null)
         {
