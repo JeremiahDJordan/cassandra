@@ -248,14 +248,17 @@ public class RowFilter
      * #dataStaxOnlyFeature()}) while a node that the read can contact is, or may be, on a messaging version below
      * {@link MessagingService#VERSION_DS_10}: known to be below it, or alive with an unknown version. LIKE has its own
      * gate. This doesn't know whether the query is sent to other nodes, so queries that only run locally are rejected
-     * too. A filter that matches no row is accepted, as its query reads nothing.
+     * too. A filter that matches no row is accepted, as its query reads nothing. Nothing is checked with
+     * {@code new_feature_peer_version_check: none}.
      *
      * @param filteredBySAI whether the replicas filter the read with SAI (see {@link #dataStaxOnlyFeature(boolean)})
      * @throws InvalidRequestException if this filter uses a DataStax-only feature and such a node may be contacted
      */
     public void validateForPeers(String keyspace, ConsistencyLevel consistency, boolean filteredBySAI)
     {
-        if (root.isAlwaysSatisfied() || root.isUnsatisfiable())
+        if (root.isAlwaysSatisfied()
+            || root.isUnsatisfiable()
+            || DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
             return;
 
         // checking the peers is usually cheaper than going through the filter
@@ -304,8 +307,8 @@ public class RowFilter
 
     private static boolean computeMayHavePeersBelowDS10(String keyspace, @Nullable String datacenter)
     {
-        // a live node of unknown version may be an Apache node: count it as one, which is the safe side for this check
-        // (there's no opt-out); a down one can't be sent a read anyway
+        // a live node of unknown version may be an Apache node: count it as one, which is the safe side for this check;
+        // a down one can't be sent a read anyway
         return !DataStaxFeatureSupport.nodesNotSupporting(DataStaxFeatureSupport.readEndpoints(keyspace, datacenter),
                                                           version -> version >= MessagingService.VERSION_DS_10,
                                                           false).isEmpty();

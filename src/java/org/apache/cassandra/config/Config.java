@@ -1264,14 +1264,15 @@ public class Config
 
     /**
      * How the requests using a feature that older nodes don't support, or evaluate differently, check the messaging
-     * versions of the other nodes (see {@code org.apache.cassandra.gms.DataStaxFeatureSupport}): LIKE restrictions,
-     * which every node that the query can contact must evaluate the same way, and CREATE INDEX on blob values, which
+     * versions of the other nodes (see {@code org.apache.cassandra.gms.DataStaxFeatureSupport}): LIKE restrictions
+     * and the DataStax-only SELECT features, which every node that the query can contact must evaluate the same way,
+     * ANN options, index hints and SAI optimizer options, which they must read, and CREATE INDEX on blob values, which
      * every node must support.
      */
     public enum NewFeaturePeerVersionCheck
     {
         /**
-         * Every node involved must speak messaging version DS 21 or a later DataStax version.
+         * Every node involved must speak a messaging version that supports the feature.
          */
         messaging,
         /**
