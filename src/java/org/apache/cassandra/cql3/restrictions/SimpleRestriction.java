@@ -203,7 +203,7 @@ public final class SimpleRestriction implements SingleRestriction
 
         for (Index index : indexes)
         {
-            if (index.supportsExpression(column, operator))
+            if (isSupportedBy(index, column))
                 return true;
         }
         return false;
@@ -227,24 +227,28 @@ public final class SimpleRestriction implements SingleRestriction
         if (isOnToken())
             return false;
 
+        for (ColumnMetadata column : columns())
+        {
+            if (isSupportedBy(index, column))
+                return true;
+        }
+        return false;
+    }
+
+    private boolean isSupportedBy(Index index, ColumnMetadata column)
+    {
         // For map element expressions, check if the index explicitly supports them.
         if (columnsExpression.isMapElementExpression())
         {
-            // If the index directly supports map element expressions, return true
             if (index.supportsMapElementExpression())
-                return true;
+                return operator == Operator.EQ && index.dependsOn(column);
 
             // Supports post-filtering only and require ALLOW FILTERING
             if (index.supportsFilteringOnMapElementExpression())
                 return false;
         }
 
-        for (ColumnMetadata column : columns())
-        {
-            if (index.supportsExpression(column, operator))
-                return true;
-        }
-        return false;
+        return index.supportsExpression(column, operator);
     }
 
     @Override

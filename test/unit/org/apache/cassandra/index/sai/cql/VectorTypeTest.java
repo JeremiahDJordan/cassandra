@@ -29,6 +29,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
@@ -624,6 +625,62 @@ public class VectorTypeTest extends VectorTester
     }
 
     @Test
+    public void testFilteringOnVectorEqualityWithAnn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, x int, v vector<float, 2>, v2 vector<float, 2>, PRIMARY KEY(pk))");
+        createIndex("CREATE CUSTOM INDEX ON %s(x) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(v2) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+
+        for (int i = 0; i < 10; i++)
+            execute("INSERT INTO %s (pk, x, v, v2) VALUES (?, ?, ?, ?)",
+                    i, i % 2, vector((float) i, (float) i), vector((float) (i % 3), (float) (i % 3)));
+
+        // The index on v2 only serves ANN ordering, so equality on v2 is applied by filtering.
+        beforeAndAfterFlush(() -> {
+            assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
+                                 "SELECT pk FROM %s WHERE v2 = [1, 1] ORDER BY v ANN OF [5.1, 5.1] LIMIT 2");
+            assertRows(execute("SELECT pk FROM %s WHERE v2 = [1, 1] ORDER BY v ANN OF [5.1, 5.1] LIMIT 2 ALLOW FILTERING"),
+                       row(4), row(7));
+            assertRows(execute("SELECT pk FROM %s WHERE x = 1 AND v2 = [1, 1] ORDER BY v ANN OF [5.1, 5.1] LIMIT 2 ALLOW FILTERING"),
+                       row(7), row(1));
+        });
+    }
+
+    @Test
+    public void testFilteringOnIndexedVectorClusteringColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck vector<float, 2>, v vector<float, 2>, PRIMARY KEY(pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(ck) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, [1, 2], [1, 2])");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (2, [1, 3], [1, 3])");
+
+        beforeAndAfterFlush(() -> {
+            assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
+                                 "SELECT pk FROM %s WHERE ck = [1, 2]");
+            assertRows(execute("SELECT pk FROM %s WHERE ck = [1, 2] ALLOW FILTERING"), row(1));
+            assertRows(execute("SELECT pk FROM %s WHERE ck = [1, 2] ORDER BY v ANN OF [1, 2] LIMIT 5 ALLOW FILTERING"), row(1));
+        });
+    }
+
+    @Test
+    public void testAnnOnVectorClusteringColumnWithFilteringOnLaterColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck vector<float, 2>, c0 int, c1 int, PRIMARY KEY(pk, ck, c0, c1))");
+        createIndex("CREATE CUSTOM INDEX ON %s(ck) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(c1) USING 'StorageAttachedIndex'");
+
+        execute("INSERT INTO %s (pk, ck, c0, c1) VALUES (1, [1, 2], 0, 7)");
+        execute("INSERT INTO %s (pk, ck, c0, c1) VALUES (1, [3, 4], 0, 7)");
+        execute("INSERT INTO %s (pk, ck, c0, c1) VALUES (1, [1, 2], 1, 8)");
+
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT c0 FROM %s WHERE pk = 1 AND ck = [1, 2] AND c1 = 7 ORDER BY ck ANN OF [3, 4] LIMIT 5 ALLOW FILTERING"),
+                                             row(0)));
+    }
+
+    @Test
     public void testTwoPredicatesWithUnnecessaryAllowFiltering()
     {
         createTable("CREATE TABLE %s (pk int, b int, v vector<float, 3>, PRIMARY KEY(pk, b))");
@@ -731,6 +788,33 @@ public class VectorTypeTest extends VectorTester
             assertRows(execute("SELECT pk FROM %s WHERE m NOT CONTAINS KEY 5 ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"), row(6), row(4), row(7));
             assertRows(execute("SELECT pk FROM %s WHERE e[1] != 'b' ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"), row(6), row(4), row(8));
             assertRows(execute("SELECT pk FROM %s WHERE x > 3 AND x != 5 ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"), row(6), row(4), row(7));
+        });
+    }
+
+    @Test
+    public void testFrozenMapRestrictionsWithAnn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, full_map frozen<map<int, text>>, entries_map frozen<map<int, text>>, " +
+                    "both_map frozen<map<int, text>>, v vector<float, 2>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(FULL(full_map)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(ENTRIES(entries_map)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(FULL(both_map)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(ENTRIES(both_map)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+
+        execute("INSERT INTO %s (pk, full_map, entries_map, both_map, v) VALUES (0, {1: 'b'}, {1: 'b'}, {1: 'b'}, [1, 2])");
+        execute("INSERT INTO %s (pk, full_map, entries_map, both_map, v) VALUES (1, {1: 'c'}, {1: 'c'}, {1: 'c'}, [1, 2.1])");
+        execute("INSERT INTO %s (pk, full_map, entries_map, both_map, v) VALUES (2, {1: 'b', 2: 'd'}, {1: 'b', 2: 'd'}, {1: 'b', 2: 'd'}, [1, 2.2])");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk FROM %s WHERE full_map[1] = 'b' ORDER BY v ANN OF [1, 2] LIMIT 3 ALLOW FILTERING"),
+                       row(0), row(2));
+            assertRows(execute("SELECT pk FROM %s WHERE entries_map = {1: 'b'} ORDER BY v ANN OF [1, 2] LIMIT 3 ALLOW FILTERING"),
+                       row(0));
+            assertRows(execute("SELECT pk FROM %s WHERE both_map[1] = 'b' ORDER BY v ANN OF [1, 2] LIMIT 3"),
+                       row(0), row(2));
+            assertRows(execute("SELECT pk FROM %s WHERE both_map = {1: 'b'} ORDER BY v ANN OF [1, 2] LIMIT 3"),
+                       row(0));
         });
     }
 
