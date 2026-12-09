@@ -28,6 +28,7 @@ import java.util.*;
 import java.util.Objects;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import javax.management.*;
@@ -137,6 +138,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
                                                                                                new NamedThreadFactory("MemtableReclaimMemory"),
                                                                                                "internal");
 
+    private static final AtomicLong failedFlushes = new AtomicLong();
+
     private static final String[] COUNTER_NAMES = new String[]{"table", "count", "error", "value"};
     private static final String[] COUNTER_DESCS = new String[]
     { "keyspace.tablename",
@@ -215,6 +218,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
     final DiskBoundaryManager diskBoundaryManager = new DiskBoundaryManager();
 
     private volatile boolean neverPurgeTombstones = false;
+
+    private final AtomicLong lastFailedFlush = new AtomicLong();
 
     public static void shutdownPostFlushExecutor() throws InterruptedException
     {
@@ -943,6 +948,22 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
         return task;
     }
 
+    /**
+     * @return the number of failed memtable flushes of all tables since this process started
+     */
+    public static long failedFlushes()
+    {
+        return failedFlushes.get();
+    }
+
+    /**
+     * @return {@link #failedFlushes()} as of the last failed flush of this table, or 0 if none failed
+     */
+    public long lastFailedFlush()
+    {
+        return lastFailedFlush.get();
+    }
+
     public CommitLogPosition forceBlockingFlush()
     {
         return FBUtilities.waitOnFuture(forceFlush());
@@ -1084,6 +1105,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean
             }
             catch (Throwable t)
             {
+                lastFailedFlush.accumulateAndGet(failedFlushes.incrementAndGet(), Math::max);
                 JVMStabilityInspector.inspectThrowable(t);
                 postFlush.flushFailure = t;
             }
