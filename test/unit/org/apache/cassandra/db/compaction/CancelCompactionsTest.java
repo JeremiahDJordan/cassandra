@@ -29,16 +29,21 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
 import com.google.common.base.Predicates;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
-import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.Uninterruptibles;
+import net.bytebuddy.ByteBuddy;
+import net.bytebuddy.agent.ByteBuddyAgent;
+import net.bytebuddy.dynamic.loading.ClassReloadingStrategy;
+import net.bytebuddy.implementation.StubMethod;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;
@@ -58,6 +63,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.streaming.PreviewKind;
@@ -65,6 +71,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NonThrowingCloseable;
 import org.apache.cassandra.utils.Throwables;
 
+import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.db.compaction.TableOperation.StopTrigger.UNIT_TESTS;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -421,6 +428,106 @@ public class CancelCompactionsTest extends CQLTester
         return new Murmur3Partitioner.LongToken(t);
     }
 
+    @Test
+    public void testMajorCompactionStopsCompactionOfItsSSTables() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, v int) WITH compaction = {'class': 'UnifiedCompactionStrategy'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int i = 0; i < 4; i++)
+        {
+            execute("INSERT INTO %s (id, v) VALUES (?, ?)", i, i);
+            flush();
+        }
+        Set<SSTableReader> sstables = new HashSet<>(cfs.getLiveSSTables());
+        assertEquals(4, sstables.size());
+
+        TestCompactionTask tct = new TestCompactionTask(cfs, sstables);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        boolean stopRequested;
+        try
+        {
+            tct.start();
+            TableOperation compaction = Iterables.getOnlyElement(getActiveCompactionsForTable(cfs));
+            Future<?> major = executor.submit(() -> cfs.forceMajorCompaction());
+            // the fixture completes on its own after 10 seconds
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!compaction.isStopRequested() && !major.isDone() && System.nanoTime() < deadline)
+                Thread.sleep(10);
+            stopRequested = compaction.isStopRequested();
+            tct.resumeAndJoin();
+            major.get(1, TimeUnit.MINUTES);
+        }
+        finally
+        {
+            tct.resumeAndJoin();
+            executor.shutdownNow();
+        }
+        assertTrue(stopRequested);
+        assertEquals(1, cfs.getLiveSSTables().size());
+        assertTrue(Collections.disjoint(sstables, cfs.getLiveSSTables()));
+    }
+
+    @Test
+    public void testPausedUnifiedCompactionStrategySelectsNoBackgroundTasks() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, v int) WITH compaction = {'class': 'UnifiedCompactionStrategy', 'scaling_parameters': 'T4'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int i = 0; i < 4; i++)
+        {
+            execute("INSERT INTO %s (id, v) VALUES (?, ?)", 0, i);
+            flush();
+        }
+
+        CompactionStrategyContainer container = cfs.getCompactionStrategyContainer();
+        container.pause();
+        try
+        {
+            assertTrue(container.getNextBackgroundTasks(FBUtilities.nowInSeconds()).isEmpty());
+        }
+        finally
+        {
+            container.resume();
+        }
+        Collection<AbstractCompactionTask> tasks = container.getNextBackgroundTasks(FBUtilities.nowInSeconds());
+        assertFalse(tasks.isEmpty());
+        tasks.forEach(task -> task.rejected(null));
+    }
+
+    @Test
+    public void testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled() throws Exception
+    {
+        testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled(MockSchema.newCFS(builder -> builder.compaction(CompactionParams.stcs(Collections.emptyMap()))));
+        testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled(MockSchema.newCFS(builder -> builder.compaction(CompactionParams.ucs(Collections.emptyMap()))));
+    }
+
+    private void testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled(ColumnFamilyStore cfs) throws Exception
+    {
+        List<SSTableReader> sstables = createSSTables(cfs, 3, 0);
+
+        // sstables marked compacting without an operation to stop make runWithCompactionsDisabled, and so
+        // getMaximalTasks, return null once waitForCessation returns
+        LifecycleTransaction txn = cfs.getTracker().tryModify(sstables, OperationType.COMPACTION);
+        assertNotNull(txn);
+        ByteBuddyAgent.install();
+        ClassReloadingStrategy strategy = ClassReloadingStrategy.fromInstalledAgent();
+        new ByteBuddy().redefine(CompactionManager.class)
+                       .method(named("waitForCessation"))
+                       .intercept(StubMethod.INSTANCE)
+                       .make()
+                       .load(CompactionManager.class.getClassLoader(), strategy);
+        try
+        {
+            assertTrue(CompactionManager.instance.submitMaximal(cfs, -1, false).isEmpty());
+        }
+        finally
+        {
+            strategy.reset(CompactionManager.class);
+            txn.abort();
+        }
+    }
+
     private List<SSTableReader> createSSTables(ColumnFamilyStore cfs, int count, int startGeneration)
     {
         List<SSTableReader> sstables = new ArrayList<>();
@@ -445,6 +552,7 @@ public class CancelCompactionsTest extends CQLTester
         private Closeable closeable;
         private CountDownLatch resumeLatch = new CountDownLatch(1);
         private CountDownLatch startedLatch = new CountDownLatch(1);
+        private ExecutorService executor;
         private Future<?> future;
 
 
@@ -488,7 +596,18 @@ public class CancelCompactionsTest extends CQLTester
                 return;
 
             resumeLatch.countDown();
-            Futures.getUnchecked(future);
+            try
+            {
+                future.get(1, TimeUnit.MINUTES);
+            }
+            catch (InterruptedException | ExecutionException | TimeoutException e)
+            {
+                throw new RuntimeException(e);
+            }
+            finally
+            {
+                executor.shutdownNow();
+            }
         }
 
         @Override
@@ -505,7 +624,8 @@ public class CancelCompactionsTest extends CQLTester
 
         public void start()
         {
-            future = Executors.newSingleThreadExecutor().submit(() -> execute());
+            executor = Executors.newSingleThreadExecutor();
+            future = executor.submit(() -> execute());
             Uninterruptibles.awaitUninterruptibly(startedLatch,10, TimeUnit.SECONDS);
         }
     }
