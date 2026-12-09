@@ -103,7 +103,7 @@ final class LogTransaction extends AbstractLogTransaction
      */
     public static final class CorruptTransactionLogException extends RuntimeException
     {
-        public final LogFile txnFile;
+        public final transient LogFile txnFile;
 
         public CorruptTransactionLogException(String message, LogFile txnFile)
         {
