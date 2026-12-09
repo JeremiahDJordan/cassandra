@@ -311,6 +311,22 @@ public class PartitionUpdate extends AbstractBTreePartition
     }
 
     /**
+     * Returns this update decoded again with the current version of its table if it was decoded with an earlier one,
+     * whose comparator and column types may not match values written with a later one.
+     */
+    public PartitionUpdate withTable(TableMetadata current)
+    {
+        if (metadata == current || !metadata.epoch.isBefore(current.epoch))
+            return this;
+        // the rows are in the writer's order, which is the current comparator's; the range tombstones are added again
+        MutableDeletionInfo deletion = new MutableDeletionInfo(deletionInfo.getPartitionDeletion());
+        deletionInfo.rangeIterator(false).forEachRemaining(tombstone -> deletion.add(tombstone, current.comparator));
+        BTreePartitionData data = new BTreePartitionData(holder.columns, holder.tree, deletion, holder.staticRow, holder.stats);
+        PartitionUpdate update = new PartitionUpdate(current, serializedAtEpoch, partitionKey, data, deletion, canHaveShadowedData);
+        return fromBytes(toBytes(update, MessagingService.current_version), MessagingService.current_version);
+    }
+
+    /**
      * Deserialize a partition update from a provided byte buffer.
      *
      * @param bytes the byte buffer that contains the serialized update.
