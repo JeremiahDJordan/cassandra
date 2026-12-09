@@ -28,7 +28,9 @@ import org.junit.Test;
 
 import org.apache.cassandra.io.util.File;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class CommitLogSegmentHandlerTest
@@ -47,11 +49,9 @@ public class CommitLogSegmentHandlerTest
     }
 
     @After
-    public void tearDown() throws IOException
+    public void tearDown()
     {
-        if (testFile.exists())
-            testFile.delete();
-        Files.deleteIfExists(tempDir);
+        new File(tempDir).deleteRecursive();
     }
 
     @Test
@@ -84,5 +84,21 @@ public class CommitLogSegmentHandlerTest
         assertTrue("Test file should exist before handling", testFile.exists());
         handler.handleReplayedSegment(testFile, true, true);
         assertTrue("File should be kept when has both invalid and failed mutations", testFile.exists());
+    }
+
+    @Test
+    public void testHandleReplayedSegmentAfterFailedFlushMovesFileWithInvalidMutations()
+    {
+        File moved = handler.handleReplayedSegment(testFile, true, false, true);
+        assertFalse("File should be moved after a failed flush", testFile.exists());
+        assertEquals(new File(tempDir.resolve(CommitLog.UNFLUSHED_REPLAY_DIRECTORY).resolve("test_segment.log")), moved);
+        assertTrue(moved.exists());
+    }
+
+    @Test
+    public void testHandleReplayedSegmentAfterFailedFlushKeepsFileWithFailedMutations()
+    {
+        assertNull(handler.handleReplayedSegment(testFile, true, true, true));
+        assertTrue("File should be kept when has failed mutations", testFile.exists());
     }
 }
