@@ -1156,9 +1156,14 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
 
     private void uncaughtException(I instance, Thread thread, Throwable error)
     {
-        // should no longer be possible given this is called from a ThreadGroup, but just in case
+        // a thread can join a node's group without its class loader, e.g. a ForkJoinPool.commonPool worker
+        // created by the node's thread, so the instance can't handle the error, but it still fails the test
         if (!(thread.getContextClassLoader() instanceof InstanceClassLoader))
+        {
+            logger.error("Uncaught exception in thread {}", thread, error);
+            maybeAddUncaughtExceptions(error, instance);
             return;
+        }
 
         try
         {

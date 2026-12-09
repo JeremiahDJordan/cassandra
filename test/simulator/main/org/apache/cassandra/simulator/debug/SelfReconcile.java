@@ -35,6 +35,7 @@ import org.apache.cassandra.simulator.OrderOn;
 import org.apache.cassandra.simulator.RandomSource;
 import org.apache.cassandra.simulator.Simulation;
 import org.apache.cassandra.simulator.SimulationException;
+import org.apache.cassandra.simulator.SimulationRunner;
 import org.apache.cassandra.simulator.SimulationRunner.RecordOption;
 import org.apache.cassandra.simulator.systems.InterceptedExecution;
 import org.apache.cassandra.simulator.systems.InterceptedWait;
@@ -70,6 +71,8 @@ public class SelfReconcile
         int counter = 0;
         boolean verifyUninterceptedRng;
         boolean closed;
+        boolean failed;
+        Throwable firstFailure;
 
         InterceptReconciler(boolean withRngCallsites)
         {
@@ -119,6 +122,11 @@ public class SelfReconcile
 
         synchronized void verify(Object event)
         {
+            if (failed)
+            {
+                failIfRunner();
+                return;
+            }
             if (closed)
                 return;
 
@@ -130,7 +138,7 @@ public class SelfReconcile
                 try
                 {
                     int cur = counter;
-                    while (cur == counter)
+                    while (cur == counter && !failed)
                     {
                         try
                         {
@@ -164,7 +172,10 @@ public class SelfReconcile
                     String e0 = normalise(event0.toString());
                     String e1 = normalise(event1.toString());
                     if (!e0.equals(e1))
-                        throw failWithOOM();
+                    {
+                        logger.error("The two runs diverged:\n{}\n{}", e0, e1);
+                        failed = true;
+                    }
                 }
                 finally
                 {
@@ -173,6 +184,28 @@ public class SelfReconcile
                     notifyAll();
                 }
             }
+            if (failed)
+                failIfRunner();
+        }
+
+        // a simulated thread must go on to pause, or the run's scheduler waits for it forever
+        private static void failIfRunner()
+        {
+            if (!(Thread.currentThread() instanceof InterceptibleThread))
+                throw failWithOOM();
+        }
+
+        synchronized void fail(Throwable t)
+        {
+            if (firstFailure == null)
+                firstFailure = t;
+            failed = true;
+            notifyAll();
+        }
+
+        synchronized Throwable firstFailure()
+        {
+            return firstFailure;
         }
 
         public RandomSource get()
@@ -259,9 +292,11 @@ public class SelfReconcile
         HeapPool.Logged.Listener memoryListener = withAllocations ? reconciler::interceptAllocation : null;
         ExecutorService executor = ExecutorFactory.Global.executorFactory().pooled("Reconcile", 2);
 
+        boolean created = false;
         try (ClusterSimulation<?> cluster1 = builder.unique(0).memoryListener(memoryListener).create(seed);
              ClusterSimulation<?> cluster2 = builder.unique(1).memoryListener(memoryListener).create(seed))
         {
+            created = true;
             try
             {
 
@@ -279,9 +314,11 @@ public class SelfReconcile
                             reconciler.verify(Pair.create(normalise(o.toString()), o));
                         }
                     }
-                    catch (Exception e)
+                    catch (Throwable t)
                     {
-                        p1.setFailure(new RuntimeException(e));
+                        reconciler.fail(t);
+                        p1.setFailure(t);
+                        return;
                     }
                     try
                     {
@@ -304,9 +341,11 @@ public class SelfReconcile
                             reconciler.verify(Pair.create(normalise(o.toString()), o));
                         }
                     }
-                    catch (Exception e)
+                    catch (Throwable t)
                     {
-                        p2.setFailure(new RuntimeException(e));
+                        reconciler.fail(t);
+                        p2.setFailure(t);
+                        return;
                     }
                     try
                     {
@@ -323,8 +362,12 @@ public class SelfReconcile
             }
             catch (Throwable t)
             {
-                logger.error("Failed on seed 0x{}", Long.toHexString(seed), t);
-                throw new SimulationException(seed, t);
+                // the other run fails once woken, so report the first failure
+                Throwable failure = reconciler.firstFailure();
+                if (failure == null)
+                    failure = t;
+                logger.error("Failed on seed 0x{}", Long.toHexString(seed), failure);
+                throw new SimulationException(seed, failure);
             }
             finally
             {
@@ -333,8 +376,7 @@ public class SelfReconcile
         }
         catch (Throwable t)
         {
-            if (t instanceof SimulationException) throw (SimulationException)t;
-            throw new SimulationException(seed, "Failure creating the simulation", t);
+            throw SimulationRunner.failure(seed, created, t);
         }
         finally
         {

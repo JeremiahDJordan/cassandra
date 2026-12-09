@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.assertj.core.api.Assertions;
 import org.junit.Test;
@@ -37,6 +38,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.LogAction;
+import org.apache.cassandra.distributed.shared.ShutdownException;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
@@ -94,6 +96,25 @@ public class JVMDTestTest extends TestBaseImpl
                       .allMatch(s -> s.contains("Exception in thread"))
                       .as("Unable to find 'ERROR', 'isolatedExecutor', and 'Exception in thread'")
                       .isNotEmpty();
+        }
+    }
+
+    @Test
+    public void uncaughtExceptionWithoutInstanceClassLoaderTest() throws IOException
+    {
+        try (Cluster cluster = init(Cluster.build(1).start()))
+        {
+            cluster.get(1).runOnInstance(() -> {
+                // a thread in the node's thread group that doesn't use the node's class loader
+                Thread thread = new Thread(() -> { throw new IllegalStateException("fail without instance class loader"); });
+                thread.setContextClassLoader(ClassLoader.getSystemClassLoader());
+                thread.start();
+                Uninterruptibles.joinUninterruptibly(thread);
+            });
+            Assertions.assertThatThrownBy(cluster::checkAndResetUncaughtExceptions)
+                      .isInstanceOf(ShutdownException.class)
+                      .satisfies(e -> Assertions.assertThat(e.getSuppressed())
+                                                .anyMatch(t -> "fail without instance class loader".equals(t.getMessage())));
         }
     }
 

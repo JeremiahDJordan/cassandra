@@ -26,6 +26,7 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.ToDoubleFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -380,6 +381,7 @@ public class SimulationRunner
             TEST_CASSANDRA_TESTTAG.setString("simulator");
             TEST_CASSANDRA_SUITENAME.setString(SIMULATOR_STARTED.getString() + '-' + CassandraRelevantProperties.SIMULATOR_SEED.getString());
             logger();
+            AtomicReference<Throwable> uncaughtError = new AtomicReference<>();
             Thread.setDefaultUncaughtExceptionHandler((th, e) -> {
                 boolean isInterrupt = false;
                 Throwable t = e;
@@ -389,7 +391,11 @@ public class SimulationRunner
                     t = t.getCause();
                 }
                 if (!isInterrupt)
+                {
+                    if (e instanceof Error)
+                        uncaughtError.compareAndSet(null, e);
                     logger().error("Uncaught exception on {}", th, e);
+                }
                 if (e instanceof Error)
                     throw (Error) e;
             });
@@ -398,7 +404,12 @@ public class SimulationRunner
             for (int i = 0 ; i < simulationCount ; ++i)
             {
                 cleanup();
+                uncaughtError.set(null);
                 run(seed, builder);
+                // an error on a thread outside the simulation, e.g. a JDK pool, doesn't reach the simulation's failures
+                Throwable error = uncaughtError.getAndSet(null);
+                if (error != null)
+                    throw new SimulationException(seed, "Uncaught error during the simulation", error);
                 ++seed;
             }
         }
@@ -414,8 +425,10 @@ public class SimulationRunner
             logger().error("Seed 0x{}", Long.toHexString(seed));
             logger().info("Cassandra {} / {}", FBUtilities.getReleaseVersionString(), FBUtilities.getGitSHA());
 
+            boolean created = false;
             try (ClusterSimulation<?> cluster = builder.create(seed))
             {
+                created = true;
                 try (Simulation simulation = cluster.simulation())
                 {
                     simulation.run();
@@ -428,8 +441,7 @@ public class SimulationRunner
             }
             catch (Throwable t)
             {
-                if (t instanceof SimulationException) throw t;
-                throw new SimulationException(seed, "Failure creating the simulation", t);
+                throw failure(seed, created, t);
             }
         }
     }
@@ -508,6 +520,20 @@ public class SimulationRunner
         if (values == null || values.isEmpty())
             return;
         values.forEach(v -> checkArgumentAllowed(v, allowed));
+    }
+
+    /**
+     * @return the exception to report for a seed whose simulation failed, given whether its cluster was created;
+     * a failure running the simulation is expected to be a SimulationException already, so any other failure after
+     * the cluster was created happened while closing it
+     */
+    public static SimulationException failure(long seed, boolean created, Throwable t)
+    {
+        if (t instanceof SimulationException)
+            return (SimulationException) t;
+        if (!created)
+            return new SimulationException(seed, "Failure creating the simulation", t);
+        return new SimulationException(seed, "Failure closing the simulation", t);
     }
 
     public static Optional<Long> parseHex(Optional<String> value)
