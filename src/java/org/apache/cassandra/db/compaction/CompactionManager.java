@@ -2325,6 +2325,15 @@ public class CompactionManager implements CompactionManagerMBean
      */
     public void interruptCompactionFor(Iterable<TableMetadata> columnFamilies, Predicate<SSTableReader> sstablePredicate, boolean interruptValidation)
     {
+        interruptCompactionFor(columnFamilies, sstablePredicate, interruptValidation, true);
+    }
+
+    /**
+     * As {@link #interruptCompactionFor(Iterable, Predicate, boolean)}, but leaves the builds of materialized views
+     * unless interruptViewBuilds is true.
+     */
+    public void interruptCompactionFor(Iterable<TableMetadata> columnFamilies, Predicate<SSTableReader> sstablePredicate, boolean interruptValidation, boolean interruptViewBuilds)
+    {
         assert columnFamilies != null;
 
         // interrupt in-progress compactions
@@ -2332,6 +2341,9 @@ public class CompactionManager implements CompactionManagerMBean
         {
             CompactionInfo info = compactionHolder.getCompactionInfo();
             if ((info.getTaskType() == OperationType.VALIDATION) && !interruptValidation)
+                continue;
+
+            if ((info.getTaskType() == OperationType.VIEW_BUILD) && !interruptViewBuilds)
                 continue;
 
             if (info.getTableMetadata() == null || Iterables.contains(columnFamilies, info.getTableMetadata()))
@@ -2344,11 +2356,16 @@ public class CompactionManager implements CompactionManagerMBean
 
     public void interruptCompactionForCFs(Iterable<ColumnFamilyStore> cfss, Predicate<SSTableReader> sstablePredicate, boolean interruptValidation)
     {
+        interruptCompactionForCFs(cfss, sstablePredicate, interruptValidation, true);
+    }
+
+    public void interruptCompactionForCFs(Iterable<ColumnFamilyStore> cfss, Predicate<SSTableReader> sstablePredicate, boolean interruptValidation, boolean interruptViewBuilds)
+    {
         List<TableMetadata> metadata = new ArrayList<>();
         for (ColumnFamilyStore cfs : cfss)
             metadata.add(cfs.metadata());
 
-        interruptCompactionFor(metadata, sstablePredicate, interruptValidation);
+        interruptCompactionFor(metadata, sstablePredicate, interruptValidation, interruptViewBuilds);
     }
 
     public void waitForCessation(Iterable<ColumnFamilyStore> cfss, Predicate<SSTableReader> sstablePredicate)
