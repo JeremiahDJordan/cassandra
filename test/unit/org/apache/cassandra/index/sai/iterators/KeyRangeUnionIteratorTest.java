@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import org.junit.Assert;
@@ -55,6 +56,16 @@ public class KeyRangeUnionIteratorTest extends AbstractKeyRangeIteratorTester
         builder.add(new LongIterator(new long[] { 1L, 2L, 4L, 9L }));
 
         assertEquals(convert(1L, 2L, 4L, 9L), convert(builder.build()));
+    }
+
+    @Test
+    public void testSingleIteratorRunsItsOwnOnClose()
+    {
+        AtomicInteger closed = new AtomicInteger();
+        KeyRangeIterator single = KeyRangeUnionIterator.builder(2, closed::incrementAndGet).add(build(1L)).add(build(2L)).build();
+
+        KeyRangeUnionIterator.builder(1, closed::incrementAndGet).add(single).build().close();
+        assertEquals(2, closed.get());
     }
 
     @Test
