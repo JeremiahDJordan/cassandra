@@ -53,7 +53,6 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
-import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.StorageProxy;
@@ -77,8 +76,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * replica responses match.
  * <p>
  * The coordinator of these tests isn't a replica of the queried partition, so all the replica reads are remote. The
- * tests emulate other coordinators by making the coordinator omit the parameter, and set the release and messaging
- * versions that the replicas see for it.
+ * tests emulate other coordinators by making the coordinator omit the parameter, and set the release version that the
+ * replicas see for it. {@code Apache50MixedVersionTest} reads with a real Apache Cassandra 5.0 coordinator.
  */
 public class NonStrictFilteringCoordinatorVersionTest extends TestBaseImpl
 {
@@ -90,9 +89,6 @@ public class NonStrictFilteringCoordinatorVersionTest extends TestBaseImpl
 
     private static final String[] RELEASE_VERSIONS = { "5.0.7.0", "5.0.10.0-SNAPSHOT", "5.0.10.0", "5.0.4", "5.0-rc1",
                                                        "5.1.0", null };
-
-    /** Messaging versions of DataStax 5.0 nodes, and of Apache Cassandra 5.0 nodes or DataStax nodes pinned to it */
-    private static final int[] MESSAGING_VERSIONS = { MessagingService.current_version, MessagingService.VERSION_50 };
 
     /**
      * A non-strict filter whose index restrictions are nested in a disjunction, which partition-restricted queries
@@ -166,13 +162,11 @@ public class NonStrictFilteringCoordinatorVersionTest extends TestBaseImpl
     @Test
     public void testCoordinatorsSendingTheParameter()
     {
-        forEachCoordinatorMessagingVersion(() -> {
-            for (String version : RELEASE_VERSIONS)
-            {
-                setCoordinatorVersion(version);
-                assertRelaxed();
-            }
-        });
+        for (String version : RELEASE_VERSIONS)
+        {
+            setCoordinatorVersion(version);
+            assertRelaxed();
+        }
     }
 
     /**
@@ -184,13 +178,11 @@ public class NonStrictFilteringCoordinatorVersionTest extends TestBaseImpl
     public void testCoordinatorsOmittingTheParameter()
     {
         omitParameter(true);
-        forEachCoordinatorMessagingVersion(() -> {
-            for (String version : RELEASE_VERSIONS)
-            {
-                setCoordinatorVersion(version);
-                assertStrict();
-            }
-        });
+        for (String version : RELEASE_VERSIONS)
+        {
+            setCoordinatorVersion(version);
+            assertStrict();
+        }
     }
 
     /**
@@ -201,22 +193,20 @@ public class NonStrictFilteringCoordinatorVersionTest extends TestBaseImpl
     public void testStrictCoordinator()
     {
         SAIUtil.setNonStrictReplicaFiltering(CLUSTER.get(coordinator), false);
-        forEachCoordinatorMessagingVersion(() -> {
-            for (String version : new String[]{ "5.0.4", "5.0.10", "5.0.10.0" })
+        for (String version : new String[]{ "5.0.4", "5.0.10", "5.0.10.0" })
+        {
+            setCoordinatorVersion(version);
+            for (String consistency : new String[]{ "QUORUM", "ALL" })
             {
-                setCoordinatorVersion(version);
-                for (String consistency : new String[]{ "QUORUM", "ALL" })
-                {
-                    assertRows(execute("SELECT k, c FROM " + TABLE + " WHERE k = 0 AND a = 1 AND b = 2", consistency),
-                               row(0, 1));
-                    assertRows(execute("SELECT k, c FROM " + TABLE + " WHERE k = 0 AND " + NESTED, consistency),
-                               row(0, 1));
-                    assertRows(execute("SELECT k, c FROM " + TABLE + " WHERE k IN (0, " + splitKey + ") AND " + NESTED,
-                                       consistency),
-                               row(0, 1));
-                }
+                assertRows(execute("SELECT k, c FROM " + TABLE + " WHERE k = 0 AND a = 1 AND b = 2", consistency),
+                           row(0, 1));
+                assertRows(execute("SELECT k, c FROM " + TABLE + " WHERE k = 0 AND " + NESTED, consistency),
+                           row(0, 1));
+                assertRows(execute("SELECT k, c FROM " + TABLE + " WHERE k IN (0, " + splitKey + ") AND " + NESTED,
+                                   consistency),
+                           row(0, 1));
             }
-        });
+        }
     }
 
     /**
@@ -298,43 +288,6 @@ public class NonStrictFilteringCoordinatorVersionTest extends TestBaseImpl
     private static Object[][] execute(String query, String consistency)
     {
         return CLUSTER.coordinator(coordinator).execute(query, org.apache.cassandra.distributed.api.ConsistencyLevel.valueOf(consistency));
-    }
-
-    /** Runs the given assertions with each of {@link #MESSAGING_VERSIONS} as the coordinator's messaging version. */
-    private static void forEachCoordinatorMessagingVersion(Runnable assertions)
-    {
-        for (int messagingVersion : MESSAGING_VERSIONS)
-        {
-            setCoordinatorMessagingVersion(messagingVersion);
-            try
-            {
-                assertions.run();
-            }
-            finally
-            {
-                setCoordinatorMessagingVersion(MessagingService.current_version);
-            }
-        }
-    }
-
-    private static void setCoordinatorMessagingVersion(int version)
-    {
-        InetSocketAddress address = CLUSTER.get(coordinator).broadcastAddress();
-        String host = address.getAddress().getHostAddress();
-        int port = address.getPort();
-        for (int replica : replicas)
-        {
-            CLUSTER.get(replica).runOnInstance(() -> {
-                try
-                {
-                    MessagingService.instance().versions.set(InetAddressAndPort.getByNameOverrideDefaults(host, port), version);
-                }
-                catch (UnknownHostException e)
-                {
-                    throw new AssertionError(e);
-                }
-            });
-        }
     }
 
     /** Sets the release version the replicas see for the coordinator, or makes it unknown if it's {@code null}. */

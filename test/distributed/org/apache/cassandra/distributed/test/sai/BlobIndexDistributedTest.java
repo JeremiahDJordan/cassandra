@@ -64,29 +64,6 @@ public class BlobIndexDistributedTest extends TestBaseImpl
         }
     }
 
-    @Test
-    public void testBlobIndexWithApacheNode() throws Throwable
-    {
-        try (Cluster cluster = init(Cluster.build(2)
-                                           .withInstanceInitializer(
-                                               SAIUtil.pinMessagingVersion(MessagingService.VERSION_50, 1))
-                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK))
-                                           .start(), 2))
-        {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, b blob, f frozen<list<blob>>)"));
-
-            for (int i = 1; i <= cluster.size(); i++)
-            {
-                int node = i;
-                Assertions.assertThatThrownBy(() -> cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.t(b) USING 'sai'"), false, cluster.get(node)))
-                          .hasMessageContaining(REJECTION);
-            }
-
-            // frozen collections of blobs were already supported
-            cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.t(FULL(f)) USING 'sai'"));
-        }
-    }
-
     /**
      * A DataStax 5.0 node before 5.0.10, or a node of this release pinned to its messaging version, DS 20.
      */
@@ -99,13 +76,16 @@ public class BlobIndexDistributedTest extends TestBaseImpl
                                            .withConfig(config -> config.with(GOSSIP).with(NETWORK))
                                            .start(), 2))
         {
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, b blob)"));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, b blob, f frozen<list<blob>>)"));
             for (int i = 1; i <= cluster.size(); i++)
             {
                 int node = i;
                 Assertions.assertThatThrownBy(() -> cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.t(b) USING 'sai'"), false, cluster.get(node)))
                           .hasMessageContaining(REJECTION);
             }
+
+            // frozen collections of blobs were already supported
+            cluster.schemaChange(withKeyspace("CREATE INDEX ON %s.t(FULL(f)) USING 'sai'"));
         }
     }
 
