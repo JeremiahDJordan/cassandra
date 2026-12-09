@@ -41,11 +41,14 @@ import org.junit.BeforeClass;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.ICluster;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.DistributedTestBase;
 import org.apache.cassandra.distributed.shared.ThrowingRunnable;
@@ -567,5 +570,11 @@ public class UpgradeTestBase extends DistributedTestBase
     protected static int nextNode(int current, int numNodes)
     {
         return current == numNodes ? 1 : current + 1;
+    }
+
+    /** The storage compatibility mode the given running node of this release runs in. */
+    protected static String storageCompatibilityMode(IUpgradeableInstance node)
+    {
+        return ((IInvokableInstance) node).callOnInstance(() -> DatabaseDescriptor.getStorageCompatibilityMode().name());
     }
 }
