@@ -182,6 +182,15 @@ public class CommitLog implements CommitLogMBean
      */
     public int recoverSegmentsOnDisk() throws IOException
     {
+        return recoverSegmentsOnDisk(() -> {});
+    }
+
+    /**
+     * As {@link #recoverSegmentsOnDisk()}, running {@code beforeFlush} once the mutations are applied, before the
+     * replayed tables are flushed and the segments are removed. If it throws, no segment is removed.
+     */
+    public int recoverSegmentsOnDisk(Runnable beforeFlush) throws IOException
+    {
         // submit all files for this segment manager for archiving prior to recovery - CASSANDRA-6904
         // The files may have already been archived by normal CommitLog operation. This may cause errors in this
         // archiving pass, which we should not treat as serious.
@@ -200,16 +209,22 @@ public class CommitLog implements CommitLogMBean
         if (files.length == 0)
         {
             logger.info("No commitlog files found; skipping replay");
+            beforeFlush.run();
         }
         else
         {
             Arrays.sort(files, new CommitLogSegment.CommitLogSegmentFileComparator());
             logger.info("Replaying {}", StringUtils.join(files, ", "));
             long startTime = nanoTime();
-            replayed = recoverFiles(files);
+            long[] beforeFlushTime = new long[1];
+            replayed = recoverFiles(() -> {
+                long start = nanoTime();
+                beforeFlush.run();
+                beforeFlushTime[0] = nanoTime() - start;
+            }, files);
             long endTime = nanoTime();
             logger.info("Log replay complete, {} replayed mutations in {} ms", replayed,
-                        TimeUnit.NANOSECONDS.toMillis(endTime - startTime));
+                        TimeUnit.NANOSECONDS.toMillis(endTime - startTime - beforeFlushTime[0]));
 
             for (File f : files)
                 segmentManager.handleReplayedSegment(f);
@@ -226,9 +241,14 @@ public class CommitLog implements CommitLogMBean
      */
     public int recoverFiles(File... clogs) throws IOException
     {
+        return recoverFiles(() -> {}, clogs);
+    }
+
+    private int recoverFiles(Runnable beforeFlush, File... clogs) throws IOException
+    {
         CommitLogReplayer replayer = CommitLogReplayer.construct(this, getLocalHostId());
         replayer.replayFiles(clogs);
-        return replayer.blockForWrites();
+        return replayer.blockForWrites(beforeFlush);
     }
 
     public void recoverPath(String path) throws IOException
