@@ -111,6 +111,7 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
         APACHE_QUERIES.put("SELECT k FROM %s.t ORDER BY vec ANN OF [1, 1] LIMIT 1", 1);
     }
 
+    private static final String LIKE_QUERY = "SELECT k FROM %s.other WHERE a LIKE 'app%%' ALLOW FILTERING";
     private static final String OR_QUERY = "SELECT k FROM %s.t WHERE n = 1 OR n = 2";
     private static final String OPTIMIZER_OPTIONS_QUERY = "SELECT k FROM %s.t WHERE n = 1 WITH optimizer_options = {'intersection_clause_limit': '3'}";
 
@@ -194,8 +195,8 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
     }
 
     /**
-     * After a rolling upgrade from the Apache Cassandra 5.0 messaging version, every coordinator accepts OR without
-     * waiting for its connections to the other nodes to connect again on the new version.
+     * After a rolling upgrade from the Apache Cassandra 5.0 messaging version, every coordinator accepts OR and LIKE
+     * without waiting for its connections to the other nodes to connect again on the new version.
      */
     @Test
     public void testRollingUpgradeFromApache50Messaging() throws Throwable
@@ -209,17 +210,26 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
                                       .start())
         {
             createSchema(cluster);
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.large (k int PRIMARY KEY, b blob)"));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.large (k int PRIMARY KEY, b blob, a text)"));
             String orQuery = "SELECT k FROM %s.t WHERE n = 1 OR n = 2";
+            // the text columns of t have analyzed indexes, which refuse LIKE
+            String likeQuery = "SELECT k FROM %s.large WHERE a LIKE 'app%%' ALLOW FILTERING";
 
             restart(cluster, 1);
             // a write large enough for the large message connection, which connects on the Apache Cassandra version
             cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.large (k, b) VALUES (0, ?)"),
                                            ConsistencyLevel.ALL, ByteBuffer.allocate(100_000));
             assertRejected(cluster, Collections.singletonList(new String[]{ orQuery, "The OR operator" }));
+            for (int i = 1; i <= cluster.size(); i++)
+            {
+                ICoordinator coordinator = cluster.coordinator(i);
+                Assertions.assertThatThrownBy(() -> coordinator.execute(withKeyspace(likeQuery), ConsistencyLevel.ALL))
+                          .hasMessageContaining(LikeFilteringDistributedTest.REJECTION);
+            }
 
             restart(cluster, 2);
             assertAccepted(cluster, orQuery);
+            assertAccepted(cluster, likeQuery);
         }
     }
 
@@ -228,9 +238,15 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
      * doesn't support, and accept them once they are restarted without the pin.
      */
     @Test
+    public void testPinnedToDS20WithoutPeerVersionCheck() throws Throwable
+    {
+        testPinnedWithoutPeerVersionCheck(MessagingService.VERSION_DS_20, LIKE_QUERY);
+    }
+
+    @Test
     public void testPinnedToApache50WithoutPeerVersionCheck() throws Throwable
     {
-        testPinnedWithoutPeerVersionCheck(MessagingService.VERSION_50, OR_QUERY, OPTIMIZER_OPTIONS_QUERY);
+        testPinnedWithoutPeerVersionCheck(MessagingService.VERSION_50, LIKE_QUERY, OR_QUERY, OPTIMIZER_OPTIONS_QUERY);
     }
 
     private static void testPinnedWithoutPeerVersionCheck(int version, String... refused) throws Throwable
@@ -245,8 +261,9 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
                                       .start())
         {
             createSchema(cluster);
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.other (k int PRIMARY KEY, a text)"));
 
-            for (String query : new String[]{ OR_QUERY, OPTIMIZER_OPTIONS_QUERY })
+            for (String query : new String[]{ LIKE_QUERY, OR_QUERY, OPTIMIZER_OPTIONS_QUERY })
             {
                 if (!Arrays.asList(refused).contains(query))
                 {
@@ -258,13 +275,13 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
                     ICoordinator coordinator = cluster.coordinator(i);
                     Assertions.assertThatThrownBy(() -> coordinator.execute(withKeyspace(query), ConsistencyLevel.ALL))
                               .as(query)
-                              .hasMessageMatching("(?s).*(The OR operator|clusters below DS 20).*");
+                              .hasMessageMatching("(?s).*(" + LikeFilteringDistributedTest.REJECTION + "|The OR operator|clusters below DS 20).*");
                 }
             }
 
             restart(cluster, 1);
             restart(cluster, 2);
-            for (String query : new String[]{ OR_QUERY, OPTIMIZER_OPTIONS_QUERY })
+            for (String query : new String[]{ LIKE_QUERY, OR_QUERY, OPTIMIZER_OPTIONS_QUERY })
                 assertAccepted(cluster, query);
         }
     }
