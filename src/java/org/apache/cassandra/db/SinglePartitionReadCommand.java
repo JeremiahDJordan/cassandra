@@ -79,6 +79,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.service.ClientState;
@@ -983,6 +984,65 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
             }
         }
         return Transformation.apply(iterator, new UpdateSstablesIterated());
+    }
+
+    /**
+     * A read by name stops at the first sstable older than the live primary key liveness info and the queried cells of
+     * each requested row (see {@link #queryMemtableAndSSTablesInTimestampOrder}), so whether its response has the data
+     * of a row older than all of those depends on the max timestamps of the replica's sstables. Its digest leaves that
+     * data out: replicas whose responses differ only by it return the same result.
+     */
+    @Override
+    UnfilteredPartitionIterator digestedData(UnfilteredPartitionIterator data)
+    {
+        // Once the digests of the full replicas match, the coordinator reconciles the transient replicas' data with
+        // that of only one of them
+        if (!(clusteringIndexFilter() instanceof ClusteringIndexNamesFilter)
+            || queriesMulticellType()
+            || hasTransientReplicas())
+            return data;
+
+        return Transformation.apply(data, new Transformation<UnfilteredRowIterator>()
+        {
+            @Override
+            protected UnfilteredRowIterator applyToPartition(UnfilteredRowIterator partition)
+            {
+                return Transformation.apply(partition, this);
+            }
+
+            @Override
+            protected Row applyToRow(Row row)
+            {
+                return withoutDataOlderThanQueriedData(row);
+            }
+        });
+    }
+
+    private boolean hasTransientReplicas()
+    {
+        // the coordinator may have dropped the keyspace during the read
+        Keyspace keyspace = Schema.instance.getKeyspaceInstance(metadata().keyspace);
+        return keyspace != null && keyspace.getReplicationStrategy().hasTransientReplicas();
+    }
+
+    private Row withoutDataOlderThanQueriedData(Row row)
+    {
+        LivenessInfo liveness = row.primaryKeyLivenessInfo();
+        if (liveness.isEmpty() || !liveness.isLive(nowInSec()))
+            return row;
+
+        long oldest = liveness.timestamp();
+        for (ColumnMetadata column : columnFilter().queriedColumns().regulars)
+        {
+            if (column.isSynthetic())
+                continue;
+
+            Cell<?> cell = row.getCell(column);
+            if (cell == null)
+                return row;
+            oldest = Math.min(oldest, cell.timestamp());
+        }
+        return row.purgeDataOlderThan(oldest, metadata().enforceStrictLiveness());
     }
 
     private boolean queriesMulticellType()
