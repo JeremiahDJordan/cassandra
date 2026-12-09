@@ -231,7 +231,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         VERSION_DS_11(MessagingService.VERSION_DS_11, false),
         VERSION_DS_12(MessagingService.VERSION_DS_12, false), // adds index hints (CNDB-13129)
         VERSION_DS_20(MessagingService.VERSION_DS_20, true), // DS Converged Cassandra 5.0
-        VERSION_DS_21(MessagingService.VERSION_DS_21, true), // DS Converged Cassandra 5.0.10, serialized as DS 20
+        VERSION_DS_21(MessagingService.VERSION_DS_21, true), // adds LIKE semantics and blob indexes
         VERSION_DSE_68(MessagingService.VERSION_DSE_68, false), // DSE 6.8
         ;
 
@@ -287,7 +287,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public static final int VERSION_DS_11 = 101; // adds ann_options (CNDB-12456)
     public static final int VERSION_DS_12 = 102; // adds index hints (CNDB-13129)
     public static final int VERSION_DS_20 = 110; // DS Converged Cassandra 5.0
-    public static final int VERSION_DS_21 = 111; // DS Converged Cassandra 5.0.10, serialized as DS 20
+    public static final int VERSION_DS_21 = 111; // adds LIKE semantics and blob indexes
     public static final int minimum_version = VERSION_40;
     public static final int maximum_version = VERSION_DS_21;
     // we want to use a modified behavior for the tools and clients - that is, since they are not running a server, they
@@ -366,6 +366,10 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
      * Whether the given messaging version is spoken by DataStax 5.0-based nodes, i.e. it's {@link #VERSION_DS_20} or a
      * later DataStax version. Apache Cassandra nodes ({@link #VERSION_50} and below), DS Converged Cassandra 4.0 nodes
      * ({@link #VERSION_DS_10} to {@link #VERSION_DS_12}) and DSE 6.8 nodes ({@link #VERSION_DSE_68}) don't speak it.
+     * <p>
+     * See {@link org.apache.cassandra.gms.DataStaxFeatureSupport}, which uses it to accept a request that only
+     * DataStax nodes process correctly (a query or a schema change Apache Cassandra 5.0 would reject or mis-evaluate)
+     * only once no other node is involved.
      *
      * @param version the messaging version
      * @return {@code true} if {@code version} is {@link #VERSION_DS_20} or a later DataStax version
@@ -377,7 +381,8 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
 
     /**
      * Whether the given messaging version is {@link #VERSION_DS_21} (the messaging version of 5.0.10) or a later
-     * DataStax version, whose nodes support what needs DataStax 5.0.10 or later.
+     * DataStax version, whose nodes support the features that need every node of a request on DataStax 5.0.10 or later
+     * (see {@link org.apache.cassandra.gms.DataStaxFeatureSupport}).
      */
     public static boolean isDataStax21OrLater(int version)
     {

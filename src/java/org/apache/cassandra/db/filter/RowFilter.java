@@ -42,6 +42,7 @@ import com.google.common.base.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.LikePatterns;
@@ -90,7 +91,7 @@ import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.InvalidPatternException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
-import org.apache.cassandra.gms.IFailureDetector;
+import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.gms.PeerCheckCache;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
@@ -100,18 +101,12 @@ import org.apache.cassandra.index.sai.utils.GeoUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.locator.IEndpointSnitch;
-import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.nodes.IPeerInfo;
-import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
-import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
@@ -257,46 +252,11 @@ public class RowFilter
         return peerChecks.get(keyspace, consistency);
     }
 
-    /**
-     * Whether the given node is a known, non-removed peer (see {@link Nodes}) that the failure detector considers
-     * alive.
-     * The failure detector is only asked about known peers, as it reports an error for unknown endpoints.
-     */
-    private static boolean isAlive(InetAddressAndPort endpoint)
-    {
-        IPeerInfo peer = Nodes.peers().get(endpoint);
-        return peer != null && !peer.isRemoved() && IFailureDetector.instance.isAlive(endpoint);
-    }
-
     private static boolean computeMayHavePeersBelowDS10(String keyspace, @Nullable String datacenter)
     {
-        MessagingService messaging = MessagingService.instance();
-        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
-        TokenMetadata tokenMetadata = StorageService.instance.getTokenMetadataForKeyspace(keyspace);
-        IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
-        for (InetAddressAndPort endpoint : tokenMetadata.getAllEndpoints())
-        {
-            if (endpoint.equals(self) || (datacenter != null && !datacenter.equals(snitch.getDatacenter(endpoint))))
-                continue;
-
-            if (messaging.hasConnectionWithVersionNotMatching(endpoint,
-                                                              version -> version >= MessagingService.VERSION_DS_10))
-                return true;
-
-            Integer version = messaging.versions.getRawIfKnown(endpoint);
-            if (version != null)
-            {
-                if (version < MessagingService.VERSION_DS_10)
-                    return true;
-            }
-            else if (isAlive(endpoint))
-            {
-                // A live node of unknown version may be an Apache node: count it as one, which is the safe side for
-                // this check (there's no opt-out); a down one can't be sent a read anyway.
-                return true;
-            }
-        }
-        return false;
+        return !DataStaxFeatureSupport.nodesNotSupporting(DataStaxFeatureSupport.readEndpoints(keyspace, datacenter),
+                                                          version -> version >= MessagingService.VERSION_DS_10,
+                                                          false).isEmpty();
     }
 
     /**
@@ -305,8 +265,12 @@ public class RowFilter
      */
     private static IncompatibleMessagingVersionException incompatibleVersion(int version, String feature)
     {
-        String error = String.format(DATASTAX_ONLY_FEATURE_ERROR, feature);
-        String message = String.format("Cannot serialize a row filter for messaging version %d: %s", version, error);
+        return serializationRefused(version, String.format(DATASTAX_ONLY_FEATURE_ERROR, feature));
+    }
+
+    private static IncompatibleMessagingVersionException serializationRefused(int version, String reason)
+    {
+        String message = String.format("Cannot serialize a row filter for messaging version %d: %s", version, reason);
         return new IncompatibleMessagingVersionException(message);
     }
 
@@ -2530,21 +2494,32 @@ public class RowFilter
         {
             /**
              * Refuses to serialize the DataStax-only parts of a filter (see {@link #dataStaxOnlyFeature(Expression,
-             * boolean)}) for nodes below DS 10, which would fail to deserialize them or read something else. The
-             * coordinator normally rejects such queries first (see {@link RowFilter#validateForPeers}), but it may not
-             * know the version of a node yet. The read then fails for that replica, right away.
+             * boolean)}) for nodes below DS 10, which would fail to deserialize them or read something else, and LIKE
+             * for nodes below DS 21, which may evaluate it with other semantics. The coordinator normally rejects such
+             * queries first (see {@link RowFilter#validateForPeers}), but it may not know the version of a node yet.
+             * The read then fails for that replica, right away.
              * <p>
              * This is only checked by {@link #serialize}, never by {@link #serializedSize}: a messaging connection
              * handles a failed serialization by computing the size of the message again, which must not fail too.
              */
             private static void checkSerializable(Expression expression, int version)
             {
-                if (version >= MessagingService.VERSION_DS_10)
-                    return;
-
-                String feature = dataStaxOnlyFeature(expression, true);
-                if (feature != null)
-                    throw incompatibleVersion(version, feature);
+                if (version < MessagingService.VERSION_DS_10)
+                {
+                    String feature = dataStaxOnlyFeature(expression, true);
+                    if (feature != null)
+                        throw incompatibleVersion(version, feature);
+                }
+                else if (expression.operator.isLike()
+                         && !MessagingService.isDataStax21OrLater(version)
+                         && DatabaseDescriptor.getNewFeaturePeerVersionCheck()
+                            != Config.NewFeaturePeerVersionCheck.none)
+                {
+                    // the coordinator rejects LIKE while the query can contact such a node (see
+                    // DataStaxFeatureSupport#nodesNotSupportingRead), but it may not know the node's version yet, or
+                    // the read may reach another datacenter
+                    throw serializationRefused(version, "the LIKE operator needs DS 21");
+                }
             }
 
             /**

@@ -191,8 +191,8 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
     }
 
     /**
-     * After a rolling upgrade from the Apache Cassandra 5.0 messaging version, every coordinator accepts OR without
-     * waiting for its connections to the other nodes to connect again on the new version.
+     * After a rolling upgrade from the Apache Cassandra 5.0 messaging version, every coordinator accepts OR and LIKE
+     * without waiting for its connections to the other nodes to connect again on the new version.
      */
     @Test
     public void testRollingUpgradeFromApache50Messaging() throws Throwable
@@ -206,17 +206,26 @@ public class DataStaxOnlyRowFilterDistributedTest extends TestBaseImpl
                                            .start(), RF))
         {
             createSchema(cluster);
-            cluster.schemaChange(withKeyspace("CREATE TABLE %s.large (k int PRIMARY KEY, b blob)"));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.large (k int PRIMARY KEY, b blob, a text)"));
             String orQuery = "SELECT k FROM %s.t WHERE n = 1 OR n = 2";
+            // the text columns of t have analyzed indexes, which refuse LIKE
+            String likeQuery = "SELECT k FROM %s.large WHERE a LIKE 'app%%' ALLOW FILTERING";
 
             restart(cluster, 1);
             // a write large enough for the large message connection, which connects on the Apache Cassandra version
             cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.large (k, b) VALUES (0, ?)"),
                                            ConsistencyLevel.ALL, ByteBuffer.allocate(100_000));
             assertRejected(cluster, Collections.singletonList(new String[]{ orQuery, "The OR operator" }));
+            for (int i = 1; i <= cluster.size(); i++)
+            {
+                ICoordinator coordinator = cluster.coordinator(i);
+                Assertions.assertThatThrownBy(() -> coordinator.execute(withKeyspace(likeQuery), ConsistencyLevel.ALL))
+                          .hasMessageContaining(LikeFilteringDistributedTest.REJECTION);
+            }
 
             restart(cluster, 2);
             assertAccepted(cluster, orQuery);
+            assertAccepted(cluster, likeQuery);
         }
     }
 
