@@ -294,6 +294,94 @@ public class AccordExecutorCancelledConsequenceTest
         }
     }
 
+    /**
+     * Cancelling an ATOMIC consequence before it is submitted releases the references it inherited
+     */
+    @Test
+    public void cancelledAtomicConsequenceTest() throws InterruptedException
+    {
+        testCancelledAtomicConsequence(false);
+    }
+
+    @Test
+    public void parentFailsWithAtomicConsequenceTest() throws InterruptedException
+    {
+        testCancelledAtomicConsequence(true);
+    }
+
+    private void testCancelledAtomicConsequence(boolean parentFails) throws InterruptedException
+    {
+        TableId tableId = TableId.fromUUID(new java.util.UUID(0, 1));
+        IPartitioner partitioner = DatabaseDescriptor.getPartitioner();
+        RoutingKey key = new TokenKey(tableId, partitioner.getToken(Int32Type.instance.decompose(0)));
+        TxnId txnId = TxnId.fromValues(1, 1, 0, new Id(1));
+
+        AtomicReference<Throwable> unhandled = new AtomicReference<>();
+        TestAgent agent = new TestAgent()
+        {
+            @Override public void onException(Throwable t) { unhandled.compareAndSet(null, t); }
+            @Override public void onException(Throwable t, String context) { unhandled.compareAndSet(null, t); }
+        };
+        AccordExecutor executor = new AccordExecutorSignalLoop(0, RUN_WITHOUT_LOCK, 2, -1, -1, TimeUnit.MICROSECONDS, i -> "Loop" + i, agent);
+        executor.cacheUnsafe().types().forEach(type -> type.unsafeSetLoadFunction((ignoreStore, ignoreKey) -> null));
+        AccordCommandStore store = commandStore(tableId, partitioner, executor);
+        executor.executeDirectlyWithLock(() -> {
+            executor.setCapacity(8 << 20);
+            executor.setWorkingSetSize(4 << 20);
+        });
+
+        RuntimeException parentException = new RuntimeException("parent fails");
+        Condition parentDone = Condition.newOneTimeCondition();
+        Condition childDone = Condition.newOneTimeCondition();
+        AtomicReference<Throwable> parentFailure = new AtomicReference<>();
+        AtomicReference<Throwable> childFailure = new AtomicReference<>();
+        try
+        {
+            ExecutionContext parentContext = ExecutionContext.contextFor(txnId, null, RoutingKeys.of(key), LoadKeys.SYNC, FindKeys.CONFLICTS, "parent");
+            ExecutionContext keysOnly = ExecutionContext.contextFor(null, null, RoutingKeys.of(key), LoadKeys.SYNC, FindKeys.CONFLICTS, "atomic");
+            ExecutionContext atomic = new ExecutionContext.Wrapped()
+            {
+                @Override public ExecutionContext wrapped() { return keysOnly; }
+                @Override public ExecutionContext.ExecutionSequence executionSequence() { return ExecutionContext.ExecutionSequence.ATOMIC; }
+            };
+            store.execute(parentContext, (Consumer<? super SafeCommandStore>) safeStore -> {
+                Task child = (Task) store.execute(atomic, (Consumer<? super SafeCommandStore>) ignore -> {},
+                                                  (success, fail) -> {
+                                                      childFailure.set(fail);
+                                                      childDone.signal();
+                                                  });
+                if (parentFails)
+                    throw parentException;
+                child.cancel();
+                if (!childDone.awaitUninterruptibly(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+                    throw new IllegalStateException("the consequence was not cancelled: " + child.state());
+            }, (success, fail) -> {
+                parentFailure.set(fail);
+                parentDone.signal();
+            });
+
+            assertTrue("the parent was never notified", parentDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            if (parentFails)
+                assertTrue("the parent failed with " + parentFailure.get(), Throwables.anyCauseMatches(parentFailure.get(), t -> t == parentException));
+            else
+                assertNull("the parent failed: " + parentFailure.get(), parentFailure.get());
+            assertTrue("the consequence was never notified", childDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            assertTrue("the consequence failed with " + childFailure.get(), childFailure.get() instanceof CancellationException);
+
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            String referenced;
+            while ((referenced = stillReferenced(store)) != null && System.nanoTime() < deadline)
+                Thread.sleep(1);
+            assertNull(referenced, referenced);
+            assertNull("unhandled exception: " + unhandled.get(), unhandled.get());
+        }
+        finally
+        {
+            executor.shutdown();
+            executor.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
     private static volatile Thread unlockedCompletion;
     private static volatile Task cancelDuringCompletion;
     private static volatile Thread canceller;
