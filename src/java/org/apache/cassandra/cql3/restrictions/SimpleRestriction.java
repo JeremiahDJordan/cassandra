@@ -383,7 +383,8 @@ public final class SimpleRestriction implements SingleRestriction
                 List<ByteBuffer> buffers = bindAndGet(context);
                 if (operator.kind() != Operator.Kind.BINARY)
                 {
-                    if (operator == Operator.IN && !column.type.isCounter())
+                    // the values of an empty IN are an immutable list
+                    if (operator == Operator.IN && !column.type.isCounter() && buffers.size() > 1)
                         buffers.sort(column.type);
                     filter.add(column, operator, multiInputOperatorValues(column, buffers));
                 }

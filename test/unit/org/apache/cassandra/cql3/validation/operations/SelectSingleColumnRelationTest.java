@@ -472,6 +472,13 @@ public class SelectSingleColumnRelationTest extends CQLTester
 
         assertEmpty(execute("SELECT v FROM %s WHERE k1 IN ()"));
         assertEmpty(execute("SELECT v FROM %s WHERE k1 = 0 AND k2 IN ()"));
+        assertEmpty(execute("SELECT v FROM %s WHERE k2 IN () ALLOW FILTERING"));
+        assertEmpty(execute("SELECT v FROM %s WHERE v IN () ALLOW FILTERING"));
+
+        createTable("CREATE TABLE %s (k1 int, k2 int, v int, PRIMARY KEY ((k1, k2)))");
+        execute("INSERT INTO %s (k1, k2, v) VALUES (0, 0, 0)");
+
+        assertEmpty(execute("SELECT v FROM %s WHERE k1 IN () ALLOW FILTERING"));
     }
 
     @Test
