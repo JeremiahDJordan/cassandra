@@ -152,9 +152,9 @@ public final class Batch
              * storage version, at which the batchlog stores them: otherwise they are encoded again, so that the rows
              * DSE 6 reads after a rollback have the form of a LIVE deletion it expects (SerializationHeader).
              */
-            int verbatimVersion = DseCompat.isDse6() ? StorageCompatibilityMode.current().storageMessagingVersion()
-                                                     : MessagingService.current_version;
-            return version == verbatimVersion
+            boolean verbatim = DseCompat.isDse6() ? version == StorageCompatibilityMode.current().storageMessagingVersion()
+                                                  : MessagingService.isCurrentSerializationVersion(version);
+            return verbatim
                  ? createRemote(id, creationTime, readEncodedMutations(in))
                  : createLocal(id, creationTime, decodeMutations(in, version));
         }
