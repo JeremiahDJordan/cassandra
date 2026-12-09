@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Make an in-memory local data response return the cells and the table metadata that a serialized response returns (CASSANDRA-XXXXX)
  * Do not abort the Ref strong-reference leak detector on unreadable fields (CASSANDRA-21880)
  * Evaluate constraints also on static columns (CASSANDRA-21915)
  * Fix equals and hashCode of column constraints and document removal of custom constraint providers with TCM (CASSANDRA-21879)
