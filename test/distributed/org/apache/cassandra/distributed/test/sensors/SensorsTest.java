@@ -48,6 +48,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.distributed.test.sai.SAIUtil;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.sensors.ActiveSensorsFactory;
@@ -64,6 +65,9 @@ import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.TimeUUID;
 import org.assertj.core.api.Assertions;
+
+import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
+import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 
 /**
  * Test to verify that the sensors are propagated via the native protocol in the custom payload respecting
@@ -172,7 +176,9 @@ public class SensorsTest extends TestBaseImpl
         CassandraRelevantProperties.SENSORS_FACTORY.setString(ActiveSensorsFactory.class.getName());
         CassandraRelevantProperties.SENSORS_COST_CALCULATOR.setString(TestCostCalculator.class.getName());
 
-        cluster = init(Cluster.build(NODES_COUNT).start());
+        cluster = init(Cluster.build(NODES_COUNT)
+                              .withConfig(config -> SAIUtil.withNonStrictReplicaFiltering(config, true).with(GOSSIP, NETWORK))
+                              .start());
 
         // Create all table variants upfront so the cluster is reused across every parameterized scenario.
         // Each scenario truncates the relevant tables in @Before rather than recreating the cluster.
@@ -180,10 +186,11 @@ public class SensorsTest extends TestBaseImpl
         cluster.schemaChange(withKeyspace("CREATE TABLE %s." + TBL_COUNTER + " (pk int PRIMARY KEY, total counter)"));
         cluster.schemaChange(withKeyspace("CREATE TABLE %s." + TBL_2I + " (pk int PRIMARY KEY, v1 text)"));
         cluster.schemaChange(withKeyspace("CREATE INDEX ON %s." + TBL_2I + " (v1)"));
-        cluster.schemaChange(withKeyspace("CREATE TABLE %s." + TBL_SAI + " (pk int PRIMARY KEY, v1 text)"));
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s." + TBL_SAI + " (pk int PRIMARY KEY, v1 text, v2 text)"));
         cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX ON %s." + TBL_SAI + " (v1) USING '" + StorageAttachedIndex.class.getName() + "'"));
         cluster.schemaChange(withKeyspace("CREATE TABLE %s." + TBL_COL + " (pk int PRIMARY KEY, tags set<text>)"));
         cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX ON %s." + TBL_COL + " (tags) USING '" + StorageAttachedIndex.class.getName() + "'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
     }
 
     @AfterClass
@@ -367,6 +374,12 @@ public class SensorsTest extends TestBaseImpl
         result.add(new Object[]{ "sai: CAS IF NOT EXISTS (insertRow path) [v2]", noPrep, casInsert, new String[]{ WRITE_SAI, WRITE_EXECUTION_TIME_SAI, READ_EXECUTION_TIME_SAI, INDEX_WRITE_SAI, WRITE_COST, TOTAL_COST }, true, null, Config.PaxosVariant.v2 });
         result.add(new Object[]{ "sai: CAS IF condition (updateRow path) [v1]", new String[]{ write }, cas, new String[]{ WRITE_SAI, WRITE_EXECUTION_TIME_SAI, READ_SAI, READ_EXECUTION_TIME_SAI, INDEX_WRITE_SAI, READ_COST, WRITE_COST, TOTAL_COST }, true, null, Config.PaxosVariant.v1 });
         result.add(new Object[]{ "sai: CAS IF condition (updateRow path) [v2]", new String[]{ write }, cas, new String[]{ WRITE_SAI, WRITE_EXECUTION_TIME_SAI, READ_SAI, READ_EXECUTION_TIME_SAI, INDEX_WRITE_SAI, READ_COST, WRITE_COST, TOTAL_COST }, true, null, Config.PaxosVariant.v2 });
+
+        // a filter on two columns is read as a range read, inside a Paxos round
+        String filteringRead = withKeyspace("SELECT * FROM %s." + TBL_SAI + " WHERE pk = 1 AND v1 = 'sai read me' AND v2 = 'a' ALLOW FILTERING");
+        String writeBoth = withKeyspace("INSERT INTO %s." + TBL_SAI + "(pk, v1, v2) VALUES (1, 'sai read me', 'a')");
+        result.add(new Object[]{ "sai: SERIAL filtering read [v1]", new String[]{ writeBoth }, filteringRead, new String[]{ READ_SAI, READ_EXECUTION_TIME_SAI, WRITE_SAI, WRITE_EXECUTION_TIME_SAI, READ_COST, WRITE_COST, TOTAL_COST }, true, ConsistencyLevel.SERIAL, Config.PaxosVariant.v1 });
+        result.add(new Object[]{ "sai: SERIAL filtering read [v2]", new String[]{ writeBoth }, filteringRead, new String[]{ READ_SAI, READ_EXECUTION_TIME_SAI, WRITE_SAI, WRITE_EXECUTION_TIME_SAI, READ_COST, WRITE_COST, TOTAL_COST }, true, ConsistencyLevel.SERIAL, Config.PaxosVariant.v2 });
         return result;
     }
 

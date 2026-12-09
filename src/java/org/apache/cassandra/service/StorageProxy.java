@@ -2460,19 +2460,22 @@ public class StorageProxy implements StorageProxyMBean
         if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistReadsEnabled())
         {
             for (SinglePartitionReadCommand command : group.queries)
-            {
-                if (!partitionDenylist.isKeyPermitted(command.metadata().id, command.partitionKey().getKey()))
-                {
-                    denylistMetrics.incrementReadsRejected();
-                    throw new InvalidRequestException(String.format("Unable to read denylisted partition [0x%s] in %s/%s",
-                                                                    command.partitionKey().toString(), command.metadata().keyspace, command.metadata().name));
-                }
-            }
+                checkReadDenylist(command.metadata(), command.partitionKey());
         }
 
         return consistencyLevel.isSerialConsistency()
              ? readWithPaxos(group, consistencyLevel, clientState, requestTime, readTracker)
              : readRegular(group, consistencyLevel, requestTime, readTracker);
+    }
+
+    private static void checkReadDenylist(TableMetadata metadata, DecoratedKey key)
+    {
+        if (!partitionDenylist.isKeyPermitted(metadata.id, key.getKey()))
+        {
+            denylistMetrics.incrementReadsRejected();
+            throw new InvalidRequestException(String.format("Unable to read denylisted partition [0x%s] in %s/%s",
+                                                            key, metadata.keyspace, metadata.name));
+        }
     }
 
     public static boolean isSafeToPerformRead(List<SinglePartitionReadCommand> queries)
@@ -2495,6 +2498,17 @@ public class StorageProxy implements StorageProxyMBean
                                                    QueryInfoTracker.ReadTracker readTracker)
     throws InvalidRequestException, UnavailableException, ReadFailureException, ReadTimeoutException
     {
+        // the coordinator filters the rows of the replicas, and can ask them for more rows even if they agree
+        SinglePartitionReadCommand command = group.queries.get(0);
+        if (group.queries.size() == 1 && command.returnsCandidateRows())
+            return readInPaxosRound(command,
+                                    command.partitionKey(),
+                                    consistencyLevel,
+                                    clientState,
+                                    requestTime,
+                                    readTracker,
+                                    consistency -> fetchRows(group.queries, consistency, requestTime, readTracker));
+
         if (!Paxos.useV2())
             return legacyReadWithPaxos(group, consistencyLevel, clientState, requestTime, readTracker);
 
@@ -2509,17 +2523,64 @@ public class StorageProxy implements StorageProxyMBean
         }
     }
 
+    private static PartitionIterator readInPaxosRound(ReadCommand command,
+                                                      DecoratedKey key,
+                                                      ConsistencyLevel consistencyLevel,
+                                                      ClientState clientState,
+                                                      Dispatcher.RequestTime requestTime,
+                                                      QueryInfoTracker.ReadTracker readTracker,
+                                                      Function<ConsistencyLevel, PartitionIterator> read)
+    throws InvalidRequestException, UnavailableException, ReadFailureException, ReadTimeoutException
+    {
+        if (!Paxos.useV2())
+            return legacyReadWithPaxos(command, key, consistencyLevel, clientState, requestTime, readTracker, null, read);
+
+        try
+        {
+            return Paxos.readInRound(command, key, consistencyLevel, requestTime, read);
+        }
+        catch (RequestExecutionException e)
+        {
+            readTracker.onError(e);
+            throw e;
+        }
+    }
+
     private static PartitionIterator legacyReadWithPaxos(SinglePartitionReadCommand.Group group, ConsistencyLevel consistencyLevel, ClientState clientState, Dispatcher.RequestTime requestTime, QueryInfoTracker.ReadTracker readTracker)
     throws InvalidRequestException, UnavailableException, ReadFailureException, ReadTimeoutException
     {
-        long start = nanoTime();
         if (group.queries.size() > 1)
             throw new InvalidRequestException("SERIAL/LOCAL_SERIAL consistency may only be requested for one partition at a time");
 
-        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(group.metadata().keyspace);
         SinglePartitionReadCommand command = group.queries.get(0);
+        return legacyReadWithPaxos(command,
+                                   command.partitionKey(),
+                                   consistencyLevel,
+                                   clientState,
+                                   requestTime,
+                                   readTracker,
+                                   consistency -> fetchRows(group.queries, consistency, requestTime, readTracker, Paxos.isLinearizable()),
+                                   consistency -> fetchRows(group.queries, consistency, requestTime, readTracker));
+    }
+
+    /**
+     * @param readAfterRound read that runs after a round and returns null if it needs more requests, or null for none
+     * @param readInRound read that runs between the prepare and the proposal of a round, and again if another update gets in
+     * between, so it can ask replicas for more data
+     */
+    private static PartitionIterator legacyReadWithPaxos(ReadCommand command,
+                                                         DecoratedKey key,
+                                                         ConsistencyLevel consistencyLevel,
+                                                         ClientState clientState,
+                                                         Dispatcher.RequestTime requestTime,
+                                                         QueryInfoTracker.ReadTracker readTracker,
+                                                         @Nullable Function<ConsistencyLevel, PartitionIterator> readAfterRound,
+                                                         Function<ConsistencyLevel, PartitionIterator> readInRound)
+    throws InvalidRequestException, UnavailableException, ReadFailureException, ReadTimeoutException
+    {
+        long start = nanoTime();
         TableMetadata metadata = command.metadata();
-        DecoratedKey key = command.partitionKey();
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(metadata.keyspace);
         // calculate the blockFor before repair any paxos round to avoid RS being altered in between.
         int blockForRead = consistencyLevel.blockFor(Keyspace.open(metadata.keyspace).getReplicationStrategy());
 
@@ -2532,32 +2593,36 @@ public class StorageProxy implements StorageProxyMBean
 
             try
             {
-                // Commit an empty update to make sure all in-progress updates that should be finished first is, _and_
-                // that no other in-progress can get resurrected.
-                Function<Ballot, Pair<PartitionUpdate, RowIterator>> updateProposer =
-                    !Paxos.isLinearizable()
-                    ? ballot -> null
-                    : ballot -> Pair.create(PartitionUpdate.emptyUpdate(metadata, key), null);
-                // When replaying, we commit at quorum/local quorum, as we want to be sure the following read (done at
-                // quorum/local_quorum) sees any replayed updates. Our own update is however empty, and those don't even
-                // get committed due to an optimiation described in doPaxos/beingRepairAndPaxos, so the commit
-                // consistency is irrelevant (we use ANY just to emphasis that we don't wait on our commit).
-                doPaxos(metadata,
-                        key,
-                        consistencyLevel,
-                        consistencyForReplayCommitsOrFetch,
-                        ConsistencyLevel.ANY,
-                        clientState,
-                        requestTime,
-                        metrics.casReadMetrics,
-                        updateProposer,
-                        true); // skip guardrail for ANY which is blocked by CNDB
+                if (readAfterRound != null)
+                {
+                    // Commit an empty update to make sure all in-progress updates that should be finished first is, _and_
+                    // that no other in-progress can get resurrected.
+                    Function<Ballot, Pair<PartitionUpdate, RowIterator>> updateProposer =
+                        !Paxos.isLinearizable()
+                        ? ballot -> null
+                        : ballot -> Pair.create(PartitionUpdate.emptyUpdate(metadata, key), null);
+                    // When replaying, we commit at quorum/local quorum, as we want to be sure the following read (done at
+                    // quorum/local_quorum) sees any replayed updates. Our own update is however empty, and those don't even
+                    // get committed due to an optimiation described in doPaxos/beingRepairAndPaxos, so the commit
+                    // consistency is irrelevant (we use ANY just to emphasis that we don't wait on our commit).
+                    doPaxos(metadata,
+                            key,
+                            consistencyLevel,
+                            consistencyForReplayCommitsOrFetch,
+                            ConsistencyLevel.ANY,
+                            clientState,
+                            requestTime,
+                            metrics.casReadMetrics,
+                            updateProposer,
+                            true); // skip guardrail for ANY which is blocked by CNDB
 
-                result = fetchRows(group.queries, consistencyForReplayCommitsOrFetch, requestTime, readTracker, Paxos.isLinearizable());
+                    result = readAfterRound.apply(consistencyForReplayCommitsOrFetch);
+                }
 
-                // If the replicas disagree, we have to ask them for the full data, and maybe for more of it while the
-                // result is consumed (for short read protection or replica filtering protection). Another update could be
-                // committed in between. So we do that inside a round, which starts again if another update gets in between.
+                // Reads that replicas may not filter strictly always come here, and others do if the replicas disagree. We have
+                // to ask the replicas for the full data, and maybe for more of it while the result is consumed (for short read
+                // protection or replica filtering protection). Another update could be committed in between. So we do that
+                // inside a round, which starts again if another update gets in between.
                 if (result == null)
                 {
                     AtomicReference<PartitionIterator> read = new AtomicReference<>();
@@ -2570,9 +2635,9 @@ public class StorageProxy implements StorageProxyMBean
                             Dispatcher.RequestTime.forImmediateExecution(),
                             metrics.casReadMetrics,
                             ballot -> {
-                                PartitionIterator rows = fetchRows(group.queries, consistencyForReplayCommitsOrFetch, requestTime, readTracker);
+                                PartitionIterator rows = readInRound.apply(consistencyForReplayCommitsOrFetch);
                                 read.set(PartitionIterators.readFully(rows, command.nowInSec()));
-                                return Pair.create(PartitionUpdate.emptyUpdate(metadata, key), null);
+                                return Paxos.isLinearizable() ? Pair.create(PartitionUpdate.emptyUpdate(metadata, key), null) : null;
                             },
                             true); // skip guardrail for ANY which is blocked by CNDB
                     result = read.get();
@@ -2598,7 +2663,7 @@ public class StorageProxy implements StorageProxyMBean
             metrics.readMetrics.unavailables.mark();
             metrics.casReadMetrics.unavailables.mark();
             metrics.readMetricsForLevel(consistencyLevel).unavailables.mark();
-            logRequestException(e, group.queries);
+            logRequestException(e, Collections.singletonList(command));
             readTracker.onError(e);
             throw e;
         }
@@ -2610,7 +2675,7 @@ public class StorageProxy implements StorageProxyMBean
             metrics.casReadMetrics.unavailables.mark();
             metrics.readMetricsForLevel(consistencyLevel).unavailables.mark();
             Tracing.trace(OVERLOADED_TRACE_MESSAGE);
-            logRequestException(e, group.queries);
+            logRequestException(e, Collections.singletonList(command));
             readTracker.onError(e);
             throw e;
         }
@@ -2619,7 +2684,7 @@ public class StorageProxy implements StorageProxyMBean
             metrics.readMetrics.timeouts.mark();
             metrics.casReadMetrics.timeouts.mark();
             metrics.readMetricsForLevel(consistencyLevel).timeouts.mark();
-            logRequestException(e, group.queries);
+            logRequestException(e, Collections.singletonList(command));
             readTracker.onError(e);
             throw e;
         }
@@ -2651,7 +2716,7 @@ public class StorageProxy implements StorageProxyMBean
                 metrics.readMetricsForLevel(consistencyLevel).timeouts.mark();
                 // logged for timeouts only, matching the concrete catches above (the failure-family
                 // ones deliberately do not log)
-                logRequestException(e, group.queries);
+                logRequestException(e, Collections.singletonList(command));
             }
             else if (e instanceof RequestFailureException)
             {
@@ -3015,7 +3080,12 @@ public class StorageProxy implements StorageProxyMBean
     {
         DseReadGuard.checkReadCommand(command);
 
-        if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistRangeReadsEnabled())
+        if (DatabaseDescriptor.getPartitionDenylistEnabled() && command.isLimitedToOnePartition())
+        {
+            if (DatabaseDescriptor.getDenylistReadsEnabled())
+                checkReadDenylist(command.metadata(), (DecoratedKey) command.dataRange().startKey());
+        }
+        else if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistRangeReadsEnabled())
         {
             final int denylisted = partitionDenylist.getDeniedKeysInRangeCount(command.metadata().id, command.dataRange().keyRange());
             if (denylisted > 0)
@@ -3041,7 +3111,24 @@ public class StorageProxy implements StorageProxyMBean
         sensors.registerSensor(requestContext, Type.TOTAL_COST);
         RequestTracker.instance.set(sensors);
 
-        PartitionIterator partitions = RangeCommands.partitions(command, consistencyLevel, requestTime, readTracker);
+        // a query of one partition that replicas may not filter strictly
+        boolean usesPaxos = consistencyLevel.isSerialConsistency() && command.isLimitedToOnePartition();
+        if (usesPaxos)
+        {
+            sensors.registerSensor(context, Type.WRITE_EXECUTION_TIME);
+            sensors.registerSensor(context, Type.WRITE_BYTES);
+            sensors.registerSensor(requestContext, Type.WRITE_COST);
+        }
+
+        PartitionIterator partitions = usesPaxos
+                                       ? readInPaxosRound(command,
+                                                          (DecoratedKey) command.dataRange().startKey(),
+                                                          consistencyLevel,
+                                                          clientState,
+                                                          requestTime,
+                                                          readTracker,
+                                                          consistency -> RangeCommands.partitions(command, consistency, requestTime, readTracker))
+                                       : RangeCommands.partitions(command, consistencyLevel, requestTime, readTracker);
         partitions = PartitionIterators.filteredRowTrackingIterator(partitions, readTracker::onFilteredPartition, readTracker::onFilteredRow, readTracker::onFilteredRow);
 
         // Range reads are lazy: compute cost sensors once the iterator is fully consumed.
