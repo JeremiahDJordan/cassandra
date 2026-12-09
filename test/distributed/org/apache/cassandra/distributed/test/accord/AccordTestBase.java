@@ -296,6 +296,7 @@ public abstract class AccordTestBase extends TestBaseImpl
         return ConsensusMigrationState.serializer.deserialize(input, Version.V0);
     }
 
+    // Accord counts a transaction once its result completed, so a client can get the result before it is counted
     protected static int getAccordCoordinateCount()
     {
         return getAccordWriteCount() + getAccordReadCount();

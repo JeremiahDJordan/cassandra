@@ -103,6 +103,7 @@ import org.apache.cassandra.utils.Pair;
 
 import static java.lang.String.format;
 import static java.util.Collections.singletonList;
+import static org.apache.cassandra.Util.spinAssertEquals;
 import static org.apache.cassandra.cql3.CQLTester.row;
 import static org.apache.cassandra.cql3.statements.schema.AlterTableStatement.ACCORD_COUNTER_COLUMN_UNSUPPORTED;
 import static org.apache.cassandra.cql3.statements.schema.AlterTableStatement.ACCORD_COUNTER_TABLES_UNSUPPORTED;
@@ -3377,10 +3378,10 @@ public abstract class AccordCQLTestBase extends AccordTestBase
 
                 // Make sure all the consensus using queries actually were run on Accord
                 if (transactionalMode.nonSerialWritesThroughAccord)
-                    assertEquals( 20, getAccordCoordinateCount() - startingAccordCoordinateCount);
+                    spinAssertEquals(20, () -> getAccordCoordinateCount() - startingAccordCoordinateCount);
                 else
                     // Non-serial writes don't go through Accord in these modes
-                    assertEquals( 17, getAccordCoordinateCount() - startingAccordCoordinateCount);
+                    spinAssertEquals(17, () -> getAccordCoordinateCount() - startingAccordCoordinateCount);
             });
     }
 
