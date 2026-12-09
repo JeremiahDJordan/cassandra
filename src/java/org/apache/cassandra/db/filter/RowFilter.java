@@ -304,6 +304,8 @@ public class RowFilter
 
     private static boolean computeMayHavePeersBelowDS10(String keyspace, @Nullable String datacenter)
     {
+        // a live node of unknown version may be an Apache node: count it as one, which is the safe side for this check
+        // (there's no opt-out); a down one can't be sent a read anyway
         return !DataStaxFeatureSupport.nodesNotSupporting(DataStaxFeatureSupport.readEndpoints(keyspace, datacenter),
                                                           version -> version >= MessagingService.VERSION_DS_10,
                                                           false).isEmpty();

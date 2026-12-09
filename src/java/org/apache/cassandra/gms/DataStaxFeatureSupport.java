@@ -22,6 +22,7 @@ import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.TokenMetadata;
@@ -36,8 +37,9 @@ import org.apache.cassandra.utils.FBUtilities;
  * or later, such as a query or a schema change that older nodes would reject or mis-evaluate. Such a request is only
  * accepted when no node is returned.
  * <p>
- * A node supports the features if it speaks {@link MessagingService#VERSION_DS_21} or a later DataStax version, as it
- * announced it and on every connection we have to it, whatever it runs. A node whose messaging version isn't known
+ * A node supports the features if it speaks {@link MessagingService#VERSION_DS_21} or a later DataStax version (or,
+ * for the methods that take them, the given messaging versions), as it announced it and on every connection we have
+ * to it, whatever it runs. A node whose messaging version isn't known
  * counts as not supporting them while it's alive, or always if the caller asks (a schema change also reaches the nodes
  * that are down); a node that {@link Nodes} doesn't know can't be alive in gossip.
  */
@@ -84,6 +86,20 @@ public final class DataStaxFeatureSupport
     }
 
     /**
+     * Refuses a query option that needs this node and the nodes of the given keyspace on the given messaging version
+     * or later, as this node's version and its messaging connections to them show: a node without such a connection
+     * isn't refused.
+     *
+     * @throws InvalidRequestException with the given message if a node is on an earlier version
+     */
+    public static void checkConnectionsSupport(String keyspace, int version, String message)
+    {
+        if (MessagingService.featureVersion() < version
+            || !MessagingService.instance().endpointsWithConnectionsOnVersionBelow(keyspace, version).isEmpty())
+            throw new InvalidRequestException(message);
+    }
+
+    /**
      * Returns the nodes among the given endpoints, plus this node, that can't be relied on to support the features.
      *
      * @param endpoints the nodes involved, which may include this node
@@ -102,21 +118,25 @@ public final class DataStaxFeatureSupport
         if (!supportedVersion.test(MessagingService.featureVersion()))
             nodes.add(local);
 
-        MessagingService messaging = MessagingService.instance();
         for (InetAddressAndPort node : endpoints)
         {
             if (node.equals(local) || nodes.contains(node))
                 continue;
 
-            if (!supports(messaging, node, supportedVersion, unknownIsUnsupported))
+            if (!supports(node, supportedVersion, unknownIsUnsupported))
                 nodes.add(node);
         }
         return nodes;
     }
 
-    private static boolean supports(MessagingService messaging, InetAddressAndPort node, IntPredicate supportedVersion,
-                                    boolean unknownIsUnsupported)
+    /**
+     * Whether the given peer supports what the given messaging versions support: the version it announced and every
+     * connection to it are supported. A peer whose version isn't known doesn't while it's alive, or always if
+     * {@code unknownIsUnsupported}.
+     */
+    public static boolean supports(InetAddressAndPort node, IntPredicate supportedVersion, boolean unknownIsUnsupported)
     {
+        MessagingService messaging = MessagingService.instance();
         Integer messagingVersion = messaging.versions.getRawIfKnown(node);
         if (messagingVersion != null && !supportedVersion.test(messagingVersion))
             return false;
