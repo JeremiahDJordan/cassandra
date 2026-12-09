@@ -18,11 +18,14 @@ package org.apache.cassandra.distributed.test.sai;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
@@ -42,8 +45,10 @@ import static org.junit.Assert.assertTrue;
  * <p>
  * One partition per case, three replicas (RF 3), read at ALL, with and without indexes, with a partition restriction
  * and over a token range, with LIMIT 1 and PER PARTITION LIMIT 1, unpaged and paged by 1, 2 and 100, from memtables
- * and SSTables, in clustering order and, without indexes, in reverse order.
+ * and SSTables, in clustering order and, without indexes, in reverse order. The tests run with non-strict replica
+ * filtering disabled and enabled.
  */
+@RunWith(Parameterized.class)
 public class StaticFilterPartitionDeletionCasesTest extends TestBaseImpl
 {
     private static final String SCHEMA = " (pk int, ck int, v int, r set<int>, st int static, sx int static, " +
@@ -51,6 +56,15 @@ public class StaticFilterPartitionDeletionCasesTest extends TestBaseImpl
                                          "WITH read_repair = 'NONE'";
 
     private static final String PARTITION_DELETION = "DELETE FROM %s USING TIMESTAMP 2 WHERE pk = $PK";
+
+    @Parameterized.Parameter
+    public boolean nonStrict;
+
+    @Parameterized.Parameters(name = "nonStrict={0}")
+    public static Collection<Object[]> parameters()
+    {
+        return SAIUtil.nonStrictReplicaFilteringModes();
+    }
 
     private static String row(int ck, int v)
     {
@@ -66,12 +80,27 @@ public class StaticFilterPartitionDeletionCasesTest extends TestBaseImpl
         { "P1", "sr NOT CONTAINS 3", "1,2",
           "1: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "1: " + row(1, 2),
           "23: " + PARTITION_DELETION, "23: " + row(2, 2) },
+        { "P2", "sr NOT CONTAINS 3 OR v = 1", "1,2,3",
+          "1: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "1: " + row(1, 2), "1: " + row(3, 1),
+          "23: " + PARTITION_DELETION, "23: " + row(2, 2) },
         { "P3", "sm[1] != 5", "1,2",
           "1: INSERT INTO %s (pk, sm) VALUES ($PK, {1: 5}) USING TIMESTAMP 1", "1: " + row(1, 2),
           "23: " + PARTITION_DELETION, "23: " + row(2, 2) },
-        // P1 with the rows the other way round: the rows of the replica with the shadowed static row are last
+        { "P4", "st = 5 OR v = 1", "3,4",
+          "1: INSERT INTO %s (pk, st, sx) VALUES ($PK, 5, 1) USING TIMESTAMP 1", "1: " + row(1, 2), "1: " + row(3, 1),
+          "23: " + PARTITION_DELETION, "23: " + row(2, 2), "23: " + row(4, 1) },
+        { "P6", "sm NOT CONTAINS KEY 1 OR v = 1", "1,2,3",
+          "1: INSERT INTO %s (pk, sm) VALUES ($PK, {1: 5}) USING TIMESTAMP 1", "1: " + row(1, 2), "1: " + row(3, 1),
+          "23: " + PARTITION_DELETION, "23: " + row(2, 2) },
+        { "P7", "sr NOT CONTAINS 3 OR v = 1", "1,2,3",
+          "1: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "1: " + row(1, 2), "1: " + row(3, 1),
+          "2: " + PARTITION_DELETION, "2: " + row(2, 2), "3: " + row(3, 1) },
+        // P1 and P2 with the rows the other way round: the rows of the replica with the shadowed static row are last
         { "P8", "sr NOT CONTAINS 3", "1,2",
           "1: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "1: " + row(2, 2),
+          "23: " + PARTITION_DELETION, "23: " + row(1, 2) },
+        { "P9", "sr NOT CONTAINS 3 OR v = 1", "1,2,3",
+          "1: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "1: " + row(2, 2), "1: " + row(3, 1),
           "23: " + PARTITION_DELETION, "23: " + row(1, 2) },
         // the other replicas return only the partition deletion, so the first merge has no live row: the partition is
         // discarded before the second phase, which must still resolve its static row
@@ -104,10 +133,11 @@ public class StaticFilterPartitionDeletionCasesTest extends TestBaseImpl
     {
         try (Cluster cluster = init(Cluster.build(3)
                                            .withConfig(config ->
-                                                       config.set("hinted_handoff_enabled", false)
-                                                             .set("read_request_timeout", "60s")
-                                                             .set("range_request_timeout", "60s")
-                                                             .with(GOSSIP).with(NETWORK))
+                                                       SAIUtil.withNonStrictReplicaFiltering(config, nonStrict)
+                                                              .set("hinted_handoff_enabled", false)
+                                                              .set("read_request_timeout", "60s")
+                                                              .set("range_request_timeout", "60s")
+                                                              .with(GOSSIP).with(NETWORK))
                                            .start(), 3))
         {
             cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".plain" + SCHEMA);
