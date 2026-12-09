@@ -27,6 +27,8 @@ import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.ToLongFunction;
 
+import com.google.common.util.concurrent.Uninterruptibles;
+
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -65,6 +67,11 @@ import accord.utils.DefaultRandom;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Expression;
+import org.apache.cassandra.inject.Injection;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.accord.AccordCommandStore;
 import org.apache.cassandra.service.accord.TokenRange;
@@ -74,6 +81,7 @@ import org.apache.cassandra.utils.concurrent.Condition;
 
 import static org.apache.cassandra.service.accord.execution.AccordExecutor.Mode.RUN_WITHOUT_LOCK;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -284,6 +292,124 @@ public class AccordExecutorCancelledConsequenceTest
             executor.shutdown();
             executor.awaitTermination(10, TimeUnit.SECONDS);
         }
+    }
+
+    private static volatile Thread unlockedCompletion;
+    private static volatile Task cancelDuringCompletion;
+    private static volatile Thread canceller;
+
+    /**
+     * A failed parent cancels its consequences while another thread may cancel one of them, so both must hold the
+     * executor lock
+     */
+    @Test
+    public void cancelWhileFailedParentCompletesTest() throws Throwable
+    {
+        TableId tableId = TableId.fromUUID(new java.util.UUID(0, 1));
+        IPartitioner partitioner = DatabaseDescriptor.getPartitioner();
+        RoutingKey key = new TokenKey(tableId, partitioner.getToken(Int32Type.instance.decompose(0)));
+        TxnId txnId = TxnId.fromValues(1, 1, 0, new Id(1));
+
+        AtomicReference<Throwable> unhandled = new AtomicReference<>();
+        TestAgent agent = new TestAgent()
+        {
+            @Override public void onException(Throwable t) { unhandled.compareAndSet(null, t); }
+            @Override public void onException(Throwable t, String context) { unhandled.compareAndSet(null, t); }
+        };
+        AccordExecutor executor = new AccordExecutorSignalLoop(0, RUN_WITHOUT_LOCK, 2, -1, -1, TimeUnit.MICROSECONDS, i -> "Loop" + i, agent);
+        executor.cacheUnsafe().types().forEach(type -> type.unsafeSetLoadFunction((ignoreStore, ignoreKey) -> null));
+        AccordCommandStore store = commandStore(tableId, partitioner, executor);
+        executor.executeDirectlyWithLock(() -> {
+            executor.setCapacity(8 << 20);
+            executor.setWorkingSetSize(4 << 20);
+        });
+
+        // complete the parent without the lock where possible, and cancel the consequence from another thread just before the parent does
+        Injection unlocked = Injections.newCustom("unlocked_completion")
+                                       .add(InvokePointBuilder.newInvokePoint().onClass(AccordExecutorSignalLoop.LoopTask.class).onMethod("tryLock").atEntry())
+                                       .add(ActionBuilder.newActionBuilder()
+                                                         .conditions().when(Expression.clazz(AccordExecutorCancelledConsequenceTest.class).method("forceUnlockedCompletion").args())
+                                                         .actions().doReturn(false))
+                                       .build();
+        Injection cancel = Injections.newCustom("cancel_during_completion")
+                                     .add(InvokePointBuilder.newInvokePoint().onClass(Task.class).onMethod("cancelSafeTasksAndContinuations").atInvoke("setStateExclusive"))
+                                     .add(ActionBuilder.newActionBuilder().actions().doAction(Expression.clazz(AccordExecutorCancelledConsequenceTest.class).method("cancelDuringCompletion").args()))
+                                     .build();
+
+        RuntimeException parentException = new RuntimeException("parent fails");
+        AtomicInteger cancelledCallbacks = new AtomicInteger();
+        Condition parentDone = Condition.newOneTimeCondition();
+        Condition cancelledDone = Condition.newOneTimeCondition();
+        AtomicReference<Throwable> parentFailure = new AtomicReference<>();
+        AtomicReference<Throwable> cancelledFailure = new AtomicReference<>();
+        try
+        {
+            Injections.inject(unlocked, cancel);
+            ExecutionContext parentContext = ExecutionContext.contextFor(txnId, null, RoutingKeys.of(key), LoadKeys.SYNC, FindKeys.CONFLICTS, "parent");
+            store.execute(parentContext, (Consumer<? super SafeCommandStore>) safeStore -> {
+                ExecutionContext cancelledContext = ExecutionContext.contextFor(txnId, null, RoutingKeys.of(key), LoadKeys.SYNC, FindKeys.CONFLICTS, "cancelled");
+                cancelDuringCompletion = (Task) store.execute(cancelledContext, (Consumer<? super SafeCommandStore>) ignore -> {},
+                                                              (success, fail) -> {
+                                                                  cancelledCallbacks.incrementAndGet();
+                                                                  cancelledFailure.set(fail);
+                                                                  cancelledDone.signal();
+                                                              });
+                unlockedCompletion = Thread.currentThread();
+                throw parentException;
+            }, (success, fail) -> {
+                parentFailure.set(fail);
+                parentDone.signal();
+            });
+
+            assertTrue("the parent was never notified", parentDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            assertTrue("the parent failed with " + parentFailure.get(), Throwables.anyCauseMatches(parentFailure.get(), t -> t == parentException));
+            assertTrue("the cancelled task was never notified", cancelledDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            Thread cancelling = canceller;
+            assertNotNull("the consequence was not cancelled concurrently", cancelling);
+            cancelling.join(TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
+            assertFalse("the concurrent cancel did not finish", cancelling.isAlive());
+            assertTrue("the cancelled task failed with " + cancelledFailure.get(), cancelledFailure.get() instanceof CancellationException);
+
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            String referenced;
+            while ((referenced = stillReferenced(store)) != null && System.nanoTime() < deadline)
+                Thread.sleep(1);
+            assertNull(referenced, referenced);
+            assertNull("unhandled exception: " + unhandled.get(), unhandled.get());
+            assertEquals(1, cancelledCallbacks.get());
+        }
+        finally
+        {
+            Injections.deleteAll();
+            unlockedCompletion = null;
+            cancelDuringCompletion = null;
+            canceller = null;
+            executor.shutdown();
+            executor.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
+    public static boolean forceUnlockedCompletion()
+    {
+        if (Thread.currentThread() != unlockedCompletion)
+            return false;
+        unlockedCompletion = null;
+        return true;
+    }
+
+    public static void cancelDuringCompletion()
+    {
+        Task task = cancelDuringCompletion;
+        if (task == null)
+            return;
+        cancelDuringCompletion = null;
+        AccordExecutor executor = task.executor();
+        Thread cancelling = new Thread(() -> executor.executeDirectlyWithLock(() -> task.tryCancelExclusive(new CancellationException())));
+        canceller = cancelling;
+        cancelling.start();
+        // unless this thread holds the lock, let the other thread's cancel finish before this one changes the task's state
+        if (!executor.isOwningThread())
+            Uninterruptibles.joinUninterruptibly(cancelling);
     }
 
     private static String stillReferenced(AccordCommandStore store)
