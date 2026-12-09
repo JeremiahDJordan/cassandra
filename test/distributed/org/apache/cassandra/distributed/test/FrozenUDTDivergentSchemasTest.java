@@ -169,8 +169,8 @@ public class FrozenUDTDivergentSchemasTest extends TestBaseImpl
 
     /**
      * A batchlog replica that is behind keeps the batches from the later version of the type, which it can't decode,
-     * validate or apply its own copy of, and replays the other batches; once it has caught up, the batches give it the
-     * rows.
+     * validate (in clusterings, static columns and range tombstone bounds) or apply its own copy of, and replays the
+     * other batches; once it has caught up, the batches give it the rows.
      */
     @Test
     public void testBatchFromLaterSchema() throws Throwable
@@ -188,6 +188,8 @@ public class FrozenUDTDivergentSchemasTest extends TestBaseImpl
             cluster.schemaChange("create table " + KEYSPACE + ".x (id int, ck frozen<a>, i int, primary key (id, ck)) with memtable = 'TrieMemtable'");
             cluster.schemaChange("create table " + KEYSPACE + ".y (id int primary key, i int)");
             cluster.schemaChange("create table " + KEYSPACE + ".z (id int, ck frozen<a>, i int, primary key (id, ck)) with memtable = 'SkipListMemtable'");
+            cluster.schemaChange("create table " + KEYSPACE + ".s (id int, ck int, s frozen<a> static, i int, primary key (id, ck)) with memtable = 'SkipListMemtable'");
+            cluster.schemaChange("create table " + KEYSPACE + ".r (id int, ck frozen<a>, i int, primary key (id, ck)) with memtable = 'SkipListMemtable'");
             ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1));
             ClusterUtils.dropAllEntriesBeginningAt(cluster.get(2), ClusterUtils.getCurrentEpoch(cluster.get(1)).nextEpoch());
             cluster.get(1).schemaChangeInternal("alter type " + KEYSPACE + ".a add bar text");
@@ -199,19 +201,24 @@ public class FrozenUDTDivergentSchemasTest extends TestBaseImpl
                                            "insert into " + KEYSPACE + ".x (id, ck, i) VALUES (2, " + json(2) + ", 2); apply batch", ConsistencyLevel.ONE);
             cluster.coordinator(1).execute("begin batch insert into " + KEYSPACE + ".z (id, ck, i) VALUES (1, " + json(1) + ", 1); " +
                                            "insert into " + KEYSPACE + ".z (id, ck, i) VALUES (2, " + json(2) + ", 2); apply batch", ConsistencyLevel.ONE);
+            cluster.coordinator(1).execute("begin batch insert into " + KEYSPACE + ".s (id, s) VALUES (1, " + json(1) + "); " +
+                                           "insert into " + KEYSPACE + ".s (id, s) VALUES (2, " + json(2) + "); apply batch", ConsistencyLevel.ONE);
+            cluster.coordinator(1).execute("begin batch delete from " + KEYSPACE + ".r where id = 1 and ck >= " + json(1) + "; " +
+                                           "delete from " + KEYSPACE + ".r where id = 2 and ck >= " + json(2) + "; apply batch", ConsistencyLevel.ONE);
             // the last batch to become eligible for replay, so that it replays only once the others have been scanned
             cluster.coordinator(1).execute("begin batch insert into " + KEYSPACE + ".y (id, i) VALUES (1, 1); insert into " + KEYSPACE + ".y (id, i) VALUES (2, 2); apply batch",
                                            ConsistencyLevel.ONE);
-            assertEquals(3, cluster.get(2).executeInternal("select id from system.batches").length);
+            assertEquals(5, cluster.get(2).executeInternal("select id from system.batches").length);
             Awaitility.await()
                       .atMost(1, TimeUnit.MINUTES)
                       .untilAsserted(() -> {
                           replayBatchlog(cluster.get(2));
                           assertRows(cluster.get(2).executeInternal("select id, i from " + KEYSPACE + ".y"), row(1, 1), row(2, 2));
-                          assertEquals(2, cluster.get(2).executeInternal("select id from system.batches").length);
+                          assertEquals(4, cluster.get(2).executeInternal("select id from system.batches").length);
                       });
             assertRows(cluster.get(2).executeInternal("select id, i from " + KEYSPACE + ".x"));
             assertRows(cluster.get(2).executeInternal("select id, i from " + KEYSPACE + ".z"));
+            assertRows(cluster.get(2).executeInternal("select id from " + KEYSPACE + ".s"));
 
             ClusterUtils.clearEntryFilters(cluster.get(2));
             ClusterUtils.waitForCMSToQuiesce(cluster, ClusterUtils.getCurrentEpoch(cluster.get(1)), true);
@@ -221,6 +228,7 @@ public class FrozenUDTDivergentSchemasTest extends TestBaseImpl
                           replayBatchlog(cluster.get(2));
                           assertRows(cluster.get(2).executeInternal("select id, i from " + KEYSPACE + ".x"), row(1, 1), row(2, 2));
                           assertRows(cluster.get(2).executeInternal("select id, i from " + KEYSPACE + ".z"), row(1, 1), row(2, 2));
+                          assertEquals(2, cluster.get(2).executeInternal("select id from " + KEYSPACE + ".s").length);
                           assertEquals(0, cluster.get(2).executeInternal("select id from system.batches").length);
                       });
         }

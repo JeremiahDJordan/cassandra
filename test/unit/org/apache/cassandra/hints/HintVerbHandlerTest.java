@@ -32,6 +32,7 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.SimpleBuilders;
+import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
@@ -46,6 +47,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.MockMessagingService;
 import org.apache.cassandra.net.MockMessagingSpy;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.MemtableParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
@@ -73,6 +75,7 @@ public class HintVerbHandlerTest
 {
     private static final String KEYSPACE = "hint_verb_handler_test";
     private static final String TABLE = "table";
+    private static final String STATIC_TABLE = "static_table";
 
     private static InetAddressAndPort sender;
 
@@ -81,7 +84,7 @@ public class HintVerbHandlerTest
     {
         SchemaLoader.prepareServer();
         StorageService.instance.initServer();
-        SchemaLoader.createKeyspace(KEYSPACE, KeyspaceParams.simple(1), SchemaLoader.standardCFMD(KEYSPACE, TABLE));
+        SchemaLoader.createKeyspace(KEYSPACE, KeyspaceParams.simple(1), SchemaLoader.standardCFMD(KEYSPACE, TABLE), staticTable(AsciiType.instance));
         sender = InetAddressAndPort.getByName("127.0.0.2");
         Gossiper.instance.initializeNodeUnsafe(sender, UUID.randomUUID(), 1);
     }
@@ -175,6 +178,22 @@ public class HintVerbHandlerTest
     }
 
     @Test
+    public void testFailsHintWithoutTableVersionWhoseStaticValueDoesNotValidate() throws Exception
+    {
+        PartitionUpdate.SimpleBuilder update = new SimpleBuilders.PartitionUpdateBuilder(laterStaticTableVersion(), "key").timestamp(FBUtilities.timestampMicros());
+        update.row().add("s", "\u00e9");
+        assertFailed(Message.out(HINT_REQ, deserializeAtDS20(update.build())), REPLICA_BEHIND_SCHEMA);
+    }
+
+    @Test
+    public void testFailsHintWithoutTableVersionWhoseRangeTombstoneBoundDoesNotValidate() throws Exception
+    {
+        PartitionUpdate.SimpleBuilder update = new SimpleBuilders.PartitionUpdateBuilder(laterStaticTableVersion(), "key").timestamp(FBUtilities.timestampMicros());
+        update.addRangeTombstone().start("\u00e9").end("\u00ea");
+        assertFailed(Message.out(HINT_REQ, deserializeAtDS20(update.build())), REPLICA_BEHIND_SCHEMA);
+    }
+
+    @Test
     public void testAcknowledgesHintWithTableVersionsThatDoesNotDecode() throws Exception
     {
         HintMessage decoded = new HintMessage(localHostId(), new MarshalException("invalid"), true, ClusterMetadata.current().epoch);
@@ -209,6 +228,30 @@ public class HintVerbHandlerTest
         SchemaTestUtil.announceTableDrop(KEYSPACE, "dropped_after_decode");
         assertAcknowledged(Message.out(HINT_REQ, decoded).withEpoch(senderEpoch));
         assertEquals(1, QueryProcessor.executeInternal(String.format("SELECT val FROM %s.\"%s\" WHERE key = 'live'", KEYSPACE, TABLE)).size());
+    }
+
+    /** A table with a static column, on a B-tree memtable. */
+    private static TableMetadata.Builder staticTable(AbstractType<?> type)
+    {
+        return TableMetadata.builder(KEYSPACE, STATIC_TABLE)
+                            .addPartitionKeyColumn("key", AsciiType.instance)
+                            .addClusteringColumn("name", type)
+                            .addStaticColumn("s", type)
+                            .addRegularColumn("val", AsciiType.instance)
+                            .memtable(MemtableParams.get("skiplist"));
+    }
+
+    /** A later version of the static table, whose clustering and static column are text rather than ascii. */
+    private static TableMetadata laterStaticTableVersion()
+    {
+        TableMetadata current = Schema.instance.getTableMetadata(KEYSPACE, STATIC_TABLE);
+        return staticTable(UTF8Type.instance).id(current.id).epoch(Epoch.create(current.epoch.getEpoch() + 1)).build();
+    }
+
+    private static HintMessage deserializeAtDS20(PartitionUpdate update) throws IOException
+    {
+        Hint hint = Hint.create(new Mutation(update), FBUtilities.timestampMicros() / 1000);
+        return deserialize(serialize(new HintMessage(localHostId(), hint), VERSION_DS_20), VERSION_DS_20);
     }
 
     /** A later version of the table, whose value column is text rather than ascii. */

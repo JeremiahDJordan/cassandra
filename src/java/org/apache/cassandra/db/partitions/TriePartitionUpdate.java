@@ -462,6 +462,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
             for (Cell<?> cell : row.cells())
                 cell.validate();
         }
+        if (trie.hasDeletionBranchAtRoot())
+            validateRangeTombstoneBounds();
     }
 
     @Override

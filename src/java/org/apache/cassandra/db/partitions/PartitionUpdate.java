@@ -20,6 +20,7 @@ package org.apache.cassandra.db.partitions;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Iterator;
 import java.util.List;
 
 import com.google.common.base.Preconditions;
@@ -39,6 +40,7 @@ import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.SimpleBuilders;
+import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.rows.CellPath;
@@ -137,11 +139,27 @@ public interface PartitionUpdate extends Partition
      */
     default void validate()
     {
+        for (ColumnData cd : staticRow())
+            cd.validate();
         for (Row row : rows())
         {
             metadata().comparator.validate(row.clustering());
             for (ColumnData cd : row)
                 cd.validate();
+        }
+        validateRangeTombstoneBounds();
+    }
+
+    /**
+     * Validates the bounds of the range tombstones of this update, as part of {@link #validate}.
+     */
+    default void validateRangeTombstoneBounds()
+    {
+        for (Iterator<RangeTombstone> it = deletionInfo().rangeIterator(false); it.hasNext();)
+        {
+            Slice slice = it.next().deletedSlice();
+            metadata().comparator.validate(slice.start());
+            metadata().comparator.validate(slice.end());
         }
     }
 
