@@ -22,6 +22,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import org.junit.After;
 import org.junit.Test;
 
 import org.apache.cassandra.config.Config;
@@ -56,6 +57,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class RowFilterPeerCompatibilityTest extends SAITester
 {
     private static final int APACHE_50 = MessagingService.VERSION_50;
+
+    private boolean previousNonStrict;
+
+    @After
+    public void restoreNonStrictFiltering()
+    {
+        DatabaseDescriptor.setSAINonStrictReplicaFilteringEnabled(previousNonStrict);
+    }
 
     @Test
     public void testFilters() throws Throwable
@@ -157,6 +166,10 @@ public class RowFilterPeerCompatibilityTest extends SAITester
     @Test
     public void testSAIFiltering() throws Throwable
     {
+        // the coordinator lets replicas relax these filters, as it does when the read can contact a node below DS 10,
+        // to which it doesn't send a filter it made strict
+        previousNonStrict = DatabaseDescriptor.getSAINonStrictReplicaFilteringEnabled();
+        DatabaseDescriptor.setSAINonStrictReplicaFilteringEnabled(true);
         // reads need reconciliation only with several replicas
         String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
         createTable(keyspace, "CREATE TABLE %s (k int, c int, d int, x int, y int, z int, w int, s set<int>, st int static, " +
