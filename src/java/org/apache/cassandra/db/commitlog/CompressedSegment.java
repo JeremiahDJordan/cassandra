@@ -25,6 +25,7 @@ import java.nio.file.Path;
 import net.openhft.chronicle.core.util.ThrowingFunction;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.compress.ICompressor;
+import org.apache.cassandra.io.util.FileUtils;
 
 /**
  * Compressed commit log segment. Provides an in-memory buffer for the mutation threads. On sync compresses the written
@@ -79,11 +80,13 @@ public class CompressedSegment extends FileDirectSegment
 
             // Only one thread can be here at a given time.
             // Protected by synchronization on CommitLogSegment.sync().
-            writeSyncMarker(id, compressedBuffer, 0, (int) channel.position(), (int) channel.position() + compressedBuffer.remaining());
-            manager.addSize(compressedBuffer.limit());
-            channel.write(compressedBuffer);
-            assert channel.position() - lastWrittenPos == compressedBuffer.limit();
-            lastWrittenPos = channel.position();
+            long sectionStart = lastWrittenPos;
+            int size = compressedBuffer.remaining();
+            writeSyncMarker(id, compressedBuffer, 0, (int) sectionStart, (int) sectionStart + size);
+            // Write at the section's file offset, so a retry after a failed write rewrites the same range.
+            FileUtils.writeFully(channel, compressedBuffer, sectionStart);
+            manager.addSize(size);
+            lastWrittenPos = sectionStart + size;
         }
         catch (Exception e)
         {

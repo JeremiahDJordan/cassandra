@@ -100,7 +100,17 @@ public class UncompressedSegmentTest
     public void testShortWrites() throws IOException
     {
         long sizeBefore = commitLogSize();
-        FileDirectSegment segment = segmentWithMutations();
+        FileDirectSegment segment = segmentWithMutations(Integer.MAX_VALUE, MAX_WRITE);
+        segment.sync(true);
+        assertWritten(segment, sizeBefore);
+    }
+
+    @Test
+    public void testShortHeaderWrite() throws IOException
+    {
+        long sizeBefore = commitLogSize();
+        // shorter than the segment header
+        FileDirectSegment segment = segmentWithMutations(5, 5);
         segment.sync(true);
         assertWritten(segment, sizeBefore);
     }
@@ -112,7 +122,7 @@ public class UncompressedSegmentTest
         for (long space = 0; ; space++)
         {
             long sizeBefore = commitLogSize();
-            FileDirectSegment segment = segmentWithMutations();
+            FileDirectSegment segment = segmentWithMutations(Integer.MAX_VALUE, MAX_WRITE);
             channel.spaceLeft = space;
             boolean failed = false;
             try
@@ -132,12 +142,13 @@ public class UncompressedSegmentTest
         }
     }
 
-    private FileDirectSegment segmentWithMutations() throws IOException
+    private FileDirectSegment segmentWithMutations(int maxHeaderWrite, int maxWrite) throws IOException
     {
         FileDirectSegment segment = segment(path -> channel = new ShortWriteChannel(CommitLogSegment.openChannel(path)));
         undiscarded = segment;
+        channel.maxWrite = maxHeaderWrite;
         segment.writeLogHeader();
-        channel.maxWrite = MAX_WRITE;
+        channel.maxWrite = maxWrite;
         for (int i = 0; i < MUTATIONS; i++)
             add(segment, new RowUpdateBuilder(metadata, 0, "k" + i).clustering("c").add("val", ByteBufferUtil.bytes("v" + i)).build());
         return segment;
