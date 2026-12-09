@@ -252,8 +252,8 @@ public class IndexTermType
     }
 
     /**
-     * Returns {@code true} if the {@link RowFilter.Expression} passed is backed by a non-frozen collection and the
-     * {@code Operator} is one that cannot be merged together.
+     * Returns {@code true} if the {@link RowFilter.Expression} passed is backed by a non-frozen collection or a map
+     * entry and the {@code Operator} is one that cannot be merged together.
      */
     public boolean isMultiExpression(RowFilter.Expression expression)
     {
@@ -261,7 +261,7 @@ public class IndexTermType
         switch (expression.operator())
         {
             case EQ:
-                multiExpression = isNonFrozenCollection();
+                multiExpression = isNonFrozenCollection() || expression.isMapElementExpression();
                 break;
             case CONTAINS:
             case CONTAINS_KEY:
@@ -704,6 +704,8 @@ public class IndexTermType
         // ANN is only supported against vectors, and vector indexes only support ANN
         if (operator == Operator.ANN)
             return isVector();
+        if (isVector())
+            return false;
 
         Expression.IndexOperator indexOperator = Expression.IndexOperator.valueOf(operator);
 
@@ -722,12 +724,10 @@ public class IndexTermType
             if (indexTargetType == IndexTarget.Type.KEYS)
                 return indexOperator == Expression.IndexOperator.CONTAINS_KEY;
 
-            if (indexTargetType == IndexTarget.Type.KEYS_AND_VALUES)
-                return indexOperator == Expression.IndexOperator.EQ;
-
             if (indexTargetType == IndexTarget.Type.FULL)
                 return indexOperator == Expression.IndexOperator.EQ;
 
+            // An entries index only serves map element restrictions, see StorageAttachedIndex#supportsMapElementExpression
             return false;
         }
 
