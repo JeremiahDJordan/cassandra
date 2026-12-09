@@ -868,9 +868,9 @@ Upgrading
         FEATURE_NEEDS_INDEX_REBUILD.
       - To upgrade the SAI files of a table, on every replica: select the version (ca or later for vector indexes, ec
         or later for BM25, ba or later to upgrade from aa), run nodetool flush for the table, then nodetool upgradesstables -a.
-    - nodetool relocatesstables, and nodetool compact of a table that does not use UnifiedCompactionStrategy, now fail
-      with an error if the running compactions of the table can not be stopped. Before, relocatesstables reported
-      success although nothing was done.
+    - nodetool relocatesstables and nodetool compact now fail with an error if the running compactions of the table can
+      not be stopped. Before, relocatesstables reported success although nothing was done, and so did compact of a table
+      that uses UnifiedCompactionStrategy if they held all its sstables.
     - TRUNCATE fails if a node that owns data is not alive, also where it left the node out without an error before.
       It is also sent to nodes that are joining, and data of a table that is being streamed to a node while the table
       is truncated is not added any more. A bootstrap, rebuild, decommission or move discards it and goes on, or fails
