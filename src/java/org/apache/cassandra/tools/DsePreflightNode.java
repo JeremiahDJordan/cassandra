@@ -70,6 +70,7 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.nodes.DseNodeRecords;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.schema.DseClasses;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
@@ -306,7 +307,7 @@ final class DsePreflightNode
             return;
         }
         String className = index.isCustom() ? index.options.get(IndexTarget.CUSTOM_INDEX_OPTION_NAME) : "";
-        if (className.endsWith(".SASIIndex"))
+        if (DseClasses.SASI_INDEX.equals(className))
             report.warning("SASI index %s of %s: upgraded nodes don't maintain it and refuse queries that need it; see %s", index.name, table,
                            mode == StorageCompatibilityMode.DSE_5_1 ? SECTION_DSE_51 : SECTION_REMOVE);
         else if (CreateIndexStatement.DSE_INDEXES.contains(className))

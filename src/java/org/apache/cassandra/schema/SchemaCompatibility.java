@@ -122,8 +122,6 @@ public final class SchemaCompatibility
     }
 
     private static final String APACHE_PACKAGE = "org.apache.cassandra.";
-    // DSE's CFSCompactionStrategy, which this release has, checked as the strategies of its own package are
-    private static final String DSE_CFS_COMPACTION_STRATEGY = "com.datastax.bdp.hadoop.cfs.compaction.CFSCompactionStrategy";
 
     // SchemaConstants.NAME_LENGTH (cassandra-5.0.9)
     private static final int NAME_LENGTH = 48;
@@ -245,7 +243,6 @@ public final class SchemaCompatibility
     // DSE 6.8.66 and 6.9.26 TieredCompactionStrategy takes only the options of its tiering strategy:
     // TimeWindowStorageStrategy those of TimeWindowCompactionStrategyOptions and SizeTieredCompactionStrategyOptions,
     // DateTieredStorageStrategy those of DateTieredCompactionStrategyOptions
-    private static final String DSE_TIERED_COMPACTION_STRATEGY = "org.apache.cassandra.db.compaction.TieredCompactionStrategy";
     private static final Set<String> DSE_TIERED_OPTIONS = ImmutableSet.of("class", "config", "tiering_strategy", "max_tier_ages");
     private static final Set<String> DSE_TIME_WINDOW_STORAGE_OPTIONS = ImmutableSet.<String>builder().addAll(DSE_TIERED_OPTIONS)
                                                                                                     .add("timestamp_resolution",
@@ -268,15 +265,15 @@ public final class SchemaCompatibility
                                                   (strategy, options) -> strategy.equals(TIME_WINDOW_COMPACTION_STRATEGY)
                                                                          ? Sets.union(options, ImmutableSet.of("split_during_flush"))
                                                                          : options))
-                    .put("org.apache.cassandra.db.compaction.DateTieredCompactionStrategy",
+                    .put(DseClasses.DATE_TIERED_COMPACTION_STRATEGY,
                          ImmutableSet.<String>builder().addAll(DATE_TIERED_OPTIONS)
                                                        .addAll(THRESHOLD_OPTIONS)
                                                        .addAll(SIZE_TIERED_OPTIONS)
                                                        .build())
-                    .put("org.apache.cassandra.db.compaction.MemoryOnlyStrategy",
+                    .put(DseClasses.MEMORY_ONLY_STRATEGY,
                          ImmutableSet.of("mos_min_threshold", "mos_max_threshold", "mos_max_active_compactions"))
-                    .put(DSE_TIERED_COMPACTION_STRATEGY, DSE_TIME_WINDOW_STORAGE_OPTIONS)
-                    .put(DSE_CFS_COMPACTION_STRATEGY,
+                    .put(DseClasses.TIERED_COMPACTION_STRATEGY, DSE_TIME_WINDOW_STORAGE_OPTIONS)
+                    .put(DseClasses.CFS_COMPACTION_STRATEGY,
                          ImmutableSet.<String>builder().addAll(THRESHOLD_OPTIONS)
                                                        .addAll(SIZE_TIERED_OPTIONS)
                                                        .add("max_sstable_fragmentation", "max_multirow_sstable_count")
@@ -568,7 +565,8 @@ public final class SchemaCompatibility
         String strategy = compaction.klass().getName();
         Map<String, Set<String>> strategies = target == Target.DSE_5_1 ? DSE_51_COMPACTION_STRATEGY_OPTIONS
                                               : target.isDse() ? DSE_COMPACTION_STRATEGY_OPTIONS : COMPACTION_STRATEGY_OPTIONS;
-        boolean checked = strategy.startsWith(APACHE_PACKAGE) || strategy.equals(DSE_CFS_COMPACTION_STRATEGY);
+        // DSE's CFSCompactionStrategy, which this release has, is checked as the strategies of its own package are
+        boolean checked = strategy.startsWith(APACHE_PACKAGE) || strategy.equals(DseClasses.CFS_COMPACTION_STRATEGY);
         if (!checked)
             return;
         if (!strategies.containsKey(strategy))
@@ -579,7 +577,7 @@ public final class SchemaCompatibility
 
         Set<String> strategyOptions = strategies.get(strategy);
         Set<String> commonOptions = COMPACTION_OPTIONS;
-        if (target.isDse() && strategy.equals(DSE_TIERED_COMPACTION_STRATEGY))
+        if (target.isDse() && strategy.equals(DseClasses.TIERED_COMPACTION_STRATEGY))
         {
             commonOptions = ImmutableSet.of();
             if (options.getOrDefault("tiering_strategy", "").endsWith("DateTieredStorageStrategy"))
