@@ -483,33 +483,41 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
 
     static Future<Message.Response> processInit(ServerConnection connection, StartupMessage request)
     {
-        Dispatcher.RequestTime requestTime = Dispatcher.RequestTime.forImmediateExecution();
-        if (connection.getVersion().isGreaterOrEqualTo(ProtocolVersion.V4))
-            ClientWarn.instance.captureWarnings();
+        try
+        {
+            Dispatcher.RequestTime requestTime = Dispatcher.RequestTime.forImmediateExecution();
+            if (connection.getVersion().isGreaterOrEqualTo(ProtocolVersion.V4))
+                ClientWarn.instance.captureWarnings();
 
-        QueryState qstate = connection.validateNewMessage(request.type, connection.getVersion());
+            QueryState qstate = connection.validateNewMessage(request.type, connection.getVersion());
 
-        Message.logger.trace("Received: {}, v={}", request, connection.getVersion());
-        connection.requests.inc();
+            Message.logger.trace("Received: {}, v={}", request, connection.getVersion());
+            connection.requests.inc();
 
-        // Capture ExecutorLocals containing thread-local state (TraceState, ClientWarn, RequestSensors,
-        // OperationContext) before async execution and restore in the callback, which may be on a different thread.
-        ExecutorLocals executorLocals = ExecutorLocals.current();
-        return request.execute(qstate, requestTime).addCallback((result, ignored) -> {
-            try (Closeable close = executorLocals.get())
-            {
-                if (result != null)
+            // Capture ExecutorLocals containing thread-local state (TraceState, ClientWarn, RequestSensors,
+            // OperationContext) before async execution and restore in the callback, which may be on a different thread.
+            ExecutorLocals executorLocals = ExecutorLocals.current();
+            return request.execute(qstate, requestTime).addCallback((result, ignored) -> {
+                try (Closeable close = executorLocals.get())
                 {
-                    result.setWarnings(ClientWarn.instance.getWarnings());
-                    result.attach(connection);
-                    connection.applyStateTransition(request.type, result.type);
+                    if (result != null)
+                    {
+                        result.setWarnings(ClientWarn.instance.getWarnings());
+                        result.attach(connection);
+                        connection.applyStateTransition(request.type, result.type);
+                    }
                 }
-            }
-            finally
-            {
-                ClientWarn.instance.resetWarnings();
-            }
-        });
+                finally
+                {
+                    ClientWarn.instance.resetWarnings();
+                }
+            });
+        }
+        catch (Throwable t)
+        {
+            ClientWarn.instance.resetWarnings();
+            return ImmediateFuture.failure(t);
+        }
     }
 
     private void flush(FlushItem<?> item)
