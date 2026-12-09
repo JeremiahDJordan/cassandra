@@ -2058,6 +2058,18 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         CompactionManager.instance.setConcurrentCompactors(value);
     }
 
+    public String getCompactionThreadPriority()
+    {
+        return CompactionManager.instance.getCompactionThreadPriority();
+    }
+
+    public String setCompactionThreadPriority(String priority)
+    {
+        String result = CompactionManager.instance.setCompactionThreadPriority(priority);
+        logger.info("compaction thread priority set to {}", result);
+        return result;
+    }
+
     public void bypassConcurrentValidatorsLimit()
     {
         logger.info("Enabling the ability to set concurrent validations to an unlimited value");

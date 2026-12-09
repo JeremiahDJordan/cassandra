@@ -2673,7 +2673,6 @@ public class DatabaseDescriptor
         return conf.compaction_low_thread_priority_enabled;
     }
 
-    @VisibleForTesting
     public static void setCompactionLowThreadPriorityEnabled(boolean enabled)
     {
         conf.compaction_low_thread_priority_enabled = enabled;
