@@ -82,7 +82,7 @@ final class HintsDescriptor
     static final int VERSION_DS_11 = MessagingService.VERSION_DS_11;
     static final int VERSION_DS_12 = MessagingService.VERSION_DS_12;
     static final int VERSION_DS_20 = MessagingService.VERSION_DS_20;
-    static final int CURRENT_VERSION = MessagingService.current_version;
+    static final int CURRENT_VERSION = hintsVersionFromMessagingVersion(MessagingService.current_version);
     /** The version of DSE 6.8 and 6.9 hints files: read in place in the DSE 6 compatibility mode, never written. */
     static final int VERSION_DSE_6 = -1;
 
@@ -202,6 +202,7 @@ final class HintsDescriptor
             case MessagingService.VERSION_DS_12:
                 return VERSION_DS_12;
             case MessagingService.VERSION_DS_20:
+            case MessagingService.VERSION_DS_22: // serialized as VERSION_DS_20
                 return VERSION_DS_20;
             default:
                 throw new IllegalStateException("Unknown messaging version " + messagingVersion);
