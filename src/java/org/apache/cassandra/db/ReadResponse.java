@@ -204,7 +204,9 @@ public abstract class ReadResponse
     protected static ByteBuffer makeDigest(UnfilteredPartitionIterator iterator, ReadCommand command)
     {
         Digest digest = Digest.forReadResponse();
-        UnfilteredPartitionIterators.digest(iterator, digest, command.digestVersion());
+        // in a DSE mode the digest covers the whole data, as a DSE replica's does
+        UnfilteredPartitionIterator digested = DseCompat.enabled() ? iterator : command.digestedData(iterator);
+        UnfilteredPartitionIterators.digest(digested, digest, command.digestVersion());
         return ByteBuffer.wrap(digest.digest());
     }
 
