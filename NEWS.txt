@@ -200,6 +200,10 @@ Upgrading
     reject sstables that would previously have been silently accepted despite being corrupted. Set
     entire_sstable_stream_digest_validation_enabled to false in cassandra.yaml to restore the old
     behavior. (CASSANDRA-21694)
+    - The offline tools read an sstable with the column types of its header, and Cassandra 3.0 recorded frozen user
+      types there as non-frozen (CASSANDRA-15035): sstabledump, sstablemetadata -s and sstablepartitions fail with an
+      EOFException on such "ma" to "me" sstables. A node reads them with the table's schema: import the sstable on a
+      node, rewrite it with nodetool upgradesstables -a, and run the tool on the result. (CASSANDRA-XXXXX)
     [The following is a placeholder, to be revised asap]
     - trickle_fsync is by default set to "true" instead of "false" in cassandra.yaml (see CASSANDRA-21572)
     - Upgrading to 5.1 is currently only supported from 4.0, 4.1 or 5.0. Clusters running earlier releases must first
