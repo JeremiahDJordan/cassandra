@@ -122,6 +122,13 @@ New features
 
 Upgrading
 ---------
+    - This release speaks messaging version DS 21 (111), which tells the other nodes what it supports, and
+      serializes everything as DS 20 (110), the version of the earlier 5.0 releases: reads, writes, repair, hints,
+      batches, streaming, commit logs and Paxos state work across an upgrade and a downgrade. Upgrade from an earlier
+      5.0 release in two rolling restarts: first start 5.0.10 with -Dds.current_messaging_version=110, then, once
+      every node runs 5.0.10, remove the option. A node started with the option speaks DS 20, so schema changes reach
+      every node during the upgrade; without it, the earlier releases neither pull schema from 5.0.10 nodes nor push
+      schema to them.
     - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
       return the same value as the address column. This avoids the risk of client connections overwhelming
       DNS. (CASSANDRA-21539)
