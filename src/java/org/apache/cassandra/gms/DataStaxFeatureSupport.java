@@ -20,6 +20,7 @@ import java.util.Set;
 import java.util.function.IntPredicate;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -86,17 +87,29 @@ public final class DataStaxFeatureSupport
     }
 
     /**
-     * Refuses a query option that needs this node and the nodes of the given keyspace on the given messaging version
-     * or later, as this node's version and its messaging connections to them show: a node without such a connection
-     * isn't refused.
+     * Refuses a query option that needs this node and the nodes of the given keyspace that a read at the given
+     * consistency level can contact (those of this node's datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL,
+     * every node otherwise) on the given messaging version or later, as this node's version and its messaging
+     * connections to them show: a node without such a connection isn't refused. Nothing is checked with
+     * {@code new_feature_peer_version_check: none}.
      *
      * @throws InvalidRequestException with the given message if a node is on an earlier version
      */
-    public static void checkConnectionsSupport(String keyspace, int version, String message)
+    public static void checkConnectionsSupport(String keyspace, ConsistencyLevel consistency, int version, String message)
     {
-        if (MessagingService.featureVersion() < version
-            || !MessagingService.instance().endpointsWithConnectionsOnVersionBelow(keyspace, version).isEmpty())
+        if (DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
+            return;
+
+        if (MessagingService.featureVersion() < version)
             throw new InvalidRequestException(message);
+
+        MessagingService messaging = MessagingService.instance();
+        String datacenter = consistency.isDatacenterLocal() ? DatabaseDescriptor.getLocalDataCenter() : null;
+        for (InetAddressAndPort node : endpoints(keyspace, datacenter))
+        {
+            if (messaging.hasConnectionWithVersionNotMatching(node, v -> v >= version))
+                throw new InvalidRequestException(message);
+        }
     }
 
     /** Makes the reads of the given keyspace check their nodes again, as a node refused one of them. */

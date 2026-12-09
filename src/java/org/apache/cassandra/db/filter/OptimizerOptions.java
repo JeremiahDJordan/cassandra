@@ -16,6 +16,7 @@
 package org.apache.cassandra.db.filter;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
@@ -79,7 +80,7 @@ public class OptimizerOptions
         public String toCQLString() {return StringUtils.EMPTY;}
 
         @Override
-        public void validate(String keyspace)
+        public void validate(String keyspace, ConsistencyLevel consistency)
         {
             // no validation needed for NONE
         }
@@ -136,12 +137,12 @@ public class OptimizerOptions
     }
 
     /**
-     * Validates the optimizer options by checking that all peers support them.
+     * Validates the optimizer options by checking that this node and the nodes the query can contact support them.
      */
-    public void validate(String keyspace)
+    public void validate(String keyspace, ConsistencyLevel consistency)
     {
         assert keyspace != null;
-        DataStaxFeatureSupport.checkConnectionsSupport(keyspace, MessagingService.VERSION_DS_20, "SAI optimizer options are not supported in clusters below DS 20.");
+        DataStaxFeatureSupport.checkConnectionsSupport(keyspace, consistency, MessagingService.VERSION_DS_20, "SAI optimizer options are not supported in clusters below DS 20.");
     }
 
     /**

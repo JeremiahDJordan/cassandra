@@ -22,10 +22,8 @@ import java.nio.channels.ClosedChannelException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -49,7 +47,6 @@ import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.MessagingMetrics;
 import org.apache.cassandra.service.AbstractWriteResponseHandler;
 import org.apache.cassandra.service.ApacheUpgradePath;
-import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -863,26 +860,6 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
-     * Returns the endpoints for the given keyspace that are known to be alive and have a connection whose
-     * messaging version is older than the given version (see {@link #hasConnectionWithVersionNotMatching}). To be used
-     * for example when we want to be sure a message can be serialized to all endpoints.
-     *
-     * @param keyspace a keyspace
-     * @param version a messaging version
-     * @return a set of alive endpoints in the given keyspace with messaging version below the given version
-     */
-    public Set<InetAddressAndPort> endpointsWithConnectionsOnVersionBelow(String keyspace, int version)
-    {
-        Set<InetAddressAndPort> nodes = new HashSet<>();
-        for (InetAddressAndPort node : StorageService.instance.getTokenMetadataForKeyspace(keyspace).getAllEndpoints())
-        {
-            if (hasConnectionWithVersionBelow(node, version))
-                nodes.add(node);
-        }
-        return nodes;
-    }
-
-    /**
      * Whether any of our messaging connections to the given node uses a version the given predicate doesn't accept.
      * A connection that isn't connected counts with the version we know the node announced, if we know it, capped to
      * ours: it negotiates its version again when it connects, and until then keeps the one of its last connection, or
@@ -914,10 +891,5 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         }
 
         return false;
-    }
-
-    private boolean hasConnectionWithVersionBelow(InetAddressAndPort node, int version)
-    {
-        return hasConnectionWithVersionNotMatching(node, v -> v >= version);
     }
 }

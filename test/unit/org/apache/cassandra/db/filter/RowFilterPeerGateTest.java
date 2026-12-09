@@ -34,6 +34,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryOptions;
@@ -124,6 +125,30 @@ public class RowFilterPeerGateTest extends CQLTester
             StorageService.instance.getTokenMetadata().removeEndpoint(peer);
             MessagingService.instance().versions.reset(peer);
             MessagingService.instance().versions.reset(outsider);
+        }
+    }
+
+    /**
+     * With new_feature_peer_version_check: none, a node below DS 10 doesn't make the filter rejected.
+     */
+    @Test
+    public void testNoRejectionWithoutPeerVersionCheck() throws Throwable
+    {
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        Config.NewFeaturePeerVersionCheck previous = DatabaseDescriptor.getNewFeaturePeerVersionCheck();
+        addToRing(peer);
+        MessagingService.instance().versions.set(peer, MessagingService.VERSION_50);
+        try
+        {
+            assertRejected();
+            DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.none);
+            assertEquals(1, execute(OR).size());
+        }
+        finally
+        {
+            DatabaseDescriptor.setNewFeaturePeerVersionCheck(previous);
+            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            MessagingService.instance().versions.reset(peer);
         }
     }
 
