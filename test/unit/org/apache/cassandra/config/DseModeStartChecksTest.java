@@ -41,7 +41,7 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
-import org.apache.cassandra.index.NoopIndex;
+import org.apache.cassandra.schema.DseClasses;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.service.ApacheUpgradePath;
@@ -253,7 +253,7 @@ public class DseModeStartChecksTest extends CQLTester
             SystemKeyspace.finishViewBuildStatus(KEYSPACE, view);
             String sasi = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
             execute("INSERT INTO system_schema.indexes (keyspace_name, table_name, index_name, kind, options) VALUES (?, ?, 'dse_sasi', 'CUSTOM', ?)",
-                    KEYSPACE, sasi, ImmutableMap.of("class_name", NoopIndex.DSE_SASI_INDEX, "target", "v"));
+                    KEYSPACE, sasi, ImmutableMap.of("class_name", DseClasses.SASI_INDEX, "target", "v"));
             Schema.instance.reloadSchemaAndAnnounceVersion();
             start(StorageCompatibilityMode.DSE_6_8);
             assertThatCode(DseModeChecks::validateStart).doesNotThrowAnyException();

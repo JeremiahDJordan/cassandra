@@ -50,6 +50,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.NoopIndex;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.DseClasses;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
@@ -167,7 +168,7 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         }
 
         if (attrs.isCustom && NoopIndex.isDseStandIn(IndexMetadata.expandAliases(attrs.customClass)) && !INDEX_UNKNOWN_IGNORE.getBoolean())
-            throw new ConfigurationException(String.format("%s is only for the indexes DSE created with it, and maintains nothing", attrs.customClass));
+            throw new ConfigurationException(DseClasses.onlyForDseTables(attrs.customClass));
 
         attrs.maybeApplyDefaultIndex();
         attrs.validate();

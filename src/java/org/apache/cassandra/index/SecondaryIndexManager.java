@@ -124,6 +124,7 @@ import org.apache.cassandra.notifications.INotificationConsumer;
 import org.apache.cassandra.notifications.SSTableAddedNotification;
 import org.apache.cassandra.notifications.SSTableListChangedNotification;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.DseClasses;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Indexes;
 import org.apache.cassandra.service.ClientState;
@@ -988,7 +989,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     static Class<? extends Index> loadIndexClass(String className)
     {
         // DSE's SASIIndex has the name of Apache Cassandra's SASI index, so other nodes don't find it
-        if (NoopIndex.DSE_SASI_INDEX.equals(className) && !DatabaseDescriptor.isDseTableFeaturesEnabled())
+        if (DseClasses.SASI_INDEX.equals(className) && !DatabaseDescriptor.isDseTableFeaturesEnabled())
             throw new ConfigurationException(String.format("Unable to find Index class '%s', which only nodes with dse_table_features_enabled load",
                                                            className),
                                              new ClassNotFoundException(className));

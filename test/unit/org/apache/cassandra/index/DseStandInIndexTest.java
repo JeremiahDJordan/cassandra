@@ -71,7 +71,7 @@ public class DseStandInIndexTest extends CQLTester
         execute("DROP INDEX " + KEYSPACE + ".dse_index");
 
         assertThatThrownBy(() -> createIndex("CREATE CUSTOM INDEX ON %s (v) USING '" + SASI + "'"))
-        .hasStackTraceContaining(SASI + " is only for the indexes DSE created with it");
+        .hasStackTraceContaining(SASI + " is only for the tables DSE created with it");
     }
 
     @Test
@@ -110,7 +110,7 @@ public class DseStandInIndexTest extends CQLTester
         }
 
         assertThatThrownBy(() -> createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'com.datastax.bdp.util.ConfigOnlyIndex'"))
-        .hasStackTraceContaining("com.datastax.bdp.util.ConfigOnlyIndex is only for the indexes DSE created with it");
+        .hasStackTraceContaining("com.datastax.bdp.util.ConfigOnlyIndex is only for the tables DSE created with it");
     }
 
     @Test

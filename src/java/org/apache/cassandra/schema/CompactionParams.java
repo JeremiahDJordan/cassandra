@@ -23,12 +23,10 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 
 import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSet;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.ParameterizedClass;
@@ -86,9 +84,6 @@ public final class CompactionParams
     public static final Map<String, String> DEFAULT_THRESHOLDS =
         ImmutableMap.of(Option.MIN_THRESHOLD.toString(), Integer.toString(CompactionStrategyOptions.DEFAULT_MIN_THRESHOLD),
                         Option.MAX_THRESHOLD.toString(), Integer.toString(CompactionStrategyOptions.DEFAULT_MAX_THRESHOLD));
-
-    // the strategies of src/dse/java, which exist only for the tables DSE created with them
-    private static final Set<String> DSE_TABLE_STRATEGIES = ImmutableSet.of("org.apache.cassandra.db.compaction.DateTieredCompactionStrategy");
 
     public static final CompactionParams DEFAULT;
     private static final boolean DEFAULT_CONFIGURED;
@@ -243,7 +238,7 @@ public final class CompactionParams
         return FBUtilities.classForNameWithoutInitialization(fullClassName(name), "compaction strategy", CompactionStrategy.class);
     }
 
-    private static String fullClassName(String name)
+    static String fullClassName(String name)
     {
         return name.contains(".") ? name : "org.apache.cassandra.db.compaction." + name;
     }
@@ -257,8 +252,8 @@ public final class CompactionParams
         if (name == null)
             return;
         String className = fullClassName(name);
-        if (DSE_TABLE_STRATEGIES.contains(className) && (current == null || !current.klass().getName().equals(className)))
-            throw new ConfigurationException(format("%s is only for the tables DSE created with it", name));
+        if (DseClasses.DATE_TIERED_COMPACTION_STRATEGY.equals(className) && (current == null || !current.klass().getName().equals(className)))
+            throw new ConfigurationException(DseClasses.onlyForDseTables(name));
     }
 
     /**

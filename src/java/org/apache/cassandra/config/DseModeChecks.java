@@ -46,7 +46,6 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.view.ViewColumns;
 import org.apache.cassandra.exceptions.ConfigurationException;
-import org.apache.cassandra.index.NoopIndex;
 import org.apache.cassandra.io.compress.DeflateCompressor;
 import org.apache.cassandra.io.compress.LZ4Compressor;
 import org.apache.cassandra.io.compress.SnappyCompressor;
@@ -54,6 +53,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.schema.DseClasses;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -87,8 +87,6 @@ public final class DseModeChecks
     private static final String DSE_RESTRICTED = "restricted";
     private static final String DSE_ROWS_RESOURCE = "rows/";
     private static final String DSE_ROW_LEVEL_ACCESS_CONTROL = "DSE_RLACA";
-    // the compaction strategies of DSE that dse_table_features_enabled keeps
-    private static final Set<String> DSE_TABLE_FEATURE_STRATEGIES = ImmutableSet.of("TieredCompactionStrategy", "MemoryOnlyStrategy", "CFSCompactionStrategy");
     // the compressors DSE has
     private static final Set<String> DSE_COMPRESSORS = ImmutableSet.of(LZ4Compressor.class.getName(),
                                                                        SnappyCompressor.class.getName(),
@@ -163,12 +161,12 @@ public final class DseModeChecks
         {
             for (TableMetadata table : keyspace.tablesAndViews())
             {
-                String strategy = table.params.compaction.klass().getSimpleName();
-                if (DSE_TABLE_FEATURE_STRATEGIES.contains(strategy))
-                    found.add(strategy + (table.isView() ? " view " : " table ") + table);
+                Class<?> strategy = table.params.compaction.klass();
+                if (DseClasses.isTableFeatureStrategy(strategy.getName()))
+                    found.add(strategy.getSimpleName() + (table.isView() ? " view " : " table ") + table);
                 for (IndexMetadata index : table.indexes)
                 {
-                    if (index.isCustom() && NoopIndex.DSE_SASI_INDEX.equals(index.getIndexClassName()))
+                    if (index.isCustom() && DseClasses.SASI_INDEX.equals(index.getIndexClassName()))
                         found.add("SASI index " + keyspace.name + '.' + index.name);
                 }
             }
