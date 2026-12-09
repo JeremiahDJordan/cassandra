@@ -191,7 +191,6 @@ public class AccordLoadTestBase extends AccordTestBase
     {
         Runnable stopClients = null;
         Cluster cluster = SHARED_CLUSTER;
-        cluster.setUncaughtExceptionsFilter((instance, error) -> isExpectedDuringChaos(error));
         // make the repair-retry configuration visible in the log: with retries disabled a lost merkle tree response
         // silently strands the repair (and any rebootstrap waiting on it)
         cluster.get(1).runOnInstance(() -> LoggerFactory.getLogger(AccordLoadTestBase.class)
@@ -1826,32 +1825,4 @@ public class AccordLoadTestBase extends AccordTestBase
         return all.length() == 0 ? null : all.toString();
     }
 
-
-    /**
-     * Chaos shuts nodes down under the workload, so a CMS member asked for a <i>consistent</i> log fetch can
-     * legitimately fail to assemble a SERIAL quorum. The requester is told (it gets a RequestFailure and tries another
-     * CMS member), but the exception escapes {@code FetchCMSLog.Handler.doVerb} and {@code InboundSink} rethrows
-     * anything not on its list of expected verb-handler failures, so the harness counts it as an uncaught exception and
-     * fails an otherwise-passing run (4-13 per run were observed). Matching is by name and stack frame, as the throwable
-     * comes from an instance classloader and so is not instanceof anything we can name here.
-     */
-    private static boolean isExpectedDuringChaos(Throwable error)
-    {
-        for (Throwable cause = error ; cause != null ; cause = cause.getCause())
-        {
-            if (!"org.apache.cassandra.exceptions.UnavailableException".equals(cause.getClass().getName()))
-                continue;
-
-            for (StackTraceElement frame : cause.getStackTrace())
-            {
-                if (frame.getClassName().startsWith("org.apache.cassandra.tcm.")
-                    || frame.getClassName().equals("org.apache.cassandra.schema.DistributedMetadataLogKeyspace"))
-                {
-                    logger.info("Ignoring expected {} from a metadata log fetch: {}", cause.getClass().getSimpleName(), cause.getMessage());
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
 }
