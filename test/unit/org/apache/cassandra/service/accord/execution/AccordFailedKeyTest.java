@@ -560,9 +560,10 @@ public class AccordFailedKeyTest
                 });
                 if (rounds.get() != keys.length || inconsistent.size() != 1)
                     return false;
-                for (RoutingKey k : applied)
+                // a round's key is offered before its body runs, and released once its round has finished
+                for (RoutingKey k : offered)
                 {
-                    if (!Integer.valueOf(0).equals(references.get(k)))
+                    if (!k.equals(failedIn.get()) && !Integer.valueOf(0).equals(references.get(k)))
                         return false;
                 }
                 return true;
@@ -2001,6 +2002,7 @@ public class AccordFailedKeyTest
         });
 
         AtomicInteger rounds = new AtomicInteger();
+        AtomicReference<RoutingKey> applied = new AtomicReference<>();
         Condition done = Condition.newOneTimeCondition();
         Condition afterDone = Condition.newOneTimeCondition();
         AtomicReference<Throwable> after = new AtomicReference<>();
@@ -2013,6 +2015,7 @@ public class AccordFailedKeyTest
                                   return;
                               if (rounds.incrementAndGet() == 2)
                                   throw new InjectedBodyFailure(batch.get(0));
+                              applied.compareAndSet(null, (RoutingKey) batch.get(0));
                           },
                           (success, fail) -> done.signal());
             assertTrue("the fan-out never completed", done.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
@@ -2020,8 +2023,9 @@ public class AccordFailedKeyTest
             // now let the load of the key nobody is waiting for fail
             releaseLoad.signal();
 
-            // and require the store still works: a later operation on an unrelated key must run
-            store.execute(ExecutionContext.contextFor(TxnId.fromValues(1, 2, 0, new Id(1)), null, RoutingKeys.of(first),
+            // and require the store still works: a later operation on the key the first round applied must run (the
+            // two keys that load at once can run in either order)
+            store.execute(ExecutionContext.contextFor(TxnId.fromValues(1, 2, 0, new Id(1)), null, RoutingKeys.of(applied.get()),
                                                       LoadKeys.SYNC, FindKeys.CONFLICTS, "after"),
                           (Consumer<? super SafeCommandStore>) ignore -> {},
                           (success, fail) -> { after.set(fail); afterDone.signal(); });
