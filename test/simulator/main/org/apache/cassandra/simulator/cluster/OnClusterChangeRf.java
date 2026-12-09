@@ -64,7 +64,7 @@ class OnClusterChangeRf extends OnClusterChangeTopology
             new OnClusterFullRepair(actions, after, RepairType.DATA_AND_PAXOS_FULL, false),
             // TODO: cleanup should clear paxos state tables
             Actions.of("Flush and Cleanup", !increase ? () -> actions.flushAndCleanup(after.membersOfRing) : ActionList::empty),
-            Quiesce.all(actions).asAction(STRICT, RELIABLE_NO_TIMEOUTS, "Wait for cluster to quiesce")
+            Quiesce.allAccordReady(actions).asAction(STRICT, RELIABLE_NO_TIMEOUTS, "Wait for cluster to quiesce")
         );
     }
 }
