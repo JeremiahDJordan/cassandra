@@ -123,7 +123,7 @@ public final class DataStaxFeatureSupport
      * connection to it are supported. A peer whose version isn't known doesn't while it's alive, as it's about to
      * announce it, or always if {@code unknownIsUnsupported}.
      */
-    private static boolean supports(InetAddressAndPort node, IntPredicate supportedVersion, boolean unknownIsUnsupported)
+    public static boolean supports(InetAddressAndPort node, IntPredicate supportedVersion, boolean unknownIsUnsupported)
     {
         MessagingService messaging = MessagingService.instance();
         Integer messagingVersion = messaging.versions.getRawIfKnown(node);
