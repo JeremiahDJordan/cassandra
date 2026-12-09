@@ -38,6 +38,7 @@ import org.apache.cassandra.auth.MutualTlsWithPasswordFallbackAuthenticator;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.index.NoopIndex;
@@ -247,31 +248,37 @@ public class DseModeStartChecksTest extends CQLTester
             String mos = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'MemoryOnlyStrategy'}");
             createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
             String view = createViewAsync("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k) " +
-                                     "WITH compaction = {'class': 'MemoryOnlyStrategy'}");
+                                          "WITH compaction = {'class': 'MemoryOnlyStrategy'}");
+            // the test node builds no view
+            SystemKeyspace.finishViewBuildStatus(KEYSPACE, view);
             String sasi = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
             execute("INSERT INTO system_schema.indexes (keyspace_name, table_name, index_name, kind, options) VALUES (?, ?, 'dse_sasi', 'CUSTOM', ?)",
                     KEYSPACE, sasi, ImmutableMap.of("class_name", NoopIndex.DSE_SASI_INDEX, "target", "v"));
             Schema.instance.reloadSchemaAndAnnounceVersion();
             start(StorageCompatibilityMode.DSE_6_8);
-            assertThatCode(DseModeChecks::validateDseTableFeatures).doesNotThrowAnyException();
+            assertThatCode(DseModeChecks::validateStart).doesNotThrowAnyException();
 
             DatabaseDescriptor.setDseTableFeaturesEnabled(false);
+            // with the other problems of the start
+            DatabaseDescriptor.setNetworkAuthorizer(new CassandraNetworkAuthorizer());
+            assertThatThrownBy(DseModeChecks::validateStart).hasMessageContaining("network_authorizer " + CassandraNetworkAuthorizer.class.getName())
+                                                            .hasMessageContaining("MemoryOnlyStrategy table " + KEYSPACE + '.' + mos);
+            DatabaseDescriptor.setNetworkAuthorizer(new AllowAllNetworkAuthorizer());
             for (StorageCompatibilityMode dseMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_5_1 })
             {
                 for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ dseMode, StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE })
                 {
                     start(mode);
                     String description = mode == dseMode ? dseMode.name() : mode + " after " + dseMode;
-                    assertThatThrownBy(DseModeChecks::validateDseTableFeatures).isInstanceOf(ConfigurationException.class)
-                                                                               .hasMessageStartingWith("storage_compatibility_mode " + description + " doesn't start with ")
-                                                                               .hasMessageContaining("MemoryOnlyStrategy table " + KEYSPACE + '.' + mos)
-                                                                               .hasMessageContaining("MemoryOnlyStrategy view " + KEYSPACE + '.' + view)
-                                                                               .hasMessageContaining("SASI index " + KEYSPACE + ".dse_sasi")
-                                                                               .hasMessageContaining("without dse_table_features_enabled: true");
+                    assertThatThrownBy(DseModeChecks::validateStart).isInstanceOf(ConfigurationException.class)
+                                                                    .hasMessageStartingWith("storage_compatibility_mode " + description + " doesn't start with ")
+                                                                    .hasMessageContaining("MemoryOnlyStrategy table " + KEYSPACE + '.' + mos)
+                                                                    .hasMessageContaining("MemoryOnlyStrategy view " + KEYSPACE + '.' + view)
+                                                                    .hasMessageContaining("SASI index " + KEYSPACE + ".dse_sasi without dse_table_features_enabled: true");
                 }
                 // the first start in NONE deleted the record
                 start(StorageCompatibilityMode.NONE);
-                assertThatCode(DseModeChecks::validateDseTableFeatures).doesNotThrowAnyException();
+                assertThatCode(DseModeChecks::validateStart).doesNotThrowAnyException();
             }
         }
         finally

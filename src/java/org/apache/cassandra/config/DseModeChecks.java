@@ -152,27 +152,6 @@ public final class DseModeChecks
     }
 
     /**
-     * Throws, naming them, if a node from DSE (see {@link ApacheUpgradePath#dseModeRecorded()}), starting after its
-     * schema has loaded, has tables on DSE's TieredCompactionStrategy, MemoryOnlyStrategy or CFSCompactionStrategy or
-     * DSE's SASI indexes without dse_table_features_enabled, which keeps them as they are once the node runs in NONE.
-     */
-    public static void validateDseTableFeatures()
-    {
-        StorageCompatibilityMode recorded = ApacheUpgradePath.dseModeRecorded();
-        if (recorded == null || DatabaseDescriptor.isDseTableFeaturesEnabled())
-            return;
-
-        List<String> found = dseTableFeatures(Schema.instance.distributedKeyspaces());
-        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (!found.isEmpty())
-            throw new ConfigurationException(String.format("storage_compatibility_mode %s doesn't start with %s without " +
-                                                           "dse_table_features_enabled: true, which keeps them as they are; keep it once the node " +
-                                                           "runs in storage_compatibility_mode NONE",
-                                                           mode == recorded ? mode : mode + " after " + recorded, String.join("; ", found)),
-                                             false);
-    }
-
-    /**
      * The tables and views of {@code keyspaces} on DSE's TieredCompactionStrategy, MemoryOnlyStrategy or
      * CFSCompactionStrategy, and DSE's SASI indexes, each named: what dse_table_features_enabled keeps.
      */
@@ -202,37 +181,42 @@ public final class DseModeChecks
     }
 
     /**
-     * Throws, naming each, if a node on the DSE upgrade path (see {@link ApacheUpgradePath#isOnDsePath()}) starting
-     * after its schema has loaded, before it opens its tables and replays its commit log, has a materialized view it
-     * can't maintain as DSE does or that this node hasn't finished building, a network or CIDR authorizer or a mutual
-     * TLS authenticator (their tables are added in NONE), or ignores index classes it doesn't have (the indexes DSE
-     * maintains would stop being maintained).
-     * It also refuses auto-repair scheduling, as schema changes would write its table option, which DSE doesn't have.
+     * Throws, naming each, if a node starting after its schema has loaded, before it opens its tables and replays its
+     * commit log, has what it can't keep on the DSE upgrade path (see {@link ApacheUpgradePath#isOnDsePath()}): a
+     * materialized view it can't maintain as DSE does or that it hasn't finished building, a network or CIDR authorizer
+     * or a mutual TLS authenticator (their tables are added in NONE), ignored index classes it doesn't have (the indexes
+     * DSE maintains would stop being maintained) or auto-repair scheduling (schema changes would write its table option,
+     * which DSE doesn't have); or if a node from DSE (see {@link ApacheUpgradePath#dseModeRecorded()}) has DSE's table
+     * features without dse_table_features_enabled, which keeps them as they are once the node runs in NONE.
      */
     public static void validateStart()
     {
-        if (!ApacheUpgradePath.isOnDsePath())
-            return;
-
-        List<String> refused = viewProblems(Schema.instance.distributedKeyspaces(),
-                                            SystemKeyspace::isViewBuilt,
-                                            (keyspace, view) -> !SystemKeyspace.getViewBuildStatus(keyspace, view).isEmpty());
-        if (!(DatabaseDescriptor.getNetworkAuthorizer() instanceof AllowAllNetworkAuthorizer))
-            refused.add("network_authorizer " + DatabaseDescriptor.getNetworkAuthorizer().getClass().getName());
-        if (!(DatabaseDescriptor.getCIDRAuthorizer() instanceof AllowAllCIDRAuthorizer))
-            refused.add("cidr_authorizer " + DatabaseDescriptor.getCIDRAuthorizer().getClass().getName());
-        if (DatabaseDescriptor.getAuthenticator() instanceof MutualTlsAuthenticator || DatabaseDescriptor.getAuthenticator() instanceof MutualTlsWithPasswordFallbackAuthenticator)
-            refused.add("authenticator " + DatabaseDescriptor.getAuthenticator().getClass().getName());
-        if (INDEX_UNKNOWN_IGNORE.getBoolean())
-            refused.add(String.format("-D%s=true", INDEX_UNKNOWN_IGNORE.getKey()));
-        if (DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
-            refused.add("auto_repair.enabled: true");
+        List<String> refused = new ArrayList<>();
+        if (ApacheUpgradePath.isOnDsePath())
+        {
+            refused.addAll(viewProblems(Schema.instance.distributedKeyspaces(),
+                                        SystemKeyspace::isViewBuilt,
+                                        (keyspace, view) -> !SystemKeyspace.getViewBuildStatus(keyspace, view).isEmpty()));
+            if (!(DatabaseDescriptor.getNetworkAuthorizer() instanceof AllowAllNetworkAuthorizer))
+                refused.add("network_authorizer " + DatabaseDescriptor.getNetworkAuthorizer().getClass().getName());
+            if (!(DatabaseDescriptor.getCIDRAuthorizer() instanceof AllowAllCIDRAuthorizer))
+                refused.add("cidr_authorizer " + DatabaseDescriptor.getCIDRAuthorizer().getClass().getName());
+            if (DatabaseDescriptor.getAuthenticator() instanceof MutualTlsAuthenticator || DatabaseDescriptor.getAuthenticator() instanceof MutualTlsWithPasswordFallbackAuthenticator)
+                refused.add("authenticator " + DatabaseDescriptor.getAuthenticator().getClass().getName());
+            if (INDEX_UNKNOWN_IGNORE.getBoolean())
+                refused.add(String.format("-D%s=true", INDEX_UNKNOWN_IGNORE.getKey()));
+            if (DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
+                refused.add("auto_repair.enabled: true");
+        }
+        if (ApacheUpgradePath.dseModeRecorded() != null && !DatabaseDescriptor.isDseTableFeaturesEnabled())
+            dseTableFeatures(Schema.instance.distributedKeyspaces()).forEach(feature -> refused.add(feature + " without dse_table_features_enabled: true"));
 
         if (!refused.isEmpty())
             throw new ConfigurationException(String.format("%s doesn't start with %s: let views finish building before the upgrade and drop " +
-                                                           "those this release can't maintain, set these authorizers and authenticators, " +
+                                                           "those this release can't maintain; set these authorizers and authenticators, " +
                                                            "ignore unknown index classes and schedule auto-repair only once every node runs in " +
-                                                           "storage_compatibility_mode NONE",
+                                                           "storage_compatibility_mode NONE; keep DSE's table features with " +
+                                                           "dse_table_features_enabled: true, also in NONE",
                                                            ApacheUpgradePath.dsePathDescription(), String.join("; ", refused)),
                                              false);
     }
@@ -423,11 +407,7 @@ public final class DseModeChecks
     @Nullable
     public static String refusalInDseMode(String operation, String reason)
     {
-        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (!mode.isAnyDse())
-            return null;
-        return String.format("%s isn't available in storage_compatibility_mode %s, as %s: run it once every node runs in " +
-                             "storage_compatibility_mode %s", operation, mode, reason, StorageCompatibilityMode.NONE);
+        return DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse() ? ApacheUpgradePath.refusalOnDsePath(operation, reason) : null;
     }
 
     /**
