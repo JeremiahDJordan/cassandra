@@ -2181,6 +2181,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             super(executorFactory
                     .withJmxInternal()
                     .configurePooled(name, threads)
+                    .withThreadPriority(DatabaseDescriptor.isCompactionLowThreadPriorityEnabled() ? Thread.MIN_PRIORITY : Thread.NORM_PRIORITY)
                     .withThreadGroup(compactionThreadGroup)
                     .withQueueLimit(queueSize).build());
         }
