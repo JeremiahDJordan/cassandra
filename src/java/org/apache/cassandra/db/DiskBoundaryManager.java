@@ -69,7 +69,8 @@ public class DiskBoundaryManager
         return diskBoundaries;
     }
 
-    public void invalidate()
+    // after a refresh in progress, which may have read the cluster metadata from before the change
+    public synchronized void invalidate()
     {
        if (diskBoundaries != null)
            diskBoundaries.invalidate();
