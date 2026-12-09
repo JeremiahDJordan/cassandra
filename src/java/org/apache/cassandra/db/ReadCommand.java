@@ -974,6 +974,25 @@ public abstract class ReadCommand extends AbstractReadQuery
 
     public abstract Verb verb();
 
+    /**
+     * The part of a response's data that its digest covers.
+     */
+    UnfilteredPartitionIterator digestedData(UnfilteredPartitionIterator data)
+    {
+        return data;
+    }
+
+    /**
+     * Once the digests of the full replicas match, the coordinator reconciles the transient replicas' data with that of
+     * only one of them, so their digests cover all their data.
+     */
+    boolean hasTransientReplicas()
+    {
+        // the keyspace can be dropped while the read waits for replicas
+        Keyspace keyspace = Keyspace.openIfExists(metadata().keyspace);
+        return keyspace != null && keyspace.getReplicationStrategy().hasTransientReplicas();
+    }
+
     protected abstract void appendCQLWhereClause(CqlBuilder builder);
     // Skip purgeable tombstones. We do this because it's safe to do (post-merge of the memtable and sstable at least), it
     // can save us some bandwith, and avoid making us throw a TombstoneOverwhelmingException for purgeable tombstones (which
