@@ -475,12 +475,12 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
                     Map<MetadataType, MetadataComponent> finalMetadata = finalizeMetadata();
                     StatsMetadata stats = (StatsMetadata) finalMetadata.get(MetadataType.STATS);
 
-                    // Try to get file pointers, but handle the case where channels may already be closed
+                    // prepareToCommit closed the data file's channel, so don't read the sizes from it
                     long compressedSize = 0;
                     long uncompressedSize = 0;
                     try
                     {
-                        compressedSize = getOnDiskFilePointer();
+                        compressedSize = getEstimatedOnDiskBytesWritten();
                         uncompressedSize = getFilePointer();
                     }
                     catch (IllegalStateException e)
@@ -497,7 +497,7 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
                                                                                 stats,
                                                                                 first,
                                                                                 last,
-                                                                                stats.totalRows,
+                                                                                stats.estimatedPartitionSize.count(),
                                                                                 t);
                 }
                 else
