@@ -569,6 +569,8 @@ public class Keyspace
                     logger.error("Attempting to mutate non-existant table {} ({}.{})", upd.metadata().id, upd.metadata().keyspace, upd.metadata().name);
                     continue;
                 }
+                // a write decoded before this node caught up with the table's schema
+                upd = upd.withTable(cfs.metadata());
                 AtomicLong baseComplete = null;
 
                 if (requiresViewUpdate)
