@@ -21,6 +21,9 @@ package org.apache.cassandra.concurrent;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.util.Arrays;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
@@ -28,11 +31,15 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -190,7 +197,7 @@ public class SEPExecutorTest
 
 
     @Test
-    public void stoppedWorkersProcessTasksWhenConcurrencyIncreases() throws InterruptedException
+    public void stoppedWorkersProcessTasksWhenConcurrencyIncreases() throws InterruptedException, TimeoutException
     {
         BusyExecutor busyExecutor = new BusyExecutor("StoppedWorkersProcessTasksWhenConcurrencyIncreases", "stoptest");
         LocalAwareExecutorService executor = busyExecutor.getExecutor();
@@ -212,7 +219,7 @@ public class SEPExecutorTest
         }
         finally
         {
-            executor.shutdown();
+            busyExecutor.shutdown();
        }
     }
 
@@ -286,4 +293,467 @@ public class SEPExecutorTest
         }
     }
 
+    @Test
+    public void testTerminationAfterInlineTaskReturnsLastWorkPermit() throws InterruptedException, TimeoutException
+    {
+        // without a spinning worker the queued task stays unclaimed, so maybeExecuteImmediately runs on the calling thread
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool")
+        {
+            @Override
+            void maybeStartSpinningWorker()
+            {
+            }
+        };
+        CountDownLatch release = new CountDownLatch(1);
+        try
+        {
+            SEPExecutor executor = (SEPExecutor) sharedPool.newExecutor(2, "TEST", "InlineTermination");
+            CountDownLatch queuedTaskRan = new CountDownLatch(1);
+            CountDownLatch started = new CountDownLatch(1);
+            executor.execute(queuedTaskRan::countDown);
+            Thread caller = new Thread(() -> executor.maybeExecuteImmediately(() -> {
+                started.countDown();
+                Uninterruptibles.awaitUninterruptibly(release);
+            }));
+            caller.start();
+            Assert.assertTrue(started.await(10, TimeUnit.SECONDS));
+            executor.maybeSchedule();
+            Assert.assertTrue(queuedTaskRan.await(10, TimeUnit.SECONDS));
+            Util.spinAssertEquals(1, executor::getActiveTaskCount, 10);
+
+            // the inline task holds the only work permit in use when shutdown() runs
+            executor.shutdown();
+            release.countDown();
+            caller.join(TimeUnit.SECONDS.toMillis(10));
+
+            Assert.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+        }
+        finally
+        {
+            release.countDown();
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testQueuedTaskRunsAfterInlineTaskAtShutdown() throws InterruptedException, TimeoutException
+    {
+        // without a spinning worker the queued task stays unclaimed until the inline task ends
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool")
+        {
+            @Override
+            void maybeStartSpinningWorker()
+            {
+            }
+        };
+        CountDownLatch release = new CountDownLatch(1);
+        try
+        {
+            SEPExecutor executor = (SEPExecutor) sharedPool.newExecutor(1, "TEST", "QueuedAfterInline");
+            CountDownLatch queuedTaskRan = new CountDownLatch(1);
+            CountDownLatch started = new CountDownLatch(1);
+            executor.execute(queuedTaskRan::countDown);
+            Thread caller = new Thread(() -> executor.maybeExecuteImmediately(() -> {
+                started.countDown();
+                Uninterruptibles.awaitUninterruptibly(release);
+            }));
+            caller.start();
+            Assert.assertTrue(started.await(10, TimeUnit.SECONDS));
+
+            executor.shutdown();
+            release.countDown();
+            caller.join(TimeUnit.SECONDS.toMillis(10));
+
+            Assert.assertTrue(queuedTaskRan.await(10, TimeUnit.SECONDS));
+            Assert.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+        }
+        finally
+        {
+            release.countDown();
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testShutdownRunsQueuedTaskBeforeTermination() throws InterruptedException, TimeoutException
+    {
+        // without a spinning worker the queued task stays unclaimed, and after shutdown() no worker looks for it
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool")
+        {
+            @Override
+            void maybeStartSpinningWorker()
+            {
+            }
+        };
+        try
+        {
+            SEPExecutor executor = (SEPExecutor) sharedPool.newExecutor(1, "TEST", "QueuedAtShutdown");
+            CountDownLatch queuedTaskRan = new CountDownLatch(1);
+            executor.execute(queuedTaskRan::countDown);
+
+            executor.shutdown();
+
+            Assert.assertTrue(queuedTaskRan.await(10, TimeUnit.SECONDS));
+            Assert.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+        }
+        finally
+        {
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testNoTaskStartsAfterTermination() throws InterruptedException, TimeoutException
+    {
+        // without a spinning worker a task queued after termination stays unclaimed
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool")
+        {
+            @Override
+            void maybeStartSpinningWorker()
+            {
+            }
+        };
+        try
+        {
+            SEPExecutor executor = (SEPExecutor) sharedPool.newExecutor(1, "TEST", "AfterTermination");
+            executor.shutdown();
+            Assert.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+
+            AtomicBoolean ran = new AtomicBoolean();
+            executor.execute(() -> ran.set(true));
+            // with a task queued the inline call takes a work permit, and must give it back
+            executor.maybeExecuteImmediately(() -> ran.set(true));
+            // a spinning worker that read the executor list before shutdown() claims queued tasks this way
+            Assert.assertFalse(executor.takeWorkPermit(true));
+            Assert.assertFalse(ran.get());
+            Assert.assertEquals(0, executor.getActiveTaskCount());
+        }
+        finally
+        {
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testTerminationWaitsForSpinningWorkerClaimAtShutdown() throws InterruptedException, TimeoutException
+    {
+        claimDuringTerminationCheck(false);
+    }
+
+    @Test
+    public void testTerminationWaitsForInlineClaimAtShutdown() throws InterruptedException, TimeoutException
+    {
+        claimDuringTerminationCheck(true);
+    }
+
+    // takes a work permit while shutdown() decides termination, after it has counted the active tasks
+    private static void claimDuringTerminationCheck(boolean inline) throws InterruptedException, TimeoutException
+    {
+        // without a spinning worker the queued task stays unclaimed
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool")
+        {
+            @Override
+            void maybeStartSpinningWorker()
+            {
+            }
+        };
+        AtomicBoolean claim = new AtomicBoolean();
+        AtomicReference<Thread> claimer = new AtomicReference<>();
+        CountDownLatch inlineTaskRan = new CountDownLatch(1);
+        SEPExecutor executor = new SEPExecutor(sharedPool, 1, i -> {}, "TEST", "ClaimAtShutdown")
+        {
+            @Override
+            public int getPendingTaskCount()
+            {
+                if (claim.compareAndSet(true, false))
+                {
+                    Thread thread = new Thread(() -> {
+                        if (inline)
+                        {
+                            maybeExecuteImmediately(inlineTaskRan::countDown);
+                        }
+                        // as a spinning worker that read the executor list before shutdown() does
+                        else if (takeWorkPermit(true))
+                        {
+                            tasks.poll().run();
+                            returnWorkPermit();
+                            maybeSignalTermination();
+                        }
+                    });
+                    claimer.set(thread);
+                    thread.start();
+                    // the claim takes its permit, then waits for the lock shutdown() holds
+                    while (getActiveTaskCount() == 0)
+                        Thread.yield();
+                }
+                return super.getPendingTaskCount();
+            }
+        };
+        sharedPool.executors.add(executor);
+        try
+        {
+            CountDownLatch queuedTaskRan = new CountDownLatch(1);
+            executor.execute(queuedTaskRan::countDown);
+            claim.set(true);
+            executor.shutdown();
+            claimer.get().join(TimeUnit.SECONDS.toMillis(10));
+
+            Assert.assertTrue(queuedTaskRan.await(10, TimeUnit.SECONDS));
+            Assert.assertTrue(!inline || inlineTaskRan.await(10, TimeUnit.SECONDS));
+            Assert.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+            Assert.assertEquals(0, executor.getPendingTaskCount());
+        }
+        finally
+        {
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testShutdownDrainsQueueWithoutAWorkerPerTask() throws InterruptedException, TimeoutException
+    {
+        // without a spinning worker the queued tasks stay unclaimed until shutdown()
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool")
+        {
+            @Override
+            void maybeStartSpinningWorker()
+            {
+            }
+        };
+        try
+        {
+            SEPExecutor executor = (SEPExecutor) sharedPool.newExecutor(4, "TEST", "DrainAtShutdown");
+            Set<Thread> threads = ConcurrentHashMap.newKeySet();
+            AtomicInteger ran = new AtomicInteger();
+            for (int i = 0; i < 1000; i++)
+                executor.execute(() -> {
+                    threads.add(Thread.currentThread());
+                    ran.incrementAndGet();
+                });
+
+            executor.shutdown();
+
+            Assert.assertTrue(executor.awaitTermination(1, TimeUnit.MINUTES));
+            Assert.assertEquals(1000, ran.get());
+            Assert.assertTrue(threads.size() <= 4);
+        }
+        finally
+        {
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testShutdownNowReturnsOrRunsEveryQueuedTask() throws InterruptedException, TimeoutException
+    {
+        // without a spinning worker the queued tasks stay unclaimed
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool")
+        {
+            @Override
+            void maybeStartSpinningWorker()
+            {
+            }
+        };
+        AtomicBoolean claim = new AtomicBoolean();
+        AtomicReference<Thread> claimer = new AtomicReference<>();
+        AtomicBoolean terminatedBeforeDrain = new AtomicBoolean();
+        SEPExecutor executor = new SEPExecutor(sharedPool, 1, i -> {}, "TEST", "ShutdownNowClaim")
+        {
+            @Override
+            TakeTaskPermitResult takeTaskPermit(boolean checkForWorkPermitOvercommit)
+            {
+                // shutdownNow() calls this to take the queue, after shutdown(), and must not have signalled termination
+                if (claim.compareAndSet(true, false))
+                {
+                    terminatedBeforeDrain.set(isTerminated());
+                    // as a spinning worker that read the executor list before shutdown() does
+                    Thread thread = new Thread(() -> {
+                        if (takeWorkPermit(true))
+                        {
+                            tasks.poll().run();
+                            returnWorkPermit();
+                            maybeSignalTermination();
+                        }
+                    });
+                    claimer.set(thread);
+                    thread.start();
+                    // the claim either takes its permits and waits for the lock shutdownNow() holds, or is refused
+                    while (thread.isAlive() && getPendingTaskCount() == 3)
+                        Thread.yield();
+                }
+                return super.takeTaskPermit(checkForWorkPermitOvercommit);
+            }
+        };
+        sharedPool.executors.add(executor);
+        try
+        {
+            AtomicInteger ran = new AtomicInteger();
+            for (int i = 0; i < 3; i++)
+                executor.execute(ran::incrementAndGet);
+            claim.set(true);
+            List<Runnable> notRun = executor.shutdownNow();
+            claimer.get().join(TimeUnit.SECONDS.toMillis(10));
+
+            Assert.assertFalse(terminatedBeforeDrain.get());
+            Assert.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+            Assert.assertEquals(3, notRun.size() + ran.get());
+            Assert.assertEquals(0, executor.getPendingTaskCount());
+        }
+        finally
+        {
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testTerminationAfterInlineClaimRefusedByShutdownNow() throws InterruptedException, TimeoutException
+    {
+        // without a spinning worker the queued task stays unclaimed
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool")
+        {
+            @Override
+            void maybeStartSpinningWorker()
+            {
+            }
+        };
+        try
+        {
+            SEPExecutor executor = (SEPExecutor) sharedPool.newExecutor(2, "TEST", "InlineRefusedByShutdownNow");
+            executor.execute(() -> {});
+            // a permit held as by a running task keeps shutdown() from signalling termination
+            Assert.assertTrue(executor.takeWorkPermit(false));
+            executor.shutdown();
+
+            AtomicBoolean ran = new AtomicBoolean();
+            Thread caller;
+            synchronized (executor)
+            {
+                // the inline claim takes the last work permit, then waits for this lock
+                caller = new Thread(() -> executor.maybeExecuteImmediately(() -> ran.set(true)));
+                caller.start();
+                Util.spinAssertEquals(2, executor::getActiveTaskCount, 10);
+
+                Assert.assertEquals(1, executor.shutdownNow().size());
+                // the other permit is returned before the inline claim gives its permit back
+                executor.returnWorkPermit();
+                executor.maybeSignalTermination();
+            }
+            caller.join(TimeUnit.SECONDS.toMillis(10));
+
+            Assert.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+            Assert.assertFalse(ran.get());
+        }
+        finally
+        {
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testNoTaskStartsAfterShutdownNow() throws InterruptedException, TimeoutException
+    {
+        // without a spinning worker a queued task stays unclaimed until it is handed to a worker
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool")
+        {
+            @Override
+            void maybeStartSpinningWorker()
+            {
+            }
+        };
+        CountDownLatch release = new CountDownLatch(1);
+        try
+        {
+            SEPExecutor executor = (SEPExecutor) sharedPool.newExecutor(2, "TEST", "AfterShutdownNow");
+            CountDownLatch started = new CountDownLatch(1);
+            executor.execute(() -> {
+                started.countDown();
+                Uninterruptibles.awaitUninterruptibly(release);
+            });
+            Assert.assertTrue(executor.maybeSchedule());
+            Assert.assertTrue(started.await(10, TimeUnit.SECONDS));
+
+            // a task still running keeps the executor from terminating
+            Assert.assertEquals(0, executor.shutdownNow().size());
+            AtomicBoolean ran = new AtomicBoolean();
+            executor.execute(() -> ran.set(true));
+            executor.maybeExecuteImmediately(() -> ran.set(true));
+            Assert.assertFalse(executor.takeWorkPermit(true));
+            Assert.assertFalse(ran.get());
+
+            release.countDown();
+            Assert.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+            Assert.assertFalse(ran.get());
+        }
+        finally
+        {
+            release.countDown();
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testWorkerStoppedByPoolShutdownGivesBackItsPermits() throws InterruptedException, TimeoutException
+    {
+        // without a spinning worker the queued task stays unclaimed
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool")
+        {
+            @Override
+            void maybeStartSpinningWorker()
+            {
+            }
+        };
+        try
+        {
+            SEPExecutor executor = (SEPExecutor) sharedPool.newExecutor(1, "TEST", "PoolShutdown");
+            executor.execute(() -> {});
+            // the worker handed the task sees the pool shutting down before it starts it
+            sharedPool.shuttingDown = true;
+            Assert.assertTrue(executor.maybeSchedule());
+            Util.spinAssertEquals(0, executor::getActiveTaskCount, 10);
+            Assert.assertEquals(1, executor.getPendingTaskCount());
+        }
+        finally
+        {
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testTerminationAfterWorkerReturnsLastWorkPermit() throws InterruptedException, TimeoutException
+    {
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool");
+        CountDownLatch held = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean hold = new AtomicBoolean(true);
+        SEPExecutor executor = new SEPExecutor(sharedPool, 1, i -> {}, "TEST", "WorkerTermination")
+        {
+            @Override
+            TakeTaskPermitResult takeTaskPermit(boolean checkForWorkPermitOvercommit)
+            {
+                // the worker calls this after its task, before it returns its work permit
+                if (hold.compareAndSet(true, false))
+                {
+                    held.countDown();
+                    Uninterruptibles.awaitUninterruptibly(release);
+                }
+                return super.takeTaskPermit(checkForWorkPermitOvercommit);
+            }
+        };
+        sharedPool.executors.add(executor);
+        try
+        {
+            executor.execute(() -> {});
+            Assert.assertTrue(held.await(10, TimeUnit.SECONDS));
+
+            executor.shutdown();
+            release.countDown();
+
+            Assert.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+        }
+        finally
+        {
+            release.countDown();
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
 }
