@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Fix SAI reads failing for an empty IN on a decimal column (CASSANDRA-XXXXX)
  * Fix filtering queries with an empty IN (CASSANDRA-XXXXX)
  * Flush the tables replayed on a start in gossip mode at the disk boundaries of the node's tokens (CASSANDRA-XXXXX)
  * Close the cluster metadata log at the end of the SAI memtable index microbenchmarks (CASSANDRA-20119)
