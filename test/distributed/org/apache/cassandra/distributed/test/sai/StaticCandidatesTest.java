@@ -17,11 +17,14 @@
 package org.apache.cassandra.distributed.test.sai;
 
 import java.io.IOException;
+import java.util.HashSet;
+import java.util.Set;
 
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
@@ -33,6 +36,8 @@ import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.apache.cassandra.distributed.shared.NetworkTopology.dcAndRack;
 import static org.apache.cassandra.distributed.shared.NetworkTopology.networkTopology;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Filtering reads that need reconciliation and restrict a static column and a regular column get, from each replica,
@@ -76,5 +81,58 @@ public class StaticCandidatesTest extends TestBaseImpl
         String select = "SELECT pk, ck FROM " + table + " WHERE s = 5 AND sx = 5 AND v = 1 ALLOW FILTERING";
         assertRows(CLUSTER.coordinator(1).execute(select, ALL), row(0, 1));
         assertRows(CLUSTER.coordinator(1).executeWithPaging(select, ALL, 1), row(0, 1));
+    }
+
+    @Test
+    public void testShortReadProtectionGrowsItsRequests()
+    {
+        String table = ALL_NODES + ".grows";
+        CLUSTER.schemaChange("CREATE TABLE " + table + " (pk int, ck int, s int static, v int, PRIMARY KEY (pk, ck)) WITH read_repair = 'NONE'");
+        for (int pk = 0; pk < 1000; pk++)
+            CLUSTER.coordinator(1).execute("INSERT INTO " + table + " (pk, ck, s, v) VALUES (?, 1, 5, 0)", ALL, pk);
+
+        long before = shortReadProtectionRequestsOnNode1("grows");
+        assertRows(CLUSTER.coordinator(1).execute("SELECT pk FROM " + table + " WHERE s = 5 AND v = 1 LIMIT 1 ALLOW FILTERING", ALL));
+        long requests = shortReadProtectionRequestsOnNode1("grows") - before;
+        assertTrue("short read protection requests: " + requests, requests < 100);
+    }
+
+    /**
+     * Node 3 misses the updates after which all rows but the last one of each partition stop matching, and only it has
+     * those last rows. Its responses, also those to further requests, stop at their row limits inside a partition,
+     * before its last row.
+     */
+    @Test
+    public void testShortReadProtectionDoesNotAskForTheRowsOfFinishedPartitions()
+    {
+        String table = ALL_NODES + ".finished";
+        CLUSTER.schemaChange("CREATE TABLE " + table + " (pk int, ck int, s int static, v int, PRIMARY KEY (pk, ck)) WITH read_repair = 'NONE'");
+        Set<Integer> expected = new HashSet<>();
+        for (int pk = 0; pk < 300; pk++)
+        {
+            for (int ck = 0; ck < 7; ck++)
+            {
+                CLUSTER.get(3).executeInternal("INSERT INTO " + table + " (pk, ck, s, v) VALUES (?, ?, 5, 1) USING TIMESTAMP 1", pk, ck);
+                for (int node = 1; node <= 2 && ck < 6; node++)
+                    CLUSTER.get(node).executeInternal("INSERT INTO " + table + " (pk, ck, s, v) VALUES (?, ?, 5, 2) USING TIMESTAMP 2", pk, ck);
+            }
+            expected.add(pk);
+        }
+
+        long before = shortReadProtectionRequestsOnNode1("finished");
+        Set<Integer> actual = new HashSet<>();
+        for (Object[] row : CLUSTER.coordinator(1).execute("SELECT pk, ck FROM " + table + " WHERE s = 5 AND v = 1 LIMIT 310 ALLOW FILTERING", ALL))
+        {
+            assertEquals(6, row[1]);
+            assertTrue("returned twice: " + row[0], actual.add((Integer) row[0]));
+        }
+        assertEquals(expected, actual);
+        long requests = shortReadProtectionRequestsOnNode1("finished") - before;
+        assertTrue("short read protection requests: " + requests, requests < 50);
+    }
+
+    private static long shortReadProtectionRequestsOnNode1(String table)
+    {
+        return CLUSTER.get(1).callOnInstance(() -> Keyspace.open(ALL_NODES).getColumnFamilyStore(table).metric.shortReadProtectionRequests.getCount());
     }
 }
