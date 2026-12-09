@@ -36,7 +36,6 @@ import org.apache.cassandra.exceptions.UnknownIndexException;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.exceptions.InvalidRequestException;
-import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -431,9 +430,6 @@ public class IndexHints
         {
             throw new InvalidRequestException(CONFLICTING_INDEXES_ERROR + IndexMetadata.joinNames(conflictingIndexes));
         }
-
-        // Ensure that all nodes in the cluster are in a version that supports index hints, including this one
-        DataStaxFeatureSupport.checkConnectionsSupport(table.keyspace, MessagingService.VERSION_DS_12, "Index hints are not supported in clusters below DS 12.");
 
         return hints;
     }
