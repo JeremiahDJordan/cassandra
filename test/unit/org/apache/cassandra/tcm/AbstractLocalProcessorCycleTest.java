@@ -25,8 +25,10 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.exceptions.ExceptionCode;
+import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.metrics.TCMMetrics;
 import org.apache.cassandra.service.RetryStrategy;
 import org.apache.cassandra.service.TimeoutStrategy;
@@ -73,6 +75,47 @@ public class AbstractLocalProcessorCycleTest
                         1, processor.fetchLogAndWaitCalls.get());
             assertEquals("a rejected transformation must never reach tryCommitOne",
                         0, processor.tryCommitOneCalls.get());
+        }
+    }
+
+    @Test
+    public void transformationRejectedRetriesWhenCatchUpFails()
+    {
+        try (LocalLog log = newLog())
+        {
+            RejectingProcessor processor = new RejectingProcessor(log, 1);
+            Commit.Result result = processor.commit(new Entry.Id(1),
+                                                    rejectingTransformation(),
+                                                    null,
+                                                    retry());
+
+            assertTrue(result.isFailure());
+            Commit.Result.Failure failure = result.failure();
+            assertTrue("once a catch-up succeeds the rejection must be returned", failure.rejected);
+            assertEquals(ExceptionCode.INVALID, failure.code);
+            assertEquals("the failed catch-up must be retried", 2, processor.fetchLogAndWaitCalls.get());
+        }
+    }
+
+    @Test
+    public void transformationRejectedWithCatchUpAlwaysFailingExhaustsAsGenericFailure()
+    {
+        try (LocalLog log = newLog())
+        {
+            RejectingProcessor processor = new RejectingProcessor(log, Integer.MAX_VALUE);
+            Commit.Result result = processor.commit(new Entry.Id(1),
+                                                    rejectingTransformation(),
+                                                    null,
+                                                    retry());
+
+            assertTrue(result.isFailure());
+            Commit.Result.Failure failure = result.failure();
+            assertFalse("a rejection that could not be checked against the latest log must not be returned",
+                        failure.rejected);
+            assertEquals(ExceptionCode.SERVER_ERROR, failure.code);
+            assertTrue("must be the generic retry-exhaustion message, but was: " + failure.message,
+                       failure.message.startsWith("Could not perform commit after"));
+            assertEquals("must exhaust the retry policy's attempt budget", 3, processor.fetchLogAndWaitCalls.get());
         }
     }
 
@@ -226,10 +269,17 @@ public class AbstractLocalProcessorCycleTest
     private static class RejectingProcessor extends AbstractLocalProcessor
     {
         final AtomicInteger fetchLogAndWaitCalls = new AtomicInteger();
+        private final int failingFetches;
 
         RejectingProcessor(LocalLog log)
         {
+            this(log, 0);
+        }
+
+        RejectingProcessor(LocalLog log, int failingFetches)
+        {
             super(log);
+            this.failingFetches = failingFetches;
         }
 
         @Override
@@ -250,7 +300,8 @@ public class AbstractLocalProcessorCycleTest
         @Override
         public ClusterMetadata fetchLogAndWait(Epoch waitFor, Retry retryPolicy)
         {
-            fetchLogAndWaitCalls.incrementAndGet();
+            if (fetchLogAndWaitCalls.getAndIncrement() < failingFetches)
+                throw new ReadTimeoutException(ConsistencyLevel.QUORUM, 0, 1, false);
             return log.waitForHighestConsecutive();
         }
     }

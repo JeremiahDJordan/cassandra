@@ -154,7 +154,19 @@ public abstract class AbstractLocalProcessor implements Processor
                 // It uses the wrong metric and for STARTUP transformations will retry indefinitely, which is not
                 // what we want here.
                 Retry fetchLogRetry = Retry.until(retryPolicy.deadlineNanos, TCMMetrics.instance.fetchLogRetries);
-                ClusterMetadata replayed = fetchLogAndWait(null, fetchLogRetry);
+                ClusterMetadata replayed;
+                try
+                {
+                    replayed = fetchLogAndWait(null, fetchLogRetry);
+                }
+                catch (Throwable e)
+                {
+                    logger.warn("Could not fetch the latest log entries after a rejected transformation", e);
+                    JVMStabilityInspector.inspectThrowable(e);
+                    if (log.isClosed() || !retryPolicy.maybeSleep())
+                        break;
+                    continue;
+                }
 
                 // Retry if replay has changed the epoch, return rejection otherwise.
                 if (!replayed.epoch.isAfter(previous.epoch))
