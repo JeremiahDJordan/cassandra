@@ -34,6 +34,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -54,6 +55,7 @@ import com.google.common.collect.Multiset;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.RateLimiter;
 import com.google.common.util.concurrent.Uninterruptibles;
+import io.netty.util.concurrent.FastThreadLocal;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -109,6 +111,7 @@ import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MBeanWrapper;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
+import org.apache.cassandra.utils.WithResources;
 import org.apache.cassandra.utils.WrappedRunnable;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
@@ -1974,6 +1977,50 @@ public class CompactionManager implements CompactionManagerMBean
     {
         static final ThreadGroup compactionThreadGroup = executorFactory().newThreadGroup("compaction");
 
+        // the thread group's maximum priority, which new threads take; read here, as the group's field isn't volatile
+        private static volatile int threadPriority = DatabaseDescriptor.isCompactionLowThreadPriorityEnabled() ? Thread.MIN_PRIORITY : Thread.NORM_PRIORITY;
+
+        static
+        {
+            compactionThreadGroup.setMaxPriority(threadPriority);
+        }
+
+        // threads left at low priority after it was raised, as the operating system refused to raise them, or may have
+        private static final Set<Thread> lowPriorityThreads = new HashSet<>(); // guarded by CompactionExecutor.class
+        private static boolean lowPriorityThreadsChecked = true; // guarded by CompactionExecutor.class
+
+        // whether this thread has compared its nice value with the process's while the priority was normal
+        private static final FastThreadLocal<Boolean> niceChecked = new FastThreadLocal<>();
+
+        /**
+         * Gives a thread started just after a change of the priority the new one before its task. While the priority
+         * is normal, a thread also checks once whether it runs at a higher nice value than the process, as it does when
+         * a thread at low priority started it and the operating system didn't let it be raised.
+         */
+        private static final WithResources taskThreadPriority = () -> {
+            Thread thread = Thread.currentThread();
+            if (threadPriority == Thread.MIN_PRIORITY)
+            {
+                // applies the operating system priority too, for a thread that started at the priority it was created
+                // with although a lowering found it already in the group
+                thread.setPriority(Thread.MIN_PRIORITY);
+                if (threadPriority == Thread.MIN_PRIORITY)
+                    return () -> {};
+                // raised meanwhile, after which the line above may have lowered the thread's nice value again
+                niceChecked.remove();
+            }
+            if (thread.getPriority() != threadPriority || niceChecked.get() == null)
+                applyThreadPriority(thread);
+            return () -> {};
+        };
+
+        /**
+         * Whether a thread whose priority was lowered runs at normal priority again once raised, checked with a thread
+         * that lowers and raises its own priority; null where its nice value can't be read (other than Linux).
+         */
+        @VisibleForTesting
+        static Supplier<Boolean> canRaiseThreadPriority = CompactionExecutor::canRaiseThreadPriority;
+
         public CompactionExecutor()
         {
             this(executorFactory(), getConcurrentCompactors(), "CompactionExecutor", Integer.MAX_VALUE);
@@ -1991,6 +2038,147 @@ public class CompactionManager implements CompactionManagerMBean
                     .configurePooled(name, threads)
                     .withThreadGroup(compactionThreadGroup)
                     .withQueueLimit(queueSize).build());
+        }
+
+        /**
+         * Lowers the priority of the compaction threads, running and new, or raises it back to normal. Running threads
+         * get normal priority only where the operating system lets a process raise the priority of its threads; where it
+         * doesn't (Linux without CAP_SYS_NICE), they stay at low priority until they exit.
+         *
+         * @return the priority after the change, as {@link #describeThreadPriority()} reports it
+         */
+        static synchronized String setLowThreadPriority(boolean low)
+        {
+            DatabaseDescriptor.setCompactionLowThreadPriorityEnabled(low);
+            if (low)
+            {
+                compactionThreadGroup.setMaxPriority(Thread.MIN_PRIORITY);
+                threadPriority = Thread.MIN_PRIORITY;
+                for (Thread thread : compactionThreads())
+                    thread.setPriority(Thread.MIN_PRIORITY);
+                lowPriorityThreads.clear();
+                lowPriorityThreadsChecked = true;
+            }
+            else if (threadPriority < Thread.NORM_PRIORITY)
+            {
+                // again after the cap, for threads that became visible between the two
+                Set<Thread> raised = threadsBelowNormalPriority();
+                compactionThreadGroup.setMaxPriority(Thread.NORM_PRIORITY);
+                threadPriority = Thread.NORM_PRIORITY;
+                raised.addAll(threadsBelowNormalPriority());
+                for (Thread thread : raised)
+                    thread.setPriority(Thread.NORM_PRIORITY);
+
+                if (!raised.isEmpty())
+                {
+                    Boolean canRaise = canRaiseThreadPriority.get();
+                    lowPriorityThreadsChecked = canRaise != null;
+                    if (Boolean.TRUE.equals(canRaise))
+                        lowPriorityThreads.clear();
+                    else
+                        addLowPriorityThreads(raised);
+                }
+            }
+            return describeThreadPriority();
+        }
+
+        // under the lock, so that a change of the priority can't come between reading and applying it
+        private static synchronized void applyThreadPriority(Thread thread)
+        {
+            int priority = threadPriority;
+            if (thread.getPriority() != priority)
+                thread.setPriority(priority);
+            if (priority == Thread.NORM_PRIORITY && niceChecked.get() == null)
+            {
+                niceChecked.set(Boolean.TRUE);
+                // a normal priority thread runs at nice 0, or at the process's nice if that is higher
+                Integer nice = nice("/proc/thread-self/stat");
+                Integer processNice = nice("/proc/self/stat");
+                if (nice != null && processNice != null && nice > Math.max(0, processNice))
+                    addLowPriorityThreads(Collections.singleton(thread));
+            }
+        }
+
+        private static synchronized void addLowPriorityThreads(Collection<Thread> threads)
+        {
+            lowPriorityThreads.removeIf(thread -> !thread.isAlive());
+            lowPriorityThreads.addAll(threads);
+        }
+
+        /**
+         * @return "low", "normal", or how many running threads are still at low priority after it was raised
+         */
+        static synchronized String describeThreadPriority()
+        {
+            if (threadPriority < Thread.NORM_PRIORITY)
+                return "low";
+
+            lowPriorityThreads.removeIf(thread -> !thread.isAlive());
+            int running = lowPriorityThreads.size();
+            if (running == 0)
+                return "normal";
+            return String.format("normal; %d running compaction %s %s at low priority until %s",
+                                 running,
+                                 running == 1 ? "thread" : "threads",
+                                 lowPriorityThreadsChecked ? "still" : "may still be",
+                                 running == 1 ? "it exits" : "they exit");
+        }
+
+        private static Set<Thread> threadsBelowNormalPriority()
+        {
+            Set<Thread> threads = new HashSet<>();
+            for (Thread thread : compactionThreads())
+            {
+                if (thread.getPriority() < Thread.NORM_PRIORITY)
+                    threads.add(thread);
+            }
+            return threads;
+        }
+
+        private static List<Thread> compactionThreads()
+        {
+            Thread[] threads;
+            int count;
+            do
+            {
+                threads = new Thread[compactionThreadGroup.activeCount() * 2 + 1];
+                count = compactionThreadGroup.enumerate(threads, true);
+            }
+            while (count == threads.length);
+            return Arrays.asList(threads).subList(0, count);
+        }
+
+        private static Boolean canRaiseThreadPriority()
+        {
+            AtomicReference<Boolean> raised = new AtomicReference<>();
+            Thread check = executorFactory().startThread("CompactionThreadPriorityCheck", () -> {
+                Thread thread = Thread.currentThread();
+                Integer nice = nice("/proc/thread-self/stat");
+                thread.setPriority(Thread.MIN_PRIORITY);
+                thread.setPriority(Thread.NORM_PRIORITY);
+                Integer niceAfter = nice("/proc/thread-self/stat");
+                raised.set(nice == null || niceAfter == null ? null : nice.equals(niceAfter));
+            });
+            Uninterruptibles.joinUninterruptibly(check);
+            return raised.get();
+        }
+
+        // the nice value in a /proc stat file, or null where it can't be read
+        private static Integer nice(String statFile)
+        {
+            try
+            {
+                List<String> stat = FileUtils.readLines(new File(statFile));
+                if (stat.isEmpty())
+                    return null;
+                // the nice value is the 19th field; the 2nd, the command name in parentheses, may contain spaces
+                String line = stat.get(0);
+                return Integer.parseInt(line.substring(line.lastIndexOf(')') + 2).split(" ")[16]);
+            }
+            catch (RuntimeException e)
+            {
+                return null;
+            }
         }
 
         public Future<Void> submitIfRunning(Runnable task, String name)
@@ -2027,12 +2215,12 @@ public class CompactionManager implements CompactionManagerMBean
 
         public void execute(Runnable command)
         {
-            executor.execute(command);
+            executor.execute(taskThreadPriority, command);
         }
 
         public <T> Future<T> submit(Callable<T> task)
         {
-            return executor.submit(task);
+            return executor.submit(taskThreadPriority, task);
         }
 
         public <T> Future<T> submit(Runnable task, T result)
@@ -2212,6 +2400,27 @@ public class CompactionManager implements CompactionManagerMBean
             viewBuildExecutor.setCorePoolSize(value);
             viewBuildExecutor.setMaximumPoolSize(value);
         }
+    }
+
+    /**
+     * @return the priority of the compaction threads: "low", "normal", or how many running threads stay at low
+     * priority after it was raised
+     */
+    public String getCompactionThreadPriority()
+    {
+        return CompactionExecutor.describeThreadPriority();
+    }
+
+    /**
+     * Sets the priority of the compaction threads, "low" (below request threads) or "normal".
+     *
+     * @return the priority after the change, as {@link #getCompactionThreadPriority()} reports it
+     */
+    public String setCompactionThreadPriority(String priority)
+    {
+        if (!"low".equals(priority) && !"normal".equals(priority))
+            throw new IllegalArgumentException("priority must be low or normal: " + priority);
+        return CompactionExecutor.setLowThreadPriority("low".equals(priority));
     }
 
     public int getCoreCompactorThreads()
