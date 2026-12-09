@@ -44,6 +44,16 @@ public class FakePeer implements AutoCloseable
         return this;
     }
 
+    /**
+     * Forgets the messaging version of the peer, as a restart of this node does: messaging versions are only kept in
+     * memory.
+     */
+    public FakePeer forgetMessagingVersion()
+    {
+        MessagingService.instance().versions.reset(address);
+        return this;
+    }
+
     public FakePeer alive(boolean alive)
     {
         if (alive)
