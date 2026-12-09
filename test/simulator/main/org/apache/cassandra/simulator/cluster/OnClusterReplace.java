@@ -122,7 +122,7 @@ class OnClusterReplace extends OnClusterChangeTopology
         actionList.add(Actions.of(Modifiers.STRICT, Modifiers.RELIABLE_NO_TIMEOUTS, "Finish Replace", () -> {
             List<Action> local = new ArrayList<>();
             local.add(new ExecuteNextStep(actions, joining, Transformation.Kind.FINISH_REPLACE));
-            local.addAll(Quiesce.all(actions));
+            local.addAll(Quiesce.allAccordReady(actions));
             return ActionList.of(local);
         }));
 
