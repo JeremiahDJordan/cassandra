@@ -20,6 +20,7 @@ package org.apache.cassandra.db;
 
 import org.junit.Test;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import static org.junit.Assert.assertTrue;
@@ -37,5 +38,19 @@ public class SinglePartitionReadCommandCQLTest extends CQLTester
         getCurrentColumnFamilyStore().forceBlockingFlush();
         UntypedResultSet res = execute("select * from %s where bucket_id = '8772618c9009cf8f5a5e0c18' and name = 'test'");
         assertTrue(res.isEmpty());
+    }
+
+    @Test
+    public void digestOfReadByNameWhoseKeyspaceIsDropped()
+    {
+        String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+        String table = createTable(keyspace, "CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+        ColumnFamilyStore cfs = Keyspace.open(keyspace).getColumnFamilyStore(table);
+        ReadCommand command = Util.cmd(cfs, 1).includeRow(1).build();
+        ReadResponse response = ReadResponse.createDataResponse(EmptyIterators.unfilteredPartition(cfs.metadata()), command, RepairedDataInfo.NO_OP_REPAIRED_DATA_INFO);
+
+        schemaChange("DROP KEYSPACE " + keyspace);
+
+        assertTrue(response.digest(command).hasRemaining());
     }
 }
