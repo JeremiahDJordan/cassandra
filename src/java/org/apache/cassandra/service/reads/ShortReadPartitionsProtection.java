@@ -225,6 +225,17 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
         return !partitionsFetched;
     }
 
+    /**
+     * Returns whether the replica stopped because it reached the limits of the command, so that it may have more data,
+     * including in ranges it didn't get to (see {@code EndpointGroupingCoordinator.EndpointShortReadResponseProtection}).
+     * Unlike {@link DataLimits.Counter#isDone()}, this counts the GROUP BY group that is still open (see
+     * {@link DataLimits#isReplicaExhausted}).
+     */
+    protected boolean replicaReachedLimits()
+    {
+        return !command.limits().isReplicaExhausted(singleResultCounter);
+    }
+
     private UnfilteredPartitionIterator makeAndExecuteFetchAdditionalPartitionReadCommand(int toQuery)
     {
         PartitionRangeReadCommand cmd = (PartitionRangeReadCommand) command;
