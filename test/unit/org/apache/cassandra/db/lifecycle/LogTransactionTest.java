@@ -41,6 +41,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
 import org.apache.cassandra.db.streaming.ComponentContext;
+import org.apache.commons.lang3.SerializationUtils;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -75,6 +76,7 @@ import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.Throwables;
+import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.AbstractTransactionalTest;
 import org.apache.cassandra.utils.concurrent.Transactional;
 
@@ -1044,6 +1046,14 @@ public class LogTransactionTest extends AbstractTransactionalTest
             lines.add(0, "add:[a,b,c][12345678]");
             FileUtils.replace(f, lines.toArray(new String[lines.size()]));
         }), false);
+    }
+
+    @Test
+    public void testCorruptTransactionLogExceptionSerialization()
+    {
+        // JMX sends the failure of an operation to nodetool serialized
+        LogTransaction.CorruptTransactionLogException failure = new LogTransaction.CorruptTransactionLogException("corrupt", new LogFile(OperationType.COMPACTION, TimeUUID.Generator.nextTimeUUID()));
+        assertEquals(failure.getMessage(), SerializationUtils.roundtrip(failure).getMessage());
     }
 
     private static void testCorruptRecord(BiConsumer<LogTransaction, SSTableReader> modifier, boolean isRecoverable) throws IOException
