@@ -1254,7 +1254,8 @@ public class StatementRestrictions
         OptimizerOptions optimizerOptions = selectOptions.parseOptimizerOptions();
 
         RowFilter.Builder filterBuilder = new RowFilter.Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions);
-        return filterBuilder.buildFromRestrictions(this, table, options, clientState, annOptions);
+        return filterBuilder.buildFromRestrictions(this, table, options, clientState, annOptions)
+                            .withReplicaFilteringStrictness(table.keyspace, options.getConsistency());
     }
 
     /**

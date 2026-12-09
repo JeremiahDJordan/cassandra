@@ -1343,6 +1343,11 @@ public interface StorageServiceMBean extends NotificationEmitter
     boolean getPrioritizeSAIOverLegacyIndex();
     void setPrioritizeSAIOverLegacyIndex(boolean value);
 
+    /** @see org.apache.cassandra.config.StorageAttachedIndexOptions#non_strict_replica_filtering_enabled */
+    boolean getSAINonStrictReplicaFilteringEnabled();
+    /** Reads that have started keep the setting they started with. */
+    void setSAINonStrictReplicaFilteringEnabled(boolean value);
+
     /** Has no effect, see {@link org.apache.cassandra.config.Config#force_optimized_index_status_format}. */
     boolean getForceOptimizedIndexStatusFormat();
     void setForceOptimizedIndexStatusFormat(boolean value);
