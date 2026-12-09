@@ -170,12 +170,9 @@ public abstract class AbstractCommitLogSegmentManager
     {
         AtomicLong id = new AtomicLong();
         FileUtils.listPaths(storageDirectory.toPath()).forEach(file -> {
-            long maxId = Long.MIN_VALUE;
             String fileName = file.getFileName().toString();
             if (CommitLogDescriptor.isValid(fileName))
-                maxId = Math.max(CommitLogDescriptor.fromFileName(fileName).id, maxId);
-
-            id.set(maxId);
+                id.accumulateAndGet(CommitLogDescriptor.fromFileName(fileName).id, Math::max);
         });
         replayLimitId = idBase = Math.max(currentTimeMillis(), id.get() + 1);
     }
@@ -493,12 +490,19 @@ public abstract class AbstractCommitLogSegmentManager
      */
     void handleReplayedSegment(final File file)
     {
-        handleReplayedSegment(file, false, false);
+        handleReplayedSegment(file, false, false, false);
     }
 
-    void handleReplayedSegment(final File file, boolean hasInvalidMutations, boolean hasFailedMutations)
+    /**
+     * Hand a segment file to the {@link CommitLogSegmentHandler} after replay
+     *
+     * @param file segment file that is no longer in use.
+     * @param flushFailed whether a flush of replayed data failed during the replay
+     * @return the file the segment was moved to, or null if it wasn't moved
+     */
+    File handleReplayedSegment(final File file, boolean hasInvalidMutations, boolean hasFailedMutations, boolean flushFailed)
     {
-        commitLogSegmentHandler.handleReplayedSegment(file, hasInvalidMutations, hasFailedMutations);
+        return commitLogSegmentHandler.handleReplayedSegment(file, hasInvalidMutations, hasFailedMutations, flushFailed);
     }
 
     /**
