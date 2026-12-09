@@ -1272,6 +1272,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     {
         if (ScheduledExecutors.nonPeriodicTasks.isShutdown())
             return;
+        // the simulator's executors run tasks only when the simulation schedules them, so a timed wait can expire there
+        if (ScheduledExecutors.nonPeriodicTasks.getClass().getName().startsWith("org.apache.cassandra.simulator."))
+            return;
         Future<?> barrier = ScheduledExecutors.nonPeriodicTasks.schedule(Runnables.doNothing(), 0,
                                                                         TimeUnit.MILLISECONDS);
         try
