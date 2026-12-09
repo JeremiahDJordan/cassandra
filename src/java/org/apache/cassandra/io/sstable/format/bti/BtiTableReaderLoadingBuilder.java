@@ -76,7 +76,7 @@ public class BtiTableReaderLoadingBuilder extends SortedTableReaderLoadingBuilde
         return createKeyReader(statsComponent.statsMetadata());
     }
 
-    private KeyReader createKeyReader(StatsMetadata statsMetadata) throws IOException
+    private PartitionIterator createKeyReader(StatsMetadata statsMetadata) throws IOException
     {
         checkNotNull(statsMetadata);
 
@@ -176,10 +176,9 @@ public class BtiTableReaderLoadingBuilder extends SortedTableReaderLoadingBuilde
     {
         IFilter bf = null;
 
-        try (KeyReader keyReader = createKeyReader(statsMetadata))
+        try (PartitionIterator keyReader = createKeyReader(statsMetadata))
         {
-            long keys = statsMetadata.zeroCopyMetadata.exists() ? statsMetadata.zeroCopyMetadata.estimatedKeys() : statsMetadata.totalRows;
-            bf = FilterFactory.getFilter(keys, tableMetadataRef.getLocal().params.bloomFilterFpChance);
+            bf = FilterFactory.getFilter(keyReader.keyCount(), tableMetadataRef.getLocal().params.bloomFilterFpChance);
 
             while (!keyReader.isExhausted())
             {
