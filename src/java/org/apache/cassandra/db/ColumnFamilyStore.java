@@ -3212,7 +3212,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      * @param callable what to do when compactions are paused
      * @param sstablesPredicate which sstables should we cancel compactions for
      * @param interruptValidation if we should interrupt validation compactions
-     * @param interruptViews if we should interrupt view compactions
+     * @param interruptViews if we should interrupt view compactions and view builds
      * @param interruptIndexes if we should interrupt compactions on indexes. NOTE: if you set this to true your sstablePredicate
      *                         must be able to handle LocalPartitioner sstables!
      * @param trigger the cause for interrupting compactions
@@ -3240,7 +3240,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             {
                 List<TableOperation> uninterruptibleOps = CompactionManager.instance.getCompactionsMatching(toInterruptForMetadata,
                                                                                                               sstablesPredicate,
-                                                                                                              (progress) -> progress.operationType().priority <= operationType.priority);
+                                                                                                              (progress) -> progress.operationType().priority <= operationType.priority
+                                                                                                                          && (interruptViews || progress.operationType() != OperationType.VIEW_BUILD));
                 if (!uninterruptibleOps.isEmpty())
                 {
                     logger.info("Unable to cancel in-progress compactions, since they're running with higher or same priority: {}. You can abort these operations using `nodetool stop`.",
@@ -3271,7 +3272,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                 CompactionManager.instance.active.cancelScheduledTasksAffecting(toInterruptFor, sstablesPredicate, trigger);
 
                 // interrupt in-progress compactions
-                CompactionManager.instance.interruptCompactionForCFs(toInterruptFor, sstablesPredicate, interruptValidation, trigger);
+                CompactionManager.instance.interruptCompactionForCFs(toInterruptFor, sstablesPredicate, interruptValidation, interruptViews, trigger);
 
                 CompactionManager.instance.waitForCessation(toInterruptFor, sstablesPredicate);
 

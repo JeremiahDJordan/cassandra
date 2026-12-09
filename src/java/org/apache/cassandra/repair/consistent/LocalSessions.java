@@ -376,7 +376,7 @@ public class LocalSessions
                 return session != null && sessions.contains(session);
             };
             return cfs.runWithCompactionsDisabled(() -> doReleaseRepairData(cfs, sessions),
-                                                  predicate, OperationType.STREAM, false, true, true, TableOperation.StopTrigger.CLEANUP);
+                                                  predicate, OperationType.STREAM, false, false, true, TableOperation.StopTrigger.CLEANUP);
         }
         else
         {
