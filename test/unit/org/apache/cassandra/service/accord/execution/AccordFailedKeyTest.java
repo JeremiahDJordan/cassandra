@@ -40,6 +40,7 @@ import accord.local.LoadKeys;
 import accord.local.Node.Id;
 import accord.local.SafeCommandStore;
 import accord.local.cfk.CommandsForKey;
+import accord.primitives.Ranges;
 import accord.primitives.RoutingKeys;
 import accord.primitives.TxnId;
 import accord.primitives.Unseekables;
@@ -50,6 +51,8 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.accord.AccordCommandStore;
 import org.apache.cassandra.service.accord.AccordFailedKeyTestHarness;
+import org.apache.cassandra.service.accord.ControllableRangeIndex;
+import org.apache.cassandra.service.accord.TokenRange;
 import org.apache.cassandra.service.accord.api.TokenKey;
 import org.apache.cassandra.utils.concurrent.Condition;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
@@ -756,6 +759,145 @@ public class AccordFailedKeyTest
     {
         // two waiters force a full AccordCacheEntryQueue, so the retained claim must go back into the fifo region
         taskQueuedBehindFailedRoundBlocks(11, 2, false, LoadKeys.SYNC);
+    }
+
+    /**
+     * A range task whose scan finds a key that a round failed for is told the outstanding update.
+     */
+    @Test
+    public void rangeScanFindsMarkedKey() throws InterruptedException
+    {
+        rangeScanFindsMarkedKey(22, false);
+    }
+
+    @Test
+    public void rangeScanFindsKeyMarkedWhileScanning() throws InterruptedException
+    {
+        rangeScanFindsMarkedKey(23, true);
+    }
+
+    private void rangeScanFindsMarkedKey(int tableIdSuffix, boolean markWhileScanning) throws InterruptedException
+    {
+        TableId tableId = TableId.fromUUID(new java.util.UUID(0, tableIdSuffix));
+        IPartitioner partitioner = DatabaseDescriptor.getPartitioner();
+        RoutingKey[] keys = { key(tableId, partitioner, 0), key(tableId, partitioner, 1) };
+        TxnId rangeTxnId = TxnId.fromValues(1, 2, 0, new Id(1));
+
+        Condition scanStarted = Condition.newOneTimeCondition();
+        Condition releaseScan = Condition.newOneTimeCondition();
+        if (!markWhileScanning)
+            releaseScan.signal();
+        AccordFailedKeyTestHarness.RecordingAgent agent = new AccordFailedKeyTestHarness.RecordingAgent();
+        // the scan and the held round each occupy a loop thread
+        AccordExecutor executor = new AccordExecutorSignalLoop(0, RUN_WITHOUT_LOCK, 4, -1, -1, TimeUnit.MICROSECONDS, i -> "Loop" + i, agent);
+        executor.cacheUnsafe().types().forEach(AccordFailedKeyTestHarness::setInMemoryFunctions);
+        AccordCommandStore store;
+        try
+        {
+            AccordCommandStore.unsafeOverrideRangeIndexFactory = cs -> new ControllableRangeIndex(cs, primaryTxnId -> {
+                if (rangeTxnId.equals(primaryTxnId))
+                {
+                    scanStarted.signal();
+                    releaseScan.awaitUninterruptibly();
+                }
+                return ControllableRangeIndex.Outcome.NOTHING;
+            });
+            store = commandStore(tableId, partitioner, executor, agent);
+        }
+        finally
+        {
+            AccordCommandStore.unsafeOverrideRangeIndexFactory = null;
+        }
+        executor.executeDirectlyWithLock(() -> {
+            executor.setCapacity(8 << 20);
+            executor.setWorkingSetSize(4 << 20);
+        });
+
+        AtomicInteger rounds = new AtomicInteger();
+        AtomicReference<RoutingKey> failingIn = new AtomicReference<>();
+        Condition failRound = Condition.newOneTimeCondition();
+        if (!markWhileScanning)
+            failRound.signal();
+        Condition fanOutDone = Condition.newOneTimeCondition();
+        Condition rangeDone = Condition.newOneTimeCondition();
+        AtomicReference<Object> rangeReport = new AtomicReference<>();
+        Map<RoutingKey, Integer> references = new ConcurrentHashMap<>();
+        boolean rangeWasNotified;
+        RoutingKey marked;
+        try
+        {
+            store.execute(fanOut(TxnId.fromValues(1, 1, 0, new Id(1)), LoadKeys.INCR, true, true, keys),
+                          (Consumer<? super SafeCommandStore>) safeStore -> {
+                              Unseekables<?> batch = safeStore.context().keys();
+                              if (batch.isEmpty() || rounds.incrementAndGet() != 2)
+                                  return;
+                              RoutingKey k = (RoutingKey) batch.get(0);
+                              failingIn.set(k);
+                              failRound.awaitUninterruptibly();
+                              throw new InjectedBodyFailure(k);
+                          },
+                          (success, fail) -> fanOutDone.signal());
+            assertTrue("the second round never ran", await(() -> failingIn.get() != null));
+            marked = failingIn.get();
+            if (!markWhileScanning)
+                awaitMarked(executor, store, marked, fanOutDone);
+
+            // the scan finds the keys that are in the cache when it starts
+            ExecutionContext rangeContext = ExecutionContext.contextFor(rangeTxnId, null, Ranges.of(TokenRange.fullRange(tableId, partitioner)),
+                                                                        LoadKeys.SYNC, FindKeys.SUPERSEDING, "range");
+            store.execute(rangeContext, (Consumer<? super SafeCommandStore>) ignore -> rangeReport.set("ran"),
+                          (success, fail) -> { rangeReport.compareAndSet(null, fail == null ? "success" : fail); rangeDone.signal(); });
+            assertTrue("the range scan never started", scanStarted.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+
+            if (markWhileScanning)
+            {
+                failRound.signal();
+                awaitMarked(executor, store, marked, fanOutDone);
+                releaseScan.signal();
+            }
+            rangeWasNotified = rangeDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+            // the range task has released what it held, and only the failed fan-out still holds the marked key
+            await(() -> {
+                executor.executeDirectlyWithLock(() -> {
+                    for (RoutingKey k : keys)
+                    {
+                        AccordCacheEntry<?, ?, ?> entry = store.cachesUnsafe().commandsForKeys().getUnsafe(k);
+                        references.put(k, entry == null ? 0 : entry.references());
+                    }
+                });
+                return references.get(marked) == 1 && references.values().stream().mapToInt(Integer::intValue).sum() == 1;
+            });
+        }
+        finally
+        {
+            failRound.signal();
+            releaseScan.signal();
+            executor.shutdown();
+            executor.awaitTermination(10, TimeUnit.SECONDS);
+        }
+
+        assertTrue("the range task must be told, or it waits on a scan that has finished", rangeWasNotified);
+        assertTrue("the range task must be told the outstanding update, and not be served: it was told " + rangeReport.get(),
+                   rangeReport.get() instanceof InconsistentEntryException);
+        assertEquals("only the failed fan-out may still hold a key: " + references, Integer.valueOf(1), references.get(marked));
+        assertEquals("only the failed fan-out may still hold a key: " + references, 1, references.values().stream().mapToInt(Integer::intValue).sum());
+        assertTrue("nothing but the body failure may reach the agent: " + agent.exceptions,
+                   agent.exceptions.stream().allMatch(t -> isInjected(t, InjectedBodyFailure.class)));
+    }
+
+    private static void awaitMarked(AccordExecutor executor, AccordCommandStore store, RoutingKey key, Condition fanOutDone) throws InterruptedException
+    {
+        assertTrue("the fan-out never completed", fanOutDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        assertTrue("the failed round never marked " + key,
+                   await(() -> {
+                       AtomicReference<Boolean> unsafe = new AtomicReference<>();
+                       executor.executeDirectlyWithLock(() -> {
+                           AccordCacheEntry<?, ?, ?> entry = store.cachesUnsafe().commandsForKeys().getUnsafe(key);
+                           unsafe.set(entry != null && entry.isUnsafeToRead());
+                       });
+                       return unsafe.get();
+                   }));
     }
 
     private void taskQueuedBehindFailedRoundBlocks(int tableIdSuffix, int waiters, boolean loadingWhenRoundFails, LoadKeys waiterLoadKeys) throws InterruptedException
