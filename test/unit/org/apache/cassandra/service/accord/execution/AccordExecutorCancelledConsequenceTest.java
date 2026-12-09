@@ -18,7 +18,9 @@
 
 package org.apache.cassandra.service.accord.execution;
 
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -67,9 +69,11 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.accord.AccordCommandStore;
 import org.apache.cassandra.service.accord.TokenRange;
 import org.apache.cassandra.service.accord.api.TokenKey;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.Condition;
 
 import static org.apache.cassandra.service.accord.execution.AccordExecutor.Mode.RUN_WITHOUT_LOCK;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -165,6 +169,110 @@ public class AccordExecutorCancelledConsequenceTest
             }
 
             // the executors are idle, so anything still referenced has been leaked
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            String referenced;
+            while ((referenced = stillReferenced(store)) != null && System.nanoTime() < deadline)
+                Thread.sleep(1);
+            assertNull(referenced, referenced);
+        }
+        finally
+        {
+            executor.shutdown();
+            executor.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * A consequence cancelled while its parent runs stays among the parent's consequences
+     */
+    @Test
+    public void consequenceAfterCancelledConsequenceTest() throws InterruptedException
+    {
+        testCancelledBeforeSubmission(false);
+    }
+
+    @Test
+    public void parentFailsAfterCancelledConsequenceTest() throws InterruptedException
+    {
+        testCancelledBeforeSubmission(true);
+    }
+
+    private void testCancelledBeforeSubmission(boolean parentFails) throws InterruptedException
+    {
+        TableId tableId = TableId.fromUUID(new java.util.UUID(0, 1));
+        IPartitioner partitioner = DatabaseDescriptor.getPartitioner();
+        RoutingKey key = new TokenKey(tableId, partitioner.getToken(Int32Type.instance.decompose(0)));
+        TxnId txnId = TxnId.fromValues(1, 1, 0, new Id(1));
+
+        AtomicReference<Throwable> unhandled = new AtomicReference<>();
+        TestAgent agent = new TestAgent()
+        {
+            @Override public void onException(Throwable t) { unhandled.compareAndSet(null, t); }
+            @Override public void onException(Throwable t, String context) { unhandled.compareAndSet(null, t); }
+        };
+        AccordExecutor executor = new AccordExecutorSignalLoop(0, RUN_WITHOUT_LOCK, 2, -1, -1, TimeUnit.MICROSECONDS, i -> "Loop" + i, agent);
+        executor.cacheUnsafe().types().forEach(type -> type.unsafeSetLoadFunction((ignoreStore, ignoreKey) -> null));
+        AccordCommandStore store = commandStore(tableId, partitioner, executor);
+        executor.executeDirectlyWithLock(() -> {
+            executor.setCapacity(8 << 20);
+            executor.setWorkingSetSize(4 << 20);
+        });
+
+        RuntimeException parentException = new RuntimeException("parent fails");
+        AtomicInteger cancelledCallbacks = new AtomicInteger();
+        Condition parentDone = Condition.newOneTimeCondition();
+        Condition cancelledDone = Condition.newOneTimeCondition();
+        Condition nextDone = Condition.newOneTimeCondition();
+        AtomicReference<Throwable> parentFailure = new AtomicReference<>();
+        AtomicReference<Throwable> cancelledFailure = new AtomicReference<>();
+        AtomicReference<Throwable> nextFailure = new AtomicReference<>();
+        try
+        {
+            ExecutionContext parentContext = ExecutionContext.contextFor(txnId, null, RoutingKeys.of(key), LoadKeys.SYNC, FindKeys.CONFLICTS, "parent");
+            store.execute(parentContext, (Consumer<? super SafeCommandStore>) safeStore -> {
+                ExecutionContext nextContext = ExecutionContext.contextFor(txnId, null, RoutingKeys.of(key), LoadKeys.SYNC, FindKeys.CONFLICTS, "next");
+                Runnable submitNext = () -> store.execute(nextContext, (Consumer<? super SafeCommandStore>) ignore -> {},
+                                                          (success, fail) -> {
+                                                              nextFailure.set(fail);
+                                                              nextDone.signal();
+                                                          });
+                if (parentFails)
+                    submitNext.run();
+
+                ExecutionContext cancelledContext = ExecutionContext.contextFor(txnId, null, RoutingKeys.of(key), LoadKeys.SYNC, FindKeys.CONFLICTS, "cancelled");
+                Task cancelled = (Task) store.execute(cancelledContext, (Consumer<? super SafeCommandStore>) ignore -> {},
+                                                      (success, fail) -> {
+                                                          cancelledCallbacks.incrementAndGet();
+                                                          cancelledFailure.set(fail);
+                                                          cancelledDone.signal();
+                                                      });
+                // the other executor thread runs the cancellation while the parent still runs
+                cancelled.cancel();
+                if (!cancelledDone.awaitUninterruptibly(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+                    throw new IllegalStateException("the consequence was not cancelled: " + cancelled.state());
+
+                if (parentFails)
+                    throw parentException;
+                submitNext.run();
+            }, (success, fail) -> {
+                parentFailure.set(fail);
+                parentDone.signal();
+            });
+
+            assertTrue("the parent was never notified", parentDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            if (parentFails)
+                assertTrue("the parent failed with " + parentFailure.get(), Throwables.anyCauseMatches(parentFailure.get(), t -> t == parentException));
+            else
+                assertNull("the parent failed: " + parentFailure.get(), parentFailure.get());
+            assertTrue("the next task was never notified", nextDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            if (parentFails)
+                assertTrue("the next task failed with " + nextFailure.get(), nextFailure.get() instanceof CancellationException);
+            else
+                assertNull("the next task failed: " + nextFailure.get(), nextFailure.get());
+            assertTrue("the cancelled task failed with " + cancelledFailure.get(), cancelledFailure.get() instanceof CancellationException);
+            assertEquals(1, cancelledCallbacks.get());
+            assertNull("unhandled exception: " + unhandled.get(), unhandled.get());
+
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             String referenced;
             while ((referenced = stillReferenced(store)) != null && System.nanoTime() < deadline)
