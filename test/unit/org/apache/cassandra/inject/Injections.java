@@ -429,18 +429,7 @@ public class Injections
      */
     public static Hold.HoldBuilder newHold(String name)
     {
-        return newHold(name, Hold.DEFAULT_TIMEOUT_SECONDS);
-    }
-
-    /**
-     * Creates a new {@link Hold} injection.
-     *
-     * @param name name of the hold, in its messages
-     * @param timeoutSeconds how long the held call waits for the release at most
-     */
-    public static Hold.HoldBuilder newHold(String name, long timeoutSeconds)
-    {
-        return new Hold.HoldBuilder(name, timeoutSeconds);
+        return new Hold.HoldBuilder(name, Hold.DEFAULT_TIMEOUT_SECONDS);
     }
 
     /**
@@ -460,7 +449,6 @@ public class Injections
         private final CountDownLatch reached = new CountDownLatch(1);
         private final CountDownLatch released = new CountDownLatch(1);
         private final CountDownLatch left = new CountDownLatch(1);
-        private volatile Thread thread;
         private volatile boolean held;
         private volatile boolean interrupted;
         private volatile boolean expired;
@@ -485,7 +473,7 @@ public class Injections
         /**
          * Checks the call the hold took is still held: nothing has released it, and it hasn't given up waiting.
          */
-        public void assertHeld()
+        private void assertHeld()
         {
             assertThat(held && !interrupted && !expired && released.getCount() == 1).as("hold %s held", name).isTrue();
         }
@@ -500,14 +488,6 @@ public class Injections
             released.countDown();
             assertThat(left.await(60, TimeUnit.SECONDS)).as("hold %s left", name).isTrue();
             assertThat(expired || interrupted).as("hold %s given up", name).isFalse();
-        }
-
-        /**
-         * The thread of the call the hold took, if any.
-         */
-        public Thread heldThread()
-        {
-            return thread;
         }
 
         /**
@@ -527,7 +507,6 @@ public class Injections
         {
             if (!taken.compareAndSet(false, true))
                 return;
-            thread = Thread.currentThread();
             held = true;
             reached.countDown();
             try

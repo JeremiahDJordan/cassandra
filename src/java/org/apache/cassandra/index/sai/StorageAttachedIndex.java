@@ -99,7 +99,6 @@ import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.AnalyzerEqOperatorSupport;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.NonTokenizingOptions;
-import org.apache.cassandra.index.sai.disk.PerIndexFilesOwner;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.ComponentsBuildId;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
@@ -108,7 +107,6 @@ import org.apache.cassandra.index.sai.disk.format.IndexDefinitionDigest;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
-import org.apache.cassandra.index.sai.disk.v1.SSTableIndexWriter;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.index.sai.view.View;
 import org.apache.cassandra.index.transactions.IndexTransaction;
@@ -137,6 +135,8 @@ public class StorageAttachedIndex implements Index
 {
     public static final String VECTOR_NON_FLOAT_ERROR = "SAI ANN indexes are only allowed on vector columns with float elements";
     public static final String VECTOR_ELEMENTS_ERROR = "Cannot create %s() index on column %s, whose %s are vectors";
+    public static final String DROPPED_INDEX_STILL_BUILDING_MESSAGE =
+    "Cannot create index %s while a build of a dropped index of the same name is still running on this node; retry once it has stopped";
     public static final String QUERY_VALUE_TOO_LARGE_ERROR_MESSAGE =
     "%s of column %s is too large to be sent to the replicas: %d bytes, the maximum is %d bytes.";
     public static final String MAP_ENTRY_TOO_LARGE_ERROR_MESSAGE =
@@ -247,10 +247,8 @@ public class StorageAttachedIndex implements Index
 
     /**
      * Serializes the discarding of the components of an index name ({@link #onAddedToExistingTable}) with the deletion
-     * of the files of a dropped index once its last reader is released ({@link SSTableIndex#release}), with the
-     * completion of the components an index builds ({@link SSTableIndexWriter#complete}), and with the builds and
-     * writers that own the files of an index on an SSTable ({@link PerIndexFilesOwner}): all go by file names, which an
-     * index created again with the same name reuses.
+     * of the files of a dropped index once its last reader is released ({@link SSTableIndex#release}): both go by file
+     * names, which an index created again with the same name reuses.
      */
     public static final Object SAME_NAME_FILES_LOCK = new Object();
 
@@ -343,6 +341,16 @@ public class StorageAttachedIndex implements Index
             throw new InvalidRequestException(String.format(VECTOR_ELEMENTS_ERROR, target, column, target));
         if (!(((VectorType<?>) type).elementType instanceof FloatType))
             throw new InvalidRequestException(VECTOR_NON_FLOAT_ERROR);
+    }
+
+    /**
+     * Rejects the creation of an index while a build of a dropped SAI index of the same name on the table is still
+     * running on this node, as it writes files of the names the new index uses. The other nodes aren't checked.
+     */
+    public static void validateNoBuildOfDroppedIndex(TableMetadata table, String indexName)
+    {
+        if (StorageAttachedIndexBuilder.isBuildingDroppedIndex(table.id, indexName))
+            throw new InvalidRequestException(String.format(DROPPED_INDEX_STILL_BUILDING_MESSAGE, indexName));
     }
 
     /**
@@ -592,20 +600,16 @@ public class StorageAttachedIndex implements Index
         // Components built for this definition are what a build of this index would write. Those the TOC lists are
         // kept, and so is the build the SSTable's descriptor holds for an index of this definition: DROP INDEX unlisted
         // it while a reader kept its files, and this index loads it. Others, e.g. a generation an earlier rebuild
-        // replaced, are discarded, and so is everything while a build or writer of a dropped index of this name may
-        // still write or delete these files.
+        // replaced, are discarded.
         IndexDescriptor descriptor = IndexDescriptor.empty(sstable.descriptor, sstable.metadata().comparator);
         Set<ComponentsBuildId> listedBuilds = new HashSet<>(listed.values());
         ComponentsBuildId loaded = listedBuilds.isEmpty() ? loadedBuild(sstable) : null;
         Set<ComponentsBuildId> kept = new HashSet<>();
-        if (!PerIndexFilesOwner.hasOwnerOfDroppedIndex(sstable.descriptor, name))
+        for (ComponentsBuildId buildId : builds)
         {
-            for (ComponentsBuildId buildId : builds)
-            {
-                boolean used = listedBuilds.contains(buildId) || buildId.equals(loaded);
-                if (used && isBuiltForDefinition(descriptor, buildId))
-                    kept.add(buildId);
-            }
+            boolean used = listedBuilds.contains(buildId) || buildId.equals(loaded);
+            if (used && isBuiltForDefinition(descriptor, buildId))
+                kept.add(buildId);
         }
         builds.removeAll(kept);
         if (loaded != null && kept.contains(loaded))

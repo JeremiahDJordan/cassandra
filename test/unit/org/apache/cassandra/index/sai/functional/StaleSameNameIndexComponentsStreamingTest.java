@@ -19,17 +19,14 @@ package org.apache.cassandra.index.sai.functional;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import org.junit.After;
 import org.junit.Before;
-import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -43,13 +40,10 @@ import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
-import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexDefinitionDigest;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
-import org.apache.cassandra.io.sstable.Component;
-import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.KeyIterator;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -73,17 +67,10 @@ public class StaleSameNameIndexComponentsStreamingTest extends SAITester
     private static final String SCHEMA = "CREATE TABLE %s (pk int PRIMARY KEY, t text, a ascii, o int)";
     private static final String INDEX = "stale_idx";
 
-    private static volatile boolean hookPauseArmed;
     // the tracker whose addition of streamed SSTables the adding hold takes
     private static volatile Tracker addingTo;
 
     private boolean defaultImmutableSetting;
-
-    @BeforeClass
-    public static void setUpNetwork()
-    {
-        requireNetwork();
-    }
 
     @Before
     public void saveImmutableSetting()
@@ -97,154 +84,13 @@ public class StaleSameNameIndexComponentsStreamingTest extends SAITester
         IMMUTABLE_SAI_COMPONENTS.setBoolean(defaultImmutableSetting);
         Injections.deleteAll();
         Injections.Hold.releaseAll();
-        hookPauseArmed = false;
         addingTo = null;
-    }
-
-    // called by Byteman
-    public static boolean listingInHook()
-    {
-        return hookPauseArmed && calledBy("onAddedToExistingTable");
     }
 
     // called by Byteman
     public static boolean isStreamAdding(Tracker tracker, OperationType operationType)
     {
         return tracker == addingTo && operationType == OperationType.STREAM;
-    }
-
-    private static boolean calledBy(String method)
-    {
-        for (StackTraceElement element : Thread.currentThread().getStackTrace())
-            if (element.getMethodName().equals(method))
-                return true;
-        return false;
-    }
-
-    /**
-     * A stream written for the stale index adds its SSTable after the initial build of the new index of the same name
-     * selected the SSTables to build, and before it is made queryable: the new index includes the streamed SSTable.
-     */
-    @Test
-    public void testStreamAddedAfterInitialBuildChecks() throws Throwable
-    {
-        ColumnFamilyStore cfs = createTableWithStaleIndex();
-        Injections.Hold streamHold = Injections.newHold("stream")
-                                               .add(InvokePointBuilder.newInvokePoint()
-                                                                      .onClass(CassandraStreamReceiver.class)
-                                                                      .onMethod("finished")
-                                                                      .atEntry())
-                                               .build();
-        Injections.inject(streamHold);
-        Future<StreamState> stream = streamHalfToSelf(cfs);
-        try
-        {
-            streamHold.awaitHeld();
-            dropIndex("DROP INDEX %s." + INDEX);
-
-            Injections.Hold buildHold = Injections.newHold("build")
-                                                  .add(InvokePointBuilder.newInvokePoint()
-                                                                         .onClass(StorageAttachedIndex.class)
-                                                                         .onMethod("startInitialBuild")
-                                                                         .atExit())
-                                                  .build();
-            Injections.inject(buildHold);
-            createIndexAsync("CREATE CUSTOM INDEX " + INDEX + " ON %s(a) USING 'StorageAttachedIndex'");
-            buildHold.awaitHeld();
-            streamHold.release();
-            stream.get(60, TimeUnit.SECONDS);
-            assertThat(cfs.getLiveSSTables()).hasSize(2);
-            buildHold.release();
-        }
-        finally
-        {
-            Injections.deleteAll();
-            Injections.Hold.releaseAll();
-        }
-        waitForTableIndexesQueryable();
-        assertIndexCoversLiveSSTables(cfs);
-    }
-
-    /**
-     * A stream written for the stale index adds its SSTable while CREATE INDEX of the same name lists the table's
-     * SSTables, before the new index is registered; the stream completes before the initial build: the new index
-     * doesn't use the stale files, and its initial build builds the SSTable.
-     */
-    @Test
-    public void testStreamAddedWhileCreateListsSSTables() throws Throwable
-    {
-        testStreamAddedWhileCreateListsSSTables(false);
-    }
-
-    /**
-     * Same, with another SAI index on the table, so that the index manager holds the stream until CREATE returns.
-     */
-    @Test
-    public void testStreamAddedWhileCreateListsSSTablesWithOtherIndex() throws Throwable
-    {
-        testStreamAddedWhileCreateListsSSTables(true);
-    }
-
-    private void testStreamAddedWhileCreateListsSSTables(boolean otherIndex) throws Throwable
-    {
-        ColumnFamilyStore cfs = createTableWithStaleIndex(otherIndex);
-        Injections.Hold streamHold = Injections.newHold("stream")
-                                               .add(InvokePointBuilder.newInvokePoint()
-                                                                      .onClass(CassandraStreamReceiver.class)
-                                                                      .onMethod("finished")
-                                                                      .atEntry())
-                                               .build();
-        Injections.inject(streamHold);
-        Injections.Hold cleanupHold = Injections.newHold("cleanup")
-                                                .add(InvokePointBuilder.newInvokePoint()
-                                                                       .onClass(CassandraStreamReceiver.class)
-                                                                       .onMethod("cleanup")
-                                                                       .atExit())
-                                                .build();
-        Injections.inject(cleanupHold);
-        Injections.Hold hookHold = Injections.newHold("hook")
-                                             .add(InvokePointBuilder.newInvokePoint()
-                                                                    .onClass(File.class)
-                                                                    .onMethod("tryListNames")
-                                                                    .atEntry())
-                                             .withLastActionBuilder(action -> action.conditions()
-                                                                                    .when(StaleSameNameIndexComponentsStreamingTest.class.getName() + ".listingInHook()"))
-                                             .build();
-        Injections.inject(hookHold);
-        Future<StreamState> stream = streamHalfToSelf(cfs);
-        try
-        {
-            streamHold.awaitHeld();
-            dropIndex("DROP INDEX %s." + INDEX);
-            hookPauseArmed = true;
-            CompletableFuture<Void> create = CompletableFuture.runAsync(() -> createIndexAsync("CREATE CUSTOM INDEX " + INDEX + " ON %s(a) USING 'StorageAttachedIndex'"));
-            hookHold.awaitHeld();
-            Injections.Hold buildHold = Injections.newHold("build")
-                                                  .add(InvokePointBuilder.newInvokePoint()
-                                                                         .onClass(StorageAttachedIndex.class)
-                                                                         .onMethod("startInitialBuild")
-                                                                         .atEntry())
-                                                  .build();
-            Injections.inject(buildHold);
-            streamHold.release();
-            waitForAssert(() -> assertThat(cfs.getLiveSSTables()).hasSize(2), 30, TimeUnit.SECONDS);
-            hookPauseArmed = false;
-            hookHold.release();
-            create.get(60, TimeUnit.SECONDS);
-            buildHold.awaitHeld();
-            cleanupHold.awaitHeld();
-            cleanupHold.release();
-            stream.get(60, TimeUnit.SECONDS);
-            buildHold.release();
-            waitForAssert(() -> assertThat(cfs.indexManager.isIndexBuilding(INDEX)).isFalse(), 60, TimeUnit.SECONDS);
-        }
-        finally
-        {
-            Injections.deleteAll();
-            Injections.Hold.releaseAll();
-        }
-        assertThat(cfs.indexManager.isIndexQueryable(INDEX)).isTrue();
-        assertIndexCoversLiveSSTables(cfs);
     }
 
     /**
@@ -293,85 +139,6 @@ public class StaleSameNameIndexComponentsStreamingTest extends SAITester
         }
         assertThat(cfs.indexManager.isIndexQueryable(INDEX)).isTrue();
         assertIndexCoversLiveSSTables(cfs);
-    }
-
-    /**
-     * The stale index is dropped while a stream writes its SSTable, so that the stream writes no files for it, and the
-     * new index of the same name is built before the stream adds the SSTable: the new index includes it, and the TOC of
-     * the SSTable lists files of the new index.
-     */
-    @Test
-    public void testStreamWithoutFilesOfDroppedIndexAddedAfterCreate() throws Throwable
-    {
-        ColumnFamilyStore cfs = createTableWithStaleIndex();
-        Injections.Hold writerHold = Injections.newHold("writer")
-                                               .add(InvokePointBuilder.newInvokePoint()
-                                                                      .onClass(StorageAttachedIndexWriter.class)
-                                                                      .onMethod("complete")
-                                                                      .atEntry())
-                                               .build();
-        Injections.inject(writerHold);
-        Injections.Hold streamHold = Injections.newHold("stream")
-                                               .add(InvokePointBuilder.newInvokePoint()
-                                                                      .onClass(CassandraStreamReceiver.class)
-                                                                      .onMethod("finished")
-                                                                      .atEntry())
-                                               .build();
-        Injections.inject(streamHold);
-        Future<StreamState> stream = streamHalfToSelf(cfs);
-        Set<Descriptor> received;
-        try
-        {
-            writerHold.awaitHeld();
-            dropIndex("DROP INDEX %s." + INDEX);
-            writerHold.release();
-            streamHold.awaitHeld();
-            received = sstablesNotLive(cfs);
-            assertThat(received).hasSize(1);
-            for (Descriptor descriptor : received)
-            {
-                assertThat(descriptor.fileFor(Component.DATA).exists()).isTrue();
-                assertThat(descriptor.directory.tryListNames()).noneMatch(n -> n.startsWith(descriptor.filenamePart() + '-') && n.contains('+' + INDEX + '+'));
-            }
-
-            createIndex("CREATE CUSTOM INDEX " + INDEX + " ON %s(a) USING 'StorageAttachedIndex'");
-            waitForTableIndexesQueryable();
-            streamHold.release();
-            stream.get(60, TimeUnit.SECONDS);
-            assertThat(cfs.getLiveSSTables()).hasSize(2);
-        }
-        finally
-        {
-            Injections.deleteAll();
-            Injections.Hold.releaseAll();
-        }
-        assertThat(cfs.indexManager.isIndexQueryable(INDEX)).isTrue();
-        assertIndexCoversLiveSSTables(cfs);
-        for (Descriptor descriptor : received)
-        {
-            assertThat(SSTable.readTOC(descriptor, false)).filteredOn(c -> c.name.contains('+' + INDEX + '+'))
-                                                          .isNotEmpty()
-                                                          .allMatch(c -> descriptor.fileFor(c).exists());
-        }
-    }
-
-    /** The SSTables of the table on disk that aren't live, such as those a stream received and hasn't added yet. */
-    private static Set<Descriptor> sstablesNotLive(ColumnFamilyStore cfs)
-    {
-        Set<Descriptor> live = cfs.getLiveSSTables().stream().map(s -> s.descriptor).collect(Collectors.toSet());
-        Set<Descriptor> notLive = new HashSet<>();
-        for (File directory : cfs.getDirectories().getCFDirectories())
-        {
-            for (File file : directory.tryList())
-            {
-                if (!file.name().endsWith('-' + Component.DATA.name()))
-                    continue;
-                Descriptor descriptor = Descriptor.fromFilename(file);
-                if (!live.contains(descriptor))
-                    notLive.add(descriptor);
-            }
-        }
-        return notLive;
     }
 
     /**

@@ -40,6 +40,7 @@ import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ConcurrentHashMultiset;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import org.slf4j.Logger;
@@ -54,7 +55,6 @@ import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.index.SecondaryIndexBuilder;
-import org.apache.cassandra.index.sai.disk.PerIndexFilesOwner;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.ComponentsBuildId;
@@ -75,6 +75,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.schema.DroppedColumn;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ApproximateTime;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -97,6 +98,24 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
 
     // make sure only one builder can write to per sstable files when multiple storage-attached indexes are created simultaneously.
     private static final Map<SSTableReader, CountDownLatch> inProgress = Maps.newConcurrentMap();
+
+    // The indexes that builds are writing the files of on an SSTable, once per build (see isBuildingDroppedIndex)
+    private static final ConcurrentHashMultiset<StorageAttachedIndex> building = ConcurrentHashMultiset.create();
+
+    /**
+     * @return whether a build on this node is still writing the files of a dropped SAI index of the provided name on the
+     * provided table, which an index created with that name would also write
+     */
+    static boolean isBuildingDroppedIndex(TableId table, String indexName)
+    {
+        for (StorageAttachedIndex index : building.elementSet())
+        {
+            IndexContext context = index.getIndexContext();
+            if (index.isDropped().getAsBoolean() && context.getTableId().equals(table) && context.getIndexName().equals(indexName))
+                return true;
+        }
+        return false;
+    }
 
     /**
      * How long, at most, a build stopped by a truncate waits for the truncate to be over (see
@@ -221,7 +240,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         boolean lostPerSSTable = false;
         Set<StorageAttachedIndex> lostPerIndex = new HashSet<>();
         Lock buildLock = null;
-        Map<StorageAttachedIndex, PerIndexFilesOwner> owners = new HashMap<>();
+        Set<StorageAttachedIndex> writing = new HashSet<>();
 
         try
         {
@@ -230,7 +249,9 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             // complete can't decide the mode: another build may complete them between that look and the lock.)
             // The lock comes first, so that a builder waiting for it holds nothing else of the SSTable.
             buildLock = lockForBuild(sstable, isFullRebuild);
-            ownFiles(sstable, indexes, owners);
+            Set<StorageAttachedIndex> dropped = startWriting(indexes, writing);
+            if (!dropped.isEmpty())
+                validateIndexes(dropped, sstable.descriptor);
             if (indexes.isEmpty())
                 return false;
 
@@ -328,8 +349,8 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                     logger.info(indexDescriptor.logMessage("The per-SSTable index components of {} number the empty static rows of " +
                                                            "partitions; building indexes {} the same way"), sstable.descriptor, indexes);
                 }
-                if (widened)
-                    ownFilesOfOtherIndexes(sstable, indexes, owners);
+                if (widened && !startWriting(indexes, writing).isEmpty())
+                    logger.debug(logMessage("Not rebuilding the indexes dropped since on SSTable {}"), sstable.descriptor);
                 // We write the per-SSTable components, deleting the current ones unless they are immutable (see
                 // prepareForRebuild), once the indexes we rebuild with the requested ones are known
                 if (perSSTableFileLock != null)
@@ -439,9 +460,8 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 else
                 {
                     logger.info(logMessage("Stop requested while building indexes {} on SSTable {}. {}"), indexes, sstable.descriptor, t.getMessage());
-                    // A stop before the writer exists (while waiting for the other builds of the SSTable, or for a
-                    // dropped index of the same name, see ownFiles) fails the build, unless a truncate removed the
-                    // SSTable.
+                    // A stop before the writer exists (while waiting for the other builds of the SSTable) fails the
+                    // build, unless a truncate removed the SSTable.
                     if (indexWriter == null && !removedByTruncate())
                         throw Throwables.unchecked(t);
                     return true;
@@ -464,7 +484,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
             }
             if (buildLock != null)
                 unlockForBuild(sstable, buildLock);
-            owners.values().forEach(PerIndexFilesOwner::close);
+            writing.forEach(building::remove);
         }
     }
 
@@ -514,103 +534,30 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
     }
 
     /**
-     * Takes, for each of the provided indexes, the ownership of its per-index files on the SSTable, once no build or
-     * writer of a dropped index of the same name owns them, before any of them is deleted or written. The indexes
-     * dropped by then are removed from the provided ones; a full rebuild stops instead.
+     * Records the provided indexes that this build doesn't write yet as written by it (see
+     * {@link #isBuildingDroppedIndex}), before any of their files is deleted or written, and then removes from the
+     * provided indexes, and from the record, those of them dropped by then.
+     *
+     * @return the indexes removed
      */
-    private void ownFiles(SSTableReader sstable, Set<StorageAttachedIndex> indexes, Map<StorageAttachedIndex, PerIndexFilesOwner> owners)
+    private static Set<StorageAttachedIndex> startWriting(Set<StorageAttachedIndex> indexes, Set<StorageAttachedIndex> writing)
     {
         Set<StorageAttachedIndex> dropped = new HashSet<>();
-        // the files of every index are owned at once, and none while waiting, so that two builds of the SSTable taking
-        // the indexes in different orders can't wait for each other
-        synchronized (StorageAttachedIndex.SAME_NAME_FILES_LOCK)
-        {
-            boolean waits = false;
-            try
-            {
-                String name;
-                while ((name = nameOwnedByDroppedIndex(sstable, indexes)) != null)
-                {
-                    waits = true;
-                    if (!PerIndexFilesOwner.awaitOwnersOfDroppedIndex(sstable.descriptor, name, 1, TimeUnit.SECONDS)
-                        && isStopRequested())
-                        throw new CompactionInterruptedException(getProgress(), trigger());
-                }
-            }
-            catch (InterruptedException e)
-            {
-                Thread.currentThread().interrupt();
-                throw new CompactionInterruptedException(getProgress(), trigger());
-            }
-            // a stop requested while it waited, or an interrupt that came with the wakeup, whose flag stays set
-            if (waits && (isStopRequested() || Thread.currentThread().isInterrupted()))
-                throw new CompactionInterruptedException(getProgress(), trigger());
-
-            for (StorageAttachedIndex index : indexes)
-            {
-                String name = index.getIndexContext().getIndexName();
-                PerIndexFilesOwner owner = PerIndexFilesOwner.tryOwn(sstable.descriptor, name, index.isDropped());
-                if (owner == null)
-                    dropped.add(index);
-                else
-                    owners.put(index, owner);
-            }
-        }
-
-        if (!dropped.isEmpty())
-        {
-            indexes.removeAll(dropped);
-            validateIndexes(dropped, sstable.descriptor);
-        }
-    }
-
-    /**
-     * @return the name of one of the provided indexes, not dropped, whose files on the provided SSTable a dropped index
-     * of that name owns, or null
-     */
-    private static String nameOwnedByDroppedIndex(SSTableReader sstable, Set<StorageAttachedIndex> indexes)
-    {
         for (StorageAttachedIndex index : indexes)
         {
-            String name = index.getIndexContext().getIndexName();
-            if (!index.isDropped().getAsBoolean()
-                && PerIndexFilesOwner.hasOwnerOfDroppedIndex(sstable.descriptor, name))
-                return name;
-        }
-        return null;
-    }
-
-    /**
-     * Takes, without waiting, the ownership of the files of the indexes this build also rebuilds (see the numbering of
-     * the rows in {@link #indexSSTable}), as it holds what other builds of the SSTable may wait for. It leaves out an
-     * index that is dropped by then, and one that a build or writer of a dropped index of the same name still owns the
-     * files of: that is a new index, whose files on the SSTable were all discarded when it was created, and whose own
-     * build, which waits for that owner, builds the SSTable on the components this build writes.
-     */
-    private void ownFilesOfOtherIndexes(SSTableReader sstable, Set<StorageAttachedIndex> indexes, Map<StorageAttachedIndex, PerIndexFilesOwner> owners)
-    {
-        synchronized (StorageAttachedIndex.SAME_NAME_FILES_LOCK)
-        {
-            for (StorageAttachedIndex index : Set.copyOf(indexes))
+            if (!writing.add(index))
+                continue;
+            building.add(index);
+            if (index.isDropped().getAsBoolean())
             {
-                if (owners.containsKey(index))
-                    continue;
-                String name = index.getIndexContext().getIndexName();
-                PerIndexFilesOwner owner = PerIndexFilesOwner.hasOwnerOfDroppedIndex(sstable.descriptor, name)
-                                           ? null
-                                           : PerIndexFilesOwner.tryOwn(sstable.descriptor, name, index.isDropped());
-                if (owner == null)
-                {
-                    logger.debug(logMessage("Not rebuilding index {} on SSTable {}: it is dropped, or its own build builds it"),
-                                 name, sstable.descriptor);
-                    indexes.remove(index);
-                }
-                else
-                {
-                    owners.put(index, owner);
-                }
+                dropped.add(index);
+                writing.remove(index);
+                building.remove(index);
             }
         }
+        if (!dropped.isEmpty())
+            indexes.removeAll(dropped);
+        return dropped;
     }
 
     /**
