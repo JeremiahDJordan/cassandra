@@ -266,14 +266,17 @@ public class CommitLogSegmentManagerCDC extends AbstractCommitLogSegmentManager
     }
 
     /**
-     * Delete untracked segment files after replay
+     * Hand a segment file to the {@link CommitLogSegmentHandler} after replay, and delete its cdc_raw link if that has
+     * no index file
      *
      * @param file segment file that is no longer in use.
+     * @param flushFailed whether a flush of replayed data failed during the replay
+     * @return the file the segment was moved to, or null if it wasn't moved
      */
     @Override
-    void handleReplayedSegment(final File file, boolean hasInvalidMutations, boolean hasFailedMutations)
+    File handleReplayedSegment(final File file, boolean hasInvalidMutations, boolean hasFailedMutations, boolean flushFailed)
     {
-        super.handleReplayedSegment(file, hasInvalidMutations, hasFailedMutations);
+        File movedTo = super.handleReplayedSegment(file, hasInvalidMutations, hasFailedMutations, flushFailed);
 
         // delete untracked cdc segment hard link files if their index files do not exist
         File cdcFile = new File(DatabaseDescriptor.getCDCLogLocation(), file.name());
@@ -283,6 +286,7 @@ public class CommitLogSegmentManagerCDC extends AbstractCommitLogSegmentManager
             logger.trace("(Unopened) CDC segment {} is no longer needed and will be deleted now", cdcFile);
             cdcFile.delete();
         }
+        return movedTo;
     }
 
     /**
