@@ -66,6 +66,32 @@ public class ReadDigestConsistencyTest extends TestBaseImpl
         }
     }
 
+    @Test
+    public void testDigestConsistencyWithDataOlderThanQueriedDataOfReadByName() throws Exception
+    {
+        try (Cluster cluster = init(builder().withNodes(2).start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.older_data (k int, c int, v int, x int, s set<int>, PRIMARY KEY (k, c)) " +
+                                              "WITH read_repair = 'NONE' AND compaction = {'class': 'SizeTieredCompactionStrategy', 'enabled': 'false'}"));
+            cluster.coordinator(1).execute(withKeyspace("DELETE FROM %s.older_data USING TIMESTAMP 1 WHERE k = 1 AND c = 1"), ConsistencyLevel.ALL);
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.older_data (k, c, v, x, s) VALUES (1, 1, 1, 1, {1}) USING TIMESTAMP 2"), ConsistencyLevel.ALL);
+            // node 1's sstable with the row has a max timestamp newer than the row's new value, node 2's doesn't
+            cluster.get(1).executeInternal(withKeyspace("INSERT INTO %s.older_data (k, c, v) VALUES (2, 1, 1) USING TIMESTAMP 20"));
+            cluster.forEach(i -> i.flush(KEYSPACE));
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.older_data (k, c, v) VALUES (1, 1, 2) USING TIMESTAMP 10"), ConsistencyLevel.ALL);
+            cluster.forEach(i -> i.flush(KEYSPACE));
+            for (int node = 1; node <= 2; node++)
+                checkTraceForDigestMismatch(cluster.coordinator(node), withKeyspace("SELECT v FROM %s.older_data WHERE k = 1 AND c = 1"));
+
+            // a newer row marker that has expired
+            cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.older_data (k, c, x) VALUES (1, 1, 2) USING TIMESTAMP 15 AND TTL 1"), ConsistencyLevel.ALL);
+            cluster.forEach(i -> i.flush(KEYSPACE));
+            Thread.sleep(2000);
+            for (int node = 1; node <= 2; node++)
+                checkTraceForDigestMismatch(cluster.coordinator(node), withKeyspace("SELECT v FROM %s.older_data WHERE k = 1 AND c = 1"));
+        }
+    }
+
     public static void checkTraceForDigestMismatch(ICoordinator coordinator, String query, Object... boundValues)
     {
         UUID sessionId = TimeUUID.Generator.nextTimeUUID().asUUID();
