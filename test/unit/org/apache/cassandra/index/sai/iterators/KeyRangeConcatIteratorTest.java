@@ -18,6 +18,7 @@
 package org.apache.cassandra.index.sai.iterators;
 
 import java.util.ArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
@@ -82,6 +83,16 @@ public class KeyRangeConcatIteratorTest extends AbstractKeyRangeIteratorTester
         KeyRangeIterator concat = buildConcat(origin);
         assertSame(origin, concat);
         assertEquals(convert(1L, 2L, 4L, 9L), convert(concat));
+    }
+
+    @Test
+    public void testSingleIteratorRunsItsOwnOnClose()
+    {
+        AtomicInteger closed = new AtomicInteger();
+        KeyRangeIterator single = KeyRangeUnionIterator.builder(2, closed::incrementAndGet).add(build(1L)).add(build(2L)).build();
+
+        KeyRangeConcatIterator.builder(1, closed::incrementAndGet).add(single).build().close();
+        assertEquals(2, closed.get());
     }
 
     @Test
