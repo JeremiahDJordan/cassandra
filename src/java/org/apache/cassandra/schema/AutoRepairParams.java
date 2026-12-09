@@ -18,12 +18,16 @@
 package org.apache.cassandra.schema;
 
 import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
 
 import com.google.common.base.MoreObjects;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.primitives.Ints;
 import org.apache.commons.lang3.StringUtils;
 
 import org.apache.cassandra.exceptions.ConfigurationException;
@@ -46,16 +50,16 @@ public final class AutoRepairParams
         @Override
         public String toString()
         {
-            return name().toLowerCase();
+            return name().toLowerCase(Locale.US);
         }
     }
 
     private final ImmutableMap<String, String> options;
 
     public static final Map<String, String> DEFAULT_OPTIONS = ImmutableMap.of(
-    Option.FULL_ENABLED.name().toLowerCase(), Boolean.toString(true),
-    Option.INCREMENTAL_ENABLED.name().toLowerCase(), Boolean.toString(true),
-    Option.PREVIEW_REPAIRED_ENABLED.name().toLowerCase(), Boolean.toString(true),
+    Option.FULL_ENABLED.toString(), Boolean.toString(true),
+    Option.INCREMENTAL_ENABLED.toString(), Boolean.toString(true),
+    Option.PREVIEW_REPAIRED_ENABLED.toString(), Boolean.toString(true),
     Option.PRIORITY.toString(), "0"
     );
 
@@ -67,18 +71,37 @@ public final class AutoRepairParams
     public static final AutoRepairParams DEFAULT =
     new AutoRepairParams(DEFAULT_OPTIONS);
 
+    /**
+     * The options of a CREATE or ALTER statement of a table or materialized view: a key given in more than one case,
+     * none of them lower case, is refused.
+     */
     public static AutoRepairParams create(Map<String, String> options)
+    {
+        return create(options, true);
+    }
+
+    private static AutoRepairParams create(Map<String, String> options, boolean refuseKeyInSeveralCases)
     {
         Map<String, String> optionsMap = new TreeMap<>(DEFAULT_OPTIONS);
         if (options != null)
         {
-            for (Map.Entry<String, String> entry : options.entrySet())
+            // a key in lower case takes precedence over the same key in another case, as a stored schema can have both;
+            // a stored schema can also have a key in several other cases, of which the last in sort order is used
+            Set<Option> givenInOtherCase = EnumSet.noneOf(Option.class);
+            for (Map.Entry<String, String> entry : new TreeMap<>(options).entrySet())
             {
-                if (Arrays.stream(Option.values()).noneMatch(option -> option.toString().equalsIgnoreCase(entry.getKey())))
+                Option option = Arrays.stream(Option.values())
+                                      .filter(o -> o.toString().equalsIgnoreCase(entry.getKey()))
+                                      .findFirst()
+                                      .orElseThrow(() -> new ConfigurationException(format("Unknown property '%s'", entry.getKey())));
+                if (entry.getKey().equals(option.toString()))
+                    optionsMap.put(option.toString(), entry.getValue());
+                else if (!options.containsKey(option.toString()))
                 {
-                    throw new ConfigurationException(format("Unknown property '%s'", entry.getKey()));
+                    if (!givenInOtherCase.add(option) && refuseKeyInSeveralCases)
+                        throw new ConfigurationException(format("Property '%s' is given more than once", option));
+                    optionsMap.put(option.toString(), entry.getValue());
                 }
-                optionsMap.put(entry.getKey(), entry.getValue());
             }
         }
         return new AutoRepairParams(optionsMap);
@@ -86,7 +109,7 @@ public final class AutoRepairParams
 
     public boolean repairEnabled(AutoRepairConfig.RepairType type)
     {
-        String option = type.toString().toLowerCase() + "_enabled";
+        String option = type.toString().toLowerCase(Locale.US) + "_enabled";
         String enabled = options.getOrDefault(option, DEFAULT_OPTIONS.get(option));
         return Boolean.parseBoolean(enabled);
     }
@@ -139,7 +162,7 @@ public final class AutoRepairParams
 
     public static boolean isValidInt(String value)
     {
-        return StringUtils.isNumeric(value);
+        return StringUtils.isNumeric(value) && Ints.tryParse(value) != null;
     }
 
     public Map<String, String> options()
@@ -147,9 +170,13 @@ public final class AutoRepairParams
         return options;
     }
 
+    /**
+     * The options of a stored schema, which a node with another default locale can have written with a key in
+     * several cases.
+     */
     public static AutoRepairParams fromMap(Map<String, String> map)
     {
-        return create(map);
+        return create(map, false);
     }
 
     public Map<String, String> asMap()
