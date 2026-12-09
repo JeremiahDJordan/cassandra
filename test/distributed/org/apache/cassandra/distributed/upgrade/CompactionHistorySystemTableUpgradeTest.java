@@ -37,6 +37,7 @@ import java.util.ArrayList;
 import static org.apache.cassandra.db.compaction.CompactionHistoryTabularData.COMPACTION_TYPE_PROPERTY;
 import static org.apache.cassandra.tools.ToolRunner.invokeNodetoolJvmDtest;
 import static org.apache.cassandra.tools.nodetool.CompactionHistoryTest.assertCompactionHistoryOutPut;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
 
 @RunWith(Parameterized.class)
 public class CompactionHistorySystemTableUpgradeTest extends UpgradeTestBase
@@ -74,7 +75,8 @@ public class CompactionHistorySystemTableUpgradeTest extends UpgradeTestBase
             }
             // force compact
             cluster.stream().forEach(node -> node.forceCompact(KEYSPACE, "tb"));
-        }).runAfterClusterUpgrade((cluster) -> {
+        })
+        .runAfterClusterUpgrade((cluster) -> {
             // disable auto compaction at start up
             cluster.stream().forEach(node -> node.nodetool("disableautocompaction"));
             ToolRunner.ToolResult toolHistory = invokeNodetoolJvmDtest(cluster.get(1), "compactionhistory");
@@ -82,10 +84,16 @@ public class CompactionHistorySystemTableUpgradeTest extends UpgradeTestBase
             // upgraded system.compaction_history data verify
             assertCompactionHistoryOutPut(toolHistory, KEYSPACE, "tb", ImmutableMap.of());
 
+            // compaction properties are recorded from UPGRADING on
+            cluster.get(1).shutdown().get();
+            cluster.get(1).config().set("storage_compatibility_mode", UPGRADING.toString());
+            cluster.get(1).startup();
+
             // force compact
             cluster.stream().forEach(node -> node.nodetool("compact"));
             toolHistory = invokeNodetoolJvmDtest(cluster.get(1), "compactionhistory");
             toolHistory.assertOnCleanExit();
+            assertCompactionHistoryOutPut(toolHistory, KEYSPACE, "tb", ImmutableMap.of());
             assertCompactionHistoryOutPut(toolHistory, KEYSPACE, "tb", ImmutableMap.of(COMPACTION_TYPE_PROPERTY, OperationType.MAJOR_COMPACTION.type));
         })
         .run();
