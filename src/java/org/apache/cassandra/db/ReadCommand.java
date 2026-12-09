@@ -929,6 +929,14 @@ public abstract class ReadCommand extends AbstractReadQuery
     public abstract Verb verb();
 
     /**
+     * The part of a response's data that its digest covers.
+     */
+    UnfilteredPartitionIterator digestedData(UnfilteredPartitionIterator data)
+    {
+        return data;
+    }
+
+    /**
      * Whether a source can drop cells that this read needs to tell whether a row exists. A source drops the cells of
      * the fetched but not queried columns that are older than its row's liveness info when that info can't expire (see
      * DeserializationHelper#dropsOlderNotQueriedCells). When a newer liveness info of another source supersedes it and

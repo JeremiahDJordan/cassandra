@@ -310,6 +310,10 @@ Upgrading
       while another element still holds the value. Earlier releases return a partition once per entry of
       such an index. An element whose key is an empty int, uuid, timestamp or similar value (blobAsInt(0x)) keeps
       sharing the entry written before NONE, with its limitation.
+    - The digest of a read by name leaves out the data of a row that is older than the row's queried data, so replicas
+      that grouped the same rows into different sstables no longer mismatch and run a blocking read repair. During the
+      upgrade, upgraded and older replicas compute different digests for such rows and may see extra read repairs until
+      every replica is upgraded.
 
 4.0.20
 ======
