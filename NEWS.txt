@@ -59,6 +59,26 @@ Upgrading
     - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
       return the same value as the address column. This avoids the risk of client connections overwhelming
       DNS. (CASSANDRA-21539)
+    - When a memtable flush of a table in a keyspace being replayed, of one of its indexes or of the batchlog, fails
+      during commit log replay at startup and startup continues (under disk_failure_policy best_effort or ignore, or
+      under any policy when the failure isn't a disk error), the replayed commit log segments are moved into the
+      unflushed_replay subdirectory of the commit log directory instead of being deleted, and a warning names them. Data
+      in them that was not flushed is lost at the node's next restart unless it is recovered. Once the data directories
+      are healthy, replay them as soon as possible: with the node stopped, copy them into the commit log directory under
+      their original names, without replacing an existing file, keeping the saved copies in unflushed_replay, and start
+      the node. Replaying them after a deletion of the same data may have been purged, gc_grace_seconds after that
+      deletion, can bring deleted rows back; if that may be the case, repair the affected tables instead, which can't
+      recover data that only this node holds. If a replay of them stops on a partially written section at the end of one
+      of them, start the node once with -Dcassandra.commitlog.ignorereplayerrors=true. A segment whose name was already
+      taken in unflushed_replay gets a numeric suffix. That means either that two segments had the same id, or that an
+      interrupted move (a crash or a failed delete between linking and deleting) left the same segment under two names,
+      which then have the same size and contents (or the same inode). Restore different segments of the same name one at
+      a time, restarting in between, and also repair the affected tables, as replay can skip rows of one that a flush
+      recorded as persisted for the other. Remove the saved segments only once their data is verified recovered. Nothing
+      else reads or removes the unflushed_replay directory, and each startup logs a warning while it holds files. With
+      CDC, the unindexed cdc_raw links of moved segments are deleted and the indexed ones kept, as for deleted segments,
+      and replaying the moved segments links them again if a consumer has already removed them.
+      (CASSANDRA-XXXXX)
 
 4.0.20
 ======
