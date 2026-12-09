@@ -27,6 +27,7 @@ import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
@@ -115,13 +116,7 @@ public class EndpointGroupingRangeCommandIterator extends NonGroupingRangeComman
         if (MessagingService.current_version < MessagingService.VERSION_DS_10)
             return false;
 
-        if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
-            return true;
-
-        MessagingService messaging = MessagingService.instance();
-        Integer version = messaging.versions.getRawIfKnown(endpoint);
-        return version != null
-               && version >= MessagingService.VERSION_DS_10
-               && !messaging.hasConnectionWithVersionNotMatching(endpoint, v -> v >= MessagingService.VERSION_DS_10);
+        return endpoint.equals(FBUtilities.getBroadcastAddressAndPort())
+               || DataStaxFeatureSupport.supports(endpoint, version -> version >= MessagingService.VERSION_DS_10, true);
     }
 }

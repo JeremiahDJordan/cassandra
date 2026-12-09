@@ -17,10 +17,12 @@ package org.apache.cassandra.gms;
 
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.IntPredicate;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.TokenMetadata;
@@ -35,8 +37,9 @@ import org.apache.cassandra.utils.FBUtilities;
  * or later, such as a query or a schema change that older nodes would reject or mis-evaluate. Such a request is only
  * accepted when no node is returned.
  * <p>
- * A node supports the features if it speaks {@link MessagingService#VERSION_DS_21} or a later DataStax version, as it
- * announced it and on every connection we have to it, whatever it runs. A node whose messaging version isn't known
+ * A node supports the features if it speaks {@link MessagingService#VERSION_DS_21} or a later DataStax version (or,
+ * for the methods that take them, the given messaging versions), as it announced it and on every connection we have
+ * to it, whatever it runs. A node whose messaging version isn't known
  * counts as not supporting them while it's alive, or always if the caller asks (a schema change also reaches the nodes
  * that are down); a node that {@link Nodes} doesn't know can't be alive in gossip.
  */
@@ -62,6 +65,14 @@ public final class DataStaxFeatureSupport
 
     private static Set<InetAddressAndPort> checkRead(String keyspace, @Nullable String datacenter)
     {
+        return nodesNotSupporting(endpoints(keyspace, datacenter), false);
+    }
+
+    /**
+     * Returns the nodes of the given keyspace, those of the given datacenter only if it isn't null.
+     */
+    public static Set<InetAddressAndPort> endpoints(String keyspace, @Nullable String datacenter)
+    {
         // the endpoints with a host ID include the ring members, whose host ID is set before their tokens
         TokenMetadata tokenMetadata = StorageService.instance.getTokenMetadataForKeyspace(keyspace);
         Set<InetAddressAndPort> scoped = new HashSet<>();
@@ -71,7 +82,21 @@ public final class DataStaxFeatureSupport
             if (datacenter == null || datacenter.equals(snitch.getDatacenter(endpoint)))
                 scoped.add(endpoint);
         }
-        return nodesNotSupporting(scoped, false);
+        return scoped;
+    }
+
+    /**
+     * Refuses a query option that needs this node and the nodes of the given keyspace on the given messaging version
+     * or later, as this node's version and its messaging connections to them show: a node without such a connection
+     * isn't refused.
+     *
+     * @throws InvalidRequestException with the given message if a node is on an earlier version
+     */
+    public static void checkConnectionsSupport(String keyspace, int version, String message)
+    {
+        if (MessagingService.featureVersion() < version
+            || !MessagingService.instance().endpointsWithConnectionsOnVersionBelow(keyspace, version).isEmpty())
+            throw new InvalidRequestException(message);
     }
 
     /** Makes the reads of the given keyspace check their nodes again, as a node refused one of them. */
@@ -91,31 +116,46 @@ public final class DataStaxFeatureSupport
     public static Set<InetAddressAndPort> nodesNotSupporting(Iterable<InetAddressAndPort> endpoints,
                                                              boolean unknownIsUnsupported)
     {
+        return nodesNotSupporting(endpoints, MessagingService::isDataStax21OrLater, unknownIsUnsupported);
+    }
+
+    /**
+     * As {@link #nodesNotSupporting(Iterable, boolean)}, for what the given messaging versions support.
+     */
+    public static Set<InetAddressAndPort> nodesNotSupporting(Iterable<InetAddressAndPort> endpoints,
+                                                             IntPredicate accepted,
+                                                             boolean unknownIsUnsupported)
+    {
         Set<InetAddressAndPort> nodes = new HashSet<>();
 
         InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
-        if (!MessagingService.isDataStax21OrLater(MessagingService.featureVersion()))
+        if (!accepted.test(MessagingService.featureVersion()))
             nodes.add(local);
 
-        MessagingService messaging = MessagingService.instance();
         for (InetAddressAndPort node : endpoints)
         {
             if (node.equals(local) || nodes.contains(node))
                 continue;
 
-            if (!supports(messaging, node, unknownIsUnsupported))
+            if (!supports(node, accepted, unknownIsUnsupported))
                 nodes.add(node);
         }
         return nodes;
     }
 
-    private static boolean supports(MessagingService messaging, InetAddressAndPort node, boolean unknownIsUnsupported)
+    /**
+     * Whether the given peer supports what the given messaging versions support: the version it announced and every
+     * connection to it are accepted. A peer whose version isn't known doesn't while it's alive, or always if
+     * {@code unknownIsUnsupported}.
+     */
+    public static boolean supports(InetAddressAndPort node, IntPredicate accepted, boolean unknownIsUnsupported)
     {
+        MessagingService messaging = MessagingService.instance();
         Integer messagingVersion = messaging.versions.getRawIfKnown(node);
-        if (messagingVersion != null && !MessagingService.isDataStax21OrLater(messagingVersion))
+        if (messagingVersion != null && !accepted.test(messagingVersion))
             return false;
 
-        if (messaging.hasConnectionWithVersionNotMatching(node, MessagingService::isDataStax21OrLater))
+        if (messaging.hasConnectionWithVersionNotMatching(node, accepted))
             return false;
 
         if (messagingVersion != null)

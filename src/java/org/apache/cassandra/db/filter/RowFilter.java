@@ -94,7 +94,6 @@ import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.InvalidPatternException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
-import org.apache.cassandra.gms.IFailureDetector;
 import org.apache.cassandra.gms.PeerCheckCache;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
@@ -104,18 +103,12 @@ import org.apache.cassandra.index.sai.utils.GeoUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.locator.IEndpointSnitch;
-import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.nodes.IPeerInfo;
-import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
-import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
@@ -309,46 +302,13 @@ public class RowFilter
         return false;
     }
 
-    /**
-     * Whether the given node is a known, non-removed peer (see {@link Nodes}) that the failure detector considers
-     * alive.
-     * The failure detector is only asked about known peers, as it reports an error for unknown endpoints.
-     */
-    private static boolean isAlive(InetAddressAndPort endpoint)
-    {
-        IPeerInfo peer = Nodes.peers().get(endpoint);
-        return peer != null && !peer.isRemoved() && IFailureDetector.instance.isAlive(endpoint);
-    }
-
     private static boolean computeMayHavePeersBelowDS10(String keyspace, @Nullable String datacenter)
     {
-        MessagingService messaging = MessagingService.instance();
-        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
-        TokenMetadata tokenMetadata = StorageService.instance.getTokenMetadataForKeyspace(keyspace);
-        IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
-        for (InetAddressAndPort endpoint : tokenMetadata.getAllEndpoints())
-        {
-            if (endpoint.equals(self) || (datacenter != null && !datacenter.equals(snitch.getDatacenter(endpoint))))
-                continue;
-
-            if (messaging.hasConnectionWithVersionNotMatching(endpoint,
-                                                              version -> version >= MessagingService.VERSION_DS_10))
-                return true;
-
-            Integer version = messaging.versions.getRawIfKnown(endpoint);
-            if (version != null)
-            {
-                if (version < MessagingService.VERSION_DS_10)
-                    return true;
-            }
-            else if (isAlive(endpoint))
-            {
-                // A live node of unknown version may be an Apache node: count it as one, which is the safe side for
-                // this check (there's no opt-out); a down one can't be sent a read anyway.
-                return true;
-            }
-        }
-        return false;
+        // a live node of unknown version may be an Apache node: count it as one, which is the safe side for this check
+        // (there's no opt-out); a down one can't be sent a read anyway
+        return !DataStaxFeatureSupport.nodesNotSupporting(DataStaxFeatureSupport.endpoints(keyspace, datacenter),
+                                                          version -> version >= MessagingService.VERSION_DS_10,
+                                                          false).isEmpty();
     }
 
     /**
