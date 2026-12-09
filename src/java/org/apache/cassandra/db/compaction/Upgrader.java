@@ -66,7 +66,7 @@ public class Upgrader
 
         Descriptor descriptor = realm.newSSTableDescriptor(directory);
         return descriptor.getFormat().getWriterFactory().builder(descriptor)
-                         .setKeyCount(metadata.totalRows) // TODO is it correct? I don't know why did we estimate that value instead of just copying it from metadata
+                         .setKeyCount(sstable.estimatedKeys())
                          .setRepairedAt(metadata.repairedAt)
                          .setPendingRepair(metadata.pendingRepair)
                          .setTransientSSTable(metadata.isTransient)
