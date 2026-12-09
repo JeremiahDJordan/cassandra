@@ -26,6 +26,7 @@ import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 import org.apache.cassandra.distributed.shared.WithProperties;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SKIP_OLDER_PEERS_CHECK;
+import static org.apache.cassandra.distributed.shared.ClusterUtils.awaitRingStatus;
 
 public class ClusterMetadataUpgradeIgnoreHostsTest extends UpgradeTestBase
 {
@@ -50,6 +51,8 @@ public class ClusterMetadataUpgradeIgnoreHostsTest extends UpgradeTestBase
             cluster.filters().allVerbs().from(3).drop();
             cluster.get(1).nodetoolResult("cms", "initialize").asserts().failure(); // node3 unreachable
             cluster.get(1).nodetoolResult("cms", "initialize", "--ignore", "127.0.0.1").asserts().failure(); // can't ignore localhost
+            // an ignored node must be down
+            awaitRingStatus(cluster.get(1), cluster.get(3), "Down");
             cluster.get(1).nodetoolResult("cms", "initialize", "--ignore", "127.0.0.3").asserts().success();
             cluster.get(1).nodetoolResult("cms", "reconfigure", "2").asserts().success();
         }).run();
