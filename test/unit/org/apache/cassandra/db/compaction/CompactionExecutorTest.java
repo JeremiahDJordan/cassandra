@@ -22,9 +22,11 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import org.apache.cassandra.concurrent.ExecutorFactory;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
@@ -35,13 +37,24 @@ public class CompactionExecutorTest
     static Throwable testTaskThrowable = null;
     private CompactionManager.CompactionExecutor executor;
 
+    @BeforeClass
+    public static void setupClass()
+    {
+        DatabaseDescriptor.daemonInitialization();
+    }
+
     @Before
     public void setup()
     {
-        executor = new CompactionManager.CompactionExecutor(new ExecutorFactory.Default(null, null, (thread, throwable) -> {
+        executor = newExecutor("test");
+    }
+
+    private static CompactionManager.CompactionExecutor newExecutor(String name)
+    {
+        return new CompactionManager.CompactionExecutor(new ExecutorFactory.Default(null, null, (thread, throwable) -> {
             if (throwable != null)
                 testTaskThrowable = throwable;
-        }), 1, "test", Integer.MAX_VALUE);
+        }), 1, name, Integer.MAX_VALUE);
     }
 
     @After
@@ -49,6 +62,30 @@ public class CompactionExecutorTest
     {
         executor.shutdown();
         Assert.assertTrue(executor.awaitTermination(1, TimeUnit.MINUTES));
+    }
+
+    @Test
+    public void testThreadPriority() throws Exception
+    {
+        assertEquals(Thread.MIN_PRIORITY, threadPriority(executor));
+
+        DatabaseDescriptor.setCompactionLowThreadPriorityEnabled(false);
+        CompactionManager.CompactionExecutor normalPriorityExecutor = newExecutor("testNormalPriority");
+        try
+        {
+            assertEquals(Thread.NORM_PRIORITY, threadPriority(normalPriorityExecutor));
+        }
+        finally
+        {
+            DatabaseDescriptor.setCompactionLowThreadPriorityEnabled(true);
+            normalPriorityExecutor.shutdown();
+            Assert.assertTrue(normalPriorityExecutor.awaitTermination(1, TimeUnit.MINUTES));
+        }
+    }
+
+    private static int threadPriority(CompactionManager.CompactionExecutor executor) throws Exception
+    {
+        return executor.submitIfRunning(() -> Thread.currentThread().getPriority(), "compactionExecutorTest").get();
     }
 
     @Test
