@@ -1070,6 +1070,14 @@ public abstract class ReadCommand extends AbstractReadQuery
         return filter;
     }
 
+    /**
+     * The part of a response's data that its digest covers.
+     */
+    UnfilteredPartitionIterator digestedData(UnfilteredPartitionIterator data)
+    {
+        return data;
+    }
+
     protected abstract void appendCQLWhereClause(CqlBuilder builder);
     // Skip purgeable tombstones. We do this because it's safe to do (post-merge of the memtable and sstable at least), it
     // can save us some bandwith, and avoid making us throw a TombstoneOverwhelmingException for purgeable tombstones (which
