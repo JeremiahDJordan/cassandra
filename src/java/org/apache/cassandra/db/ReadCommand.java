@@ -658,6 +658,14 @@ public abstract class ReadCommand extends AbstractReadQuery
 
     public abstract Verb verb();
 
+    /**
+     * The part of a response's data that its digest covers.
+     */
+    UnfilteredPartitionIterator digestedData(UnfilteredPartitionIterator data)
+    {
+        return data;
+    }
+
     protected abstract void appendCQLWhereClause(StringBuilder sb);
 
     // Skip purgeable tombstones. We do this because it's safe to do (post-merge of the memtable and sstable at least), it

@@ -123,7 +123,7 @@ public abstract class ReadResponse
     protected static ByteBuffer makeDigest(UnfilteredPartitionIterator iterator, ReadCommand command)
     {
         Digest digest = Digest.forReadResponse();
-        UnfilteredPartitionIterators.digest(iterator, digest, command.digestVersion());
+        UnfilteredPartitionIterators.digest(command.digestedData(iterator), digest, command.digestVersion());
         return ByteBuffer.wrap(digest.digest());
     }
 
