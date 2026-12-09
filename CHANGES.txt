@@ -132,6 +132,7 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Fix SAI vector search returning fewer rows than the limit, or none, with restrictions that no index serves (CASSANDRA-XXXXX)
  * Size the rebuilt bloom filter of a BTI sstable from its partition count (CASSANDRA-XXXXX)
  * Import SSTables from directories whose names have non-word characters (CASSANDRA-XXXXX)
  * Fix reading the tombstones of sstables whose local deletion times are all after 2038 (CASSANDRA-XXXXX)

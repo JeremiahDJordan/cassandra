@@ -147,9 +147,12 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             {
                 queryController.maybeTriggerGuardrails(queryView);
                 ScoreOrderedResultRetriever result = new ScoreOrderedResultRetriever(executionController, queryView);
+                // The expressions SAI doesn't apply, such as negations, are applied before the top k rows are taken,
+                // so that the rows they reject don't count towards k.
+                UnfilteredPartitionIterator filtered = command.indexQueryPlan().postIndexQueryFilter().filter(result, command.nowInSec());
                 // takeTopKThenSortByPrimaryKey eagerly consumes up to k rows from the result because search must
                 // produce an iterator in PrimaryKey order.
-                return (UnfilteredPartitionIterator) new VectorTopKProcessor(command).takeTopKThenSortByPrimaryKey(result);
+                return (UnfilteredPartitionIterator) new VectorTopKProcessor(command).takeTopKThenSortByPrimaryKey(filtered);
             }
         }
     }

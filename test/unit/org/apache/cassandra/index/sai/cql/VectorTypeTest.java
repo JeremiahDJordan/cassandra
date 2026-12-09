@@ -641,6 +641,100 @@ public class VectorTypeTest extends VectorTester
     }
 
     @Test
+    public void testFilteringOnOperatorNotSupportedByIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, str text, v vector<float, 2>, v2 vector<float, 2>, PRIMARY KEY(pk))");
+        String strIndex = createIndex("CREATE CUSTOM INDEX ON %s(str) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(v2) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+
+        for (int i = 0; i < 10; i++)
+            execute("INSERT INTO %s (pk, str, v, v2) VALUES (?, ?, ?, ?)",
+                    i, i % 2 == 0 ? "a" : "b", vector((float) i, (float) i), vector((float) i, (float) i));
+
+        // The indexes on str and v2 don't support range or IN restrictions, and a hint can exclude the index on str, so
+        // these restrictions are applied by filtering.
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk FROM %s WHERE str > 'a' ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"),
+                       row(5), row(7), row(3));
+            assertRows(execute("SELECT pk FROM %s WHERE v2 > [4, 4] ORDER BY v ANN OF [0, 0] LIMIT 3 ALLOW FILTERING"),
+                       row(5), row(6), row(7));
+            assertRows(execute("SELECT pk FROM %s WHERE str IN ('b', 'c') ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"),
+                       row(5), row(7), row(3));
+            assertRows(execute("SELECT pk FROM %s WHERE str = 'b' ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING WITH excluded_indexes = {" + strIndex + '}'),
+                       row(5), row(7), row(3));
+        });
+    }
+
+    @Test
+    public void testInRestrictionOnIndexedColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, x int, v vector<float, 2>, PRIMARY KEY(pk))");
+        createIndex("CREATE CUSTOM INDEX ON %s(x) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+
+        List<Object[]> inPositiveTokens = new ArrayList<>();
+        for (int i = 0; i < 100; i++)
+        {
+            execute("INSERT INTO %s (pk, x, v) VALUES (?, ?, ?)", i, i % 10, vector((float) i, (float) i));
+            if ((i % 10 == 1 || i % 10 == 2) && (long) partitioner.getToken(Int32Type.instance.decompose(i)).getTokenValue() >= 0)
+                inPositiveTokens.add(row(i));
+        }
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk FROM %s WHERE x IN (1, 2) ORDER BY v ANN OF [50, 50] LIMIT 5 ALLOW FILTERING"),
+                       row(51), row(52), row(42), row(41), row(61));
+            assertRowCount(execute("SELECT pk FROM %s WHERE x IN (1, 2) ORDER BY v ANN OF [50, 50] LIMIT 50 ALLOW FILTERING"), 20);
+            // in a restricted token range, forceBruteForceQueries chooses between brute force and graph search
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE token(pk) >= 0 AND x IN (1, 2) ORDER BY v ANN OF [50, 50] LIMIT 50 ALLOW FILTERING"),
+                                    inPositiveTokens.toArray(new Object[0][]));
+        });
+    }
+
+    @Test
+    public void testInRestrictionOnStaticColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v vector<float, 2>, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        for (int pk = 0; pk < 5; pk++)
+        {
+            execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, pk);
+            for (int ck = 0; ck < 3; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, ck, vector((float) (pk * 3 + ck), (float) (pk * 3 + ck)));
+        }
+
+        beforeAndAfterFlush(() -> assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE s IN (1, 3) ORDER BY v ANN OF [4, 4] LIMIT 10 ALLOW FILTERING"),
+                                                          row(1, 0), row(1, 1), row(1, 2), row(3, 0), row(3, 1), row(3, 2)));
+    }
+
+    @Test
+    public void testNegatedPredicates() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, x int, s set<int>, m map<int, int>, e map<int, text>, v vector<float, 2>, PRIMARY KEY(pk))");
+        createIndex("CREATE CUSTOM INDEX ON %s(x) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(KEYS(m)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(ENTRIES(e)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+
+        for (int i = 0; i < 20; i++)
+            execute("INSERT INTO %s (pk, x, s, m, e, v) VALUES (?, ?, ?, ?, ?, ?)",
+                    i, i, set(i), map(i, i), map(1, i % 2 == 0 ? "a" : "b", 2, "c"), vector((float) i, (float) i));
+
+        // the rows nearest to [5.1, 5.1] are 5, 6, 4, 7, 3, 8
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk FROM %s WHERE x != 5 ORDER BY v ANN OF [5.1, 5.1] LIMIT 1 ALLOW FILTERING"), row(6));
+            assertRows(execute("SELECT pk FROM %s WHERE x != 5 ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"), row(6), row(4), row(7));
+            assertRows(execute("SELECT pk FROM %s WHERE x NOT IN (5, 6) ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"), row(4), row(7), row(3));
+            assertRows(execute("SELECT pk FROM %s WHERE s NOT CONTAINS 5 ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"), row(6), row(4), row(7));
+            assertRows(execute("SELECT pk FROM %s WHERE m NOT CONTAINS KEY 5 ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"), row(6), row(4), row(7));
+            assertRows(execute("SELECT pk FROM %s WHERE e[1] != 'b' ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"), row(6), row(4), row(8));
+            assertRows(execute("SELECT pk FROM %s WHERE x > 3 AND x != 5 ORDER BY v ANN OF [5.1, 5.1] LIMIT 3 ALLOW FILTERING"), row(6), row(4), row(7));
+        });
+    }
+
+    @Test
     public void testMultipleVectorsInMemoryWithPredicate()
     {
         createTable(KEYSPACE, "CREATE TABLE %s (pk int, val text, vec vector<float, 2>, PRIMARY KEY(pk))");
