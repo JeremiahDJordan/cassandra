@@ -551,6 +551,9 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
     @Override
     public String loggableTokens()
     {
+        if (dataRange.isSinglePartition())
+            return "token=" + dataRange.startKey().getToken();
+
         return "token range: " + (dataRange.keyRange.inclusiveLeft() ? '[' : '(') +
                dataRange.keyRange.left.getToken().toString() + ", " +
                dataRange.keyRange.right.getToken().toString() +
