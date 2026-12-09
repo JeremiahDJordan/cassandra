@@ -766,10 +766,10 @@ public abstract class CommitLogTest
         try (OutputStream lout = new FileOutputStreamPlus(logFile))
         {
             lout.write(buf.array(), 0, buf.position());
-
-            //statics make it annoying to test things correctly
-            CommitLog.instance.recoverPath(logFile.path(), tolerateTruncation); //CASSANDRA-1119 / CASSANDRA-1179 throw on failure
         }
+
+        //statics make it annoying to test things correctly
+        CommitLog.instance.recoverPath(logFile.path(), tolerateTruncation); //CASSANDRA-1119 / CASSANDRA-1179 throw on failure
         return null;
     }
 
@@ -799,6 +799,35 @@ public abstract class CommitLogTest
             testRecovery(desc, new byte[0], 0, false);
             return null;
         }, CommitLogReplayException.class);
+    }
+
+    @Test
+    public void testRecoveryWithBadCompressorInLastSegment() throws Exception
+    {
+        CommitLogDescriptor desc = new CommitLogDescriptor(4, new ParameterizedClass("UnknownCompressor", null), EncryptionContextGenerator.createDisabledContext());
+        runExpecting(() -> {
+            testRecovery(desc, new byte[0], 0, true);
+            return null;
+        }, CommitLogReplayException.class);
+    }
+
+    @Test
+    public void testRecoveryWithoutKeyProviderInLastSegment() throws Exception
+    {
+        CommitLogDescriptor desc = new CommitLogDescriptor(4, null, newEncryptionContext());
+        EncryptionContext context = DatabaseDescriptor.getEncryptionContext();
+        DatabaseDescriptor.setEncryptionContext(EncryptionContextGenerator.createDisabledContext());
+        try
+        {
+            runExpecting(() -> {
+                testRecovery(desc, new byte[0], 0, true);
+                return null;
+            }, CommitLogReplayException.class);
+        }
+        finally
+        {
+            DatabaseDescriptor.setEncryptionContext(context);
+        }
     }
 
     protected void runExpecting(Callable<Void> r, Class<?> expected)
