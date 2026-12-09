@@ -17,7 +17,9 @@
  */
 package org.apache.cassandra.db.commitlog;
 
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -39,6 +41,7 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.security.EncryptionContextGenerator;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.KillerForTests;
 
@@ -159,6 +162,28 @@ public class CommitLogReaderTest extends CQLTester
             readCount, testHandler.seenMutationCount());
 
         confirmReadOrder(testHandler, samples / 2);
+    }
+
+    @Test
+    public void testSegmentWithOnlyItsHeaderIsSkipped() throws IOException
+    {
+        ByteBuffer header = ByteBuffer.allocate(DatabaseDescriptor.getCommitLogSegmentSize());
+        CommitLogDescriptor descriptor = new CommitLogDescriptor(CommitLog.instance.getSegmentManager().getNextId(), null, EncryptionContextGenerator.createDisabledContext());
+        CommitLogDescriptor.writeHeader(header, descriptor);
+        File file = new File(DatabaseDescriptor.getCommitLogLocation(), descriptor.fileName());
+        try (FileOutputStream fos = new FileOutputStream(file.toJavaIOFile()))
+        {
+            fos.write(header.array(), 0, header.position());
+        }
+
+        try
+        {
+            Assert.assertTrue(CommitLogReader.filterCommitLogFiles(new File[]{ file }).isEmpty());
+        }
+        finally
+        {
+            file.delete();
+        }
     }
 
     /**
