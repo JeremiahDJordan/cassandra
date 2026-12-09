@@ -968,11 +968,12 @@ public abstract class Task extends IntrusiveHeapNode implements Cancellable, Deb
         info |= queue.ordinal() << EXECUTOR_QUEUE_SHIFT;
     }
 
-    // supersedes priority, in whichever order they're called
+    // supersedes priority, in whichever order they're called; a pre-set-up consequence is given its fifo order before it
+    // joins its cache queues, so this leaves the validation bit to setCacheQueuedExclusive
     final void setCacheQueuedFifoExclusive()
     {
         Invariants.require(isAtomic() || isIncremental());
-        info |= SEQUENCED_ATOMIC_AND_QUEUED | VALIDATE_CACHE_QUEUED_BIT;
+        info |= SEQUENCED_ATOMIC_AND_QUEUED;
     }
 
     final void setCacheQueuedExclusive()
