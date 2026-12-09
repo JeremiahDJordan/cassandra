@@ -65,7 +65,7 @@ public interface LogStorage extends LogReader
         @Override
         public EntryHolder getEntries(Epoch since)
         {
-            return null;
+            return new EntryHolder(since);
         }
 
         @Override
