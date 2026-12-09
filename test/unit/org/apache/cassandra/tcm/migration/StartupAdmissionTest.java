@@ -237,6 +237,12 @@ public class StartupAdmissionTest
 
         EndpointState noMessagingVersion = without(ring60(hostId), ApplicationState.NET_VERSION);
         assertEquals(Outcome.UPGRADE, admission(NONE).decide(booted(HCD_2), evidence().state(seed1, ring60()).state(peer, noMessagingVersion).stored(stale).build()).outcome);
+
+        // a node that hasn't joined the ring shows its version without a status
+        EndpointState notJoined = without(ring60(hostId), ApplicationState.STATUS_WITH_PORT, ApplicationState.TOKENS);
+        assertEquals(Outcome.UPGRADE, admission(NONE).decide(booted(HCD_2), evidence().state(seed1, ring60()).state(peer, notJoined).stored(stale).build()).outcome);
+        EndpointState notJoined50 = without(withHostId(ring50(), hostId), ApplicationState.STATUS_WITH_PORT, ApplicationState.TOKENS);
+        assertRefused(Refusal.OLDER_PEERS, admission(NONE).decide(booted(HCD_2), evidence().state(seed1, ring60()).state(peer, notJoined50).stored(stale).build()));
     }
 
     @Test

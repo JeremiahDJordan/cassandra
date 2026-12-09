@@ -444,8 +444,9 @@ public class StartupAdmission
     /**
      * The nodes of an earlier release: members whose gossip state announces a messaging version without cluster
      * metadata, or without one a release before 6.0, and stored peers of a release before 6.0, unless a gossip state
-     * with the same host id shows that the node left or was removed, or is a member and shows its version. The stored
-     * peers among them are also added to {@code stored}.
+     * with the same host id (the same address for a stored row without one) shows that the node left or was removed,
+     * or is a member and shows its version, or shows a version of 6.0 or later whether or not it is a member, its
+     * messaging version deciding over its release. The stored peers among them are also added to {@code stored}.
      */
     private List<String> olderPeers(LocalState local, Evidence evidence, List<String> stored)
     {
@@ -458,7 +459,8 @@ public class StartupAdmission
             UUID hostId = hostId(state);
             if (isSelf(entry.getKey(), hostId, local))
                 continue;
-            if (hasLeft(state) || (isMember(state) && (messagingVersion(state) != null || releaseVersion(state) != null)))
+            boolean showsVersion = messagingVersion(state) != null || releaseVersion(state) != null;
+            if (hasLeft(state) || (showsVersion && (isMember(state) || !isOlder(state))))
             {
                 seenEndpoints.add(entry.getKey());
                 if (hostId != null)
