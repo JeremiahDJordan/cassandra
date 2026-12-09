@@ -139,6 +139,16 @@ public abstract class ReadCommand extends AbstractReadQuery
     public static final IVersionedSerializer<ReadCommand> serializer = new Serializer();
 
     /**
+     * The key of the custom message parameter that coordinators add to reads whose row filter isn't strict, to tell the
+     * replicas that they filter the reconciled rows, so that the replicas can relax their filtering (see
+     * {@link ReadCommandVerbHandler#coordinatorAsksForNonStrictFiltering}). Nodes that don't know it ignore it.
+     */
+    public static final String NON_STRICT_FILTERING_PARAM = "ds.sai.nonstrict";
+    private static final byte[] NON_STRICT_FILTERING_PARAM_VALUE = { 1 };
+    private static final Map<String, byte[]> NON_STRICT_FILTERING_PARAMS =
+        Collections.singletonMap(NON_STRICT_FILTERING_PARAM, NON_STRICT_FILTERING_PARAM_VALUE);
+
+    /**
      * The key of the custom message parameter that coordinators add to the reads that return static candidates (see
      * {@link #returnsStaticCandidates()}), to tell the replicas that the coordinator filters the reconciled rows and
      * counts those partitions as the replicas do, so that the replicas can return them (see
@@ -161,6 +171,14 @@ public abstract class ReadCommand extends AbstractReadQuery
     private int digestVersion;
 
     private boolean trackWarnings;
+
+    /**
+     * Whether this replica must apply the row filter strictly even when {@link RowFilter#isStrict()} is false, because
+     * the coordinator might not filter the reconciled rows, or doesn't let the replicas relax the filter. This isn't
+     * serialized: commands received from other nodes have it until {@link ReadCommandVerbHandler} finds that their
+     * coordinator asks for non-strict filtering.
+     */
+    private boolean strictFilteringRequired;
 
     /**
      * Whether this replica must not return static candidates (see {@link #returnsStaticCandidates()}), because the
@@ -341,6 +359,33 @@ public abstract class ReadCommand extends AbstractReadQuery
     }
 
     /**
+     * Requires this replica to apply the row filter strictly, because the coordinator that sent the command might not
+     * filter the rows after reconciling them (CASSANDRA-19018).
+     */
+    public void requireStrictFiltering()
+    {
+        strictFilteringRequired = true;
+    }
+
+    /**
+     * Lets this replica relax the row filter if it isn't strict, because the coordinator that sent the command asks
+     * for it, and filters the rows after reconciling them (CASSANDRA-19018).
+     */
+    public void allowNonStrictFiltering()
+    {
+        strictFilteringRequired = false;
+    }
+
+    /**
+     * @return {@code true} if this replica must apply the row filter strictly, even if {@link RowFilter#isStrict()}
+     * says it doesn't need to
+     */
+    public boolean isStrictFilteringRequired()
+    {
+        return strictFilteringRequired;
+    }
+
+    /**
      * Stops this replica from returning static candidates, because the coordinator that sent the command doesn't ask
      * for them.
      */
@@ -390,6 +435,21 @@ public abstract class ReadCommand extends AbstractReadQuery
     public Index.QueryPlan indexQueryPlan()
     {
         return indexQueryPlan;
+    }
+
+    /**
+     * Returns whether the replicas may return rows that don't match the row filter of this command, because the filter
+     * isn't strict (see {@link RowFilter#isStrict()}) and the index query plan relaxes it (CASSANDRA-19018). The
+     * coordinator must then filter the rows after reconciling the responses of all the replicas it reads, so it can't
+     * return the rows of a single replica when the digests of the responses match.
+     *
+     * @return {@code true} if the replicas may return rows that don't match the row filter, {@code false} otherwise
+     */
+    public boolean returnsCandidateRows()
+    {
+        return indexQueryPlan != null
+               && !rowFilter().isStrict()
+               && indexQueryPlan.returnsCandidatesForNonStrictFilters();
     }
 
     /**
@@ -1247,21 +1307,42 @@ public abstract class ReadCommand extends AbstractReadQuery
                                                             this,
                                                             requestTime,
                                                             flags);
-        return returnsStaticCandidates() ? withStaticCandidatesParam(message) : message;
+        if (!rowFilter().isStrict())
+            message = withNonStrictFilteringParam(message);
+        if (returnsStaticCandidates())
+            message = withStaticCandidatesParam(message);
+        return message;
+    }
+
+    /**
+     * Adds {@link #NON_STRICT_FILTERING_PARAM} to the custom parameters of the given message, to tell the replicas
+     * that this coordinator filters the reconciled rows of its non-strict reads (see
+     * {@link ReadCommandVerbHandler#coordinatorAsksForNonStrictFiltering}).
+     */
+    @VisibleForTesting
+    static Message<ReadCommand> withNonStrictFilteringParam(Message<ReadCommand> message)
+    {
+        return withCustomParam(message, NON_STRICT_FILTERING_PARAMS);
     }
 
     /**
      * Adds {@link #STATIC_CANDIDATES_PARAM} to the custom parameters of the given message, to ask the replicas for the
      * static candidates of the read (see {@link ReadCommandVerbHandler#coordinatorAsksForStaticCandidates}).
      */
-    private static Message<ReadCommand> withStaticCandidatesParam(Message<ReadCommand> message)
+    @VisibleForTesting
+    static Message<ReadCommand> withStaticCandidatesParam(Message<ReadCommand> message)
+    {
+        return withCustomParam(message, STATIC_CANDIDATES_PARAMS);
+    }
+
+    private static Message<ReadCommand> withCustomParam(Message<ReadCommand> message, Map<String, byte[]> params)
     {
         Map<String, byte[]> existing = message.header.customParams();
         if (existing == null || existing.isEmpty())
-            return message.withParam(ParamType.CUSTOM_MAP, STATIC_CANDIDATES_PARAMS);
+            return message.withParam(ParamType.CUSTOM_MAP, params);
 
         Map<String, byte[]> customParams = new HashMap<>(existing);
-        customParams.putAll(STATIC_CANDIDATES_PARAMS);
+        customParams.putAll(params);
         return message.withParam(ParamType.CUSTOM_MAP, customParams);
     }
 
@@ -1802,6 +1883,8 @@ public abstract class ReadCommand extends AbstractReadQuery
 
             ReadCommand command = kind.selectionDeserializer.deserialize(in, version, isDigest, digestVersion, acceptsTransient,
                                                                          metadata, nowInSec, columnFilter, rowFilter, limits, indexQueryPlan);
+            // the filter can't say whether its coordinator lets replicas relax it, see ReadCommandVerbHandler
+            command.requireStrictFiltering();
             command.withholdStaticCandidates();
             command.missingIndex = missingIndex;
             return command;
