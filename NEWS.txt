@@ -341,6 +341,9 @@ Upgrading
       so the tasks of a parallel compaction take one each. Before, it was named <millis>-compact-<table>.
     - After a background compaction task fails, other than by interruption, the compaction checks of its table wait
       10 seconds, instead of starting the same compaction again at once.
+    - With disk_access_mode: standard and an uncompressed commit log, a segment is fsynced only when a sync flushes,
+      as compressed and encrypted ones are, not each time a sync marker is written (about every 100 ms in periodic
+      mode), as earlier DataStax 4.0 builds did.
 
 4.0.20
 ======
