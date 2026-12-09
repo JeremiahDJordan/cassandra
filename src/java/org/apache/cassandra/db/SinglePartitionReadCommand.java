@@ -871,6 +871,64 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         return Transformation.apply(iterator, new UpdateSstablesIterated());
     }
 
+    /**
+     * A read by name stops at the first sstable older than the live primary key liveness info and the queried cells of
+     * each requested row (see {@link #queryMemtableAndSSTablesInTimestampOrder}), so whether its response has the data
+     * of a row older than all of those depends on the max timestamps of the replica's sstables. Its digest leaves that
+     * data out: replicas whose responses differ only by it return the same result.
+     */
+    @Override
+    UnfilteredPartitionIterator digestedData(UnfilteredPartitionIterator data)
+    {
+        // Once the digests of the full replicas match, the coordinator reconciles the transient replicas' data with
+        // that of only one of them
+        if (!(clusteringIndexFilter() instanceof ClusteringIndexNamesFilter)
+            || queriesMulticellType()
+            || Keyspace.open(metadata().keyspace).getReplicationStrategy().hasTransientReplicas())
+            return data;
+
+        return Transformation.apply(data, new Transformation<UnfilteredRowIterator>()
+        {
+            @Override
+            protected UnfilteredRowIterator applyToPartition(UnfilteredRowIterator partition)
+            {
+                return Transformation.apply(partition, this);
+            }
+
+            @Override
+            protected Row applyToRow(Row row)
+            {
+                return withoutDataOlderThanQueriedData(row);
+            }
+        });
+    }
+
+    private Row withoutDataOlderThanQueriedData(Row row)
+    {
+        LivenessInfo liveness = row.primaryKeyLivenessInfo();
+        if (liveness.isEmpty() || !liveness.isLive(nowInSec()))
+            return row;
+
+        long oldest = liveness.timestamp();
+        for (ColumnMetadata column : columnFilter().queriedColumns().regulars)
+        {
+            Cell<?> cell = row.getCell(column);
+            if (cell == null)
+                return row;
+            oldest = Math.min(oldest, cell.timestamp());
+        }
+        long purgedBefore = oldest;
+        Row.Deletion deletion = row.deletion().time().markedForDeleteAt() < purgedBefore ? Row.Deletion.LIVE : row.deletion();
+        return row.transformAndFilter(liveness, deletion, data -> {
+            if (data.column().isSimple())
+                return ((Cell<?>) data).timestamp() < purgedBefore ? null : data;
+
+            ComplexColumnData complex = (ComplexColumnData) data;
+            DeletionTime complexDeletion = complex.complexDeletion().markedForDeleteAt() < purgedBefore ? DeletionTime.LIVE : complex.complexDeletion();
+            return complex.transformAndFilter(complexDeletion, cell -> cell.timestamp() < purgedBefore ? null : cell);
+        });
+    }
+
     private boolean queriesMulticellType()
     {
         for (ColumnMetadata column : columnFilter().queriedColumns())
@@ -1125,7 +1183,8 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                 return true;
 
             // Note that compact tables will always have an empty primary key liveness info.
-            if (!metadata().isCompactTable() && (row.primaryKeyLivenessInfo().isEmpty() || row.primaryKeyLivenessInfo().timestamp() <= sstableTimestamp))
+            // The digest keeps the data older than a liveness info that isn't live (see withoutDataOlderThanQueriedData).
+            if (!metadata().isCompactTable() && (!row.primaryKeyLivenessInfo().isLive(nowInSec()) || row.primaryKeyLivenessInfo().timestamp() <= sstableTimestamp))
                 return false;
         }
 
