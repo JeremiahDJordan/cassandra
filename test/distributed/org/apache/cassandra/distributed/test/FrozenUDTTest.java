@@ -19,20 +19,38 @@
 package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutionException;
+import java.util.stream.Collectors;
 
 import org.junit.Test;
 
+import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.marshal.UserType;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.Epoch;
 
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 
 public class FrozenUDTTest extends TestBaseImpl
 {
+    private static List<Mutation> decoded;
+
     @Test
     public void testAddAndUDTField() throws IOException
     {
@@ -139,6 +157,95 @@ public class FrozenUDTTest extends TestBaseImpl
             cluster.coordinator(1).execute("insert into " + KEYSPACE + ".x (id, ck, i) VALUES (?, " + json(1, 2) + ", ? )", ConsistencyLevel.ALL,
                                            2, 2);
             cluster.get(2).flush(KEYSPACE);
+        }
+    }
+
+    /**
+     * Writes from the later version of the type that a replica decodes while it is behind, and applies once it has
+     * caught up, are merged, read, flushed and scrubbed with the version it caught up to.
+     */
+    @Test
+    public void testWritesDecodedBeforeCatchUp() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(2).start()))
+        {
+            cluster.schemaChange("create type " + KEYSPACE + ".a (foo text)");
+            cluster.schemaChange("create table " + KEYSPACE + ".x (id int, ck frozen<a>, u frozen<a>, i int, primary key (id, ck))");
+            cluster.schemaChange("create table " + KEYSPACE + ".z (id int, ck frozen<a>, i int, primary key (id, ck))");
+            ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1));
+            ClusterUtils.dropAllEntriesBeginningAt(cluster.get(2), ClusterUtils.getCurrentEpoch(cluster.get(1)).nextEpoch());
+            cluster.get(1).schemaChangeInternal("alter type " + KEYSPACE + ".a add bar text");
+            ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1), 2);
+            Epoch epoch = ClusterUtils.getCurrentEpoch(cluster.get(1));
+
+            List<byte[]> writes = cluster.get(1).callOnInstance(() -> {
+                TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE, "x");
+                UserType type = (UserType) table.getColumn(bytes("u")).type;
+                List<byte[]> serialized = new ArrayList<>();
+                for (int i = 1; i <= 2; i++)
+                {
+                    ByteBuffer value = type.pack(bytes("1"), bytes(String.valueOf(i)));
+                    PartitionUpdate.SimpleBuilder update = PartitionUpdate.simpleBuilder(table, 1);
+                    update.row(value).add("u", value).add("i", i);
+                    serialized.add(serialize(new Mutation(update.build())));
+                }
+                TableMetadata deletes = Schema.instance.getTableMetadata(KEYSPACE, "z");
+                PartitionUpdate.SimpleBuilder row = PartitionUpdate.simpleBuilder(deletes, 1);
+                row.row(type.pack(bytes("1"), bytes("1"))).add("i", 1);
+                serialized.add(serialize(new Mutation(row.build())));
+                PartitionUpdate.SimpleBuilder delete = PartitionUpdate.simpleBuilder(deletes, 1);
+                delete.addRangeTombstone().start(type.pack(bytes("1"), bytes("1"))).end(type.pack(bytes("1"), bytes("2")));
+                serialized.add(serialize(new Mutation(delete.build())));
+                return serialized;
+            });
+            cluster.get(2).runOnInstance(() -> decoded = writes.stream().map(FrozenUDTTest::deserialize).collect(Collectors.toList()));
+            ClusterUtils.clearEntryFilters(cluster.get(2));
+            ClusterUtils.waitForCMSToQuiesce(cluster, epoch, true);
+            cluster.get(2).runOnInstance(() -> {
+                decoded.get(1).apply();
+                decoded.get(0).apply();
+                decoded.get(0).apply();
+                decoded.get(2).apply();
+                decoded.get(3).apply();
+            });
+
+            assertReadsAfterCatchUp(cluster);
+            cluster.get(2).flush(KEYSPACE);
+            cluster.get(2).nodetoolResult("scrub", KEYSPACE, "x").asserts().success();
+            assertReadsAfterCatchUp(cluster);
+        }
+    }
+
+    private void assertReadsAfterCatchUp(Cluster cluster)
+    {
+        assertRows(cluster.get(2).executeInternal("select i from " + KEYSPACE + ".x where id = 1"), row(1), row(2));
+        assertRows(cluster.get(2).executeInternal("select i from " + KEYSPACE + ".x where id = 1 and ck = " + json(1, 1)), row(1));
+        assertRows(cluster.get(2).executeInternal("select i from " + KEYSPACE + ".x where id = 1 and ck = " + json(1, 2)), row(2));
+        assertRows(cluster.get(2).executeInternal("select i from " + KEYSPACE + ".z where id = 1"));
+    }
+
+    private static byte[] serialize(Mutation mutation)
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            Mutation.serializer.serialize(mutation, out, MessagingService.current_version);
+            return out.toByteArray();
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static Mutation deserialize(byte[] bytes)
+    {
+        try (DataInputBuffer in = new DataInputBuffer(bytes))
+        {
+            return Mutation.serializer.deserialize(in, MessagingService.current_version);
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
         }
     }
 
