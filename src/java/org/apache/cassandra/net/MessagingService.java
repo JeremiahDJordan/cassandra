@@ -288,6 +288,8 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public static final int current_version = currentVersion();
     // DSE 6.8 version for backward compatibility
     public static final int VERSION_DSE_68 = 168;
+    // DS Converged Cassandra 6.0, which this release doesn't speak but exchanges schema with
+    public static final int VERSION_DS_30 = 120;
     static AcceptVersions accept_messaging;
     static AcceptVersions accept_streaming;
     static
