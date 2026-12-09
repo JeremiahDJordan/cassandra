@@ -1026,7 +1026,7 @@ public class Config
 
     /**
      * If true, a quorum will be required for the global and local quorum checks. If false, we will
-     * accept a quorum OR n - 1 live nodes. This is to allow for topologies like 2:2:2, where paxos queries
+     * accept a quorum OR n - 1 live nodes, with at least one live replica of the range. This is to allow for topologies like 2:2:2, where paxos queries
      * always use SERIAL, and a single node down in a dc should not preclude a paxos repair
      */
     public boolean paxos_topology_repair_strict_each_quorum = false;
