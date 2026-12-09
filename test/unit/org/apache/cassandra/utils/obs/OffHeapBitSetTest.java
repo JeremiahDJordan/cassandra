@@ -162,4 +162,12 @@ public class OffHeapBitSetTest
             fail(String.format("expect exception for index %d", i));
         }
     }
+
+    @Test
+    public void testToStringAfterClose() throws Exception
+    {
+        OffHeapBitSet bs = new OffHeapBitSet(10, memoryLimiter, true);
+        bs.close();
+        assertEquals("[OffHeapBitSet]", bs.toString());
+    }
 }
