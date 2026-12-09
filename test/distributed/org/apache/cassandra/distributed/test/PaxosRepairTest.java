@@ -20,7 +20,9 @@ package org.apache.cassandra.distributed.test;
 
 import java.net.InetSocketAddress;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -44,6 +46,8 @@ import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.Util;
+import org.apache.cassandra.concurrent.ImmediateExecutor;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -61,6 +65,8 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
@@ -84,6 +90,7 @@ import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.service.paxos.Commit;
+import org.apache.cassandra.service.paxos.PaxosRepair;
 import org.apache.cassandra.service.paxos.PaxosState;
 import org.apache.cassandra.service.paxos.cleanup.PaxosCleanup;
 import org.apache.cassandra.service.paxos.uncommitted.PaxosRows;
@@ -113,6 +120,7 @@ import static org.apache.cassandra.net.Verb.PAXOS2_PROPOSE_RSP;
 import static org.apache.cassandra.net.Verb.PAXOS2_REPAIR_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS_COMMIT_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS_COMMIT_RSP;
+import static org.apache.cassandra.schema.SchemaConstants.METADATA_KEYSPACE_NAME;
 import static org.apache.cassandra.schema.SchemaConstants.SYSTEM_KEYSPACE_NAME;
 
 public class PaxosRepairTest extends TestBaseImpl
@@ -531,6 +539,66 @@ public class PaxosRepairTest extends TestBaseImpl
             Assert.assertFalse(hasUncommittedQuorum(cluster, KEYSPACE, TABLE));
 
             assertLowBoundPurged(cluster);
+        }
+    }
+
+    @Test
+    public void paxosCleanupWithoutParticipants() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(1).withConfig(WITHOUT_NETWORK).withoutVNodes().start()))
+        {
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + '.' + TABLE + " (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+            cluster.get(1).runOnInstance(() -> {
+                TableMetadata metadata = Schema.instance.getTableMetadata(KEYSPACE, TABLE);
+                PaxosCleanup cleanup = PaxosCleanup.cleanup(SharedContext.Global.instance, Collections.emptySet(), metadata, StorageService.instance.getLocalRanges(KEYSPACE), false, ImmediateExecutor.INSTANCE);
+                Assert.assertTrue(cleanup.awaitUninterruptibly(10, SECONDS));
+                Assert.assertFalse(cleanup.isSuccess());
+            });
+        }
+    }
+
+    @Test
+    public void cmsTopologyChangeRepairNeedsOnlyGlobalQuorum() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withNodeIdTopology(NetworkTopology.networkTopology(3, i -> NetworkTopology.dcAndRack(i <= 2 ? "dc1" : "dc2", "rack1")))
+                                           .withConfig(cfg -> {
+                                               WITH_NETWORK.accept(cfg);
+                                               // so the per-DC check, which the CMS skips, would fail for dc2
+                                               cfg.set("paxos_topology_repair_strict_each_quorum", true);
+                                           })
+                                           .withoutVNodes()
+                                           .start()))
+        {
+            cluster.get(1).nodetoolResult("cms", "reconfigure", "dc1:2", "dc2:1").asserts().success();
+            cluster.get(1).runOnInstance(() -> {
+                ClusterMetadata metadata = ClusterMetadata.current();
+                Assert.assertEquals(3, metadata.fullCMSMembers().size());
+                Set<InetAddressAndPort> live = new HashSet<>(metadata.fullCMSMembers());
+                live.removeIf(ep -> metadata.locator.location(ep).datacenter.equals("dc2"));
+                Token token = DatabaseDescriptor.getPartitioner().getMinimumToken();
+                Assert.assertTrue(PaxosRepair.hasSufficientLiveNodesForTopologyChange(Keyspace.open(METADATA_KEYSPACE_NAME), new Range<>(token, token), live));
+            });
+
+            // without a quorum of live CMS members, the error names the down members
+            cluster.get(2).shutdown().get();
+            cluster.get(3).shutdown().get();
+            cluster.get(1).runOnInstance(() -> {
+                Set<InetAddressAndPort> down = new HashSet<>(ClusterMetadata.current().fullCMSMembers());
+                down.remove(FBUtilities.getBroadcastAddressAndPort());
+                Util.spinAssertEquals("CMS members still alive", Collections.emptySet(),
+                                      () -> down.stream().filter(FailureDetector.instance::isAlive).collect(Collectors.toSet()), 60, TimeUnit.SECONDS);
+                Token token = DatabaseDescriptor.getPartitioner().getMinimumToken();
+                try
+                {
+                    ActiveRepairService.instance().repairPaxosForTopologyChangeAsync(METADATA_KEYSPACE_NAME, Collections.singleton(new Range<>(token, token)), "test");
+                    Assert.fail("expected insufficient live CMS members");
+                }
+                catch (RuntimeException e)
+                {
+                    Assert.assertTrue(e.getMessage(), e.getMessage().startsWith("Insufficient live CMS members to repair paxos for test; the following members are down: "));
+                }
+            });
         }
     }
 
