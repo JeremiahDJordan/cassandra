@@ -54,6 +54,7 @@ public class Cassandra5ModeFeaturesTest extends ApacheMixedClusterTestBase
     {
         return Arrays.asList(new Object[][]{
             { "OR", "SELECT k FROM %s.t WHERE a = 1 OR b = 2", "while the query can contact nodes on a messaging version below DS 10" },
+            { "LIKE", "SELECT k FROM %s.t WHERE s LIKE 'x%%'", "while the query can contact nodes on a messaging version" },
             { "ANN options", "SELECT k FROM %s.t ORDER BY v ANN OF [1, 1] LIMIT 10 WITH ann_options = {'rerank_k': 10}", "ANN options are not supported in clusters below DS 11" },
             { "index hints", "SELECT k FROM %s.t WHERE a = 1 WITH included_indexes = {t_a}", "Index hints are not supported in clusters below DS 12" },
             { "optimizer options", "SELECT k FROM %s.t WHERE a = 1 WITH optimizer_options = {'query_optimization_level': '0'}", "SAI optimizer options are not supported in clusters below DS 20" },
