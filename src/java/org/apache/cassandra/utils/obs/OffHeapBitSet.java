@@ -224,6 +224,6 @@ public class OffHeapBitSet implements IBitSet
 
     public String toString()
     {
-        return String.format("[OffHeapBitSet %s]", FBUtilities.prettyPrintMemory(serializedSize()));
+        return "[OffHeapBitSet]";
     }
 }
