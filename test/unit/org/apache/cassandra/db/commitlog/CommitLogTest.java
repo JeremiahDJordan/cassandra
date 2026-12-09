@@ -27,6 +27,8 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.StandardOpenOption;
 import java.util.*;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
@@ -983,6 +985,161 @@ public abstract class CommitLogTest
         // If retries work subsequent flushes should clear up error and this should change to expect 0.
         assertEquals(1, CommitLog.instance.resetUnsafe(false));
         System.clearProperty("cassandra.replayList");
+    }
+
+    @Test
+    public void testReplayMovesSegmentsAfterFailedFlush() throws IOException
+    {
+        CommitLog.instance.resetUnsafe(true);
+
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(STANDARD1);
+        new RowUpdateBuilder(cfs.metadata(), 0, "k")
+        .clustering("c").add("val", ByteBuffer.allocate(100))
+        .build()
+        .apply();
+        CommitLog.instance.sync(true);
+        List<String> segments = CommitLog.instance.getActiveSegmentNames();
+
+        File unflushedDirectory = new File(DatabaseDescriptor.getCommitLogLocation(), CommitLog.UNFLUSHED_REPLAY_DIRECTORY);
+        try
+        {
+            // copies of the segments from an earlier replay
+            unflushedDirectory.createDirectoriesIfNotExists();
+            for (String segment : segments)
+                new File(unflushedDirectory, segment).createFileIfNotExists();
+
+            assertEquals(1, replayWithFailedFlush(cfs));
+            for (String segment : segments)
+            {
+                assertEquals(segment, 0, new File(unflushedDirectory, segment).length());
+                assertTrue(segment, new File(unflushedDirectory, segment + ".1").exists());
+            }
+
+            assertEquals(0, CommitLog.instance.resetUnsafe(false));
+
+            for (String segment : segments)
+                new File(unflushedDirectory, segment + ".1").move(new File(DatabaseDescriptor.getCommitLogLocation(), segment));
+            assertEquals(1, CommitLog.instance.resetUnsafe(false));
+        }
+        finally
+        {
+            if (unflushedDirectory.exists())
+                unflushedDirectory.deleteRecursive();
+        }
+    }
+
+    @Test
+    public void testReplayMovedSegmentWithTornTail() throws Exception
+    {
+        // only uncompressed and unencrypted segments are written at their commit log positions
+        Assume.assumeTrue(DatabaseDescriptor.getCommitLogCompression() == null && !DatabaseDescriptor.getEncryptionContext().isEnabled());
+        CommitLog.instance.resetUnsafe(true);
+
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(STANDARD1);
+        new RowUpdateBuilder(cfs.metadata(), 0, "k")
+        .clustering("c1").add("val", ByteBuffer.allocate(100))
+        .build()
+        .apply();
+        CommitLogPosition torn = CommitLog.instance.add(new RowUpdateBuilder(cfs.metadata(), 0, "k")
+                                                        .clustering("c2").add("val", ByteBuffer.allocate(100))
+                                                        .build());
+        CommitLog.instance.sync(true);
+        List<String> segments = CommitLog.instance.getActiveSegmentNames();
+
+        File unflushedDirectory = new File(DatabaseDescriptor.getCommitLogLocation(), CommitLog.UNFLUSHED_REPLAY_DIRECTORY);
+        try
+        {
+            assertEquals(2, replayWithFailedFlush(cfs));
+
+            new RowUpdateBuilder(cfs.metadata(), 0, "k")
+            .clustering("c3").add("val", ByteBuffer.allocate(100))
+            .build()
+            .apply();
+            CommitLog.instance.sync(true);
+
+            // the checksum at the end of the last entry of the moved segment doesn't match
+            String tornSegment = segments.stream().filter(s -> s.endsWith("-" + torn.segmentId + ".log")).findFirst().get();
+            try (FileChannel channel = FileChannel.open(new File(unflushedDirectory, tornSegment).toPath(), StandardOpenOption.READ, StandardOpenOption.WRITE))
+            {
+                ByteBuffer checksum = ByteBuffer.allocate(4);
+                channel.read(checksum, torn.position - 4);
+                checksum.put(0, (byte) (checksum.get(0) ^ 1));
+                checksum.rewind();
+                channel.write(checksum, torn.position - 4);
+            }
+            for (String segment : segments)
+                new File(unflushedDirectory, segment).move(new File(DatabaseDescriptor.getCommitLogLocation(), segment));
+
+            runExpecting(() -> {
+                CommitLog.instance.resetUnsafe(false);
+                return null;
+            }, CommitLogReplayException.class);
+            testKiller.reset();
+
+            System.setProperty(CommitLogReplayer.IGNORE_REPLAY_ERRORS_PROPERTY, "true");
+            try
+            {
+                assertEquals(2, CommitLog.instance.resetUnsafe(false));
+            }
+            finally
+            {
+                System.clearProperty(CommitLogReplayer.IGNORE_REPLAY_ERRORS_PROPERTY);
+            }
+        }
+        finally
+        {
+            if (unflushedDirectory.exists())
+                unflushedDirectory.deleteRecursive();
+        }
+    }
+
+    /**
+     * Restarts the commit log with a replay that flushes the table to unwriteable data directories after each mutation,
+     * so the replay's final flush finds a clean memtable.
+     *
+     * @return the number of mutations replayed
+     */
+    private int replayWithFailedFlush(ColumnFamilyStore cfs) throws IOException
+    {
+        CommitLogReplayer.MutationInitiator originalInitiator = CommitLogReplayer.mutationInitiator;
+        CommitLogReplayer.mutationInitiator = new CommitLogReplayer.MutationInitiator()
+        {
+            @Override
+            protected org.apache.cassandra.utils.concurrent.Future<Integer> initiateMutation(Mutation mutation,
+                                                                                             long segmentId,
+                                                                                             int serializedSize,
+                                                                                             int entryLocation,
+                                                                                             CommitLogReplayer clr)
+            {
+                org.apache.cassandra.utils.concurrent.Future<Integer> future = super.initiateMutation(mutation, segmentId, serializedSize, entryLocation, clr);
+                FBUtilities.waitOnFuture(future);
+                try (Closeable c = Util.markDirectoriesUnwriteable(cfs))
+                {
+                    Util.flush(cfs);
+                }
+                catch (Throwable t)
+                {
+                    // expected, the data directories are unwriteable
+                }
+                return future;
+            }
+        };
+        DiskFailurePolicy oldPolicy = DatabaseDescriptor.getDiskFailurePolicy();
+        DatabaseDescriptor.setDiskFailurePolicy(DiskFailurePolicy.ignore);
+        System.setProperty("cassandra.replayList", KEYSPACE1 + "." + STANDARD1);
+        int replayed;
+        try
+        {
+            replayed = CommitLog.instance.resetUnsafe(false);
+        }
+        finally
+        {
+            System.clearProperty("cassandra.replayList");
+            CommitLogReplayer.mutationInitiator = originalInitiator;
+            DatabaseDescriptor.setDiskFailurePolicy(oldPolicy);
+        }
+        assertFalse(testKiller.wasKilled());
+        return replayed;
     }
 
     public void testOutOfOrderFlushRecovery(BiConsumer<ColumnFamilyStore, Memtable> flushAction, boolean performCompaction)

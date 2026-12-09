@@ -79,6 +79,7 @@ public class CommitLogReplayer implements CommitLogReadHandler
     private final AtomicInteger replayedCount;
     private final Map<TableId, IntervalSet<CommitLogPosition>> cfPersisted;
     private final CommitLogPosition globalPosition;
+    private final long failedFlushes;
 
     // Used to throttle speed of replay of mutations if we pass the max outstanding count
     private long pendingMutationBytes = 0;
@@ -103,6 +104,7 @@ public class CommitLogReplayer implements CommitLogReadHandler
         this.replayedCount = new AtomicInteger();
         this.cfPersisted = cfPersisted;
         this.globalPosition = globalPosition;
+        this.failedFlushes = ColumnFamilyStore.failedFlushes();
         this.replayFilter = replayFilter;
         this.archiver = commitLog.archiver;
         this.commitLogReader = new CommitLogReader();
@@ -267,6 +269,27 @@ public class CommitLogReplayer implements CommitLogReadHandler
         FBUtilities.waitOnFutures(futures);
 
         return replayedCount.get();
+    }
+
+    /**
+     * @return whether a flush of a table of a keyspace this replayer wrote to, of one of its indexes or of the batchlog,
+     * failed after this replayer was created
+     */
+    public boolean flushFailed()
+    {
+        for (Keyspace keyspace : keyspacesReplayed)
+        {
+            for (ColumnFamilyStore cfs : keyspace.getColumnFamilyStores())
+            {
+                // index tables can flush, and fail, on their own
+                for (ColumnFamilyStore tableOrIndex : cfs.concatWithIndexes())
+                {
+                    if (tableOrIndex.lastFailedFlush() > failedFlushes)
+                        return true;
+                }
+            }
+        }
+        return Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.BATCHES).lastFailedFlush() > failedFlushes;
     }
 
     /*
