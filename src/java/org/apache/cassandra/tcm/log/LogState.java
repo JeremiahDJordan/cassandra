@@ -123,7 +123,7 @@ public class LogState
 
     public LogState retainFrom(Epoch epoch)
     {
-        if (baseState != null && baseState.epoch.isAfter(epoch))
+        if (baseState != null && baseState.epoch.isEqualOrAfter(epoch))
             return this;
         ImmutableList.Builder<Entry> builder = ImmutableList.builder();
         entries.stream().filter(entry -> entry.epoch.isEqualOrAfter(epoch)).forEach(builder::add);
