@@ -21,7 +21,9 @@ package org.apache.cassandra.simulator.test;
 import java.io.IOException;
 import java.util.EnumMap;
 import java.util.IdentityHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.cassandra.concurrent.ExecutorFactory;
@@ -33,6 +35,7 @@ import org.apache.cassandra.simulator.cluster.ClusterActionListener.NoOpListener
 import org.apache.cassandra.simulator.cluster.ClusterActions;
 import org.apache.cassandra.simulator.cluster.ClusterActions.Options;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
+import org.apache.cassandra.utils.concurrent.Future;
 
 import static org.apache.cassandra.simulator.cluster.ClusterActions.InitialConfiguration.initializeAll;
 import static org.apache.cassandra.simulator.cluster.ClusterActions.Options.noActions;
@@ -82,6 +85,37 @@ public class TrivialSimulationTest extends SimulationTestBase
                      }
                  }),
                  () -> {}, DEFAULT_ITERATIONS);
+    }
+
+    @Test
+    public void yieldTest()
+    {
+        // each task yields until the other has set its flag
+        simulate(arr(() -> {
+                     ExecutorPlus executor = ExecutorFactory.Global.executorFactory().pooled("yield", 2);
+                     AtomicBoolean spinning = new AtomicBoolean();
+                     AtomicBoolean done = new AtomicBoolean();
+                     try
+                     {
+                         Future<Boolean> first = executor.submit(() -> {
+                             spinning.set(true);
+                             for (int yields = 0; !done.get() && yields < 1000; yields++)
+                                 Thread.yield();
+                             return done.get();
+                         });
+                         executor.submit(() -> {
+                             for (int yields = 0; !spinning.get() && yields < 1000; yields++)
+                                 Thread.yield();
+                             done.set(spinning.get());
+                         });
+                         Assert.assertTrue(first.syncUninterruptibly().getNow());
+                     }
+                     finally
+                     {
+                         executor.shutdown();
+                     }
+                 }),
+                 () -> {}, 1L);
     }
 
     @Test
