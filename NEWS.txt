@@ -60,6 +60,8 @@ Upgrading
       communicate with AWS IMDS of version 2. This change is transparent, there does not need 
       to be done anything upon upgrade. Furthermore, IMDS of version 2 can be configured to be required in AWS EC2 console.
       Consult cassandra-rackdc.properties for more details. (CASSANDRA-16555)
+    - With snapshot_before_compaction, the snapshot of each compaction task is named <millis>-compact-<compaction id>,
+      so the tasks of a parallel compaction take one each. Before, it was named <millis>-compact-<table>.
 
 Deprecation
 ---------
