@@ -286,6 +286,11 @@ cluster that mixes it with this version. All but the last affect which schemas a
 
 New features
 ------------
+    - Compaction threads run at a lower priority than the threads serving requests again, as they did before Apache
+      Cassandra 4.1, so that requests take precedence when the CPUs are busy. This covers compactions, repair
+      validations, materialized view builds, cache cleanups and secondary index builds. The new cassandra.yaml setting
+      compaction_low_thread_priority_enabled (true by default) set to false gives them the same priority as requests.
+      The lower priority depends on -XX:ThreadPriorityPolicy=1, which the shipped jvm options set.
     - The UnifiedCompactionStrategy table option max_sstables_per_shard_factor accepts 0, which turns off the
       compaction of all sstables of a shard that holds more than this factor times the level's fanout sstables.
       (CASSANDRA-21615)
