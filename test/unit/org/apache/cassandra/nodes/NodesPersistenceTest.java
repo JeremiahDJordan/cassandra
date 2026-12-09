@@ -64,6 +64,7 @@ public class NodesPersistenceTest extends CQLTester
         info.setListenAddressAndPort(InetAddressAndPort.getByNameOverrideDefaults("127.2.3.4", 222));
         info.setClusterName("cluster1");
         info.setCqlVersion(new CassandraVersion("2.3.4"));
+        info.setGossipGeneration(1234);
         info.setBootstrapState(SystemKeyspace.BootstrapState.COMPLETED);
         info.setBroadcastAddressAndPort(InetAddressAndPort.getByNameOverrideDefaults("127.3.4.5", 333));
         info.setNativeProtocolVersion(ProtocolVersion.V5);
