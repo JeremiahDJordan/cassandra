@@ -17,6 +17,9 @@
 package org.apache.cassandra.io.sstable;
 
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import com.google.common.base.Throwables;
 
 import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMRules;
@@ -82,6 +85,11 @@ public class StorageHandlerTest
             .add("val", ByteBufferUtil.EMPTY_BYTE_BUFFER)
             .build()
             .applyUnsafe();
+            new RowUpdateBuilder(cfs.metadata(), i, String.valueOf(i))
+            .clustering("1")
+            .add("val", ByteBufferUtil.EMPTY_BYTE_BUFFER)
+            .build()
+            .applyUnsafe();
         }
         cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.USER_FORCED);
     }
@@ -89,9 +97,9 @@ public class StorageHandlerTest
     @Test
     @BMRules(rules = {
         @BMRule(name = "Fail opening reader",
-                targetClass = "org.apache.cassandra.io.sstable.format.SSTableWriter$TransactionalProxy",
-                targetMethod = "openResultInternal",
-                targetLocation = "AT INVOKE openFinal",
+                targetClass = "^org.apache.cassandra.io.sstable.format.SSTableWriter",
+                targetMethod = "openFinal",
+                targetLocation = "AT ENTRY",
                 action = "throw new RuntimeException(\"Problem reading\")")
         }
     )
@@ -99,7 +107,9 @@ public class StorageHandlerTest
     {
         int numKeys = 10;
 
+        AtomicBoolean called = new AtomicBoolean();
         onOpeningWrittenSSTableFailureInterceptor = (reason, descriptor, components, compressedSize, uncompressedSize, stats, firstKey, lastKey, estimatedKeys, throwable) -> {
+            called.set(true);
             assertEquals(SSTableReader.OpenReason.NORMAL, reason);
             assertEquals(TABLE, descriptor.cfname);
             assertEquals("Problem reading", throwable.getMessage());
@@ -111,9 +121,14 @@ public class StorageHandlerTest
             // Note that tests uses the byter-order partitioner.
             assertEquals("0", ByteBufferUtil.string(firstKey.getKey()));
             assertEquals("9", ByteBufferUtil.string(lastKey.getKey()));
+            // addDataAndFlush writes two rows per partition
+            assertEquals(numKeys, estimatedKeys);
         };
 
-        assertThrows("Problem reading", RuntimeException.class, () -> addDataAndFlush(store, numKeys));
+        RuntimeException e = assertThrows(RuntimeException.class, () -> addDataAndFlush(store, numKeys));
+        // a failed assertion in the interceptor replaces the injected failure
+        assertEquals("Problem reading", Throwables.getRootCause(e).getMessage());
+        assertTrue(called.get());
     }
 
     private static class TestStorageHandler extends DefaultStorageHandler

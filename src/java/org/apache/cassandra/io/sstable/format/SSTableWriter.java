@@ -504,7 +504,7 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
                                                                                 stats,
                                                                                 first,
                                                                                 last,
-                                                                                stats.totalRows,
+                                                                                stats.estimatedPartitionSize.count(),
                                                                                 t);
                 }
                 else
