@@ -23,7 +23,9 @@ import java.net.UnknownHostException;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.*;
@@ -33,11 +35,16 @@ import static org.junit.Assert.*;
  */
 public class GossipingPropertyFileSnitchTest
 {
+    // one snitch for the class, as each snitch keeps watching cassandra-topology.properties until the JVM exits
+    private static GossipingPropertyFileSnitch snitch;
+    private static long initialRingVersion;
 
     @BeforeClass
-    public static void setupDD()
+    public static void setupDD() throws Exception
     {
         DatabaseDescriptor.daemonInitialization();
+        snitch = new GossipingPropertyFileSnitch();
+        initialRingVersion = StorageService.instance.getTokenMetadata().getRingVersion();
     }
 
     public static void checkEndpoint(final AbstractNetworkTopologySnitch snitch,
@@ -60,7 +67,21 @@ public class GossipingPropertyFileSnitchTest
     @Test
     public void testLoadConfig() throws Exception
     {
-        final GossipingPropertyFileSnitch snitch = new GossipingPropertyFileSnitch();
         checkEndpoint(snitch, FBUtilities.getBroadcastAddressAndPort().getHostAddressAndPort(), "DC1", "RAC1");
+    }
+
+    /**
+     * Test that an unchanged cassandra-topology.properties is not reloaded on every run of the file watcher, which
+     * runs every 5 seconds.
+     */
+    @Test
+    public void testUnchangedTopologyFileNotReloaded() throws Exception
+    {
+        final TokenMetadata tokenMetadata = StorageService.instance.getTokenMetadata();
+        Util.spinAssertEquals(true, () -> tokenMetadata.getRingVersion() > initialRingVersion, 30);
+        final long loadedRingVersion = tokenMetadata.getRingVersion();
+
+        Thread.sleep(11000);
+        assertEquals(loadedRingVersion, tokenMetadata.getRingVersion());
     }
 }
