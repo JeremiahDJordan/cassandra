@@ -220,12 +220,12 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
      * Throws if this node is on the DSE upgrade path (see {@link #isOnDsePath()}), where the identities and the network
      * and CIDR restrictions of roles don't have their tables until NONE.
      *
-     * @param changes what is refused, such as "ADD IDENTITY is"
+     * @param changes what is refused, such as "ADD IDENTITY"
      */
     public static void refuseOnDsePath(String changes)
     {
         if (isOnDsePath())
-            throw new InvalidRequestException(refusalOnDsePath(changes));
+            throw new InvalidRequestException(refusalOnDsePath(changes, null));
     }
 
     /**
@@ -235,23 +235,26 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     @Nullable
     public static String incrementalRepairRefusal()
     {
-        return isOnDsePath() ? refusalOnDsePath("Incremental repair is") + "; run a full repair (nodetool repair --full)" : null;
-    }
-
-    private static String refusalOnDsePath(String changes)
-    {
-        return String.format("%s refused in %s until every node runs in storage_compatibility_mode %s",
-                             changes, dsePathDescription(), NONE);
+        return isOnDsePath() ? refusalOnDsePath("Incremental repair", null) + "; run a full repair (nodetool repair --full)" : null;
     }
 
     /**
-     * The mode of a node on the DSE upgrade path: "storage_compatibility_mode DSE_6_8", or
-     * "storage_compatibility_mode UPGRADING after DSE_6_8".
+     * Why {@code what} isn't available on the DSE upgrade path until NONE, with {@code reason} if not null.
+     */
+    public static String refusalOnDsePath(String what, @Nullable String reason)
+    {
+        return String.format("%s isn't available in %s until every node runs in storage_compatibility_mode %s%s",
+                             what, dsePathDescription(), NONE, reason == null ? "" : ", as " + reason);
+    }
+
+    /**
+     * The mode of a node from DSE: "storage_compatibility_mode DSE_6_8", or "storage_compatibility_mode UPGRADING after
+     * DSE_6_8" and, at its first start in NONE, "storage_compatibility_mode NONE after DSE_6_8".
      */
     public static String dsePathDescription()
     {
         StorageCompatibilityMode mode = mode();
-        return "storage_compatibility_mode " + mode + (mode.isAnyDse() ? "" : " after " + instance.lastCompatibilityMode);
+        return "storage_compatibility_mode " + mode + (mode.isAnyDse() ? "" : " after " + instance.dseModeRecorded);
     }
 
     /**

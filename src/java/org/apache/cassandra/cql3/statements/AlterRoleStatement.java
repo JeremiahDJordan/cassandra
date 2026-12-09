@@ -65,13 +65,13 @@ public class AlterRoleStatement extends AuthenticationStatement
 
         if (dcPermissions != null)
         {
-            ApacheUpgradePath.refuseOnDsePath("ACCESS TO DATACENTERS is");
+            ApacheUpgradePath.refuseOnDsePath("ACCESS TO DATACENTERS");
             dcPermissions.validate();
         }
 
         if (cidrPermissions != null)
         {
-            ApacheUpgradePath.refuseOnDsePath("ACCESS FROM CIDRS is");
+            ApacheUpgradePath.refuseOnDsePath("ACCESS FROM CIDRS");
             // Ensure input CIDR group names are valid, i.e, existing in CIDR groups mapping table
             cidrPermissions.validate();
         }

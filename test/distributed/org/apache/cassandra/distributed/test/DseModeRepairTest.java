@@ -46,7 +46,7 @@ public class DseModeRepairTest extends TestBaseImpl
             cluster.get(1).executeInternal("INSERT INTO ks.tbl (pk, v) VALUES (1, 1)");
 
             cluster.get(1).nodetoolResult("repair", "ks").asserts().failure()
-                   .errorContains("Incremental repair is refused in storage_compatibility_mode DSE_6_8 until every node runs in storage_compatibility_mode NONE; run a full repair (nodetool repair --full)");
+                   .errorContains("Incremental repair isn't available in storage_compatibility_mode DSE_6_8 until every node runs in storage_compatibility_mode NONE; run a full repair (nodetool repair --full)");
             cluster.get(1).nodetoolResult("repair", "--full", "ks").asserts().success();
             assertRows(cluster.get(2).executeInternal("SELECT pk, v FROM ks.tbl"), row(1, 1));
             cluster.get(1).nodetoolResult("repair", "--validate", "ks").asserts().success();
@@ -57,7 +57,7 @@ public class DseModeRepairTest extends TestBaseImpl
             restart(cluster.get(1), "NONE");
             long mark = cluster.get(2).logs().mark();
             cluster.get(1).nodetoolResult("repair", "ks").asserts().failure();
-            assertThat(cluster.get(2).logs().grep(mark, "Rejecting repair .*: Incremental repair is refused in storage_compatibility_mode UPGRADING after DSE_6_8").getResult()).isNotEmpty();
+            assertThat(cluster.get(2).logs().grep(mark, "Rejecting repair .*: Incremental repair isn't available in storage_compatibility_mode UPGRADING after DSE_6_8").getResult()).isNotEmpty();
             cluster.get(1).nodetoolResult("repair", "--full", "ks").asserts().success();
 
             restart(cluster.get(2), "NONE");

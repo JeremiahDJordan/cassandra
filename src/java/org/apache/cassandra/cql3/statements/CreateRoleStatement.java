@@ -74,14 +74,14 @@ public class CreateRoleStatement extends AuthenticationStatement
         if (dcPermissions != null)
         {
             if (dcPermissions.restrictsAccess())
-                ApacheUpgradePath.refuseOnDsePath("ACCESS TO DATACENTERS is");
+                ApacheUpgradePath.refuseOnDsePath("ACCESS TO DATACENTERS");
             dcPermissions.validate();
         }
 
         if (cidrPermissions != null)
         {
             if (cidrPermissions.restrictsAccess())
-                ApacheUpgradePath.refuseOnDsePath("ACCESS FROM CIDRS is");
+                ApacheUpgradePath.refuseOnDsePath("ACCESS FROM CIDRS");
             cidrPermissions.validate();
         }
 
