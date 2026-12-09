@@ -302,6 +302,8 @@ Upgrading
     - nodetool clearsnapshot refuses a snapshot name that is an absolute path or has . or .. components with an
       IllegalArgumentException, before deleting anything; such names deleted directories outside the snapshots
       directories. An empty name still clears every snapshot.
+    - Commit log replay fails at startup when the compressor or the encryption key provider of the last segment
+      can't be loaded, as for the other segments, instead of skipping that segment's mutations.
 
 4.0.20
 ======
