@@ -1267,7 +1267,8 @@ public class Config
     /**
      * How the requests using a feature that older nodes don't support check the messaging versions of the other nodes
      * (see {@code org.apache.cassandra.gms.DataStaxFeatureSupport}): the DataStax-only filters, ANN options, index
-     * hints, SAI optimizer options and GROUP BY functions, which every node that the query can contact must read.
+     * hints, SAI optimizer options and GROUP BY functions, which every node that the query can contact must read, and
+     * LIKE restrictions, which it must evaluate the same way.
      */
     public enum NewFeaturePeerVersionCheck
     {

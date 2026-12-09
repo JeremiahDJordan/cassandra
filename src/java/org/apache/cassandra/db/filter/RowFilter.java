@@ -253,8 +253,12 @@ public class RowFilter
      */
     private static IncompatibleMessagingVersionException incompatibleVersion(int version, String feature)
     {
-        String error = String.format(DATASTAX_ONLY_FEATURE_ERROR, feature);
-        String message = String.format("Cannot serialize a row filter for messaging version %d: %s", version, error);
+        return serializationRefused(version, String.format(DATASTAX_ONLY_FEATURE_ERROR, feature));
+    }
+
+    private static IncompatibleMessagingVersionException serializationRefused(int version, String reason)
+    {
+        String message = String.format("Cannot serialize a row filter for messaging version %d: %s", version, reason);
         return new IncompatibleMessagingVersionException(message);
     }
 
@@ -2476,23 +2480,33 @@ public class RowFilter
         {
             /**
              * Refuses to serialize the DataStax-only parts of a filter (see {@link #dataStaxOnlyFeature(Expression,
-             * boolean)}) for nodes below DS 10, which would fail to deserialize them or read something else. The
-             * coordinator normally rejects such queries first (see {@link RowFilter#validateForPeers}), but it may not
-             * know the version of a node yet. The read then fails for that replica, right away.
+             * boolean)}) for nodes below DS 10, which would fail to deserialize them or read something else, and LIKE
+             * for nodes below DS 22, which may evaluate it with other semantics. The coordinator normally rejects such
+             * queries first (see {@link RowFilter#validateForPeers}), but it may not know the version of a node yet.
+             * The read then fails for that replica, right away.
              * <p>
              * This is only checked by {@link #serialize}, never by {@link #serializedSize}: a messaging connection
              * handles a failed serialization by computing the size of the message again, which must not fail too.
              */
             private static void checkSerializable(Expression expression, int version)
             {
-                if (version >= MessagingService.VERSION_DS_10)
-                    return;
-
-                // DseReadGuard refuses the LIKE patterns that the DSE peers of a DSE mode evaluate differently
-
-                String feature = dataStaxOnlyFeature(expression, !DseCompat.isPre40Layout(version));
-                if (feature != null)
-                    throw incompatibleVersion(version, feature);
+                if (version < MessagingService.VERSION_DS_10)
+                {
+                    // DseReadGuard refuses the LIKE patterns that the DSE peers of a DSE mode evaluate differently
+                    String feature = dataStaxOnlyFeature(expression, !DseCompat.isPre40Layout(version));
+                    if (feature != null)
+                        throw incompatibleVersion(version, feature);
+                }
+                else if (expression.operator.isLike()
+                         && !MessagingService.isDataStax22OrLater(version)
+                         && DatabaseDescriptor.getNewFeaturePeerVersionCheck()
+                            != Config.NewFeaturePeerVersionCheck.none)
+                {
+                    // the coordinator rejects LIKE while the query can contact such a node (see
+                    // DataStaxFeatureSupport#nodesNotSupporting), but it may not know the node's version yet, or
+                    // the read may reach another datacenter
+                    throw serializationRefused(version, "the LIKE operator needs DS 22");
+                }
             }
 
             /**
