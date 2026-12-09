@@ -811,9 +811,9 @@ Upgrading
       minimum and maximum values are 24 bytes long can't be told apart and returns wrong results. HCD 1.x can't read the
       DESC decimal indexes written by this release: rebuild them on the HCD 1.x nodes that receive such SSTables by
       streaming, and after rolling back to HCD 1.x.
-    - nodetool relocatesstables, and nodetool compact of a table that does not use UnifiedCompactionStrategy, now fail
-      with an error if the running compactions of the table can not be stopped. Before, relocatesstables reported
-      success although nothing was done.
+    - nodetool relocatesstables and nodetool compact now fail with an error if the running compactions of the table can
+      not be stopped. Before, relocatesstables reported success although nothing was done, and so did compact of a table
+      that uses UnifiedCompactionStrategy if they held all its sstables.
     - TRUNCATE fails if a node that owns data is not alive, also where it left the node out without an error before.
       It is also sent to nodes that are joining, and data of a table that is being streamed to a node while the table
       is truncated is not added any more. A bootstrap, rebuild, decommission or move discards it and goes on, or fails
