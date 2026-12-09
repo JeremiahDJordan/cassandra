@@ -19,6 +19,8 @@
 package org.apache.cassandra.streaming;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 
 import javax.annotation.Nullable;
 
@@ -49,6 +51,7 @@ public class DataMovementVerbHandler implements IVerbHandler<DataMovement>
         MessagingService.instance().respond(NoPayload.noPayload, message); // let coordinator know we received the message
         StreamPlan streamPlan = new StreamPlan(StreamOperation.fromString(message.payload.streamOperation));
         ClusterMetadata metadata = ClusterMetadata.current();
+        List<Replica> unsourced = new ArrayList<>();
         Schema.instance.getNonLocalStrategyKeyspaces().stream().forEach((ksm) -> {
             if (metadata.placement(ksm.params.replication).writes.byEndpoint().keySet().size() <= 1)
                 return;
@@ -76,16 +79,17 @@ public class DataMovementVerbHandler implements IVerbHandler<DataMovement>
                     if (fullAdded && transientAdded)
                         break;
                 }
-                if (!fullAdded)
-                {
-                    if (local.isFull() || !transientAdded)
-                    {
-                        logger.error("Found no sources to stream from for {}", local);
-                        send(false, message.from(), message.payload.streamOperation, message.payload.operationId);
-                    }
-                }
+                if (!fullAdded && (local.isFull() || !transientAdded))
+                    unsourced.add(local);
             });
         });
+
+        if (!unsourced.isEmpty())
+        {
+            logger.error("Found no sources to stream from for {}", unsourced);
+            send(false, message.from(), message.payload.streamOperation, message.payload.operationId);
+            return;
+        }
 
         streamPlan.execute().addEventListener(new StreamEventHandler()
         {
