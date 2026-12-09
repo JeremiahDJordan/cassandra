@@ -191,32 +191,26 @@ public abstract class AbstractLocalProcessor implements Processor
             }
 
             // Enactment, error handling, backoff and catch-up must not hold admission.
+            if (applied)
+                return committed(entryId, transform, lastKnown, result.success(), failure);
+
             try
             {
                 if (null != failure)
                     throw failure;
 
-                if (applied)
-                {
-                    log.awaitAtLeast(result.success().metadata.epoch);
-                    return new Commit.Result.Success(result.success().metadata.epoch,
-                                                     toLogState(result.success(), entryId, lastKnown, transform));
-                }
-                else
-                {
-                    if (!retryPolicy.maybeSleep())
-                        break;
+                if (!retryPolicy.maybeSleep())
+                    break;
 
-                    logger.info("Backed off after failure to commit to log, fetching latest log entries before retry");
-                    // TODO: could also add epoch from mis-application from [applied].
-                    // Use a dedicated retry policy here as the one for the commit itself may not be appropriate.
-                    // It uses the wrong metric and for STARTUP transformations will retry indefinitely, which is not
-                    // what we want here.
-                    Retry fetchLogRetry = Retry.until(retryPolicy.deadlineNanos, TCMMetrics.instance.fetchLogRetries);
-                    fetchLogAndWait(null, fetchLogRetry);
-                    logger.info("Fetched latest log entries, re-entering commit retry loop with {}ms remaining until deadline",
-                                NANOSECONDS.toMillis(retryPolicy.remainingNanos()));
-                }
+                logger.info("Backed off after failure to commit to log, fetching latest log entries before retry");
+                // TODO: could also add epoch from mis-application from [applied].
+                // Use a dedicated retry policy here as the one for the commit itself may not be appropriate.
+                // It uses the wrong metric and for STARTUP transformations will retry indefinitely, which is not
+                // what we want here.
+                Retry fetchLogRetry = Retry.until(retryPolicy.deadlineNanos, TCMMetrics.instance.fetchLogRetries);
+                fetchLogAndWait(null, fetchLogRetry);
+                logger.info("Fetched latest log entries, re-entering commit retry loop with {}ms remaining until deadline",
+                            NANOSECONDS.toMillis(retryPolicy.remainingNanos()));
             }
             catch (Throwable e)
             {
@@ -267,17 +261,11 @@ public abstract class AbstractLocalProcessor implements Processor
 
     public Commit.Result maybeFailure(Entry.Id entryId, Epoch lastKnown, Supplier<Commit.Result.Failure> orElse)
     {
-        LogState logState = toLogState(lastKnown);
-        Epoch commitedAt = null;
-        for (Entry entry : logState.entries)
-        {
-            if (entry.id.equals(entryId))
-                commitedAt = entry.epoch;
-        }
+        Epoch commitedAt = lastKnown == null ? null : log.committedAt(entryId, lastKnown);
 
         // Succeeded after retry
         if (commitedAt != null)
-            return new Commit.Result.Success(commitedAt, logState);
+            return new Commit.Result.Success(commitedAt, toLogState(lastKnown));
         else
             return orElse.get();
     }
@@ -307,15 +295,42 @@ public abstract class AbstractLocalProcessor implements Processor
         }
     }
 
+    /**
+     * The transformation is in the log, so a failure from here on must not retry it, which would commit it again
+     */
+    private Commit.Result committed(Entry.Id entryId, Transformation transform, Epoch lastKnown, Transformation.Success success, Throwable appendFailure)
+    {
+        Epoch epoch = success.metadata.epoch;
+        try
+        {
+            if (null != appendFailure)
+                throw appendFailure;
+            log.awaitAtLeast(epoch);
+            return new Commit.Result.Success(epoch, toLogState(success, entryId, lastKnown, transform));
+        }
+        catch (Throwable t)
+        {
+            JVMStabilityInspector.inspectThrowable(t);
+            logger.warn("Committed {} at {}, but could not append it locally or build the log state since {} for the response", transform, epoch, lastKnown, t);
+            return new Commit.Result.Success(epoch, LogState.of(new Entry(entryId, epoch, transform)));
+        }
+    }
+
     private LogState toLogState(Transformation.Success success, Entry.Id entryId, Epoch lastKnown, Transformation transform)
     {
         if (lastKnown == null || lastKnown.isDirectlyBefore(success.metadata.epoch))
             return LogState.of(new Entry(entryId, success.metadata.epoch, transform));
         else
-            return toLogState(lastKnown);
+            return toLogState(lastKnown, success.metadata.epoch);
     }
 
     private LogState toLogState(Epoch lastKnown)
+    {
+        // no entry from this attempt to include, so a snapshot at the current epoch can be the base
+        return toLogState(lastKnown, log.metadata().epoch.nextEpoch());
+    }
+
+    private LogState toLogState(Epoch lastKnown, Epoch until)
     {
         LogState logState;
         if (lastKnown == null)
@@ -325,7 +340,7 @@ public abstract class AbstractLocalProcessor implements Processor
             // We can use local log here since we always call this method only if local log is up-to-date:
             // in case of a successful commit, we apply against latest metadata locally before committing,
             // and in case of a rejection, we fetch latest entries to verify linearizability.
-            logState = log.getLocalEntries(lastKnown);
+            logState = log.getLocalEntries(lastKnown, until);
         }
 
         return logState;

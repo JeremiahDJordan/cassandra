@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.tcm.log;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -429,9 +431,42 @@ public abstract class LocalLog implements Closeable
         return e == null ? Optional.empty() : Optional.of(e.getKey().epoch);
     }
 
-    public LogState getLocalEntries(Epoch since)
+    /**
+     * The entries after {@code since}. If the log has a gap after it, as after catching up through a snapshot, which
+     * isn't written to the log, the latest snapshot before {@code until} and the entries after it up to {@code until}.
+     */
+    public LogState getLocalEntries(Epoch since, Epoch until)
     {
-        return storage.getLogState(since, false);
+        try
+        {
+            return storage.getLogState(since, false);
+        }
+        catch (LogReader.NonContinuousLogException e)
+        {
+            ClusterMetadata snapshot = storage.snapshots().getSnapshotBefore(Epoch.create(until.getEpoch() - 1));
+            if (snapshot == null || !snapshot.epoch.isAfter(since))
+                throw e;
+            return storage.getLogStateBetween(snapshot, until);
+        }
+    }
+
+    /**
+     * The epoch of the entry with the given id after {@code since} in this node's log, whether or not the log has a
+     * gap after {@code since}, or null.
+     */
+    public Epoch committedAt(Entry.Id entryId, Epoch since)
+    {
+        try
+        {
+            for (Entry entry : storage.getEntries(since).entries)
+                if (entry.id.equals(entryId))
+                    return entry.epoch;
+            return null;
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
     }
 
     public ClusterMetadata waitForHighestConsecutive()
