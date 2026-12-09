@@ -242,13 +242,22 @@ public class UnifiedCompactionContainer implements CompactionStrategyContainer
     @Override
     public Collection<AbstractCompactionTask> getNextBackgroundTasks(int gcBefore)
     {
-        return strategy.getNextBackgroundTasks(gcBefore);
+        // checked under the strategy's monitor, which pause() takes, so that no selection starts after a pause
+        synchronized (strategy)
+        {
+            if (!strategy.isActive)
+                return ImmutableList.of();
+            return strategy.getNextBackgroundTasks(gcBefore);
+        }
     }
 
     @Override
     public CompactionTasks getMaximalTasks(int gcBefore, boolean splitOutput, int permittedParallelism)
     {
-        return strategy.getMaximalTasks(gcBefore, splitOutput, permittedParallelism);
+        // runWithCompactionsDisabled cancels active compactions and disables them, so that the strategy can mark all
+        // sstables as compacting; it returns null when it can't cancel them
+        return factory.getRealm().runWithCompactionsDisabled(() -> strategy.getMaximalTasks(gcBefore, splitOutput, permittedParallelism),
+                                                             false, false, TableOperation.StopTrigger.COMPACTION);
     }
 
     @Override

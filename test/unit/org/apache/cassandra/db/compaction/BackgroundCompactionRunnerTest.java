@@ -379,6 +379,49 @@ public class BackgroundCompactionRunnerTest
     }
 
 
+    // no upgrade task should claim sstables while compactions are paused
+    @Test
+    public void noUpgradeTaskWhileCompactionPaused() throws Exception
+    {
+        when(cfs.isCompactionActive()).thenReturn(false);
+        when(cfs.getCandidatesForUpgrade()).thenReturn(Collections.singletonList(mock(SSTableReader.class)));
+
+        CompletableFuture<RequestResult> result = runner.markForCompactionCheck(cfs);
+        verifyCFSWasMarkedForCompaction();
+        capturedCheckRunnables.getValue().run();
+
+        assertThat(result).isDone();
+        assertThat(result.get()).isEqualTo(RequestResult.NOT_NEEDED);
+        verify(cfs, never()).getCandidatesForUpgrade();
+        verifyState(0, 0);
+    }
+
+    // an upgrade task selected while compactions were being paused should be rejected
+    @Test
+    public void rejectUpgradeTaskSelectedWhileCompactionPaused() throws Exception
+    {
+        AbstractCompactionTask upgradeTask = mock(AbstractCompactionTask.class);
+        SSTableReader sstable = mock(SSTableReader.class);
+        Tracker tracker = mock(Tracker.class);
+        LifecycleTransaction txn = mock(LifecycleTransaction.class);
+        when(cfs.getCandidatesForUpgrade()).thenReturn(Collections.singletonList(sstable));
+        when(cfs.getTracker()).thenReturn(tracker);
+        when(tracker.tryModify(sstable, OperationType.UPGRADE_SSTABLES)).thenReturn(txn);
+        when(compactionStrategy.createCompactionTask(same(txn), anyInt(), anyLong())).thenReturn(upgradeTask);
+        // active for the compaction task checks and before the upgrade task selection, paused after it
+        when(cfs.isCompactionActive()).thenReturn(true, true, true, false);
+
+        CompletableFuture<RequestResult> result = runner.markForCompactionCheck(cfs);
+        verifyCFSWasMarkedForCompaction();
+        capturedCheckRunnables.getValue().run();
+
+        assertThat(result).isDone();
+        assertThat(result.get()).isEqualTo(RequestResult.NOT_NEEDED);
+        verify(upgradeTask).rejected(null);
+        verify(compactionExecutor, never()).execute(notNull());
+        verifyState(0, 0);
+    }
+
     // we should run multiple compactions for a CFS in parallel if possible
     @Test
     public void startMultipleCompactionTasksInParallel() throws Exception
