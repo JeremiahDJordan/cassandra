@@ -285,6 +285,10 @@ Upgrading
       the replicas agree on the rows and their data, no such request is made, except for queries with a PER PARTITION LIMIT.
     - The rows of the short read protection requests above add to the rows that replica filtering protection caches,
       so GROUP BY queries with a filter can now reach the cached_rows_fail_threshold of replica_filtering_protection.
+    - The digest of a read by name leaves out the data of a row that is older than the row's queried data, so replicas
+      that grouped the same rows into different sstables no longer mismatch and run a blocking read repair. During the
+      upgrade, upgraded and older replicas compute different digests for such rows and may see extra read repairs until
+      every replica is upgraded.
 
 4.0.20
 ======
