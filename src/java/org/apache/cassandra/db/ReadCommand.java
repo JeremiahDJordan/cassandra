@@ -1025,6 +1025,14 @@ public abstract class ReadCommand extends AbstractReadQuery
 
     public abstract Verb verb();
 
+    /**
+     * The part of a response's data that its digest covers.
+     */
+    UnfilteredPartitionIterator digestedData(UnfilteredPartitionIterator data)
+    {
+        return data;
+    }
+
     // Skip purgeable tombstones. We do this because it's safe to do (post-merge of the memtable and sstable at least), it
     // can save us some bandwith, and avoid making us throw a TombstoneOverwhelmingException for purgeable tombstones (which
     // are to some extend an artefact of compaction lagging behind and hence counting them is somewhat unintuitive).
