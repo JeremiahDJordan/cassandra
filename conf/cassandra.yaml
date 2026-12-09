@@ -1885,13 +1885,15 @@ transparent_data_encryption_options:
 # ANN options, index hints and SAI optimizer options are rejected while a node the query can contact (see NEWS.txt) is
 # on a messaging version below DS 11, DS 12 and DS 20 respectively, and GROUP BY functions while such a node is on a
 # messaging version before 5.0, such as a DataStax 4.0 node, as those nodes can't read them. The DataStax-only SELECT
-# features (see NEWS.txt) are rejected while such a node is below DS 10. This setting can also be set at runtime through
-# the StorageService MBean (setNewFeaturePeerVersionCheck). It doesn't change the refusals of the DSE compatibility
-# modes.
+# features (see NEWS.txt) are rejected while such a node is below DS 10, and LIKE restrictions, served by an index or
+# filtered, while it is below DS 22 (the messaging version of 5.0.10), such as Apache Cassandra nodes and DataStax nodes
+# before 5.0.10, which may match them as a plain "contains" and return wrong rows. This setting can also be set at
+# runtime through the StorageService MBean (setNewFeaturePeerVersionCheck). It doesn't change the refusals of the DSE
+# compatibility modes.
 # - messaging: the messaging versions of the nodes are checked.
-# - none: nothing is checked, and a read with these options or features fails on an older node. Only use it
-#   in a deployment that guarantees that every node runs the same build and messaging version, such as one without
-#   gossip.
+# - none: nothing is checked, and a read with these options or features fails on an older node, or gets wrong rows from
+#   it for LIKE. Only use it in a deployment that guarantees that every node runs the same build and messaging version,
+#   such as one without gossip.
 # new_feature_peer_version_check: messaging
 
 #####################
