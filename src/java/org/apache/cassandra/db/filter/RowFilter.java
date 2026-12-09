@@ -77,6 +77,7 @@ import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.transform.Transformation;
@@ -158,6 +159,8 @@ public class RowFilter
     public final FilterElement root;
     public final IndexHints indexHints;
     public final OptimizerOptions optimizerOptions;
+    // computed on first use, as reads ask for it for each partition
+    private Boolean hasStaticExpression;
     private final boolean needsReconciliation;
 
     protected RowFilter(FilterElement root, boolean needsReconciliation, IndexHints indexHints, OptimizerOptions optimizerOptions)
@@ -267,7 +270,8 @@ public class RowFilter
     }
 
     /**
-     * @return true if this filter contains an intersection on either any static column or two regular mutable columns
+     * @return true if this filter contains an intersection on either any static column, two regular mutable
+     *         columns, or multiple expressions against the same multi-cell collection column
      */
     public boolean isMutableIntersection()
     {
@@ -283,7 +287,10 @@ public class RowFilter
                 if (columns == null)
                     columns = new HashSet<>(exprs.size());
 
-                columns.add(e.column);
+                // A frozen collection is a single cell, so this doesn't apply to it.
+                if (!columns.add(e.column) && e.column.type.isMultiCell())
+                    return true;
+
                 if (columns.size() > 1)
                     return true;
             }
@@ -323,10 +330,22 @@ public class RowFilter
                 pk = partition.partitionKey();
 
                 // Short-circuit all partitions that won't match based on static and partition keys
-                if (!partitionLevelOperation.isSatisfiedBy(metadata, partition.partitionKey(), partition.staticRow(), nowInSec))
+                if (!partitionLevelOperation.isEmpty())
                 {
-                    partition.close();
-                    return null;
+                    // If we purge deletions when reconciliation is required, we hide information replica filtering
+                    // protection would require to filter rows that are no longer matches at the coordinator.
+                    Row staticRow = needsReconciliation() ? partition.staticRow() : partition.staticRow().purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.enforceStrictLiveness());
+
+                    // A null static row here just means the static row itself has nothing live left to offer, but we
+                    // still need to evaluate expressions against partition key columns.
+                    if (staticRow == null)
+                        staticRow = Rows.EMPTY_STATIC_ROW;
+
+                    if (!partitionLevelOperation.isSatisfiedBy(metadata, partition.partitionKey(), staticRow, nowInSec))
+                    {
+                        partition.close();
+                        return null;
+                    }
                 }
 
                 BaseRowIterator<?> iterator = partition instanceof UnfilteredRowIterator
@@ -480,6 +499,14 @@ public class RowFilter
     }
 
     public boolean hasStaticExpression()
+    {
+        Boolean cached = hasStaticExpression;
+        if (cached == null)
+            hasStaticExpression = cached = computeHasStaticExpression();
+        return cached;
+    }
+
+    private boolean computeHasStaticExpression()
     {
         for (Expression e : expressions())
             if (e.column().isStatic())
@@ -1826,9 +1853,9 @@ public class RowFilter
 
         private boolean contains(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
         {
-            assert column.type.isCollection();
+            assert column.type.unwrap().isCollection();
 
-            CollectionType<?> type = (CollectionType<?>) column.type;
+            CollectionType<?> type = (CollectionType<?>) column.type.unwrap();
 
             if (column.isComplex())
             {
@@ -1865,8 +1892,8 @@ public class RowFilter
 
         private boolean containsKey(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
         {
-            assert column.type.isCollection() && column.type instanceof MapType;
-            MapType<?, ?> mapType = (MapType<?, ?>) column.type;
+            assert column.type.unwrap() instanceof MapType;
+            MapType<?, ?> mapType = (MapType<?, ?>) column.type.unwrap();
             if (column.isComplex())
             {
                 if (analyzer != null)
@@ -1900,14 +1927,14 @@ public class RowFilter
             {
                 case CONTAINS:
                 case NOT_CONTAINS:
-                    assert type instanceof CollectionType;
-                    CollectionType<?> ct = (CollectionType<?>)type;
+                    assert type.unwrap() instanceof CollectionType;
+                    CollectionType<?> ct = (CollectionType<?>)type.unwrap();
                     type = ct.kind == CollectionType.Kind.SET ? ct.nameComparator() : ct.valueComparator();
                     break;
                 case CONTAINS_KEY:
                 case NOT_CONTAINS_KEY:
-                    assert type instanceof MapType;
-                    type = ((MapType<?, ?>)type).nameComparator();
+                    assert type.unwrap() instanceof MapType;
+                    type = ((MapType<?, ?>)type.unwrap()).nameComparator();
                     break;
                 case IN:
                 case NOT_IN:

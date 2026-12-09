@@ -141,6 +141,11 @@ public class Envelope
         public final Message.Type type;
         public final long bodySizeInBytes;
 
+        public static Header dummy(int streamId, Message.Type type)
+        {
+            return new Header(ProtocolVersion.CURRENT, Flag.deserialize(0), streamId, type, 0);
+        }
+
         private Header(ProtocolVersion version, EnumSet<Flag> flags, int streamId, Message.Type type, long bodySizeInBytes)
         {
             this.version = version;
@@ -189,12 +194,31 @@ public class Envelope
 
     public static class Decoder extends ByteToMessageDecoder
     {
-        private static final int MAX_TOTAL_LENGTH = DatabaseDescriptor.getNativeTransportMaxFrameSize();
+        private final long maxTotalLength;
+        private final long maxStartupTotalLength;
 
         private boolean discardingTooLongMessage;
         private long tooLongTotalLength;
+        private long tooLongMaxLength;
+        private Message.Type tooLongType;
         private long bytesToDiscard;
         private int tooLongStreamId;
+
+        public Decoder()
+        {
+            this(DatabaseDescriptor.getNativeTransportMaxFrameSize());
+        }
+
+        public Decoder(long maxTotalLength)
+        {
+            this(maxTotalLength, maxTotalLength);
+        }
+
+        public Decoder(long maxTotalLength, long maxStartupTotalLength)
+        {
+            this.maxTotalLength = maxTotalLength;
+            this.maxStartupTotalLength = maxStartupTotalLength;
+        }
 
         /**
          * Used by protocol V5 and later to extract a CQL message header from the buffer containing
@@ -242,8 +266,17 @@ public class Envelope
                 // This throws a protocol exception if the version number is unsupported,
                 // the opcode is unknown or invalid flags are set for the version
                 version = ProtocolVersion.decode(versionNum, DatabaseDescriptor.getNativeTransportAllowOlderProtocols());
-                decodedFlags = decodeFlags(version, flags);
+                decodedFlags = decodeFlags(version, flags, streamId);
                 type = Message.Type.fromOpcode(opcode, direction);
+                // Only STARTUP is bounded here. The size of any other message is not limited by the maximum frame size
+                // in V5 and later, it is limited by native_transport_max_message_size, which CQLMessageHandler enforces
+                // without closing the connection.
+                long totalLength = Header.LENGTH + bodyLength;
+                if (type == Message.Type.STARTUP && totalLength > maxStartupTotalLength)
+                {
+                    return new HeaderExtractionResult.Error(new ProtocolException(String.format("Request is too big: length %d exceeds maximum allowed length %d.",
+                                                                                                totalLength, maxStartupTotalLength)), streamId, bodyLength);
+                }
                 return new HeaderExtractionResult.Success(new Header(version, decodedFlags, streamId, type, bodyLength));
             }
             catch (ProtocolException e)
@@ -255,6 +288,10 @@ public class Envelope
                 // further errors and once it breaches its threshold for consecutive errors, it will
                 // cause the channel to be closed.
                 return new HeaderExtractionResult.Error(e, streamId, bodyLength);
+            }
+            catch (ErrorMessage.WrappedException e)
+            {
+                return new HeaderExtractionResult.Error((ProtocolException) e.getCause(), e.getStreamId(), bodyLength);
             }
         }
 
@@ -354,7 +391,8 @@ public class Envelope
             Message.Direction direction = Message.Direction.extractFromVersion(firstByte);
             int versionNum = firstByte & PROTOCOL_VERSION_MASK;
 
-            ProtocolVersion version;
+            ProtocolVersion version = null;
+            ProtocolException protocolException = null;
             
             try
             {
@@ -362,19 +400,43 @@ public class Envelope
             }
             catch (ProtocolException e)
             {
-                // Skip the remaining useless bytes. Otherwise the channel closing logic may try to decode again. 
-                buffer.skipBytes(readableBytes);
-                throw e;
+                // defer throw to attempt to extract the stream id
+                protocolException = e;
             }
 
             // Wait until we have the complete header
             if (readableBytes < Header.LENGTH)
+            {
+                if (protocolException != null)
+                {
+                    // Skip the remaining useless bytes. Otherwise the channel closing logic may try to decode again.
+                    buffer.skipBytes(readableBytes);
+                    // The header is incomplete, so there is no stream id to recover. Wrap with the unset
+                    // sentinel; the channel-level exception handler sees it has no routable stream id and
+                    // closes the connection rather than emit an unroutable error frame.
+                    throw protocolException;
+                }
                 return null;
+            }
 
             int flags = buffer.getByte(idx++);
-            EnumSet<Header.Flag> decodedFlags = decodeFlags(version, flags);
-
             int streamId = buffer.getShort(idx);
+
+            if (protocolException != null)
+            {
+                // Protocol versions 1 and 2 use a shorter header with a single-byte stream id. Reading a
+                // 16-bit stream id from such a header splices the stream id byte together with the opcode
+                // byte and recovers a bogus id, routing the error to a stream the client never used
+                // (CASSANDRA-21508). A v1/v2 client that downgrades would then never see the error and time
+                // out, so recover the stream id using the attempted version's header layout.
+                int recoveredStreamId = versionNum < ProtocolVersion.V3.asInt() ? buffer.getByte(idx) : streamId;
+                // Skip the remaining useless bytes. Otherwise the channel closing logic may try to decode again.
+                buffer.skipBytes(readableBytes);
+                throw ErrorMessage.wrap(protocolException, recoveredStreamId);
+            }
+
+            EnumSet<Header.Flag> decodedFlags = decodeFlags(version, flags, streamId);
+
             idx += 2;
 
             // This throws a protocol exceptions if the opcode is unknown
@@ -391,13 +453,16 @@ public class Envelope
             long bodyLength = buffer.getUnsignedInt(idx);
             idx += Header.BODY_LENGTH_SIZE;
 
+            long maxLength = type == Message.Type.STARTUP ? maxStartupTotalLength : maxTotalLength;
             long totalLength = bodyLength + Header.LENGTH;
-            if (totalLength > MAX_TOTAL_LENGTH)
+            if (totalLength > maxLength)
             {
                 // Enter the discard mode and discard everything received so far.
                 discardingTooLongMessage = true;
                 tooLongStreamId = streamId;
                 tooLongTotalLength = totalLength;
+                tooLongMaxLength = maxLength;
+                tooLongType = type;
                 bytesToDiscard = discard(buffer, totalLength);
                 if (bytesToDiscard <= 0)
                     fail();
@@ -420,13 +485,14 @@ public class Envelope
             return new Envelope(new Header(version, decodedFlags, streamId, type, bodyLength), body);
         }
 
-        private EnumSet<Header.Flag> decodeFlags(ProtocolVersion version, int flags)
+        private EnumSet<Header.Flag> decodeFlags(ProtocolVersion version, int flags, int streamId)
         {
             EnumSet<Header.Flag> decodedFlags = Header.Flag.deserialize(flags);
 
             if (version.isBeta() && !decodedFlags.contains(Header.Flag.USE_BETA))
-                throw new ProtocolException(String.format("Beta version of the protocol used (%s), but USE_BETA flag is unset", version),
-                                            version);
+                throw ErrorMessage.wrap(new ProtocolException(String.format("Beta version of the protocol used (%s), but USE_BETA flag is unset", version),
+                                                              version),
+                                        streamId);
             return decodedFlags;
         }
 
@@ -444,10 +510,17 @@ public class Envelope
         {
             // Reset to the initial state and throw the exception
             long tooLongTotalLength = this.tooLongTotalLength;
+            long tooLongMaxLength = this.tooLongMaxLength;
+            boolean tooLongStartup = this.tooLongType == Message.Type.STARTUP;
             this.tooLongTotalLength = 0;
+            this.tooLongMaxLength = 0;
+            this.tooLongType = null;
             discardingTooLongMessage = false;
-            String msg = String.format("Request is too big: length %d exceeds maximum allowed length %d.", tooLongTotalLength, MAX_TOTAL_LENGTH);
-            throw ErrorMessage.wrap(new InvalidRequestException(msg), tooLongStreamId);
+            String msg = String.format("Request is too big: length %d exceeds maximum allowed length %d.", tooLongTotalLength, tooLongMaxLength);
+            // An oversized STARTUP is a protocol error, as every other STARTUP rejection is, including the same check
+            // in extractHeader for V5. Any other oversized request keeps reporting INVALID as it always has.
+            RuntimeException error = tooLongStartup ? new ProtocolException(msg) : new InvalidRequestException(msg);
+            throw ErrorMessage.wrap(error, tooLongStreamId);
         }
     }
 
