@@ -900,6 +900,71 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         return Transformation.apply(iterator, new UpdateSstablesIterated());
     }
 
+    /**
+     * A read by name stops at the first sstable older than the live primary key liveness info and the queried cells of
+     * each requested row (see {@link #queryMemtableAndSSTablesInTimestampOrder}), so whether its response has the data
+     * of a row older than all of those depends on the max timestamps of the replica's sstables. Its digest leaves that
+     * data out: replicas whose responses differ only by it return the same result. Of such a row whose liveness info has
+     * no TTL, it also leaves out the cells of the not queried columns older than that liveness info, which a source can
+     * drop when it holds that liveness info and keeps otherwise (see
+     * {@link DeserializationHelper#dropsOlderNotQueriedCells}): that liveness info is enough to tell that the row exists.
+     */
+    @Override
+    UnfilteredPartitionIterator digestedData(UnfilteredPartitionIterator data)
+    {
+        // Once the digests of the full replicas match, the coordinator reconciles the transient replicas' data with
+        // that of only one of them
+        if (!(clusteringIndexFilter() instanceof ClusteringIndexNamesFilter)
+            || queriesMulticellType()
+            || Keyspace.open(metadata().keyspace).getReplicationStrategy().hasTransientReplicas())
+            return data;
+
+        return Transformation.apply(data, new Transformation<UnfilteredRowIterator>()
+        {
+            @Override
+            protected UnfilteredRowIterator applyToPartition(UnfilteredRowIterator partition)
+            {
+                return Transformation.apply(partition, this);
+            }
+
+            @Override
+            protected Row applyToRow(Row row)
+            {
+                return withoutDataOlderThanQueriedData(row);
+            }
+        });
+    }
+
+    private Row withoutDataOlderThanQueriedData(Row row)
+    {
+        LivenessInfo liveness = row.primaryKeyLivenessInfo();
+        if (liveness.isEmpty() || !liveness.isLive(nowInSec()))
+            return row;
+
+        long oldest = liveness.timestamp();
+        for (ColumnMetadata column : columnFilter().queriedColumns().regulars)
+        {
+            // a queried cell without a value digests like a not queried one, whose value the sources skip, so those
+            // that tell them apart stay in the digest
+            Cell<?> cell = row.getCell(column);
+            if (cell == null || cell.valueSize() == 0)
+                return row;
+            oldest = Math.min(oldest, cell.timestamp());
+        }
+        if (!liveness.isExpiring() && !columnFilter().allFetchedColumnsAreQueried())
+            row = row.filter(columnFilter(), metadata());
+        long purgedBefore = oldest;
+        Row.Deletion deletion = row.deletion().time().markedForDeleteAt() < purgedBefore ? Row.Deletion.LIVE : row.deletion();
+        return row.transformAndFilter(liveness, deletion, data -> {
+            if (data.column().isSimple())
+                return ((Cell<?>) data).timestamp() < purgedBefore ? null : data;
+
+            ComplexColumnData complex = (ComplexColumnData) data;
+            DeletionTime complexDeletion = complex.complexDeletion().markedForDeleteAt() < purgedBefore ? DeletionTime.LIVE : complex.complexDeletion();
+            return complex.transformAndFilter(complexDeletion, cell -> cell.timestamp() < purgedBefore ? null : cell);
+        });
+    }
+
     private boolean queriesMulticellType()
     {
         for (ColumnMetadata column : columnFilter().queriedColumns())
