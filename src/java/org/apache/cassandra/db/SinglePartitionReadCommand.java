@@ -638,20 +638,37 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         if (Tracing.traceSinglePartitions())
             Tracing.trace("Executing single-partition query on {}; stage READ pending: {}, active: {}", cfs.name, Stage.READ.getPendingTaskCount(), Stage.READ.getActiveTaskCount());
 
-        return queryMemtableAndDiskInternal(cfs, view, rowTransformer, executionController, System.nanoTime());
+        return queryMemtableAndDiskInternal(cfs, view, rowTransformer, executionController, System.nanoTime(), true);
     }
 
+    /**
+     * Queries memtables and sstables like {@link #queryMemtableAndDisk} for a read that is part of another one, without
+     * recording the sstables iterated and the read samples.
+     *
+     * @param view the sources of the read, or null to select them
+     */
+    UnfilteredRowIterator queryMemtableAndDiskWithoutSSTablesIterated(ColumnFamilyStore cfs,
+                                                                      @Nullable ColumnFamilyStore.ViewFragment view,
+                                                                      @Nullable Function<Object, Transformation<BaseRowIterator<?>>> rowTransformer,
+                                                                      ReadExecutionController controller)
+    {
+        assert controller != null && controller.validForReadOn(cfs);
+        if (view == null)
+            view = cfs.select(View.select(SSTableSet.LIVE, partitionKey()));
+        return queryMemtableAndDiskInternal(cfs, view, rowTransformer, controller, System.nanoTime(), false);
+    }
 
     private UnfilteredRowIterator queryMemtableAndDiskInternal(ColumnFamilyStore cfs, ReadExecutionController controller, long startTimeNanos)
     {
         var view = cfs.select(View.select(SSTableSet.LIVE, partitionKey()));
-        return queryMemtableAndDiskInternal(cfs, view, null, controller, startTimeNanos);
+        return queryMemtableAndDiskInternal(cfs, view, null, controller, startTimeNanos, true);
     }
     private UnfilteredRowIterator queryMemtableAndDiskInternal(ColumnFamilyStore cfs,
                                                                ColumnFamilyStore.ViewFragment view,
                                                                Function<Object, Transformation<BaseRowIterator<?>>> rowTransformer,
                                                                ReadExecutionController controller,
-                                                               long startTimeNanos)
+                                                               long startTimeNanos,
+                                                               boolean recordSSTablesIterated)
     {
         /*
          * We have 2 main strategies:
@@ -675,7 +692,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
             && !queriesMulticellType()
             && !controller.isTrackingRepairedStatus())
         {
-            return queryMemtableAndSSTablesInTimestampOrder(cfs, view, rowTransformer, (ClusteringIndexNamesFilter)clusteringIndexFilter(), controller, startTimeNanos);
+            return queryMemtableAndSSTablesInTimestampOrder(cfs, view, rowTransformer, (ClusteringIndexNamesFilter)clusteringIndexFilter(), controller, startTimeNanos, recordSSTablesIterated);
         }
 
         if (Tracing.traceSinglePartitions())
@@ -797,7 +814,11 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
 
             List<UnfilteredRowIterator> iterators = inputCollector.finalizeIterators(cfs, nowInSec(), controller.oldestUnrepairedTombstone());
             UnfilteredRowIterators.MergeListener mergeListener = iterators.size() > 1 ? readAgainListener(cfs, view, rowTransformer, controller, partitionKey()) : null;
-            return withSSTablesIterated(iterators, mergeListener, controller, view.sstables.size(), cfs.metric, metricsCollector, startTimeNanos);
+            @SuppressWarnings("resource") //  Closed through the closing of the result of the caller method.
+            UnfilteredRowIterator merged = mergeListener == null
+                                           ? UnfilteredRowIterators.merge(iterators)
+                                           : UnfilteredRowIterators.merge(iterators, mergeListener);
+            return recordSSTablesIterated ? withSSTablesIterated(merged, controller, view.sstables.size(), cfs.metric, metricsCollector, startTimeNanos) : merged;
         }
         catch (RuntimeException | Error e)
         {
@@ -860,23 +881,6 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
      * Note that we cannot use the Transformations framework because they greedily get the static row, which
      * would cause all iterators to be initialized and hence all sstables to be accessed.
      */
-    @SuppressWarnings("resource")
-    private UnfilteredRowIterator withSSTablesIterated(List<UnfilteredRowIterator> iterators,
-                                                       UnfilteredRowIterators.MergeListener mergeListener,
-                                                       ReadExecutionController controller,
-                                                       int totalIntersectingSSTables,
-                                                       TableMetrics metrics,
-                                                       SSTableReadMetricsCollector metricsCollector,
-                                                       long startTimeNanos)
-    {
-        @SuppressWarnings("resource") //  Closed through the closing of the result of the caller method.
-        UnfilteredRowIterator merged = mergeListener == null
-                                       ? UnfilteredRowIterators.merge(iterators)
-                                       : UnfilteredRowIterators.merge(iterators, mergeListener);
-
-        return withSSTablesIterated(merged, controller, totalIntersectingSSTables, metrics, metricsCollector, startTimeNanos);
-    }
-
     private UnfilteredRowIterator withSSTablesIterated(UnfilteredRowIterator iterator,
                                                        ReadExecutionController controller,
                                                        int totalIntersectingSSTables,
@@ -984,7 +988,8 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                                                                            Function<Object, Transformation<BaseRowIterator<?>>> rowTransformer,
                                                                            ClusteringIndexNamesFilter filter,
                                                                            ReadExecutionController controller,
-                                                                           long startTimeNanos)
+                                                                           long startTimeNanos,
+                                                                           boolean recordSSTablesIterated)
     {
         if (Tracing.traceSinglePartitions())
             Tracing.trace("Acquiring sstable references");
@@ -1093,7 +1098,8 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
 
         if (result == null || result.isEmpty())
         {
-            cfs.metric.updateSSTableIterated(metricsCollector.getMergedSSTables(), view.sstables.size(), System.nanoTime() - startTimeNanos);
+            if (recordSSTablesIterated)
+                cfs.metric.updateSSTableIterated(metricsCollector.getMergedSSTables(), view.sstables.size(), System.nanoTime() - startTimeNanos);
             return EmptyIterators.unfilteredRow(metadata(), partitionKey(), false);
         }
 
@@ -1111,7 +1117,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                 }
             });
         }
-        return withSSTablesIterated(iterator, controller, view.sstables.size(), cfs.metric, metricsCollector, startTimeNanos);
+        return recordSSTablesIterated ? withSSTablesIterated(iterator, controller, view.sstables.size(), cfs.metric, metricsCollector, startTimeNanos) : iterator;
 
     }
 

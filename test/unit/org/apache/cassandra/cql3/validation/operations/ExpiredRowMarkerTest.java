@@ -26,6 +26,9 @@ import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+import javax.management.openmbean.CompositeData;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -37,6 +40,7 @@ import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
@@ -48,6 +52,7 @@ import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.metrics.Sampler;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.ClientState;
@@ -260,7 +265,7 @@ public class ExpiredRowMarkerTest extends CQLTester
 
     /**
      * A row whose older cell is in four sstables, each with a newer row marker without TTL, superseded by an expired
-     * row marker, is read again once by a read by name.
+     * row marker, is read again once by a read by name, which records one sstables per read entry and one READS sample.
      */
     @Test
     public void testRowWithSupersededMarkersReadAgainOnce() throws Throwable
@@ -277,14 +282,26 @@ public class ExpiredRowMarkerTest extends CQLTester
         execute(EXPIRING_MARKER.replace("TIMESTAMP 10", "TIMESTAMP 100"));
         awaitMarkerExpiry();
 
-        var reads = getCurrentColumnFamilyStore().metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        var reads = cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram();
         long before = reads.getCount();
+        long sstableReadsBefore = sstableReads();
         assertRows(execute("SELECT k, c, x FROM %s WHERE k = 2 AND c = 1"), row(2, 1, null));
-        long oneRead = reads.getCount() - before;
+        assertEquals(before + 1, reads.getCount());
+        assertEquals(sstableReadsBefore + 4, sstableReads());
 
-        before = reads.getCount();
+        cfs.beginLocalSampling("READS", 5, 240000);
+        sstableReadsBefore = sstableReads();
         assertRows(execute("SELECT k, c, x FROM %s WHERE k = 1 AND c = 1"), row(1, 1, null));
-        assertEquals(oneRead + 1, reads.getCount() - before);
+        assertEquals(before + 2, reads.getCount());
+        // the read and the read again each read the row from every sstable
+        assertEquals(sstableReadsBefore + 8, sstableReads());
+        Sampler.samplerExecutor.submit(() -> {}).get(60, TimeUnit.SECONDS);
+
+        List<CompositeData> samples = cfs.finishLocalSampling("READS", 5);
+        assertEquals(1, samples.size());
+        assertEquals("1", samples.get(0).get("value"));
+        assertEquals(1L, samples.get(0).get("count"));
     }
 
     /**
@@ -660,6 +677,11 @@ public class ExpiredRowMarkerTest extends CQLTester
     private static String withMemtable(String memtable)
     {
         return " WITH memtable = { 'class' : '" + memtable + "' }";
+    }
+
+    private long sstableReads()
+    {
+        return getCurrentColumnFamilyStore().getLiveSSTables().stream().mapToLong(sstable -> sstable.getReadMeter().count()).sum();
     }
 
     /** Also waits for the expired row marker to be purgeable with gc_grace_seconds = 0. */

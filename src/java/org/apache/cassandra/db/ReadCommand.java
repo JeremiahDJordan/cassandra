@@ -1027,9 +1027,7 @@ public abstract class ReadCommand extends AbstractReadQuery
         ClusteringIndexNamesFilter filter = new ClusteringIndexNamesFilter(FBUtilities.singleton(merged.clustering(), metadata().comparator), false);
         SinglePartitionReadCommand command = SinglePartitionReadCommand.create(metadata(), nowInSec(), partitionKey, ColumnFilter.all(metadata()), filter);
         ReadExecutionController readAgainController = controller.withoutRepairedDataTracking();
-        try (UnfilteredRowIterator partition = view == null
-                                               ? command.queryMemtableAndDisk(cfs, readAgainController)
-                                               : command.queryMemtableAndDisk(cfs, view, rowTransformer, readAgainController))
+        try (UnfilteredRowIterator partition = command.queryMemtableAndDiskWithoutSSTablesIterated(cfs, view, rowTransformer, readAgainController))
         {
             while (partition.hasNext())
             {
