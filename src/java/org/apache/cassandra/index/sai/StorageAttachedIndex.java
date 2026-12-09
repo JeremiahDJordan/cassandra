@@ -963,7 +963,8 @@ public class StorageAttachedIndex implements Index
         logger.debug(indexIdentifier.logMessage("Stopping active compactions to make sure all sstables are indexed after initial build."));
         CompactionManager.instance.interruptCompactionFor(Collections.singleton(baseCfs.metadata()),
                                                           ssTableReader -> true,
-                                                          true);
+                                                          true,
+                                                          false);
 
         // Force another flush to make sure on disk index is generated for memtable data before marking it queryable.
         // In the case of offline scrub, there are no live memtables.
