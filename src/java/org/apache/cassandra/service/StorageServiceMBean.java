@@ -433,6 +433,12 @@ public interface StorageServiceMBean extends NotificationEmitter
     public int scrub(boolean disableSnapshot, boolean skipCorrupted, boolean checkData, String overwriteTTLMode, boolean bumpTTLTimestamp, int jobs, String keyspaceName, String... columnFamilies) throws IOException, ExecutionException, InterruptedException;
 
     /**
+     * @param rewriteTrieForm on tables that use a trie memtable, rewrite the keys into the form that memtable reads
+     *                        them back in
+     */
+    public int scrub(boolean disableSnapshot, boolean skipCorrupted, boolean checkData, String overwriteTTLMode, boolean bumpTTLTimestamp, boolean rewriteTrieForm, int jobs, String keyspaceName, String... columnFamilies) throws IOException, ExecutionException, InterruptedException;
+
+    /**
      * Verify (checksums of) the given keyspace.
      * If tableNames array is empty, all CFs are verified.
      *
