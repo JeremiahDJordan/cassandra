@@ -19,6 +19,7 @@
 package org.apache.cassandra.index.sai.cql;
 
 import java.math.BigInteger;
+import java.util.Collections;
 
 import com.datastax.driver.core.ResultSet;
 
@@ -47,6 +48,15 @@ public class UnindexedExpressionsTest extends SAITester
             assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v1 IN (00000000-0000-4000-8000-000000000001, 00000000-0000-4000-8000-000000000002) AND v2 = 1 ALLOW FILTERING"), row(1), row(2));
             assertTrue(execute("SELECT k FROM %s WHERE v1 IN (00000000-0000-4000-8000-000000000003, 00000000-0000-4000-8000-000000000004) AND v2 = 1 ALLOW FILTERING").isEmpty());
         });
+    }
+
+    @Test
+    public void emptyInOnUnindexedDecimal() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, d decimal, v int)");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+        execute("INSERT INTO %s (k, d, v) VALUES (0, 1.1, 1)");
+        beforeAndAfterFlush(() -> assertEmpty(execute("SELECT k FROM %s WHERE d IN ? AND v = 1 ALLOW FILTERING", Collections.emptyList())));
     }
 
     @Test

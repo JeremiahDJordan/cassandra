@@ -194,10 +194,16 @@ public abstract class Expression
             case LIKE_SUFFIX:
             case LIKE_MATCHES:
             case LIKE_CONTAINS:
-            case IN:
                 lower = new Bound(value, indexTermType, true);
                 upper = lower;
                 operator = IndexOperator.valueOf(op);
+                break;
+
+            case IN:
+                // the values of an IN are packed in a list, which is not an index term
+                lower = new Bound(new Value(value, value), true);
+                upper = lower;
+                operator = IndexOperator.IN;
                 break;
 
             case LTE:
@@ -561,8 +567,13 @@ public abstract class Expression
 
         public Value(ByteBuffer value, IndexTermType indexTermType)
         {
-            this.raw = value;
-            this.encoded = indexTermType.asIndexBytes(value);
+            this(value, indexTermType.asIndexBytes(value));
+        }
+
+        private Value(ByteBuffer raw, ByteBuffer encoded)
+        {
+            this.raw = raw;
+            this.encoded = encoded;
         }
 
         @Override
