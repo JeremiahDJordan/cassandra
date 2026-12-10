@@ -252,6 +252,11 @@ Upgrading
     - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
     return the same value as the address column. This avoids the risk of client connections overwhelming
     DNS. (CASSANDRA-21539)
+    - The jamm java agent is now built from the Cassandra source tree and ships as lib/cassandra-jamm-<version>.jar,
+      where <version> is the Cassandra version, instead of lib/jamm-0.4.0.jar. A customised cassandra-env.sh that
+      names lib/jamm-0.4.0.jar must be updated, otherwise Cassandra fails to start, and so must a customised
+      cassandra.in.sh, otherwise nodetool and the offline tools fail to start. The cassandra-all artifact depends on
+      org.apache.cassandra:cassandra-jamm instead of com.github.jbellis:jamm. (CASSANDRA-21954)
 
 Deprecation
 -----------
