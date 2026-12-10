@@ -17,63 +17,151 @@ package org.apache.cassandra.db.commitlog;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
-
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
+import java.nio.channels.FileLock;
+import java.nio.channels.ReadableByteChannel;
+import java.nio.channels.WritableByteChannel;
 
 /**
- * A mock {@link FileChannel} over a byte array. Each write writes at most {@code maxWrite} bytes, and the write
- * numbered {@code failingWrite} (counting from 1) throws instead.
+ * A file channel that writes at most {@link #maxWrite} bytes at a time and, once {@link #spaceLeft} bytes have been
+ * written, fails writes as on a full disk.
  */
-class ShortWriteChannel
+class ShortWriteChannel extends FileChannel
 {
-    final byte[] file;
-    final FileChannel channel = mock(FileChannel.class);
-    private final int maxWrite;
-    private final int failingWrite;
-    private int writes;
-    private long position;
+    private final FileChannel channel;
+    int maxWrite = Integer.MAX_VALUE;
+    long spaceLeft = Long.MAX_VALUE;
 
-    ShortWriteChannel(int size, int maxWrite) throws IOException
+    ShortWriteChannel(FileChannel channel)
     {
-        this(size, maxWrite, 0);
+        this.channel = channel;
     }
 
-    ShortWriteChannel(int size, int maxWrite, int failingWrite) throws IOException
+    @Override
+    public int write(ByteBuffer src, long position) throws IOException
     {
-        this.file = new byte[size];
-        this.maxWrite = maxWrite;
-        this.failingWrite = failingWrite;
-        when(channel.isOpen()).thenReturn(true);
-        when(channel.position()).thenAnswer(invocation -> position);
-        when(channel.position(anyLong())).thenAnswer(invocation -> {
-            position = invocation.getArgument(0);
-            return channel;
-        });
-        when(channel.write(any(ByteBuffer.class), anyLong())).thenAnswer(invocation -> write(new ByteBuffer[]{ invocation.getArgument(0) }, invocation.getArgument(1)));
-        when(channel.write(any(ByteBuffer.class))).thenAnswer(invocation -> advance(write(new ByteBuffer[]{ invocation.getArgument(0) }, position)));
-        when(channel.write(any(ByteBuffer[].class))).thenAnswer(invocation -> (long) advance(write(invocation.getArgument(0), position)));
+        return write(src, position, maxWrite);
     }
 
-    private int advance(int length)
+    private int write(ByteBuffer src, long position, long max) throws IOException
     {
-        position += length;
-        return length;
-    }
-
-    private int write(ByteBuffer[] srcs, long offset) throws IOException
-    {
-        if (++writes == failingWrite)
+        if (spaceLeft == 0 && src.hasRemaining())
             throw new IOException("No space left on device");
-        int length = 0;
-        for (ByteBuffer src : srcs)
+        ByteBuffer part = src.duplicate();
+        part.limit(part.position() + (int) Math.min(part.remaining(), Math.min(max, spaceLeft)));
+        int written = channel.write(part, position);
+        src.position(part.position());
+        spaceLeft -= written;
+        return written;
+    }
+
+    @Override
+    public int write(ByteBuffer src) throws IOException
+    {
+        int written = write(src, channel.position());
+        channel.position(channel.position() + written);
+        return written;
+    }
+
+    @Override
+    public long write(ByteBuffer[] srcs, int offset, int length) throws IOException
+    {
+        long written = 0;
+        for (int i = offset; i < offset + length && written < maxWrite && (written == 0 || spaceLeft > 0); i++)
         {
-            while (src.hasRemaining() && length < maxWrite)
-                file[(int) offset + length++] = src.get();
+            int count = write(srcs[i], channel.position(), maxWrite - written);
+            channel.position(channel.position() + count);
+            written += count;
+            if (srcs[i].hasRemaining())
+                break;
         }
-        return length;
+        return written;
+    }
+
+    @Override
+    public int read(ByteBuffer dst) throws IOException
+    {
+        return channel.read(dst);
+    }
+
+    @Override
+    public long read(ByteBuffer[] dsts, int offset, int length) throws IOException
+    {
+        return channel.read(dsts, offset, length);
+    }
+
+    @Override
+    public int read(ByteBuffer dst, long position) throws IOException
+    {
+        return channel.read(dst, position);
+    }
+
+    @Override
+    public long position() throws IOException
+    {
+        return channel.position();
+    }
+
+    @Override
+    public FileChannel position(long newPosition) throws IOException
+    {
+        channel.position(newPosition);
+        return this;
+    }
+
+    @Override
+    public long size() throws IOException
+    {
+        return channel.size();
+    }
+
+    @Override
+    public FileChannel truncate(long size) throws IOException
+    {
+        channel.truncate(size);
+        return this;
+    }
+
+    @Override
+    public void force(boolean metaData) throws IOException
+    {
+        channel.force(metaData);
+    }
+
+    @Override
+    public long transferTo(long position, long count, WritableByteChannel target) throws IOException
+    {
+        return channel.transferTo(position, count, target);
+    }
+
+    @Override
+    public long transferFrom(ReadableByteChannel src, long position, long count)
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public MappedByteBuffer map(MapMode mode, long position, long size) throws IOException
+    {
+        return channel.map(mode, position, size);
+    }
+
+    @Override
+    public FileLock lock(long position, long size, boolean shared) throws IOException
+    {
+        return channel.lock(position, size, shared);
+    }
+
+    @Override
+    public FileLock tryLock(long position, long size, boolean shared) throws IOException
+    {
+        return channel.tryLock(position, size, shared);
+    }
+
+    @Override
+    protected void implCloseChannel() throws IOException
+    {
+        channel.close();
     }
 }
