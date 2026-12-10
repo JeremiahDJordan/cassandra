@@ -890,7 +890,8 @@ public interface Row extends Unfiltered, Iterable<ColumnData>, IMeasurableMemory
                         complexCells.add(cd.iterator());
                     }
 
-                    if (complexDeletion.supersedes(activeDeletion))
+                    // kept unless the active deletion supersedes it, as BTreeRow.Reconciler and the row filters keep it
+                    if (!complexDeletion.isLive() && !activeDeletion.supersedes(complexDeletion))
                     {
                         cellReducer.setActiveDeletion(complexDeletion);
                         complexBuilder.addComplexDeletion(complexDeletion);
