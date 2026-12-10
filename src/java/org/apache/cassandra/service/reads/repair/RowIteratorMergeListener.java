@@ -133,7 +133,7 @@ public class RowIteratorMergeListener<E extends Endpoints<E>>
 
             public void onComplexDeletion(int i, Clustering<?> clustering, ColumnMetadata column, DeletionTime merged, DeletionTime original)
             {
-                if (merged != null && !merged.equals(original))
+                if (merged != null && !merged.isLive() && !merged.equals(original))
                     currentRow(i, clustering).addComplexDeletion(column, merged);
             }
 

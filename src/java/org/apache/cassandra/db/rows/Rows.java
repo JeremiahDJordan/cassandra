@@ -304,7 +304,9 @@ public abstract class Rows
                     DeletionTime updateDt = updateData == null ? DeletionTime.LIVE : updateData.complexDeletion();
 
                     DeletionTime maxDt = updateDt.supersedes(deletion) ? updateDt : deletion;
-                    if (existingDt.supersedes(maxDt))
+                    // a collection deletion equal to the row's covering deletion is kept, as Row.Merger keeps it, unless
+                    // the update holds it too
+                    if (!existingDt.isLive() && existingDt.supersedes(updateDt) && !deletion.supersedes(existingDt))
                     {
                         builder.addComplexDeletion(column, existingDt);
                         maxDt = existingDt;

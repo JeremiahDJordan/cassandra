@@ -19,6 +19,7 @@
 package org.apache.cassandra.distributed.test;
 
 import java.net.InetSocketAddress;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
@@ -474,6 +475,37 @@ public class ReadRepairTest extends TestBaseImpl
             cluster.get(3).executeInternal("DELETE FROM distributed_test_keyspace.tbl0 USING TIMESTAMP 2 WHERE pk=?;", pk);
             assertRows(cluster.coordinator(1).execute("SELECT * FROM distributed_test_keyspace.tbl0 WHERE pk=? AND ck>=? AND ck<?;",
                                                       ConsistencyLevel.ALL, pk, 1L, 3L));
+        }
+    }
+
+    @Test
+    public void testReadRepairDoesNotWriteLiveComplexDeletion() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.create(3)))
+        {
+            String table = KEYSPACE + ".live_complex_del";
+            cluster.schemaChange("CREATE TABLE " + table + " (pk int PRIMARY KEY, a int, s set<int>, t set<int>) WITH read_repair = 'BLOCKING'");
+
+            cluster.coordinator(1).execute("UPDATE " + table + " USING TIMESTAMP 40 SET s = {1} WHERE pk = 0", ALL);
+            cluster.coordinator(1).execute("UPDATE " + table + " USING TIMESTAMP 60 SET s = s + {2} WHERE pk = 0", ALL);
+            cluster.forEach(i -> i.flush(KEYSPACE));
+
+            // Partition deletion at 50 on node 1 supersedes the complex deletion at 39 while element 2 at 60 remains live;
+            // t = {5} at 60 adds a non-live complex deletion on the same row.
+            cluster.get(1).executeInternal("DELETE FROM " + table + " USING TIMESTAMP 50 WHERE pk = 0");
+            cluster.get(1).executeInternal("UPDATE " + table + " USING TIMESTAMP 60 SET a = 1, t = {5} WHERE pk = 0");
+
+            String select = "SELECT * FROM " + table + " WHERE pk = 0";
+            Object[] repaired = row(0, 1, Collections.singleton(2), Collections.singleton(5));
+            assertRows(cluster.coordinator(2).execute(select, ALL), repaired);
+            for (int n = 1; n <= 3; n++)
+                assertRows(cluster.get(n).executeInternal(select), repaired);
+
+            cluster.coordinator(1).execute("DELETE FROM " + table + " USING TIMESTAMP 70 WHERE pk = 0", ALL);
+            cluster.coordinator(1).execute("INSERT INTO " + table + " (pk, a) VALUES (0, 2) USING TIMESTAMP 80", ALL);
+
+            for (int n = 1; n <= 3; n++)
+                assertRows(cluster.get(n).executeInternal(select), row(0, 2, null, null));
         }
     }
 
