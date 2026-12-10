@@ -269,6 +269,10 @@ public class TableMetrics
     public final Counter speculativeRetriesOverBudget;
     /** Speculated above speculative_retry_budget_percent, as most speculative retries in flight wait for the same replica */
     public final Counter speculativeRetriesAroundSlowReplica;
+    /** Single-partition reads whose replicas read_replica_load_balancing_enabled put in another order than the snitch */
+    public final Counter replicaLoadReordered;
+    /** Speculative retries read_replica_load_balancing_enabled sent to another replica than the next in plan order */
+    public final Counter replicaLoadBackupRedirected;
     public final Gauge<Long> speculativeSampleLatencyNanos;
 
     public final Counter additionalWrites;
@@ -865,6 +869,8 @@ public class TableMetrics
         speculativeInsufficientReplicas = createTableCounter("SpeculativeInsufficientReplicas");
         speculativeRetriesOverBudget = createTableCounter("SpeculativeRetriesOverBudget");
         speculativeRetriesAroundSlowReplica = createTableCounter("SpeculativeRetriesAroundSlowReplica");
+        replicaLoadReordered = createTableCounter("ReplicaLoadReordered");
+        replicaLoadBackupRedirected = createTableCounter("ReplicaLoadBackupRedirected");
         speculativeSampleLatencyNanos = createTableGauge("SpeculativeSampleLatencyNanos", () -> MICROSECONDS.toNanos(cfs.speculationThresholdMicros(DatabaseDescriptor.getSpeculativeRetryReplicaLatencyEnabled())));
 
         additionalWrites = createTableCounter("AdditionalWrites");

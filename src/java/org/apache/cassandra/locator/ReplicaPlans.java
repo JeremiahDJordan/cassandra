@@ -66,6 +66,7 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.reads.AlwaysSpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.ReadCoordinator;
+import org.apache.cassandra.service.reads.ReplicaLoad;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
@@ -928,8 +929,17 @@ public class ReplicaPlans
     {
         AbstractReplicationStrategy replicationStrategy = keyspace.getReplicationStrategy();
         ReplicaLayout.ForTokenRead forTokenReadLiveAndDown = ReplicaLayout.forTokenReadSorted(metadata, keyspace, replicationStrategy, tableId, token, coordinator);
-        ReplicaLayout.ForTokenRead forTokenReadLive = forTokenReadLiveAndDown.filter(FailureDetector.isReplicaAlive);
-        EndpointsForToken candidates = candidatesForRead(keyspace, indexQueryPlan, consistencyLevel, forTokenReadLive.all());
+        EndpointsForToken live = forTokenReadLiveAndDown.filter(FailureDetector.isReplicaAlive).all();
+        if (DatabaseDescriptor.getReadReplicaLoadBalancingEnabled() && !replicationStrategy.hasTransientReplicas())
+        {
+            EndpointsForToken sorted = ReplicaLoad.instance.sorted(live);
+            if (sorted != live)
+            {
+                keyspace.getColumnFamilyStore(tableId).metric.replicaLoadReordered.inc();
+                live = sorted;
+            }
+        }
+        EndpointsForToken candidates = candidatesForRead(keyspace, indexQueryPlan, consistencyLevel, live);
         EndpointsForToken contacts = contactForRead(metadata.locator, replicationStrategy, consistencyLevel, retry.equals(AlwaysSpeculativeRetryPolicy.INSTANCE), candidates);
 
         if (throwOnInsufficientLiveReplicas)

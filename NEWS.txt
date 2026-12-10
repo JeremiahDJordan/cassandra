@@ -186,6 +186,17 @@ New features
       threshold, alone or in MIN/MAX, keeps its value but also counts from when the requests were sent and is subject to
       the limit; ALWAYS is unchanged, read repair's additional reads use the threshold but not the limit, and
       CoordinatorReadLatency itself is unchanged. (CASSANDRA-20743)
+    - read_replica_load_balancing_enabled (false by default, also settable through the StorageProxy MBean) moves
+      single-partition reads off replicas that have more of this coordinator's read requests in flight. A read's
+      replicas keep the snitch's order, except that a replica moves ahead of equally close ones (by the configured
+      snitch: same rack or datacenter, never ahead of the local node) that have more requests in flight by more than
+      dynamic_snitch_badness_threshold; speculative retries go to such a replica too when there are at least two to
+      choose from, except for reads that use an index. A replica that pauses or slows down gathers requests in flight,
+      so reads leave it within a few requests and come back once it answers. The ReplicaLoadReordered table metric
+      counts the reads whose replica order it changed, ReplicaLoadBackupRedirected the speculative retries it sent
+      elsewhere, and StorageProxy's ReplicaReadsOutstanding shows the requests in flight per replica, which leave out
+      read repair's and replica filtering protection's. Range reads, keyspaces with transient replicas, and the dynamic
+      snitch itself are unchanged. (CASSANDRA-XXXXX)
 Upgrading
 ---------
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
