@@ -1,3 +1,6 @@
+/*
+ * From jamm (https://github.com/jbellis/jamm), modified for Apache Cassandra.
+ */
 package org.github.jamm.strategies;
 
 import java.util.ArrayList;
@@ -13,7 +16,11 @@ import static org.github.jamm.MemoryMeter.Guess.INSTRUMENTATION;
 import static org.github.jamm.MemoryMeter.Guess.INSTRUMENTATION_AND_SPECIFICATION;
 import static org.github.jamm.MemoryMeter.Guess.SPECIFICATION;
 import static org.github.jamm.MemoryMeter.Guess.UNSAFE;
-import static org.junit.Assert.*;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class MemoryMeterStrategiesTest {
 
@@ -59,6 +66,16 @@ public class MemoryMeterStrategiesTest {
 
         guesses = Arrays.asList(INSTRUMENTATION_AND_SPECIFICATION, INSTRUMENTATION);
         assertInvalidOrder(strategies, guesses);
+    }
+
+    @Test
+    public void testSpecificationDoesNotUseUnsafe() {
+        assertTrue(UNSAFE.requireUnsafe());
+        assertFalse(SPECIFICATION.requireUnsafe());
+        assertFalse(SPECIFICATION.requireInstrumentation());
+
+        MemoryMeterStrategies strategies = MemoryMeterStrategies.getInstance();
+        assertNotSame(strategies.getStrategy(Arrays.asList(UNSAFE)), strategies.getStrategy(Arrays.asList(SPECIFICATION)));
     }
 
     private void assertInvalidOrder(MemoryMeterStrategies strategies, List<Guess> guesses) {
