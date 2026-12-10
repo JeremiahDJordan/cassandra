@@ -65,6 +65,7 @@ import org.apache.cassandra.index.IndexStatusManager;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.reads.AlwaysSpeculativeRetryPolicy;
+import org.apache.cassandra.service.reads.ReplicaLoad;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -735,6 +736,14 @@ public class ReplicaPlans
         IEndpointSnitch endpointSnitch = DatabaseDescriptor.getEndpointSnitch();
         EndpointsForToken candidates = candidatesForRead(keyspace, indexQueryPlan, consistencyLevel, ReplicaLayout.forTokenReadLiveSorted(replicationStrategy, token).natural())
                                        .filter(endpointSnitch.filterByAffinityForReads(keyspace.getName()));
+        if (DatabaseDescriptor.getReadReplicaLoadBalancingEnabled() && !replicationStrategy.hasTransientReplicas())
+        {
+            EndpointsForToken sorted = ReplicaLoad.instance.sorted(candidates);
+            // replicas whose indexes are built still come first
+            if (sorted != candidates && indexQueryPlan != null)
+                sorted = IndexStatusManager.instance.filterForQuery(sorted, keyspace, indexQueryPlan, consistencyLevel);
+            candidates = sorted;
+        }
         EndpointsForToken contacts = contactForRead(replicationStrategy, consistencyLevel, retry.equals(AlwaysSpeculativeRetryPolicy.INSTANCE), candidates)
                                      .filter(endpointSnitch.filterByAffinityForReads(keyspace.getName()));
 

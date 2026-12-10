@@ -1631,6 +1631,18 @@ dynamic_snitch_badness_threshold: 1.0
 # speculative_retry_replica_latency_enabled: false
 # speculative_retry_budget_percent: 5
 
+# When true, the coordinator counts the requests of single-partition reads, including speculative retries but not read
+# repair's or replica filtering protection's, it has sent to each replica and not yet heard back from. A read's replicas
+# keep the snitch's order (the dynamic snitch's, if it is on), except that a replica moves ahead of others the
+# configured snitch ranks as close as it (the same rack or datacenter; the local node is never moved) and that precede
+# it with only such replicas between them, when it has fewer requests in flight than the replica whose place it takes by
+# more than dynamic_snitch_badness_threshold: (fewer + 1) * (1 + threshold) is below (more + 1). A speculative retry
+# likewise goes to a replica as close as the next one in the read's order with fewer requests in flight by that margin,
+# when there are at least two to choose from (not at QUORUM with three replicas). Reads that use an index keep the plan
+# order for speculative retries, and keyspaces with transient replicas keep the snitch's order. Range reads are
+# unchanged. Can be changed at runtime through the StorageProxy MBean.
+# read_replica_load_balancing_enabled: false
+
 # Configures Java crypto provider. By default, it will use DefaultCryptoProvider
 # which will install Amazon Correto Crypto Provider.
 #
