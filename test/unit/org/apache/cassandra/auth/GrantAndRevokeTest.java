@@ -19,6 +19,7 @@ package org.apache.cassandra.auth;
 
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.Optional;
 import java.util.Set;
 
 import com.google.common.collect.Iterables;
@@ -28,6 +29,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -487,6 +489,22 @@ public class GrantAndRevokeTest extends CQLTester
         executeNet(ProtocolVersion.CURRENT, format("GRANT SELECT PERMISSION ON KEYSPACE system_views TO %s", user));
         executeNet(ProtocolVersion.CURRENT, format("REVOKE SELECT PERMISSION ON KEYSPACE system_virtual_schema FROM %s", user));
         executeNet(ProtocolVersion.CURRENT, format("REVOKE SELECT PERMISSION ON KEYSPACE system_views FROM %s", user));
+    }
+
+    @Test
+    public void testIdentitiesBeforeStorageCompatibilityMode5()
+    {
+        Assume.assumeTrue("Identities are refused before Cassandra 5.0",
+                          DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major));
+
+        useSuperUser();
+
+        String message = "Identities are not supported while storage_compatibility_mode is " + DatabaseDescriptor.getStorageCompatibilityMode();
+        for (String query : Arrays.asList("ADD IDENTITY 'id1' TO ROLE 'cassandra'",
+                                          "ADD IDENTITY IF NOT EXISTS 'id1' TO ROLE 'cassandra'",
+                                          "DROP IDENTITY 'id1'",
+                                          "DROP IDENTITY IF EXISTS 'id1'"))
+            assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT), message, InvalidQueryException.class, query);
     }
 
     @Test
