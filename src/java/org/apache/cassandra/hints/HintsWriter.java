@@ -23,12 +23,14 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.CRC32;
 
 import com.google.common.annotations.VisibleForTesting;
 
+import net.openhft.chronicle.core.util.ThrowingFunction;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -73,9 +75,15 @@ class HintsWriter implements AutoCloseable
 
     static HintsWriter create(File directory, HintsDescriptor descriptor) throws IOException
     {
+        return create(directory, descriptor, path -> FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW));
+    }
+
+    @VisibleForTesting
+    static HintsWriter create(File directory, HintsDescriptor descriptor, ThrowingFunction<Path, FileChannel, IOException> channelFactory) throws IOException
+    {
         File file = descriptor.file(directory);
 
-        FileChannel channel = FileChannel.open(file.toPath(), StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW);
+        FileChannel channel = channelFactory.apply(file.toPath());
         SyncUtil.trySyncDir(directory);
         int fd = INativeLibrary.instance.getfd(channel);
 
