@@ -110,7 +110,7 @@ public abstract class CommitLogSegment
     // Set once sync has discarded the unused tail, so that a sync retried after a failure still closes the segment.
     private boolean closing;
 
-    // Set once the first flush has synced the directory, which holds the new segment file's entry.
+    // Set once a flush has synced the directory, which holds the new segment file's entry.
     private boolean directorySynced;
 
     // a signal for writers to wait on to confirm the log message they provided has been written to disk
@@ -349,10 +349,7 @@ public abstract class CommitLogSegment
         {
             // Here rather than when the segment is created, so that the allocation of segments does not wait for it.
             if (!directorySynced)
-            {
-                SyncUtil.trySyncDir(logFile.parent());
-                directorySynced = true;
-            }
+                directorySynced = SyncUtil.trySyncDir(logFile.parent());
             try (Timer.Context ignored = CommitLog.instance.metrics.waitingOnFlush.time())
             {
                 flush(startMarker, sectionEnd);
