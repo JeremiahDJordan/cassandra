@@ -128,7 +128,7 @@ public abstract class CommitLogSegment
                                      ? new CompressedSegment(commitLog, manager, CommitLogSegment::openChannel)
                                      : DatabaseDescriptor.getDiskAccessMode() == Config.DiskAccessMode.standard
                                        ? new UncompressedSegment(commitLog, manager, CommitLogSegment::openChannel)
-                                       : new MemoryMappedSegment(commitLog, manager);
+                                       : new MemoryMappedSegment(commitLog, manager, CommitLogSegment::openChannel);
         try
         {
             segment.writeLogHeader();
@@ -157,11 +157,6 @@ public abstract class CommitLogSegment
     /**
      * Constructs a new segment file.
      */
-    CommitLogSegment(CommitLog commitLog, AbstractCommitLogSegmentManager manager)
-    {
-        this(commitLog, manager, CommitLogSegment::openChannel);
-    }
-
     CommitLogSegment(CommitLog commitLog, AbstractCommitLogSegmentManager manager, ThrowingFunction<Path, FileChannel, IOException> channelFactory)
     {
         this.manager = manager;
@@ -182,7 +177,15 @@ public abstract class CommitLogSegment
             throw new FSWriteError(e, logFile);
         }
 
-        buffer = createBuffer(commitLog);
+        try
+        {
+            buffer = createBuffer(commitLog);
+        }
+        catch (Throwable t)
+        {
+            Throwables.perform(t, channel::close, () -> FileUtils.deleteWithConfirm(logFile));
+            throw t;
+        }
     }
 
     static FileChannel openChannel(Path path) throws IOException
