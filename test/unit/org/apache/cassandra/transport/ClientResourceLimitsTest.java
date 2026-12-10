@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.transport;
 
+import java.util.Collections;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -36,6 +37,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.virtual.AbstractVirtualTable;
@@ -48,6 +50,8 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.transport.messages.QueryMessage;
 import org.apache.cassandra.utils.FBUtilities;
+
+import io.netty.channel.Channel;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -252,6 +256,70 @@ public class ClientResourceLimitsTest extends NativeProtocolLimitsTestBase
     private QueryMessage queryMessage()
     {
         return queryMessage(LOW_LIMIT * 2);
+    }
+
+    @Test
+    public void testPausedPreV5ConnectionCloseWithInFlightRequest() throws Throwable
+    {
+        Awaitility.await()
+                  .atMost(10, TimeUnit.SECONDS)
+                  .untilAsserted(() -> assertEquals(0, ClientResourceLimits.getCurrentGlobalUsage()));
+
+        CountDownLatch queryStarted = new CountDownLatch(1);
+        CountDownLatch releaseQuery = new CountDownLatch(1);
+        String table = createTableName();
+        TableMetadata tableMetadata = TableMetadata.builder(table, table)
+                                                   .kind(TableMetadata.Kind.VIRTUAL)
+                                                   .addPartitionKeyColumn("pk", UTF8Type.instance)
+                                                   .addRegularColumn("v", Int32Type.instance)
+                                                   .build();
+        VirtualTable vt = new AbstractVirtualTable.SimpleTable(tableMetadata, () -> {
+            queryStarted.countDown();
+            try
+            {
+                releaseQuery.await(30, TimeUnit.SECONDS);
+            }
+            catch (InterruptedException e)
+            {
+                Thread.currentThread().interrupt();
+            }
+            return new SimpleDataSet(tableMetadata);
+        });
+        VirtualKeyspaceRegistry.instance.register(new VirtualKeyspace(table, ImmutableList.of(vt)));
+
+        emulateInFlightConcurrentMessage(LOW_LIMIT);
+        try
+        {
+            Channel serverChannel;
+            try (SimpleClient client = SimpleClient.builder(nativeAddr.getHostAddress(), nativePort)
+                                                   .protocolVersion(ProtocolVersion.V4)
+                                                   .build()
+                                                   .connect(false, false))
+            {
+                serverChannel = findServerChannel(client);
+                QueryMessage query = new QueryMessage(String.format("SELECT * FROM %s.%s", table, table), QueryOptions.DEFAULT);
+                query.attach(client.connection);
+                client.channel.writeAndFlush(Collections.singletonList(query)).sync();
+
+                assertTrue(queryStarted.await(10, TimeUnit.SECONDS));
+                assertEquals(1, getPausedConnectionsGauge().getValue().intValue());
+            }
+
+            closeServerChannel(serverChannel);
+            assertEquals(0, getPausedConnectionsGauge().getValue().intValue());
+
+            releaseQuery.countDown();
+            Awaitility.await()
+                      .atMost(10, TimeUnit.SECONDS)
+                      .untilAsserted(() -> assertEquals(emulatedUsedCapacity, ClientResourceLimits.getCurrentGlobalUsage()));
+            serverChannel.eventLoop().submit(() -> {}).sync();
+
+            assertEquals(0, getPausedConnectionsGauge().getValue().intValue());
+        }
+        finally
+        {
+            releaseQuery.countDown();
+        }
     }
 
     @Test
