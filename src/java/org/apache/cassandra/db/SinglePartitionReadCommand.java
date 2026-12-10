@@ -876,6 +876,60 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         return Transformation.apply(iterator, new UpdateSstablesIterated());
     }
 
+    /**
+     * A source drops the cells of the not queried columns older than its row's live liveness info without TTL, and keeps
+     * them when that liveness info is in another source (see {@link DeserializationHelper#dropsOlderNotQueriedCells}),
+     * so whether the response of a read by name has them depends on how the replica's sources group the row's writes.
+     * Its digest leaves them out of the rows with such a liveness info and a value for each queried column: that
+     * liveness info is enough to tell that the row exists.
+     */
+    @Override
+    UnfilteredPartitionIterator digestedData(UnfilteredPartitionIterator data)
+    {
+        // Once the digests of the full replicas match, the coordinator reconciles the transient replicas' data with
+        // that of only one of them
+        if (!(clusteringIndexFilter() instanceof ClusteringIndexNamesFilter)
+            || columnFilter().allFetchedColumnsAreQueried()
+            || queriesMulticellType()
+            || Keyspace.open(metadata().keyspace).getReplicationStrategy().hasTransientReplicas())
+            return data;
+
+        return Transformation.apply(data, new Transformation<UnfilteredRowIterator>()
+        {
+            @Override
+            protected UnfilteredRowIterator applyToPartition(UnfilteredRowIterator partition)
+            {
+                return Transformation.apply(partition, this);
+            }
+
+            @Override
+            protected Row applyToRow(Row row)
+            {
+                return withoutNotQueriedCellsOlderThanLiveness(row);
+            }
+        });
+    }
+
+    private Row withoutNotQueriedCellsOlderThanLiveness(Row row)
+    {
+        LivenessInfo liveness = row.primaryKeyLivenessInfo();
+        if (liveness.isEmpty() || liveness.isExpiring())
+            return row;
+
+        for (ColumnMetadata column : columnFilter().queriedColumns().regulars)
+        {
+            if (column.isSynthetic())
+                continue;
+
+            // a queried cell without a value digests like a not queried one, whose value the sources skip, so those
+            // that tell them apart stay in the digest
+            Cell<?> cell = row.getCell(column);
+            if (cell == null || cell.valueSize() == 0)
+                return row;
+        }
+        return row.filter(columnFilter(), metadata());
+    }
+
     private boolean queriesMulticellType()
     {
         for (ColumnMetadata column : columnFilter().queriedColumns())
