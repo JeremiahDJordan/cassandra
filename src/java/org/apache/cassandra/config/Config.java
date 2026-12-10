@@ -525,6 +525,8 @@ public class Config
     @Replaces(oldName = "dynamic_snitch_reset_interval_in_ms", converter = Converters.MILLIS_DURATION_INT, deprecated = true)
     public DurationSpec.IntMillisecondsBound dynamic_snitch_reset_interval = new DurationSpec.IntMillisecondsBound("10m");
     public double dynamic_snitch_badness_threshold = 1.0;
+    public volatile boolean speculative_retry_replica_latency_enabled = false;
+    public volatile double speculative_retry_budget_percent = 5.0;
 
     public String node_proximity;
     public String initial_location_provider;
