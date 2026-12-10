@@ -262,6 +262,10 @@ public class RepairJobTest
 
         long singleTreeSize = ObjectSizes.measureDeep(mockTrees.get(addr1));
 
+        assertEquals(0, session.syncingCount());
+        for (var mt : mockTrees.values())
+            assertThat(mt.isReleased()).isFalse();
+
         // Use addr4 instead of one of the provided trees to force everything to be remote sync tasks as
         // LocalSyncTasks try to reach over the network.
         List<SyncTask> syncTasks = RepairJob.createStandardSyncTasks(SharedContext.Global.instance, sessionJobDesc, mockTreeResponses,
@@ -271,34 +275,23 @@ public class RepairJobTest
                                                                      session.pullRepair,
                                                                      session.previewKind);
 
+        // All trees in our mockTrees should be released after SyncTask creation
+        for (var mt : mockTrees.values())
+            assertThat(mt.isReleased()).isTrue();
+        assertThat(session.syncingCount()).isEqualTo(0);
+
         // SyncTasks themselves should not contain significant memory
         SyncTaskListAssert.assertThat(syncTasks).hasSizeLessThan(0.2 * singleTreeSize);
 
-        // Remember the size of the session before we've executed any tasks
-        long sizeBeforeExecution = ObjectSizes.measureDeep(session);
-
-        // block syncComplete execution until test has verified session still retains the trees
+        // block syncComplete execution until test has verified session still has the SyncTasks
         CompletableFuture<?> future = new CompletableFuture<>();
         session.registerSyncCompleteCallback(future::get);
+
         ListenableFuture<List<SyncStat>> syncResults = job.executeTasks(syncTasks);
+        assertThat(session.syncingCount()).isNotEqualTo(0);
 
-        // Immediately following execution the internal execution queue should still retain the trees
-        long sizeDuringExecution = ObjectSizes.measureDeep(session);
-        assertThat(sizeDuringExecution).isGreaterThan(sizeBeforeExecution + (syncTasks.size() * singleTreeSize));
-        // unblock syncComplete callback, session should remove trees
+        // unblock syncComplete callback, session should remove the SyncTasks
         future.complete(null);
-
-        // The session retains memory in the contained executor until the threads expire, so we wait for the threads
-        // that ran the Tree -> SyncTask conversions to die and release the memory
-        long millisUntilFreed;
-        for (millisUntilFreed = 0; millisUntilFreed < TEST_TIMEOUT_S * 1000; millisUntilFreed += THREAD_TIMEOUT_MILLIS)
-        {
-            TimeUnit.MILLISECONDS.sleep(THREAD_TIMEOUT_MILLIS);
-            if (ObjectSizes.measureDeep(session) < (sizeDuringExecution - (syncTasks.size() * singleTreeSize)))
-                break;
-        }
-
-        assertThat(millisUntilFreed).isLessThan(TEST_TIMEOUT_S * 1000);
 
         List<SyncStat> results = syncResults.get(TEST_TIMEOUT_S, TimeUnit.SECONDS);
 

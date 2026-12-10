@@ -5,6 +5,7 @@
  * Fix commit log segment left behind at shutdown (CASSANDRA-22004)
  * Support AES-GCM of the JDK on pooled direct buffers on Java 25, upgrade Amazon Corretto Crypto Provider and Netty (CASSANDRA-21941)
  * Add the ability to run without using a JDK Security Manager (CASSANDRA-21670)
+ * Bring jamm in-tree (CASSANDRA-21954)
  * Ensure Pessimistic Locking in SkipList memtable locks the correct object (CASSANDRA-21948)
  * ADD IDENTITY validates ALTER permission on the target role (CASSANDRA-21969)
  * Republish local index status map when gossip is re-enabled (CASSANDRA-21950)
