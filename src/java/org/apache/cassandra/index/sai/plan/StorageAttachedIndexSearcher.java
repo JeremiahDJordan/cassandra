@@ -45,10 +45,12 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.monitoring.Monitorable;
@@ -59,6 +61,7 @@ import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
+import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -1045,7 +1048,9 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
      * <p>
      * If {@code matchTombstones} is true, range tombstone markers are also returned, but only if at least one row
      * (or the static row) matches the filter: range tombstones do not constitute matches on their own, so they are
-     * buffered until the first match and discarded if there is none (CASSANDRA-21332).
+     * buffered until the first match and discarded if there is none (CASSANDRA-21332). Otherwise, a matching row in a
+     * range tombstone gets the tombstone's deletion as its own, so that it shadows the older data of the row that
+     * other replicas return.
      */
     private static class FilteringPartitionIterator extends AbstractUnfilteredRowIterator
     {
@@ -1059,6 +1064,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         // range tombstone markers (and the first matching row following them) not yet returned
         private final Queue<Unfiltered> pending = new ArrayDeque<>();
         private boolean matchedRow = false;
+        private DeletionTime activeDeletion = DeletionTime.LIVE;
 
         public FilteringPartitionIterator(UnfilteredRowIterator partition, FilterTree filter, boolean matchTombstones)
         {
@@ -1092,20 +1098,32 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             {
                 Unfiltered row = rows.next();
 
-                if (matchTombstones && row.isRangeTombstoneMarker())
+                if (row.isRangeTombstoneMarker())
                 {
-                    // Once something matched, the markers can be returned directly; until then, hold them back.
-                    if (matchedRow)
-                        return row;
-                    pending.add(row);
+                    if (matchTombstones)
+                    {
+                        // Once something matched, the markers can be returned directly; until then, hold them back.
+                        if (matchedRow)
+                            return row;
+                        pending.add(row);
+                        continue;
+                    }
+
+                    RangeTombstoneMarker marker = (RangeTombstoneMarker) row;
+                    if (marker.isClose(isReverseOrder()))
+                        activeDeletion = DeletionTime.LIVE;
+                    if (marker.isOpen(isReverseOrder()))
+                        activeDeletion = marker.openDeletionTime(isReverseOrder());
                     continue;
                 }
 
-                if (!row.isRow() || ((Row)row).isStatic())
+                if (((Row) row).isStatic())
                     continue;
 
                 if (filter.isSatisfiedBy(key, row, staticRow))
                 {
+                    if (!matchTombstones && !activeDeletion.isLive())
+                        row = ((Row) row).filter(ColumnFilter.all(metadata()), activeDeletion, true, metadata());
                     matchedRow = true;
                     if (pending.isEmpty())
                         return row;
