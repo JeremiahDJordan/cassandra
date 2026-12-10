@@ -31,6 +31,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
@@ -40,6 +41,7 @@ import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.metrics.ReadCoordinationMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.Verb;
@@ -77,6 +79,7 @@ public class ReadExecutorTest
                 full(InetAddressAndPort.getByName("127.0.0.253"))
         );
         cfs.sampleReadLatencyMicros = 0;
+        cfs.sampleReplicaLatencyMicros = 0;
     }
 
     @Before
@@ -193,6 +196,79 @@ public class ReadExecutorTest
         assertEquals(1, cfs.metric.speculativeFailedRetries.getCount());
         assertEquals(1, ks.metric.speculativeRetries.getCount());
         assertEquals(1, ks.metric.speculativeFailedRetries.getCount());
+    }
+
+    @Test
+    public void testSpeculationOverBudget()
+    {
+        long overBudgetBefore = ReadCoordinationMetrics.speculativeRetriesOverBudget.getCount();
+        int acquired = 0;
+        DatabaseDescriptor.setSpeculativeRetryReplicaLatencyEnabled(true);
+        AbstractReadExecutor executor = new AbstractReadExecutor.SpeculatingReadExecutor(cfs, new MockSinglePartitionReadCommand(DAYS.toMillis(365)), plan(ConsistencyLevel.LOCAL_ONE, targets, targets.subList(0, 1)), Dispatcher.RequestTime.forImmediateExecution(), noopReadTracker());
+        try
+        {
+            while (SpeculationBudget.instance.tryAcquire(null))
+                acquired++;
+
+            executor.executeAsync();
+            executor.maybeTryAdditionalReplicas();
+            assertEquals(0, cfs.metric.speculativeRetries.getCount());
+            assertEquals(overBudgetBefore + 1, ReadCoordinationMetrics.speculativeRetriesOverBudget.getCount());
+        }
+        finally
+        {
+            executor.onResponsesDone();
+            DatabaseDescriptor.setSpeculativeRetryReplicaLatencyEnabled(false);
+            for (int i = 0; i < acquired; i++)
+                SpeculationBudget.instance.release(null);
+        }
+    }
+
+    @Test
+    public void testSpeculationWaitsFromWhenRequestsWereSent()
+    {
+        long thresholdMillis = 300;
+        long startedAt = System.nanoTime() - TimeUnit.SECONDS.toNanos(1);
+        DatabaseDescriptor.setSpeculativeRetryReplicaLatencyEnabled(true);
+        AbstractReadExecutor executor = new AbstractReadExecutor.SpeculatingReadExecutor(cfs, new MockSinglePartitionReadCommand(DAYS.toMillis(365)), plan(ConsistencyLevel.LOCAL_ONE, targets, targets.subList(0, 1)), new Dispatcher.RequestTime(startedAt, startedAt), noopReadTracker());
+        try
+        {
+            cfs.sampleReplicaLatencyMicros = MILLISECONDS.toMicros(thresholdMillis);
+            long before = System.nanoTime();
+            executor.executeAsync();
+            executor.maybeTryAdditionalReplicas();
+            assertTrue(System.nanoTime() - before >= MILLISECONDS.toNanos(thresholdMillis));
+            assertEquals(1, cfs.metric.speculativeRetries.getCount());
+        }
+        finally
+        {
+            cfs.sampleReplicaLatencyMicros = 0;
+            executor.onResponsesDone();
+            executor.handler.onFailure(targets.get(1).endpoint(), RequestFailureReason.TIMEOUT);
+            DatabaseDescriptor.setSpeculativeRetryReplicaLatencyEnabled(false);
+        }
+    }
+
+    @Test
+    public void testThresholdOfSettingWhenReadStarted()
+    {
+        // started without the setting, the read keeps the coordinator latency's threshold of 0 once it is turned on
+        AbstractReadExecutor executor = new AbstractReadExecutor.SpeculatingReadExecutor(cfs, new MockSinglePartitionReadCommand(DAYS.toMillis(365)), plan(ConsistencyLevel.LOCAL_ONE, targets, targets.subList(0, 1)), Dispatcher.RequestTime.forImmediateExecution(), noopReadTracker());
+        try
+        {
+            cfs.sampleReplicaLatencyMicros = DAYS.toMicros(400);
+            DatabaseDescriptor.setSpeculativeRetryReplicaLatencyEnabled(true);
+            executor.executeAsync();
+            executor.maybeTryAdditionalReplicas();
+            assertEquals(1, cfs.metric.speculativeRetries.getCount());
+        }
+        finally
+        {
+            cfs.sampleReplicaLatencyMicros = 0;
+            DatabaseDescriptor.setSpeculativeRetryReplicaLatencyEnabled(false);
+            executor.handler.onFailure(targets.get(0).endpoint(), RequestFailureReason.TIMEOUT);
+            executor.handler.onFailure(targets.get(1).endpoint(), RequestFailureReason.TIMEOUT);
+        }
     }
 
     /**

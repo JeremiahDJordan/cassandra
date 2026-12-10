@@ -39,6 +39,10 @@ public final class ReadCoordinationMetrics
 
     public static final Counter nonreplicaRequests = Metrics.counter(factory.createMetricName("LocalNodeNonreplicaRequests"));
     public static final Counter preferredOtherReplicas = Metrics.counter(factory.createMetricName("PreferredOtherReplicas"));
+    /** Speculative retries not sent because speculative_retry_budget_percent was used up */
+    public static final Counter speculativeRetriesOverBudget = Metrics.counter(factory.createMetricName("SpeculativeRetriesOverBudget"));
+    /** Speculative retries sent above the budget because most in flight wait for the same replica */
+    public static final Counter speculativeRetriesAroundSlowReplica = Metrics.counter(factory.createMetricName("SpeculativeRetriesAroundSlowReplica"));
 
     private static final ConcurrentMap<InetAddressAndPort, Histogram> replicaLatencies = new ConcurrentHashMap<>();
 
