@@ -50,6 +50,8 @@ public class LauncherJavaVersionTest
 {
     private static final String SM_ALLOW = "-Djava.security.manager=allow";
     private static final String JVM11_ONLY = "-XX:-UseBiasedLocking";
+    // password-file JMX authentication needs this export
+    private static final String JMX_SECURITY = "--add-exports java.management/com.sun.jmx.remote.security=ALL-UNNAMED";
     private static final String UNSUPPORTED = "requires Java 11, 17, 21+";
     private static final List<String> INCLUDES = Arrays.asList("bin/cassandra.in.sh", "tools/bin/cassandra.in.sh",
                                                                "redhat/cassandra.in.sh");
@@ -92,6 +94,9 @@ public class LauncherJavaVersionTest
             assertEquals(include, "11", jdk11.javaVersion);
             assertTrue(include, jdk11.jvmOpts.contains(SM_ALLOW));
             assertTrue(include, jdk11.jvmOpts.contains(JVM11_ONLY));
+
+            for (String version : new String[]{ "22.0.2", "24.0.2" })
+                assertTrue(include + ' ' + version, source(include, version, null).jvmOpts.contains(JMX_SECURITY));
         }
     }
 

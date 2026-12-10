@@ -22,6 +22,10 @@ import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.management.ListenerNotFoundException;
@@ -30,21 +34,32 @@ import javax.management.NotificationBroadcasterSupport;
 import javax.management.NotificationFilter;
 import javax.management.NotificationListener;
 import javax.management.ObjectName;
+import javax.management.remote.JMXConnector;
+import javax.management.remote.JMXConnectorFactory;
 import javax.management.remote.JMXConnectorServer;
+import javax.management.remote.JMXServiceURL;
 
 import org.junit.BeforeClass;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.distributed.shared.WithProperties;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.COM_SUN_MANAGEMENT_JMXREMOTE_AUTHENTICATE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.COM_SUN_MANAGEMENT_JMXREMOTE_PASSWORD_FILE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.COM_SUN_MANAGEMENT_JMXREMOTE_RMI_PORT;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 
 public class JMXServerUtilsTest
 {
+    @Rule
+    public TemporaryFolder folder = new TemporaryFolder();
+
     @BeforeClass
     public static void setUp()
     {
@@ -80,6 +95,37 @@ public class JMXServerUtilsTest
         {
             mbs.unregisterMBean(name);
         }
+    }
+
+    @Test
+    public void testPasswordFileAuthentication() throws Exception
+    {
+        Path passwordFile = folder.getRoot().toPath().resolve("jmxremote.password");
+        Files.write(passwordFile, "tester secret\n".getBytes(StandardCharsets.UTF_8));
+        int port = CQLTester.getAutomaticallyAllocatedPort(InetAddress.getLoopbackAddress());
+        try (WithProperties properties = new WithProperties().set(COM_SUN_MANAGEMENT_JMXREMOTE_AUTHENTICATE, true)
+                                                             .set(COM_SUN_MANAGEMENT_JMXREMOTE_PASSWORD_FILE, passwordFile.toString()))
+        {
+            JMXConnectorServer server = JMXServerUtils.createJMXServer(port, "localhost", true);
+            try
+            {
+                JMXServiceURL url = new JMXServiceURL("service:jmx:rmi:///jndi/rmi://localhost:" + port + "/jmxrmi");
+                try (JMXConnector connector = JMXConnectorFactory.connect(url, credentials("tester", "secret")))
+                {
+                    assertNotNull(connector.getMBeanServerConnection().getDefaultDomain());
+                }
+                assertThatThrownBy(() -> JMXConnectorFactory.connect(url, credentials("tester", "wrong"))).hasMessageContaining("Invalid username or password");
+            }
+            finally
+            {
+                server.stop();
+            }
+        }
+    }
+
+    private static Map<String, Object> credentials(String user, String password)
+    {
+        return Map.of(JMXConnector.CREDENTIALS, new String[]{ user, password });
     }
 
     public interface CountingNotifierMBean
