@@ -152,4 +152,10 @@ public interface StorageProxyMBean
 
     boolean getClientRequestSizeMetricsEnabled();
     void setClientRequestSizeMetricsEnabled(boolean enabled);
+
+    boolean getSpeculativeRetryReplicaLatencyEnabled();
+    void setSpeculativeRetryReplicaLatencyEnabled(boolean enabled);
+
+    double getSpeculativeRetryBudgetPercent();
+    void setSpeculativeRetryBudgetPercent(double percent);
 }

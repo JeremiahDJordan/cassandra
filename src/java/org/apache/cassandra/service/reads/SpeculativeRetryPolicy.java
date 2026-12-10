@@ -17,6 +17,8 @@
  */
 package org.apache.cassandra.service.reads;
 
+import com.codahale.metrics.Snapshot;
+
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.metrics.SnapshottingTimer;
 import org.apache.cassandra.schema.TableParams;
@@ -36,6 +38,15 @@ public interface SpeculativeRetryPolicy
      * @return speculation delay (in microseconds).
      */
     long calculateThreshold(SnapshottingTimer latency, long existingValue);
+
+    /**
+     * Calculate the delay in microseconds after which speculation takes place, from a snapshot of latencies (in
+     * microseconds). Policies that don't depend on latencies keep this default.
+     */
+    default long calculateThreshold(Snapshot latency, long existingValue)
+    {
+        return calculateThreshold((SnapshottingTimer) null, existingValue);
+    }
 
     Kind kind();
 

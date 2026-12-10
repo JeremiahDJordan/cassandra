@@ -57,6 +57,7 @@ import javax.management.openmbean.OpenDataException;
 import javax.management.openmbean.OpenType;
 import javax.management.openmbean.SimpleType;
 
+import com.codahale.metrics.Snapshot;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Function;
 import com.google.common.base.Joiner;
@@ -159,6 +160,8 @@ import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.service.paxos.PaxosRepairHistory;
 import org.apache.cassandra.service.paxos.TablePaxosRepairHistory;
+import org.apache.cassandra.service.reads.ReplicaLatencyWindow;
+import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.snapshot.SnapshotLoader;
 import org.apache.cassandra.service.snapshot.SnapshotManifest;
 import org.apache.cassandra.service.snapshot.TableSnapshot;
@@ -322,6 +325,13 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
     public final TableMetrics metric;
     public volatile long sampleReadLatencyMicros;
+    // the threshold from replica response times, which reads with speculative_retry_replica_latency_enabled use
+    public volatile long sampleReplicaLatencyMicros;
+    // created by the first read with speculative_retry_replica_latency_enabled
+    private final AtomicReference<ReplicaLatencyWindow> replicaLatencyWindow = new AtomicReference<>();
+    // threshold updates from replica response times left that lower the percentile by speculative_retry_budget_percent;
+    // guarded by replicaLatencyWindow
+    private int replicaLatencyStartingUpdates = ReplicaLatencyWindow.STARTING_UPDATES;
     public volatile long additionalWriteLatencyMicros;
 
     private final CassandraTableWriteHandler writeHandler;
@@ -497,6 +507,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         viewManager = keyspace.viewManager.forTable(metadata.id);
         this.sstableIdGenerator = sstableIdGenerator;
         sampleReadLatencyMicros = DatabaseDescriptor.getReadRpcTimeout(TimeUnit.MICROSECONDS) / 2;
+        sampleReplicaLatencyMicros = sampleReadLatencyMicros;
         additionalWriteLatencyMicros = DatabaseDescriptor.getWriteRpcTimeout(TimeUnit.MICROSECONDS) / 2;
         memtableFactory = metadata.get().params.memtable.factory();
 
@@ -592,12 +603,77 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     {
         try
         {
-            sampleReadLatencyMicros = metadata().params.speculativeRetry.calculateThreshold(metric.coordinatorReadLatency, sampleReadLatencyMicros);
+            SpeculativeRetryPolicy speculativeRetry = metadata().params.speculativeRetry;
+            sampleReadLatencyMicros = speculativeRetry.calculateThreshold(metric.coordinatorReadLatency, sampleReadLatencyMicros);
+            if (DatabaseDescriptor.getSpeculativeRetryReplicaLatencyEnabled())
+                updateSpeculationThresholdFromReplicaLatency(speculativeRetry);
             additionalWriteLatencyMicros = metadata().params.additionalWritePolicy.calculateThreshold(metric.coordinatorWriteLatency, additionalWriteLatencyMicros);
         }
         catch (Throwable e)
         {
             logger.error("Exception caught while calculating speculative retry threshold for {}: {}", metadata(), e);
+        }
+    }
+
+    private void updateSpeculationThresholdFromReplicaLatency(SpeculativeRetryPolicy speculativeRetry)
+    {
+        // so that a reset can't be followed by a threshold from the window it dropped
+        synchronized (replicaLatencyWindow)
+        {
+            ReplicaLatencyWindow window = replicaLatencyWindow.get();
+            Snapshot replicaLatency = ReplicaLatencyWindow.EMPTY;
+            if (window != null)
+            {
+                window.rotate();
+                // a window from before reads could speculate can hold a slow replica's latency, which would stay
+                double reduction = 0;
+                if (replicaLatencyStartingUpdates > 0 && window.snapshot(0).size() > 0)
+                {
+                    replicaLatencyStartingUpdates--;
+                    reduction = DatabaseDescriptor.getSpeculativeRetryBudgetPercent() / 100;
+                }
+                replicaLatency = window.snapshot(reduction);
+            }
+            sampleReplicaLatencyMicros = speculativeRetry.calculateThreshold(replicaLatency, sampleReplicaLatencyMicros);
+        }
+    }
+
+    /**
+     * @return the speculative retry threshold of a read, with or without speculative_retry_replica_latency_enabled
+     */
+    public long speculationThresholdMicros(boolean replicaLatency)
+    {
+        return replicaLatency ? sampleReplicaLatencyMicros : sampleReadLatencyMicros;
+    }
+
+    /**
+     * Records the response time of the slowest replica a read waited for, from when its request was sent, for the
+     * speculative retry threshold with speculative_retry_replica_latency_enabled.
+     */
+    public void recordReplicaReadLatency(long nanos)
+    {
+        SpeculativeRetryPolicy.Kind kind = metadata().params.speculativeRetry.kind();
+        if (kind != SpeculativeRetryPolicy.Kind.PERCENTILE && kind != SpeculativeRetryPolicy.Kind.HYBRID)
+            return;
+
+        ReplicaLatencyWindow window = replicaLatencyWindow.get();
+        if (window == null)
+            window = replicaLatencyWindow.updateAndGet(w -> w == null ? new ReplicaLatencyWindow() : w);
+        window.update(TimeUnit.NANOSECONDS.toMicros(nanos));
+    }
+
+    /**
+     * Drops the response times recorded for the speculative retry threshold, so that turning
+     * speculative_retry_replica_latency_enabled on again doesn't bring back old ones, and starts that threshold from the
+     * coordinator latency's, low again as at node start.
+     */
+    public void resetReplicaReadLatency()
+    {
+        synchronized (replicaLatencyWindow)
+        {
+            replicaLatencyWindow.set(null);
+            replicaLatencyStartingUpdates = ReplicaLatencyWindow.STARTING_UPDATES;
+            sampleReplicaLatencyMicros = sampleReadLatencyMicros;
         }
     }
 

@@ -557,6 +557,17 @@ force up the percentiles. A value of `p99` will not speculate as intended becaus
 value at the specified percentile has increased too much. If the consistency level is set to `ALL`, all
 replicas are queried regardless of the speculative retry setting.
 
+By default a percentile is taken from the table's coordinator read latency, which includes the reads that already
+speculated and decays over minutes. With `speculative_retry_replica_latency_enabled: true` in `cassandra.yaml`, it is
+taken from the response time of the slowest replica each read that can speculate waited for, over the last three
+threshold updates (one every `read_request_timeout`); with no response times in that window the percentile stays as it
+was. `speculative_retry_budget_percent` limits the speculative retries in flight, but allows one per available
+processor, and more for reads that wait only for the same remote replica as more than three quarters of them. While
+speculative retries win, a slow replica then doesn't raise the percentile. For the first four updates with response
+times after the node starts or the setting is turned on, the percentile is lowered by
+`speculative_retry_budget_percent`, but not below half of it, so that when few enough reads are slow it starts below
+the slow replica's latency. See `cassandra.yaml` for the details.
+
 Cassandra 4.0 supports case-insensitivity for speculative retry values (https://issues.apache.org/jira/browse/CASSANDRA-14293[CASSANDRA-14293]). For example, assigning the value as `none`, `None`, or `NONE` has the same effect.
 
 Additionally, the following values are added:
