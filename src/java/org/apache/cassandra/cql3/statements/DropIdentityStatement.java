@@ -30,6 +30,7 @@ import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.CassandraVersion;
 
 /**
  * Cqlsh statement to remove identity from identity_to_roles table.
@@ -76,6 +77,11 @@ public class DropIdentityStatement extends AuthenticationStatement
     public void validate(ClientState state)
     {
         state.ensureNotAnonymous();
+
+        if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major))
+            throw new InvalidRequestException(String.format("Identities are not supported while storage_compatibility_mode is %s; " +
+                                                            "set storage_compatibility_mode to UPGRADING or NONE",
+                                                            DatabaseDescriptor.getStorageCompatibilityMode()));
 
         if (!ifExists && !DatabaseDescriptor.getRoleManager().isExistingIdentity(identity))
         {
