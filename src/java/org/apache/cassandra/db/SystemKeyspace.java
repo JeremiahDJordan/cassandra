@@ -982,12 +982,10 @@ public final class SystemKeyspace
 
     public static int incrementAndGetGeneration()
     {
-        // gossip generation is specific to Gossip thus it is not handled by Nodes.Local
-        String req = "SELECT gossip_generation FROM system.%s WHERE key='%s'";
-        UntypedResultSet result = executeInternal(format(req, LOCAL, LOCAL));
+        Integer previousGeneration = Nodes.local().get().getGossipGeneration();
 
         int generation;
-        if (result.isEmpty() || !result.one().has("gossip_generation"))
+        if (previousGeneration == null)
         {
             // seconds-since-epoch isn't a foolproof new generation
             // (where foolproof is "guaranteed to be larger than the last one seen at this ip address"),
@@ -997,7 +995,7 @@ public final class SystemKeyspace
         else
         {
             // Other nodes will ignore gossip messages about a node that have a lower generation than previously seen.
-            final int storedGeneration = result.one().getInt("gossip_generation") + 1;
+            final int storedGeneration = previousGeneration + 1;
             final int now = (int) (currentTimeMillis() / 1000);
             if (storedGeneration >= now)
             {
@@ -1011,9 +1009,8 @@ public final class SystemKeyspace
             }
         }
 
-        req = "INSERT INTO system.%s (key, gossip_generation) VALUES ('%s', ?)";
-        executeInternal(format(req, LOCAL, LOCAL), generation);
-        forceBlockingFlush(LOCAL);
+        // persist and sync it before gossip starts with it
+        Nodes.local().update(info -> info.setGossipGeneration(generation), true);
 
         return generation;
     }
