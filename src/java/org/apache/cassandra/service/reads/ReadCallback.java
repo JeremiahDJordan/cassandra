@@ -50,6 +50,7 @@ import org.apache.cassandra.service.reads.thresholds.WarningContext;
 import org.apache.cassandra.service.reads.thresholds.WarningsSnapshot;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.Condition;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
 
@@ -78,7 +79,7 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
     private volatile WarningContext warningContext;
     private static final AtomicReferenceFieldUpdater<ReadCallback, WarningContext> warningsUpdater
         = AtomicReferenceFieldUpdater.newUpdater(ReadCallback.class, WarningContext.class, "warningContext");
-    // set with speculative_retry_replica_latency_enabled
+    // set with speculative_retry_replica_latency_enabled or read_replica_load_balancing_enabled
     private volatile ReplicaTiming replicaTiming;
 
     public ReadCallback(ResponseResolver<E, P> resolver, ReadCommand command, ReplicaPlan.Shared<E, P> replicaPlan, Dispatcher.RequestTime requestTime)
@@ -219,10 +220,23 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
             condition.signalAll();
     }
 
-    ReplicaTiming startReplicaTiming()
+    /**
+     * @param trackLoad whether the requests count in {@link ReplicaLoad} until they are answered or fail
+     */
+    ReplicaTiming startReplicaTiming(boolean trackLoad)
     {
-        replicaTiming = new ReplicaTiming();
+        replicaTiming = new ReplicaTiming(trackLoad);
         return replicaTiming;
+    }
+
+    /**
+     * The local read of this callback was dropped at its deadline, without a response or failure.
+     */
+    public void onLocalReadDropped()
+    {
+        ReplicaTiming timing = replicaTiming;
+        if (timing != null)
+            timing.markDone(FBUtilities.getBroadcastAddressAndPort());
     }
 
     private WarningContext getWarningContext()
@@ -287,6 +301,7 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
      * When a read's requests were sent, for the speculative retry threshold of speculative_retry_replica_latency_enabled:
      * the longest response time among the responses the read waited for, each from when its own request was sent,
      * and the {@link SpeculationBudget} permit of its speculative retry, held until that replica answers or fails.
+     * With read_replica_load_balancing_enabled, its requests count in {@link ReplicaLoad} until each is done.
      */
     static final class ReplicaTiming
     {
@@ -302,9 +317,17 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         private volatile InetAddressAndPort speculatedTo;
         private volatile int permit;
         private volatile InetAddressAndPort permitAround;
+        private final boolean trackLoad;
+
+        ReplicaTiming(boolean trackLoad)
+        {
+            this.trackLoad = trackLoad;
+        }
 
         void sent(InetAddressAndPort to)
         {
+            if (trackLoad)
+                ReplicaLoad.instance.sent(to);
             sent = new Sent(to, preciseTime.now(), sent);
         }
 
@@ -370,7 +393,7 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         }
 
         /**
-         * @return the request to {@code from}, if this is the first time it is answered or fails
+         * @return the request to {@code from}, if this is the first time it is answered, fails or is dropped
          */
         private Sent markDone(InetAddressAndPort from)
         {
@@ -380,6 +403,8 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
                 {
                     if (!Sent.doneUpdater.compareAndSet(s, 0, 1))
                         return null;
+                    if (trackLoad)
+                        ReplicaLoad.instance.finished(from);
                     return s;
                 }
             }

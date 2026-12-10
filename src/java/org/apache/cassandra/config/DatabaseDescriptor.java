@@ -3702,6 +3702,16 @@ public class DatabaseDescriptor
         conf.speculative_retry_budget_percent = percent;
     }
 
+    public static boolean getReadReplicaLoadBalancingEnabled()
+    {
+        return conf.read_replica_load_balancing_enabled;
+    }
+
+    public static void setReadReplicaLoadBalancingEnabled(boolean enabled)
+    {
+        conf.read_replica_load_balancing_enabled = enabled;
+    }
+
     public static void setDynamicBadnessThreshold(double dynamicBadnessThreshold)
     {
         conf.dynamic_snitch_badness_threshold = dynamicBadnessThreshold;
