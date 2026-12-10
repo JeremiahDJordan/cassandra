@@ -457,6 +457,9 @@ public class FrozenCollectionsTest extends CQLTester
             assertRowsIgnoringOrder(execute("SELECT * FROM %s WHERE c CONTAINS ? ALLOW FILTERING", 3), row2, row3);
 
             assertRowsIgnoringOrder(execute("SELECT * FROM %s WHERE d CONTAINS ? ALLOW FILTERING", 2), row1, row3);
+
+            assertRows(execute("SELECT * FROM %s WHERE b NOT CONTAINS KEY ? ALLOW FILTERING", 1), row2);
+            assertRowsIgnoringOrder(execute("SELECT * FROM %s WHERE c NOT CONTAINS ? ALLOW FILTERING", 3), row1);
         });
 
         assertInvalidMessage("Cannot use CONTAINS KEY on non-map column c",
