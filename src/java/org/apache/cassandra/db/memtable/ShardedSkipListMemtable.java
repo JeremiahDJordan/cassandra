@@ -123,6 +123,8 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
     @Override
     public long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup)
     {
+        if (!hasExpiringData && update.stats().minTTL != EncodingStats.NO_STATS.minTTL)
+            hasExpiringData = true;
         DecoratedKey key = update.partitionKey();
         MemtableShard shard = shards[boundaries.getShardForKey(key)];
         return shard.put(key, update, indexer, opGroup);
@@ -538,6 +540,8 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
         @Override
         public long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup)
         {
+            if (!hasExpiringData && update.stats().minTTL != EncodingStats.NO_STATS.minTTL)
+                hasExpiringData = true;
             DecoratedKey key = update.partitionKey();
             MemtableShard shard = shards[boundaries.getShardForKey(key)];
             synchronized (shard)
