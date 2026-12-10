@@ -37,6 +37,7 @@ import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.utils.Throwables;
 
 public class UnifiedCompactionTask extends CompactionTask
 {
@@ -155,6 +156,15 @@ public class UnifiedCompactionTask extends CompactionTask
         if (sharedOperation != null)
             opObserver = sharedOperation.wrapObserver(opObserver);
         return super.setOpObserver(opObserver);
+    }
+
+    @Override
+    protected Throwable cleanup(Throwable err)
+    {
+        // leaves the active operations before the observers see the compaction complete, as a non-parallel task does
+        if (sharedOperation != null)
+            err = Throwables.perform(err, sharedOperation::completeSubtask);
+        return super.cleanup(err);
     }
 
     @Override
