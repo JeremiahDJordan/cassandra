@@ -58,6 +58,7 @@ import org.apache.cassandra.db.partitions.SingletonUnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.BaseRowIterator;
 import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.Unfiltered;
@@ -1031,8 +1032,11 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
     /**
      * A read by name stops at the first sstable older than the live primary key liveness info and the queried cells of
      * each requested row (see {@link #queryMemtableAndSSTablesInTimestampOrder}), so whether its response has the data
-     * of a row older than all of those depends on the max timestamps of the replica's sstables. Its digest leaves that
-     * data out: replicas whose responses differ only by it return the same result.
+     * of a row older than all of those depends on the max timestamps of the replica's sstables. A source also drops the
+     * cells of the not queried columns older than its row's live liveness info without TTL, and keeps them when that
+     * liveness info is in another source (see {@link DeserializationHelper#dropsOlderNotQueriedCells}), so whether the
+     * response has them depends on how the replica's sources group the row's writes. The digest leaves both out:
+     * replicas whose responses differ only by them return the same result.
      */
     @Override
     UnfilteredPartitionIterator digestedData(UnfilteredPartitionIterator data)
@@ -1069,12 +1073,25 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         long oldest = liveness.timestamp();
         for (ColumnMetadata column : columnFilter().queriedColumns().regulars)
         {
+            // a queried cell without a value digests like a not queried one, whose value the sources skip, so those
+            // that tell them apart stay in the digest
             Cell<?> cell = row.getCell(column);
-            if (cell == null)
+            if (cell == null || cell.valueSize() == 0)
                 return row;
             oldest = Math.min(oldest, cell.timestamp());
         }
-        return row.purgeDataOlderThan(oldest, metadata().enforceStrictLiveness());
+        return withoutNotQueriedCellsOlderThanLiveness(row).purgeDataOlderThan(oldest, metadata().enforceStrictLiveness());
+    }
+
+    /**
+     * Leaves the not queried cells older than a liveness info without TTL out of a row that has a value for each queried
+     * column: that liveness info is enough to tell that the row exists.
+     */
+    private Row withoutNotQueriedCellsOlderThanLiveness(Row row)
+    {
+        if (row.primaryKeyLivenessInfo().isExpiring() || columnFilter().allFetchedColumnsAreQueried())
+            return row;
+        return row.filter(columnFilter(), metadata());
     }
 
     private boolean queriesMulticellType()
