@@ -69,6 +69,8 @@ import org.apache.cassandra.db.partitions.PurgeFunction;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
 import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.ColumnData;
+import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
@@ -91,6 +93,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.net.Message;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -1073,11 +1076,106 @@ public abstract class ReadCommand extends AbstractReadQuery
     public abstract Verb verb();
 
     /**
-     * The part of a response's data that its digest covers.
+     * The part of a response's data that its digest covers. With digests of {@link MessagingService#VERSION_DS_21} or
+     * later, and for reads that query no non-frozen collection, it leaves out of each row with a live liveness info
+     * without TTL and a value for each queried column the cells of the not queried columns older than that liveness
+     * info, which a source can drop when it holds that liveness info and keeps otherwise (see
+     * {@link DeserializationHelper#dropsOlderNotQueriedCells}): that liveness info is enough to tell that the row
+     * exists. The coordinator asks for the digests of the earliest version of the replicas it first reads from, so all
+     * of them leave those cells out or none does; a replica of an earlier version added later, for speculative retry,
+     * returns a digest that doesn't.
      */
     UnfilteredPartitionIterator digestedData(UnfilteredPartitionIterator data)
     {
-        return data;
+        // the cells of different collections can't be told apart by their digests, so the not queried cells of a queried
+        // collection keep its digest apart from that of another queried collection with the same queried cells
+        if (!MessagingService.isDataStax21OrLater(digestVersion())
+            || columnFilter().allFetchedColumnsAreQueried()
+            || queriesMulticellType()
+            || hasTransientReplicas())
+            return data;
+
+        return withDigestedRows(data, this::withoutNotQueriedCellsOlderThanLiveness);
+    }
+
+    /**
+     * Once the digests of the full replicas match, the coordinator reconciles the transient replicas' data with that of
+     * only one of them, so their digests cover all their data.
+     */
+    boolean hasTransientReplicas()
+    {
+        return Keyspace.open(metadata().keyspace).getReplicationStrategy().hasTransientReplicas();
+    }
+
+    static UnfilteredPartitionIterator withDigestedRows(UnfilteredPartitionIterator data, Function<Row, Row> digestedRow)
+    {
+        return Transformation.apply(data, new Transformation<UnfilteredRowIterator>()
+        {
+            @Override
+            protected UnfilteredRowIterator applyToPartition(UnfilteredRowIterator partition)
+            {
+                return Transformation.apply(partition, this);
+            }
+
+            @Override
+            protected Row applyToRow(Row row)
+            {
+                return digestedRow.apply(row);
+            }
+        });
+    }
+
+    boolean queriesMulticellType()
+    {
+        for (ColumnMetadata column : columnFilter().queriedColumns())
+        {
+            if (column.type.isMultiCell())
+                return true;
+        }
+        return false;
+    }
+
+    Row withoutNotQueriedCellsOlderThanLiveness(Row row)
+    {
+        LivenessInfo liveness = row.primaryKeyLivenessInfo();
+        if (columnFilter().allFetchedColumnsAreQueried() || liveness.isEmpty() || liveness.isExpiring())
+            return row;
+
+        for (ColumnMetadata column : columnFilter().queriedColumns().regulars)
+        {
+            if (column.isSynthetic())
+                continue;
+
+            // a queried cell without a value digests like a not queried one, whose value the sources skip, so those
+            // that tell them apart stay in the digest
+            ColumnData data = row.getColumnData(column);
+            if (data == null || (column.isSimple() && ((Cell<?>) data).valueSize() == 0))
+                return row;
+        }
+        return hasNotQueriedCellOlderThan(row, liveness.timestamp()) ? row.filter(columnFilter(), metadata()) : row;
+    }
+
+    private boolean hasNotQueriedCellOlderThan(Row row, long timestamp)
+    {
+        for (ColumnData data : row)
+        {
+            if (columnFilter().fetchedColumnIsQueried(data.column()))
+                continue;
+            if (data.column().isSimple())
+            {
+                if (((Cell<?>) data).timestamp() < timestamp)
+                    return true;
+            }
+            else
+            {
+                for (Cell<?> cell : (ComplexColumnData) data)
+                {
+                    if (cell.timestamp() < timestamp)
+                        return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
