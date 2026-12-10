@@ -156,7 +156,15 @@ public abstract class CommitLogSegment
             throw new FSWriteError(e, logFile);
         }
 
-        this.buffer = createBuffer();
+        try
+        {
+            this.buffer = createBuffer();
+        }
+        catch (Throwable t)
+        {
+            Throwables.perform(t, channel::close, () -> FileUtils.deleteWithConfirm(logFile));
+            throw t;
+        }
     }
 
     /**

@@ -19,9 +19,15 @@
 package org.apache.cassandra.db.commitlog;
 
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.MappedByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -30,12 +36,14 @@ import org.junit.runner.RunWith;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @RunWith(BMUnitRunner.class)
 @BMRule(name = "record the page cache advice",
@@ -108,6 +116,32 @@ public class MemoryMappedSegmentTest
         {
             segment.discard(true);
         }
+    }
+
+    @Test
+    public void shouldCloseAndDeleteFileWhenMappingFails()
+    {
+        //given
+        AtomicReference<Path> path = new AtomicReference<>();
+        AtomicReference<FileChannel> channel = new AtomicReference<>();
+
+        //when
+        assertThatThrownBy(() -> new MemoryMappedSegment(CommitLog.instance.getSegmentManager(), p -> {
+            path.set(p);
+            channel.set(new ShortWriteChannel(FileChannel.open(p, StandardOpenOption.WRITE, StandardOpenOption.READ, StandardOpenOption.CREATE))
+            {
+                @Override
+                public MappedByteBuffer map(MapMode mode, long position, long size) throws IOException
+                {
+                    throw new IOException("Cannot allocate memory");
+                }
+            });
+            return channel.get();
+        })).isInstanceOf(FSWriteError.class);
+
+        //then
+        assertThat(channel.get().isOpen()).isFalse();
+        assertThat(path.get()).doesNotExist();
     }
 
     private static MemoryMappedSegment segment()
