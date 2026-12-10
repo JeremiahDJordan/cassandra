@@ -90,7 +90,7 @@ public class Injections
         // uncomment below two lines to add debug or/and more verbose info, if you need to debug an injection
         // properties.add("org.jboss.byteman.verbose=true");
         // properties.add("org.jboss.byteman.debug=true");
-        Install.install(Long.toString(pid), true, true, FBUtilities.getBroadcastAddressAndPort().getAddress().getHostAddress(), port, properties.toArray(new String[0]));
+        Install.install(Long.toString(pid), true, false, FBUtilities.getBroadcastAddressAndPort().getAddress().getHostAddress(), port, properties.toArray(new String[0]));
         return port;
     }
 

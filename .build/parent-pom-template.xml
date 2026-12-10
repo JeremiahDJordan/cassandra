@@ -36,8 +36,8 @@
     </license>
   </licenses>
   <properties>
-    <bytebuddy.version>1.14.17</bytebuddy.version>
-    <byteman.version>4.0.23</byteman.version>
+    <bytebuddy.version>1.18.17</bytebuddy.version>
+    <byteman.version>4.0.28.1</byteman.version>
     <netty.version>4.1.142.Final</netty.version>
     <ohc.version>0.5.1</ohc.version>
 
