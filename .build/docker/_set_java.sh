@@ -61,7 +61,8 @@ if grep "^ID=" /etc/os-release | grep -q 'debian\|ubuntu' ; then
         sudo update-alternatives --set java /usr/lib/jvm/temurin-${java_version}/bin/java
         sudo update-alternatives --set javac /usr/lib/jvm/temurin-${java_version}/bin/javac
     else
-        sudo update-java-alternatives --set java-1.${java_version}.0-openjdk-$(dpkg --print-architecture)
+        sudo update-alternatives --set java /usr/lib/jvm/java-${java_version}-openjdk-$(dpkg --print-architecture)/bin/java
+        sudo update-alternatives --set javac /usr/lib/jvm/java-${java_version}-openjdk-$(dpkg --print-architecture)/bin/javac
     fi
 else
     sudo alternatives --set java $(alternatives --display java | grep "family java-${java_version}-openjdk" | cut -d' ' -f1)

@@ -80,6 +80,26 @@ RUN sh -c '\
   update-alternatives --install /usr/bin/java java /usr/lib/jvm/temurin-21/bin/java 1 ;\
   update-alternatives --install /usr/bin/javac javac /usr/lib/jvm/temurin-21/bin/javac 1'
 
+# Debian bullseye does not package JDK 25 either, so install Eclipse Temurin 25 the same way.
+RUN sh -c '\
+  set -eu ;\
+  JDK25_VERSION="25.0.5.1_2" ;\
+  JDK25_TAG="jdk-25.0.5.1%2B2" ;\
+  JDK25_SHA_amd64="760f91b22c3efc9bd1b64ff950598231be82928cc807e30691a0e7a2995a62c0" ;\
+  JDK25_SHA_arm64="c37879e0d08eeb1baa69fcbb7758cd455b7b1c0ceab1e2a136ccb1713c530984" ;\
+  case "$(dpkg --print-architecture)" in \
+    amd64) JDK25_ARCH=x64 ; JDK25_SHA=$JDK25_SHA_amd64 ;; \
+    arm64) JDK25_ARCH=aarch64 ; JDK25_SHA=$JDK25_SHA_arm64 ;; \
+    *) echo "Unsupported architecture for Temurin 25" ; exit 1 ;; \
+  esac ;\
+  curl -fsSL --retry 5 --retry-connrefused --retry-delay 5 --max-time 900 -o /tmp/jdk25.tar.gz "https://github.com/adoptium/temurin25-binaries/releases/download/${JDK25_TAG}/OpenJDK25U-jdk_${JDK25_ARCH}_linux_hotspot_${JDK25_VERSION}.tar.gz" ;\
+  echo "${JDK25_SHA}  /tmp/jdk25.tar.gz" | sha256sum -c - ;\
+  mkdir -p /usr/lib/jvm/temurin-25 ;\
+  tar -xzf /tmp/jdk25.tar.gz -C /usr/lib/jvm/temurin-25 --strip-components=1 ;\
+  rm -f /tmp/jdk25.tar.gz ;\
+  update-alternatives --install /usr/bin/java java /usr/lib/jvm/temurin-25/bin/java 1 ;\
+  update-alternatives --install /usr/bin/javac javac /usr/lib/jvm/temurin-25/bin/javac 1'
+
 RUN update-java-alternatives --set java-1.11.0-openjdk-$(dpkg --print-architecture)
 
 # python3 is needed for the gen-doc target

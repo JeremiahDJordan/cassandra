@@ -19,7 +19,7 @@
 ###########################################################################
 #                         jvm22-server.options                            #
 #                                                                         #
-# See jvm-server.options. This file is specific for Java 22 and newer.    #
+# See jvm-server.options. This file is specific for Java 22 to 24.        #
 ###########################################################################
 
 #################
