@@ -1,4 +1,5 @@
 7.0
+ * Bring jamm in-tree (CASSANDRA-21954)
  * Skip the fields of references in the strong reference leak scan (CASSANDRA-XXXXX)
  * Retain the owning direct buffer when Netty resizes a pooled buffer (CASSANDRA-XXXXX)
  * Hold off interrupts while the commit log allocator discards its prepared segment (CASSANDRA-XXXXX)
