@@ -977,6 +977,14 @@ public abstract class ReadCommand extends AbstractReadQuery
     public abstract Verb verb();
 
     /**
+     * The part of a response's data that its digest covers.
+     */
+    UnfilteredPartitionIterator digestedData(UnfilteredPartitionIterator data)
+    {
+        return data;
+    }
+
+    /**
      * The column filter for the sources of this read. A source drops the cells of the fetched but not queried columns
      * that are older than its row's liveness info when that info can't expire (see
      * {@link DeserializationHelper#dropsOlderNotQueriedCells}). When a newer liveness info of another source supersedes
