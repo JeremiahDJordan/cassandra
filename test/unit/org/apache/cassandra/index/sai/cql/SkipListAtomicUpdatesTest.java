@@ -230,6 +230,30 @@ public class SkipListAtomicUpdatesTest extends SAITester
     }
 
     /**
+     * A set of a row written by UPDATE (no row marker): the first writer deletes it at 20, which reaches the index as
+     * Indexer#removeRowData, and the second adds the same element at 30. The row ends with the element.
+     */
+    @Test
+    public void testCollectionDeletionRacingAddition() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v int, s set<int>, PRIMARY KEY (pk, ck)) WITH memtable = '" + memtable + "'");
+        createIndex("CREATE INDEX ON %s(s) USING 'sai'");
+        execute("UPDATE %s USING TIMESTAMP 10 SET v = 7, s = {1} WHERE pk = 0 AND ck = 0");
+
+        racePausedWrite(20, "UPDATE %s USING TIMESTAMP 20 SET s = null WHERE pk = 0 AND ck = 0",
+                        "UPDATE %s USING TIMESTAMP 30 SET s = s + {1} WHERE pk = 0 AND ck = 0");
+
+        assertRows(execute("SELECT s FROM %s WHERE pk = 0 AND ck = 0"), row(Set.of(1)));
+        for (String source : new String[]{ "memtable", "sstable" })
+        {
+            if (source.equals("sstable"))
+                flush();
+            assertEquals(source, Set.of(0), cks("SELECT ck FROM %s WHERE s CONTAINS 1"));
+            assertEquals(source, Set.of(), cks("SELECT ck FROM %s WHERE s NOT CONTAINS 1"));
+        }
+    }
+
+    /**
      * A list with the same element twice, l = ['a'@10, 'a'@30], counted twice in the index. The first writer deletes
      * the list at 20, which removes the first element only, and the second writes another row of the partition, so
      * that the first writer merges its update again. A retried merge would release the element a second time.
