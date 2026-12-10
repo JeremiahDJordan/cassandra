@@ -531,31 +531,53 @@ public class RowFilter
 
     /**
      * @return true if this filter contains an intersection on either any static column, two regular mutable
-     *         columns, or multiple expressions against the same multi-cell collection column
+     *         columns, or multiple expressions against the same multi-cell collection column. The branches of a
+     *         disjunction aren't intersected.
      */
     public boolean isMutableIntersection()
     {
-        List<Expression> exprs = expressions();
-        Set<ColumnMetadata> columns = null;
-        for (Expression e : exprs)
+        return isMutableIntersection(root);
+    }
+
+    private static boolean isMutableIntersection(FilterElement element)
+    {
+        for (FilterElement child : element.children())
         {
-            if (e.column.isStatic() && exprs.size() > 1)
+            if (isMutableIntersection(child))
                 return true;
+        }
+        if (element.isDisjunction())
+            return false;
 
-            if (!e.column.isPrimaryKeyColumn())
+        // a conjunction intersects its expressions and its disjunctions, each with the columns of all its branches
+        List<List<Expression>> parts = new ArrayList<>();
+        for (Expression e : element.expressions())
+            parts.add(Collections.singletonList(e));
+        for (FilterElement child : element.children())
+            parts.add(child.traversedExpressions());
+
+        Set<ColumnMetadata> columns = new HashSet<>();
+        int mutableParts = 0;
+        for (List<Expression> part : parts)
+        {
+            Set<ColumnMetadata> partColumns = new HashSet<>();
+            for (Expression e : part)
             {
-                if (columns == null)
-                    columns = new HashSet<>(exprs.size());
-
-                // A frozen collection is a single cell, so this doesn't apply to it.
-                if (!columns.add(e.column) && e.column.type.isMultiCell())
+                if (e.column.isStatic() && parts.size() > 1)
                     return true;
 
-                if (columns.size() > 1)
+                // A frozen collection is a single cell, so two expressions on it aren't an intersection of cells.
+                if (!e.column.isPrimaryKeyColumn() && partColumns.add(e.column)
+                    && columns.contains(e.column) && e.column.type.isMultiCell())
                     return true;
             }
+            if (!partColumns.isEmpty())
+            {
+                mutableParts++;
+                columns.addAll(partColumns);
+            }
         }
-        return false;
+        return mutableParts > 1 && columns.size() > 1;
     }
 
     /**
