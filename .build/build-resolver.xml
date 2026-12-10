@@ -178,7 +178,7 @@
         <property name="resolver-ant-tasks.initialized" value="true"/>
     </target>
 
-    <target name="resolver-retrieve-build" depends="resolver-init,write-poms">
+    <target name="resolver-retrieve-build" depends="resolver-init,write-poms,_build-jamm">
         <resolvepom file="${build.dir}/${final.name}.pom" id="all-pom" />
         <resolvepom file="${build.dir}/tmp-${final.name}-deps.pom" id="pom-deps" />
 
@@ -195,6 +195,10 @@
                 <files dir="${test.lib}/jars" layout="{artifactId}-{version}-{classifier}.{extension}" scopes="compile,test,!provide,!system"/>
             </resolve>
         </retry>
+        <!-- the jamm jar of a previous version -->
+        <delete>
+            <fileset dir="${build.dir.lib}" includes="jars/cassandra-jamm-*.jar" excludes="jars/${jamm.build.name}.jar" />
+        </delete>
 
 
         <!-- jacoco agent jar comes wrapped in a jar -->
@@ -215,6 +219,10 @@
                 <files dir="${build.lib}" layout="{artifactId}-{version}-{classifier}.{extension}" scopes="compile,!provide,!system"/>
             </resolve>
         </retry>
+        <!-- the jamm jar of a previous version -->
+        <delete>
+            <fileset dir="${build.lib}" includes="cassandra-jamm-*.jar" excludes="${jamm.build.name}.jar" />
+        </delete>
         <mkdir dir="${local.repository}/org/apache/cassandra/deps/sigar-bin"/>
         <mkdir dir="${build.lib}/sigar-bin"/>
         <mkdir dir="${build.lib}/x86_64"/>
