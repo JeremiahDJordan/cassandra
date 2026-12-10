@@ -60,6 +60,7 @@ import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.exceptions.UnauthorizedException;
 
 import com.datastax.shaded.netty.channel.EventLoopGroup;
+import io.netty.channel.group.ChannelGroup;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.Util;
@@ -231,6 +232,11 @@ public abstract class CQLTester
     public void useSuperUser()
     {
         this.user = SUPER_USER;
+    }
+
+    public static ChannelGroup allChannels()
+    {
+        return server.allChannels();
     }
 
     /**
