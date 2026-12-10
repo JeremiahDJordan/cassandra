@@ -530,6 +530,22 @@ public class GrantAndRevokeTest extends CQLTester
     }
 
     @Test
+    public void testIdentitiesBeforeStorageCompatibilityMode5()
+    {
+        Assume.assumeTrue("Identities are refused before Cassandra 5.0",
+                          DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major));
+
+        useSuperUser();
+
+        String message = "Identities are not supported while storage_compatibility_mode is " + DatabaseDescriptor.getStorageCompatibilityMode();
+        for (String query : Arrays.asList("ADD IDENTITY 'id1' TO ROLE 'cassandra'",
+                                          "ADD IDENTITY IF NOT EXISTS 'id1' TO ROLE 'cassandra'",
+                                          "DROP IDENTITY 'id1'",
+                                          "DROP IDENTITY IF EXISTS 'id1'"))
+            assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT), message, InvalidQueryException.class, query);
+    }
+
+    @Test
     public void testAddIdentityPermissions() throws Throwable
     {
         Assume.assumeFalse("ADD IDENTITY requires Cassandra 5.0+",
