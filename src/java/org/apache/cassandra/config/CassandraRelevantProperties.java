@@ -1286,6 +1286,8 @@ public enum CassandraRelevantProperties
     UCS_VECTOR_SSTABLE_GROWTH("unified_compaction.vector_sstable_growth", "1.0"),
     UCS_VECTOR_TARGET_SSTABLE_SIZE("unified_compaction.vector_target_sstable_size", "5GiB"),
     UDF_EXECUTOR_THREAD_KEEPALIVE_MS("cassandra.udf_executor_thread_keepalive_ms", "30000"),
+    /** Selects the Java UDF sandbox, see {@link org.apache.cassandra.security.UDFSecurityMechanism}. */
+    UDF_SECURITY_MECHANISM("cassandra.udf.security_mechanism"),
     /** Disables flush changes to local and schema keyspaces. Also, disables recycling all segments of commitlog after
      * dropping a table. Tests which do not restart nodes may enable this option in order to run faster. Note that this
      * is enabled for unit tests but if an individual test requires schema to be flushed, it can be also done manually

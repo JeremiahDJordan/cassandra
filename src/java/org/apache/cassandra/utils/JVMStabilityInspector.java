@@ -21,6 +21,8 @@ import java.io.FileNotFoundException;
 import java.net.SocketException;
 import java.nio.file.FileSystemException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -83,7 +85,7 @@ public final class JVMStabilityInspector
         try { StorageMetrics.uncaughtExceptions.inc(); } catch (Throwable ignore) { /* might not be initialised */ }
         logger.error("Exception in thread {}", thread, t);
         Tracing.trace("Exception in thread {}", thread, t);
-        for (Throwable t2 = t; t2 != null; t2 = t2.getCause())
+        for (Throwable t2 : Throwables.causeChain(t))
         {
             // make sure error gets logged exactly once.
             if (t2 != t && (t2 instanceof FSError || t2 instanceof CorruptSSTableException))
@@ -120,7 +122,7 @@ public final class JVMStabilityInspector
 
     /**
      * Certain Throwables and Exceptions represent "Die" conditions for the server.
-     * This recursively checks the input Throwable's cause hierarchy until null.
+     * This checks the input Throwable and its causes and suppressed throwables, each once.
      * @param t
      *      The Throwable to check for server-stop conditions
      */
@@ -144,17 +146,31 @@ public final class JVMStabilityInspector
 
     public static void inspectThrowable(Throwable t, Consumer<Throwable> fn, boolean isUncaughtException) throws OutOfMemoryError
     {
-        if (t == null)
-            return;
+        if (t != null)
+            inspectThrowable(t, fn, isUncaughtException, null);
+    }
+
+    // seen holds the throwables already inspected, or is null until t has a cause or suppressed throwables
+    private static void inspectThrowable(Throwable t, Consumer<Throwable> fn, boolean isUncaughtException, Set<Throwable> seen) throws OutOfMemoryError
+    {
         globalHandler.accept(t, isUncaughtException);
         fn.accept(t);
 
-        if (t.getSuppressed() != null)
-            for (Throwable suppressed : t.getSuppressed())
-                inspectThrowable(suppressed, fn, isUncaughtException);
+        Throwable[] suppressed = t.getSuppressed();
+        Throwable cause = t.getCause();
+        if (suppressed.length == 0 && cause == null)
+            return;
 
-        if (t.getCause() != null)
-            inspectThrowable(t.getCause(), fn, isUncaughtException);
+        if (seen == null)
+        {
+            seen = Collections.newSetFromMap(new IdentityHashMap<>());
+            seen.add(t);
+        }
+        for (Throwable s : suppressed)
+            if (seen.add(s))
+                inspectThrowable(s, fn, isUncaughtException, seen);
+        if (cause != null && seen.add(cause))
+            inspectThrowable(cause, fn, isUncaughtException, seen);
     }
 
     private static void defaultGlobalErrorHandler(Throwable t, boolean isUncaughtException)

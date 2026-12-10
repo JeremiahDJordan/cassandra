@@ -69,7 +69,7 @@ public class LogbackStatusListener implements StatusListener, LoggerContextListe
 
         if (idx > 0 && (idx + 1) < args.size())
             System.setProperty("suitename", args.get(idx + 1));
-        else
+        else if (args.size() > 1)
             System.setProperty("suitename", args.get(1));
     }
 

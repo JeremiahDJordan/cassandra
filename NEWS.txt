@@ -99,9 +99,26 @@ New features
       and uuid columns. Strings are ordered by their bytes (code points, no collation). Indexes with an analyzer
       ('case_sensitive': false, 'normalize', 'ascii', 'index_analyzer', 'query_analyzer') don't serve these
       restrictions. No index rebuild, new index version or messaging change is needed.
+    - Java UDFs can run without the JDK Security Manager, which Java 24 removed. A new UDF sandbox, 'bytecode',
+      checks each compiled UDF against an allowlist. The new JVM property cassandra.udf.security_mechanism selects
+      the sandbox, and its default, 'auto', uses 'securitymanager' up to Java 23 and 'bytecode' on Java 24 and
+      later. See "UDF sandbox" in the functions documentation.
 
 Upgrading
 ---------
+    - Before moving nodes to Java 24 or later, rewrite or drop the Java UDFs that the bytecode sandbox rejects. Nodes
+      using the Security Manager sandbox, the default up to Java 23, list them in the log at startup, and CREATE
+      FUNCTION warns about them. A function that a node's sandbox rejects stays in the schema but cannot be used on
+      that node.
+    - Both UDF sandboxes reject Java UDFs that call Class.newInstance, Module.getClassLoader or a method of ClassLoader
+      or ModuleLayer, use ProcessHandle, StackWalker, java.lang.classfile or java.lang.foreign, have an instance
+      initializer, or create a VirtualMachineError or UnrecoverableIllegalStateException. Existing functions that do so
+      cannot be used on upgraded nodes. TypeCodec.inet().parse() does not resolve host or interface names.
+    - The Security Manager sandbox accepts Java UDFs that use java.io.ObjectInputStream or java.io.ObjectOutputStream,
+      and the bytecode sandbox rejects them.
+    - With JMX authorization on Java 24 and later, subscribing to the notifications of an MBean requires DESCRIBE on
+      that MBean. For example, nodetool repair run by a role that is not a superuser needs DESCRIBE on
+      org.apache.cassandra.db:type=StorageService.
     - Breaking change in CQL LIKE patterns: every '%' is now a wildcard wherever it appears (previously only the
       leading and trailing ones), '_' is now a single-character wildcard (previously a literal character), and a
       pattern without wildcards matches only equal values. Queries whose pattern contains '_' or an inner '%' may
