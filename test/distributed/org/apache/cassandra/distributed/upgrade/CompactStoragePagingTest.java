@@ -30,10 +30,20 @@ public class CompactStoragePagingTest extends UpgradeTestBase
     @Test
     public void testPagingWithCompactStorage() throws Throwable
     {
-        new TestCase()
+        testPagingWithCompactStorage(new TestCase().upgradesToCurrentFrom(v40));
+    }
+
+    @Test
+    public void testPagingWithCompactStorageFromDataStax40() throws Throwable
+    {
+        testPagingWithCompactStorage(new TestCase().upgradesToCurrentFromDataStax40());
+    }
+
+    private void testPagingWithCompactStorage(TestCase testCase) throws Throwable
+    {
+        testCase
         .nodes(2)
         .nodesToUpgrade(2)
-        .upgradesToCurrentFrom(v40)
         .setup((cluster) -> {
             cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH COMPACT STORAGE");
             for (int i = 1; i < 10; i++)

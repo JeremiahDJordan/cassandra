@@ -22,6 +22,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
+import javax.annotation.Nullable;
+
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.index.Index;
@@ -214,42 +216,62 @@ public final class SingleColumnRelation extends Relation
     }
 
     @Override
-    protected Restriction newEQRestriction(TableMetadata table, VariableSpecifications boundNames, IndexHints indexHints)
+    protected Restriction newEQRestriction(TableMetadata table, VariableSpecifications boundNames, IndexRegistry indexRegistry, IndexHints indexHints)
     {
         ColumnMetadata columnDef = table.getExistingColumn(entity);
         if (mapKey == null)
         {
             Term term = toTerm(toReceivers(columnDef), value, table.keyspace, boundNames);
-            // Leave the restriction as EQ if no analyzed index in backwards compatibility mode is present
-            IndexRegistry.EqBehaviorIndexes ebi = IndexRegistry.obtain(table).getEqBehavior(columnDef, indexHints);
-            // The primary key always has ambiguous EQ behavior and we have to defer to later logic to decide
-            // whether the EQ is analayzed or not. This is a legacy behavior that "does the right thing" when
-            // there is a fully restricted partition key or not.
-            if (ebi.behavior == IndexRegistry.EqBehavior.EQ || columnDef.isPrimaryKeyColumn())
-                return new SingleColumnRestriction.EQRestriction(columnDef, term);
-
-            // the index is configured to transform EQ into MATCH for backwards compatibility
-            if (ebi.behavior == IndexRegistry.EqBehavior.MATCH)
-            {
-                ClientWarn.instance.warn(String.format(AnalyzerEqOperatorSupport.EQ_RESTRICTION_ON_ANALYZED_WARNING,
-                                                       columnDef.toString(),
-                                                       Index.joinNames(ebi.matchIndexes)),
-                                         columnDef);
-                return new SingleColumnRestriction.AnalyzerMatchesRestriction(columnDef, term);
-            }
-
-            // multiple indexes support EQ, this is unsupported
-            assert ebi.behavior == IndexRegistry.EqBehavior.AMBIGUOUS;
-            throw invalidRequest(AnalyzerEqOperatorSupport.EQ_AMBIGUOUS_ERROR,
-                                 columnDef.toString(),
-                                 Index.joinNames(ebi.matchIndexes),
-                                 Index.joinNames(ebi.eqIndexes),
-                                 ebi.matchIndexes.iterator().next().getIndexMetadata().name);
+            return newEQRestriction(columnDef, term, indexRegistry, indexHints);
         }
         List<? extends ColumnSpecification> receivers = toReceivers(columnDef);
         Term entryKey = toTerm(Collections.singletonList(receivers.get(0)), mapKey, table.keyspace, boundNames);
         Term entryValue = toTerm(Collections.singletonList(receivers.get(1)), value, table.keyspace, boundNames);
         return new SingleColumnRestriction.ContainsRestriction(columnDef, entryKey, entryValue, false);
+    }
+
+    private static Restriction newEQRestriction(ColumnMetadata columnDef, Term term, @Nullable IndexRegistry indexRegistry, IndexHints indexHints)
+    {
+        // The primary key always has ambiguous EQ behavior and we have to defer to later logic to decide
+        // whether the EQ is analayzed or not. This is a legacy behavior that "does the right thing" when
+        // there is a fully restricted partition key or not.
+        if (columnDef.isPrimaryKeyColumn() || eqBehavior(indexRegistry, columnDef, indexHints) == IndexRegistry.EqBehavior.EQ)
+            return new SingleColumnRestriction.EQRestriction(columnDef, term);
+
+        // the index is configured to transform EQ into MATCH for backwards compatibility
+        return new SingleColumnRestriction.AnalyzerMatchesRestriction(columnDef, term);
+    }
+
+    /**
+     * Returns whether the indexes of the given non-primary-key column serve EQ as EQ or as MATCH, warning about MATCH,
+     * and rejecting the query if they are ambiguous; EQ if the statement uses no index.
+     */
+    private static IndexRegistry.EqBehavior eqBehavior(@Nullable IndexRegistry indexRegistry, ColumnMetadata columnDef, IndexHints indexHints)
+    {
+        if (indexRegistry == null)
+            return IndexRegistry.EqBehavior.EQ;
+
+        // Leave the restriction as EQ if no analyzed index in backwards compatibility mode is present
+        IndexRegistry.EqBehaviorIndexes ebi = indexRegistry.getEqBehavior(columnDef, indexHints);
+        if (ebi.behavior == IndexRegistry.EqBehavior.EQ)
+            return ebi.behavior;
+
+        if (ebi.behavior == IndexRegistry.EqBehavior.MATCH)
+        {
+            ClientWarn.instance.warn(String.format(AnalyzerEqOperatorSupport.EQ_RESTRICTION_ON_ANALYZED_WARNING,
+                                                   columnDef.toString(),
+                                                   Index.joinNames(ebi.matchIndexes)),
+                                     columnDef);
+            return ebi.behavior;
+        }
+
+        // multiple indexes support EQ, this is unsupported
+        assert ebi.behavior == IndexRegistry.EqBehavior.AMBIGUOUS;
+        throw invalidRequest(AnalyzerEqOperatorSupport.EQ_AMBIGUOUS_ERROR,
+                             columnDef.toString(),
+                             Index.joinNames(ebi.matchIndexes),
+                             Index.joinNames(ebi.eqIndexes),
+                             ebi.matchIndexes.iterator().next().getIndexMetadata().name);
     }
 
     @Override
@@ -270,22 +292,25 @@ public final class SingleColumnRelation extends Relation
     }
 
     @Override
-    protected Restriction newINRestriction(TableMetadata table, VariableSpecifications boundNames)
+    protected Restriction newINRestriction(TableMetadata table, VariableSpecifications boundNames, IndexRegistry indexRegistry, IndexHints indexHints)
     {
         ColumnMetadata columnDef = table.getExistingColumn(entity);
         List<? extends ColumnSpecification> receivers = toReceivers(columnDef);
         List<Term> terms = toTerms(receivers, inValues, table.keyspace, boundNames);
-        if (terms == null)
-        {
-            Term term = toTerm(receivers, value, table.keyspace, boundNames);
-            return new SingleColumnRestriction.INRestriction(columnDef, new MarkerOrTerms.Marker((Lists.Marker) term));
-        }
 
         // An IN restrictions with only one element is the same than an EQ restriction
-        if (terms.size() == 1)
-            return new SingleColumnRestriction.EQRestriction(columnDef, terms.get(0));
+        if (terms != null && terms.size() == 1)
+            return newEQRestriction(columnDef, terms.get(0), indexRegistry, indexHints);
 
-        return new SingleColumnRestriction.INRestriction(columnDef, new MarkerOrTerms.Terms(terms));
+        MarkerOrTerms values = terms == null
+                               ? new MarkerOrTerms.Marker((Lists.Marker) toTerm(receivers, value, table.keyspace, boundNames))
+                               : new MarkerOrTerms.Terms(terms);
+
+        // IN is a disjunction of EQs, served by the indexes as EQ is
+        if (!columnDef.isPrimaryKeyColumn() && eqBehavior(indexRegistry, columnDef, indexHints) == IndexRegistry.EqBehavior.MATCH)
+            return new SingleColumnRestriction.AnalyzerMatchesINRestriction(columnDef, values);
+
+        return new SingleColumnRestriction.INRestriction(columnDef, values);
     }
 
     @Override
@@ -420,10 +445,10 @@ public final class SingleColumnRelation extends Relation
     {
         ColumnSpecification receiver = columnDef;
 
-        checkFalse(isContainsKey() && !(receiver.type instanceof MapType), "Cannot use CONTAINS KEY on non-map column %s", receiver.name);
-        checkFalse(isContains() && !(receiver.type.isCollection()), "Cannot use CONTAINS on non-collection column %s", receiver.name);
-        checkFalse(isNotContainsKey() && !(receiver.type instanceof MapType), "Cannot use NOT CONTAINS KEY on non-map column %s", receiver.name);
-        checkFalse(isNotContains() && !(receiver.type.isCollection()), "Cannot use NOT CONTAINS on non-collection column %s", receiver.name);
+        checkFalse(isContainsKey() && !(receiver.type.unwrap() instanceof MapType), "Cannot use CONTAINS KEY on non-map column %s", receiver.name);
+        checkFalse(isContains() && !(receiver.type.unwrap().isCollection()), "Cannot use CONTAINS on non-collection column %s", receiver.name);
+        checkFalse(isNotContainsKey() && !(receiver.type.unwrap() instanceof MapType), "Cannot use NOT CONTAINS KEY on non-map column %s", receiver.name);
+        checkFalse(isNotContains() && !(receiver.type.unwrap().isCollection()), "Cannot use NOT CONTAINS on non-collection column %s", receiver.name);
 
         if (mapKey != null)
         {
@@ -439,7 +464,7 @@ public final class SingleColumnRelation extends Relation
                    receiver.name,
                    receiver.type.asCQL3Type());
 
-        if (receiver.type.isCollection())
+        if (receiver.type.unwrap().isCollection())
         {
             // We don't support relations against entire collections (unless they're frozen), like "numbers = {1, 2, 3}"
             checkFalse(receiver.type.isMultiCell() && !isLegalRelationForNonFrozenCollection(),
@@ -461,12 +486,19 @@ public final class SingleColumnRelation extends Relation
             }
         }
 
+        // Only EQ and IN bind markers identify a value the column must equal, so only those are safe to report as
+        // partition-key bind indexes for token-aware routing (see VariableSpecifications#getPartitionKeyBindVariableIndexes).
+        // Every other operator (slices, LIKE, ...) binds a range bound or a pattern, not a value identifying the
+        // restricted column, so we must not hand it the real ColumnMetadata.
+        if (receiver instanceof ColumnMetadata && !isEQ() && !isIN())
+            receiver = new ColumnSpecification(receiver.ksName, receiver.cfName, receiver.name, receiver.type);
+
         return Collections.singletonList(receiver);
     }
 
     private static ColumnSpecification makeCollectionReceiver(ColumnSpecification receiver, boolean forKey)
     {
-        return ((CollectionType<?>) receiver.type).makeCollectionReceiver(receiver, forKey);
+        return ((CollectionType<?>) receiver.type.unwrap()).makeCollectionReceiver(receiver, forKey);
     }
 
     private boolean isLegalRelationForNonFrozenCollection()

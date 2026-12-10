@@ -32,11 +32,14 @@ import org.slf4j.LoggerFactory;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import io.netty.channel.EventLoop;
+import org.apache.cassandra.metrics.ClientMessageSizeMetrics;
 import org.apache.cassandra.net.FrameEncoder;
 import org.apache.cassandra.net.FrameEncoderCrc;
 import org.apache.cassandra.net.FrameEncoderLZ4;
-import org.apache.cassandra.transport.Message.Response;
+import org.apache.cassandra.transport.messages.ErrorMessage;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.memory.BufferPool;
 
 import static org.apache.cassandra.transport.CQLMessageHandler.envelopeSize;
@@ -49,21 +52,25 @@ abstract class Flusher implements Runnable
         Math.min(BufferPool.NORMAL_CHUNK_SIZE,
                  FrameEncoder.Payload.MAX_SIZE - Math.max(FrameEncoderCrc.HEADER_AND_TRAILER_LENGTH, FrameEncoderLZ4.HEADER_AND_TRAILER_LENGTH));
 
-    static class FlushItem<T>
+    /**
+     * Responses are encoded by the flusher, on the channel's event loop, so that their buffers are allocated and released
+     * by the same thread.
+     */
+    public static class FlushItem<T>
     {
         enum Kind {FRAMED, UNFRAMED}
 
         final Kind kind;
         final Channel channel;
         final T response;
-        final Envelope request;
+        final Envelope requestEnvelope;
         final Consumer<FlushItem<T>> tidy;
 
-        FlushItem(Kind kind, Channel channel, T response, Envelope request, Consumer<FlushItem<T>> tidy)
+        FlushItem(Kind kind, Channel channel, T response, Envelope requestEnvelope, Consumer<FlushItem<T>> tidy)
         {
             this.kind = kind;
             this.channel = channel;
-            this.request = request;
+            this.requestEnvelope = requestEnvelope;
             this.response = response;
             this.tidy = tidy;
         }
@@ -73,25 +80,34 @@ abstract class Flusher implements Runnable
             tidy.accept(this);
         }
 
-        static class Framed extends FlushItem<Envelope>
+        static class Framed extends FlushItem<Message.Response>
         {
+            final ProtocolVersion version;
+            final int streamId;
             final FrameEncoder.PayloadAllocator allocator;
             Framed(Channel channel,
-                   Envelope response,
-                   Envelope request,
+                   Message.Response response,
+                   ProtocolVersion version,
+                   int streamId,
+                   Envelope requestEnvelope,
                    FrameEncoder.PayloadAllocator allocator,
-                   Consumer<FlushItem<Envelope>> tidy)
+                   Consumer<FlushItem<Message.Response>> tidy)
             {
-                super(Kind.FRAMED, channel, response, request, tidy);
+                super(Kind.FRAMED, channel, response, requestEnvelope, tidy);
+                this.version = version;
+                this.streamId = streamId;
                 this.allocator = allocator;
             }
         }
 
-        static class Unframed extends FlushItem<Response>
+        static class Unframed extends FlushItem<Message.Response>
         {
-            Unframed(Channel channel, Response response, Envelope request, Consumer<FlushItem<Response>> tidy)
+            final ProtocolVersion version;
+
+            Unframed(Channel channel, Message.Response response, ProtocolVersion version, Envelope requestEnvelope, Consumer<FlushItem<Message.Response>> tidy)
             {
-                super(Kind.UNFRAMED, channel, response, request, tidy);
+                super(Kind.UNFRAMED, channel, response, requestEnvelope, tidy);
+                this.version = version;
             }
         }
     }
@@ -141,23 +157,59 @@ abstract class Flusher implements Runnable
         return queued.isEmpty();
     }
 
+    private static Envelope encode(Message.Response response, ProtocolVersion version, int streamId, boolean isEvent)
+    {
+        try
+        {
+            return response.encode(version, streamId);
+        }
+        catch (Throwable t)
+        {
+            JVMStabilityInspector.inspectThrowable(t);
+            NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, 1, TimeUnit.MINUTES, "Failed to encode a {} message", response.type, t);
+            if (isEvent)
+                return null;
+            return ErrorMessage.fromTransportException(new ServerError("Failed to encode the response")).encode(version, streamId);
+        }
+    }
+
     private void processUnframedResponse(FlushItem.Unframed flush)
     {
-        flush.channel.write(flush.response, flush.channel.voidPromise());
+        if (!flush.channel.isOpen())
+            return;
+
+        Envelope responseEnvelope = encode(flush.response, flush.version, flush.requestEnvelope.header.streamId, false);
+        flush.channel.write(responseEnvelope, flush.channel.voidPromise());
         channels.add(flush.channel);
     }
 
     private void processFramedResponse(FlushItem.Framed flush)
     {
-        Envelope outbound = flush.response;
-        if (envelopeSize(outbound.header) >= MAX_FRAMED_PAYLOAD_SIZE)
+        if (!flush.channel.isOpen())
+            return;
+
+        Envelope outbound = encode(flush.response, flush.version, flush.streamId, flush.requestEnvelope == null);
+        if (outbound == null)
+            return;
+
+        int size = envelopeSize(outbound.header);
+        ClientMessageSizeMetrics.bytesSent.inc(size);
+        ClientMessageSizeMetrics.bytesSentPerResponse.update(size);
+        if (size >= MAX_FRAMED_PAYLOAD_SIZE)
         {
-            flushLargeMessage(flush.channel, outbound, flush.allocator);
+            try
+            {
+                flushLargeMessage(flush.channel, outbound, flush.allocator);
+            }
+            finally
+            {
+                outbound.release();
+            }
         }
         else
         {
             payloads.computeIfAbsent(flush.channel, channel -> new FlushBuffer(channel, flush.allocator, 5))
-                    .add(flush.response);
+                    .add(outbound);
         }
     }
 
@@ -201,6 +253,11 @@ abstract class Flusher implements Runnable
 
     private void writeAndFlush(Channel channel, FrameEncoder.Payload payload)
     {
+        if (!channel.isOpen())
+        {
+            payload.release();
+            return;
+        }
         // we finish, but not "release" here since we're passing the buffer ownership to FrameEncoder#encode
         payload.finish();
         channel.writeAndFlush(payload, channel.voidPromise());
@@ -244,7 +301,7 @@ abstract class Flusher implements Runnable
         // Those reserves are used to determine if capacity is available for any inbound message
         // or whether we should attempt to shed load or apply backpressure.
         // The response buffers are handled differently though. In V5, CQL message envelopes are
-        // collated into frames, and so their buffers can be released immediately after flushing.
+        // collated into frames, and the flusher releases them once they are copied into the frames.
         // In V4 however, the buffers containing each CQL envelope are emitted from Envelope.Encoder
         // and so releasing them is handled by Netty internally.
         for (FlushItem<?> item : processed)
@@ -308,6 +365,7 @@ abstract class Flusher implements Runnable
                 }
 
                 f.encodeInto(sending.buffer);
+                f.release();
                 writtenBytes += messageSize;
                 messagesToWrite--;
             }

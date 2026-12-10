@@ -77,6 +77,44 @@ public interface PrimaryKeyMap extends Closeable
     SSTableId<?> getSSTableId();
 
     /**
+     * Identifies the row ids of this map: maps with equal row id spaces give the same row id to the same key.
+     * The SSTable id by default; the components written by Apache Cassandra skip the rows without live data, so they
+     * use {@link ApacheRowIdSpace}.
+     */
+    default Object rowIdSpace()
+    {
+        return getSSTableId();
+    }
+
+    final class ApacheRowIdSpace
+    {
+        private final SSTableId<?> sstableId;
+
+        public ApacheRowIdSpace(SSTableId<?> sstableId)
+        {
+            this.sstableId = sstableId;
+        }
+
+        @Override
+        public boolean equals(Object o)
+        {
+            return o instanceof ApacheRowIdSpace && sstableId.equals(((ApacheRowIdSpace) o).sstableId);
+        }
+
+        @Override
+        public int hashCode()
+        {
+            return sstableId.hashCode() * 31 + 1;
+        }
+
+        @Override
+        public String toString()
+        {
+            return sstableId + "(apache)";
+        }
+    }
+
+    /**
      * Returns a {@link PrimaryKey} for a row ID
      *
      * @param sstableRowId the row Id to lookup
@@ -121,6 +159,27 @@ public interface PrimaryKeyMap extends Closeable
      * @return an sstable row id or a negative value if no row is found
      */
     long ceiling(PrimaryKey key);
+
+    /**
+     * Returns the row id a skip to the given key starts from: {@link #ceiling} of the key, or the first row of its
+     * token where telling the keys of a token apart requires reading them. {@link #isBefore} says which of the rows
+     * from there on are before the key.
+     *
+     * @param key the {@link PrimaryKey} to lookup
+     * @return a row id, negative only if no row is at or after the key
+     */
+    default long ceilingOfToken(PrimaryKey key)
+    {
+        return ceiling(key);
+    }
+
+    /**
+     * Whether a row at or after {@link #ceilingOfToken} of the given key is before that key.
+     */
+    default boolean isBefore(long sstableRowId, PrimaryKey key)
+    {
+        return false;
+    }
 
     /**
      * Returns the sstable row id associated with the greatest {@link PrimaryKey} less than or equal to the given

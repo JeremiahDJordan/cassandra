@@ -59,7 +59,6 @@ import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.util.DataIntegrityMetadata;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.RandomAccessReader;
-import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -101,8 +100,8 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
 
         this.fileAccessLock = new ReentrantReadWriteLock();
         this.dataFile = isOffline
-                        ? sstable.openDataReader(ReadPattern.SEQUENTIAL)
-                        : sstable.openDataReader(CompactionManager.instance.getRateLimiter(), ReadPattern.SEQUENTIAL);
+                        ? sstable.openDataReaderForScan()
+                        : sstable.openDataReaderForScan(CompactionManager.instance.getRateLimiter());
         this.verifyInfo = new VerifyInfo(dataFile, sstable, fileAccessLock.readLock());
         this.options = options;
         this.isOffline = isOffline;
@@ -270,7 +269,7 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
     {
         List<Range<Token>> ownedRanges = Collections.emptyList();
         outputHandler.debug("Checking that all tokens are owned by the current node");
-        try (KeyIterator iter = sstable.keyIterator())
+        try (KeyIterator iter = sstable.keyIteratorForScan())
         {
             ownedRanges = Range.normalize(tokenLookup.apply(sstable.getKeyspaceName()));
             if (ownedRanges.isEmpty())
@@ -322,7 +321,7 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
     {
         outputHandler.output("Extended Verify requested, proceeding to inspect values");
 
-        try (KeyReader indexIterator = sstable.keyReader())
+        try (KeyReader indexIterator = sstable.keyReaderForScan())
         {
             if (indexIterator.dataPosition() != sstable.getDataFileSliceDescriptor().dataStart)
                 markAndThrow(new RuntimeException("First row position from index != 0: " + indexIterator.dataPosition()));
@@ -335,6 +334,7 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
             {
 
                 verifyInfo.throwIfStopRequested();
+                verifyInfo.updatePosition();
 
                 long rowStart = dataFile.getFilePointer();
                 outputHandler.debug("Reading row at %d", rowStart);
@@ -412,6 +412,7 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
                     markAndThrow(th);
                 }
             }
+            verifyInfo.updatePosition();
         }
         catch (Throwable t)
         {
@@ -438,7 +439,7 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
 
     private void deserializeIndex(SSTableReader sstable) throws IOException
     {
-        try (KeyReader it = sstable.keyReader())
+        try (KeyReader it = sstable.keyReaderForScan())
         {
             ByteBuffer last = it.key();
             while (it.advance()) last = it.key(); // no-op, just check if index is readable
@@ -529,13 +530,24 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
         private final SSTableReader sstable;
         private final TimeUUID verificationCompactionId;
         private final Lock fileReadLock;
+        private volatile long position;
 
         public VerifyInfo(RandomAccessReader dataFile, SSTableReader sstable, Lock fileReadLock)
         {
             this.dataFile = dataFile;
             this.sstable = sstable;
             this.fileReadLock = fileReadLock;
+            this.position = dataFile.getFilePointer();
             verificationCompactionId = TimeUUID.Generator.nextTimeUUID();
+        }
+
+        /**
+         * Publishes the position of the data file for {@link #getProgress()}. Call only from the verifying thread, as
+         * the reader isn't thread-safe.
+         */
+        public void updatePosition()
+        {
+            position = dataFile.getFilePointer();
         }
 
         public OperationProgress getProgress()
@@ -545,10 +557,10 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
             {
                 return new OperationProgress(sstable.metadata(),
                                              OperationType.VERIFY,
-                                             dataFile.getFilePointer(),
+                                             position,
                                              dataFile.length(),
                                              verificationCompactionId,
-                                             ImmutableSet.of(sstable));
+                                             ImmutableSet.of(sstable)).withTotalCompressed(sstable.onDiskLength());
             }
             catch (Exception e)
             {

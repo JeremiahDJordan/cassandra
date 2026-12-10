@@ -23,11 +23,14 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 
 import org.apache.commons.lang3.StringUtils;
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ListType;
@@ -44,12 +47,25 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.cql3.statements.schema.CreateIndexStatement;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
+import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
+import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.index.IndexBuildInProgressException;
 import org.apache.cassandra.index.IndexNotAvailableException;
@@ -57,15 +73,18 @@ import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.index.internal.CustomCassandraIndex;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MD5Digest;
 import org.apache.cassandra.utils.Pair;
 
 import static java.lang.String.format;
 
 import static org.apache.cassandra.Util.throwAssert;
+import static org.apache.cassandra.config.CassandraRelevantProperties.DEFAULT_INDEX_CLASS;
 import static org.apache.cassandra.utils.ByteBufferUtil.EMPTY_BYTE_BUFFER;
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
@@ -121,7 +140,7 @@ public class SecondaryIndexTest extends CQLTester
                              format("DROP INDEX %s.%s", KEYSPACE, indexName));
 
         createTable("CREATE TABLE %s (a int primary key, b int);");
-        createIndexAsync("CREATE INDEX " + indexName + " ON %s(b);");
+        createIndex("CREATE INDEX " + indexName + " ON %s(b);");
         createIndexAsync("CREATE INDEX IF NOT EXISTS " + indexName + " ON %s(b);");
 
         assertInvalidMessage(format("Index '%s' already exists",
@@ -205,6 +224,46 @@ public class SecondaryIndexTest extends CQLTester
             UUID id1 = UUID.fromString("550e8400-e29b-41d4-a716-446655440000");
             execute("INSERT INTO %s (userid, firstname, lastname, age) VALUES (?, 'Frodo', 'Baggins', 32)", id1);
             assertEmpty(execute("SELECT firstname FROM %s WHERE userid = ? AND age = 33", id1));
+        }
+        finally
+        {
+            DatabaseDescriptor.setDefaultSecondaryIndex(CassandraIndex.NAME);
+        }
+    }
+
+    @Test
+    public void shouldCreateCassandraIndexExplicitlyWithDefaultIndexClass() throws Throwable
+    {
+        try (WithProperties properties = new WithProperties().set(DEFAULT_INDEX_CLASS, StorageAttachedIndex.class.getName()))
+        {
+            createTable("CREATE TABLE %s (userid uuid PRIMARY KEY, firstname text, lastname text, age int)");
+            createIndex("CREATE INDEX byAge ON %s(age) USING 'legacy_local_table'");
+            createIndex("CREATE INDEX byFirstName ON %s(firstname)");
+
+            SecondaryIndexManager indexManager = getCurrentColumnFamilyStore().indexManager;
+            assertTrue(indexManager.getIndexByName("byage") instanceof CassandraIndex);
+            assertTrue(indexManager.getIndexByName("byfirstname") instanceof StorageAttachedIndex);
+        }
+    }
+
+    @Test
+    public void shouldCreateCassandraIndexExplicitlyWhenPreparedAgain() throws Throwable
+    {
+        createTable("CREATE TABLE %s (userid uuid PRIMARY KEY, firstname text, lastname text, age int)");
+        DatabaseDescriptor.setDefaultSecondaryIndex(StorageAttachedIndex.NAME);
+        try
+        {
+            CreateIndexStatement.Raw raw = (CreateIndexStatement.Raw) QueryProcessor.parseStatement(formatQuery("CREATE INDEX byAge ON %s(age) USING 'legacy_local_table'"));
+            raw.prepare(ClientState.forInternalCalls());
+            CreateIndexStatement statement = raw.prepare(ClientState.forInternalCalls());
+            statement.validate(ClientState.forInternalCalls());
+            IndexMetadata index = statement.apply(Schema.instance.distributedKeyspaces())
+                                           .getNullable(keyspace())
+                                           .getTableNullable(currentTable())
+                                           .indexes
+                                           .get("byage")
+                                           .get();
+            assertFalse(index.isCustom());
         }
         finally
         {
@@ -379,10 +438,10 @@ public class SecondaryIndexTest extends CQLTester
     {
         createTable("CREATE TABLE %s (pk0 int, pk1 int, ck0 int, ck1 int, ck2 int, value int, PRIMARY KEY ((pk0, pk1), ck0, ck1, ck2))");
 
-        execute("CREATE INDEX ON %s (pk0)");
-        execute("CREATE INDEX ON %s (ck0)");
-        execute("CREATE INDEX ON %s (ck1)");
-        execute("CREATE INDEX ON %s (ck2)");
+        createIndex("CREATE INDEX ON %s (pk0)");
+        createIndex("CREATE INDEX ON %s (ck0)");
+        createIndex("CREATE INDEX ON %s (ck1)");
+        createIndex("CREATE INDEX ON %s (ck2)");
 
         execute("INSERT INTO %s (pk0, pk1, ck0, ck1, ck2, value) VALUES (0, 1, 2, 3, 4, 5)");
         execute("INSERT INTO %s (pk0, pk1, ck0, ck1, ck2, value) VALUES (1, 2, 3, 4, 5, 0)");
@@ -415,7 +474,7 @@ public class SecondaryIndexTest extends CQLTester
     {
         createTable("CREATE TABLE %s (interval text, seq int, id int, severity int, PRIMARY KEY ((interval, seq), id) ) WITH CLUSTERING ORDER BY (id DESC)");
 
-        execute("CREATE INDEX ON %s (severity)");
+        createIndex("CREATE INDEX ON %s (severity)");
 
         execute("insert into %s (interval, seq, id , severity) values('t',1, 1, 1)");
         execute("insert into %s (interval, seq, id , severity) values('t',1, 2, 1)");
@@ -908,9 +967,19 @@ public class SecondaryIndexTest extends CQLTester
         for (String column : new String[]{"k1", "k2", "c1", "c2", "s", "v1", "v2"})
         {
             createIndex(format("CREATE INDEX %s_idx ON %%s(%<s)", column));
-            assertInvalidMessage(format(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_LIKE_MESSAGE, column),
-                    format("SELECT * FROM %%s WHERE %s LIKE ?", column),
-                    "%abc");
+            String query = format("SELECT * FROM %%s WHERE %s LIKE ?", column);
+            if (column.equals("k1") || column.equals("k2") || column.equals("v2"))
+            {
+                // LIKE can't be filtered on non-string columns (CASSANDRA-17198)
+                assertInvalidMessage(format(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_LIKE_MESSAGE, column), query, "%abc");
+                assertInvalidMessage(format(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_LIKE_MESSAGE, column), query + " ALLOW FILTERING", "%abc");
+            }
+            else
+            {
+                // LIKE on string columns can be filtered (CASSANDRA-17198)
+                assertInvalidMessage(format(StatementRestrictions.HAS_UNSUPPORTED_INDEX_RESTRICTION_MESSAGE_SINGLE, column), query, "%abc");
+                assertEmpty(execute(query + " ALLOW FILTERING", "%abc"));
+            }
         }
     }
 
@@ -942,7 +1011,7 @@ public class SecondaryIndexTest extends CQLTester
         createTable("CREATE TABLE %s ( id1 int, id2 int, author text, time bigint, v1 text, v2 text, PRIMARY KEY ((id1, id2), author, time))");
 
         createIndex("CREATE INDEX ON %s (time)");
-        execute("CREATE INDEX ON %s (id2)");
+        createIndex("CREATE INDEX ON %s (id2)");
 
         execute("INSERT INTO %s (id1, id2, author, time, v1, v2) VALUES(0, 0, 'bob', 0, 'A', 'A')");
         execute("INSERT INTO %s (id1, id2, author, time, v1, v2) VALUES(0, 0, 'bob', 1, 'B', 'B')");
@@ -1176,12 +1245,13 @@ public class SecondaryIndexTest extends CQLTester
         ReadOnlyOnFailureIndex index = (ReadOnlyOnFailureIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(indexName);
         assertEquals(1, index.rowsInserted.size());
 
-        // Upon rebuild, both reads and writes still go through
+        // Upon rebuild, both reads and writes still go through; the rebuild indexes the row again from the
+        // flushed sstable
         getCurrentColumnFamilyStore().indexManager.rebuildIndexesBlocking(ImmutableSet.of(indexName));
-        assertEquals(1, index.rowsInserted.size());
+        assertEquals(2, index.rowsInserted.size());
         execute("SELECT value FROM %s WHERE value = 1");
         execute("INSERT INTO %s (pk, ck, value) VALUES (?, ?, ?)", 2, 1, 1);
-        assertEquals(2, index.rowsInserted.size());
+        assertEquals(3, index.rowsInserted.size());
         dropIndex(format("DROP INDEX %s.%s", KEYSPACE, indexName));
 
         // On bad initial build writes are not forwarded to the index
@@ -1214,13 +1284,16 @@ public class SecondaryIndexTest extends CQLTester
         WriteOnlyOnFailureIndex index = (WriteOnlyOnFailureIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(indexName);
         assertEquals(1, index.rowsInserted.size());
 
-        // Upon rebuild, both reads and writes still go through
+        // Upon rebuild, both reads and writes still go through; the rebuild indexes the row again from the
+        // flushed sstable
         getCurrentColumnFamilyStore().indexManager.rebuildIndexesBlocking(ImmutableSet.of(indexName));
-        assertEquals(1, index.rowsInserted.size());
+        assertEquals(2, index.rowsInserted.size());
         execute("SELECT value FROM %s WHERE value = 1");
         execute("INSERT INTO %s (pk, ck, value) VALUES (?, ?, ?)", 2, 1, 1);
-        assertEquals(2, index.rowsInserted.size());
+        assertEquals(3, index.rowsInserted.size());
         dropIndex(format("DROP INDEX %s.%s", KEYSPACE, indexName));
+        // DROP INDEX switches the memtable without waiting for the flush; the rebuild below needs its sstable
+        flush();
 
         // On bad initial build writes are forwarded to the index
         WriteOnlyOnFailureIndex.failInit = true;
@@ -1506,6 +1579,146 @@ public class SecondaryIndexTest extends CQLTester
                    row(1, 1, 9, 1),
                    row(1, 2, 9, 2),
                    row(2, null, 9, null));
+    }
+
+    @Test
+    public void testIndexOnStaticCollectionValuesWithSeveralEntriesPerPartition() throws Throwable
+    {
+        Assume.assumeTrue(DatabaseDescriptor.getStorageCompatibilityMode().disabled());
+
+        createTable("CREATE TABLE %s (k int, c int, l list<int> static, m map<text, int> static, PRIMARY KEY (k, c))");
+        createIndex("CREATE INDEX ON %s (l)");
+        createIndex("CREATE INDEX ON %s (m)");
+
+        execute("INSERT INTO %s (k, c, l, m) VALUES (0, 0, [1, 1], {'a' : 1, 'b' : 1})");
+        execute("INSERT INTO %s (k, c) VALUES (0, 1)");
+        execute("INSERT INTO %s (k, c, l, m) VALUES (1, 0, [1, 1], {'a' : 1, 'b' : 1})");
+        assertRows(execute("SELECT k, c FROM %s WHERE l CONTAINS 1"), row(1, 0), row(0, 0), row(0, 1));
+        assertRows(execute("SELECT k, c FROM %s WHERE m CONTAINS 1"), row(1, 0), row(0, 0), row(0, 1));
+
+        execute("DELETE l[0], m['a'] FROM %s WHERE k = 0");
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT k, c FROM %s WHERE l CONTAINS 1"), row(1, 0), row(0, 0), row(0, 1));
+            assertRows(execute("SELECT k, c FROM %s WHERE m CONTAINS 1"), row(1, 0), row(0, 0), row(0, 1));
+            assertRows(execute("SELECT k, c FROM %s WHERE k = 0 AND l CONTAINS 1"), row(0, 0), row(0, 1));
+        });
+
+        // an element removed by a compaction
+        execute("UPDATE %s SET l = l + [1] WHERE k = 0");
+        flush();
+        execute("DELETE l[1] FROM %s WHERE k = 0");
+        flush();
+        compact();
+        assertRows(execute("SELECT k, c FROM %s WHERE l CONTAINS 1"), row(1, 0), row(0, 0), row(0, 1));
+
+        execute("DELETE l[0], m['b'] FROM %s WHERE k = 0");
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT k, c FROM %s WHERE l CONTAINS 1"), row(1, 0));
+            assertRows(execute("SELECT k, c FROM %s WHERE m CONTAINS 1"), row(1, 0));
+        });
+    }
+
+    @Test
+    public void testIndexOnStaticCollectionValuesWithEntryWithoutCellPath() throws Throwable
+    {
+        Assume.assumeTrue(DatabaseDescriptor.getStorageCompatibilityMode().disabled());
+
+        createTable("CREATE TABLE %s (k int, c int, m map<text, int> static, PRIMARY KEY (k, c))");
+        String index = createIndex("CREATE INDEX ON %s (m)");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        ColumnFamilyStore indexCfs = cfs.indexManager.getIndexByName(index).getBackingTable().get();
+
+        // a static row and an index entry of it that has no cell path, as written in the other modes
+        long timestamp = FBUtilities.timestampMicros();
+        PartitionUpdate update = new RowUpdateBuilder(cfs.metadata(), timestamp, 0).add("m", map("", 1, "a", 1)).buildUpdate();
+        Row entry = BTreeRow.noCellLiveRow(Clustering.make(bytes(0), null, null),
+                                           LivenessInfo.create(timestamp, FBUtilities.nowInSeconds()));
+        try (WriteContext ctx = cfs.keyspace.getWriteHandler().createContextForIndexing())
+        {
+            cfs.getWriteHandler().write(update, ctx, false);
+            PartitionUpdate indexUpdate = PartitionUpdate.singleRowUpdate(indexCfs.metadata(), indexCfs.decorateKey(bytes(1)), entry);
+            indexCfs.getWriteHandler().write(indexUpdate, ctx, false);
+        }
+        execute("INSERT INTO %s (k, c) VALUES (0, 0)");
+        execute("DELETE m[''] FROM %s WHERE k = 0");
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT k, c FROM %s WHERE m CONTAINS 1"), row(0, 0)));
+
+        execute("UPDATE %s SET m['b'] = 1 WHERE k = 0");
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT k, c FROM %s WHERE m CONTAINS 1"), row(0, 0)));
+
+        execute("DELETE m['a'], m['b'] FROM %s WHERE k = 0");
+        beforeAndAfterFlush(() -> assertEmpty(execute("SELECT k, c FROM %s WHERE m CONTAINS 1")));
+    }
+
+    @Test
+    public void testIndexOnStaticMapValuesWithEmptyKey() throws Throwable
+    {
+        Assume.assumeTrue(DatabaseDescriptor.getStorageCompatibilityMode().disabled());
+
+        createTable("CREATE TABLE %s (k int, c int, m map<int, int> static, PRIMARY KEY (k, c))");
+        String index = createIndex("CREATE INDEX ON %s (m)");
+        ColumnFamilyStore indexCfs = getCurrentColumnFamilyStore().indexManager.getIndexByName(index).getBackingTable().get();
+
+        // an empty int key has no byte-comparable form, so its entry has no cell path
+        execute("UPDATE %s SET m[blobAsInt(0x)] = 1, m[1] = 1 WHERE k = 0");
+        List<Clustering<?>> clusterings = indexClusterings(indexCfs);
+        assertEquals(2, clusterings.size());
+        assertNull(clusterings.get(0).bufferAt(2));
+        assertEquals(bytes(1), clusterings.get(1).bufferAt(2));
+    }
+
+    @Test
+    public void testIndexOnStaticCollectionValuesBeforeStorageCompatibilityModeNone() throws Throwable
+    {
+        Assume.assumeFalse(DatabaseDescriptor.getStorageCompatibilityMode().disabled());
+
+        createTable("CREATE TABLE %s (k int, c int, l list<int> static, PRIMARY KEY (k, c))");
+        String index = createIndex("CREATE INDEX ON %s (l)");
+        ColumnFamilyStore indexCfs = getCurrentColumnFamilyStore().indexManager.getIndexByName(index).getBackingTable().get();
+
+        // one entry per partition and value, without the cell path
+        execute("INSERT INTO %s (k, c, l) VALUES (0, 0, [1, 1])");
+        assertNull(Iterables.getOnlyElement(indexClusterings(indexCfs)).bufferAt(2));
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT k, c FROM %s WHERE l CONTAINS 1"), row(0, 0)));
+    }
+
+    private static List<Clustering<?>> indexClusterings(ColumnFamilyStore indexCfs)
+    {
+        List<Clustering<?>> clusterings = new ArrayList<>();
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) Util.cmd(indexCfs).build();
+        try (ReadExecutionController controller = command.executionController();
+             PartitionIterator partitions = UnfilteredPartitionIterators.filter(Util.executeLocally(command, indexCfs, controller),
+                                                                                FBUtilities.nowInSeconds()))
+        {
+            while (partitions.hasNext())
+            {
+                try (RowIterator rows = partitions.next())
+                {
+                    rows.forEachRemaining(row -> clusterings.add(row.clustering()));
+                }
+            }
+        }
+        return clusterings;
+    }
+
+    @Test
+    public void testIndexOnStaticColumnWithStaleEntry()
+    {
+        createTable("CREATE TABLE %s (pk int, c int, s int static, v int, PRIMARY KEY(pk, c))");
+        createIndex("CREATE INDEX ON %s (s)");
+
+        execute("INSERT INTO %s (pk, c, s, v) VALUES (?, ?, ?, ?)", 1, 1, 9, 1);
+        flush();
+        execute("UPDATE %s SET s = ? WHERE pk = ?", 10, 1);
+
+        // the base table read of the stale entry's partition is closed, and counted on close
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        long reads = cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount();
+        assertEmpty(execute("SELECT * FROM %s WHERE s = ?", 9));
+        assertEquals(reads + 1, cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount());
+
+        assertRows(execute("SELECT * FROM %s WHERE s = ?", 10),
+                   row(1, 1, 10, 1));
     }
 
     @Test
@@ -1839,6 +2052,30 @@ public class SecondaryIndexTest extends CQLTester
 
         assertRows(execute("SELECT * FROM %s WHERE pk=1 AND ck=2"), row(1, 2, 3));
         assertRows(execute("SELECT * FROM %s WHERE v=3"), row(1, 2, 3));
+    }
+
+    @Test
+    public void testIndexOnCollectionValuesWithSeveralEntriesPerRow()
+    {
+        createTable("CREATE TABLE %s (k int, v int, l list<int>, m map<text, int>, PRIMARY KEY (k, v))");
+        createIndex("CREATE INDEX ON %s (l)");
+        createIndex("CREATE INDEX ON %s (m)");
+
+        // several elements of a row hold the value
+        execute("INSERT INTO %s (k, v, l, m) VALUES (0, 0, [1, 1], {'a' : 1, 'b' : 1})");
+        execute("INSERT INTO %s (k, v, l, m) VALUES (0, 1, [1], {'a' : 1})");
+        assertRows(execute("SELECT k, v FROM %s WHERE k = 0 AND l CONTAINS 1"), row(0, 0), row(0, 1));
+        assertRows(execute("SELECT k, v FROM %s WHERE k = 0 AND m CONTAINS 1"), row(0, 0), row(0, 1));
+        execute("DELETE l[0], m['a'] FROM %s WHERE k = 0 AND v = 0");
+        assertRows(execute("SELECT k, v FROM %s WHERE k = 0 AND l CONTAINS 1"), row(0, 0), row(0, 1));
+        assertRows(execute("SELECT k, v FROM %s WHERE k = 0 AND m CONTAINS 1"), row(0, 0), row(0, 1));
+
+        // the entries of the deleted partition are still there when its rows are written again
+        execute("DELETE FROM %s WHERE k = 0");
+        execute("INSERT INTO %s (k, v, l) VALUES (0, 0, [1])");
+        execute("INSERT INTO %s (k, v, l) VALUES (0, 1, [1])");
+        assertRows(execute("SELECT k, v FROM %s WHERE l CONTAINS 1"), row(0, 0), row(0, 1));
+        assertRows(execute("SELECT k, v FROM %s WHERE l CONTAINS 1"), row(0, 0), row(0, 1));
     }
 
     private ResultMessage.Prepared prepareStatement(String cql)

@@ -17,8 +17,10 @@
  */
 package org.apache.cassandra.cql3;
 
+import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -130,35 +132,56 @@ public abstract class Lists
                                                           java.util.function.Function<T, AbstractType<?>> mapper)
     {
         AbstractType<?> type = getElementType(items, mapper);
-        return type != null ? ListType.getInstance(type, false) : null;
+        return type != null ? ListType.getInstance(type.freeze(), false) : null;
     }
 
-    protected static <T> AbstractType<?> getElementType(List<T> items,
-                                                        java.util.function.Function<T, AbstractType<?>> mapper)
+    /**
+     * Returns the element type of a list or set literal from its items, if it can be known. It isn't frozen: it may be a
+     * non-frozen UDT or collection.
+     *
+     * @param items the items mapped to the elements
+     * @param mapper the mapper used to retrieve the element types from the items
+     * @return the element type from the items if it can be known or <code>null</code>
+     */
+    public static <T> AbstractType<?> getElementType(List<T> items,
+                                                     java.util.function.Function<T, AbstractType<?>> mapper)
     {
         AbstractType<?> type = null;
         for (T item : items)
-        {
-            AbstractType<?> itemType = mapper.apply(item);
-            if (itemType == null)
-                continue;
-
-            if (type != null && !itemType.isCompatibleWith(type))
-            {
-                if (type.isCompatibleWith(itemType))
-                    continue;
-
-                throw new InvalidRequestException("Invalid collection literal: all selectors must have the same CQL type inside collection literals");
-            }
-            type = itemType;
-        }
+            type = selectElementType(type, mapper.apply(item));
         return type;
+    }
+
+    /**
+     * Picks the type of the elements of a collection literal, given the type picked from its previous elements and the
+     * type of another element (either of which may be {@code null} if unknown): the picked type is kept if it can read
+     * the other element's values, like a varint for an int, else the other type is used if it reads and orders the
+     * picked type's values in the same way, like a tuple with more components. Any other element is rejected. The types
+     * are compared frozen, as the elements are serialized in their frozen form.
+     */
+    static AbstractType<?> selectElementType(AbstractType<?> type, AbstractType<?> otherType)
+    {
+        if (otherType == null)
+            return type;
+
+        if (type == null)
+            return otherType;
+
+        AbstractType<?> frozenType = type.freeze();
+        AbstractType<?> frozenOtherType = otherType.freeze();
+        if (frozenType.isValueCompatibleWith(frozenOtherType))
+            return type;
+
+        if (frozenOtherType.isCompatibleWith(frozenType))
+            return otherType;
+
+        throw new InvalidRequestException("Invalid collection literal: all selectors must have the same CQL type inside collection literals");
     }
 
     public static <T> ListType<?> getPreferredCompatibleType(List<T> items,
                                                              java.util.function.Function<T, AbstractType<?>> mapper)
     {
-        Set<AbstractType<?>> types = items.stream().map(mapper).filter(Objects::nonNull).collect(Collectors.toSet());
+        Set<AbstractType<?>> types = items.stream().map(mapper).filter(Objects::nonNull).collect(Collectors.toCollection(LinkedHashSet::new));
         AbstractType<?> type = AssignmentTestable.getCompatibleTypeIfKnown(types);
         return type == null ? null : ListType.getInstance(type.freeze(), false);
     }
@@ -246,14 +269,38 @@ public abstract class Lists
         {
             try
             {
-                // Collections have this small hack that validate cannot be called on a serialized object,
-                // but compose does the validation (so we're fine).
-                List<T> l = type.getSerializer().deserialize(value, ByteBufferAccessor.instance);
-                List<ByteBuffer> elements = new ArrayList<>(l.size());
-                for (T element : l)
+                int n = CollectionSerializer.readCollectionSize(value, ByteBufferAccessor.instance);
+                if (n < 0)
+                    throw new MarshalException("The data cannot be deserialized as a list");
+
+                AbstractType<T> elementsType = type.getElementsType();
+                int offset = CollectionSerializer.sizeOfCollectionSize();
+                List<ByteBuffer> elements = new ArrayList<>(Math.min(n, 256));
+                for (int i = 0; i < n; i++)
+                {
+                    ByteBuffer element = CollectionSerializer.readValue(value, ByteBufferAccessor.instance, offset);
+                    offset += CollectionSerializer.sizeOfValue(element, ByteBufferAccessor.instance);
                     // elements can be null in lists that represent a set of IN values
-                    elements.add(element == null ? null : type.getElementsType().decompose(element));
+                    if (element != null)
+                    {
+                        elementsType.validate(element);
+                        // serializing a collection or vector again sorts and deduplicates the sets and maps in it;
+                        // zero-length elements are kept as sent
+                        if (element.hasRemaining())
+                            element = elementsType.decompose(elementsType.compose(element));
+                        element = Terms.sortSetsAndMaps(elementsType, element);
+                    }
+                    elements.add(element);
+                }
+
+                if (!ByteBufferAccessor.instance.isEmptyFromOffset(value, offset))
+                    throw new MarshalException("Unexpected extraneous bytes after list value");
+
                 return new Value(elements);
+            }
+            catch (BufferUnderflowException | IndexOutOfBoundsException e)
+            {
+                throw new InvalidRequestException("Not enough bytes to read a list");
             }
             catch (MarshalException e)
             {

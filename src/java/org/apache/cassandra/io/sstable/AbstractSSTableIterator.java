@@ -74,9 +74,27 @@ public abstract class AbstractSSTableIterator<RIE extends AbstractRowIndexEntry>
 
     protected final Slices slices;
 
-    // On failure, the constructor closes the reader it created, or else the file if it opened it.
     protected AbstractSSTableIterator(SSTableReader sstable,
                                       FileDataInput file,
+                                      DecoratedKey key,
+                                      RIE indexEntry,
+                                      Slices slices,
+                                      ColumnFilter columnFilter,
+                                      FileHandle ifile)
+    {
+        this(sstable, file, false, key, indexEntry, slices, columnFilter, ifile);
+    }
+
+    /**
+     * If reading the partition fails, the constructor closes the reader it created, or else the file if it opened it or
+     * owns it.
+     *
+     * @param ownsFile whether the iterator closes {@code file}, which must then have an index entry; it always closes a
+     *                 file it opens itself
+     */
+    protected AbstractSSTableIterator(SSTableReader sstable,
+                                      FileDataInput file,
+                                      boolean ownsFile,
                                       DecoratedKey key,
                                       RIE indexEntry,
                                       Slices slices,
@@ -89,7 +107,11 @@ public abstract class AbstractSSTableIterator<RIE extends AbstractRowIndexEntry>
         this.key = key;
         this.columns = columnFilter;
         this.slices = slices;
-        this.helper = new DeserializationHelper(metadata, sstable.descriptor.version.correspondingMessagingVersion(), DeserializationHelper.Flag.LOCAL, columnFilter);
+        this.helper = new DeserializationHelper(metadata,
+                                                sstable.descriptor.version.correspondingMessagingVersion(),
+                                                DeserializationHelper.Flag.LOCAL,
+                                                columnFilter,
+                                                sstable.header.hasDroppedColumnNotFetched(metadata, sstable.getMaxTimestamp(), columnFilter));
 
         if (indexEntry == null)
         {
@@ -99,7 +121,7 @@ public abstract class AbstractSSTableIterator<RIE extends AbstractRowIndexEntry>
         }
         else
         {
-            boolean shouldCloseFile = file == null;
+            boolean shouldCloseFile = file == null || ownsFile;
             Reader reader = null;
             try
             {

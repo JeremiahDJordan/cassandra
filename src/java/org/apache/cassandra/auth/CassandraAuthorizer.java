@@ -136,7 +136,9 @@ public class CassandraAuthorizer implements IAuthorizer
         if (!existingPermissions.isEmpty())
         {
             modifyRolePermissions(existingPermissions, resource, revokee, "-");
-            removeLookupEntry(resource, revokee);
+            // the entry finds the role's other permissions on the resource when the resource is dropped
+            if (!hasPermissions(roleName, resourceName))
+                removeLookupEntry(resource, revokee);
         }
 
         return existingPermissions;
@@ -260,6 +262,18 @@ public class CassandraAuthorizer implements IAuthorizer
                 existingPermissions.add(permission);
         }
         return existingPermissions;
+    }
+
+    // Whether the role has any permission on the resource
+    private boolean hasPermissions(String roleName, String resourceName)
+    {
+        UntypedResultSet rs = process(String.format("SELECT permissions FROM %s.%s WHERE role = '%s' AND resource = '%s'",
+                                                    SchemaConstants.AUTH_KEYSPACE_NAME,
+                                                    AuthKeyspace.ROLE_PERMISSIONS,
+                                                    roleName,
+                                                    resourceName),
+                                      authReadConsistencyLevel());
+        return !rs.isEmpty() && rs.one().has(PERMISSIONS);
     }
 
     private void executeLoggedBatch(List<CQLStatement> statements)

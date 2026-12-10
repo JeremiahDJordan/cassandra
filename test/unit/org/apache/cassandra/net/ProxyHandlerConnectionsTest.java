@@ -32,6 +32,7 @@ import java.util.function.ToLongFunction;
 
 import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.After;
+import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -79,6 +80,8 @@ public class ProxyHandlerConnectionsTest
         timeouts.putIfAbsent(verb, verb.unsafeSetExpiration(expiration));
     }
 
+    private static volatile long originalWriteRpcTimeout = 0;
+
     @BeforeClass
     public static void startup()
     {
@@ -86,6 +89,14 @@ public class ProxyHandlerConnectionsTest
         // call these to initialize everything in case a message is dropped, otherwise we will NPE in the commitlog
         CommitLog.instance.start();
         CompactionManager.instance.getPendingTasks();
+        // testCorruptionOnHandshake waits for a reconnect for each of SETTINGS
+        originalWriteRpcTimeout = ConnectionTest.lowerMinRpcTimeoutForReconnects();
+    }
+
+    @AfterClass
+    public static void restoreTimeouts()
+    {
+        DatabaseDescriptor.setWriteRpcTimeout(originalWriteRpcTimeout);
     }
 
     @After
@@ -118,8 +129,8 @@ public class ProxyHandlerConnectionsTest
             Assert.assertEquals(0, connectionLatch.getCount());
 
             // Slow things down
-            unsafeSetExpiration(Verb._TEST_1, unit -> unit.convert(50, MILLISECONDS));
-            handler.withLatency(100, MILLISECONDS);
+            unsafeSetExpiration(Verb._TEST_1, unit -> unit.convert(500, MILLISECONDS));
+            handler.withLatency(1000, MILLISECONDS);
 
             unsafeSetHandler(Verb._TEST_1, () -> v -> {
                 throw new RuntimeException("Should have not been triggered " + v);
@@ -129,7 +140,8 @@ public class ProxyHandlerConnectionsTest
                 outbound.enqueue(Message.out(Verb._TEST_1, 1L));
 
             InboundMessageHandlers handlers = MessagingService.instance().getInbound(endpoint);
-            waitForCondition(() -> handlers.expiredCount() == expireMessages);
+            waitForCondition(() -> handlers.expiredCount() == expireMessages,
+                             () -> String.format("Inbound expired: %d, outbound expired: %d", handlers.expiredCount(), outbound.expiredCount()));
             Assert.assertEquals(expireMessages, handlers.expiredCount());
         });
     }
@@ -152,13 +164,14 @@ public class ProxyHandlerConnectionsTest
                 outbound.enqueue(Message.out(Verb._TEST_1, 1L));
             waitForCondition(() -> counter.get() == 10);
 
-            unsafeSetExpiration(Verb._TEST_1, unit -> unit.convert(50, MILLISECONDS));
-            handler.withLatency(100, MILLISECONDS);
+            unsafeSetExpiration(Verb._TEST_1, unit -> unit.convert(500, MILLISECONDS));
+            handler.withLatency(1000, MILLISECONDS);
 
             InboundMessageHandlers handlers = MessagingService.instance().getInbound(endpoint);
             for (int i = 0; i < expireMessages; i++)
                 outbound.enqueue(Message.out(Verb._TEST_1, 1L));
-            waitForCondition(() -> handlers.expiredCount() == 10);
+            waitForCondition(() -> handlers.expiredCount() == 10,
+                             () -> String.format("Inbound expired: %d, outbound expired: %d", handlers.expiredCount(), outbound.expiredCount()));
 
             handler.withLatency(2, MILLISECONDS);
 

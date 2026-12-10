@@ -344,7 +344,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
                 else
                     cardinality = cardinality.merge(metadata.cardinalityEstimator);
             }
-            catch (IOException e)
+            catch (IOException | RuntimeException e)
             {
                 logger.warn("Reading cardinality from Statistics.db failed.", e);
                 failed = true;
@@ -472,6 +472,11 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
                     }
                     catch (CorruptSSTableException ex)
                     {
+                        if (hasAutoRepairSchemaIncompatibility(ex))
+                            logger.error("The SSTable {} contains an auto_repair column that is not recognized. " +
+                                         "This occurs when cassandra.autorepair.enable was previously set to true " +
+                                         "and is now false. Set -Dcassandra.autorepair.enable=true and restart.",
+                                         entry.getKey().baseFile());
                         JVMStabilityInspector.inspectThrowable(ex);
                         logger.error("Corrupt sstable {}; skipping table", entry, ex);
                         return;
@@ -504,6 +509,13 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         return sstables;
     }
 
+    private static boolean hasAutoRepairSchemaIncompatibility(Throwable t)
+    {
+        for (Throwable cause = t; cause != null; cause = cause.getCause())
+            if (cause.getMessage() != null && cause.getMessage().contains("Unknown column auto_repair during deserialization"))
+                return true;
+        return false;
+    }
 
     protected SSTableReader(Builder<?, ?> builder, Owner owner)
     {
@@ -637,6 +649,14 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         {
             return task.apply(descriptor);
         }
+    }
+
+    /**
+     * @return the thread-safe, per-descriptor coordination status between SAI index rebuilds and entire-SSTable streaming
+     */
+    public SSTableStreamRebuildState streamRebuildState()
+    {
+        return tidy.global.streamRebuildState;
     }
 
     public void setReplaced()
@@ -950,8 +970,9 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
      */
     public PartitionPositionBounds getPositionsForFullRange()
     {
+        // a slice of another sstable's data (see ZeroCopyMetadata) starts at its first partition
         if (openReason != OpenReason.MOVED_START)
-            return new PartitionPositionBounds(0, uncompressedLength());
+            return new PartitionPositionBounds(dfile.sliceDescriptor.dataStart, uncompressedLength());
         else
         {
             // query a full range, so that the required adjustments can be applied
@@ -1072,11 +1093,30 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     public abstract KeyReader keyReader() throws IOException;
 
     /**
+     * Returns a {@link KeyReader} over all keys in the sstable that reads through scan readers, for a pass over the
+     * whole sstable that shouldn't populate the chunk cache. A scan reader of a compressed file holds a read-ahead
+     * buffer, so passes that keep the keys of many sstables open at once should use {@link #keyReader()}.
+     */
+    public KeyReader keyReaderForScan() throws IOException
+    {
+        return keyReader();
+    }
+
+    /**
      * Returns a {@link KeyIterator} over all keys in the sstable.
      */
     public KeyIterator keyIterator() throws IOException
     {
         return new KeyIterator(keyReader(), getPartitioner(), uncompressedLength(), new ReentrantReadWriteLock());
+    }
+
+    /**
+     * Returns a {@link KeyIterator} over all keys in the sstable that reads through scan readers, see
+     * {@link #keyReaderForScan()}.
+     */
+    public KeyIterator keyIteratorForScan() throws IOException
+    {
+        return new KeyIterator(keyReaderForScan(), getPartitioner(), uncompressedLength(), new ReentrantReadWriteLock());
     }
 
     /**
@@ -1583,6 +1623,12 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         return dfile.createReaderForScan();
     }
 
+    public RandomAccessReader openDataReaderForScan(RateLimiter limiter)
+    {
+        assert limiter != null;
+        return dfile.createReaderForScan(limiter);
+    }
+
     public void trySkipFileCacheBefore(DecoratedKey key)
     {
         long position = getPosition(key, SSTableReader.Operator.GE);
@@ -1681,6 +1727,15 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     public static boolean hasGlobalReference(Descriptor descriptor)
     {
         return GlobalTidy.exists(descriptor);
+    }
+
+    /**
+     * @return true if a global reference exists for a physical sstable in one of the given directories, that is until
+     * all its readers are released and, if it is obsolete, its files deleted.
+     */
+    public static boolean hasGlobalReference(Collection<File> directories)
+    {
+        return GlobalTidy.exists(directories);
     }
 
     /**
@@ -1850,6 +1905,8 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         private WeakReference<ScheduledFuture<?>> readMeterSyncFuture = NULL;
         // shared state managing if the logical sstable has been compacted; this is used in cleanup
         private volatile AbstractLogTransaction.ReaderTidier obsoletion;
+        // Coordination state for SAI index rebuilds and ZCS for this SSTable.
+        final SSTableStreamRebuildState streamRebuildState = new SSTableStreamRebuildState();
 
         GlobalTidy(Descriptor descriptor)
         {
@@ -2019,6 +2076,16 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         public static boolean exists(Descriptor descriptor)
         {
             return lookup.containsKey(descriptor);
+        }
+
+        static boolean exists(Collection<File> directories)
+        {
+            for (Descriptor descriptor : lookup.keySet())
+            {
+                if (directories.contains(descriptor.directory))
+                    return true;
+            }
+            return false;
         }
 
         private static boolean hasTidier(Descriptor descriptor)
@@ -2225,7 +2292,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     @Override
     public int compareTo(SSTableReader other)
     {
-        // Used in IntervalTree with the expecation that compareTo uniquely identifies an SSTableReader
+        // Used in IntervalTree with the expectation that compareTo uniquely identifies an SSTableReader
         // Use accessor for instanceId for mocks
         return instanceId().compareTo(other.instanceId());
     }

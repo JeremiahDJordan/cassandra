@@ -19,6 +19,8 @@
 package org.apache.cassandra.metrics;
 
 import com.codahale.metrics.Clock;
+import com.codahale.metrics.Histogram;
+import com.codahale.metrics.Meter;
 import com.codahale.metrics.Snapshot;
 import com.codahale.metrics.Timer;
 
@@ -28,12 +30,17 @@ public class SnapshottingTimer extends Timer
     
     public SnapshottingTimer(SnapshottingReservoir reservoir)
     {
-        this(reservoir, Clock.defaultClock());
+        this(reservoir, TimerMovingAverages.meter(), Clock.defaultClock());
     }
 
     public SnapshottingTimer(SnapshottingReservoir reservoir, Clock clock)
     {
-        super(reservoir, clock);
+        this(reservoir, new Meter(new TimerMovingAverages(clock), clock), clock);
+    }
+
+    private SnapshottingTimer(SnapshottingReservoir reservoir, Meter meter, Clock clock)
+    {
+        super(meter, new Histogram(reservoir), clock);
         this.reservoir = reservoir;
     }
 

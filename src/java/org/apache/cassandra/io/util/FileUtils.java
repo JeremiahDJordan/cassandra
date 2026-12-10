@@ -30,6 +30,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
+import java.nio.channels.WritableByteChannel;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryNotEmptyException;
@@ -286,6 +287,25 @@ public final class FileUtils
         {
             throw PathUtils.propagateUnchecked(e, file.toPath(), true);
         }
+    }
+
+    /**
+     * Writes the buffer's remaining bytes to the channel; one write can write only some of them.
+     */
+    public static void writeFully(WritableByteChannel channel, ByteBuffer buffer) throws IOException
+    {
+        while (buffer.hasRemaining())
+            channel.write(buffer);
+    }
+
+    /**
+     * Writes the buffer's remaining bytes to the channel at the given file position; one write can write only some of
+     * them.
+     */
+    public static void writeFully(FileChannel channel, ByteBuffer buffer, long position) throws IOException
+    {
+        while (buffer.hasRemaining())
+            position += channel.write(buffer, position);
     }
 
     public static void closeQuietly(Closeable c)
@@ -611,6 +631,25 @@ public final class FileUtils
     }
 
     /**
+     * Replaces the content of {@code file} with {@code lines}, so that a crash leaves either the old or the new
+     * content: writes and syncs a temporary file beside it, renames it over {@code file} and syncs the directory.
+     */
+    public static void writeAtomically(File file, List<String> lines)
+    {
+        File temporary = new File(file.parent(), file.name() + ".tmp");
+        write(temporary, lines, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.SYNC);
+        try
+        {
+            Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        }
+        catch (IOException e)
+        {
+            throw new FSWriteError(e, file);
+        }
+        SyncUtil.trySyncDir(file.parent());
+    }
+
+    /**
      * Write lines to a file adding a newline to the end of each supplied line using the provided open options.
      *
      * If open option sync or dsync is provided this will not open the file with sync or dsync since it might end up syncing
@@ -644,6 +683,8 @@ public final class FileUtils
                 writer.append(line);
                 writer.newLine();
             }
+
+            writer.flush();
 
             if (sync)
             {

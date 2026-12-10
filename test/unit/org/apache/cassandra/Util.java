@@ -32,9 +32,7 @@ import java.net.ServerSocket;
 import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.FileTime;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -61,6 +59,9 @@ import com.google.common.base.Function;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Iterators;
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.Config;
+import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
 import org.apache.commons.lang3.StringUtils;
 import org.junit.Assume;
 import org.slf4j.Logger;
@@ -176,8 +177,6 @@ public class Util
     private static final Logger logger = LoggerFactory.getLogger(Util.class);
 
     private static List<UUID> hostIdPool = new ArrayList<>();
-
-    public final static TimeUnit supportedMTimeGranularity = getSupportedMTimeGranularity();
 
     public static IPartitioner testPartitioner()
     {
@@ -1090,6 +1089,32 @@ public class Util
         return collision;
     }
 
+    /** Distinct keys that share a token: {@code prefix} with {@code count} suffixes, in SSTable order. */
+    public static List<DecoratedKey> murmurCollisions(IPartitioner partitioner, String prefix, int count)
+    {
+        List<DecoratedKey> keys = new ArrayList<>();
+        for (int i = 0; i < count; i++)
+            keys.add(partitioner.decorateKey(generateMurmurCollision(ByteBufferUtil.bytes(prefix), (byte) i)));
+        Collections.sort(keys);
+        return keys;
+    }
+
+    /**
+     * The first {@code count} keys of {@code ByteBufferUtil.bytes(0), bytes(1), ...} whose tokens are strictly between
+     * the given ones.
+     */
+    public static List<DecoratedKey> keysBetweenTokens(IPartitioner partitioner, Token low, Token high, int count)
+    {
+        List<DecoratedKey> keys = new ArrayList<>();
+        for (int i = 0; keys.size() < count; i++)
+        {
+            DecoratedKey key = partitioner.decorateKey(ByteBufferUtil.bytes(i));
+            if (key.getToken().compareTo(low) > 0 && key.getToken().compareTo(high) < 0)
+                keys.add(key);
+        }
+        return keys;
+    }
+
     // Assumes a and b are positive
     private static BigInteger[] xgcd(BigInteger a, BigInteger b) {
         BigInteger x = a, y = b;
@@ -1350,22 +1375,6 @@ public class Util
                   .matches(p -> predicate.apply(SSTableIdFactory.COMPARATOR.compare(p.left, p.right)));
     }
 
-    private static TimeUnit getSupportedMTimeGranularity() {
-        try
-        {
-            Path p = Files.createTempFile(Util.class.getSimpleName(), "dummy-file");
-            FileTime ft = Files.getLastModifiedTime(p);
-            Files.deleteIfExists(p);
-            Field f = FileTime.class.getDeclaredField("unit");
-            f.setAccessible(true);
-            return (TimeUnit) f.get(ft);
-        }
-        catch (IOException |  NoSuchFieldException | IllegalAccessException e)
-        {
-            throw new AssertionError("Failed to read supported file modification time granularity");
-        }
-    }
-
     public static void markNodeAsDead(InetAddressAndPort address)
     {
         EndpointState endpointState = Gossiper.instance.getEndpointStateForEndpoint(address);
@@ -1437,4 +1446,15 @@ public class Util
         }
     }
 
+    // Replaces the global auto-repair config with a new config where auto-repair scheduling is enabled/disabled.
+    // Also sets the AUTOREPAIR_ENABLE JVM property which controls schema column inclusion.
+    public static void setAutoRepairEnabled(boolean enabled) throws Exception
+    {
+        CassandraRelevantProperties.AUTOREPAIR_ENABLE.setBoolean(enabled);
+        Config config = DatabaseDescriptor.getRawConfig();
+        config.auto_repair = new AutoRepairConfig(enabled);
+        Field configField = DatabaseDescriptor.class.getDeclaredField("conf");
+        configField.setAccessible(true);
+        configField.set(null, config);
+    }
 }

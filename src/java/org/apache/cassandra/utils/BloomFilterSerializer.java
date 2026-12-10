@@ -54,9 +54,11 @@ public final class BloomFilterSerializer implements IGenericSerializer<BloomFilt
     @Override
     public void serialize(BloomFilter bf, DataOutputStreamPlus out) throws IOException
     {
-        assert !oldFormat : "Filter should not be serialized in old format";
         out.writeInt(bf.hashCount);
-        bf.bitset.serialize(out);
+        if (oldFormat)
+            bf.bitset.serializeOldBfFormat(out);
+        else
+            bf.bitset.serialize(out);
     }
 
     /**
@@ -69,7 +71,7 @@ public final class BloomFilterSerializer implements IGenericSerializer<BloomFilt
     @Override
     public long serializedSize(BloomFilter bf)
     {
-        int size = TypeSizes.sizeof(bf.hashCount); // hash count
+        long size = TypeSizes.sizeof(bf.hashCount); // hash count
         size += bf.bitset.serializedSize();
         return size;
     }

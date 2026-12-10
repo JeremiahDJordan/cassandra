@@ -22,12 +22,17 @@ package org.apache.cassandra.index.sai.cql;
 
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
@@ -57,21 +62,25 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ReversedType;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexBuilder;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.bitpack.NumericValuesWriter;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
@@ -88,8 +97,10 @@ import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Throwables;
+import org.apache.cassandra.utils.concurrent.Future;
 import org.mockito.Mockito;
 
 import static java.util.Collections.singletonList;
@@ -645,6 +656,435 @@ public class NativeIndexDDLTest extends SAITester
     }
 
     @Test
+    public void shouldMarkQueryableInInitializationTask() throws Throwable
+    {
+        createTable(CREATE_TABLE_TEMPLATE);
+        disableCompaction(KEYSPACE);
+        String indexName = createIndex(String.format(CREATE_INDEX_TEMPLATE, "v1"));
+
+        // create 10 SSTables
+        for (int i = 0; i < 10; i++)
+        {
+            execute("INSERT INTO %s (id1, v1, v2) VALUES (?, ?, ?)", String.valueOf(i), i, String.valueOf(i));
+            flush();
+        }
+
+        ResultSet rows = executeNet("SELECT id1 FROM %s WHERE v1 >= 5");
+        assertEquals(5, rows.all().size());
+
+        // Make the index artificially non-queryable:
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        Index index = cfs.indexManager.getIndexByName(indexName);
+        cfs.indexManager.makeIndexNonQueryable(index, Index.Status.BUILD_FAILED);
+
+        // Query should fail with the index in an artificially non-queryable state:
+        assertThatThrownBy(() -> executeNet("SELECT id1 FROM %s WHERE v1 >= 5")).isInstanceOf(ReadFailureException.class);
+
+        // hold back the initial build: only the initialization task can then make the index queryable
+        Injections.Barrier delayInitialBuild = delayInitialBuild();
+        Injections.inject(delayInitialBuild);
+
+        // at startup, the initialization task may validate the existing components itself
+        StorageService.instance.setStartingModeUnsafe();
+        try
+        {
+            cfs.indexManager.buildIndex(index);
+            assertTrue(cfs.indexManager.isIndexQueryable(index));
+        }
+        finally
+        {
+            StorageService.instance.setNormalModeUnsafe();
+            delayInitialBuild.countDown();
+        }
+        rows = executeNet("SELECT id1 FROM %s WHERE v1 >= 5");
+        assertEquals(5, rows.all().size());
+    }
+
+    /**
+     * The initialization task doesn't mark an index queryable without its initial build, even at startup with complete
+     * components on every SSTable, when the index doesn't use the components already on disk: an index added to an
+     * existing table (see StorageAttachedIndex#onAddedToExistingTable) must build from the data.
+     */
+    @Test
+    public void shouldNotMarkQueryableInInitializationTaskWhenNotUsingExistingComponents() throws Throwable
+    {
+        StorageAttachedIndex index = setUpIndexToInitializeAgain();
+        index.getIndexContext().setUsesApacheComponents(false);
+        assertInitializationTaskDoesNotMarkQueryable(index);
+
+        // its initial build makes it queryable
+        waitForIndexQueryable(index.getIndexMetadata().name);
+        assertEquals(5, executeNet("SELECT id1 FROM %s WHERE v1 >= 5").all().size());
+    }
+
+    /**
+     * Nor when the index can't be built (see StorageAttachedIndex#checkCanBuild), for instance because components of an
+     * index of the same name stand in the way: the initial build fails, and the index stays non-queryable.
+     */
+    @Test
+    public void shouldNotMarkQueryableInInitializationTaskWhenItCannotBuild() throws Throwable
+    {
+        StorageAttachedIndex index = setUpIndexToInitializeAgain();
+        Field cannotBuildReason = StorageAttachedIndex.class.getDeclaredField("cannotBuildReason");
+        cannotBuildReason.setAccessible(true);
+        cannotBuildReason.set(index, "components of an index of the same name stand in the way (test)");
+        Future<Void> initialization = assertInitializationTaskDoesNotMarkQueryable(index);
+
+        // its initial build fails, and leaves it non-queryable
+        assertThatThrownBy(() -> initialization.get(60, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class);
+        assertFalse(getCurrentColumnFamilyStore().indexManager.isIndexQueryable(index));
+    }
+
+    /**
+     * Builds an index on 10 SSTables and makes it non-queryable, so that initializing it again at startup would mark it
+     * queryable without an initial build.
+     */
+    private StorageAttachedIndex setUpIndexToInitializeAgain() throws Throwable
+    {
+        createTable(CREATE_TABLE_TEMPLATE);
+        disableCompaction(KEYSPACE);
+        String indexName = createIndex(String.format(CREATE_INDEX_TEMPLATE, "v1"));
+        for (int i = 0; i < 10; i++)
+        {
+            execute("INSERT INTO %s (id1, v1, v2) VALUES (?, ?, ?)", String.valueOf(i), i, String.valueOf(i));
+            flush();
+        }
+        assertEquals(5, executeNet("SELECT id1 FROM %s WHERE v1 >= 5").all().size());
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        Index index = cfs.indexManager.getIndexByName(indexName);
+        cfs.indexManager.makeIndexNonQueryable(index, Index.Status.BUILD_FAILED);
+        return (StorageAttachedIndex) index;
+    }
+
+    /**
+     * Initializes the index again in STARTING mode, holding back its initial build: only the initialization task itself
+     * could make it queryable, and it must not.
+     */
+    private Future<Void> assertInitializationTaskDoesNotMarkQueryable(StorageAttachedIndex index) throws Throwable
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        Injections.Barrier delayInitialBuild = delayInitialBuild();
+        Injections.inject(delayInitialBuild);
+        StorageService.instance.setStartingModeUnsafe();
+        try
+        {
+            Future<Void> initialization = cfs.indexManager.buildIndex(index);
+            assertFalse(cfs.indexManager.isIndexQueryable(index));
+            return initialization;
+        }
+        finally
+        {
+            StorageService.instance.setNormalModeUnsafe();
+            delayInitialBuild.countDown();
+        }
+    }
+
+    @Test
+    public void shouldNotMarkQueryableInInitializationTaskWithMemtableData() throws Throwable
+    {
+        createTable(CREATE_TABLE_TEMPLATE);
+        disableCompaction(KEYSPACE);
+
+        // With no SSTables, everything else would let the index take the fast path, but this row is only in the
+        // memtable, so the index must not become queryable until the initial build flushes it:
+        execute("INSERT INTO %s (id1, v1, v2) VALUES ('1', 1, '1')");
+
+        Injections.Barrier delayInitialBuild = delayInitialBuild();
+        Injections.inject(delayInitialBuild);
+        StorageService.instance.setStartingModeUnsafe();
+        try
+        {
+            String indexName = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v1"));
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            Index index = cfs.indexManager.getIndexByName(indexName);
+            assertFalse(cfs.indexManager.isIndexQueryable(index));
+        }
+        finally
+        {
+            StorageService.instance.setNormalModeUnsafe();
+            delayInitialBuild.countDown();
+        }
+
+        waitForTableIndexesQueryable();
+        ResultSet rows = executeNet("SELECT id1 FROM %s WHERE v1 >= 0");
+        assertEquals(1, rows.all().size());
+    }
+
+    @Test
+    public void shouldNotMarkQueryableInInitializationTaskWithUnindexedSSTable() throws Throwable
+    {
+        createTable(CREATE_TABLE_TEMPLATE);
+        disableCompaction(KEYSPACE);
+
+        // This SSTable is written before the index exists, so the index must not become queryable until the initial
+        // build has indexed it
+        execute("INSERT INTO %s (id1, v1, v2) VALUES ('1', 1, '1')");
+        flush();
+
+        Injections.Barrier delayInitialBuild = delayInitialBuild();
+        Injections.inject(delayInitialBuild);
+        StorageService.instance.setStartingModeUnsafe();
+        try
+        {
+            String indexName = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v1"));
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            Index index = cfs.indexManager.getIndexByName(indexName);
+            assertFalse(cfs.indexManager.isIndexQueryable(index));
+        }
+        finally
+        {
+            StorageService.instance.setNormalModeUnsafe();
+            delayInitialBuild.countDown();
+        }
+
+        waitForTableIndexesQueryable();
+        ResultSet rows = executeNet("SELECT id1 FROM %s WHERE v1 >= 0");
+        assertEquals(1, rows.all().size());
+    }
+
+    private static Injections.Barrier delayInitialBuild()
+    {
+        return Injections.newBarrier("delayInitialBuild-" + UUID.randomUUID(), 2, false)
+                         .add(InvokePointBuilder.newInvokePoint().onClass(StorageAttachedIndex.class).onMethod("startInitialBuild"))
+                         .build();
+    }
+
+    @Test
+    public void shouldRejectQueriesAfterTruncateThatKeepsUnindexedSSTable() throws Throwable
+    {
+        verifyTruncateAfterIndexInitializationFailure(KeptSSTable.NOT_INDEXED);
+    }
+
+    @Test
+    public void shouldMakeIndexQueryableAfterTruncateThatKeepsIndexedSSTable() throws Throwable
+    {
+        verifyTruncateAfterIndexInitializationFailure(KeptSSTable.INDEXED);
+    }
+
+    @Test
+    public void shouldMakeIndexQueryableAfterTruncateThatKeepsIndexedSSTableNotYetInView() throws Throwable
+    {
+        verifyTruncateAfterIndexInitializationFailure(KeptSSTable.INDEXED_NOT_YET_IN_VIEW);
+    }
+
+    private enum KeptSSTable
+    {
+        NOT_INDEXED,
+        INDEXED,
+        // flushed with the index, and live but not yet added to the index view when the truncation ends
+        INDEXED_NOT_YET_IN_VIEW
+    }
+
+    private static volatile Tracker heldFlushTracker;
+    private static volatile CountDownLatch flushHeld;
+    private static volatile CountDownLatch flushReleased;
+
+    @SuppressWarnings("unused") // called by the injection of holdFlush
+    public static void holdFlushOf(Tracker tracker) throws InterruptedException
+    {
+        if (tracker != heldFlushTracker)
+            return;
+
+        heldFlushTracker = null;
+        flushHeld.countDown();
+        flushReleased.await(60, TimeUnit.SECONDS);
+    }
+
+    /**
+     * Holds the next flush of the current table at the entry of the given {@link Tracker} method.
+     */
+    private void holdFlush(String trackerMethod) throws Throwable
+    {
+        heldFlushTracker = getCurrentColumnFamilyStore().getTracker();
+        flushHeld = new CountDownLatch(1);
+        flushReleased = new CountDownLatch(1);
+        Injections.inject(Injections.newCustom("hold_flush_" + trackerMethod)
+                                    .add(InvokePointBuilder.newInvokePoint().onClass(Tracker.class).onMethod(trackerMethod).atEntry())
+                                    .add(ActionBuilder.newActionBuilder().actions()
+                                                      .doAction(Expression.expr(NativeIndexDDLTest.class.getName())
+                                                                          .method("holdFlushOf")
+                                                                          .args(Expression.THIS)))
+                                    .build());
+    }
+
+    private static void releaseFlush()
+    {
+        heldFlushTracker = null;
+        if (flushReleased != null)
+            flushReleased.countDown();
+    }
+
+    private void verifyTruncateAfterIndexInitializationFailure(KeptSSTable kept) throws Throwable
+    {
+        createTable(CREATE_TABLE_TEMPLATE);
+        disableCompaction(KEYSPACE);
+
+        int rowCount = 10;
+        for (int i = 0; i < rowCount; i++)
+            execute("INSERT INTO %s (id1, v1, v2) VALUES ('" + i + "', " + i + ", '0')");
+        flush();
+
+        String index = kept == KeptSSTable.NOT_INDEXED ? null : createIndexWithFailedInitialBuild();
+
+        // hold the truncation after it has picked the time before which it drops SSTables
+        Injections.Barrier delayTruncate = Injections.newBarrier("delayTruncate", 2, false)
+                                                     .add(InvokePointBuilder.newInvokePoint().onClass(ColumnFamilyStore.class).onMethod("runWithCompactionsDisabled"))
+                                                     .build();
+        Injections.inject(delayTruncate);
+        try
+        {
+            CompletableFuture<Void> truncate = CompletableFuture.runAsync(() -> truncate(false));
+            waitForAssert(() -> assertEquals(1, delayTruncate.getCount()));
+
+            for (int i = rowCount; i < rowCount * 2; i++)
+                execute("INSERT INTO %s (id1, v1, v2) VALUES ('" + i + "', " + i + ", '0')");
+
+            CompletableFuture<Void> heldFlush = null;
+            if (kept == KeptSSTable.INDEXED_NOT_YET_IN_VIEW)
+            {
+                holdFlush("notifyAdded");
+                heldFlush = CompletableFuture.runAsync(this::flush);
+                assertTrue(flushHeld.await(30, TimeUnit.SECONDS));
+            }
+            else
+            {
+                flush();
+            }
+
+            if (kept == KeptSSTable.NOT_INDEXED)
+                index = createIndexWithFailedInitialBuild();
+
+            assertFalse(truncate.isDone());
+            delayTruncate.countDown();
+            truncate.get(30, TimeUnit.SECONDS);
+            if (heldFlush != null)
+            {
+                assertTrue(isIndexQueryable(KEYSPACE, index));
+                releaseFlush();
+                heldFlush.get(30, TimeUnit.SECONDS);
+            }
+            assertEquals(1, getCurrentColumnFamilyStore().getLiveSSTables().size());
+
+            if (kept == KeptSSTable.NOT_INDEXED)
+                assertThatThrownBy(() -> executeNet("SELECT id1 FROM %s WHERE v1>=0")).isInstanceOf(ReadFailureException.class);
+            else
+                assertEquals(rowCount, executeNet("SELECT id1 FROM %s WHERE v1>=0").all().size());
+        }
+        finally
+        {
+            releaseFlush();
+            delayTruncate.countDown();
+        }
+    }
+
+    @Test
+    public void shouldRejectQueriesAfterTruncateThatKeepsSSTableWhoseIndexFailsToLoad() throws Throwable
+    {
+        createTable(CREATE_TABLE_TEMPLATE);
+        disableCompaction(KEYSPACE);
+        String index = createIndex(String.format(CREATE_INDEX_TEMPLATE, "v1"));
+        waitForIndexQueryable(index);
+
+        int rowCount = 10;
+        for (int i = 0; i < rowCount; i++)
+            execute("INSERT INTO %s (id1, v1, v2) VALUES ('" + i + "', " + i + ", '0')");
+        flush();
+
+        Injections.Counter loadFailures = Injections.newCounter("fail_sstable_index_load")
+                                                    .add(InvokePointBuilder.newInvokePoint().onClass(SSTableIndex.class).onMethod("createSearchableIndex").atEntry())
+                                                    .withLastActionBuilder(action -> action.actions().doThrow(RuntimeException.class, Expression.quote("Injected failure!")))
+                                                    .build();
+        loadFailures.disable();
+        Injections.inject(loadFailures);
+
+        // hold the truncation after it has picked the time before which it drops SSTables
+        Injections.Barrier delayTruncate = Injections.newBarrier("delayTruncate", 2, false)
+                                                     .add(InvokePointBuilder.newInvokePoint().onClass(ColumnFamilyStore.class).onMethod("runWithCompactionsDisabled"))
+                                                     .build();
+        Injections.inject(delayTruncate);
+        try
+        {
+            CompletableFuture<Void> truncate = CompletableFuture.runAsync(() -> truncate(false));
+            waitForAssert(() -> assertEquals(1, delayTruncate.getCount()));
+
+            // the kept SSTable has complete index components that fail to load
+            loadFailures.reset();
+            loadFailures.enable();
+            for (int i = rowCount; i < rowCount * 2; i++)
+                execute("INSERT INTO %s (id1, v1, v2) VALUES ('" + i + "', " + i + ", '0')");
+            flush();
+            assertEquals(1, loadFailures.get());
+            assertThatThrownBy(() -> executeNet("SELECT id1 FROM %s WHERE v1>=0")).isInstanceOf(ReadFailureException.class);
+
+            assertFalse(truncate.isDone());
+            delayTruncate.countDown();
+            truncate.get(30, TimeUnit.SECONDS);
+            // the truncation loaded the kept SSTable again
+            assertTrue(loadFailures.get() > 1);
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            assertEquals(1, cfs.getLiveSSTables().size());
+            assertTrue(IndexDescriptor.isIndexBuildCompleteOnDisk(cfs.getLiveSSTables().iterator().next(), getIndexContext(index)));
+            assertThatThrownBy(() -> executeNet("SELECT id1 FROM %s WHERE v1>=0")).isInstanceOf(ReadFailureException.class);
+        }
+        finally
+        {
+            loadFailures.disable();
+            delayTruncate.countDown();
+        }
+    }
+
+    @Test
+    public void shouldRejectQueriesAfterTruncateBeforeInitialBuildFlushesMemtable() throws Throwable
+    {
+        createTable(CREATE_TABLE_TEMPLATE);
+        disableCompaction(KEYSPACE);
+
+        // hold the truncation after it has replaced the memtable
+        Injections.Barrier delayTruncate = Injections.newBarrier("delayTruncate", 2, false)
+                                                     .add(InvokePointBuilder.newInvokePoint().onClass(ColumnFamilyStore.class).onMethod("runWithCompactionsDisabled"))
+                                                     .build();
+        Injections.inject(delayTruncate);
+        try
+        {
+            CompletableFuture<Void> truncate = CompletableFuture.runAsync(() -> truncate(false));
+            waitForAssert(() -> assertEquals(1, delayTruncate.getCount()));
+
+            // rows written before the index is created, which its memtable index doesn't have, flushed when the
+            // index is created; that flush is held before its SSTable is added to the table
+            int rowCount = 10;
+            for (int i = 0; i < rowCount; i++)
+                execute("INSERT INTO %s (id1, v1, v2) VALUES ('" + i + "', " + i + ", '0')");
+            holdFlush("replaceFlushed");
+            CompletableFuture<String> index = CompletableFuture.supplyAsync(() -> createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v1")));
+            assertTrue(flushHeld.await(30, TimeUnit.SECONDS));
+
+            assertFalse(truncate.isDone());
+            delayTruncate.countDown();
+            truncate.get(30, TimeUnit.SECONDS);
+            assertThatThrownBy(() -> executeNet("SELECT id1 FROM %s WHERE v1>=0")).isInstanceOf(ReadFailureException.class);
+
+            releaseFlush();
+            waitForIndexQueryable(index.get(30, TimeUnit.SECONDS));
+            assertEquals(rowCount, executeNet("SELECT id1 FROM %s WHERE v1>=0").all().size());
+        }
+        finally
+        {
+            releaseFlush();
+            delayTruncate.countDown();
+        }
+    }
+
+    private String createIndexWithFailedInitialBuild() throws Throwable
+    {
+        Injections.inject(failNDIInitialializaion);
+        String index = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v1"));
+        waitForIndexBuilds(index);
+        assertThatThrownBy(() -> executeNet("SELECT id1 FROM %s WHERE v1>=0")).isInstanceOf(ReadFailureException.class);
+        return index;
+    }
+
+    @Test
     public void testAwaitInitialIndexBuilds() throws Throwable
     {
         // setup table and SAI
@@ -930,14 +1370,14 @@ public class NativeIndexDDLTest extends SAITester
                                                                       .onMethod("begin")
                                                                       .atEntry())
                                                .build();
-                
+
                 Injections.inject(slowDown);
 
                 try
                 {
                     createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v1"));
                     createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v2"));
-                    
+
                     // Wait for index builds to be submitted to CompactionManager
                     waitForAssert(() -> assertTrue("Index build should be submitted",
                                                  INDEX_BUILD_COUNTER.get() > 0),
@@ -951,14 +1391,14 @@ public class NativeIndexDDLTest extends SAITester
                     waitForAssert(() -> assertTrue("Index builds should be running",
                                                    getCompactionTasks() > 0),
                                   10, TimeUnit.SECONDS);
-                    
+
                     // Now truncate while builds are actively processing (stuck in the 10s delay)
                     // This ensures truncate happens AFTER builds have started, so they'll detect it
                     truncate(true);
-                    
+
                     // Wait for all compactions/builds to complete after truncate
                     waitForCompactions();
-                    
+
                     waitForTableIndexesQueryable();
                 }
                 finally
@@ -969,7 +1409,7 @@ public class NativeIndexDDLTest extends SAITester
             else
             {
                 truncate(true);
-                
+
                 // Verify NO stop logs when truncating with already-built indexes
                 verifyIndexBuildLog(appender, Level.INFO, "Stop requested while building indexes", false);
                 verifyIndexBuildLog(appender, Level.ERROR, "Stop requested while building initial indexes", false);
@@ -990,6 +1430,48 @@ public class NativeIndexDDLTest extends SAITester
             logger.detachAppender(appender);
         }
 
+    }
+
+    @Test
+    public void testTruncateWithoutFlushDuringWrite() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v vector<float, 2>)");
+        IndexContext indexContext = getIndexContext(createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'"));
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        Memtable truncated = cfs.getTracker().getView().getCurrentMemtable();
+
+        // hold a write that has picked the memtable until truncation has switched it out
+        Injections.Barrier writeBarrier = Injections.newBarrier("writeDuringTruncate", 2, false)
+                                                    .add(InvokePointBuilder.newInvokePoint()
+                                                                           .onClass(IndexContext.class)
+                                                                           .onMethod("index")
+                                                                           .atEntry())
+                                                    .build();
+        Injections.Counter memtableRenewals = Injections.newCounter("memtableRenewalsDuringTruncate")
+                                                       .add(InvokePointBuilder.newInvokePoint()
+                                                                              .onClass(IndexContext.class)
+                                                                              .onMethod("renewMemtable")
+                                                                              .atExit())
+                                                       .build();
+        Injections.inject(writeBarrier, memtableRenewals);
+
+        CompletableFuture<Void> write = CompletableFuture.runAsync(() -> execute("INSERT INTO %s (pk, v) VALUES (0, [1.0, 2.0])"));
+        CompletableFuture<Void> truncate = CompletableFuture.completedFuture(null);
+        try
+        {
+            waitForAssert(() -> assertEquals(1, writeBarrier.getCount()), 10, TimeUnit.SECONDS);
+            truncate = CompletableFuture.runAsync(() -> truncate(false));
+            waitForAssert(() -> assertEquals(1, memtableRenewals.get()), 10, TimeUnit.SECONDS);
+        }
+        finally
+        {
+            writeBarrier.countDown();
+            CompletableFuture.allOf(write, truncate).get(30, TimeUnit.SECONDS);
+        }
+
+        assertEmpty(execute("SELECT pk FROM %s"));
+        assertEmpty(execute("SELECT pk FROM %s ORDER BY v ANN OF [1.0, 2.0] LIMIT 10"));
+        assertThat(indexContext.getLiveMemtables()).doesNotContainKey(truncated);
     }
 
     /**
@@ -1798,7 +2280,7 @@ public class NativeIndexDDLTest extends SAITester
         List<ILoggingEvent> events = appender.getEventsForLevel(expectedLevel);
         boolean found = events.stream()
             .anyMatch(e -> e.getFormattedMessage().contains(expectedMessageFragment));
-        
+
         if (shouldExist)
             assertTrue("Expected " + expectedLevel + " log containing '" + expectedMessageFragment + "'. Captured " +
                        events.size() + ' ' + expectedLevel + " events.", found);
@@ -1934,12 +2416,14 @@ public class NativeIndexDDLTest extends SAITester
         String insert = "INSERT INTO %s (k, v) VALUES (0, ?)";
 
 
-        // insert an analyzed column with terms of cumulating up to the max possible size
-        String term = UTF8Type.instance.compose(ByteBuffer.allocate(IndexContext.MAX_ANALYZED_SIZE / 2));
+        // insert an analyzed column with terms adding up to just under the max analyzed size, which is indexed
+        String term = UTF8Type.instance.compose(ByteBuffer.allocate(IndexContext.MAX_ANALYZED_SIZE / 2 - 1));
         execute(insert, term + ' ' + term);
+        assertRows(execute("SELECT k FROM %s WHERE v : ?", term), row(0));
 
-        // insert a frozen term over the max possible size
-        assertThatThrownBy(() -> execute(insert, term + ' ' + term + ' ' + term))
+        // insert terms adding up to the max analyzed size, which wouldn't be indexed
+        String largerTerm = UTF8Type.instance.compose(ByteBuffer.allocate(IndexContext.MAX_ANALYZED_SIZE / 2));
+        assertThatThrownBy(() -> execute(insert, largerTerm + ' ' + largerTerm))
         .isInstanceOf(InvalidRequestException.class)
         .hasMessageContaining("Term's analyzed size for column v exceeds the cumulative limit for index");
     }
@@ -1965,5 +2449,25 @@ public class NativeIndexDDLTest extends SAITester
 //        .hasMessageContaining("An index of vector<float, 4097> will produce terms of 16.004KiB, " +
 //                              "exceeding the max vector term size of 16.000KiB. " +
 //                              "That sets an implicit limit of 4096 dimensions for float vectors.");
+    }
+
+    /**
+     * Intersections where the clauses have different selectivities skip over keys, and the estimated cost of those
+     * skips depends on the number of SSTables. A table with all its data in memtables has no SSTables, and the cost
+     * estimation shouldn't produce NaN values in that case.
+     */
+    @Test
+    public void shouldNotEstimateNaNCostsForIntersectionsOnMemtableOnlyTables()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, b int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(a) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex'");
+
+        for (int k = 0; k < 4; k++)
+            execute("INSERT INTO %s (k, a, b) VALUES (?, ?, ?)", k, k % 2, k / 2);
+
+        // no flush, so there are no sstables
+
+        assertThatPlanFor("SELECT k FROM %s WHERE a = 0 AND b = 0", 1).matches(p -> !Double.isNaN(p.fullCost()));
     }
 }

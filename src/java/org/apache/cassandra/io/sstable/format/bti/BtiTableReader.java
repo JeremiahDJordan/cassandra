@@ -54,6 +54,7 @@ import org.apache.cassandra.io.sstable.format.AbstractKeyFetcher;
 import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
 import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -146,7 +147,9 @@ public class BtiTableReader extends SSTableReaderWithFilter
 
         if (operator == GT || operator == GE)
         {
-            if (filterLast() && getLast().compareTo(key) < 0)
+            // a slice's index goes on past its last key
+            int lastComparison = filterLast() ? getLast().compareTo(key) : 1;
+            if (lastComparison < 0 || lastComparison == 0 && operator == GT)
             {
                 notifySkipped(SkippingReason.MIN_MAX_KEYS, listener, operator, updateStats);
                 return null;
@@ -319,16 +322,66 @@ public class BtiTableReader extends SSTableReaderWithFilter
                                     SSTableReadsListener listener,
                                     boolean updateStats)
     {
+        long indexPos = partitionIndexPosition(dk, listener, updateStats);
+        return indexPos == PartitionIndex.NOT_FOUND ? null : checkedIndexEntry(dk, indexPos, listener, updateStats);
+    }
+
+    /** The index entry at {@code indexPos} of the partition index if its key is {@code dk}, null otherwise. */
+    private TrieIndexEntry checkedIndexEntry(DecoratedKey dk, long indexPos, SSTableReadsListener listener, boolean updateStats)
+    {
+        FileHandle fh;
+        long seekPosition;
+        if (indexPos >= 0)
+        {
+            fh = rowIndexFile;
+            seekPosition = indexPos;
+        }
+        else
+        {
+            fh = dfile;
+            seekPosition = ~indexPos;
+        }
+
+        try (FileDataInput in = fh.createReader(seekPosition))
+        {
+            if (ByteBufferUtil.equalsWithShortLength(in, dk.getKey()))
+            {
+                TrieIndexEntry rie = indexPos >= 0 ? TrieIndexEntry.deserialize(in, in.getFilePointer(), descriptor.version)
+                                                   : new TrieIndexEntry(~indexPos);
+                notifySelected(SelectionReason.INDEX_ENTRY_FOUND, listener, EQ, updateStats, rie);
+                return rie;
+            }
+            else
+            {
+                notifySkipped(SkippingReason.INDEX_ENTRY_NOT_FOUND, listener, EQ, updateStats);
+                return null;
+            }
+        }
+        catch (IOException | IllegalArgumentException | ArrayIndexOutOfBoundsException | AssertionError | CorruptSSTableException e)
+        {
+            // CorruptSSTableException: e.g. a chunk of an encrypted index failing its checksum or decryption
+            markSuspect();
+            throw maybeWrapInCorruptSSTableException(e, rowIndexFile.path());
+        }
+    }
+
+    /**
+     * The partition index's position for {@code dk}: a row index position if non-negative, the bitwise complement of
+     * the data position of a partition without a row index if negative, or {@link PartitionIndex#NOT_FOUND}, notified
+     * as skipped, if the sstable doesn't have the key. The key at the position isn't checked.
+     */
+    private long partitionIndexPosition(DecoratedKey dk, SSTableReadsListener listener, boolean updateStats)
+    {
         if ((filterFirst() && getFirst().compareTo(dk) > 0) || (filterLast() && getLast().compareTo(dk) < 0))
         {
             notifySkipped(SkippingReason.MIN_MAX_KEYS, listener, EQ, updateStats);
-            return null;
+            return PartitionIndex.NOT_FOUND;
         }
 
         if (!inBloomFilter(dk))
         {
             notifySkipped(SkippingReason.BLOOM_FILTER, listener, EQ, updateStats);
-            return null;
+            return PartitionIndex.NOT_FOUND;
         }
 
         listener.onSSTablePartitionIndexAccessed(this);
@@ -337,41 +390,10 @@ public class BtiTableReader extends SSTableReaderWithFilter
         {
             long indexPos = reader.exactCandidate(dk);
             if (indexPos == PartitionIndex.NOT_FOUND)
-            {
                 notifySkipped(SkippingReason.PARTITION_INDEX_LOOKUP, listener, EQ, updateStats);
-                return null;
-            }
-
-            FileHandle fh;
-            long seekPosition;
-            if (indexPos >= 0)
-            {
-                fh = rowIndexFile;
-                seekPosition = indexPos;
-            }
-            else
-            {
-                fh = dfile;
-                seekPosition = ~indexPos;
-            }
-
-            try (FileDataInput in = fh.createReader(seekPosition))
-            {
-                if (ByteBufferUtil.equalsWithShortLength(in, dk.getKey()))
-                {
-                    TrieIndexEntry rie = indexPos >= 0 ? TrieIndexEntry.deserialize(in, in.getFilePointer(), descriptor.version)
-                                                       : new TrieIndexEntry(~indexPos);
-                    notifySelected(SelectionReason.INDEX_ENTRY_FOUND, listener, EQ, updateStats, rie);
-                    return rie;
-                }
-                else
-                {
-                    notifySkipped(SkippingReason.INDEX_ENTRY_NOT_FOUND, listener, EQ, updateStats);
-                    return null;
-                }
-            }
+            return indexPos;
         }
-        catch (IOException | IllegalArgumentException | ArrayIndexOutOfBoundsException | AssertionError | CorruptSSTableException e)
+        catch (IllegalArgumentException | ArrayIndexOutOfBoundsException | AssertionError | CorruptSSTableException e)
         {
             // CorruptSSTableException: e.g. a chunk of an encrypted index failing its checksum or decryption
             markSuspect();
@@ -406,6 +428,12 @@ public class BtiTableReader extends SSTableReaderWithFilter
     public PartitionIterator keyReader() throws IOException
     {
         return PartitionIterator.create(partitionIndex, metadata().partitioner, rowIndexFile, dfile, descriptor.version);
+    }
+
+    @Override
+    public PartitionIterator keyReaderForScan() throws IOException
+    {
+        return PartitionIterator.createForScan(partitionIndex, metadata().partitioner, rowIndexFile, dfile, descriptor.version);
     }
 
     @Override
@@ -459,7 +487,53 @@ public class BtiTableReader extends SSTableReaderWithFilter
                                              boolean reversed,
                                              SSTableReadsListener listener)
     {
-        return rowIterator(null, key, getExactPosition(key, listener, true), slices, selectedColumns, reversed);
+        long indexPos = partitionIndexPosition(key, listener, true);
+        if (indexPos == PartitionIndex.NOT_FOUND)
+            return rowIterator(null, key, null, slices, selectedColumns, reversed);
+        if (indexPos >= 0)
+            return rowIterator(null, key, checkedIndexEntry(key, indexPos, listener, true), slices, selectedColumns, reversed);
+
+        // The partition has no row index: the iterator reads on from the data file reader that checks its key.
+        FileDataInput in = dfile.createReader(~indexPos);
+        boolean found = false;
+        try
+        {
+            found = ByteBufferUtil.equalsWithShortLength(in, key.getKey());
+        }
+        catch (IOException | IllegalArgumentException | ArrayIndexOutOfBoundsException | AssertionError | CorruptSSTableException e)
+        {
+            markSuspect();
+            throw maybeWrapInCorruptSSTableException(e, rowIndexFile.path());
+        }
+        finally
+        {
+            if (!found)
+                FileUtils.closeQuietly(in);
+        }
+
+        if (!found)
+        {
+            notifySkipped(SkippingReason.INDEX_ENTRY_NOT_FOUND, listener, EQ, true);
+            return rowIterator(null, key, null, slices, selectedColumns, reversed);
+        }
+
+        boolean handedOver = false;
+        try
+        {
+            TrieIndexEntry indexEntry = new TrieIndexEntry(~indexPos);
+            notifySelected(SelectionReason.INDEX_ENTRY_FOUND, listener, EQ, true, indexEntry);
+            UnfilteredRowIterator iterator = reversed
+                                             ? new SSTableReversedIterator(this, in, true, key, indexEntry, slices, selectedColumns, rowIndexFile)
+                                             : new SSTableIterator(this, in, true, key, indexEntry, slices, selectedColumns, rowIndexFile);
+            handedOver = true;
+            return iterator;
+        }
+        finally
+        {
+            // closing is idempotent, so this is safe after an iterator that failed to build closed the reader
+            if (!handedOver)
+                FileUtils.closeQuietly(in);
+        }
     }
 
     public UnfilteredRowIterator rowIterator(FileDataInput dataFileInput,

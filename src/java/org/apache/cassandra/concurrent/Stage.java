@@ -36,6 +36,7 @@ import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
+import org.apache.cassandra.concurrent.DebuggableTask.RunnableDebuggableTask;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.metrics.ThreadPoolMetrics;
@@ -192,7 +193,7 @@ public enum Stage
     {
         if (!CUSTOM_TASK_EXECUTION_CALLBACK_CLASS.isPresent())
         {
-            executor().execute(command);
+            executor().maybeExecuteImmediately(command);
             return;
         }
         long enqueueStartTime = Clock.Global.nanoTime();
@@ -437,18 +438,57 @@ public enum Stage
 
     private Runnable withTimeMeasurement(Runnable command, long queueStartTime)
     {
-        return () -> {
-            long executionStartTime = Clock.Global.nanoTime();
-            try
+        if (!(command instanceof RunnableDebuggableTask))
+            return () -> runWithTimeMeasurement(command, queueStartTime);
+
+        // keep the task listed in the queries virtual table
+        RunnableDebuggableTask debuggable = (RunnableDebuggableTask) command;
+        return new RunnableDebuggableTask()
+        {
+            @Override
+            public void run()
             {
-                TaskExecutionCallback.instance.onDequeue(this, executionStartTime - queueStartTime);
-                command.run();
+                runWithTimeMeasurement(command, queueStartTime);
             }
-            finally
+
+            @Override
+            public String toString()
             {
-                TaskExecutionCallback.instance.onCompleted(this, Clock.Global.nanoTime() - executionStartTime);
+                return debuggable.toString();
+            }
+
+            @Override
+            public long creationTimeNanos()
+            {
+                return debuggable.creationTimeNanos();
+            }
+
+            @Override
+            public long startTimeNanos()
+            {
+                return debuggable.startTimeNanos();
+            }
+
+            @Override
+            public String description()
+            {
+                return debuggable.description();
             }
         };
+    }
+
+    private void runWithTimeMeasurement(Runnable command, long queueStartTime)
+    {
+        long executionStartTime = Clock.Global.nanoTime();
+        try
+        {
+            TaskExecutionCallback.instance.onDequeue(this, executionStartTime - queueStartTime);
+            command.run();
+        }
+        finally
+        {
+            TaskExecutionCallback.instance.onCompleted(this, Clock.Global.nanoTime() - executionStartTime);
+        }
     }
 
     private <T> Callable<T> withTimeMeasurement(Callable<T> command, long queueStartTime)

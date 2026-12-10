@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.schema;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -33,8 +35,11 @@ import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.memtable.TrieMemtableFactory;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.utils.ClassLoadingTestSupport;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
@@ -49,6 +54,46 @@ public class MemtableParamsTest
     {
         Map<String, ParameterizedClass> map = MemtableParams.expandDefinitions(ImmutableMap.of());
         assertEquals(ImmutableMap.of("default", DEFAULT), map);
+    }
+
+    @Test
+    public void testInvalidFactoryMethodDoesNotInitializeClass() throws Exception
+    {
+        ClassLoadingTestSupport.assertNotInitialized(MemtableFactoryInvalidReturnType.class);
+
+        assertThatThrownBy(() -> getMemtableFactory(MemtableFactoryInvalidReturnType.class))
+        .isInstanceOf(ConfigurationException.class)
+        .hasStackTraceContaining("must return");
+
+        assertThat(ClassLoadingTestSupport.wasInitialized(MemtableFactoryInvalidReturnType.class)).isFalse();
+    }
+
+    @Test
+    public void testInvalidFactoryFieldDoesNotInitializeClass() throws Exception
+    {
+        ClassLoadingTestSupport.assertNotInitialized(MemtableFactoryInvalidFieldType.class);
+
+        assertThatThrownBy(() -> getMemtableFactory(MemtableFactoryInvalidFieldType.class))
+        .isInstanceOf(ConfigurationException.class)
+        .hasStackTraceContaining("must be of type");
+
+        assertThat(ClassLoadingTestSupport.wasInitialized(MemtableFactoryInvalidFieldType.class)).isFalse();
+    }
+
+    private static void getMemtableFactory(Class<?> memtableClass) throws Exception
+    {
+        Method method = MemtableParams.class.getDeclaredMethod("getMemtableFactory", ParameterizedClass.class);
+        method.setAccessible(true);
+        try
+        {
+            method.invoke(null, new ParameterizedClass(memtableClass.getName(), null));
+        }
+        catch (InvocationTargetException e)
+        {
+            if (e.getCause() instanceof ConfigurationException)
+                throw (ConfigurationException) e.getCause();
+            throw e;
+        }
     }
 
     @Test
@@ -453,22 +498,17 @@ public class MemtableParamsTest
     // ========================================================================
 
     /**
-     * Test that asSchemaValueMap() returns a Map in HCD_1 and CASSANDRA_4 compatibility modes.
-     * Both modes should write memtable as {@code frozen<map<text, text>>} for CC4 compatibility.
+     * Test that asSchemaValueMap() returns a Map in HCD_1 compatibility mode.
+     * HCD_1 writes memtable as {@code frozen<map<text, text>>} for CC4 compatibility.
      * This ensures downgrade to CC4 is safe.
      */
     @Test
-    public void testAsSchemaValueMapInCC4CompatibilityModes()
+    public void testAsSchemaValueMapInCC4CompatibilityMode()
     {
-        // Test both HCD_1 and CASSANDRA_4 modes (they should behave identically)
-        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{StorageCompatibilityMode.HCD_1,
-                                                                             StorageCompatibilityMode.CASSANDRA_4})
-        {
-            // Test DEFAULT memtable - CC4 writes empty map {} for "default" configuration
-            Map<String, String> defaultMap = MemtableParams.DEFAULT.asSchemaValueMap(mode);
-            assertNotNull("Should return Map in " + mode + " mode", defaultMap);
-            assertTrue("Default should be empty map in " + mode + " mode", defaultMap.isEmpty());
-        }
+        // Test DEFAULT memtable - CC4 writes empty map {} for "default" configuration
+        Map<String, String> defaultMap = MemtableParams.DEFAULT.asSchemaValueMap(StorageCompatibilityMode.HCD_1);
+        assertNotNull("Should return Map in HCD_1 mode", defaultMap);
+        assertTrue("Default should be empty map in HCD_1 mode", defaultMap.isEmpty());
     }
 
     /**
@@ -478,6 +518,15 @@ public class MemtableParamsTest
     public void testAsSchemaValueMapThrowsInCC5Mode()
     {
         MemtableParams.DEFAULT.asSchemaValueMap(StorageCompatibilityMode.NONE);
+    }
+
+    /**
+     * Test that asSchemaValueMap() throws exception when called in CASSANDRA_4 mode, which uses Cassandra's text.
+     */
+    @Test(expected = IllegalStateException.class)
+    public void testAsSchemaValueMapThrowsInCassandra4Mode()
+    {
+        MemtableParams.DEFAULT.asSchemaValueMap(StorageCompatibilityMode.CASSANDRA_4);
     }
 
     /**
@@ -528,6 +577,18 @@ public class MemtableParamsTest
         // Test DEFAULT memtable in CC5 mode
         String defaultValue = MemtableParams.DEFAULT.asSchemaValueText(StorageCompatibilityMode.NONE);
         assertEquals("default", defaultValue);
+    }
+
+    /**
+     * Test that asSchemaValueText() returns a String in CASSANDRA_4 mode, as Cassandra 4.1 and 5.0 do.
+     */
+    @Test
+    public void testAsSchemaValueTextInCassandra4Mode()
+    {
+        assertEquals("default", MemtableParams.DEFAULT.asSchemaValueText(StorageCompatibilityMode.CASSANDRA_4));
+        // the map form has no sharded memtables
+        MemtableParams shardedParams = MemtableParams.forTesting(MemtableParams.DEFAULT.factory(), "sharded-skiplist");
+        assertEquals("sharded-skiplist", shardedParams.asSchemaValueText(StorageCompatibilityMode.CASSANDRA_4));
     }
 
     /**

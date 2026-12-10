@@ -40,6 +40,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.DeletionPurger;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.marshal.*;
@@ -56,6 +57,7 @@ public class RowsTest
     private static final String KCVM_TABLE = "kcvm";
     private static final TableMetadata kcvm;
     private static final ColumnMetadata v;
+    private static final ColumnMetadata w;
     private static final ColumnMetadata m;
     private static final Clustering<?> c1;
 
@@ -81,10 +83,12 @@ public class RowsTest
                          .addPartitionKeyColumn("k", IntegerType.instance)
                          .addClusteringColumn("c", IntegerType.instance)
                          .addRegularColumn("v", IntegerType.instance)
+                         .addRegularColumn("w", IntegerType.instance)
                          .addRegularColumn("m", MapType.getInstance(IntegerType.instance, IntegerType.instance, true))
                          .build();
 
         v = kcvm.getColumn(new ColumnIdentifier("v", false));
+        w = kcvm.getColumn(new ColumnIdentifier("w", false));
         m = kcvm.getColumn(new ColumnIdentifier("m", false));
         c1 = kcvm.comparator.make(BigInteger.valueOf(1));
     }
@@ -265,6 +269,163 @@ public class RowsTest
         }
 
         return builder;
+    }
+
+    @Test
+    public void liveDataSizeIsUnchangedByPurgingExpiredLiveness()
+    {
+        long now = 1000;
+        long timestamp = secondToTs(now);
+        for (LivenessInfo liveness : new LivenessInfo[]{ LivenessInfo.EMPTY,
+                                                       LivenessInfo.create(timestamp, now),
+                                                       LivenessInfo.expiring(timestamp, 10, now) })
+        {
+            Row.Builder builder = createBuilder(c1);
+            builder.addPrimaryKeyLivenessInfo(liveness);
+            builder.addCell(BufferCell.live(v, timestamp, BB1));
+            Row row = builder.build();
+
+            for (long readNow : new long[]{ now + 9, now + 10 })
+            {
+                Row purged = row.purge(DeletionPurger.PURGE_ALL, readNow, false);
+                Assert.assertNotNull(purged);
+                // TrieBackedRow#dataSize leaves out the clustering and the cell paths
+                if (implementation == RowImplementation.BTREE)
+                    Assert.assertEquals(purged.dataSize(), row.liveDataSize(readNow));
+                Assert.assertEquals(purged.liveDataSize(readNow), row.liveDataSize(readNow));
+            }
+        }
+    }
+
+    @Test
+    public void complexLiveDataSize()
+    {
+        long now = 1000;
+        long timestamp = secondToTs(now);
+        Cell<?> live = BufferCell.live(m, timestamp, BB1, CellPath.create(BB1));
+        Cell<?> expiring = BufferCell.expiring(m, timestamp, 10, now, BB2, CellPath.create(BB2));
+        Cell<?> tombstone = BufferCell.tombstone(m, timestamp, now, CellPath.create(BB3));
+
+        for (DeletionTime deletion : new DeletionTime[]{ DeletionTime.LIVE,
+                                                        DeletionTime.build(timestamp - 1, now),
+                                                        DeletionTime.build(timestamp, now) })
+        {
+            Row.Builder builder = createBuilder(c1);
+            builder.addComplexDeletion(m, deletion);
+            builder.addCell(live);
+            builder.addCell(expiring);
+            builder.addCell(tombstone);
+            builder.addCell(BufferCell.live(v, timestamp, BB4));
+            Row row = builder.build();
+            ComplexColumnData data = row.getComplexColumnData(m);
+
+            if (deletion.isLive())
+            {
+                for (long readNow : new long[]{ now, now + 10 })
+                {
+                    Row purged = row.purge(DeletionPurger.PURGE_ALL, readNow, false);
+                    if (implementation == RowImplementation.BTREE)
+                        Assert.assertEquals(purged.dataSize(), row.liveDataSize(readNow));
+                    Assert.assertEquals(purged.liveDataSize(readNow), row.liveDataSize(readNow));
+                }
+            }
+
+            // a column with a complex deletion counts nothing
+            Assert.assertEquals(deletion.isLive() ? deletion.dataSize() + live.dataSize() + expiring.dataSize() : 0, data.liveDataSize(now));
+            Assert.assertEquals(deletion.isLive() ? deletion.dataSize() + live.dataSize() : 0, data.liveDataSize(now + 10));
+        }
+
+        // a column with no live cell counts nothing
+        Row.Builder builder = createBuilder(c1);
+        builder.addCell(expiring);
+        builder.addCell(tombstone);
+        builder.addCell(BufferCell.live(v, timestamp, BB4));
+        Row row = builder.build();
+        Assert.assertEquals(0, row.getComplexColumnData(m).liveDataSize(now + 10));
+        Assert.assertEquals(row.purge(DeletionPurger.PURGE_ALL, now + 10, false).liveDataSize(now + 10), row.liveDataSize(now + 10));
+    }
+
+    @Test
+    public void strictLivenessPurgeKeepsRowWithoutLivenessInfo()
+    {
+        long now = FBUtilities.nowInSeconds();
+        Row.Builder builder = createBuilder(c1);
+        builder.addCell(BufferCell.tombstone(v, 10, now));
+        builder.addCell(BufferCell.live(w, 10, BB1));
+        Row purged = builder.build().purge((timestamp, localDeletionTime) -> false, now, true);
+        Assert.assertTrue(purged.getCell(v).isTombstone());
+        Assert.assertEquals(BB1, purged.getCell(w).buffer());
+    }
+
+    @Test
+    public void strictLivenessPurgeDropsRowWhoseLivenessInfoIsPurged()
+    {
+        long now = FBUtilities.nowInSeconds();
+        Row.Builder builder = createBuilder(c1);
+        builder.addCell(BufferCell.live(v, 10, BB1));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.expiring(10, 1, now - 7200));
+        Assert.assertNull(builder.build().purge(purgeOlderThanAnHour(now), now, true));
+    }
+
+    @Test
+    public void strictLivenessPurgeKeepsOnlyTombstonesOfRowWhoseLivenessInfoIsPurged()
+    {
+        long now = FBUtilities.nowInSeconds();
+        Row.Builder builder = createBuilder(c1);
+        builder.addCell(BufferCell.tombstone(v, 20, now));
+        builder.addCell(BufferCell.live(w, 10, BB1));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.expiring(10, 1, now - 7200));
+        Row purged = builder.build().purge(purgeOlderThanAnHour(now), now, true);
+        Assert.assertTrue(purged.primaryKeyLivenessInfo().isEmpty());
+        Assert.assertTrue(purged.getCell(v).isTombstone());
+        Assert.assertNull(purged.getCell(w));
+        Assert.assertNull(purged.purge((timestamp, localDeletionTime) -> true, now, true));
+    }
+
+    @Test
+    public void strictLivenessPurgeKeepsLiveCellsOfRowWhoseDeletionIsPurged()
+    {
+        long now = FBUtilities.nowInSeconds();
+        Row.Builder builder = createBuilder(c1);
+        builder.addCell(BufferCell.tombstone(v, 20, now));
+        builder.addCell(BufferCell.live(w, 30, BB1));
+        builder.addRowDeletion(Row.Deletion.regular(DeletionTime.build(5, now - 7200)));
+        Row purged = builder.build().purge(purgeOlderThanAnHour(now), now, true);
+        Assert.assertTrue(purged.deletion().isLive());
+        Assert.assertTrue(purged.getCell(v).isTombstone());
+        Assert.assertEquals(BB1, purged.getCell(w).buffer());
+    }
+
+    @Test
+    public void strictLivenessPurgeKeepsComplexDeletionOfRowWhoseLivenessInfoIsPurged()
+    {
+        long now = FBUtilities.nowInSeconds();
+        Row.Builder builder = createBuilder(c1);
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.expiring(10, 1, now - 7200));
+        builder.addComplexDeletion(m, DeletionTime.build(20, now));
+        builder.addCell(BufferCell.live(m, 30, BB1, CellPath.create(BB1)));
+        Row purged = builder.build().purge(purgeOlderThanAnHour(now), now, true);
+        Assert.assertEquals(DeletionTime.build(20, now), purged.getComplexColumnData(m).complexDeletion());
+        Assert.assertEquals(0, purged.getComplexColumnData(m).cellsCount());
+    }
+
+    @Test
+    public void strictLivenessPurgeAllDropsRowWithoutLivenessInfo()
+    {
+        long now = FBUtilities.nowInSeconds();
+        Row.Builder builder = createBuilder(c1);
+        builder.addCell(BufferCell.tombstone(v, 10, now));
+        builder.addCell(BufferCell.live(w, 10, BB1));
+        Assert.assertNull(builder.build().purge(DeletionPurger.PURGE_ALL, now, true));
+
+        builder = createBuilder(c1);
+        builder.addCell(BufferCell.live(w, 10, BB1));
+        Assert.assertNull(builder.build().purge(DeletionPurger.PURGE_ALL, now, true));
+    }
+
+    private static DeletionPurger purgeOlderThanAnHour(long nowInSec)
+    {
+        return (timestamp, localDeletionTime) -> localDeletionTime < nowInSec - 3600;
     }
 
     @Test

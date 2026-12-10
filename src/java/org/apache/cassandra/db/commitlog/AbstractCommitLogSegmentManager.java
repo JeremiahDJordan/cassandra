@@ -170,12 +170,9 @@ public abstract class AbstractCommitLogSegmentManager
     {
         AtomicLong id = new AtomicLong();
         FileUtils.listPaths(storageDirectory.toPath()).forEach(file -> {
-            long maxId = Long.MIN_VALUE;
             String fileName = file.getFileName().toString();
             if (CommitLogDescriptor.isValid(fileName))
-                maxId = Math.max(CommitLogDescriptor.fromFileName(fileName).id, maxId);
-
-            id.set(maxId);
+                id.accumulateAndGet(CommitLogDescriptor.fromFileName(fileName).id, Math::max);
         });
         replayLimitId = idBase = Math.max(currentTimeMillis(), id.get() + 1);
     }
@@ -307,7 +304,13 @@ public abstract class AbstractCommitLogSegmentManager
 
     private boolean atSegmentBufferLimit()
     {
-        return bufferPool != null && bufferPool.atLimit();
+        SimpleCachedBufferPool pool = bufferPool;
+        if (pool == null)
+            return false;
+
+        long maxBuffers = Math.max(DatabaseDescriptor.getCommitLogMaxCompressionBuffersInPool(),
+                                   DatabaseDescriptor.getCommitLogBufferSpace() / DatabaseDescriptor.getCommitLogSegmentSize());
+        return pool.usedBuffers() >= maxBuffers;
     }
 
     private void maybeFlushToReclaim()
@@ -435,7 +438,8 @@ public abstract class AbstractCommitLogSegmentManager
         advanceAllocatingFrom(last);
 
         // wait for the commit log modifications
-        last.waitForModifications();
+        if (last != null)
+            last.waitForModifications();
 
         // make sure the writes have materialized inside of the memtables by waiting for all outstanding writes
         // to complete
@@ -493,12 +497,19 @@ public abstract class AbstractCommitLogSegmentManager
      */
     void handleReplayedSegment(final File file)
     {
-        handleReplayedSegment(file, false, false);
+        handleReplayedSegment(file, false, false, false);
     }
 
-    void handleReplayedSegment(final File file, boolean hasInvalidMutations, boolean hasFailedMutations)
+    /**
+     * Hand a segment file to the {@link CommitLogSegmentHandler} after replay
+     *
+     * @param file segment file that is no longer in use.
+     * @param flushFailed whether a flush of replayed data failed during the replay
+     * @return the file the segment was moved to, or null if it wasn't moved
+     */
+    File handleReplayedSegment(final File file, boolean hasInvalidMutations, boolean hasFailedMutations, boolean flushFailed)
     {
-        commitLogSegmentHandler.handleReplayedSegment(file, hasInvalidMutations, hasFailedMutations);
+        return commitLogSegmentHandler.handleReplayedSegment(file, hasInvalidMutations, hasFailedMutations, flushFailed);
     }
 
     /**
@@ -590,17 +601,20 @@ public abstract class AbstractCommitLogSegmentManager
         shutdown();
         try
         {
-            // On heavily loaded test envs we need a longer wait
-            assert awaitTermination(5L, TimeUnit.MINUTES) : "Assert waiting for termination failed on " + FBUtilities.now().toString();
+            // On heavily loaded test envs we need a longer wait.
+            // Not inside the assert: it is not evaluated with assertions disabled.
+            boolean terminated = awaitTermination(5L, TimeUnit.MINUTES);
+            assert terminated : "Assert waiting for termination failed on " + FBUtilities.now().toString();
         }
         catch (InterruptedException e)
         {
             throw new UncheckedInterruptedException(e);
         }
 
-        for (CommitLogSegment segment : activeSegments)
-            closeAndDeleteSegmentUnsafe(segment, deleteSegments);
-        activeSegments.clear();
+        // Remove before discard, as archiveAndDiscard does, so a segment is never deleted twice
+        CommitLogSegment segment;
+        while ((segment = activeSegments.poll()) != null)
+            discard(segment, deleteSegments);
 
         size.set(0L);
 
@@ -616,21 +630,6 @@ public abstract class AbstractCommitLogSegmentManager
         if (availableSegment == null && !atSegmentBufferLimit())
         {
             awaitAvailableSegment(allocatingFrom);
-        }
-    }
-
-    /**
-     * Explicitly for use only during resets in unit testing.
-     */
-    private void closeAndDeleteSegmentUnsafe(CommitLogSegment segment, boolean delete)
-    {
-        try
-        {
-            discard(segment, delete);
-        }
-        catch (AssertionError ignored)
-        {
-            // segment file does not exist
         }
     }
 

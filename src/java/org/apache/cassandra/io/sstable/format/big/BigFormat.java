@@ -19,7 +19,6 @@ package org.apache.cassandra.io.sstable.format.big;
 
 import java.io.IOException;
 import java.util.Iterator;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -27,10 +26,7 @@ import java.util.Set;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
-import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.cache.KeyCacheKey;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -49,7 +45,6 @@ import org.apache.cassandra.io.sstable.format.AbstractSSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReaderLoadingBuilder;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
-import org.apache.cassandra.io.sstable.format.SortedTableScrubber;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.indexsummary.IndexSummaryMetrics;
 import org.apache.cassandra.io.sstable.keycache.KeyCacheMetrics;
@@ -61,20 +56,21 @@ import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
-
-import static org.apache.cassandra.io.sstable.format.SSTableFormat.Components.DATA;
 
 /**
  * Legacy bigtable format
  */
 public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWriter>
 {
-    private final static Logger logger = LoggerFactory.getLogger(BigFormat.class);
-
     public static final String NAME = "big";
+    // the version written in the 4.x storage compatibility modes
+    public static final String STORAGE_COMPATIBILITY_4_VERSION = "nb";
 
-    private final Version latestVersion = new BigVersion(this, BigVersion.current_version);
+    // the version written, "nb" in the 4.x storage compatibility modes and "oa" in the others
+    private final String currentVersion = DatabaseDescriptor.getStorageCompatibilityModeForWrites().isBefore(5) ? STORAGE_COMPATIBILITY_4_VERSION : "oa";
+    private final Version latestVersion = new BigVersion(this, currentVersion);
     private final BigTableReaderFactory readerFactory = new BigTableReaderFactory();
     private final BigTableWriterFactory writerFactory = new BigTableWriterFactory();
 
@@ -234,28 +230,6 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
     }
 
     @Override
-    public void deleteOrphanedComponents(Descriptor descriptor, Set<Component> components)
-    {
-        SortedTableScrubber.deleteOrphanedComponents(descriptor, components);
-    }
-
-    private void delete(Descriptor desc, List<Component> components)
-    {
-        logger.debug("Deleting sstable: {}", desc);
-
-        if (components.remove(DATA))
-            components.add(0, DATA); // DATA component should be first
-        if (components.remove(Components.SUMMARY))
-            components.add(Components.SUMMARY); // SUMMARY component should be last (IDK why)
-
-        for (Component component : components)
-        {
-            logger.trace("Deleting component {} of {}", component, desc);
-            desc.fileFor(component).deleteIfExists();
-        }
-    }
-
-    @Override
     public void delete(Descriptor desc)
     {
         try
@@ -272,7 +246,7 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
                 }
             }
 
-            delete(desc, Lists.newArrayList(Sets.intersection(allComponents(), desc.discoverComponents())));
+            deleteComponentsOldestFirst(desc, Sets.intersection(allComponents(), desc.discoverComponents()));
         }
         catch (Throwable t)
         {
@@ -353,8 +327,9 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
 
     static class BigVersion extends Version
     {
-        public static final String current_version = DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5) ? "nb" : "oa";
         public static final String earliest_supported_version = "ma";
+        // the newest version read except in storage compatibility mode CASSANDRA_4, whatever version is written
+        public static final String latest_supported_version = "oa";
 
         // ma (3.0.0): swap bf hash order
         //             store rows natively
@@ -371,6 +346,7 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
         //
         // NOTE: When adding a new version:
         //  - Please add it to LegacySSTableTest
+        //  - Please update latest_supported_version
         //  - Please maybe add it to hasOriginatingHostId's regexp
 
         private final boolean isLatestVersion;
@@ -397,16 +373,19 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
          * have no 'static' bits caused by using the same upper bits for both bloom filter and token distribution.
          */
         private final boolean hasOldBfFormat;
+        // the version its format writes
+        private final String currentVersion;
 
         BigVersion(BigFormat format, String version)
         {
             super(format, version);
 
+            currentVersion = format.currentVersion;
             boolean oOrLater = version.compareTo("o") >= 0;
             boolean nOrLater = oOrLater || version.compareTo("n") >= 0;
             boolean mOrLater = nOrLater || version.compareTo("m") >= 0;
 
-            isLatestVersion = version.compareTo(current_version) == 0;
+            isLatestVersion = version.compareTo(currentVersion) == 0;
 
             // Note that, we probably forgot to change that to 40 for N version, and therefore we cannot do it now.
             correspondingMessagingVersion = version.compareTo("oa") >= 0 ? MessagingService.VERSION_50 : MessagingService.VERSION_30;
@@ -555,13 +534,35 @@ public class BigFormat extends AbstractSSTableFormat<BigTableReader, BigTableWri
         @Override
         public boolean isCompatible()
         {
-            return version.compareTo(earliest_supported_version) >= 0 && version.charAt(0) <= current_version.charAt(0);
+            return isSupported() && !isRefusedByStorageCompatibilityMode();
+        }
+
+        @Override
+        public boolean isRefusedByStorageCompatibilityMode()
+        {
+            return isNewerThan4x() && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_4;
+        }
+
+        @Override
+        public boolean isNewerThanStorageCompatibilityMode()
+        {
+            return isNewerThan4x() && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1;
+        }
+
+        private boolean isNewerThan4x()
+        {
+            return isSupported() && version.charAt(0) > STORAGE_COMPATIBILITY_4_VERSION.charAt(0);
+        }
+
+        private boolean isSupported()
+        {
+            return version.compareTo(earliest_supported_version) >= 0 && version.charAt(0) <= latest_supported_version.charAt(0);
         }
 
         @Override
         public boolean isCompatibleForStreaming()
         {
-            return isCompatible() && version.charAt(0) == current_version.charAt(0);
+            return isCompatible() && version.charAt(0) == currentVersion.charAt(0);
         }
 
         @Override

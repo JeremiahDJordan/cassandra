@@ -77,6 +77,10 @@ public enum CassandraRelevantProperties
     AUTH_CACHE_WARMING_MAX_RETRIES("cassandra.auth_cache.warming.max_retries"),
     AUTH_CACHE_WARMING_RETRY_INTERVAL_MS("cassandra.auth_cache.warming.retry_interval_ms"),
     AUTOCOMPACTION_ON_STARTUP_ENABLED("cassandra.autocompaction_on_startup_enabled", "true"),
+    /** When true, checks that all nodes are above the minimum supported version before running auto-repair */
+    AUTOREPAIR_CHECK_MIN_VERSION("cassandra.autorepair.check_min_version", "true"),
+    /** When false, completely disables the auto-repair feature including schema changes and JMX registration */
+    AUTOREPAIR_ENABLE("cassandra.autorepair.enable", "false"),
     AUTO_BOOTSTRAP("cassandra.auto_bootstrap"),
     AUTO_REPAIR_FREQUENCY_SECONDS("cassandra.auto_repair_frequency_seconds", convertToString(TimeUnit.MINUTES.toSeconds(5))),
     BATCHLOG_REPLAY_TIMEOUT_IN_MS("cassandra.batchlog.replay_timeout_in_ms"),
@@ -131,6 +135,8 @@ public enum CassandraRelevantProperties
      */
     BOOTSTRAP_SKIP_SCHEMA_CHECK("cassandra.skip_schema_check"),
     BROADCAST_INTERVAL_MS("cassandra.broadcast_interval_ms", "60000"),
+    /** Caps how much of a BTI partition index is preloaded, e.g. "16MiB". 0B disables preloading; negative (default) preloads it all. */
+    BTI_PARTITION_INDEX_PRELOAD_SIZE("cassandra.bti.partition_index_preload_size", "-1B"),
     BTREE_BRANCH_SHIFT("cassandra.btree.branchshift", "5"),
     BTREE_FAN_FACTOR("cassandra.btree.fanfactor"),
     BUFFERPOOL_DISABLE_COMBINED_ALLOCATION("cassandra.bufferpool.disable_combined_allocation"),
@@ -240,7 +246,7 @@ public enum CassandraRelevantProperties
 
     /**
      * Cache size for compression chunk offsets if BLOCK_CACHE is configured. By default, it uses 15% of max direct
-     * memory.
+     * memory. Note that the cache is allocated in native memory and doesn't count towards {@code -XX:MaxDirectMemorySize}.
      *
      * Alternatively, an absolute cache size can be configured, e.g. "10GiB".
      */
@@ -410,6 +416,15 @@ public enum CassandraRelevantProperties
     /** Controls the type of bufffer (heap/direct) used for shared scratch buffers */
     DATA_OUTPUT_BUFFER_ALLOCATE_TYPE("cassandra.dob.allocate_type"),
     DATA_OUTPUT_STREAM_PLUS_TEMP_BUFFER_SIZE("cassandra.data_output_stream_plus_temp_buffer_size", "8192"),
+    /**
+     * Limits for keeping a local single partition read response in memory instead of serializing it; the _CL_ONE ones
+     * apply to ONE and LOCAL_ONE reads. 0 (0B for the sizes) disables a limit. The limits are not enforced across a
+     * range tombstone span.
+     */
+    DATA_RESPONSE_IN_MEMORY_MAX_ROWS("cassandra.data_response_in_memory_max_rows", "128"),
+    DATA_RESPONSE_IN_MEMORY_MAX_ROWS_CL_ONE("cassandra.data_response_in_memory_max_rows_cl_one", "512"),
+    DATA_RESPONSE_IN_MEMORY_MAX_SIZE("cassandra.data_response_in_memory_max_size", "16KiB"),
+    DATA_RESPONSE_IN_MEMORY_MAX_SIZE_CL_ONE("cassandra.data_response_in_memory_max_size_cl_one", "64KiB"),
     DECAYING_ESTIMATED_HISTOGRAM_RESERVOIR_STRIPE_COUNT("cassandra.dehr_stripe_count", "2"),
     DEFAULT_COMPACTION_COSTS_READ_MULTIPLIER("default.compaction.costs_read_multiplier"),
     DEFAULT_COMPACTION_LOGS("default.compaction.logs"),
@@ -453,12 +468,10 @@ public enum CassandraRelevantProperties
     DRAIN_EXECUTOR_TIMEOUT_MS("cassandra.drain_executor_timeout_ms", convertToString(TimeUnit.MINUTES.toMillis(5))),
     DROP_OVERSIZED_READ_REPAIR_MUTATIONS("cassandra.drop_oversized_readrepair_mutations"),
     /**
-     * The current messaging version. This is used when we add new messaging versions without adopting them immediately,
-     * or to force the node to use a specific version for testing purposes.
-     * @deprecated remove when cndb no longer supports bdp/6.8-cndb
+     * The current messaging version. A node can speak an earlier version than its default, such as DS 20 (110)
+     * during an upgrade from an earlier 5.0 release (see NEWS.txt), or for testing.
      */
-    @Deprecated(since = "5.0")
-    DS_CURRENT_MESSAGING_VERSION("ds.current_messaging_version", Integer.toString(MessagingService.VERSION_DS_20)),
+    DS_CURRENT_MESSAGING_VERSION("ds.current_messaging_version", Integer.toString(MessagingService.VERSION_DS_21)),
     DTEST_API_LOG_TOPOLOGY("cassandra.dtest.api.log.topology"),
     /** This property indicates if the code is running under the in-jvm dtest framework */
     DTEST_IS_IN_JVM_DTEST("org.apache.cassandra.dtest.is_in_jvm_dtest"),
@@ -881,6 +894,12 @@ public enum CassandraRelevantProperties
     SAI_MAX_VECTOR_TERM_SIZE("cassandra.sai.max_vector_term_size_kb", "16"),
 
     /**
+     * The minimum number of leaves below an internal node of the balanced tree of a numeric index written in Apache
+     * Cassandra 5.0's format for the node to get a posting list, as Apache's property of that name.
+     */
+    SAI_MINIMUM_POSTINGS_LEAVES("cassandra.sai.minimum_postings_leaves", "64"),
+
+    /**
      * Whether to log SAI-specific detailed execution info when logging slow SAI queries.
      * This execution info includes the query metrics and the query plan of the slow queries.
      * For non-SAI queries, see {@link #MONITORING_EXECUTION_INFO_ENABLED}.
@@ -896,6 +915,12 @@ public enum CassandraRelevantProperties
     SAI_NUMERIC_VALUES_MONOTONIC_BLOCK_SIZE("dse.sai.numeric_values.monotonic_block_size", "16384"),
     /** Controls the number of rows read in a single batch when fetching rows for a partition key */
     SAI_PARTITION_ROW_BATCH_SIZE("cassandra.sai.partition_row_batch_size", "100"),
+
+    /**
+     * Every how many levels the internal nodes of the balanced tree of a numeric index written in Apache Cassandra 5.0's
+     * format can get a posting list, as Apache's property of that name.
+     */
+    SAI_POSTINGS_SKIP("cassandra.sai.postings_skip", "3"),
 
     /**
      * Whether to enable SAI per-query metrics for different kinds of query, such as filter-only queries, top-k-only
@@ -938,6 +963,14 @@ public enum CassandraRelevantProperties
      */
     SAI_QUERY_PLAN_METRICS_ENABLED("cassandra.sai.metrics.query_plan.enabled", "true"),
 
+    /**
+     * Whether to read the SAI indexes Apache Cassandra 5.0 wrote (its on-disk version "aa", files named
+     * {@code SAI+aa+...}), which an SSTable carries after an upgrade from Apache Cassandra 5.0, an import, or
+     * entire-SSTable streaming. If false, those files are ignored, and the indexes of such SSTables are rebuilt in the
+     * current format (which then removes the Apache files).
+     */
+    SAI_READ_APACHE_FORMAT("cassandra.sai.read_apache_format", "true"),
+
     SAI_REDUCE_TOPK_ACROSS_SSTABLES("cassandra.sai.reduce_topk_across_sstables", "true"),
 
     /**
@@ -953,8 +986,20 @@ public enum CassandraRelevantProperties
     /** Whether to validate terms that will be SAI indexed at the coordinator */
     SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR("cassandra.sai.validate_max_term_size_at_coordinator"),
 
+    /**
+     * Whether a partial SAI index build (one that doesn't rebuild every index of the table, e.g. the initial build of an
+     * index created on an existing table, or the build of the indexes missing on streamed or imported SSTables)
+     * validates the checksums of the complete per-SSTable components it would otherwise reuse, and if they fail,
+     * rewrites them and rebuilds every index of the SSTable, as Apache Cassandra does (CASSANDRA-18490). On by
+     * default; it reads all the per-SSTable components of every SSTable built.
+     */
+    SAI_VALIDATE_PER_SSTABLE_CHECKSUM_ON_PARTIAL_BUILD("cassandra.sai.validate_per_sstable_checksum_on_partial_build", "true"),
+
     /** Whether to validate terms that will be SAI indexed at the coordinator */
     SAI_VALIDATE_TERMS_AT_COORDINATOR("cassandra.sai.validate_terms_at_coordinator", "true"),
+
+    /** Apache Cassandra 5.0's setting that allows custom vector index graph options, read by the schema compatibility checks. */
+    SAI_VECTOR_ALLOW_CUSTOM_PARAMETERS("cassandra.sai.vector.allow_custom_parameters", "false"),
 
     /**
      * Whether compaction should build vector indexes using a fused graph, i.e. a graph where the quantized vectors
@@ -1062,6 +1107,10 @@ public enum CassandraRelevantProperties
     SNAPSHOT_CLEANUP_PERIOD_SECONDS("cassandra.snapshot.ttl_cleanup_period_seconds", "60"),
     /** minimum allowed TTL for snapshots */
     SNAPSHOT_MIN_ALLOWED_TTL_SECONDS("cassandra.snapshot.min_allowed_ttl_seconds", "60"),
+    /**
+     * Validates names of to-be-taken snapshots, defaults to false.
+     */
+    SNAPSHOT_NAME_VALIDATION("cassandra.snapshot.validation", "false"),
     SSL_ENABLE("ssl.enable"),
     SSL_STORAGE_PORT("cassandra.ssl_storage_port"),
     SSTABLE_CHECKSUM_AWS_CRT_DETECTION_ENABLED("cassandra.sstable.checksums.aws_crt_detection_enabled", "true"),
@@ -1122,6 +1171,8 @@ public enum CassandraRelevantProperties
     TABLE_METRICS_EXPORT_GLOBALS("cassandra.table_metrics_export_globals", "true"),
 
     TEST_ALLOW_LOCAL_STRATEGY("test.allow.local_strategy"),
+    /** Directory with the Apache Cassandra dtest jar that mixed-cluster tests run their Apache nodes from. */
+    TEST_APACHE_DTEST_JAR_DIR("cassandra.test.apache_dtest_jar_dir"),
     TEST_BBFAILHELPER_ENABLED("test.bbfailhelper.enabled"),
     TEST_BLOB_SHARED_SEED("cassandra.test.blob.shared.seed"),
     TEST_BYTEMAN_TRANSFORMATIONS_DEBUG("cassandra.test.byteman.transformations.debug"),
@@ -1133,6 +1184,8 @@ public enum CassandraRelevantProperties
     TEST_CASSANDRA_TESTTAG("cassandra.testtag", "cassandra.testtag_IS_UNDEFINED"),
     TEST_COMPRESSION("cassandra.test.compression"),
     TEST_COMPRESSION_ALGO("cassandra.test.compression.algo", "lz4"),
+    /** Directory with the DataStax 4.0 dtest jar that upgrade tests run their 4.0 nodes from. */
+    TEST_DATASTAX_40_DTEST_JAR_DIR("cassandra.test.datastax_40_dtest_jar_dir"),
     TEST_DEBUG_REF_COUNT("cassandra.debugrefcount"),
     TEST_DRIVER_CONNECTION_TIMEOUT_MS("cassandra.test.driver.connection_timeout_ms", "5000"),
     TEST_DRIVER_READ_TIMEOUT_MS("cassandra.test.driver.read_timeout_ms", "12000"),
@@ -1190,9 +1243,10 @@ public enum CassandraRelevantProperties
     /** To be used for tests: whether trie cursors should be verified for correctness. */
     TRIE_DEBUG("cassandra.debug_tries"),
     /**
-     * Allows to set custom current trie index format. This node will produce sstables in this format.
+     * Allows to set custom current trie index format. This node will produce sstables in this format. By default, it
+     * is "cc" in storage compatibility mode HCD_1 and "da", as in Apache Cassandra, in the others (see BtiFormat).
      */
-    TRIE_INDEX_FORMAT_VERSION("cassandra.trie_index_format_version", "cc"),
+    TRIE_INDEX_FORMAT_VERSION("cassandra.trie_index_format_version"),
 
     /**
      * Number of shards for TrieMemtable. If not specified, defaults to {@link TrieMemtable#autoShardCount}

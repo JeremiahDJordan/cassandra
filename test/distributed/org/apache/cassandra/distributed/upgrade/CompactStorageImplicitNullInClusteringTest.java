@@ -30,10 +30,20 @@ public class CompactStorageImplicitNullInClusteringTest extends UpgradeTestBase
     @Test
     public void testImplicitNullInClusteringWithCompactStorage() throws Throwable
     {
-        new TestCase()
+        testImplicitNullInClusteringWithCompactStorage(new TestCase().upgradesToCurrentFrom(v40));
+    }
+
+    @Test
+    public void testImplicitNullInClusteringWithCompactStorageFromDataStax40() throws Throwable
+    {
+        testImplicitNullInClusteringWithCompactStorage(new TestCase().upgradesToCurrentFromDataStax40());
+    }
+
+    private void testImplicitNullInClusteringWithCompactStorage(TestCase testCase) throws Throwable
+    {
+        testCase
         .nodes(2)
         .nodesToUpgrade(2)
-        .upgradesToCurrentFrom(v40)
         .setup((cluster) -> {
             cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, ck1 int, ck2 int, v int, PRIMARY KEY (pk, ck1, ck2)) WITH COMPACT STORAGE");
         })

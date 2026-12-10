@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.config;
 
+import java.io.IOError;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.RuntimeMXBean;
@@ -60,6 +61,7 @@ import com.google.common.collect.Sets;
 import com.google.common.primitives.Ints;
 import com.google.common.primitives.Longs;
 import com.google.common.util.concurrent.RateLimiter;
+import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
 import org.apache.cassandra.utils.Pair;
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -92,6 +94,7 @@ import org.apache.cassandra.fql.FullQueryLoggerOptions;
 import org.apache.cassandra.gms.IFailureDetector;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.DiskOptimizationStrategy;
@@ -136,6 +139,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SSL_STORAG
 import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_DIR;
 import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_PORT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SUN_ARCH_DATA_MODEL;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SYNC_LAG_FACTOR;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_FAIL_MV_LOCKS_COUNT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_JVM_DTEST_DISABLE_SSL;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_SKIP_CRYPTO_PROVIDER_INSTALLATION;
@@ -248,6 +252,8 @@ public class DatabaseDescriptor
     private static ImmutableMap<String, SSTableFormat<?, ?>> sstableFormats;
     private static volatile SSTableFormat<?, ?> selectedSSTableFormat;
     private static StorageCompatibilityMode storageCompatibilityMode = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getEnum(true, StorageCompatibilityMode.class);
+    // the mode set by the configuration, if any, which decides what clients, running in NONE, write
+    private static StorageCompatibilityMode configuredStorageCompatibilityMode;
 
     private static Function<CommitLog, AbstractCommitLogSegmentManager> commitLogSegmentMgrProvider = c -> DatabaseDescriptor.isCDCEnabled()
                                                                                                            ? new CommitLogSegmentManagerCDC(c, DatabaseDescriptor.getCommitLogLocation())
@@ -470,7 +476,7 @@ public class DatabaseDescriptor
         String loaderClass = CONFIG_LOADER.getString();
         ConfigurationLoader loader = loaderClass == null
                                      ? new YamlConfigurationLoader()
-                                     : FBUtilities.construct(loaderClass, "configuration loading");
+                                     : FBUtilities.construct(loaderClass, "configuration loading", ConfigurationLoader.class);
             config = loader.loadConfig();
         }
 
@@ -546,6 +552,9 @@ public class DatabaseDescriptor
         applySslContext();
 
         applyStartupChecks();
+
+        if (daemonInitialized && storageCompatibilityMode == StorageCompatibilityMode.CASSANDRA_5)
+            Cassandra5ModeChecks.validateConfiguration(conf);
     }
 
     private static void applySimpleConfig()
@@ -658,6 +667,9 @@ public class DatabaseDescriptor
 
         if (conf.file_cache_size == null)
             conf.file_cache_size = new DataStorageSpec.IntMebibytesBound(Math.min(FILE_CACHE_SIZE_IN_MB.getInt(), (int) (Runtime.getRuntime().maxMemory() / (4 * 1048576))));
+
+        if (conf.commitlog_buffer_space == null)
+            conf.commitlog_buffer_space = new DataStorageSpec.IntMebibytesBound(Math.min(1024, (int) (Runtime.getRuntime().maxMemory() / (8 * 1048576))));
 
         // round down for SSDs and round up for spinning disks
         if (conf.file_cache_round_up == null)
@@ -1442,8 +1454,9 @@ public class DatabaseDescriptor
         }
         try
         {
-            Class<?> seedProviderClass = Class.forName(conf.seed_provider.class_name);
-            seedProvider = (SeedProvider)seedProviderClass.getConstructor(Map.class).newInstance(conf.seed_provider.parameters);
+            Class<? extends SeedProvider> seedProviderClass =
+                FBUtilities.classForNameWithoutInitialization(conf.seed_provider.class_name, "seed provider", SeedProvider.class);
+            seedProvider = seedProviderClass.getConstructor(Map.class).newInstance(conf.seed_provider.parameters);
         }
         // there are about 5 checked exceptions that could be thrown here.
         catch (Exception e)
@@ -1614,7 +1627,15 @@ public class DatabaseDescriptor
         {
             try
             {
-                directIOSupported = FileUtils.getBlockSize(getCommitLogLocation()) > 0;
+                if (conf.commitlog_directory == null)
+                    throw new ConfigurationException("commitlog_directory must be specified", false);
+
+                File commitLogLocation = StorageProvider.instance.createDirectory(conf.commitlog_directory, StorageProvider.DirectoryType.COMMITLOG);
+                directIOSupported = FileUtils.getBlockSize(commitLogLocation) > 0;
+            }
+            catch (IOError | ConfigurationException ex)
+            {
+                throw ex;
             }
             catch (RuntimeException e)
             {
@@ -1653,7 +1674,7 @@ public class DatabaseDescriptor
         {
             throw new ConfigurationException("commitlog_disk_access_mode = " + accessModeDirectIoPair.left + " is not supported with compression or encryption. Please use 'auto' when unsure.", false);
         }
-        else if (!compressOrEncrypt && accessModeDirectIoPair.left != DiskAccessMode.mmap && accessModeDirectIoPair.left != DiskAccessMode.direct)
+        else if (!compressOrEncrypt && accessModeDirectIoPair.left != DiskAccessMode.mmap && accessModeDirectIoPair.left != DiskAccessMode.direct && accessModeDirectIoPair.left != DiskAccessMode.standard)
         {
             throw new ConfigurationException("commitlog_disk_access_mode = " + accessModeDirectIoPair.left + " is not supported. Please use 'auto' when unsure.", false);
         }
@@ -1700,7 +1721,7 @@ public class DatabaseDescriptor
     {
         SSTableFormat<?, ?> selectedFormat;
         if (StringUtils.isBlank(selectedFormatName))
-            selectedFormatName = BtiFormat.NAME;
+            selectedFormatName = getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_4 ? BigFormat.NAME : BtiFormat.NAME;
         selectedFormat = sstableFormats.get(selectedFormatName);
         if (selectedFormat == null)
             throw new ConfigurationException(String.format("Selected sstable format '%s' is not available.", selectedFormatName));
@@ -1712,11 +1733,16 @@ public class DatabaseDescriptor
 
     private static void applyCompatibilityMode()
     {
-        if (isClientOrToolInitialized())
-            // tools or clients should not limit the sstable formats they support
+        configuredStorageCompatibilityMode = conf == null ? null : conf.storage_compatibility_mode;
+
+        if (isClientInitialized())
+            // clients should not limit the sstable formats they support
             storageCompatibilityMode = StorageCompatibilityMode.NONE;
         else if (conf != null && conf.storage_compatibility_mode != null)
             storageCompatibilityMode = conf.storage_compatibility_mode;
+
+        if (storageCompatibilityMode == StorageCompatibilityMode.CASSANDRA_5 || configuredStorageCompatibilityMode == StorageCompatibilityMode.CASSANDRA_5)
+            Cassandra5ModeChecks.validateMode(daemonInitialized);
     }
 
     private static void applySSTableFormats()
@@ -1726,6 +1752,7 @@ public class DatabaseDescriptor
         if (factories.isEmpty())
             factories = ImmutableList.of(new BtiFormat.BtiFormatFactory());
         applySSTableFormats(factories, conf.sstable);
+        conf.sstable.selected_format = selectedSSTableFormat.name();
     }
 
     private static void applySSTableFormats(Iterable<SSTableFormat.Factory> factories, Config.SSTableConfig sstableFormatsConfig)
@@ -1752,7 +1779,11 @@ public class DatabaseDescriptor
         selectedSSTableFormat = getAndValidateWriteFormat(sstableFormats, sstableFormatsConfig.selected_format);
 
         sstableFormats.values().forEach(SSTableFormat::allComponents); // make sure to reach all supported components for a type so that we know all of them are registered
-        logger.info("Supported sstable formats are: {}", sstableFormats.values().stream().map(f -> f.name() + " -> " + f.getClass().getName() + " with singleton components: " + f.allComponents()).collect(Collectors.joining(", ")));
+        logger.info("Supported sstable formats are: {}", sstableFormats.values().stream()
+                                                                    .map(f -> f.name() + " -> " + f.getClass().getName() +
+                                                                              " writing version " + f.getLatestVersion() +
+                                                                              " with singleton components: " + f.allComponents())
+                                                                    .collect(Collectors.joining(", ")));
     }
 
     /**
@@ -1778,7 +1809,7 @@ public class DatabaseDescriptor
     {
         if (!snitchClassName.contains("."))
             snitchClassName = "org.apache.cassandra.locator." + snitchClassName;
-        IEndpointSnitch snitch = FBUtilities.construct(snitchClassName, "snitch");
+        IEndpointSnitch snitch = FBUtilities.construct(snitchClassName, "snitch", IEndpointSnitch.class);
         return dynamic ? new DynamicEndpointSnitch(snitch) : snitch;
     }
 
@@ -1786,7 +1817,7 @@ public class DatabaseDescriptor
     {
         if (!detectorClassName.contains("."))
             detectorClassName = "org.apache.cassandra.gms." + detectorClassName;
-        IFailureDetector detector = FBUtilities.construct(detectorClassName, "failure detector");
+        IFailureDetector detector = FBUtilities.construct(detectorClassName, "failure detector", IFailureDetector.class);
         return detector;
     }
 
@@ -2136,7 +2167,8 @@ public class DatabaseDescriptor
 
     public static IFailureDetector newFailureDetector()
     {
-        return newFailureDetector.get();
+        // the config may not be loaded yet
+        return newFailureDetector == null ? createFailureDetector("FailureDetector") : newFailureDetector.get();
     }
 
     public static void setDefaultFailureDetector()
@@ -2636,6 +2668,16 @@ public class DatabaseDescriptor
         return conf == null ? -1 : conf.available_processors;
     }
 
+    public static boolean isCompactionLowThreadPriorityEnabled()
+    {
+        return conf.compaction_low_thread_priority_enabled;
+    }
+
+    public static void setCompactionLowThreadPriorityEnabled(boolean enabled)
+    {
+        conf.compaction_low_thread_priority_enabled = enabled;
+    }
+
     public static int getConcurrentCompactors()
     {
         return conf.concurrent_compactors;
@@ -2725,8 +2767,8 @@ public class DatabaseDescriptor
 
     public static void setCompressedReadAheadBufferSizeInKb(int sizeInKb)
     {
-        if (sizeInKb < 256)
-            throw new IllegalArgumentException("compressed_read_ahead_buffer_size_in_kb must be at least 256KiB");
+        if (sizeInKb < 0 || (sizeInKb > 0 && sizeInKb < 256))
+            throw new IllegalArgumentException("compressed_read_ahead_buffer_size_in_kb must be at least 256KiB (set to 0 to disable)");
 
         conf.compressed_read_ahead_buffer_size = createIntKibibyteBoundAndEnsureItIsValidForByteConversion(sizeInKb, "compressed_read_ahead_buffer_size");
     }
@@ -2966,7 +3008,7 @@ public class DatabaseDescriptor
      */
     public static long getDataFileDirectoriesMinTotalSpaceInGB()
     {
-        File[] dataDirectories = getAllDataFileLocations();
+        File[] dataDirectories = getNonLocalSystemKeyspacesDataFileLocations();
         if (dataDirectories.length == 0)
         {
             return 0L;
@@ -3037,9 +3079,9 @@ public class DatabaseDescriptor
     }
 
     /**
-    * Maximum number of buffers in the compression pool. The default value is 3, it should not be set lower than that
-    * (one segment in compression, one written to, one in reserve); delays in compression may cause the log to use
-    * more, depending on how soon the sync policy stops all writing threads.
+    * Number of commit log segment buffers kept for reuse. The default value is 3, it should not be set lower than that
+    * (one segment in compression, one written to, one in reserve). How many buffers may be in use is set by
+    * {@link #getCommitLogBufferSpace()}.
     */
     public static int getCommitLogMaxCompressionBuffersInPool()
     {
@@ -3049,6 +3091,21 @@ public class DatabaseDescriptor
     public static void setCommitLogMaxCompressionBuffersPerPool(int buffers)
     {
         conf.commitlog_max_compression_buffers_in_pool = buffers;
+    }
+
+    /**
+     * Space the buffers of commit log segments that are not yet written and synced may take. New segments wait while
+     * it is used up, but at least {@link #getCommitLogMaxCompressionBuffersInPool()} segments get a buffer.
+     */
+    public static long getCommitLogBufferSpace()
+    {
+        return conf.commitlog_buffer_space.toBytesInLong();
+    }
+
+    @VisibleForTesting
+    public static void setCommitLogBufferSpace(int sizeMebibytes)
+    {
+        conf.commitlog_buffer_space = new DataStorageSpec.IntMebibytesBound(sizeMebibytes);
     }
 
     public static int getMaxMutationSize()
@@ -3633,7 +3690,7 @@ public class DatabaseDescriptor
     {
         DurationSpec.IntMillisecondsBound blockMillis = conf.periodic_commitlog_sync_lag_block;
         return blockMillis == null
-               ? (long)(getCommitLogSyncPeriod() * 1.5)
+               ? (long) (getCommitLogSyncPeriod() * SYNC_LAG_FACTOR.getDouble())
                : blockMillis.toMilliseconds();
     }
 
@@ -4260,10 +4317,19 @@ public class DatabaseDescriptor
         return conf.stream_entire_sstables;
     }
 
-    @VisibleForTesting
     public static boolean setStreamEntireSSTables(boolean value)
     {
         return conf.stream_entire_sstables = value;
+    }
+
+    public static boolean getEntireSSTableStreamDigestValidationEnabled()
+    {
+        return conf.entire_sstable_stream_digest_validation_enabled;
+    }
+
+    public static void setEntireSSTableStreamDigestValidationEnabled(boolean value)
+    {
+        conf.entire_sstable_stream_digest_validation_enabled = value;
     }
 
     public static DurationSpec.LongMillisecondsBound getStreamTransferTaskTimeout()
@@ -4488,6 +4554,16 @@ public class DatabaseDescriptor
     public static void setMaterializedViewsEnabled(boolean enableMaterializedViews)
     {
         conf.materialized_views_enabled = enableMaterializedViews;
+    }
+
+    public static boolean isMaterializedViewsOnRepairEnabled()
+    {
+        return conf.materialized_views_on_repair_enabled;
+    }
+
+    public static void setMaterializedViewsOnRepairEnabled(boolean val)
+    {
+        conf.materialized_views_on_repair_enabled = val;
     }
 
     @Deprecated(since = "CC5") // SASI has been removed altogether, StartupChecks fail if this is true
@@ -5502,6 +5578,23 @@ public class DatabaseDescriptor
         return storageCompatibilityMode;
     }
 
+    /**
+     * @return the storage compatibility mode that decides the sstable versions written by default and their expiration
+     * limit. Clients run in {@link StorageCompatibilityMode#NONE}, as in Apache Cassandra, unless their configuration
+     * sets {@link StorageCompatibilityMode#HCD_1} or no mode, which a node runs in by default: then they write for
+     * HCD_1. A client whose configuration sets {@link StorageCompatibilityMode#CASSANDRA_5} writes for it.
+     */
+    public static StorageCompatibilityMode getStorageCompatibilityModeForWrites()
+    {
+        if (!isClientInitialized())
+            return storageCompatibilityMode;
+        if (configuredStorageCompatibilityMode == StorageCompatibilityMode.CASSANDRA_5)
+            return StorageCompatibilityMode.CASSANDRA_5;
+        return configuredStorageCompatibilityMode == null || configuredStorageCompatibilityMode == StorageCompatibilityMode.HCD_1
+               ? StorageCompatibilityMode.HCD_1
+               : StorageCompatibilityMode.NONE;
+    }
+
     @VisibleForTesting
     public static void setStorageCompatibilityMode(StorageCompatibilityMode mode)
     {
@@ -5523,6 +5616,16 @@ public class DatabaseDescriptor
         conf.sai_options.prioritize_over_legacy_index = value;
     }
 
+    public static boolean getSAINonStrictReplicaFilteringEnabled()
+    {
+        return conf.sai_options.non_strict_replica_filtering_enabled;
+    }
+
+    public static void setSAINonStrictReplicaFilteringEnabled(boolean value)
+    {
+        conf.sai_options.non_strict_replica_filtering_enabled = value;
+    }
+
     public static boolean getForceOptimizedIndexStatusFormat()
     {
         return conf.force_optimized_index_status_format;
@@ -5531,6 +5634,16 @@ public class DatabaseDescriptor
     public static void setForceOptimizedIndexStatusFormat(boolean value)
     {
         conf.force_optimized_index_status_format = value;
+    }
+
+    public static Config.NewFeaturePeerVersionCheck getNewFeaturePeerVersionCheck()
+    {
+        return conf.new_feature_peer_version_check;
+    }
+
+    public static void setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck value)
+    {
+        conf.new_feature_peer_version_check = Objects.requireNonNull(value);
     }
 
     public static RepairRetrySpec getRepairRetrySpec()
@@ -5643,5 +5756,24 @@ public class DatabaseDescriptor
         Preconditions.checkArgument(factor > 0.0, "ANN brute force expense factor must be greater than zero");
         Preconditions.checkArgument(factor <= StorageAttachedIndexOptions.MAXIMUM_ANN_BRUTE_FORCE_FACTOR, "ANN brute force expense factor must be at most " + StorageAttachedIndexOptions.MAXIMUM_ANN_BRUTE_FORCE_FACTOR);
         conf.sai_options.ann_brute_force_factor = factor;
+    }
+
+    public static AutoRepairConfig getAutoRepairConfig()
+    {
+        return conf.auto_repair;
+    }
+
+    public static double getRepairDiskHeadroomRejectRatio()
+    {
+        return conf.repair_disk_headroom_reject_ratio;
+    }
+
+    public static void setRepairDiskHeadroomRejectRatio(double value)
+    {
+        if (value < 0.0 || value > 1.0)
+        {
+            throw new IllegalArgumentException("Value must be >= 0 and <= 1 for repair_disk_headroom_reject_ratio");
+        }
+        conf.repair_disk_headroom_reject_ratio = value;
     }
 }

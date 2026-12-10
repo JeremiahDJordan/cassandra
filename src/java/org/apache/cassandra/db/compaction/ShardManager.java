@@ -35,7 +35,9 @@ import org.apache.cassandra.db.SortedLocalRanges;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
+import org.apache.cassandra.utils.EstimatedHistogram;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.SortingIterator;
 
@@ -110,6 +112,13 @@ public interface ShardManager
     /// If a list of the ranges for each shard is required instead, use [#getShardRanges].
     ShardTracker boundaries(int shardCount);
 
+    /// Construct a boundary/shard iterator with a single shard that covers all the local ranges, also when they are
+    /// split between several disks.
+    default ShardTracker singleShardBoundaries()
+    {
+        return boundaries(1);
+    }
+
     static Range<Token> coveringRange(CompactionSSTable sstable)
     {
         return coveringRange(sstable.getFirst(), sstable.getLast());
@@ -134,8 +143,24 @@ public interface ShardManager
         else
             span = rangeSpanned(rdr.getFirst(), rdr.getLast());
 
-        long partitionCount = rdr.estimatedKeys();
+        long partitionCount = partitionCount(rdr);
         return adjustSmallSpans(span, partitionCount);
+    }
+
+    /// The number of partitions in the given sstable. For an [SSTableReader] this is read from its stats metadata,
+    /// which stores the exact count for every sstable format (unlike `estimatedKeys()`, which for the BIG format is
+    /// an index-summary-based estimate that is far too high for sstables with very few partitions).
+    static long partitionCount(CompactionSSTable rdr)
+    {
+        if (rdr instanceof SSTableReader)
+        {
+            EstimatedHistogram partitionSizes = ((SSTableReader) rdr).getEstimatedPartitionSize();
+            if (partitionSizes != null && partitionSizes.count() > 0)
+                return partitionSizes.count();
+        }
+        // Fall back to estimatedKeys() if the histogram is absent or empty, clamped to 1 so rangeSpanned
+        // never computes a zero floor, which would give a zero span and an infinite density.
+        return Math.max(1, rdr.estimatedKeys());
     }
 
     private double adjustSmallSpans(double span, long partitionCount)
@@ -236,7 +261,8 @@ public interface ShardManager
     }
 
     /// Seggregate the given sstables into the shard ranges that intersect sstables from the collection, and call
-    /// the given function on the combination of each shard range and the intersecting sstable set.
+    /// the given function on the combination of each task range and the intersecting sstable set. The task ranges
+    /// are the shard ranges, except that the first one starts at the minimum token.
     default <T, R extends CompactionSSTable> List<T> splitSSTablesInShards(Collection<R> sstables,
                                                                            int numShardsForDensity,
                                                                            BiFunction<Collection<R>, Range<Token>, T> maker)
@@ -245,7 +271,9 @@ public interface ShardManager
     }
 
     /// Seggregate the given sstables into the shard ranges that intersect sstables from the collection, and call
-    /// the given function on the combination of each shard range and the intersecting sstable set.
+    /// the given function on the combination of each task range and the intersecting sstable set. The task ranges
+    /// are the shard ranges, the first one starting at the minimum token, each clipped to the operation range if
+    /// there is one.
     ///
     /// This version restricts the operation to the given token range, and assumes all sstables cover at least some
     /// portion of that range.
@@ -254,6 +282,17 @@ public interface ShardManager
                                                                            int numShardsForDensity,
                                                                            BiFunction<Collection<R>, Range<Token>, T> maker)
     {
+        return splitSSTablesInShardSpans(sstables,
+                                         operationRange,
+                                         numShardsForDensity,
+                                         withTaskRanges(operationRange, numShardsForDensity, maker));
+    }
+
+    private <T, R extends CompactionSSTable> List<T> splitSSTablesInShardSpans(Collection<R> sstables,
+                                                                               Range<Token> operationRange,
+                                                                               int numShardsForDensity,
+                                                                               BiFunction<Collection<R>, Range<Token>, T> maker)
+    {
         List<T> tasks = new ArrayList<>();
         assignSSTablesInShards(sstables, operationRange, numShardsForDensity, (rangeSSTables, boundaries) -> {
             final T result = maker.apply(rangeSSTables, boundaries.shardSpan());
@@ -261,6 +300,26 @@ public interface ShardManager
                 tasks.add(result);
         });
         return tasks;
+    }
+
+    /// The returned maker gives each task the range it reads. The sstables can start before the first shard, outside
+    /// the local ranges: the first shard's range starts at the minimum token, so that its task reads them too. With an
+    /// operation range, each range is clipped to it.
+    private <T, R extends CompactionSSTable> BiFunction<Collection<R>, Range<Token>, T> withTaskRanges(Range<Token> operationRange,
+                                                                                                       int numShardsForDensity,
+                                                                                                       BiFunction<Collection<R>, Range<Token>, T> maker)
+    {
+        Token firstShardStart = boundaries(numShardsForDensity).shardStart();
+        if (operationRange == null && firstShardStart.isMinimum())
+            return maker;
+        return (rangeSSTables, range) -> {
+            Range<Token> taskRange = range.left.equals(firstShardStart) ? new Range<>(firstShardStart.minValue(), range.right)
+                                                                        : range;
+            if (operationRange != null)
+                taskRange = taskRange.intersectionNonWrapping(operationRange);
+            assert taskRange != null : range + " is outside the operation range " + operationRange;
+            return maker.apply(rangeSSTables, taskRange);
+        };
     }
 
     /// Seggregate the given sstables into the shard ranges that intersect sstables from the collection, and call
@@ -278,12 +337,13 @@ public interface ShardManager
         if (coveredShards <= maxParallelism)
             return splitSSTablesInShards(sstables, operationRange, numShardsForDensity, maker);
 
-        var shards = splitSSTablesInShards(sstables,
-                                           operationRange,
-                                           numShardsForDensity,
-                                           (rangeSSTables, range) -> Pair.create(Set.copyOf(rangeSSTables), range));
+        // The shard spans, as their sizes balance the tasks; the task ranges are set afterwards.
+        var shards = splitSSTablesInShardSpans(sstables,
+                                               operationRange,
+                                               numShardsForDensity,
+                                               (rangeSSTables, range) -> Pair.create(Set.copyOf(rangeSSTables), range));
 
-        return applyMaxParallelism(maxParallelism, maker, shards);
+        return applyMaxParallelism(maxParallelism, withTaskRanges(operationRange, numShardsForDensity, maker), shards);
     }
 
     private static <T, R extends CompactionSSTable> List<T> applyMaxParallelism(int maxParallelism,

@@ -24,7 +24,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
 import java.util.concurrent.locks.Lock;
@@ -39,14 +38,21 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.compaction.AbstractCompactionTask;
 import org.apache.cassandra.db.compaction.AbstractTableOperation;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.CompactionRealm;
+import org.apache.cassandra.db.compaction.CompactionTask;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.TableOperation;
+import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
+import org.apache.cassandra.db.compaction.writers.DefaultCompactionWriter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.memtable.TrieDecodedForm;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.rows.AbstractCell;
@@ -64,16 +70,12 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.exceptions.ConfigurationException;
-import org.apache.cassandra.io.sstable.Component;
-import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.SSTableIdentityIterator;
-import org.apache.cassandra.io.sstable.SSTableRewriter;
-import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.RandomAccessReader;
-import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
@@ -81,6 +83,7 @@ import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.OutputHandler;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Refs;
 import org.apache.cassandra.utils.memory.HeapCloner;
@@ -103,6 +106,7 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
     protected final ReadWriteLock fileAccessLock = new ReentrantReadWriteLock();
     protected final RandomAccessReader dataFile;
     protected final ScrubInfo scrubInfo;
+    private final TrieDecodedForm trieDecodedForm;
 
     protected final NegativeLocalDeletionInfoMetrics negativeLocalDeletionInfoMetrics = new NegativeLocalDeletionInfoMetrics();
     protected final OverwrittenTTLInfoMetrics overwrittenTTLInfoMetrics = new OverwrittenTTLInfoMetrics();
@@ -114,6 +118,7 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
     protected int goodPartitions;
     protected int badPartitions;
     protected int emptyPartitions;
+    private DecoratedKey lastWrittenKey;
 
 
     protected SortedTableScrubber(CompactionRealm realm,
@@ -163,32 +168,26 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         // partition "ahead" of the data file.)
         boolean isOffline = options.overrideTxnIsOffline ? false : transaction.isOffline();
         this.dataFile = isOffline
-                        ? sstable.openDataReader(ReadPattern.SEQUENTIAL)
-                        : sstable.openDataReader(CompactionManager.instance.getRateLimiter(), ReadPattern.SEQUENTIAL);
+                        ? sstable.openDataReaderForScan()
+                        : sstable.openDataReaderForScan(CompactionManager.instance.getRateLimiter());
 
         this.scrubInfo = new ScrubInfo(dataFile, sstable, fileAccessLock.readLock());
+
+        // decoded with the header's types, which the scrubbed sstable keeps
+        this.trieDecodedForm = options.rewriteTrieForm
+                               ? TrieDecodedForm.of(realm.metadata().params.memtable.factory(),
+                                                    new ClusteringComparator(sstable.header.clusteringTypes()),
+                                                    sstable.header.columns())
+                               : null;
+        if (options.rewriteTrieForm)
+            outputHandler.output(trieDecodedForm != null
+                                 ? "Starting scrub that rewrites keys into the form of the table's trie memtable"
+                                 : "Not rewriting keys: the table doesn't use a trie memtable, or its keys decode to the same bytes");
 
         if (options.overwriteTTLMode == IScrubber.OverwriteTTLMode.REINSERT_OVERFLOWED_TTL)
             outputHandler.output("Starting scrub with reinsert overflowed TTL option");
         else if (options.overwriteTTLMode != IScrubber.OverwriteTTLMode.NONE)
             outputHandler.output("Starting scrub with option: " + options.overwriteTTLMode);
-    }
-
-    public static void deleteOrphanedComponents(Descriptor descriptor, Set<Component> components)
-    {
-        File dataFile = descriptor.fileFor(Components.DATA);
-        if (components.contains(Components.DATA) && dataFile.length() > 0)
-            // everything appears to be in order... moving on.
-            return;
-
-        // missing the DATA file! all components are orphaned
-        logger.warn("Removing orphans for {}: {}", descriptor, components);
-        for (Component component : components)
-        {
-            File file = descriptor.fileFor(component);
-            if (file.exists())
-                descriptor.fileFor(component).delete();
-        }
     }
 
     @Override
@@ -201,20 +200,19 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         // (writeOutOfOrderPartitions). Early opening moves the start of the source sstable (moveStarts) past the
         // last key K written so far; a partition with a key before K that goes to that separate sstable, whether or
         // not scrub has reached it yet, is then readable from neither until the operation completes.
-        try (SSTableRewriter writer = SSTableRewriter.constructWithoutEarlyOpening(transaction, false, sstable.maxDataAge);
+        try (CompactionAwareWriter writer = createWriter().forScrub(sstable.header);
              Refs<SSTableReader> refs = Refs.ref(Collections.singleton(sstable)))
         {
             StatsMetadata metadata = sstable.getSSTableMetadata();
-            writer.switchWriter(CompactionManager.createWriter(realm, destination, expectedBloomFilterSize, metadata.repairedAt, metadata.pendingRepair, metadata.isTransient, sstable, transaction));
-
             scrubInternal(writer);
+            scrubInfo.updatePositionToEnd();
 
             if (!outOfOrder.isEmpty())
                 finished.add(writeOutOfOrderPartitions(metadata));
 
             // finish obsoletes the old sstable
             transaction.obsoleteOriginals();
-            finished.addAll(writer.setRepairedAt(badPartitions > 0 ? ActiveRepairService.UNREPAIRED_SSTABLE : sstable.getSSTableMetadata().repairedAt).finish());
+            finished.addAll(writer.setRepairedAt(badPartitions > 0 || negativeLocalDeletionInfoMetrics.droppedRows > 0 ? ActiveRepairService.UNREPAIRED_SSTABLE : sstable.getSSTableMetadata().repairedAt).finish());
         }
         catch (IOException ex)
         {
@@ -232,13 +230,32 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         return finished; // already released
     }
 
-    protected abstract void scrubInternal(SSTableRewriter writer) throws IOException;
+    /**
+     * The writer of the strategy's task for the transaction, as upgradesstables uses, so that the output is placed and
+     * split as the strategy places and splits it. Offline, the output stays in the input's directory.
+     */
+    private CompactionAwareWriter createWriter()
+    {
+        boolean isOffline = options.overrideTxnIsOffline ? false : transaction.isOffline();
+        if (!isOffline && realm instanceof ColumnFamilyStore)
+        {
+            AbstractCompactionTask task = ((ColumnFamilyStore) realm).getCompactionStrategy().createCompactionTask(transaction, CompactionManager.NO_GC, Long.MAX_VALUE);
+            // the task doesn't run
+            CompactionManager.instance.active.removeTaskFromScheduled(task);
+            if (task instanceof CompactionTask)
+                return ((CompactionTask) task).getCompactionAwareWriter(realm, realm.getDirectories(), transaction.originals());
+        }
+        return new DefaultCompactionWriter(realm, realm.getDirectories(), transaction, transaction.originals(), false, sstable.getSSTableLevel());
+    }
+
+    protected abstract void scrubInternal(CompactionAwareWriter writer) throws IOException;
 
     private void outputSummary(List<SSTableReader> finished)
     {
         if (!finished.isEmpty())
         {
-            outputHandler.output("Scrub of %s complete: %d partitions in new sstable and %d empty (tombstoned) partitions dropped", sstable, goodPartitions, emptyPartitions);
+            outputHandler.output("Scrub of %s complete: %d partitions in new sstable and %d empty (%s) partitions dropped", sstable, goodPartitions, emptyPartitions,
+                                 negativeLocalDeletionInfoMetrics.droppedRows > 0 ? "tombstoned, or only holding rows with overflowed local expiration time" : "tombstoned");
             if (negativeLocalDeletionInfoMetrics.fixedRows > 0)
                 outputHandler.output("Fixed %d rows with overflowed local deletion time.", negativeLocalDeletionInfoMetrics.fixedRows);
             if (overwrittenTTLInfoMetrics.getNoTTLOverwrittenRows() > 0)
@@ -262,13 +279,13 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
 
     private SSTableReader writeOutOfOrderPartitions(StatsMetadata metadata)
     {
-        // out of order partitions/rows, but no bad partition found - we can keep our repairedAt time
-        long repairedAt = badPartitions > 0 ? ActiveRepairService.UNREPAIRED_SSTABLE : sstable.getSSTableMetadata().repairedAt;
+        // out of order partitions/rows, but no bad partition nor dropped row found - we can keep our repairedAt time
+        long repairedAt = badPartitions > 0 || negativeLocalDeletionInfoMetrics.droppedRows > 0 ? ActiveRepairService.UNREPAIRED_SSTABLE : sstable.getSSTableMetadata().repairedAt;
         SSTableReader newInOrderSstable;
         try (SSTableWriter inOrderWriter = CompactionManager.createWriter(realm, destination, expectedBloomFilterSize, repairedAt, metadata.pendingRepair, metadata.isTransient, sstable, transaction))
         {
             for (Partition partition : outOfOrder)
-                inOrderWriter.append(partition.unfilteredIterator());
+                inOrderWriter.append(withTrieDecodedForm(partition.unfilteredIterator()));
             inOrderWriter.setRepairedAt(-1);
             inOrderWriter.setMaxDataAge(sstable.maxDataAge);
             newInOrderSstable = inOrderWriter.finish(true, null);
@@ -315,14 +332,14 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         }
     }
 
-    protected boolean tryAppend(DecoratedKey prevKey, DecoratedKey key, SSTableRewriter writer)
+    protected boolean tryAppend(DecoratedKey prevKey, DecoratedKey key, CompactionAwareWriter writer)
     {
         // OrderCheckerIterator will check, at iteration time, that the rows are in the proper order. If it detects
         // that one row is out of order, it will stop returning them. The remaining rows will be sorted and added
         // to the outOfOrder set that will be later written to a new SSTable.
         RowMergingSSTableIterator rowMergingIterator = getRowMergingIterator(key);
         try (OrderCheckerIterator sstableIterator = new OrderCheckerIterator(getIterator(rowMergingIterator), realm.metadata().comparator);
-             UnfilteredRowIterator iterator = withValidation(sstableIterator, dataFile.getFile()))
+             UnfilteredRowIterator iterator = withValidation(withTrieDecodedForm(sstableIterator), dataFile.getFile()))
         {
             if (prevKey != null && prevKey.compareTo(key) > 0)
             {
@@ -331,10 +348,19 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
                 return false;
             }
 
-            if (writer.tryAppend(iterator) == null)
+            // the writer takes an empty partition but refuses the key it has just written: skip it as corrupt input
+            if (key.equals(lastWrittenKey) && !iterator.isEmpty())
+                throw new IOError(new IOException("Duplicate partition " + keyString(key)));
+
+            if (append(writer, key, iterator) == null)
+            {
                 emptyPartitions++;
+            }
             else
+            {
                 goodPartitions++;
+                lastWrittenKey = key;
+            }
             // only count the rows of the partitions that were written, as a partition can fail and be retried
             negativeLocalDeletionInfoMetrics.droppedRows += rowMergingIterator.droppedRows();
 
@@ -346,6 +372,11 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         }
 
         return true;
+    }
+
+    private UnfilteredRowIterator withTrieDecodedForm(UnfilteredRowIterator partition)
+    {
+        return trieDecodedForm != null ? trieDecodedForm.apply(partition, sstable) : partition;
     }
 
     private RowMergingSSTableIterator getRowMergingIterator(DecoratedKey key)
@@ -380,13 +411,136 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
     {
         // TODO bitch if the row is too large?  if it is there's not much we can do ...
         outputHandler.warn("Out of order partition detected (%s found after %s)", keyString(key), keyString(prevKey));
-        outOfOrder.add(ImmutableBTreePartition.create(iterator));
+        Partition partition = ImmutableBTreePartition.create(iterator);
+        // a partition whose rows were all dropped
+        if (partition.isEmpty())
+            emptyPartitions++;
+        else
+            outOfOrder.add(partition);
     }
 
     protected static void throwIfFatal(Throwable th)
     {
         if (th instanceof Error && !(th instanceof AssertionError || th instanceof IOError))
             throw (Error) th;
+        // fails the scrub rather than skipping a partition that isn't corrupt
+        if (th instanceof TrieDecodedForm.RefusedException)
+            throw (TrieDecodedForm.RefusedException) th;
+        if (th instanceof OutputException)
+            throw (OutputException) th;
+    }
+
+    /**
+     * Appends the partition to the output. A failure to read the partition is thrown as it is, for the caller to skip
+     * the partition; any other failure is the output's, and fails the scrub.
+     */
+    private static AbstractRowIndexEntry append(CompactionAwareWriter writer, DecoratedKey key, UnfilteredRowIterator partition)
+    {
+        try
+        {
+            writer.maybeSwitchWriter(key);
+            return writer.tryAppend(new InputReader(partition));
+        }
+        catch (Throwable t)
+        {
+            for (Throwable cause = t; cause != null; cause = cause.getCause())
+            {
+                if (cause instanceof InputFailure)
+                    throw Throwables.throwAsUncheckedException(cause.getCause());
+            }
+            throwIfFatal(t);
+            throw new OutputException(t);
+        }
+    }
+
+    /**
+     * Reads the partition for the output writer, wrapping what reading it throws in an {@link InputFailure}.
+     */
+    private static class InputReader implements WrappingUnfilteredRowIterator
+    {
+        private final UnfilteredRowIterator wrapped;
+
+        InputReader(UnfilteredRowIterator wrapped)
+        {
+            this.wrapped = wrapped;
+        }
+
+        @Override
+        public UnfilteredRowIterator wrapped()
+        {
+            return wrapped;
+        }
+
+        @Override
+        public DeletionTime partitionLevelDeletion()
+        {
+            try
+            {
+                return wrapped.partitionLevelDeletion();
+            }
+            catch (Throwable t)
+            {
+                throw new InputFailure(t);
+            }
+        }
+
+        @Override
+        public Row staticRow()
+        {
+            try
+            {
+                return wrapped.staticRow();
+            }
+            catch (Throwable t)
+            {
+                throw new InputFailure(t);
+            }
+        }
+
+        @Override
+        public boolean hasNext()
+        {
+            try
+            {
+                return wrapped.hasNext();
+            }
+            catch (Throwable t)
+            {
+                throw new InputFailure(t);
+            }
+        }
+
+        @Override
+        public Unfiltered next()
+        {
+            try
+            {
+                return wrapped.next();
+            }
+            catch (Throwable t)
+            {
+                throw new InputFailure(t);
+            }
+        }
+    }
+
+    private static class InputFailure extends RuntimeException
+    {
+        InputFailure(Throwable cause)
+        {
+            super(cause);
+        }
+    }
+
+    /**
+     * A failure to write the output, which fails the scrub.
+     */
+    private static class OutputException extends RuntimeException
+    {
+        OutputException(Throwable cause)
+        {
+            super(cause);
+        }
     }
 
     protected void throwIfCannotContinue(DecoratedKey key, Throwable th)
@@ -410,13 +564,32 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         private final SSTableReader sstable;
         private final TimeUUID scrubCompactionId;
         private final Lock fileReadLock;
+        private volatile long position;
 
         public ScrubInfo(RandomAccessReader dataFile, SSTableReader sstable, Lock fileReadLock)
         {
             this.dataFile = dataFile;
             this.sstable = sstable;
             this.fileReadLock = fileReadLock;
+            this.position = dataFile.getFilePointer();
             scrubCompactionId = nextTimeUUID();
+        }
+
+        /**
+         * Publishes the position of the data file for {@link #getProgress()}. Call only from the scrubbing thread, as
+         * the reader isn't thread-safe.
+         */
+        public void updatePosition()
+        {
+            position = dataFile.getFilePointer();
+        }
+
+        /**
+         * Publishes the end of the data file for {@link #getProgress()}, once the scrub has stopped reading it.
+         */
+        public void updatePositionToEnd()
+        {
+            position = dataFile.length();
         }
 
         public OperationProgress getProgress()
@@ -426,11 +599,11 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
             {
                 return new OperationProgress(sstable.metadata(), 
                                              OperationType.SCRUB,
-                                             dataFile.getFilePointer(),
+                                             position,
                                              dataFile.length(),
                                              scrubCompactionId,
                                              ImmutableSet.of(sstable),
-                                             File.getPath(sstable.getFilename()).getParent().toString());
+                                             File.getPath(sstable.getFilename()).getParent().toString()).withTotalCompressed(sstable.onDiskLength());
             }
             catch (Exception e)
             {
@@ -526,6 +699,7 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         private final boolean reinsertOverflowedTTLRows;
         private final boolean sstableSupportsExtendedDeletionTime;
         private int droppedRows = 0;
+        private Row staticRow;
 
         RowMergingSSTableIterator(UnfilteredRowIterator source, OutputHandler output, Version sstableVersion, boolean reinsertOverflowedTTLRows)
         {
@@ -546,6 +720,18 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         public void close()
         {
             wrapped.close();
+        }
+
+        @Override
+        public Row staticRow()
+        {
+            if (staticRow == null)
+            {
+                Row row = wrapped.staticRow();
+                Row finalRow = row.isEmpty() ? row : computeFinalRow(row);
+                staticRow = finalRow == null ? Rows.EMPTY_STATIC_ROW : finalRow;
+            }
+            return staticRow;
         }
 
         @Override
@@ -703,7 +889,8 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
      * <p>
      * This is to recover entries with overflowed localExpirationTime due to CASSANDRA-14092
      */
-    private static final class FixNegativeLocalDeletionTimeIterator extends AbstractIterator<Unfiltered> implements WrappingUnfilteredRowIterator
+    @VisibleForTesting
+    static final class FixNegativeLocalDeletionTimeIterator extends AbstractIterator<Unfiltered> implements WrappingUnfilteredRowIterator
     {
         /**
          * The decorated iterator.
@@ -712,6 +899,7 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
 
         private final OutputHandler outputHandler;
         private final NegativeLocalDeletionInfoMetrics negativeLocalExpirationTimeMetrics;
+        private Row staticRow;
 
         public FixNegativeLocalDeletionTimeIterator(UnfilteredRowIterator iterator, OutputHandler outputHandler,
                                                     NegativeLocalDeletionInfoMetrics negativeLocalDeletionInfoMetrics)
@@ -731,7 +919,7 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         private static LivenessInfo fixLivenessInfoExpirationTime(LivenessInfo livenessInfo)
         {
             return (livenessInfo.isExpiring() && livenessInfo.localExpirationTime() == CellData.INVALID_DELETION_TIME)
-                   ? livenessInfo.withUpdatedTimestampAndLocalDeletionTime(livenessInfo.timestamp() + 1, CellData.MAX_DELETION_TIME_2038_LEGACY_CAP)
+                   ? LivenessInfo.withExpirationTime(livenessInfo.timestamp() + 1, livenessInfo.ttl(), CellData.MAX_DELETION_TIME_2038_LEGACY_CAP)
                    : livenessInfo;
         }
 
@@ -739,6 +927,23 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         public UnfilteredRowIterator wrapped()
         {
             return iterator;
+        }
+
+        @Override
+        public Row staticRow()
+        {
+            if (staticRow == null)
+            {
+                Row row = iterator.staticRow();
+                if (hasNegativeLocalExpirationTime(row))
+                {
+                    outputHandler.debug("Found static row with negative local expiration time: %s", row.toString(metadata(), false));
+                    negativeLocalExpirationTimeMetrics.fixedRows++;
+                    row = (Row) fixNegativeLocalExpirationTime(row);
+                }
+                staticRow = row;
+            }
+            return staticRow;
         }
 
         @Override

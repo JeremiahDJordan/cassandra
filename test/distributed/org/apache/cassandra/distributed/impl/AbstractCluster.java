@@ -646,7 +646,12 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
 
     public I bootstrap(IInstanceConfig config)
     {
-        I instance = newInstanceWrapperInternal(initialVersion, config);
+        return bootstrap(config, initialVersion);
+    }
+
+    public I bootstrap(IInstanceConfig config, Versions.Version version)
+    {
+        I instance = newInstanceWrapperInternal(version, config);
         instances.add(instance);
         I prev = instanceMap.put(config.broadcastAddress(), instance);
 
@@ -1198,9 +1203,12 @@ public abstract class AbstractCluster<I extends IInstance> implements ICluster<I
             if (isolated.contains(s))
                 return false;
 
+            // The AWS CRT, which ChecksumType initializes, registers a JVM shutdown hook that would keep an instance
+            // class loader reachable until the JVM exits; shared, it is loaded once, as in a node.
             return shared.contains(s) ||
                    InstanceClassLoader.getDefaultLoadSharedFilter().test(s) ||
-                   s.startsWith("org.jboss.byteman");
+                   s.startsWith("org.jboss.byteman") ||
+                   s.startsWith("software.amazon.awssdk.crt.");
         };
     }
 

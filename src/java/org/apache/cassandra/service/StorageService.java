@@ -86,6 +86,10 @@ import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.RateLimiter;
 import com.google.common.util.concurrent.Uninterruptibles;
+
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
+import org.apache.cassandra.repair.autorepair.AutoRepair;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -120,6 +124,7 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.guardrails.GuardrailsConfig;
 import org.apache.cassandra.db.guardrails.GuardrailsConfigProvider;
@@ -183,6 +188,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.repair.RepairCoordinator;
 import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.nodes.Nodes;
+import org.apache.cassandra.repair.autorepair.AutoRepairUtils;
 import org.apache.cassandra.repair.messages.RepairOption;
 import org.apache.cassandra.schema.CompactionParams.TombstoneOption;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -253,6 +259,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.BOOTSTRAP_
 import static org.apache.cassandra.config.CassandraRelevantProperties.CONSISTENT_RANGE_MOVEMENT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CONSISTENT_SIMULTANEOUS_MOVES_ALLOW;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DRAIN_EXECUTOR_TIMEOUT_MS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_IS_IN_JVM_DTEST;
 import static org.apache.cassandra.config.CassandraRelevantProperties.JOIN_RING;
 import static org.apache.cassandra.config.CassandraRelevantProperties.LOAD_RING_STATE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.OVERRIDE_DECOMMISSION;
@@ -269,11 +276,13 @@ import static org.apache.cassandra.index.SecondaryIndexManager.isIndexColumnFami
 import static org.apache.cassandra.io.util.FileUtils.ONE_MIB;
 import static org.apache.cassandra.net.NoPayload.noPayload;
 import static org.apache.cassandra.net.Verb.REPLICATION_DONE_REQ;
+import static org.apache.cassandra.locator.InetAddressAndPort.stringify;
 import static org.apache.cassandra.service.ActiveRepairService.ParentRepairStatus;
 import static org.apache.cassandra.service.ActiveRepairService.repairCommandExecutor;
 import static org.apache.cassandra.service.StorageService.Mode.DECOMMISSIONED;
 import static org.apache.cassandra.service.StorageService.Mode.DECOMMISSION_FAILED;
 import static org.apache.cassandra.service.StorageService.Mode.JOINING_FAILED;
+import static org.apache.cassandra.service.StorageService.Mode.NORMAL;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
@@ -404,7 +413,12 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public RangesAtEndpoint getReplicas(String keyspaceName, InetAddressAndPort endpoint)
     {
-        return Keyspace.open(keyspaceName).getReplicationStrategy().getAddressReplicas(endpoint);
+        return getReplicas(Keyspace.open(keyspaceName).getReplicationStrategy(), endpoint);
+    }
+
+    public RangesAtEndpoint getReplicas(AbstractReplicationStrategy replicationStrategy, InetAddressAndPort endpoint)
+    {
+        return replicationStrategy.getAddressReplicas(endpoint);
     }
 
     public List<Range<Token>> getLocalRanges(String ks)
@@ -478,7 +492,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     /* Used for tracking drain progress */
     private volatile int totalCFs, remainingCFs;
 
-    private static final AtomicInteger nextRepairCommand = new AtomicInteger();
+    public static final AtomicInteger nextRepairCommand = new AtomicInteger();
 
     private final List<IEndpointLifecycleSubscriber> lifecycleSubscribers = new CopyOnWriteArrayList<>();
 
@@ -762,6 +776,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         InetAddressAndPort replaceAddress = DatabaseDescriptor.getReplaceAddress();
         logger.info("Gathering node replacement information for {}", replaceAddress);
         Map<InetAddressAndPort, EndpointState> epStates = Gossiper.instance.doShadowRound();
+        ApacheUpgradePath.instance.onShadowRound(epStates);
         // as we've completed the shadow round of gossip, we should be able to find the node we're replacing
         EndpointState state = epStates.get(replaceAddress);
         if (state == null)
@@ -878,6 +893,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
         logger.debug("Starting shadow gossip round to check for endpoint collision");
         Map<InetAddressAndPort, EndpointState> epStates = Gossiper.instance.doShadowRound(peers);
+        ApacheUpgradePath.instance.onShadowRound(epStates);
 
         if (epStates.isEmpty() && DatabaseDescriptor.getSeeds().contains(FBUtilities.getBroadcastAddressAndPort()))
             logger.info("Unable to gossip with any peers but continuing anyway since node is in its own seed list. Broadcast address: {}, seeds: {}", FBUtilities.getBroadcastAddressAndPort(), DatabaseDescriptor.getSeeds());
@@ -1139,6 +1155,10 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     private void registerSignalHandlers()
     {
+        // The handlers are JVM-wide and chain to the previous one, so in-JVM dtests would keep every instance reachable
+        if (DTEST_IS_IN_JVM_DTEST.getBoolean())
+            return;
+
         registerSignalHandlersInternal(new String[]{"TERM", "INT", "HUP"});
     }
 
@@ -1263,9 +1283,11 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             appStates.put(ApplicationState.RPC_ADDRESS, valueFactory.rpcaddress(FBUtilities.getJustBroadcastNativeAddress()));
             appStates.put(ApplicationState.RELEASE_VERSION, valueFactory.releaseVersion());
             appStates.put(ApplicationState.SSTABLE_VERSIONS, valueFactory.sstableVersions(sstablesTracker.versionsInUse()));
+            ApacheUpgradePath.instance.beforeGossipStart(appStates);
 
             logger.debug("Starting up server gossip");
             Gossiper.instance.register(this);
+            Gossiper.instance.register(ApacheUpgradePath.instance);
             Gossiper.instance.start(SystemKeyspace.incrementAndGetGeneration(), appStates); // needed for node-ring gathering.
             gossipActive = true;
 
@@ -1375,6 +1397,14 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             if (dataAvailable)
             {
                 finishJoiningRing(shouldBootstrap, bootstrapTokens);
+                AutoRepairConfig repairConfig = DatabaseDescriptor.getAutoRepairConfig();
+                // this node might have just bootstrapped; check if we should run repair immediately
+                if (shouldBootstrap && repairConfig.isAutoRepairSchedulingEnabled())
+                {
+                    for (AutoRepairConfig.RepairType rType : AutoRepairConfig.RepairType.values())
+                        if (repairConfig.isAutoRepairEnabled(rType) && repairConfig.getForceRepairNewNode(rType))
+                            AutoRepairUtils.setForceRepairNewNode(rType);
+                }
                 // remove the existing info about the replaced node.
                 if (!current.isEmpty())
                 {
@@ -1477,6 +1507,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         setTokens(tokens);
 
         assert getTokenMetadata().sortedTokens().size() > 0;
+
+        doAutoRepairSetup();
     }
 
     @VisibleForTesting
@@ -1500,6 +1532,24 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             authSetupComplete = true;
         }
     }
+
+    public void doAutoRepairSetup()
+    {
+        if (!CassandraRelevantProperties.AUTOREPAIR_ENABLE.getBoolean())
+        {
+            logger.info("Auto-repair service is disabled via JVM property, skipping setup");
+            return;
+        }
+
+        AutoRepairService.setup();
+        if (DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
+        {
+            logger.info("Enabling auto-repair scheduling");
+            AutoRepair.instance.setup();
+            logger.info("AutoRepair setup complete!");
+        }
+    }
+
 
     public boolean isAuthSetupComplete()
     {
@@ -2006,6 +2056,18 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             throw new IllegalArgumentException("Number of concurrent compactors should be greater than 0.");
         DatabaseDescriptor.setConcurrentCompactors(value);
         CompactionManager.instance.setConcurrentCompactors(value);
+    }
+
+    public String getCompactionThreadPriority()
+    {
+        return CompactionManager.instance.getCompactionThreadPriority();
+    }
+
+    public String setCompactionThreadPriority(String priority)
+    {
+        String result = CompactionManager.instance.setCompactionThreadPriority(priority);
+        logger.info("compaction thread priority set to {}", result);
+        return result;
     }
 
     public void bypassConcurrentValidatorsLimit()
@@ -2592,7 +2654,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             keyspace = Schema.instance.distributedKeyspaces().iterator().next().name;
 
         Map<List<String>, List<String>> map = new HashMap<>();
-        for (Map.Entry<Range<Token>, EndpointsForRange> entry : getTokenMetadata().getPendingRangesMM(keyspace).asMap().entrySet())
+        for (Map.Entry<Range<Token>, EndpointsForRange> entry : getTokenMetadataForKeyspace(keyspace).getPendingRangesMM(keyspace).asMap().entrySet())
         {
             map.put(entry.getKey().asList(), Replicas.stringify(entry.getValue(), withPort));
         }
@@ -3809,9 +3871,16 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (statusValue != null)
             Gossiper.instance.doOnChangeNotifications(endpoint, statusState, statusValue);
 
+        // NET_VERSION next, so the endpoint's messaging version is known when its SCHEMA is handled and the schema
+        // can be pulled from it
+        VersionedValue netVersion = epState.getApplicationState(ApplicationState.NET_VERSION);
+        if (netVersion != null)
+            Gossiper.instance.doOnChangeNotifications(endpoint, ApplicationState.NET_VERSION, netVersion);
+
         for (Map.Entry<ApplicationState, VersionedValue> entry : epState.states())
         {
-            if (entry.getKey() == ApplicationState.STATUS_WITH_PORT || entry.getKey() == ApplicationState.STATUS)
+            if (entry.getKey() == ApplicationState.STATUS_WITH_PORT || entry.getKey() == ApplicationState.STATUS
+                || entry.getKey() == ApplicationState.NET_VERSION)
                 continue;
             Gossiper.instance.doOnChangeNotifications(endpoint, entry.getKey(), entry.getValue());
         }
@@ -4095,16 +4164,6 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         return FileUtils.getCanonicalPath(DatabaseDescriptor.getSavedCachesLocation());
     }
 
-    private List<String> stringify(Iterable<InetAddressAndPort> endpoints, boolean withPort)
-    {
-        List<String> stringEndpoints = new ArrayList<>();
-        for (InetAddressAndPort ep : endpoints)
-        {
-            stringEndpoints.add(ep.getHostAddress(withPort));
-        }
-        return stringEndpoints;
-    }
-
     public int getCurrentGenerationNumber()
     {
         return Gossiper.instance.getCurrentGenerationNumber(FBUtilities.getBroadcastAddressAndPort());
@@ -4120,7 +4179,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (SchemaConstants.isLocalSystemKeyspace(keyspaceName))
             throw new RuntimeException("Cleanup of the system keyspace is neither necessary nor wise");
 
-        if (getTokenMetadata().getPendingRanges(keyspaceName, getBroadcastAddressAndPort()).size() > 0)
+        if (getTokenMetadataForKeyspace(keyspaceName).getPendingRanges(keyspaceName, getBroadcastAddressAndPort()).size() > 0)
             throw new RuntimeException("Node is involved in cluster membership changes. Not safe to run cleanup.");
 
         CompactionManager.AllSSTableOpStatus status = CompactionManager.AllSSTableOpStatus.SUCCESSFUL;
@@ -4147,10 +4206,22 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public int scrub(boolean disableSnapshot, boolean skipCorrupted, boolean checkData, String overwriteTTLMode, boolean bumpTTLTimestamp, int jobs, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
     {
+        return scrub(disableSnapshot, skipCorrupted, checkData, overwriteTTLMode, bumpTTLTimestamp, false, jobs, keyspaceName, tableNames);
+    }
+
+    public int scrub(boolean disableSnapshot, boolean skipCorrupted, boolean checkData, String overwriteTTLMode, boolean bumpTTLTimestamp, boolean rewriteTrieForm, int jobs, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
+    {
         IScrubber.OverwriteTTLMode mode = overwriteTTLMode == null || overwriteTTLMode.isEmpty()
                                           ? IScrubber.OverwriteTTLMode.NONE
                                           : IScrubber.OverwriteTTLMode.valueOf(overwriteTTLMode);
-        return scrub(disableSnapshot, skipCorrupted, checkData, mode, bumpTTLTimestamp, jobs, keyspaceName, tableNames);
+        IScrubber.Options options = IScrubber.options()
+                                             .skipCorrupted(skipCorrupted)
+                                             .checkData(checkData)
+                                             .overwriteTTLMode(mode)
+                                             .bumpTTLTimestamp(bumpTTLTimestamp)
+                                             .rewriteTrieForm(rewriteTrieForm)
+                                             .build();
+        return scrub(disableSnapshot, options, jobs, keyspaceName, tableNames);
     }
 
     public int scrub(boolean disableSnapshot, boolean skipCorrupted, boolean checkData, IScrubber.OverwriteTTLMode overwriteTTLMode, int jobs, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
@@ -5354,7 +5425,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             // So checking tokenMetadata.isLeaving in addition means that on step 5 we now fail the isLeaving check
             // (cleared by the restart in step 2, and step 4 never reached startLeaving) and truncate transferred ranges
             boolean resumingInFlightDecommission = getTokenMetadata().isLeaving(FBUtilities.getBroadcastAddressAndPort())
-                                                   && operationMode != Mode.NORMAL;
+                                                   && operationMode != NORMAL;
 
             // We reset transferred ranges upon starting a new decommission so that we fully stream
             // anything written since a previous attempt, which may not have been persisted to a pending endpoint.
@@ -5401,7 +5472,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                                                                     + " Perform a forceful decommission to ignore.");
                     }
                     // TODO: do we care about fixing transient/full self-movements here? probably
-                    if (getTokenMetadata().getPendingRanges(keyspaceName, FBUtilities.getBroadcastAddressAndPort()).size() > 0)
+                    if (getTokenMetadataForKeyspace(keyspaceName).getPendingRanges(keyspaceName, FBUtilities.getBroadcastAddressAndPort()).size() > 0)
                         throw new UnsupportedOperationException("data is currently moving to this node; unable to leave the ring");
                 }
             }
@@ -5789,7 +5860,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         for (String keyspaceName : keyspacesToProcess)
         {
             // TODO: do we care about fixing transient/full self-movements here?
-            if (getTokenMetadata().getPendingRanges(keyspaceName, localAddress).size() > 0)
+            if (getTokenMetadataForKeyspace(keyspaceName).getPendingRanges(keyspaceName, localAddress).size() > 0)
                 throw new UnsupportedOperationException("data is currently moving to this node; unable to leave the ring");
         }
 
@@ -6204,6 +6275,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             CommitLog.instance.forceRecycleAllSegments();
 
             CommitLog.instance.shutdownBlocking();
+
+            AutoRepair.instance.shutdownBlocking();
 
             // wait for miscellaneous tasks like sstable and commitlog segment deletion
             ColumnFamilyStore.shutdownPostFlushExecutor();
@@ -7908,6 +7981,19 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     }
 
     @Override
+    public boolean getSAINonStrictReplicaFilteringEnabled()
+    {
+        return DatabaseDescriptor.getSAINonStrictReplicaFilteringEnabled();
+    }
+
+    @Override
+    public void setSAINonStrictReplicaFilteringEnabled(boolean value)
+    {
+        DatabaseDescriptor.setSAINonStrictReplicaFilteringEnabled(value);
+        logger.info("SAI non-strict replica filtering is now {}", value ? "enabled" : "disabled");
+    }
+
+    @Override
     public boolean getForceOptimizedIndexStatusFormat()
     {
         return DatabaseDescriptor.getForceOptimizedIndexStatusFormat();
@@ -7920,6 +8006,29 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     }
 
     @Override
+    public String getNewFeaturePeerVersionCheck()
+    {
+        return DatabaseDescriptor.getNewFeaturePeerVersionCheck().name();
+    }
+
+    @Override
+    public void setNewFeaturePeerVersionCheck(String value)
+    {
+        Config.NewFeaturePeerVersionCheck check;
+        try
+        {
+            check = Config.NewFeaturePeerVersionCheck.valueOf(value);
+        }
+        catch (IllegalArgumentException | NullPointerException e)
+        {
+            throw new IllegalArgumentException("Invalid new_feature_peer_version_check " + value + ", expected one of " +
+                                               Arrays.toString(Config.NewFeaturePeerVersionCheck.values()));
+        }
+        DatabaseDescriptor.setNewFeaturePeerVersionCheck(check);
+        logger.info("new_feature_peer_version_check set to {}", check);
+    }
+
+    @Override
     public void setPaxosRepairRaceWait(boolean paxosRepairRaceWait)
     {
         DatabaseDescriptor.setPaxosRepairRaceWait(paxosRepairRaceWait);
@@ -7929,5 +8038,44 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     public boolean getPaxosRepairRaceWait()
     {
         return DatabaseDescriptor.getPaxosRepairRaceWait();
+    }
+
+    @Override
+    public List<String> getTablesForKeyspace(String keyspace)
+    {
+        return Keyspace.open(keyspace).getColumnFamilyStores().stream().map(cfs -> cfs.name).collect(Collectors.toList());
+    }
+
+    @Override
+    public List<String> mutateSSTableRepairedState(boolean repaired, boolean preview, String keyspace, List<String> tableNames)
+    {
+        Map<String, ColumnFamilyStore> tables =  Keyspace.open(keyspace).getColumnFamilyStores()
+                                                         .stream().collect(Collectors.toMap(c -> c.name, c -> c));
+        for (String tableName : tableNames)
+        {
+            if (!tables.containsKey(tableName))
+                throw new RuntimeException("Table " + tableName + " does not exist in keyspace " + keyspace);
+        }
+
+        // only select SSTables that are unrepaired when repaired is true and vice versa
+        Predicate<SSTableReader> predicate = sst -> repaired != sst.isRepaired();
+
+        // mutate SSTables
+        long repairedAt = !repaired ? 0 : currentTimeMillis();
+        List<String> sstablesTouched = new ArrayList<>();
+        for (String tableName : tableNames)
+        {
+            ColumnFamilyStore table = tables.get(tableName);
+            Set<SSTableReader> result = table.runWithCompactionsDisabled(() -> {
+                Set<SSTableReader> sstables = table.getLiveSSTables().stream().filter(predicate).collect(Collectors.toSet());
+                if (!preview)
+                    table.mutateRepairedWithLock(sstables, repairedAt, null, false);
+                return sstables;
+            }, predicate, OperationType.ANTICOMPACTION, true, false, true, TableOperation.StopTrigger.ANTICOMPACTION);
+            if (result == null)
+                throw new RuntimeException("Unable to cancel in-progress compactions for " + keyspace + '.' + tableName + ". Usually retrying will work.");
+            sstablesTouched.addAll(result.stream().map(sst -> sst.descriptor.baseFile().name()).collect(Collectors.toList()));
+        }
+        return sstablesTouched;
     }
 }

@@ -76,23 +76,24 @@ public class BtiTableReaderLoadingBuilder extends SortedTableReaderLoadingBuilde
         return createKeyReader(statsComponent.statsMetadata());
     }
 
-    private KeyReader createKeyReader(StatsMetadata statsMetadata) throws IOException
+    private PartitionIterator createKeyReader(StatsMetadata statsMetadata) throws IOException
     {
         checkNotNull(statsMetadata);
 
         try (CompressionMetadata compressionMetadata = CompressionInfoComponent.maybeLoad(descriptor, components, statsMetadata.zeroCopyMetadata);
              CompressionMetadata indexEncryptionMetadata = indexEncryptionMetadata(compressionMetadata);
-             PartitionIndex index = PartitionIndex.load(partitionIndexFileBuilder(indexEncryptionMetadata), tableMetadataRef.getLocal().partitioner, false, descriptor.version.getByteComparableVersion());
+             PartitionIndex index = PartitionIndex.load(partitionIndexFileBuilder(indexEncryptionMetadata), tableMetadataRef.getLocal().partitioner, false,
+                                                        statsMetadata.zeroCopyMetadata, descriptor.version.getByteComparableVersion());
              FileHandle dFile = dataFileBuilder(statsMetadata).withCompressionMetadata(compressionMetadata)
                                                               .withCrcCheckChance(() -> tableMetadataRef.getLocal().params.crcCheckChance)
                                                               .complete();
              FileHandle riFile = rowIndexFileBuilder(indexEncryptionMetadata).complete())
         {
-            return PartitionIterator.create(index,
-                                            tableMetadataRef.getLocal().partitioner,
-                                            riFile,
-                                            dFile,
-                                            descriptor.version);
+            return PartitionIterator.createForScan(index,
+                                                   tableMetadataRef.getLocal().partitioner,
+                                                   riFile,
+                                                   dFile,
+                                                   descriptor.version);
         }
     }
 
@@ -175,9 +176,9 @@ public class BtiTableReaderLoadingBuilder extends SortedTableReaderLoadingBuilde
     {
         IFilter bf = null;
 
-        try (KeyReader keyReader = createKeyReader(statsMetadata))
+        try (PartitionIterator keyReader = createKeyReader(statsMetadata))
         {
-            bf = FilterFactory.getFilter(statsMetadata.totalRows, tableMetadataRef.getLocal().params.bloomFilterFpChance);
+            bf = FilterFactory.getFilter(keyReader.keyCount(), tableMetadataRef.getLocal().params.bloomFilterFpChance);
 
             while (!keyReader.isExhausted())
             {

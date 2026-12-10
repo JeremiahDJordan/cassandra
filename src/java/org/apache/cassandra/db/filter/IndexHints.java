@@ -40,11 +40,9 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static java.lang.String.format;
@@ -122,10 +120,22 @@ public class IndexHints
      */
     public final Set<IndexMetadata> excluded;
 
+    /**
+     * Whether the included indexes, as this node decoded them from a read message (also one it sent to itself), had an
+     * index that this node doesn't know or hasn't registered.
+     */
+    public final boolean includesUnknownIndex;
+
     private IndexHints(Set<IndexMetadata> included, Set<IndexMetadata> excluded)
+    {
+        this(included, excluded, false);
+    }
+
+    private IndexHints(Set<IndexMetadata> included, Set<IndexMetadata> excluded, boolean includesUnknownIndex)
     {
         this.included = included;
         this.excluded = excluded;
+        this.includesUnknownIndex = includesUnknownIndex;
     }
 
     /**
@@ -421,13 +431,6 @@ public class IndexHints
             throw new InvalidRequestException(CONFLICTING_INDEXES_ERROR + IndexMetadata.joinNames(conflictingIndexes));
         }
 
-        // Ensure that all nodes in the cluster are in a version that supports index hints, including this one
-        Set<InetAddressAndPort> badNodes = MessagingService.instance().endpointsWithConnectionsOnVersionBelow(table.keyspace, MessagingService.VERSION_DS_12);
-        if (MessagingService.current_version < MessagingService.VERSION_DS_12)
-            badNodes.add(FBUtilities.getBroadcastAddressAndPort());
-        if (!badNodes.isEmpty())
-            throw new InvalidRequestException("Index hints are not supported in clusters below DS 12.");
-
         return hints;
     }
 
@@ -576,11 +579,27 @@ public class IndexHints
                 throw new IOException("Found unsupported index hints, likely due to the index hints containing " +
                                       "new types of hint that are not supported by this node.");
 
-            // read included and excluded indexes
-            Set<IndexMetadata> included = hasIncluded(flags) ? indexSetSerializer.deserialize(in, version, table) : Collections.emptySet();
-            Set<IndexMetadata> excluded = hasExcluded(flags) ? indexSetSerializer.deserialize(in, version, table) : Collections.emptySet();
+            if (flags == 0)
+                return IndexHints.NONE;
 
-            return IndexHints.create(included, excluded);
+            // read included and excluded indexes
+            Set<IndexMetadata> included = hasIncluded(flags) ? new HashSet<>() : Collections.emptySet();
+            Set<IndexMetadata> excluded = hasExcluded(flags) ? new HashSet<>() : Collections.emptySet();
+            boolean knowsIncluded = !hasIncluded(flags) || indexSetSerializer.deserialize(in, version, table, included);
+            if (!included.isEmpty())
+            {
+                // an index of the schema that isn't registered yet can't serve the read either
+                IndexRegistry registry = IndexRegistry.obtain(table);
+                for (IndexMetadata index : included)
+                {
+                    if (registry.getIndex(index) == null)
+                        knowsIncluded = false;
+                }
+            }
+            if (hasExcluded(flags))
+                indexSetSerializer.deserialize(in, version, table, excluded);
+
+            return knowsIncluded ? IndexHints.create(included, excluded) : new IndexHints(included, excluded, true);
         }
 
         public long serializedSize(IndexHints hints, int version)
@@ -638,34 +657,40 @@ public class IndexHints
                 return;
 
             int n = indexes.size();
-            assert n < Short.MAX_VALUE : TOO_MANY_INDEXES_ERROR + n;
+            assert n <= Short.MAX_VALUE : TOO_MANY_INDEXES_ERROR + n;
 
             out.writeVInt32(n);
             for (IndexMetadata index : indexes)
                 IndexMetadata.serializer.serialize(index, out, version);
         }
 
-        private Set<IndexMetadata> deserialize(DataInputPlus in, int version, TableMetadata table) throws IOException
+        /**
+         * Adds the deserialized indexes that this node knows to the given set.
+         *
+         * @return {@code true} if this node knows all the deserialized indexes, {@code false} otherwise
+         */
+        private boolean deserialize(DataInputPlus in, int version, TableMetadata table, Set<IndexMetadata> indexes) throws IOException
         {
+            boolean knowsAll = true;
             int n = (int) in.readVInt();
-            Set<IndexMetadata> indexes = new HashSet<>(n);
             for (short i = 0; i < n; i++)
             {
                 try
                 {
-                    IndexMetadata metadata = IndexMetadata.serializer.deserialize(in, version, table);
-                    indexes.add(metadata);
+                    indexes.add(IndexMetadata.serializer.deserialize(in, version, table));
                 }
                 catch (UnknownIndexException e)
                 {
+                    knowsAll = false;
                     logger.info("Couldn't find a defined index on {}.{} with the id {}. " +
                                 "If an index was just created, this is likely due to the schema not " +
-                                "being fully propagated. Index hints for this index will be ignored. " +
+                                "being fully propagated. A read that includes this index will fail as index " +
+                                "not available, and a read that excludes it will ignore that hint. " +
                                 "Please wait for schema agreement after index creation.",
                                 table.keyspace, table.name, e.indexId);
                 }
             }
-            return indexes;
+            return knowsAll;
         }
 
         private long serializedSize(Set<IndexMetadata> indexes, int version)

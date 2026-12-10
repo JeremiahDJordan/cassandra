@@ -33,11 +33,10 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.InetAddressType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UUIDType;
-import org.apache.cassandra.index.sai.disk.format.Version;
-import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.serializers.SimpleDateSerializer;
 import org.apache.cassandra.serializers.TimeSerializer;
 import org.apache.cassandra.utils.TimeUUID;
@@ -725,16 +724,7 @@ public abstract class DataSet<T> extends CQLTester
                 }
                 values[index] = value;
             }
-            // TODO this ordering is not the same as the InetAddressType's ordering. Is that a bug?
-            //  var x = Arrays.copyOf(values, values.length);
-            //  // Sort using the InetAddressType comparator
-            //  Arrays.sort(x, Comparator.comparing(InetAddressType.instance.getSerializer()::serialize, InetAddressType.instance));
-            Arrays.sort(values, (o1, o2) -> {
-                return TypeUtil.compare(TypeUtil.asIndexBytes(ByteBuffer.wrap(o1.getAddress()), InetAddressType.instance),
-                                        TypeUtil.asIndexBytes(ByteBuffer.wrap(o2.getAddress()), InetAddressType.instance),
-                                        InetAddressType.instance,
-                                        Version.DB);
-            });
+            Arrays.sort(values, Comparator.comparing(InetAddressType.instance.getSerializer()::serialize, InetAddressType.instance));
         }
 
         @Override
@@ -746,6 +736,42 @@ public abstract class DataSet<T> extends CQLTester
         public String toString()
         {
             return "inet";
+        }
+    }
+
+    public static class BlobDataSet extends DataSet<ByteBuffer>
+    {
+        public BlobDataSet()
+        {
+            values = new ByteBuffer[NUMBER_OF_VALUES];
+            List<ByteBuffer> list = Arrays.asList(values);
+
+            for (int index = 0; index < values.length; index++)
+            {
+                ByteBuffer value;
+                do
+                {
+                    byte[] bytes = new byte[getRandom().nextIntBetween(1, 256)];
+                    getRandom().nextBytes(bytes);
+                    value = ByteBuffer.wrap(bytes);
+                }
+                while (list.contains(value));
+                values[index] = value;
+            }
+        }
+
+        @Override
+        public QuerySet querySet()
+        {
+            // blobs are ordered as unsigned bytes, unlike ByteBuffer#compareTo
+            var type = BytesType.instance;
+            Comparator<Object[]> comparator = Comparator.comparing(objects -> (ByteBuffer) objects[2], type);
+            return new QuerySet.LiteralQuerySet(this, comparator);
+        }
+
+        public String toString()
+        {
+            return "blob";
         }
     }
 }

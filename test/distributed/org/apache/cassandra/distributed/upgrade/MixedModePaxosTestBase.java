@@ -27,7 +27,6 @@ import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SimpleBuilders;
 import org.apache.cassandra.db.marshal.Int32Type;
@@ -73,17 +72,16 @@ public abstract class MixedModePaxosTestBase extends UpgradeTestBase
      * timestamp. When the prepare phase restarted it would again get the old zero value and cause the prepare phase to
      * get into an infinite loop.
      */
-    private void ttldPaxosStateTest(boolean legacyAware, boolean upgradeAware) throws Throwable
+    private void ttldPaxosStateTest(TestCase testCase, boolean legacyAware, boolean upgradeAware) throws Throwable
     {
         String keyspace = KEYSPACE;
         String table = "tbl";
         int gcGrace = 10;
         int key = 1;
-        new TestCase()
+        testCase
         .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK))
         .nodes(2)
         .nodesToUpgrade(1)
-        .upgradesToCurrentFrom(v40)
         .setup(cluster -> {
             cluster.schemaChange(format("CREATE TABLE %s.%s (k int primary key, v int) " +
                                         "WITH gc_grace_seconds=%s", keyspace, table, gcGrace));
@@ -124,19 +122,37 @@ public abstract class MixedModePaxosTestBase extends UpgradeTestBase
     @Test
     public void upgradeAwareTTldPaxosStateTest() throws Throwable
     {
-        ttldPaxosStateTest(false, true);
+        ttldPaxosStateTest(new TestCase().upgradesToCurrentFrom(v40), false, true);
+    }
+
+    @Test
+    public void upgradeAwareTTldPaxosStateFromDataStax40Test() throws Throwable
+    {
+        ttldPaxosStateTest(new TestCase().upgradesToCurrentFromDataStax40(), false, true);
     }
 
     @Test
     public void legacyAwareTTldPaxosStateTest() throws Throwable
     {
-        ttldPaxosStateTest(true, false);
+        ttldPaxosStateTest(new TestCase().upgradesToCurrentFrom(v40), true, false);
+    }
+
+    @Test
+    public void legacyAwareTTldPaxosStateFromDataStax40Test() throws Throwable
+    {
+        ttldPaxosStateTest(new TestCase().upgradesToCurrentFromDataStax40(), true, false);
     }
 
     @Test
     public void bothAwareTTldPaxosStateTest() throws Throwable
     {
-        ttldPaxosStateTest(true, true);
+        ttldPaxosStateTest(new TestCase().upgradesToCurrentFrom(v40), true, true);
+    }
+
+    @Test
+    public void bothAwareTTldPaxosStateFromDataStax40Test() throws Throwable
+    {
+        ttldPaxosStateTest(new TestCase().upgradesToCurrentFromDataStax40(), true, true);
     }
 
     /**
@@ -170,7 +186,7 @@ public abstract class MixedModePaxosTestBase extends UpgradeTestBase
 
             this.key = ByteBufferUtil.bytes(key);
             Row row = new SimpleBuilders.RowBuilder(metadata).add("v", (int) key).build();
-            DecoratedKey decoratedKey = DatabaseDescriptor.getPartitioner().decorateKey(this.key);
+            DecoratedKey decoratedKey = metadata.partitioner.decorateKey(this.key);
             this.update = PartitionUpdate.singleRowUpdate(metadata, decoratedKey, row);
 
 

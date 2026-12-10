@@ -76,6 +76,8 @@ public class QueryContext
 
     /** Number of live rows fetched from the storage engine, before post-filtering. */
     private long rowsFetched = 0;
+    // the row count estimates that failed, for which the query planner assumed that all the rows of the index match
+    private long estimatesFailed = 0;
 
     /** Number of live rows returned to the coordinator, after post-filtering. */
     private long rowsReturned = 0;
@@ -125,6 +127,13 @@ public class QueryContext
     /** Metrics about the query plan. */
     private PlanInfo queryPlanInfo;
 
+    /**
+     * Whether the local query found index matches in memtables or on unrepaired SSTables, computed only for a filter
+     * that isn't strict. If not, the post-filtering can keep its intersections (see
+     * QueryController#usesStrictFiltering).
+     */
+    private boolean hasUnrepairedMatches = false;
+
     @VisibleForTesting
     public QueryContext()
     {
@@ -135,6 +144,23 @@ public class QueryContext
     {
         this.command = command;
         this.queryStartTimeNanos = MonotonicClock.Global.approxTime.now();
+    }
+
+    /**
+     * @return {@code true} if the local query found index matches in Memtable indexes or in indexes on unrepaired
+     * SSTables, {@code false} otherwise
+     */
+    public boolean hasUnrepairedMatches()
+    {
+        return hasUnrepairedMatches;
+    }
+
+    /**
+     * Records that the local query found index matches in Memtable indexes or in indexes on unrepaired SSTables.
+     */
+    public void markUnrepairedMatches()
+    {
+        hasUnrepairedMatches = true;
     }
 
     public long totalQueryTimeNs()
@@ -183,6 +209,12 @@ public class QueryContext
     {
         checkThreadOwnership();
         rowsFetched += val;
+    }
+
+    public void addEstimateFailure()
+    {
+        checkThreadOwnership();
+        estimatesFailed++;
     }
 
     public void addRowsReturned(long val)
@@ -358,6 +390,7 @@ public class QueryContext
         public final long partitionsReturned;
         public final long partitionTombstonesFetched;
         public final long rowsFetched;
+        public final long estimatesFailed;
         public final long rowsReturned;
         public final long rowTombstonesFetched;
         public final long cellsFetched;
@@ -392,6 +425,7 @@ public class QueryContext
             partitionsReturned = context.partitionsReturned;
             partitionTombstonesFetched = context.partitionTombstonesFetched;
             rowsFetched = context.rowsFetched;
+            estimatesFailed = context.estimatesFailed;
             rowsReturned = context.rowsReturned;
             rowTombstonesFetched = context.rowTombstonesFetched;
             cellsFetched = context.cellsFetched;
@@ -425,6 +459,7 @@ public class QueryContext
             appendMetric(sb, indent, "partitionsReturned", partitionsReturned);
             appendMetric(sb, indent, "partitionTombstonesFetched", partitionTombstonesFetched);
             appendMetric(sb, indent, "rowsFetched", rowsFetched);
+            appendMetric(sb, indent, "estimatesFailed", estimatesFailed);
             appendMetric(sb, indent, "rowsReturned", rowsReturned);
             appendMetric(sb, indent, "rowTombstonesFetched", rowTombstonesFetched);
             appendMetric(sb, indent, "cellsFetched", cellsFetched);

@@ -138,6 +138,11 @@ public class EndpointState
         this.updater = null;
     }
 
+    public synchronized boolean hasUpdater()
+    {
+        return updater != null;
+    }
+
     public void update(Set<Map.Entry<ApplicationState, VersionedValue>> entries)
     {
         Consumer<UnaryOperator<NodeInfo<?>>> updater = this.updater;
@@ -330,13 +335,19 @@ public class EndpointState
     @VisibleForTesting
     public void markAlive()
     {
+        boolean wasAlive = isAlive;
         isAlive = true;
+        if (!wasAlive)
+            PeerCheckCache.peersChanged();
     }
 
     @VisibleForTesting
     public void markDead()
     {
+        boolean wasAlive = isAlive;
         isAlive = false;
+        if (wasAlive)
+            PeerCheckCache.peersChanged();
     }
 
     public boolean isStateEmpty()
@@ -487,6 +498,8 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
 {
     private static final Logger logger = LoggerFactory.getLogger(EndpointStateSerializer.class);
 
+    private static final int APACHE_40_STATES = 29;
+
     public void serialize(EndpointState epState, DataOutputPlus out, int version) throws IOException
     {
         /* serialize the HeartBeatState */
@@ -551,9 +564,26 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
                 filteredStates.addAll(filterOutgoingState(state, version).entrySet());
             return filteredStates;
         }
+        if (version == MessagingService.VERSION_40)
+            states = withApache40States(states);
         if (version < MessagingService.VERSION_DS_20)
             return withLegacyIndexStatus(states);
         return states;
+    }
+
+    /**
+     * Apache Cassandra 4.0 knows {@link #APACHE_40_STATES} states and 4.1 one more, and their gossip fails on a state
+     * past those, so the later padding states are left out at {@link MessagingService#VERSION_40}.
+     */
+    private static Set<Map.Entry<ApplicationState, VersionedValue>> withApache40States(Set<Map.Entry<ApplicationState, VersionedValue>> states)
+    {
+        Set<Map.Entry<ApplicationState, VersionedValue>> filteredStates = new HashSet<>();
+        for (Map.Entry<ApplicationState, VersionedValue> state : states)
+        {
+            if (state.getKey().ordinal() < APACHE_40_STATES)
+                filteredStates.add(state);
+        }
+        return filteredStates;
     }
 
     /**
@@ -566,6 +596,9 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
      * VERSION_41, which HCD 1.2 nodes use when their current messaging version is lowered with
      * {@code -Dds.current_messaging_version}. The legacy format is
      * understood by every version that knows INDEX_STATUS, so it is the safe choice when the peer is ambiguous.
+     * <p>
+     * A compact value that cannot be rewritten (see {@link IndexStatusFormat#toLegacySerializedFormat(String)}) is
+     * left out: the peer keeps the index status it had.
      */
     private static Set<Map.Entry<ApplicationState, VersionedValue>> withLegacyIndexStatus(Set<Map.Entry<ApplicationState, VersionedValue>> states)
     {
@@ -577,13 +610,14 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
             // there is at most one INDEX_STATUS entry, so we are done whether or not it needs rewriting
             VersionedValue vv = state.getValue();
             String legacy = IndexStatusFormat.toLegacySerializedFormat(vv.value);
-            if (legacy.equals(vv.value))
+            if (vv.value.equals(legacy))
                 return states;
 
             Set<Map.Entry<ApplicationState, VersionedValue>> filteredStates = new HashSet<>(states);
             filteredStates.remove(state);
-            filteredStates.add(new AbstractMap.SimpleImmutableEntry<>(ApplicationState.INDEX_STATUS,
-                                                                      VersionedValue.unsafeMakeVersionedValue(legacy, vv.version)));
+            if (legacy != null)
+                filteredStates.add(new AbstractMap.SimpleImmutableEntry<>(ApplicationState.INDEX_STATUS,
+                                                                          VersionedValue.unsafeMakeVersionedValue(legacy, vv.version)));
             return filteredStates;
         }
         return states;

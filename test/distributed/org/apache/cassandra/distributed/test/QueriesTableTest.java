@@ -20,13 +20,16 @@ package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
-import java.util.concurrent.TimeUnit;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
+import org.awaitility.Awaitility;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -34,6 +37,8 @@ import org.junit.runner.RunWith;
 
 
 import com.datastax.driver.core.Session;
+import org.apache.cassandra.concurrent.DebuggableTask;
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.ReadCommand;
@@ -49,8 +54,12 @@ import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
 
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 @RunWith(BMUnitRunner.class)
@@ -100,9 +109,7 @@ public class QueriesTableTest extends TestBaseImpl
         SESSION.executeAsync("SELECT * FROM " + KEYSPACE + ".tbl WHERE k = 0");
 
         // Wait until the coordinator/local read and write are visible:
-        SimpleQueryResult result = SHARED_CLUSTER.get(1).executeInternalWithResult("SELECT * FROM system_views.queries");
-        while (result.toObjectArrays().length < 4)
-            result = SHARED_CLUSTER.get(1).executeInternalWithResult("SELECT * FROM system_views.queries");
+        SimpleQueryResult result = awaitQueries(4);
 
         while (result.hasNext())
         {
@@ -110,10 +117,12 @@ public class QueriesTableTest extends TestBaseImpl
             String threadId = row.get("thread_id").toString();
             String task = row.get("task").toString();
 
-            readVisible |= threadId.contains("Read") && task.contains("SELECT");
-            coordinatorReadVisible |= threadId.contains("Native-Transport-Requests") && task.contains("SELECT");
-            writeVisible |= threadId.contains("Mutation") && task.contains("Mutation");
-            coordinatorWriteVisible |= threadId.contains("Native-Transport-Requests") && task.contains("INSERT");
+            // a local replica task can be executed immediately on the calling thread, nested within the coordinator task
+            boolean immediate = threadId.endsWith("(immediate)");
+            readVisible |= (threadId.contains("Read") || immediate) && task.contains("SELECT");
+            coordinatorReadVisible |= !immediate && threadId.contains("Native-Transport-Requests") && task.contains("SELECT");
+            writeVisible |= (threadId.contains("Mutation") || immediate) && task.contains("Mutation");
+            coordinatorWriteVisible |= !immediate && threadId.contains("Native-Transport-Requests") && task.contains("INSERT");
         }
 
         // Issue another read and write to unblock the original queries in progress:
@@ -139,9 +148,7 @@ public class QueriesTableTest extends TestBaseImpl
         SESSION.executeAsync("UPDATE " + KEYSPACE + ".cas_tbl SET v = 10 WHERE k = 0 IF v = 0");
 
         // Wait until the coordinator update and local read required by the CAS operation are visible:
-        SimpleQueryResult result = SHARED_CLUSTER.get(1).executeInternalWithResult("SELECT * FROM system_views.queries");
-        while (result.toObjectArrays().length < 2)
-            result = SHARED_CLUSTER.get(1).executeInternalWithResult("SELECT * FROM system_views.queries");
+        SimpleQueryResult result = awaitQueries(2);
 
         while (result.hasNext())
         {
@@ -149,8 +156,10 @@ public class QueriesTableTest extends TestBaseImpl
             String threadId = row.get("thread_id").toString();
             String task = row.get("task").toString();
 
-            readVisible |= threadId.contains("Read") && task.contains("SELECT");
-            coordinatorUpdateVisible |= threadId.contains("Native-Transport-Requests") && task.contains("UPDATE");
+            // a local replica task can be executed immediately on the calling thread, nested within the coordinator task
+            boolean immediate = threadId.endsWith("(immediate)");
+            readVisible |= (threadId.contains("Read") || immediate) && task.contains("SELECT");
+            coordinatorUpdateVisible |= !immediate && threadId.contains("Native-Transport-Requests") && task.contains("UPDATE");
         }
 
         // Issue a read to unblock the read generated by the original CAS operation:
@@ -162,14 +171,112 @@ public class QueriesTableTest extends TestBaseImpl
         waitForQueriesToFinish();
     }
 
-    private static void waitForQueriesToFinish() throws InterruptedException
+    @Test
+    public void shouldExposeImmediateTask()
+    {
+        SHARED_CLUSTER.get(1).runOnInstance(ImmediateTaskHelper::start);
+        try
+        {
+            Awaitility.await().atMost(60, SECONDS).untilAsserted(() -> {
+                String outerThreadId = null;
+                String immediateThreadId = null;
+                SimpleQueryResult result = SHARED_CLUSTER.get(1).executeInternalWithResult("SELECT * FROM system_views.queries");
+                while (result.hasNext())
+                {
+                    Row row = result.next();
+                    String task = row.get("task").toString();
+                    if (task.equals(ImmediateTaskHelper.OUTER))
+                        outerThreadId = row.get("thread_id").toString();
+                    else if (task.equals(ImmediateTaskHelper.IMMEDIATE))
+                        immediateThreadId = row.get("thread_id").toString();
+                }
+                assertNotNull(outerThreadId);
+                assertEquals(outerThreadId + "(immediate)", immediateThreadId);
+            });
+        }
+        finally
+        {
+            SHARED_CLUSTER.get(1).runOnInstance(ImmediateTaskHelper::release);
+        }
+
+        waitForQueriesToFinish();
+    }
+
+    private static SimpleQueryResult awaitQueries(int count)
+    {
+        return Awaitility.await()
+                         .atMost(60, SECONDS)
+                         .until(() -> SHARED_CLUSTER.get(1).executeInternalWithResult("SELECT * FROM system_views.queries"),
+                                result -> result.toObjectArrays().length >= count);
+    }
+
+    private static void waitForQueriesToFinish()
     {
         // Continue to query the "queries" table until nothing is in progress...
-        SimpleQueryResult result = SHARED_CLUSTER.get(1).executeInternalWithResult("SELECT * FROM system_views.queries");
-        while (result.hasNext())
+        Awaitility.await()
+                  .atMost(60, SECONDS)
+                  .pollInterval(1, SECONDS)
+                  .until(() -> !SHARED_CLUSTER.get(1).executeInternalWithResult("SELECT * FROM system_views.queries").hasNext());
+    }
+
+    /**
+     * Runs a task on the mutation stage that runs another task on the read stage through
+     * {@link org.apache.cassandra.concurrent.SEPExecutor#maybeExecuteImmediately(Runnable)}, which runs it on the same worker.
+     */
+    public static class ImmediateTaskHelper
+    {
+        static final String OUTER = "QueriesTableTest outer task";
+        static final String IMMEDIATE = "QueriesTableTest immediate task";
+
+        private static final CountDownLatch release = new CountDownLatch(1);
+
+        static void start()
         {
-            TimeUnit.SECONDS.sleep(1);
-            result = SHARED_CLUSTER.get(1).executeInternalWithResult("SELECT * FROM system_views.queries");
+            Stage.MUTATION.execute(new Task(OUTER, () -> Stage.READ.executor().maybeExecuteImmediately(new Task(IMMEDIATE, () -> Uninterruptibles.awaitUninterruptibly(release)))));
+        }
+
+        static void release()
+        {
+            release.countDown();
+        }
+
+        private static class Task implements DebuggableTask.RunnableDebuggableTask
+        {
+            private final long creationTimeNanos = nanoTime();
+            private final String description;
+            private final Runnable runnable;
+            private volatile long startTimeNanos;
+
+            Task(String description, Runnable runnable)
+            {
+                this.description = description;
+                this.runnable = runnable;
+            }
+
+            @Override
+            public void run()
+            {
+                startTimeNanos = nanoTime();
+                runnable.run();
+            }
+
+            @Override
+            public long creationTimeNanos()
+            {
+                return creationTimeNanos;
+            }
+
+            @Override
+            public long startTimeNanos()
+            {
+                return startTimeNanos;
+            }
+
+            @Override
+            public String description()
+            {
+                return description;
+            }
         }
     }
 
@@ -199,7 +306,7 @@ public class QueriesTableTest extends TestBaseImpl
             try
             {
                 if (keyspace.getName().contains(KEYSPACE))
-                    writeBarrier.await();
+                    writeBarrier.await(60, SECONDS);
 
                 zuper.call();
             }
@@ -216,7 +323,7 @@ public class QueriesTableTest extends TestBaseImpl
             try
             {
                 if (executionController.metadata().keyspace.contains(KEYSPACE))
-                    readBarrier.await();
+                    readBarrier.await(60, SECONDS);
 
                 return zuper.call();
             }

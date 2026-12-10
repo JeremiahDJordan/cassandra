@@ -65,7 +65,6 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
-import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.WrappedRunnable;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -100,6 +99,7 @@ public class CommitLogReplayer implements CommitLogReadHandler
 
     private final Map<TableId, IntervalSet<CommitLogPosition>> cfPersisted;
     private final CommitLogPosition globalPosition;
+    private final long failedFlushes;
 
     // Used to throttle speed of replay of mutations if we pass the max outstanding count
     private long pendingMutationBytes = 0;
@@ -125,6 +125,7 @@ public class CommitLogReplayer implements CommitLogReadHandler
         this.segmentsWithFailedMutations = new NonBlockingHashSet<>();
         this.cfPersisted = cfPersisted;
         this.globalPosition = globalPosition;
+        this.failedFlushes = ColumnFamilyStore.failedFlushes();
         this.replayFilter = replayFilter;
         this.archiver = commitLog.archiver;
         this.commitLogReader = new CommitLogReader();
@@ -344,6 +345,27 @@ public class CommitLogReplayer implements CommitLogReadHandler
         return Collections.unmodifiableMap(Maps.transformValues(keyspacesReplayed, AtomicInteger::get));
     }
 
+    /**
+     * @return whether a flush of a table of a keyspace this replayer wrote to, of one of its indexes or of the batchlog,
+     * failed after this replayer was created
+     */
+    public boolean flushFailed()
+    {
+        for (Keyspace keyspace : keyspacesReplayed.keySet())
+        {
+            for (ColumnFamilyStore cfs : keyspace.getColumnFamilyStores())
+            {
+                // index tables can flush, and fail, on their own
+                for (ColumnFamilyStore tableOrIndex : cfs.concatWithIndexes())
+                {
+                    if (tableOrIndex.lastFailedFlush() > failedFlushes)
+                        return true;
+                }
+            }
+        }
+        return Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.BATCHES).lastFailedFlush() > failedFlushes;
+    }
+
     /*
      * Wrapper around initiating mutations read from the log to make it possible
      * to spy on initiated mutations for test
@@ -419,20 +441,32 @@ public class CommitLogReplayer implements CommitLogReadHandler
                 }
             };
             Promise<Integer> returnFuture = new AsyncPromise<>();
-            Future<Integer> mutationFuture = Stage.MUTATION.submit(runnable, serializedSize);//.addCallback((integer, ex) -> {
+            Future<Integer> mutationFuture = Stage.MUTATION.submit(runnable, serializedSize);
             mutationFuture.addListener(() ->
             {
+                if (mutationFuture.isSuccess())
+                {
+                    returnFuture.trySuccess(mutationFuture.getNow());
+                    return;
+                }
+
+                Throwable cause = mutationFuture.cause();
                 try
                 {
-                    Integer result = mutationFuture.get();
-                    returnFuture.trySuccess(result);
-                }
-                catch (Throwable t)
-                {
-                    noSpamLogger.warn("Failed applying mutation for keyspace {}", mutation.getKeyspaceName(), t);
-                    onFailedMutation(mutation.getKeyspaceName(), mutation.getTableIds());
+                    // record the segment first, so tracking never depends on the hook or on logging succeeding
                     commitLogReplayer.segmentsWithFailedMutations.add(desc.fileName());
-                    returnFuture.tryFailure(Throwables.unchecked(t.getCause()));
+                    onFailedMutation(mutation.getKeyspaceName(), mutation.getTableIds());
+                    noSpamLogger.warn("Failed applying mutation for keyspace {} in segment {}", mutation.getKeyspaceName(), desc.fileName(), cause);
+                }
+                catch (Exception e)
+                {
+                    // deliberately Exception, not Throwable: Errors fall through to ExecutionFailure/JVMStabilityInspector
+                    noSpamLogger.error("onFailedMutation hook failed for keyspace {} in segment {}", mutation.getKeyspaceName(), desc.fileName(), e);
+                }
+                finally
+                {
+                    // always complete the returned future, otherwise the replayer would wait on it forever
+                    returnFuture.tryFailure(cause);
                 }
             }, ImmediateExecutor.INSTANCE);
             return returnFuture;

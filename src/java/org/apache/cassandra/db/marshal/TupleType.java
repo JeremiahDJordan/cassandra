@@ -31,9 +31,9 @@ import org.apache.cassandra.cql3.Constants;
 import org.apache.cassandra.cql3.Term;
 import org.apache.cassandra.cql3.Tuples;
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.SyntaxException;
-import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.serializers.TupleSerializer;
 import org.apache.cassandra.serializers.TypeSerializer;
@@ -121,6 +121,28 @@ public class TupleType extends MultiCellCapableType<ByteBuffer>
     public boolean isTuple()
     {
         return true;
+    }
+
+    /**
+     * Validates a cell of a column of this type. For a multi-cell type, the cell path holds the field index and the
+     * cell value is that field's value. Besides non-frozen UDTs, a multi-cell tuple is the type of a dropped non-frozen
+     * UDT column, as dropped columns do not keep the field names.
+     */
+    public <V> void validateCell(Cell<V> cell) throws MarshalException
+    {
+        if (isMultiCell)
+        {
+            ByteBuffer path = cell.path().get(0);
+            nameComparator().validate(path);
+            short fieldPosition = nameComparator().getSerializer().deserialize(path);
+            if (fieldPosition < 0 || fieldPosition >= size())
+                throw new MarshalException(String.format("Field position %d is out of range for %s", fieldPosition, asCQL3Type()));
+            type(fieldPosition).validate(cell.value(), cell.accessor());
+        }
+        else
+        {
+            validate(cell.value(), cell.accessor());
+        }
     }
 
     public <VL, VR> int compareCustom(VL left, ValueAccessor<VL> accessorL, VR right, ValueAccessor<VR> accessorR)
@@ -228,7 +250,7 @@ public class TupleType extends MultiCellCapableType<ByteBuffer>
 
         // Because we stop early when there are trailing nulls, there needs to be an explicit terminator to make the
         // type prefix-free.
-        return ByteSource.withTerminator(ByteSource.TERMINATOR, srcs);
+        return ByteSource.withTerminator(version, ByteSource.TERMINATOR, srcs);
     }
 
     @Override
@@ -440,16 +462,15 @@ public class TupleType extends MultiCellCapableType<ByteBuffer>
     @Override
     public String toJSONString(ByteBuffer buffer, ProtocolVersion protocolVersion)
     {
-        ByteBuffer duplicated = buffer.duplicate();
-        int offset = 0;
+        ByteBuffer[] buffers = split(ByteBufferAccessor.instance, buffer);
         StringBuilder sb = new StringBuilder("[");
         for (int i = 0; i < subTypes.size(); i++)
         {
             if (i > 0)
                 sb.append(", ");
 
-            ByteBuffer value = CollectionSerializer.readValue(duplicated, ByteBufferAccessor.instance, offset);
-            offset += CollectionSerializer.sizeOfValue(value, ByteBufferAccessor.instance);
+            // the value can have fewer components than the type, the missing ones are null
+            ByteBuffer value = (i >= buffers.length) ? null : buffers[i];
             if (value == null)
                 sb.append("null");
             else

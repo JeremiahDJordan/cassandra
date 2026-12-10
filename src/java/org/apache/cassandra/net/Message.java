@@ -59,6 +59,7 @@ import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
 import static org.apache.cassandra.utils.vint.VIntCoding.computeUnsignedVIntSize;
@@ -697,6 +698,15 @@ public class Message<T>
             return doBuild(hasId ? id : nextId());
         }
 
+        /**
+         * The serialized size of the message as built so far, for the given version; with the largest id if none is
+         * set yet, as the size depends on it.
+         */
+        public int currentSerializedSize(int version)
+        {
+            return doBuild(hasId ? id : Long.MAX_VALUE).serializedSize(version);
+        }
+
         public int currentPayloadSize(int version)
         {
             // use dummy id just for the sake of computing the serialized size
@@ -1198,6 +1208,7 @@ public class Message<T>
                     serializedSizeDS12 = serializer.serializedSize(this, VERSION_DS_12);
                 return serializedSizeDS12;
             case VERSION_DS_20:
+            case VERSION_DS_21: // serialized as VERSION_DS_20
                 if (serializedSizeDS20 == 0)
                     serializedSizeDS20 = (int) serializer.serializedSize(this, VERSION_DS_20);
                 return serializedSizeDS20;
@@ -1243,6 +1254,7 @@ public class Message<T>
                     payloadSizeDS12 = serializer.payloadSize(this, VERSION_DS_12);
                 return payloadSizeDS12;
             case VERSION_DS_20:
+            case VERSION_DS_21: // serialized as VERSION_DS_20
                 if (payloadSizeDS20 < 0)
                     payloadSizeDS20 = serializer.payloadSize(this, VERSION_DS_20);
                 return payloadSizeDS20;

@@ -42,12 +42,17 @@ public class TriePartitionUpdater
     private final TrieMemtable.MemtableShard owner;
     protected final InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker>.Mutator<Object, TrieTombstoneMarker> mutator;
 
+    /// The change made by the last update to the summed weight of the content stored in the trie. Content that the trie
+    /// may release without calling [#dropLevelMarker] must weigh 0 (see [#dataSizeOfMarker]).
     public long dataSize;
     public long colUpdateTimeDelta;
     public int partitionsAdded;
 
     /// Holds a reference to the current partition's statistics, used to update them when merging data.
     protected PartitionData currentPartition;
+
+    /// A lower bound of the timestamps in the update being merged.
+    private long incomingMinTimestamp;
 
     public TriePartitionUpdater(TrieMemtable.MemtableShard owner,
                                 InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> data)
@@ -61,11 +66,22 @@ public class TriePartitionUpdater
                                     TrieMemtable.FORCE_COPY_PARTITION_BOUNDARY,
                                     x -> { throw new AssertionError("Force copy should already be in effect for all range tries"); },
                                     this::dropLevelMarker);
+        this.mutator.setExistingDeletionsCheck(this::existingDeletionsMayDeleteIncoming);
+    }
+
+    /// Existing deletions can only delete incoming data if a timestamp in the update is lower than or equal to one of
+    /// theirs.
+    private boolean existingDeletionsMayDeleteIncoming()
+    {
+        return currentPartition == null || currentPartition.maxDeletionTimestamp() >= incomingMinTimestamp;
     }
 
     /// Merge the given update into the data trie.
-    public void mergeUpdate(DeletionAwareTrie<Object, TrieTombstoneMarker> update) throws TrieSpaceExhaustedException
+    ///
+    /// @param minTimestamp a lower bound of the timestamps in the update, or `Long.MIN_VALUE` if none is known.
+    public void mergeUpdate(DeletionAwareTrie<Object, TrieTombstoneMarker> update, long minTimestamp) throws TrieSpaceExhaustedException
     {
+        this.incomingMinTimestamp = minTimestamp;
         this.currentPartition = null;
         this.partitionsAdded = 0;
         this.dataSize = 0;
@@ -97,13 +113,17 @@ public class TriePartitionUpdater
             throw new AssertionError("Unexpected update type: " + update.getClass());
     }
 
-    long dataSizeOfMarker(TrieTombstoneMarker marker)
+    long dataSizeOfMarker(@Nullable TrieTombstoneMarker marker)
     {
-        if (!marker.isBoundary())
+        if (marker == null || !marker.isBoundary())
             return 0;
         // We will only count one of the sides.
         TrieTombstoneMarker.Covering rightSide = marker.rightDeletion();
-        if (rightSide == null)
+        // A level marker under a covering deletion has the same deletion on both sides and adds no data. It may be
+        // dropped without a call to dropLevelMarker, so it must not be counted. DeletionTime.equals ignores the
+        // deletion kind, so this also covers some markers the trie preserves; it must cover every marker that
+        // TrieMemtable.TrieSerializer.shouldPreserveWithoutChildren does not preserve.
+        if (rightSide == null || rightSide.equals(marker.leftDeletion()))
             return 0;
         else
             return rightSide.dataSize();
@@ -114,6 +134,9 @@ public class TriePartitionUpdater
     /// covered by an incoming range.
     TrieTombstoneMarker mergeMarkers(@Nullable TrieTombstoneMarker existing, TrieTombstoneMarker update)
     {
+        currentPartition.raiseMaxDeletionTimestamp(update.leftDeletion());
+        currentPartition.raiseMaxDeletionTimestamp(update.rightDeletion());
+        currentPartition.raiseMaxDeletionTimestamp(update.pointDeletion());
         if (existing == null)
         {
             // We are adding a new tombstone. We are counting tombstones on the row level, so ones that introduce
@@ -132,7 +155,7 @@ public class TriePartitionUpdater
             int hasTombstone = merged != null && TriePartitionUpdate.startsRowDeletion(merged) ? 1 : 0;
             currentPartition.markAddedTombstones(hasTombstone - hadTombstone);
             dataSize -= dataSizeOfMarker(existing);
-            dataSize += dataSizeOfMarker(update);
+            dataSize += dataSizeOfMarker(merged);
             return merged;
         }
     }
@@ -174,7 +197,7 @@ public class TriePartitionUpdater
     {
         if (existing != LivenessInfo.EMPTY && deletion.deletes(existing))
         {
-            dataSize -= existing.dataSize();
+            dataSize -= existing.dataSize() - LivenessInfo.EMPTY.dataSize();
             return LivenessInfo.EMPTY;
             // TODO: Does strict row liveness apply here? How do we drop tail trie if it does?
         }
@@ -185,10 +208,14 @@ public class TriePartitionUpdater
     private void dropLevelMarker(Object o)
     {
         if (o == LivenessInfo.EMPTY)
+        {
             currentPartition.markInsertedRows(-1);
+            dataSize -= LivenessInfo.EMPTY.dataSize();
+        }
         if (o instanceof TrieTombstoneMarker && ((TrieTombstoneMarker) o).rightDeletion() != null)
         {
             // Dropping ineffective row level markers does not change tombstoneCount.
+            // Only markers with the same deletion on both sides are dropped, so this subtracts 0.
             dataSize -= dataSizeOfMarker((TrieTombstoneMarker) o);
         }
     }

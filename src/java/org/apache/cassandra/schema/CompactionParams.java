@@ -36,6 +36,7 @@ import org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy;
 import org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy;
 import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.commons.lang3.StringUtils;
 
@@ -82,9 +83,11 @@ public final class CompactionParams
                         Option.MAX_THRESHOLD.toString(), Integer.toString(CompactionStrategyOptions.DEFAULT_MAX_THRESHOLD));
 
     public static final CompactionParams DEFAULT;
+    private static final boolean DEFAULT_CONFIGURED;
     static
     {
         ParameterizedClass defaultCompaction = DatabaseDescriptor.getDefaultCompaction();
+        DEFAULT_CONFIGURED = defaultCompaction != null;
         if (defaultCompaction == null)
         {
             DEFAULT = new CompactionParams(UnifiedCompactionStrategy.class,
@@ -99,15 +102,40 @@ public final class CompactionParams
         }
     }
 
+    // Apache Cassandra 5.0's default when default_compaction is unset (origin/cassandra-5.0 CompactionParams)
+    private static final CompactionParams CASSANDRA_5_DEFAULT = new CompactionParams(SizeTieredCompactionStrategy.class,
+                                                                                     DEFAULT_THRESHOLDS,
+                                                                                     DEFAULT_ENABLED,
+                                                                                     DEFAULT_PROVIDE_OVERLAPPING_TOMBSTONES_PROPERTY_VALUE);
+
+    /**
+     * The compaction of a table defined without one: {@link #DEFAULT}, or Apache Cassandra 5.0's default while the
+     * Apache upgrade path is active and default_compaction is unset.
+     */
+    public static CompactionParams defaultCompaction()
+    {
+        return !DEFAULT_CONFIGURED && ApacheUpgradePath.isActive() ? CASSANDRA_5_DEFAULT : DEFAULT;
+    }
+
+    /**
+     * Whether {@code params} is a default compaction, this node's or Apache Cassandra 5.0's.
+     */
+    public static boolean isDefault(CompactionParams params)
+    {
+        return params.equals(DEFAULT) || params.equals(CASSANDRA_5_DEFAULT);
+    }
+
     private final CompactionStrategyOptions strategyOptions;
     private final boolean isEnabled;
     private final TombstoneOption tombstoneOption;
+    private final boolean onlyPurgeRepairedTombstones;
 
     private CompactionParams(Class<? extends CompactionStrategy> klass, Map<String, String> options, boolean isEnabled, TombstoneOption tombstoneOption)
     {
         this.strategyOptions = new CompactionStrategyOptions(klass, options, true);
         this.isEnabled = isEnabled;
         this.tombstoneOption = tombstoneOption;
+        this.onlyPurgeRepairedTombstones = Boolean.parseBoolean(options().get(CompactionStrategyOptions.ONLY_PURGE_REPAIRED_TOMBSTONES));
     }
 
     public static CompactionParams create(Class<? extends CompactionStrategy> klass, Map<String, String> options)
@@ -187,6 +215,14 @@ public final class CompactionParams
         return isEnabled;
     }
 
+    /**
+     * Whether tombstones can only be removed from repaired sstables (see {@link CompactionStrategyOptions#ONLY_PURGE_REPAIRED_TOMBSTONES}).
+     */
+    public boolean onlyPurgeRepairedTombstones()
+    {
+        return onlyPurgeRepairedTombstones;
+    }
+
     public static CompactionParams fromMap(Map<String, String> map)
     {
         Map<String, String> options = new HashMap<>(map);
@@ -207,15 +243,7 @@ public final class CompactionParams
         String className = name.contains(".")
                          ? name
                          : "org.apache.cassandra.db.compaction." + name;
-        Class<CompactionStrategy> strategyClass = FBUtilities.classForName(className, "compaction strategy");
-
-        if (!CompactionStrategy.class.isAssignableFrom(strategyClass))
-        {
-            throw new ConfigurationException(format("Compaction strategy class %s is not derived from AbstractReplicationStrategy",
-                                                    className));
-        }
-
-        return strategyClass;
+        return FBUtilities.classForNameWithoutInitialization(className, "compaction strategy", CompactionStrategy.class);
     }
 
     public Map<String, String> asMap()

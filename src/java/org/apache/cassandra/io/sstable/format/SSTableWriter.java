@@ -222,9 +222,12 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
      */
     public abstract void resetAndTruncate();
 
+    /**
+     * Overrides the repair time the sstable was built with, unless {@code repairedAt} is negative.
+     */
     public void setRepairedAt(long repairedAt)
     {
-        if (repairedAt > 0)
+        if (repairedAt >= 0)
             this.repairedAt = repairedAt;
     }
 
@@ -343,31 +346,63 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
 
     public final Throwable abort(Throwable accumulate)
     {
+        Throwable cause = accumulate;
         try
         {
-            return txnProxy.abort(accumulate);
+            accumulate = txnProxy.abort(accumulate);
         }
         finally
         {
-            observers.forEach(observer -> observer.abort(accumulate));
+            accumulate = abortObservers(cause, accumulate);
         }
+        return accumulate;
     }
 
     public final void close()
     {
-        txnProxy.close();
+        // a writer closed before it is committed or aborted is aborted, observers included
+        switch (txnProxy.state())
+        {
+            case COMMITTED:
+            case ABORTED:
+                txnProxy.close();
+                break;
+            default:
+                abort();
+        }
     }
 
     public final void abort()
     {
+        Throwable accumulate = null;
         try
         {
             txnProxy.abort();
         }
-        finally
+        catch (Throwable t)
         {
-            observers.forEach(observer -> observer.abort(null));
+            accumulate = t;
         }
+        Throwables.maybeFail(abortObservers(null, accumulate));
+    }
+
+    // every observer is aborted, whatever another one throws
+    private Throwable abortObservers(Throwable cause, Throwable accumulate)
+    {
+        for (SSTableFlushObserver observer : observers)
+        {
+            try
+            {
+                observer.abort(cause);
+            }
+            catch (Throwable t)
+            {
+                // an observer may rethrow the cause, or what another observer threw: an error can't suppress itself
+                if (t != accumulate)
+                    accumulate = Throwables.merge(accumulate, t);
+            }
+        }
+        return accumulate;
     }
 
     protected final Map<MetadataType, MetadataComponent> finalizeMetadata()
@@ -440,12 +475,12 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
                     Map<MetadataType, MetadataComponent> finalMetadata = finalizeMetadata();
                     StatsMetadata stats = (StatsMetadata) finalMetadata.get(MetadataType.STATS);
 
-                    // Try to get file pointers, but handle the case where channels may already be closed
+                    // prepareToCommit closed the data file's channel, so don't read the sizes from it
                     long compressedSize = 0;
                     long uncompressedSize = 0;
                     try
                     {
-                        compressedSize = getOnDiskFilePointer();
+                        compressedSize = getEstimatedOnDiskBytesWritten();
                         uncompressedSize = getFilePointer();
                     }
                     catch (IllegalStateException e)
@@ -462,7 +497,7 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
                                                                                 stats,
                                                                                 first,
                                                                                 last,
-                                                                                stats.totalRows,
+                                                                                stats.estimatedPartitionSize.count(),
                                                                                 t);
                 }
                 else
@@ -522,6 +557,7 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
         private boolean transientSSTable;
         private SerializationHeader serializationHeader;
         private List<Index.Group> indexGroups;
+        private CompressionParams compressionParams;
 
         public B setMetadataCollector(MetadataCollector metadataCollector)
         {
@@ -559,13 +595,27 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
             return (B) this;
         }
 
+        /**
+         * The components of the sstable, CompressionInfo or CRC, and the writer of its data, compressing or not, have
+         * to agree. An ALTER TABLE can change the compression of the table between the two, e.g. while a flush or a
+         * compaction builds a writer, so the compression is read from the table metadata only once.
+         *
+         * @return the compression of the sstable
+         */
+        public CompressionParams getCompressionParams()
+        {
+            if (compressionParams == null)
+                compressionParams = getTableMetadataRef().getLocal().params.compression;
+            return compressionParams;
+        }
+
         public B addDefaultComponents(Collection<Index.Group> indexGroups)
         {
             checkNotNull(getTableMetadataRef());
 
             addComponents(ImmutableSet.of(Components.DATA, Components.STATS, DataComponent.digestComponent, Components.TOC));
 
-            if (getTableMetadataRef().getLocal().params.compression.isEnabled())
+            if (getCompressionParams().isEnabled())
             {
                 addComponents(ImmutableSet.of(Components.COMPRESSION_INFO));
             }

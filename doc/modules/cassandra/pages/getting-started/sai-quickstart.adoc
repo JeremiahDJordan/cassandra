@@ -40,6 +40,8 @@ Use xref:reference/cql-commands/create-custom-index.adoc[CREATE CUSTOM INDEX] co
 include::cassandra:example$CQL/sai/cyclist_semi_pro_sai_indices.cql[tag=createQuickStartIndices]
 ----
 
+include::cassandra:partial$index-naming.adoc[]
+
 Let's take a look at the description of the table and its indexes:
 [tabs]
 ====
@@ -82,6 +84,8 @@ Use the CQLSH `SELECT` command to submit queries.
 ====
 The supported query operators for tables with SAI indexes:
 include::cassandra:partial$sai/supported-query-operators-list.adoc[]
+
+The operators that SAI indexes don't serve:
 include::cassandra:partial$sai/notSupportedOperators.adoc[]
 ====
 

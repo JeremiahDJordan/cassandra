@@ -24,13 +24,13 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
-import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
 public class PrimaryKeyWithSource implements PrimaryKey
 {
-    private final SSTableId<?> sourceSstableId;
+    // see PrimaryKeyMap#rowIdSpace: the row id is only meaningful in maps of the same row id space
+    private final Object sourceRowIdSpace;
     private final long sourceRowId;
     private PrimaryKey delegatePrimaryKey;
     private PrimaryKeyMap primaryKeyMap;
@@ -40,13 +40,13 @@ public class PrimaryKeyWithSource implements PrimaryKey
     public PrimaryKeyWithSource(PrimaryKeyMap primaryKeyMap, long sstableRowId, PrimaryKey sourceSstableMinKey, PrimaryKey sourceSstableMaxKey)
     {
         this.primaryKeyMap = primaryKeyMap;
-        this.sourceSstableId = primaryKeyMap.getSSTableId();
+        this.sourceRowIdSpace = primaryKeyMap.rowIdSpace();
         this.sourceRowId = sstableRowId;
         this.sourceSstableMinKey = sourceSstableMinKey;
         this.sourceSstableMaxKey = sourceSstableMaxKey;
     }
 
-    private PrimaryKey primaryKey()
+    PrimaryKey primaryKey()
     {
         if (delegatePrimaryKey == null)
         {
@@ -62,9 +62,13 @@ public class PrimaryKeyWithSource implements PrimaryKey
         return sourceRowId;
     }
 
-    public SSTableId<?> getSourceSstableId()
+    /**
+     * @return whether the source row id of this key is a row id of the provided map (see
+     * {@link PrimaryKeyMap#rowIdSpace()}), so the map doesn't need to look the key up
+     */
+    public boolean hasRowIdsOf(PrimaryKeyMap primaryKeyMap)
     {
-        return sourceSstableId;
+        return sourceRowIdSpace.equals(primaryKeyMap.rowIdSpace());
     }
 
     @Override
@@ -123,7 +127,7 @@ public class PrimaryKeyWithSource implements PrimaryKey
         if (o instanceof PrimaryKeyWithSource)
         {
             PrimaryKeyWithSource other = (PrimaryKeyWithSource) o;
-            if (sourceSstableId.equals(other.sourceSstableId))
+            if (sourceRowIdSpace.equals(other.sourceRowIdSpace))
                 return Long.compare(sourceRowId, other.sourceRowId);
             // Compare to the other source sstable's min and max keys to determine if the keys are comparable.
             // Note that these are already loaded into memory as part of the segment's metadata, so the comparison
@@ -150,8 +154,9 @@ public class PrimaryKeyWithSource implements PrimaryKey
         if (o instanceof PrimaryKeyWithSource)
         {
             var other = (PrimaryKeyWithSource) o;
-            // If they are from the same source sstable, we can compare the row ids directly.
-            if (sourceSstableId.equals(other.sourceSstableId))
+            // If they are from the same source sstable (and row ids, see PrimaryKeyMap#rowIdSpace), we can compare the
+            // row ids directly.
+            if (sourceRowIdSpace.equals(other.sourceRowIdSpace))
                 return sourceRowId == other.sourceRowId;
 
             // If the source sstable primary key ranges do not intersect, the keys cannot be equal.
@@ -172,13 +177,13 @@ public class PrimaryKeyWithSource implements PrimaryKey
     @Override
     public String toString()
     {
-        return String.format("%s (source sstable: %s, %s)", delegatePrimaryKey, sourceSstableId, sourceRowId);
+        return String.format("%s (source sstable: %s, %s)", delegatePrimaryKey, sourceRowIdSpace, sourceRowId);
     }
 
     @Override
     public long ramBytesUsed()
     {
-        // Object header + 3 references (primaryKey, sourceSstableId) + long value
+        // Object header + 2 references (primaryKey, sourceRowIdSpace) + long value
         return RamUsageEstimator.NUM_BYTES_OBJECT_HEADER +
                2L * RamUsageEstimator.NUM_BYTES_OBJECT_REF +
                Long.BYTES +

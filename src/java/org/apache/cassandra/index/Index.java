@@ -272,6 +272,16 @@ public interface Index
     }
 
     /**
+     * Called by {@link SecondaryIndexManager} when this index is created on a table that already exists, before it is
+     * registered and before {@link #getInitializationTask()}; not when the index is added with its table or reloaded.
+     * Index data already on disk for the table's sstables predates the index, even if it is named after it (e.g. left
+     * by a dropped index of the same name). The default does nothing.
+     */
+    default void onAddedToExistingTable()
+    {
+    }
+
+    /**
      * Return a task to perform any initialization work when a new index instance is created.
      * This may involve costly operations such as (re)building the index, and is performed asynchronously
      * by SecondaryIndexManager
@@ -781,9 +791,28 @@ public interface Index
      * order. This can also include duplicate calls, in cases where a memtable partition is under contention from
      * several updates. In that scenario, the same set of events may be delivered to the Indexer as memtable update
      * which failed due to contention is re-applied.
+     * </p>
+     * On a memtable that applies updates atomically (see {@link Memtable#appliesUpdatesAtomically()}), the events of an
+     * update are delivered together when its transaction commits, after the update is visible and before the next write
+     * to the partition, and not at all if the memtable fails to apply it. On other memtables they are delivered while
+     * the memtable merges the update, unless the Indexer {@linkplain #requiresAtomicUpdates requires atomic updates}
+     * and the memtable can provide them.
      */
     interface Indexer
     {
+        /**
+         * Whether this Indexer must only be told about the updates the memtable applied, once each, in the order it
+         * applied them to the partition: an index that keeps per-row state in memory needs it, as the events of a merge
+         * attempt that loses a CAS race describe a change the memtable never made. Memtables that {@linkplain
+         * Memtable#appliesUpdatesAtomicallyOnRequest apply updates atomically on request} then serialize the writes to
+         * the partition that have such an Indexer. An Indexer that delegates must return true if any of its delegates
+         * does. The default is false.
+         */
+        default boolean requiresAtomicUpdates()
+        {
+            return false;
+        }
+
         /**
          * Notification of the start of a partition update.
          * This event always occurs before any other during the update.
@@ -852,10 +881,35 @@ public interface Index
         default void removeRow(Row row) {}
 
         /**
+         * Notification that an update removed data of a row from the base table's Memtable and wrote nothing in its
+         * place: a range or partition deletion on a Memtable that applies them to rows (the trie Memtables), the older
+         * cells of a row that keeps newer ones, or a collection deletion on a row without primary key liveness info.
+         * The row may still exist, in the Memtable or in SSTables, and on the trie Memtables an insertRow or updateRow
+         * for the same row can follow. Like the other calls, it can be repeated for a retried merge on the skip-list
+         * Memtables, unless the Indexer {@linkplain #requiresAtomicUpdates requires atomic updates}. The default does
+         * nothing, so the Index keeps the entries until compaction; an Index that keeps per-row data in memory can drop
+         * the removed values, but must not take this to mean that the row is gone. An Indexer that delegates must
+         * forward this call.
+         *
+         * @param oldRowData data that was present in the row and that the update removed from the Memtable
+         */
+        default void removeRowData(Row oldRowData) {}
+
+        /**
          * Notification of the end of the partition update.
-         * This event always occurs after all others for the particular update.
+         * This event always occurs after all others for the particular update, except {@link #afterPut}.
          */
         default void finish() {}
+
+        /**
+         * Notification that the Memtable is done with the update, after {@link #finish}: its put returned or failed,
+         * and it holds none of the locks it applied the update under. The write has not returned yet and still holds
+         * its {@link org.apache.cassandra.utils.concurrent.OpOrder.Group}, so an Indexer can do here the work of the
+         * update that must not hold up the other writes of the partition but must be done before the write returns.
+         * A failure fails the write, after the update was applied if it was. An Indexer that delegates must forward
+         * this call.
+         */
+        default void afterPut() {}
     }
 
     /*
@@ -1044,6 +1098,21 @@ public interface Index
                            Memtable memtable);
 
         /**
+         * Creates a new {@code Indexer} object for a partition update on the regular write path. By default, the one
+         * {@link #indexerFor(Predicate, DecoratedKey, RegularAndStaticColumns, long, WriteContext, IndexTransaction.Type, Memtable)}
+         * creates for the key and columns of the update; a group may use the update to tell that it needs none.
+         */
+        default Indexer indexerFor(Predicate<Index> indexSelector,
+                                   PartitionUpdate update,
+                                   long nowInSec,
+                                   WriteContext ctx,
+                                   IndexTransaction.Type transactionType,
+                                   Memtable memtable)
+        {
+            return indexerFor(indexSelector, update.partitionKey(), update.columns(), nowInSec, ctx, transactionType, memtable);
+        }
+
+        /**
          * Returns a new {@link QueryPlan} for the specified {@link RowFilter}, or {@code null} if none of the indexes in
          * this group supports the expression in the row filter.
          *
@@ -1140,6 +1209,25 @@ public interface Index
         default boolean validateSSTableAttachedIndexes(Collection<SSTableReader> sstables, boolean throwOnIncomplete, boolean validateChecksum)
         {
             return true;
+        }
+
+        /**
+         * Builds the SSTable-attached indexes of this group that are missing or incomplete on the specified SSTables,
+         * which are about to be added to the table (e.g. those of a stream, written without the indexes created while
+         * they were received). {@link #checkSSTableAttachedIndexesAfterAdding} must be called once they are added.
+         *
+         * @throws RuntimeException if an index can't be built, or is still incomplete after it has been built
+         */
+        default void buildMissingSSTableAttachedIndexes(Collection<SSTableReader> sstables)
+        {
+        }
+
+        /**
+         * Checks the SSTable-attached indexes of this group against the specified SSTables, just added to the table
+         * after {@link #buildMissingSSTableAttachedIndexes}: an index created after that build doesn't cover them.
+         */
+        default void checkSSTableAttachedIndexesAfterAdding(Collection<SSTableReader> sstables)
+        {
         }
 
         /**
@@ -1314,6 +1402,19 @@ public interface Index
          * @return true if the indexes in this plan support querying multiple vnode ranges at once.
          */
         default boolean supportsMultiRangeReadCommand()
+        {
+            return false;
+        }
+
+        /**
+         * Returns whether the replicas executing this plan may return rows that don't match the row filter of a read
+         * whose filter isn't strict (see {@link RowFilter#isStrict()}), which the coordinator then has to filter after
+         * reconciling them (CASSANDRA-19018).
+         *
+         * @return {@code true} if the replicas may return such candidate rows, {@code false} if they always apply the
+         * row filter strictly
+         */
+        default boolean returnsCandidatesForNonStrictFilters()
         {
             return false;
         }

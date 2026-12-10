@@ -132,17 +132,19 @@ public class CommitLogSegmentManagerCDC extends AbstractCommitLogSegmentManager
 
     private long deleteCDCFiles(File cdcLink, File cdcIndexFile)
     {
+        // Files may be deleted concurrently (CDC consumer, allocator pruning, discard());
+        // note: length() returns 0 if missing
         long total = 0;
-        if (cdcLink != null && cdcLink.exists())
+        if (cdcLink != null)
         {
             total += cdcLink.length();
-            cdcLink.delete();
+            cdcLink.deleteIfExists();
         }
 
-        if (cdcIndexFile != null && cdcIndexFile.exists())
+        if (cdcIndexFile != null)
         {
             total += cdcIndexFile.length();
-            cdcIndexFile.delete();
+            cdcIndexFile.deleteIfExists();
         }
         return total;
     }
@@ -154,6 +156,13 @@ public class CommitLogSegmentManagerCDC extends AbstractCommitLogSegmentManager
     {
         cdcSizeTracker.shutdown();
         super.shutdown();
+    }
+
+    @Override
+    public boolean awaitTermination(long timeout, TimeUnit units) throws InterruptedException
+    {
+        boolean terminated = cdcSizeTracker.awaitTermination(timeout, units);
+        return super.awaitTermination(timeout, units) && terminated;
     }
 
     /**
@@ -237,26 +246,37 @@ public class CommitLogSegmentManagerCDC extends AbstractCommitLogSegmentManager
     public CommitLogSegment createSegment()
     {
         CommitLogSegment segment = super.createSegment();
-        segment.writeLogHeader();
-        cdcSizeTracker.processNewSegment(segment);
-        // After processing, the state of the segment can either be PERMITTED or FORBIDDEN
-        if (segment.getCDCState() == CDCState.PERMITTED)
+        try
         {
-            // Hard link file in cdc folder for realtime tracking
-            FileUtils.createHardLink(segment.logFile, segment.getCDCFile());
+            segment.writeLogHeader();
+            cdcSizeTracker.processNewSegment(segment);
+            // After processing, the state of the segment can either be PERMITTED or FORBIDDEN
+            if (segment.getCDCState() == CDCState.PERMITTED)
+            {
+                // Hard link file in cdc folder for realtime tracking
+                FileUtils.createHardLink(segment.logFile, segment.getCDCFile());
+            }
+        }
+        catch (Throwable t)
+        {
+            segment.abortCreation(t);
+            throw t;
         }
         return segment;
     }
 
     /**
-     * Delete untracked segment files after replay
+     * Hand a segment file to the {@link CommitLogSegmentHandler} after replay, and delete its cdc_raw link if that has
+     * no index file
      *
      * @param file segment file that is no longer in use.
+     * @param flushFailed whether a flush of replayed data failed during the replay
+     * @return the file the segment was moved to, or null if it wasn't moved
      */
     @Override
-    void handleReplayedSegment(final File file, boolean hasInvalidMutations, boolean hasFailedMutations)
+    File handleReplayedSegment(final File file, boolean hasInvalidMutations, boolean hasFailedMutations, boolean flushFailed)
     {
-        super.handleReplayedSegment(file, hasInvalidMutations, hasFailedMutations);
+        File movedTo = super.handleReplayedSegment(file, hasInvalidMutations, hasFailedMutations, flushFailed);
 
         // delete untracked cdc segment hard link files if their index files do not exist
         File cdcFile = new File(DatabaseDescriptor.getCDCLogLocation(), file.name());
@@ -266,6 +286,7 @@ public class CommitLogSegmentManagerCDC extends AbstractCommitLogSegmentManager
             logger.trace("(Unopened) CDC segment {} is no longer needed and will be deleted now", cdcFile);
             cdcFile.delete();
         }
+        return movedTo;
     }
 
     /**
@@ -387,7 +408,18 @@ public class CommitLogSegmentManagerCDC extends AbstractCommitLogSegmentManager
             try
             {
                 cdcSizeCalculationExecutor.submit(() -> {
-                    rateLimiter.acquire();
+                    // RateLimiter#acquire can't be interrupted, so wait in short steps that shutdown can stop
+                    while (!rateLimiter.tryAcquire(10, TimeUnit.MILLISECONDS))
+                    {
+                        try
+                        {
+                            Thread.sleep(10);
+                        }
+                        catch (InterruptedException e)
+                        {
+                            return;
+                        }
+                    }
                     calculateSize();
                 });
             }
@@ -422,8 +454,13 @@ public class CommitLogSegmentManagerCDC extends AbstractCommitLogSegmentManager
         {
             if (cdcSizeCalculationExecutor != null && !cdcSizeCalculationExecutor.isShutdown())
             {
-                cdcSizeCalculationExecutor.shutdown();
+                cdcSizeCalculationExecutor.shutdownNow();
             }
+        }
+
+        public boolean awaitTermination(long timeout, TimeUnit units) throws InterruptedException
+        {
+            return cdcSizeCalculationExecutor == null || cdcSizeCalculationExecutor.awaitTermination(timeout, units);
         }
 
         private void addSize(long toAdd)

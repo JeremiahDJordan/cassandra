@@ -135,7 +135,6 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
                 // else, sends the next batch of concurrent queries (after having close the previous iterator)
                 if (sentQueryIterator != null)
                 {
-                    liveReturned += counter.counted();
                     sentQueryIterator.close();
 
                     // It's not the first batch of queries and we're not done, so we we can use what has been
@@ -182,6 +181,13 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
     {
         // With endpoint grouping, ranges executed on each endpoint are different, digest is unlikely to match.
         if (command.isDigestQuery())
+            return false;
+
+        // A single partition is in a single range, so grouping ranges by endpoint has nothing to gain. Moreover,
+        // endpoint grouping doesn't do read repair, which partition-restricted reads must honor as single-partition
+        // reads do. Those are the partition-restricted SAI queries that replicas can't strictly filter (see
+        // SelectStatement), which are range reads on a single partition.
+        if (command.isLimitedToOnePartition())
             return false;
 
         // Endpoint grouping is currently only supported by SAI

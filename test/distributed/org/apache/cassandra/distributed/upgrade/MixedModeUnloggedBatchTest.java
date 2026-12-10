@@ -27,4 +27,10 @@ public class MixedModeUnloggedBatchTest extends MixedModeBatchTestBase
     {
         testSimpleStrategy(OLDEST, false);
     }
+
+    @Test
+    public void testSimpleStrategyFromDataStax40() throws Throwable
+    {
+        testSimpleStrategy(new TestCase().upgradesToCurrentFromDataStax40(), false);
+    }
 }

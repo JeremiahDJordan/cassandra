@@ -18,6 +18,7 @@ package org.apache.cassandra.distributed.test.sai.features;
 
 import java.io.IOException;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 
@@ -39,6 +40,9 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Tests the availabilty of features in different versions of the SAI on-disk format in a multinode, multiversion cluster.
@@ -91,9 +95,7 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
         // The first node, which will be the coordinator in all tests, uses the latest version for all keyspaces
         cluster.get(1).runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.LATEST));
 
-        // The second node will use the tested version as the default, and specific versions for known keyspaces
-        String versionString = version.toString();
-        cluster.get(2).runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.parse(versionString), VERSIONS_PER_KEYSPACE));
+        setTestedVersionsOnSecondNode();
 
 
         // Set a comprehensive exception filter that covers all expected exceptions.
@@ -112,15 +114,23 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
                  causeMessage.contains("Failed to update views on column indexes")))
                 return true;
 
-            // Filter FeatureNeedsIndexRebuildException for both vector and BM25.
+            // Filter FeatureNeedsIndexRebuildException for vector, BM25 and ordering on tables with clustering columns.
             if (className.contains("FeatureNeedsIndexRebuildException") &&
                 (message.contains("does not support vector indexes") ||
                  message.contains("does not support BM25 scoring") ||
-                 message.contains("The current sstables have other indexes using the on-disk format version")))
+                 message.contains("The current sstables have other indexes using the on-disk format version") ||
+                 message.contains("Those versions index partitions rather than rows")))
                 return true;
 
             return false;
         });
+    }
+
+    /** The second node uses the tested version as the default, and specific versions for known keyspaces. */
+    private static void setTestedVersionsOnSecondNode()
+    {
+        String versionString = version.toString();
+        cluster.get(2).runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.parse(versionString), VERSIONS_PER_KEYSPACE));
     }
 
     @AfterClass
@@ -148,6 +158,8 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
 
     private void testANN(String keyspace, Version version)
     {
+        // the case of an earlier keyspace may have set the second node to the latest version
+        setTestedVersionsOnSecondNode();
         cluster.schemaChange("CREATE TABLE " + keyspace + ".ann (k int PRIMARY KEY, x int, v vector<float, 2>)");
 
         ICoordinator coordinator = cluster.coordinator(1);
@@ -159,7 +171,7 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
 
         // The second node is on the tested version, so it would accept or reject the index creation depending on
         // whether that version supports it.
-        testANN(coordinator, keyspace, "does not support vector indexes");
+        testANN(coordinator, keyspace, version, "does not support vector indexes");
 
         // Create a non-vector index with the tested version, so there are some per-sstable components around
         cluster.schemaChange("CREATE CUSTOM INDEX ON " + keyspace + ".ann(x) USING 'StorageAttachedIndex'");
@@ -168,10 +180,10 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
         // Set the version of the second node to the latest version, so all nodes are in the latest version,
         // but there is still a non-vector index with components on the tested version.
         cluster.get(2).runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.LATEST));
-        testANN(coordinator, keyspace, "The current sstables have other indexes using the on-disk format version");
+        testANN(coordinator, keyspace, version, "The current sstables have other indexes using the on-disk format version");
     }
 
-    private void testANN(ICoordinator coordinator, String keyspace, String expectedErrorMessage)
+    private void testANN(ICoordinator coordinator, String keyspace, Version version, String expectedErrorMessage)
     {
         String createIndexQuery = "CREATE CUSTOM INDEX ann_idx ON " + keyspace + ".ann(v) USING 'StorageAttachedIndex' " +
                                   "WITH OPTIONS = {'similarity_function' : 'euclidean'}";
@@ -194,7 +206,9 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
                                                           t.getClass().getName().contains(FeatureNeedsIndexRebuildException.class.getName()) &&
                                                           t.getMessage().contains(expectedErrorMessage));
             cluster.schemaChange(createIndexQuery);
-            SAIUtil.assertIndexBuildFailed(cluster.get(1), cluster.get(2), keyspace, "ann_idx");
+            await().dontCatchUncaughtExceptions()
+                   .atMost(60, TimeUnit.SECONDS)
+                   .untilAsserted(() -> SAIUtil.assertIndexBuildFailed(cluster.get(1), cluster.get(2), keyspace, "ann_idx"));
         }
         cluster.schemaChange("DROP INDEX IF EXISTS " + keyspace + ".ann_idx");
     }
@@ -255,6 +269,82 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
                       .hasMessageContaining(String.format(QueryController.INDEX_VERSION_DOES_NOT_SUPPORT_BM25, index));
         }
         cluster.get(1).runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.LATEST));
+    }
+
+    /**
+     * Test that ordering by an index on a table with clustering columns is supported with on-disk format versions from
+     * {@link Version#ROW_AWARE_EARLIEST}. Older versions index partitions rather than rows, so they should reject these
+     * queries with {@link RequestFailureReason#FEATURE_NEEDS_INDEX_REBUILD} errors, whether the other indexes of the
+     * query match any rows or not. Tables without clustering columns are supported with all versions.
+     */
+    @Test
+    public void testOrdering()
+    {
+        // only the default keyspace, whose second node uses the tested version: tables in every keyspace make the debug
+        // reference leak detector too slow to stop when the cluster is closed
+        testOrdering(KEYSPACE, version);
+    }
+
+    private void testOrdering(String keyspace, Version version)
+    {
+        cluster.schemaChange("CREATE TABLE " + keyspace + ".wide (pk int, c int, val int, a int, PRIMARY KEY(pk, c))");
+        cluster.schemaChange("CREATE CUSTOM INDEX wide_val_idx ON " + keyspace + ".wide(val) USING 'StorageAttachedIndex'");
+        cluster.schemaChange("CREATE CUSTOM INDEX wide_a_idx ON " + keyspace + ".wide(a) USING 'StorageAttachedIndex'");
+        cluster.schemaChange("CREATE TABLE " + keyspace + ".skinny (pk int PRIMARY KEY, val int, a int)");
+        cluster.schemaChange("CREATE CUSTOM INDEX skinny_val_idx ON " + keyspace + ".skinny(val) USING 'StorageAttachedIndex'");
+        cluster.schemaChange("CREATE CUSTOM INDEX skinny_a_idx ON " + keyspace + ".skinny(a) USING 'StorageAttachedIndex'");
+        SAIUtil.waitForIndexQueryableOnAllNodes(cluster, keyspace);
+
+        // Enough partitions to have data in both nodes. The values of a partition decrease with the clustering.
+        ICoordinator coordinator = cluster.coordinator(1);
+        for (int pk = 0; pk < 10; pk++)
+        {
+            coordinator.execute("INSERT INTO " + keyspace + ".skinny (pk, val, a) VALUES (?, ?, ?)", ALL, pk, 9 - pk, pk % 2);
+            for (int c = 0; c < 4; c++)
+                coordinator.execute("INSERT INTO " + keyspace + ".wide (pk, c, val, a) VALUES (?, ?, ?, ?)", ALL, pk, c, pk * 10 + 3 - c, c % 2);
+        }
+        cluster.forEach(node -> node.flush(keyspace));
+
+        String orderQuery = "SELECT pk, c FROM " + keyspace + ".wide ORDER BY val ASC LIMIT 3";
+        String hybridQuery = "SELECT pk, c FROM " + keyspace + ".wide WHERE a = 0 ORDER BY val ASC LIMIT 3";
+        String noMatchQuery = "SELECT pk, c FROM " + keyspace + ".wide WHERE a = 7 ORDER BY val ASC LIMIT 3";
+
+        if (version.onOrAfter(Version.ROW_AWARE_EARLIEST))
+        {
+            assertRows(coordinator.execute(orderQuery, ALL), row(0, 3), row(0, 2), row(0, 1));
+            assertRows(coordinator.execute(hybridQuery, ALL), row(0, 2), row(0, 0), row(1, 2));
+            assertRows(coordinator.execute(noMatchQuery, ALL));
+        }
+        else
+        {
+            for (String query : new String[]{ orderQuery, hybridQuery, noMatchQuery })
+                Assertions.assertThatThrownBy(() -> coordinator.execute(query, ALL))
+                          .hasMessageContaining(RequestFailureReason.FEATURE_NEEDS_INDEX_REBUILD.name());
+        }
+
+        // Tables without clustering columns are supported in all versions
+        assertRows(coordinator.execute("SELECT pk FROM " + keyspace + ".skinny ORDER BY val ASC LIMIT 3", ALL), row(9), row(8), row(7));
+        assertRows(coordinator.execute("SELECT pk FROM " + keyspace + ".skinny WHERE a = 0 ORDER BY val ASC LIMIT 2", ALL), row(8), row(6));
+
+        // Test with the coordinator also using the tested version.
+        // In this case the query will fail with a meaningful error message, instead of generic per-node error codes.
+        String versionString = version.toString();
+        cluster.get(1).runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.parse(versionString), VERSIONS_PER_KEYSPACE));
+        if (version.onOrAfter(Version.ROW_AWARE_EARLIEST))
+        {
+            assertRows(coordinator.execute(orderQuery, ALL), row(0, 3), row(0, 2), row(0, 1));
+        }
+        else
+        {
+            for (String query : new String[]{ orderQuery, hybridQuery, noMatchQuery })
+                Assertions.assertThatThrownBy(() -> coordinator.execute(query, ALL))
+                          .hasMessageContaining("Ordering with index wide_val_idx isn't supported on table " + keyspace + ".wide")
+                          .hasMessageContaining("Those versions index partitions rather than rows");
+        }
+        cluster.get(1).runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.LATEST));
+
+        cluster.schemaChange("DROP TABLE " + keyspace + ".wide");
+        cluster.schemaChange("DROP TABLE " + keyspace + ".skinny");
     }
 
     /**

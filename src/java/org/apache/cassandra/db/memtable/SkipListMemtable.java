@@ -47,6 +47,7 @@ import org.apache.cassandra.db.partitions.BTreePartitionUpdate;
 import org.apache.cassandra.db.partitions.BTreePartitionUpdater;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
@@ -195,14 +196,26 @@ public class SkipListMemtable extends AbstractAllocatorMemtable
             }
         }
 
-        BTreePartitionUpdater updater = previous.addAll(BTreePartitionUpdate.asBTreeUpdate(update), cloner, opGroup, indexer);
-        updateMin(minTimestamp, update.stats().minTimestamp);
-        updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
-        liveDataSize.addAndGet(initialSize + updater.dataSize);
-        columnsCollector.update(update.columns());
-        statsCollector.update(update.stats());
-        currentOperations.addAndGet(update.operationCount());
+        // EncodingStats uses a synthetic epoch for no local deletion time. The minimum goes down before the update
+        // is visible, for the reads that purge the tombstones older than it
+        if (update.stats().minLocalDeletionTime != EncodingStats.NO_STATS.minLocalDeletionTime)
+            updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
+        long addedSize = initialSize;
+        BTreePartitionUpdater updater = previous.addAll(BTreePartitionUpdate.asBTreeUpdate(update), cloner, opGroup, indexer, applied -> {
+            updateMin(minTimestamp, update.stats().minTimestamp);
+            liveDataSize.addAndGet(addedSize + applied.dataSize);
+            columnsCollector.update(update.columns());
+            statsCollector.update(update.stats());
+            currentOperations.addAndGet(update.operationCount());
+        });
         return updater.colUpdateTimeDelta;
+    }
+
+    @Override
+    public boolean appliesUpdatesAtomicallyOnRequest()
+    {
+        // AtomicBTreePartition.addAll merges and applies such an update under the partition's lock.
+        return true;
     }
 
     @Override
@@ -427,7 +440,7 @@ public class SkipListMemtable extends AbstractAllocatorMemtable
         {
             long minLocalDeletionTime = Long.MAX_VALUE;
             for (AtomicBTreePartition partition : source.values())
-                minLocalDeletionTime = Math.min(minLocalDeletionTime, partition.stats().minLocalDeletionTime);
+                minLocalDeletionTime = EncodingStats.mergeMinLocalDeletionTime(minLocalDeletionTime, partition.stats());
 
             return minLocalDeletionTime;
         }

@@ -65,33 +65,86 @@ public class KeyRangeTermIterator extends KeyRangeIterator
     }
 
 
-    @SuppressWarnings("resource")
     public static KeyRangeTermIterator build(final Expression e, QueryView view, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, boolean defer)
     {
-        KeyRangeIterator rangeIterator = buildRangeIterator(e, view, keyRange, queryContext, defer);
+        return build(e, view, keyRange, queryContext, defer, true);
+    }
+
+    /**
+     * @param allowSubtraction whether a negative expression may get its keys by subtracting the keys of the rows that
+     *                         match the negated expression from all the keys (see
+     *                         {@link org.apache.cassandra.index.sai.IndexContext#canSubtractMatches})
+     */
+    @SuppressWarnings("resource")
+    public static KeyRangeTermIterator build(final Expression e, QueryView view, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, boolean defer, boolean allowSubtraction)
+    {
+        Expression searched = e.withoutUnindexedEmptyBounds();
+        KeyRangeIterator rangeIterator = searched == null
+                                         ? KeyRangeIterator.empty()
+                                         : buildRangeIterator(searched.searchedRanges(), view, keyRange, queryContext, defer, allowSubtraction);
         return new KeyRangeTermIterator(rangeIterator, view.sstableIndexes, queryContext);
     }
 
-    private static KeyRangeIterator buildRangeIterator(final Expression e, QueryView view, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, boolean defer)
+    private static KeyRangeIterator buildRangeIterator(List<Expression> ranges, QueryView view, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, boolean defer, boolean allowSubtraction)
+    {
+        if (ranges.size() == 1)
+            return buildRangeIterator(ranges.get(0), view, keyRange, queryContext, defer, allowSubtraction);
+
+        List<KeyRangeIterator> iterators = new ArrayList<>(ranges.size());
+        try
+        {
+            for (Expression range : ranges)
+                iterators.add(buildRangeIterator(range, view, keyRange, queryContext, defer, allowSubtraction));
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(iterators);
+            throw t;
+        }
+        return KeyRangeUnionIterator.build(iterators);
+    }
+
+    private static boolean hasApacheIndex(QueryView view)
+    {
+        for (SSTableIndex index : view.sstableIndexes)
+            if (index.getVersion().isApache())
+                return true;
+        return false;
+    }
+
+    private static KeyRangeIterator buildRangeIterator(final Expression e, QueryView view, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, boolean defer, boolean allowSubtraction)
     {
         final List<KeyRangeIterator> tokens = new ArrayList<>(1 + view.sstableIndexes.size());
 
-        KeyRangeIterator memtableIterator = e.context.searchMemtable(queryContext, view.memtableIndexes, e, keyRange);
+        // A negation subtracts, per source, the keys matching the negated expression; a row that doesn't match is
+        // still found through a source holding a fragment of it that doesn't match. Apache-written indexes leave out
+        // fragments without live data, so with one of them no source subtracts: the coordinator filters the rows.
+        boolean subtractMatches = allowSubtraction && e.getOp().isNonEquality() && !hasApacheIndex(view);
+
+        KeyRangeIterator memtableIterator = e.context.searchMemtable(queryContext, view.memtableIndexes, e, keyRange, subtractMatches);
         if (memtableIterator != null)
             tokens.add(memtableIterator);
 
         for (final SSTableIndex index : view.sstableIndexes)
         {
+            KeyRangeIterator keyIterator = null;
             try
             {
                 queryContext.checkpoint();
                 queryContext.addSstablesHit(1);
                 assert !index.isReleased();
 
-                KeyRangeIterator keyIterator = index.search(e, keyRange, queryContext, defer);
+                keyIterator = index.search(e, keyRange, queryContext, defer, subtractMatches);
 
-                if (keyIterator == null || !keyIterator.hasNext())
+                if (keyIterator == null)
                     continue;
+
+                // hasNext() reads the first key, which can time out
+                if (!keyIterator.hasNext())
+                {
+                    FileUtils.closeQuietly(keyIterator);
+                    continue;
+                }
 
                 tokens.add(keyIterator);
             }
@@ -100,7 +153,9 @@ public class KeyRangeTermIterator extends KeyRangeIterator
                 if (logger.isDebugEnabled() && !(e1 instanceof AbortedOperationException))
                     logger.debug(String.format("Failed search an index %s, skipping.", index.getSSTable()), e1);
 
-                // Close the iterators that were successfully opened before the error
+                // Close the iterators that were successfully opened before the error, and the one that failed
+                if (keyIterator != null && !tokens.contains(keyIterator))
+                    FileUtils.closeQuietly(keyIterator);
                 FileUtils.closeQuietly(tokens);
 
                 throw Throwables.cleaned(e1);

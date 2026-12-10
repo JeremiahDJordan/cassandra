@@ -19,10 +19,14 @@
 package org.apache.cassandra.distributed.test.sai;
 
 import java.io.IOException;
+import java.util.Collection;
 
 import org.junit.AfterClass;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
@@ -34,9 +38,19 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 
+@RunWith(Parameterized.class)
 public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
 {
     private static Cluster CLUSTER;
+
+    @Parameterized.Parameter
+    public boolean nonStrict;
+
+    @Parameterized.Parameters(name = "nonStrict={0}")
+    public static Collection<Object[]> parameters()
+    {
+        return SAIUtil.nonStrictReplicaFilteringModes();
+    }
 
     @BeforeClass
     public static void setUpCluster() throws IOException
@@ -156,6 +170,100 @@ public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
         // don't post-filter at the coordinator with no regular column predicates in the query.
         String select = withKeyspace("SELECT pk0, ck0, ck1, s0, s1 FROM %s." + table + " WHERE ck1 = 2" + (sai ? "" : " ALLOW FILTERING"));
         assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL), row(0, 1, 2, 6, 7));
+    }
+
+    @Test
+    public void testRangeTombstoneWithStaticSAI()
+    {
+        testRangeTombstoneWithStatic(true);
+    }
+
+    @Test
+    public void testRangeTombstoneWithStatic()
+    {
+        testRangeTombstoneWithStatic(false);
+    }
+
+    private void testRangeTombstoneWithStatic(boolean sai)
+    {
+        String table = "range_tombstone_with_static" + (sai ? "_sai" : "");
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s." + table + " (pk0 int, ck0 boolean, ck1 double, s1 int static, v0 boolean," + " PRIMARY KEY (pk0, ck0, ck1)) WITH read_repair = 'NONE'"));
+        disableCompaction(CLUSTER, KEYSPACE, table);
+
+        if (sai)
+        {
+            CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(s1) USING 'sai'"));
+            SAIUtil.waitForIndexQueryableOnFirstNode(CLUSTER, KEYSPACE);
+        }
+
+        // Node 3 gets a row at ck0=false with an old s1 value. This will be locally live but globally dead once the range tombstone on node 2 is considered.
+        CLUSTER.get(3).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk0, ck0, ck1, s1, v0) VALUES (1, false, 1.0, 99, false) USING TIMESTAMP 1"));
+
+        // Node 2 gets a range tombstone covering all rows (ck0 is boolean, <= true covers everything). Nodes 1 and 3 never receive this.
+        CLUSTER.get(2).executeInternal(withKeyspace("DELETE FROM %s." + table + " USING TIMESTAMP 2 WHERE pk0 = 1 AND ck0 <= true"));
+
+        // Node 2 also gets a new surviving row at ck0=true with a new s1 value. This is the only row that should be visible after reconciliation.
+        CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk0, ck0, ck1, s1, v0) VALUES (1, true, 5.0, 42, true) USING TIMESTAMP 3"));
+
+        // The query on s1=42 should return only the single surviving row, and the first pass input to RFP get exactly that.
+        // However, since there is an unresolved static, RFP completion reads for nodes 1 and 3 must read the entire partition.
+        // This returns the rows written before the deletion, which never arrived there. If the range tombstone from
+        // node 2 is not included in the first pass query, it will not be available to shadow the logically deleted rows.
+        String select = withKeyspace("SELECT ck0, ck1 FROM %s." + table + " WHERE s1 = 42" + (sai ? "" : " ALLOW FILTERING"));
+        assertRows(CLUSTER.coordinator(1).executeWithPaging(select, ALL, 1), row(true, 5.0));
+    }
+
+    @Test
+    public void testPagedStaticAndRegularMatchOnDifferentReplicas()
+    {
+        String table = "paged_static_and_regular";
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s." + table + " (pk0 int, ck0 int, s0 int static, v0 int, PRIMARY KEY (pk0, ck0)) WITH read_repair = 'NONE'"));
+
+        // Only node 1 has the static value. Row 2 is only on node 2 and matches with node 1's static row, but the
+        // page after row 1 has no match on either replica's own data.
+        CLUSTER.get(1).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk0, ck0, s0, v0) VALUES (0, 1, 1, 1) USING TIMESTAMP 1"));
+        CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk0, ck0, v0) VALUES (0, 2, 1) USING TIMESTAMP 1"));
+
+        // The static value is on node 1 alone and the row on node 2 alone.
+        CLUSTER.get(1).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk0, s0) VALUES (1, 2) USING TIMESTAMP 1"));
+        CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk0, ck0, v0) VALUES (1, 1, 1) USING TIMESTAMP 1"));
+
+        String select = withKeyspace("SELECT pk0, ck0 FROM %s." + table + " WHERE s0 = 1 AND v0 = 1 ALLOW FILTERING");
+        assertRows(CLUSTER.coordinator(1).execute(select, ALL), row(0, 1), row(0, 2));
+        assertRows(CLUSTER.coordinator(1).executeWithPaging(select, ALL, 1), row(0, 1), row(0, 2));
+
+        select = withKeyspace("SELECT pk0, ck0 FROM %s." + table + " WHERE pk0 = 0 AND s0 = 1 AND v0 = 1 ALLOW FILTERING");
+        assertRows(CLUSTER.coordinator(1).executeWithPaging(select, ALL, 1), row(0, 1), row(0, 2));
+
+        select = withKeyspace("SELECT pk0, ck0 FROM %s." + table + " WHERE s0 = 2 AND v0 = 1 ALLOW FILTERING");
+        assertRows(CLUSTER.coordinator(1).execute(select, ALL), row(1, 1));
+        assertRows(CLUSTER.coordinator(1).executeWithPaging(select, ALL, 1), row(1, 1));
+    }
+
+    @Test
+    public void testRowSplitBetweenReplicasReturningOnlyTheStaticRow()
+    {
+        String table = "split_row_static_only";
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s." + table + " (pk0 int, ck0 int, s0 int static, v0 int, v1 int, PRIMARY KEY (pk0, ck0)) WITH read_repair = 'NONE'"));
+
+        // Every node has the static value. Row 1 only matches with the columns of nodes 1 and 2, which have no
+        // matching row of their own, and row 2 is on node 3 alone.
+        for (int node = 1; node <= 3; node++)
+            CLUSTER.get(node).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk0, s0) VALUES (0, 1) USING TIMESTAMP 1"));
+        CLUSTER.get(1).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk0, ck0, v0) VALUES (0, 1, 1) USING TIMESTAMP 1"));
+        CLUSTER.get(2).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk0, ck0, v1) VALUES (0, 1, 1) USING TIMESTAMP 1"));
+        CLUSTER.get(3).executeInternal(withKeyspace("INSERT INTO %s." + table + " (pk0, ck0, v0, v1) VALUES (0, 2, 1, 1) USING TIMESTAMP 1"));
+
+        String select = withKeyspace("SELECT pk0, ck0 FROM %s." + table + " WHERE s0 = 1 AND v0 = 1 AND v1 = 1 ALLOW FILTERING");
+        assertRows(CLUSTER.coordinator(1).execute(select, ALL), row(0, 1), row(0, 2));
+    }
+
+    @Before
+    public void setUp()
+    {
+        SAIUtil.setNonStrictReplicaFiltering(CLUSTER, nonStrict);
+        CLUSTER.schemaChange("DROP KEYSPACE IF EXISTS " + KEYSPACE);
+        init(CLUSTER, 3);
     }
 
     @AfterClass

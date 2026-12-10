@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Predicates;
@@ -39,10 +40,12 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.RegularAndStaticColumns;
@@ -61,7 +64,10 @@ import org.apache.cassandra.db.partitions.TriePartitionUpdaterLegacyIndex;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.db.rows.ColumnData;
+import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -84,6 +90,7 @@ import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.metrics.TrieMemtableMetricsView;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -104,7 +111,7 @@ import org.github.jamm.Unmetered;
 /// The implementation is described in detail in [TrieMemtable.md](./TrieMemtable.md).
 ///
 /// The configuration takes a single parameter:
-/// - shards: the number of shards to split into, defaulting to the number of CPU cores.
+/// - shards: the number of shards to split into, defaulting to 8 per available processor.
 /// Also see [Memtable_API.md](./Memtable_API.md).
 public class TrieMemtable extends AbstractShardedMemtable
 {
@@ -121,6 +128,9 @@ public class TrieMemtable extends AbstractShardedMemtable
     public static volatile boolean SHARD_LOCK_FAIRNESS = CassandraRelevantProperties.TRIE_MEMTABLE_SHARD_LOCK_FAIRNESS.getBoolean();
 
     public static final String TRIE_MEMTABLE_CONFIG_OBJECT_NAME = "org.apache.cassandra.db:type=TrieMemtableConfig";
+
+    /// Shards per available processor when no shard count is configured. Writes to a shard are serialized by its lock.
+    private static final int AUTO_SHARDS_PER_PROCESSOR = 8;
 
     static
     {
@@ -148,11 +158,17 @@ public class TrieMemtable extends AbstractShardedMemtable
     @Unmetered
     private final TableMetadata actualMetadata;
 
+    /// The table's metadata when this memtable was created, i.e. `actualMetadata` without the dropped columns put
+    /// back. Writes are usually built with this same object, which is how `predatesColumnsOf` recognizes them.
+    @Unmetered
+    private final TableMetadata tableMetadataAtCreation;
+
     TrieMemtable(AtomicReference<CommitLogPosition> commitLogLowerBound, TableMetadataRef metadataRef, Owner owner, Integer shardCountOption)
     {
-        super(commitLogLowerBound, metadataRef, owner, shardCountOption);
+        super(commitLogLowerBound, metadataRef, owner, shardCountOption != null ? shardCountOption : getDefaultShardCount());
         this.metrics = TrieMemtableMetricsView.getOrCreate(metadataRef.keyspace, metadataRef.name);
-        this.actualMetadata = metadataRef.get();
+        this.tableMetadataAtCreation = metadataRef.get();
+        this.actualMetadata = withDroppedColumns(tableMetadataAtCreation);
         this.shards = generatePartitionShards(boundaries.shardCount(), actualMetadata, metrics, owner.readOrdering());
         this.mergedTrie = makeMergedTrie(shards);
         logger.trace("Created memtable with {} shards", this.shards.length);
@@ -181,6 +197,28 @@ public class TrieMemtable extends AbstractShardedMemtable
         return DeletionAwareTrie.mergeDistinct(tries);
     }
 
+    /// The given metadata with the dropped columns that are not columns of the table any more put back as columns, so
+    /// that late writes of cells newer than the drop have a column id in this memtable. Reads and flushes filter the
+    /// dropped columns' data by drop time using the table's current metadata.
+    static TableMetadata withDroppedColumns(TableMetadata metadata)
+    {
+        if (metadata.droppedColumns.isEmpty())
+            return metadata;
+
+        TableMetadata.Builder builder = null;
+        for (DroppedColumn dropped : metadata.droppedColumns.values())
+        {
+            // re-added, or the name is now used by another column
+            if (metadata.getColumn(dropped.column.name) != null)
+                continue;
+            if (builder == null)
+                builder = metadata.unbuild();
+            ColumnMetadata column = dropped.column;
+            builder.addColumn(new ColumnMetadata(column.ksName, column.cfName, column.name, column.type, ColumnMetadata.NO_POSITION, column.kind, null, false));
+        }
+        return builder == null ? metadata : builder.build();
+    }
+
     @Override
     public TableMetadata metadata()
     {
@@ -194,8 +232,18 @@ public class TrieMemtable extends AbstractShardedMemtable
             return true;
         if (reason != ColumnFamilyStore.FlushReason.SCHEMA_CHANGE)
             return false;
-        // If the columns definition changes, we need to flush as we would need to remap column indexes.
-        return !actualMetadata.regularAndStaticColumns().equals(metadata.get().regularAndStaticColumns());
+        // Cells are keyed with the ids of this memtable's columns, so it has to be switched if the columns change
+        // (super.shouldSwitch already switches for every schema change).
+        return !actualMetadata.regularAndStaticColumns().equals(withDroppedColumns(metadata.get()).regularAndStaticColumns());
+    }
+
+    @Override
+    public boolean predatesColumnsOf(PartitionUpdate update)
+    {
+        // Usually one comparison: the update is built with the metadata this memtable was created with. Otherwise,
+        // once the table's metadata has changed, the update can have columns or values of types (ALTER TYPE ... ADD)
+        // this memtable can't take, and the memtable created by the switch has the current metadata.
+        return update.metadata() != tableMetadataAtCreation && metadata.get() != tableMetadataAtCreation;
     }
 
     @Override
@@ -245,6 +293,14 @@ public class TrieMemtable extends AbstractShardedMemtable
     }
 
     @Override
+    public boolean appliesUpdatesAtomically()
+    {
+        // A failed merge leaves the trie without any of the update's rows and deletions, and put() completes the index
+        // transaction under the shard lock.
+        return true;
+    }
+
+    @Override
     @VisibleForTesting
     public void overwriteAllData()
     {
@@ -264,6 +320,10 @@ public class TrieMemtable extends AbstractShardedMemtable
     @Override
     public long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup)
     {
+        // EncodingStats uses a synthetic epoch for no local deletion time. The minimum goes down before the update is
+        // visible, for the reads that purge the tombstones older than it
+        if (update.stats().minLocalDeletionTime != EncodingStats.NO_STATS.minLocalDeletionTime)
+            updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
         DecoratedKey key = update.partitionKey();
         MemtableShard shard = shards[boundaries.getShardForKey(key)];
         long colUpdateTimeDelta = shard.put(update, indexer, opGroup);
@@ -306,6 +366,33 @@ public class TrieMemtable extends AbstractShardedMemtable
         return total;
     }
 
+    /// The size of a row measured the way [TriePartitionUpdater] adds to [#getLiveDataSize]: the primary key liveness,
+    /// the deletions and the cells without their paths. Rows are read back as `BTreeRow`s (CNDB-19778), whose
+    /// [Row#dataSize] also counts the clustering and cell paths and would make [Memtable#estimateRowCount] underestimate.
+    @Override
+    protected long rowDataSizeForEstimate(Row row)
+    {
+        long size = row.primaryKeyLivenessInfo().dataSize();
+        if (!row.deletion().isLive())
+            size += row.deletion().time().dataSize();
+        for (ColumnData cd : row)
+        {
+            if (cd.column().isSimple())
+            {
+                size += ((Cell<?>) cd).dataSizeWithoutPath();
+            }
+            else
+            {
+                ComplexColumnData complex = (ComplexColumnData) cd;
+                if (!complex.complexDeletion().isLive())
+                    size += complex.complexDeletion().dataSize();
+                for (Cell<?> cell : complex)
+                    size += cell.dataSizeWithoutPath();
+            }
+        }
+        return size;
+    }
+
     @Override
     public long operationCount()
     {
@@ -341,15 +428,6 @@ public class TrieMemtable extends AbstractShardedMemtable
         for (MemtableShard shard : shards)
             min =  EncodingStats.mergeMinTimestamp(min, shard.stats);
         return min != EncodingStats.NO_STATS.minTimestamp ? min : NO_MIN_TIMESTAMP;
-    }
-
-    @Override
-    public long getMinLocalDeletionTime()
-    {
-        long min = Long.MAX_VALUE;
-        for (MemtableShard shard : shards)
-            min =  EncodingStats.mergeMinLocalDeletionTime(min, shard.stats);
-        return min;
     }
 
     @Override
@@ -459,9 +537,11 @@ public class TrieMemtable extends AbstractShardedMemtable
     public Cell<?> getCellForKey(DecoratedKey partitionKey, Clustering<?> clustering, ColumnMetadata column)
     {
         TableMetadata metadata = metadata();
+        // The clustering can be a value of the table's current types, see TrieBackedPartition.path.
+        ClusteringComparator comparator = this.metadata.get().comparator;
         ByteComparable key = v -> ByteSource.concat(
             partitionKey.asComparableBytes(v),
-            metadata.comparator.asByteComparable(clustering).asComparableBytes(v),
+            comparator.asByteComparable(clustering).asComparableBytes(v),
             TrieBackedRow.columnKey(clustering == Clustering.STATIC_CLUSTERING ? metadata.staticColumns()
                                                                                : metadata.regularColumns(),
                                     column));
@@ -507,9 +587,11 @@ public class TrieMemtable extends AbstractShardedMemtable
 
     static final int PARTITIONDATA_OFFSET_ROW_COUNT = 0;
     static final int PARTITIONDATA_OFFSET_TOMBSTONE_COUNT = 4;
+    static final int PARTITIONDATA_OFFSET_MAX_DELETION_TIMESTAMP = 8;
 
-    /// Metadata object signifying the root node of a partition. Stores row and tombstone counts in a trie cell,
-    /// as well as a link to the owning subrange, which is used for compiling encoding statistics and column sets.
+    /// Metadata object signifying the root node of a partition. Stores row and tombstone counts and a bound of the
+    /// deletion timestamps in a trie cell, as well as a link to the owning subrange, which is used for compiling
+    /// encoding statistics and column sets.
     ///
     /// Descends from [TrieBackedPartition.PartitionMarker] to permit tail tries to be passed directly to
     /// [TrieBackedPartition].
@@ -560,6 +642,18 @@ public class TrieMemtable extends AbstractShardedMemtable
         public void markAddedTombstones(int howMany)
         {
             buffer.addIntOrdered(inBufferPos + PARTITIONDATA_OFFSET_TOMBSTONE_COUNT, howMany);
+        }
+
+        /// An upper bound of the timestamps of the deletions merged into the partition, 0 if there are none.
+        public long maxDeletionTimestamp()
+        {
+            return buffer.getLong(inBufferPos + PARTITIONDATA_OFFSET_MAX_DELETION_TIMESTAMP);
+        }
+
+        public void raiseMaxDeletionTimestamp(@Nullable DeletionTime deletion)
+        {
+            if (deletion != null && deletion.markedForDeleteAt() > maxDeletionTimestamp())
+                buffer.putLongOrdered(inBufferPos + PARTITIONDATA_OFFSET_MAX_DELETION_TIMESTAMP, deletion.markedForDeleteAt());
         }
 
         @Override
@@ -736,8 +830,9 @@ public class TrieMemtable extends AbstractShardedMemtable
 
         public long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup)
         {
-            // If the update is not TriePartitionUpdate, convert it to one before taking the lock.
-            DeletionAwareTrie<Object, TrieTombstoneMarker> mergableTrie = TriePartitionUpdate.asMergableTrie(update);
+            // If the update is not TriePartitionUpdate, convert it to one before taking the lock. The cells are keyed
+            // with the column ids of this memtable's metadata, which the update may not have been built with.
+            TriePartitionUpdate.Mergable mergable = TriePartitionUpdate.asMergable(update, metadata);
 
             boolean locked = writeLock.tryLock();
             if (locked)
@@ -758,25 +853,37 @@ public class TrieMemtable extends AbstractShardedMemtable
                 // Merge columns before applying the update, because a reader may otherwise miss a column.
                 columns = columns.mergeTo(update.columns());
 
+                Throwable mergeFailure = null;
                 try
                 {
                     this.cellDataBufferManager.opOrderGroup = opGroup;
                     int partitionsAdded = mergeUpdate(data,
                                                       allocator,
-                                                      mergableTrie,
+                                                      mergable.trie,
+                                                      mergable.minTimestamp,
                                                       indexer,
                                                       opGroup,
                                                       updater);
                     partitionCount += partitionsAdded;
+                    // A failed merge leaves the trie unchanged, so the update's effects must not be applied.
+                    updateLiveDataSize(updater.dataSize);
+                    updateMinTimestamp(update.stats().minTimestamp);
+                    updateCurrentOperations(update.operationCount());
+                    stats = stats.mergeWith(update.stats());
+                }
+                catch (Throwable t)
+                {
+                    mergeFailure = t;
+                    throw t;
                 }
                 finally
                 {
-                    indexer.commit();
-                    updateMinTimestamp(update.stats().minTimestamp);
-                    updateLiveDataSize(updater.dataSize);
-                    updateCurrentOperations(update.operationCount());
-
-                    stats = stats.mergeWith(update.stats());
+                    // A failed merge leaves the trie without any of the update's rows and deletions, so the indexes
+                    // must not see it either.
+                    if (mergeFailure == null)
+                        indexer.commit();
+                    else
+                        abortIndexTransaction(indexer, mergeFailure);
                 }
                 this.cellDataBufferManager.opOrderGroup = null;
             }
@@ -849,6 +956,7 @@ public class TrieMemtable extends AbstractShardedMemtable
     static int mergeUpdate(InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> dataTrie,
                            MemtableAllocator allocator,
                            DeletionAwareTrie<Object, TrieTombstoneMarker> updateTrie,
+                           long minTimestamp,
                            UpdateTransaction indexer,
                            OpOrder.Group opGroup,
                            TriePartitionUpdater updater)
@@ -861,7 +969,7 @@ public class TrieMemtable extends AbstractShardedMemtable
         long offHeap = dataTrie.isEmpty() ? 0 : dataTrie.usedSizeOffHeap();
         try
         {
-            updater.mergeUpdate(updateTrie);
+            updater.mergeUpdate(updateTrie, minTimestamp);
         }
         catch (TrieSpaceExhaustedException e)
         {
@@ -931,7 +1039,7 @@ public class TrieMemtable extends AbstractShardedMemtable
                                                    long minLocalDeletionTime)
         {
             this.iter = new PartitionIterator(source, metadata, droppedColumnsSource, copyToHeap);
-            this.metadata = metadata;
+            this.metadata = droppedColumnsSource;
             this.columnFilter = columnFilter;
             this.dataRange = dataRange;
             this.minLocalDeletionTime = minLocalDeletionTime;
@@ -960,6 +1068,11 @@ public class TrieMemtable extends AbstractShardedMemtable
 
             return filter.getUnfilteredRowIterator(columnFilter, partition);
         }
+    }
+
+    public static int getDefaultShardCount()
+    {
+        return defaultShardCount(AUTO_SHARDS_PER_PROCESSOR);
     }
 
     public static Factory factory(Map<String, String> optionsCopy)
@@ -1003,7 +1116,7 @@ public class TrieMemtable extends AbstractShardedMemtable
         @Override
         public String getDefaultShardCount()
         {
-            return AbstractShardedMemtable.SHARDED_MEMTABLE_CONFIG.getDefaultShardCount();
+            return Integer.toString(TrieMemtable.getDefaultShardCount());
         }
 
         @Override
@@ -1235,6 +1348,7 @@ public class TrieMemtable extends AbstractShardedMemtable
                 // We are making a copy of another PartitionData object.
                 buffer.putIntOrdered(inBufferPos + PARTITIONDATA_OFFSET_ROW_COUNT, partitionData.rowCountIncludingStatic());
                 buffer.putIntOrdered(inBufferPos + PARTITIONDATA_OFFSET_TOMBSTONE_COUNT, partitionData.tombstoneCount());
+                buffer.putLongOrdered(inBufferPos + PARTITIONDATA_OFFSET_MAX_DELETION_TIMESTAMP, partitionData.maxDeletionTimestamp());
             }
             return TYPE_PARTITION_DATA;
         }
@@ -1531,6 +1645,12 @@ public class TrieMemtable extends AbstractShardedMemtable
         public ByteBuffer load(long address, int length)
         {
             return MemoryUtil.getByteBuffer(address, length, ByteOrder.BIG_ENDIAN);
+        }
+
+        @Override
+        public void copy(long address, int length, byte[] dst)
+        {
+            MemoryUtil.getBytes(address, dst, 0, length);
         }
 
         @Override

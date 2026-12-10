@@ -161,7 +161,7 @@ public class BTreeRow extends AbstractRow
 
     private static long minDeletionTime(Cell<?> cell)
     {
-        return cell.isTombstone() ? Long.MIN_VALUE : cell.localDeletionTime();
+        return cell.minDeletionTime();
     }
 
     private static long minDeletionTime(LivenessInfo info)
@@ -400,7 +400,7 @@ public class BTreeRow extends AbstractRow
             boolean isShadowed = mayHaveShadowed && activeDeletion.deletes(cell);
             boolean isSkippable = !queriedByUserTester.test(column);
 
-            if (isForDropped || isShadowed || (isSkippable && cell.timestamp() < rowLiveness.timestamp()))
+            if (isForDropped || isShadowed || (isSkippable && DeserializationHelper.dropsOlderNotQueriedCells(rowLiveness) && cell.timestamp() < rowLiveness.timestamp()))
                 return null;
 
             // We should apply the same "optimization" as in Cell.deserialize to avoid discrepances
@@ -485,18 +485,34 @@ public class BTreeRow extends AbstractRow
 
     public Row purge(DeletionPurger purger, long nowInSec, boolean enforceStrictLiveness)
     {
+        // when enforceStrictLiveness is set, a row is considered dead when it's PK liveness info is not present;
+        // PURGE_ALL is only used on complete rows, so it drops such a row
+        if (enforceStrictLiveness && purger == DeletionPurger.PURGE_ALL && primaryKeyLivenessInfo.isEmpty())
+            return null;
+
         if (!hasDeletion(nowInSec))
             return this;
 
         LivenessInfo newInfo = purger.shouldPurge(primaryKeyLivenessInfo, nowInSec) ? LivenessInfo.EMPTY : primaryKeyLivenessInfo;
         Deletion newDeletion = purger.shouldPurge(deletion.time()) ? Deletion.LIVE : deletion;
 
-        // when enforceStrictLiveness is set, a row is considered dead when it's PK liveness info is not present
-        if (enforceStrictLiveness && newDeletion.isLive() && newInfo.isEmpty())
-            return null;
-
-        Function<ColumnData, ColumnData> columnDataPurger = (cd) -> cd.purge(purger, nowInSec);
+        // other purges can see a part of a row whose liveness info is in another sstable, so they only drop the live
+        // data of a row whose own liveness info they purged, and keep its remaining deletions
+        boolean purgedLiveness = enforceStrictLiveness && newDeletion.isLive() && newInfo.isEmpty()
+                                 && !primaryKeyLivenessInfo.isEmpty();
+        Function<ColumnData, ColumnData> columnDataPurger = purgedLiveness
+                                                            ? (cd) -> deletionsOnly(cd.purge(purger, nowInSec))
+                                                            : (cd) -> cd.purge(purger, nowInSec);
         return update(newInfo, newDeletion, BTree.transformAndFilter(btree, columnDataPurger));
+    }
+
+    private static ColumnData deletionsOnly(ColumnData cd)
+    {
+        if (cd == null || cd.column().isSimple())
+            return cd == null || ((Cell<?>) cd).isTombstone() ? cd : null;
+
+        BTreeComplexColumn complex = (BTreeComplexColumn) cd;
+        return complex.transformAndFilter(complex.complexDeletion(), (cell) -> cell.isTombstone() ? cell : null);
     }
 
     public Row purgeDataOlderThan(long timestamp, boolean enforceStrictLiveness)
@@ -562,8 +578,10 @@ public class BTreeRow extends AbstractRow
     @Override
     public int liveDataSize(long nowInSec)
     {
+        // Match Filter's replacement of expired row liveness with EMPTY before pager-side counting.
+        LivenessInfo liveLivenessInfo = primaryKeyLivenessInfo.isLive(nowInSec) ? primaryKeyLivenessInfo : LivenessInfo.EMPTY;
         int dataSize = clustering.dataSize()
-                       + primaryKeyLivenessInfo.dataSize()
+                       + liveLivenessInfo.dataSize()
                        + deletion.dataSize();
 
         return Ints.checkedCast(accumulate((cd, v) -> v + cd.liveDataSize(nowInSec), dataSize));
@@ -576,7 +594,7 @@ public class BTreeRow extends AbstractRow
                         + clustering.unsharedHeapSize()
                         + primaryKeyLivenessInfo.unsharedHeapSize()
                         + deletion.unsharedHeapSize()
-                        + BTree.sizeOfStructureOnHeap(btree);
+                        + BTree.sizeOnHeapOf(btree);
 
         return accumulate((cd, v) -> v + cd.unsharedHeapSize(), heapSize);
     }
@@ -587,7 +605,7 @@ public class BTreeRow extends AbstractRow
                         + clustering.unsharedHeapSizeExcludingData()
                         + primaryKeyLivenessInfo.unsharedHeapSize()
                         + deletion.unsharedHeapSize()
-                        + BTree.sizeOfStructureOnHeap(btree);
+                        + BTree.sizeOnHeapOf(btree);
 
         return accumulate((cd, v) -> v + cd.unsharedHeapSizeExcludingData(), heapSize);
     }
@@ -677,6 +695,11 @@ public class BTreeRow extends AbstractRow
 
         DeletionTime deletion = rowDeletion.time();
         Object[] tree = mergeRowBTrees(reconcileF, existingBtree, updateBtree, deletion, this.deletion().time());
+        // BTree.update and the reconciler only account the column data (cells and column-tree nodes); the row's
+        // own LivenessInfo/Deletion are not. When they change (e.g. a row tombstone supersedes a live row) the
+        // new objects become memtable-owned and the old ones are released, so account that delta here.
+        reconcileF.onAllocatedOnHeap((livenessInfo.unsharedHeapSize() + rowDeletion.unsharedHeapSize())
+                                     - (this.primaryKeyLivenessInfo().unsharedHeapSize() + this.deletion().unsharedHeapSize()));
         return new BTreeRow(this.clustering, livenessInfo, rowDeletion, tree, minDeletionTime(tree, livenessInfo, deletion));
     }
 
@@ -699,8 +722,15 @@ public class BTreeRow extends AbstractRow
                 else
                 {
                     // The update's deletion shadows part of the existing row. Those cells ARE owned by
-                    // the memtable, so record their removal via retain().
-                    existingBtree = BTree.transformAndFilter(existingBtree, reconciler::retain);
+                    // the memtable, so record their removal via retain(). The retain branch rebuilds the tree
+                    // smaller via BTree.transformAndFilter (node accounting disabled), so report the freed
+                    // structure here, as BTreeRow.Reconciler.merge does on its path.
+                    Object[] retained = BTree.transformAndFilter(existingBtree, reconciler::retain);
+                    if (existingBtree != retained)
+                    {
+                        reconcileF.onAllocatedOnHeap(BTree.sizeOnHeapOf(retained) - BTree.sizeOnHeapOf(existingBtree));
+                        existingBtree = retained;
+                    }
                 }
             }
             return BTree.update(existingBtree, updateBtree, ColumnData.comparator, reconciler);
@@ -781,6 +811,9 @@ public class BTreeRow extends AbstractRow
                     }
                     cells = BTree.update(existingTree, updateTree, existingComplex.column.cellComparator(), (UpdateFunction) reconciler);
                 }
+                // The merged complex column carries maxComplexDeletion in place of the existing column's deletion,
+                // which is counted as owned (BTreeComplexColumn.unsharedHeapSizeExcludingData); account that swap.
+                onAllocatedOnHeap(maxComplexDeletion.unsharedHeapSize() - existingDeletion.unsharedHeapSize());
                 return new BTreeComplexColumn(existingComplex.column, cells, maxComplexDeletion);
             }
         }
@@ -842,8 +875,32 @@ public class BTreeRow extends AbstractRow
                 BTreeComplexColumn existingComplex = (BTreeComplexColumn) existing;
                 if (activeDeletion.supersedes(existingComplex.complexDeletion()))
                 {
-                    Object[] cells = BTree.transformAndFilter(existingComplex.tree(), (ColumnData cd) -> removeShadowed(cd, recordDeletion));
-                    return BTree.isEmpty(cells) ? null : new BTreeComplexColumn(existingComplex.column, cells, DeletionTime.LIVE);
+                    Object[] existingTree = existingComplex.tree();
+                    Object[] cells = BTree.transformAndFilter(existingTree, (ColumnData cd) -> removeShadowed(cd, recordDeletion));
+                    BTreeComplexColumn result = BTree.isEmpty(cells) ? null
+                                                                     : new BTreeComplexColumn(existingComplex.column, cells, DeletionTime.LIVE);
+                    // recordDeletion.delete above releases the shadowed cells only; release the change of the column's
+                    // own structure (cell tree, complex deletion, wrapper), which is counted as owned
+                    // (BTreeComplexColumn.unsharedHeapSizeExcludingData).
+                    if (recordDeletion != ColumnData.noOp)
+                    {
+                        long structureBefore = BTreeComplexColumn.EMPTY_SIZE
+                                               + existingComplex.complexDeletion().unsharedHeapSize()
+                                               + BTree.sizeOnHeapOf(existingTree);
+                        long structureAfter = result == null ? 0 : BTreeComplexColumn.EMPTY_SIZE
+                                                                   + DeletionTime.LIVE.unsharedHeapSize()
+                                                                   + BTree.sizeOnHeapOf(cells);
+                        if (result == null)
+                        {
+                            // The column's data size counts its complex deletion even when live, so release the
+                            // dropped column's deletion (and wrapper) through delete.
+                            BTreeComplexColumn dropped = new BTreeComplexColumn(existingComplex.column, BTree.empty(), existingComplex.complexDeletion());
+                            recordDeletion.delete(dropped);
+                            structureBefore -= dropped.unsharedHeapSizeExcludingData();
+                        }
+                        recordDeletion.onAllocatedOnHeap(structureAfter - structureBefore);
+                    }
+                    return result;
                 }
             }
 
@@ -917,9 +974,21 @@ public class BTreeRow extends AbstractRow
                     return cell;
                 }
 
-                // TODO: relax this in the case our outer provider is sorted (want to delay until remaining changes are
-                // bedded in, as less important; galloping makes it pretty cheap anyway)
-                Arrays.sort(cells, lb, ub, (Comparator<Object>) column.cellComparator());
+                // the cells usually arrive sorted and without duplicates, which one pass can tell
+                Comparator<Object> comparator = (Comparator<Object>) column.cellComparator();
+                boolean mayHaveDuplicates = false;
+                for (int i = lb + 1; i < ub; i++)
+                {
+                    int cmp = comparator.compare(cells[i - 1], cells[i]);
+                    if (cmp > 0)
+                    {
+                        Arrays.sort(cells, lb, ub, comparator);
+                        mayHaveDuplicates = true;
+                        break;
+                    }
+                    mayHaveDuplicates |= cmp == 0;
+                }
+
                 DeletionTime deletion = DeletionTime.LIVE;
                 // Deal with complex deletion (for which we've use "fake" ComplexColumnDeletion cells that we need to remove).
                 // Note that in almost all cases we'll at most one of those fake cell, but the contract of {{Row.Builder.addComplexDeletion}}
@@ -945,7 +1014,7 @@ public class BTreeRow extends AbstractRow
 
                     if (deletion == DeletionTime.LIVE || c.timestamp() >= deletion.markedForDeleteAt())
                     {
-                        if (previous != null && column.cellComparator().compare(previous, c) == 0)
+                        if (mayHaveDuplicates && previous != null && comparator.compare(previous, c) == 0)
                         {
                             c = Cells.reconcile(previous, c);
                             buildFrom[buildFromCount - 1] = c;

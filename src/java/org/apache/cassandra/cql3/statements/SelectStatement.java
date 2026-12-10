@@ -95,7 +95,9 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.PartitionRangeReadQuery;
+import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
@@ -122,6 +124,7 @@ import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadSizeAbortException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
@@ -143,6 +146,8 @@ import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.pager.AggregationQueryPager;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
+import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
+import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.messages.ResultMessage;
@@ -177,6 +182,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(SelectStatement.logger, 1, TimeUnit.MINUTES);
     public static final String USAGE_WARNING_PAGE_WEIGHT = "Applied page weight limit of ";
     public static final String TOPK_AGGREGATION_ERROR = "Top-K queries can not be run with aggregation";
+    public static final String ORDER_BY_WITH_INDEX_MESSAGE = "ORDER BY with 2ndary indexes is not supported.";
     public static final String TOPK_CONSISTENCY_LEVEL_ERROR = "Top-K queries can only be run with consistency level ONE/LOCAL_ONE. Consistency level %s was used.";
     public static final String TOPK_CONSISTENCY_LEVEL_WARNING = "Top-K queries can only be run with consistency level ONE " +
                                                                 "/ LOCAL_ONE / NODE_LOCAL. Consistency level %s was requested. " +
@@ -410,9 +416,6 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     {
         if (SchemaConstants.isUserKeyspace(table.keyspace))
             Guardrails.readConsistencyLevels.guard(EnumSet.of(options.getConsistency()), queryState.getClientState());
-
-        PageSize pageSize = options.getPageSize();
-        pageSize.guard(table(), queryState.getClientState());
     }
 
     /**
@@ -472,7 +475,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         {
             // getQuery(...) validates the query it builds before returning it; do the same for the supplied one.
             query = externalQuery;
-            query.validateSelectOptions(selectOptions, state.getClientState());
+            checkOrderingWithoutIndex(query);
+            query.validateSelectOptions(selectOptions, state.getClientState(), options.getConsistency());
             query.maybeValidateIndexes();
         }
 
@@ -483,30 +487,83 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         if (query.limits().isGroupByLimit() && pageSize != null && pageSize.isDefined() && pageSize.getUnit() == PageSize.PageUnit.BYTES)
             throw new InvalidRequestException("Paging in bytes cannot be specified for aggregation queries");
 
-        if (aggregationSpec == null && canSkipPaging(query.limits(), pageSize, query.isTopK()))
+        try
         {
-            rows = execute(query, options, state.getClientState(), selectors, nowInSec, userLimit, userOffset, null, requestTime, unmask);
+            rows = executeQuery(query, cl, state, options, selectors, pageSize, nowInSec, userLimit, userOffset,
+                                aggregationSpec, requestTime, unmask);
         }
-        else
+        catch (ReadFailureException e)
         {
-            QueryPager pager = getPager(query, options);
+            // Nodes below DS 10 refuse a filter that the coordinator made strict when it didn't know of them yet (see
+            // RowFilter#relaxableForPeersBelowDS10). Read again from the same paging state, with a row filter built as
+            // if those nodes were known.
+            ReadQuery retry = externalQuery == null
+                              ? withRelaxableRowFilter(query, options, state.getClientState())
+                              : null;
+            if (retry == null)
+                throw e;
 
-            rows = execute(state,
-                           Pager.forDistributedQuery(pager, cl, state.getClientState()),
-                           options,
-                           selectors,
-                           pageSize,
-                           nowInSec,
-                           userLimit,
-                           userOffset,
-                           aggregationSpec,
-                           requestTime,
-                           unmask);
+            Tracing.trace("Reading again with a row filter that replicas can relax, as nodes below DS 10 refused it");
+            // drop the replica warnings of the refused read; its selectors are replaced below
+            CoordinatorWarnings.clearState();
+            if (options.isReadThresholdsEnabled())
+                retry.trackWarnings();
+            rows = executeQuery(retry, cl, state, options, selection.newSelectors(options), pageSize, nowInSec,
+                                userLimit, userOffset, getAggregationSpec(options), requestTime, unmask);
         }
+
         if (!SchemaConstants.isSystemKeyspace(table.keyspace))
             ClientRequestSizeMetrics.recordReadResponseMetrics(rows, restrictions, selection);
 
         return rows;
+    }
+
+    private ResultMessage.Rows executeQuery(ReadQuery query,
+                                            ConsistencyLevel cl,
+                                            QueryState state,
+                                            QueryOptions options,
+                                            Selectors selectors,
+                                            PageSize pageSize,
+                                            long nowInSec,
+                                            int userLimit,
+                                            int userOffset,
+                                            AggregationSpecification aggregationSpec,
+                                            Dispatcher.RequestTime requestTime,
+                                            boolean unmask)
+    {
+        if (aggregationSpec == null && canSkipPaging(query.limits(), pageSize, query.isTopK()))
+            return execute(query, options, state.getClientState(), selectors, nowInSec, userLimit, userOffset, null,
+                           requestTime, unmask);
+
+        QueryPager pager = getPager(query, options);
+        return execute(state,
+                       Pager.forDistributedQuery(pager, cl, state.getClientState()),
+                       options,
+                       selectors,
+                       pageSize,
+                       nowInSec,
+                       userLimit,
+                       userOffset,
+                       aggregationSpec,
+                       requestTime,
+                       unmask);
+    }
+
+    /**
+     * Returns the given read with a row filter that replicas can relax, if its filter was made strict and the read can
+     * contact nodes below DS 10, or {@code null} otherwise. The new read may be filtered by SAI where the given one
+     * wasn't, so its filter is checked for those nodes again (see {@link RowFilter#validateForPeers}).
+     */
+    @Nullable
+    private ReadQuery withRelaxableRowFilter(ReadQuery query, QueryOptions options, ClientState state)
+    {
+        RowFilter rowFilter = query.rowFilter().relaxableForPeersBelowDS10(table.keyspace, options.getConsistency());
+        if (rowFilter == null)
+            return null;
+
+        ReadQuery retry = getReadQuery(options, state, query.columnFilter(), rowFilter, query.limits(), query.nowInSec());
+        rowFilter.validateForPeers(table.keyspace, options.getConsistency(), isFilteredBySAI(retry));
+        return retry;
     }
 
     /**
@@ -523,14 +580,16 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
      * page boundaries.
      * <p>
      * Apart from substituting {@code query} for {@link #getQuery(QueryOptions, ClientState, ColumnFilter, long, int, int, int, AggregationSpecification)},
-     * this runs the very same code as {@link #execute(QueryState, QueryOptions, Dispatcher.RequestTime)} — both
+     * this runs the same code as {@link #execute(QueryState, QueryOptions, Dispatcher.RequestTime)} — both
      * delegate to {@link #execute(QueryState, QueryOptions, ReadQuery, Dispatcher.RequestTime)}: consistency
      * validation, guardrails ({@link #validateQueryOptions}, {@code pageSize.guard}), the per-query validation
-     * {@code getQuery} applies to the query it builds ({@link ReadQuery#validateSelectOptions(SelectOptions, ClientState)},
+     * {@code getQuery} applies to the query it builds ({@link ReadQuery#validateSelectOptions(SelectOptions, ClientState, ConsistencyLevel)},
      * {@link ReadQuery#maybeValidateIndexes()}), read-threshold tracking
      * ({@link ReadQuery#trackWarnings()}), selection/projection, user {@code LIMIT}/{@code OFFSET}, aggregation,
      * dynamic-data masking, the single-shot fast path when paging can be skipped, read metrics/sensors, and page
-     * continuation via {@link ResultSet.ResultMetadata#setHasMorePages}.
+     * continuation via {@link ResultSet.ResultMetadata#setHasMorePages}. Also, a read that a node below DS 10 refuses
+     * fails, instead of being read again with a row filter that replicas can relax, as the filter is the caller's (see
+     * {@link RowFilter#relaxableForPeersBelowDS10}).
      * <p>
      * Caller contract:
      * <ul>
@@ -587,18 +646,29 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                               AggregationSpecification aggregationSpec)
     {
         IndexRegistry indexRegistry = IndexRegistry.obtain(table);
-        RowFilter rowFilter = getRowFilter(options, state, indexRegistry);
+        RowFilter rowFilter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions);
         DataLimits dataLimits = getDataLimits(state, userLimit, perPartitionLimit, userOffset, aggregationSpec);
 
-        if (restrictions.isKeyRange() && restrictions.usesSecondaryIndexing() && !SchemaConstants.isLocalSystemKeyspace(table.keyspace))
+        // A top-K read is downgraded to a consistency level without reconciliation below. If its filter is strict, it
+        // reads the same way with the filter of the downgraded level, so it's built with that filter from the start.
+        RowFilter queryFilter = rowFilter.hasOrdering()
+                                && rowFilter.needsReconciliation()
+                                && rowFilter.isStrict()
+                                && !options.getConsistency().isSerialConsistency()
+                                ? rowFilter.withoutReconciliation()
+                                : rowFilter;
+        ReadQuery query = getReadQuery(options, state, columnFilter, queryFilter, dataLimits, nowInSec);
+
+        // Whether the read uses an index is decided from its index query plan rather than from the restrictions, which
+        // don't say whether an index serves the restrictions nested in disjunctions: it doesn't serve those with a
+        // branch it doesn't support, such as "x = 1 OR (a = 1 AND b = 2)" with x unindexed, which is a filtering read.
+        if (restrictions.isKeyRange() && hasIndexQueryPlan(query) && !SchemaConstants.isLocalSystemKeyspace(table.keyspace))
             Guardrails.nonPartitionRestrictedIndexQueryEnabled.ensureEnabled(state);
 
-        ReadQuery query = restrictions.isKeyRange()
-                        ? getRangeCommand(options, state, columnFilter, rowFilter, dataLimits, nowInSec, indexRegistry)
-                        : getSliceCommands(options, state, columnFilter, rowFilter, dataLimits, nowInSec, indexRegistry);
+        checkOrderingWithoutIndex(query);
 
         // Handle additional validation for topK queries
-        if (query.isTopK())
+        if (restrictions.hasIndexBasedOrdering())
         {
             // We aren't going to allow SERIAL at all, so we can error out on those.
             checkFalse(options.getConsistency() == ConsistencyLevel.LOCAL_SERIAL ||
@@ -614,6 +684,21 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                 ConsistencyLevel downgrade = supplied.isDatacenterLocal() ? ConsistencyLevel.LOCAL_ONE : ConsistencyLevel.ONE;
                 options.updateConsistency(downgrade);
                 ClientWarn.instance.warn(String.format(TOPK_CONSISTENCY_LEVEL_WARNING, supplied, downgrade));
+
+                // The row filter was built for the requested consistency level, which needs reconciliation, so it
+                // would ask the replicas to relax their filtering (see RowFilter#isStrict). The query reads with the
+                // filter of the downgraded consistency level, which doesn't need reconciliation: it was built with it
+                // if the filter is strict, and is built again otherwise. The filter is derived from the one we have,
+                // so that its validations and guardrails don't run twice.
+                if (queryFilter != rowFilter)
+                {
+                    rowFilter = queryFilter;
+                }
+                else if (rowFilter.needsReconciliation())
+                {
+                    rowFilter = rowFilter.withoutReconciliation();
+                    query = getReadQuery(options, state, columnFilter, rowFilter, dataLimits, nowInSec);
+                }
             }
 
             // We don't support offset for top-k queries.
@@ -622,8 +707,22 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             // We don't support aggregation for top-k queries because we don't support paging.
             checkFalse(aggregationSpec != null, TOPK_AGGREGATION_ERROR);
         }
+        else if (queryFilter != rowFilter && !query.isEmpty())
+        {
+            // an ordering that no index serves isn't top-K, so the read keeps the filter of its consistency level
+            query = getReadQuery(options, state, columnFilter, rowFilter, dataLimits, nowInSec);
+        }
 
-        query.validateSelectOptions(selectOptions, state);
+        // Reject the DataStax-only parts of the filter (operators, OR...) while there are nodes that can't
+        // deserialize them, or evaluate them differently, such as Apache Cassandra nodes during an upgrade. Local
+        // tables are never sent to them. Other queries that only run locally (e.g. internal ones) are rejected too, as
+        // where they run isn't known here.
+        if (!table.isVirtual() && !SchemaConstants.isLocalSystemKeyspace(table.keyspace))
+            rowFilter.validateForPeers(table.keyspace, options.getConsistency(), isFilteredBySAI(query));
+
+        guardIntersectFiltering(rowFilter, state);
+
+        query.validateSelectOptions(selectOptions, state, options.getConsistency());
 
         // If there's a secondary index that the command can use, have it validate the request parameters.
         query.maybeValidateIndexes();
@@ -835,7 +934,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     private void warn(String msg)
     {
         logger.warn(msg);
-        ClientWarn.instance.warn(msg);
+        // once per request, even if the query is read again after a refusal
+        ClientWarn.instance.warn(msg, msg);
     }
 
     private ResultMessage.Rows processResults(PartitionIterator partitions,
@@ -998,13 +1098,106 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         return restrictions;
     }
 
+    private ReadQuery getReadQuery(QueryOptions options, ClientState state, ColumnFilter columnFilter,
+                                   RowFilter rowFilter, DataLimits limit, long nowInSec)
+    {
+        if (rowFilter.isUnsatisfiable())
+            return ReadQuery.empty(table, limit);
+
+        if (restrictions.isKeyRange())
+            return getRangeCommand(options, state, columnFilter, rowFilter, limit, nowInSec);
+
+        // A partition-restricted index query whose replicas relax a non-strict row filter (see RowFilter#isStrict and
+        // RowFilter#withReplicaFilteringStrictness) reads its partition with a range read, which reconciles and filters
+        // the rows of all the replicas at the coordinator: a single-partition read would return the unfiltered rows of
+        // one replica when the digests match. Whether the replicas use an index is decided from the commands, whose
+        // index plan covers nested expressions. Reads of several partitions stay single-partition reads, which don't
+        // compare digests when their replicas may return candidate rows (see ReadCommand#returnsCandidateRows).
+        if (rowFilter.isStrict())
+            return getSliceCommands(options, state, columnFilter, rowFilter, limit, nowInSec);
+
+        ReadQuery sliceQuery = getSliceCommands(options, state, columnFilter, rowFilter, limit, nowInSec);
+        if (isSinglePartitionRead(sliceQuery) && (restrictions.usesSecondaryIndexing() || hasIndexQueryPlan(sliceQuery)))
+        {
+            // The range has a single partition, so its per-partition limit is a row limit. It reads the clusterings
+            // of the slice read, so that the clustering restrictions aren't evaluated, and their guardrails checked,
+            // a second time.
+            ClusteringIndexFilter clusteringIndexFilter = ((SinglePartitionReadQuery.Group<?>) sliceQuery).queries.get(0).clusteringIndexFilter();
+            ReadQuery query = getRangeCommand(options, columnFilter, rowFilter, limit, nowInSec, clusteringIndexFilter);
+            if (query instanceof PartitionRangeReadCommand && ((PartitionRangeReadCommand) query).isLimitedToOnePartition())
+            {
+                DataLimits rowLimit = perPartitionLimitAsRowLimit(limit);
+                if (rowLimit != limit)
+                    query = ((PartitionRangeReadCommand) query).withUpdatedLimit(rowLimit);
+            }
+            return query;
+        }
+
+        return sliceQuery;
+    }
+
+    private static boolean isSinglePartitionRead(ReadQuery query)
+    {
+        return query instanceof SinglePartitionReadQuery.Group
+               && ((SinglePartitionReadQuery.Group<?>) query).queries.size() == 1;
+    }
+
+    /**
+     * Rejects ORDER BY on clustering columns for a read that uses an index, which can't read in reverse clustering
+     * order. The ordering is rejected at preparation if the top-level restrictions use an index (see
+     * verifyOrderingIsAllowed), and here if a nested one does. Orderings that an index serves, such as ANN, are in the
+     * row filter.
+     */
+    private void checkOrderingWithoutIndex(ReadQuery query)
+    {
+        checkFalse(!parameters.orderings.isEmpty() && !query.rowFilter().hasOrdering() && hasIndexQueryPlan(query),
+                   ORDER_BY_WITH_INDEX_MESSAGE);
+    }
+
+    /**
+     * Returns whether SAI filters the given read, or any of the single-partition reads that it groups.
+     */
+    private static boolean isFilteredBySAI(ReadQuery query)
+    {
+        if (query instanceof ReadCommand)
+            return ((ReadCommand) query).isFilteredBySAI();
+
+        if (query instanceof SinglePartitionReadQuery.Group)
+        {
+            for (SinglePartitionReadQuery partitionQuery : ((SinglePartitionReadQuery.Group<?>) query).queries)
+            {
+                if (partitionQuery instanceof ReadCommand && ((ReadCommand) partitionQuery).isFilteredBySAI())
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns whether the given read, or any of the single-partition reads that it groups, has an index query plan.
+     */
+    private static boolean hasIndexQueryPlan(ReadQuery query)
+    {
+        if (query.indexQueryPlan() != null)
+            return true;
+
+        if (query instanceof SinglePartitionReadQuery.Group)
+        {
+            for (SinglePartitionReadQuery partitionQuery : ((SinglePartitionReadQuery.Group<?>) query).queries)
+            {
+                if (partitionQuery.indexQueryPlan() != null)
+                    return true;
+            }
+        }
+        return false;
+    }
+
     private ReadQuery getSliceCommands(QueryOptions options, ClientState state, ColumnFilter columnFilter,
-                                       RowFilter rowFilter, DataLimits limit, long nowInSec,
-                                       IndexRegistry indexRegistry)
+                                       RowFilter rowFilter, DataLimits limit, long nowInSec)
     {
         Collection<ByteBuffer> keys = restrictions.getPartitionKeys(options, state);
         if (keys.isEmpty())
-            return ReadQuery.empty(table);
+            return ReadQuery.empty(table, limit);
 
         if (restrictions.keyIsInRelation())
         {
@@ -1013,7 +1206,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         ClusteringIndexFilter filter = makeClusteringIndexFilter(options, state, columnFilter);
         if (filter == null || filter.isEmpty(table.comparator))
-            return ReadQuery.empty(table);
+            return ReadQuery.empty(table, limit);
 
         List<DecoratedKey> decoratedKeys = new ArrayList<>(keys.size());
         for (ByteBuffer key : keys)
@@ -1053,7 +1246,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
     /**
      * Returns a read command that can be used internally to query all the rows queried by this SELECT for a
-     * give key (used for materialized views).
+     * give key (used for materialized views). It reads without indexes.
      */
     public SinglePartitionReadCommand internalReadForView(DecoratedKey key, long nowInSec)
     {
@@ -1062,7 +1255,20 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         ColumnFilter columnFilter = selection.newSelectors(options).getColumnFilter();
         ClusteringIndexFilter filter = makeClusteringIndexFilter(options, state, columnFilter);
         RowFilter rowFilter = getRowFilter(options, state, IndexRegistry.EMPTY);
-        return SinglePartitionReadCommand.create(table, nowInSec, columnFilter, rowFilter, DataLimits.NONE, key, filter);
+        return SinglePartitionReadCommand.create(table, nowInSec, columnFilter, rowFilter, DataLimits.NONE, key, filter, null);
+    }
+
+    /**
+     * Returns the query that materialized views use to select keys and clusterings. Like
+     * {@link #rowFilterForInternalCalls}, its filter uses no index analyzer.
+     */
+    public ReadQuery queryForView(long nowInSec)
+    {
+        QueryOptions options = QueryOptions.forInternalCalls(Collections.emptyList());
+        ClientState state = ClientState.forInternalCalls();
+        ColumnFilter columnFilter = selection.newSelectors(options).getColumnFilter();
+        RowFilter rowFilter = getRowFilter(options, state, IndexRegistry.EMPTY);
+        return getReadQuery(options, state, columnFilter, rowFilter, DataLimits.NONE, nowInSec);
     }
 
     /**
@@ -1075,19 +1281,40 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                             IndexRegistry.EMPTY);
     }
 
+    /**
+     * Returns the limits of a read of a single partition with its per-partition limit folded into its row limit
+     * ({@code PER PARTITION LIMIT p LIMIT l} selects the same rows as {@code LIMIT min(p, l)}), so that replica
+     * filtering protection reads the partition in pages and short read protection can grow its requests. GROUP BY and
+     * DISTINCT limits are left as they are.
+     */
+    @VisibleForTesting
+    static DataLimits perPartitionLimitAsRowLimit(DataLimits limits)
+    {
+        if (limits.perPartitionCount() == NO_LIMIT || limits.isDistinct() || limits.isGroupByLimit())
+            return limits;
+
+        DataLimits rowLimit = DataLimits.cqlLimits(Math.min(limits.count(), limits.perPartitionCount()));
+        return limits.bytes() == NO_LIMIT ? rowLimit : rowLimit.withBytesLimit(limits.bytes());
+    }
+
     private ReadQuery getRangeCommand(QueryOptions options, ClientState state, ColumnFilter columnFilter,
-                                      RowFilter rowFilter, DataLimits limit, long nowInSec,
-                                      IndexRegistry indexRegistry)
+                                      RowFilter rowFilter, DataLimits limit, long nowInSec)
     {
         ClusteringIndexFilter clusteringIndexFilter = makeClusteringIndexFilter(options, state, columnFilter);
         if (clusteringIndexFilter == null)
-            return ReadQuery.empty(table);
+            return ReadQuery.empty(table, limit);
 
+        return getRangeCommand(options, columnFilter, rowFilter, limit, nowInSec, clusteringIndexFilter);
+    }
+
+    private ReadQuery getRangeCommand(QueryOptions options, ColumnFilter columnFilter, RowFilter rowFilter, DataLimits limit,
+                                      long nowInSec, ClusteringIndexFilter clusteringIndexFilter)
+    {
         // The LIMIT provided by the user is the number of CQL row he wants returned.
         // We want to have getRangeSlice to count the number of columns, not the number of keys.
         AbstractBounds<PartitionPosition> keyBounds = restrictions.getPartitionKeyBounds(options);
         if (keyBounds == null)
-            return ReadQuery.empty(table);
+            return ReadQuery.empty(table, limit);
 
         return PartitionRangeReadQuery.create(table, nowInSec, columnFilter, rowFilter, limit, new DataRange(keyBounds, clusteringIndexFilter));
     }
@@ -1317,23 +1544,24 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
      */
     public RowFilter getRowFilter(QueryOptions options, ClientState state) throws InvalidRequestException
     {
-        IndexRegistry indexRegistry = IndexRegistry.obtain(table);
-        RowFilter filter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions);
-
-        if (filter.needsReconciliation() && filter.isMutableIntersection() && restrictions.needFiltering(table))
-            Guardrails.intersectFilteringQueryEnabled.ensureEnabled(state);
-
-        return filter;
+        return getRowFilter(options, state, IndexRegistry.obtain(table));
     }
 
     public RowFilter getRowFilter(QueryOptions options, ClientState state, IndexRegistry indexRegistry) throws InvalidRequestException
     {
         RowFilter filter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions);
+        guardIntersectFiltering(filter, state);
+        return filter;
+    }
 
+    /**
+     * Warns about, or rejects, filtering queries that intersect multiple mutable columns and need reconciliation at the
+     * coordinator, as they might miss rows that were partially updated on different replicas (CASSANDRA-19489).
+     */
+    private void guardIntersectFiltering(RowFilter filter, ClientState state)
+    {
         if (filter.needsReconciliation() && filter.isMutableIntersection() && restrictions.needFiltering(table))
             Guardrails.intersectFilteringQueryEnabled.ensureEnabled(state);
-
-        return filter;
     }
 
     private ResultSet process(PartitionIterator partitions,
@@ -1805,6 +2033,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                           boolean selectsOnlyStaticColumns,
                                                           boolean forView) throws InvalidRequestException
         {
+            // a view selects and filters its rows without indexes, as CreateViewStatement validates it
             return StatementRestrictions.create(state,
                                              StatementType.SELECT,
                                                 metadata,
@@ -1813,6 +2042,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                 orderings,
                                                 indexHints,
                                                 selectsOnlyStaticColumns,
+                                                !forView,
                                                 parameters.allowFiltering,
                                                 forView);
         }
@@ -1834,7 +2064,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             if (orderingColumns.values().stream().anyMatch(o -> o.expression.hasNonClusteredOrdering()))
                 return;
 
-            checkFalse(restrictions.usesSecondaryIndexing(), "ORDER BY with 2ndary indexes is not supported.");
+            // Index restrictions nested in conjunctions and disjunctions are checked when the read is built, from its
+            // index query plan (see getQuery)
+            checkFalse(restrictions.usesSecondaryIndexingAtThisLevel(), ORDER_BY_WITH_INDEX_MESSAGE);
             checkFalse(restrictions.isKeyRange(), "ORDER BY is only supported when the partition key is restricted by an EQ or an IN.");
 
             // check that clustering columns are valid
@@ -2063,7 +2295,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         /** If ALLOW FILTERING was not specified, this verifies that it is not needed */
         private void checkNeedsFiltering(TableMetadata table, StatementRestrictions restrictions, ClientState state) throws InvalidRequestException
         {
-            if (parameters.allowFiltering && restrictions.hasIndxBasedOrdering())
+            if (parameters.allowFiltering && restrictions.hasIndexBasedOrdering())
             {
                 // ANN queries do not currently work correctly when filtering is required, so
                 // we fail even though ALLOW FILTERING was passed
@@ -2080,7 +2312,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                     restrictions.throwRequiresAllowFilteringError(table, state);
                 }
                 if (restrictions.hasClusteringColumnsRestrictions()
-                    && restrictions.hasIndxBasedOrdering()
+                    && restrictions.hasIndexBasedOrdering()
                     && restrictions.hasClusterColumnRestrictionWithoutSupportingIndex(table))
                         restrictions.throwRequiresAllowFilteringError(table, state);
             }

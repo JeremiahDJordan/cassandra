@@ -21,37 +21,51 @@ package org.apache.cassandra.index.sai.utils;
 import java.math.BigInteger;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
+import java.util.Collections;
 import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
+
+import javax.annotation.Nullable;
 
 import com.googlecode.concurrenttrees.radix.ConcurrentRadixTree;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.BooleanType;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
+import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.CollectionType;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.InetAddressType;
 import org.apache.cassandra.db.marshal.IntegerType;
 import org.apache.cassandra.db.marshal.LongType;
+import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
@@ -79,6 +93,14 @@ public class TypeUtil
      * the early AA on-disk format.
      */
     public static final ByteComparable.Version BYTE_COMPARABLE_VERSION = ByteComparable.Version.OSS41;
+
+    /** The largest map entry value of an entries index: a CompositeType component has an unsigned short length. */
+    public static final int MAX_MAP_ENTRY_VALUE_SIZE = FBUtilities.MAX_UNSIGNED_SHORT;
+
+    /** The largest map entry key: 0xFFFF starting a first CompositeType component is read as the static marker. */
+    public static final int MAX_MAP_ENTRY_KEY_SIZE = StorageAttachedIndex.MAX_COMPOSITE_FIRST_COMPONENT_SIZE;
+
+    private static final Map<AbstractType<?>, Boolean> NON_UNIQUE_SERIALIZATION = new ConcurrentHashMap<>();
 
     private TypeUtil() {}
 
@@ -170,6 +192,13 @@ public class TypeUtil
                     }
             }
         }
+        if (isFrozenCollection(type) && (indexType == IndexTarget.Type.KEYS || indexType == IndexTarget.Type.VALUES))
+        {
+            CollectionType<?> collection = (CollectionType<?>) baseType(type);
+            return collection.kind == CollectionType.Kind.SET || indexType == IndexTarget.Type.KEYS
+                   ? collection.nameComparator()
+                   : collection.valueComparator();
+        }
         return type;
     }
 
@@ -200,10 +229,15 @@ public class TypeUtil
 
     public static ByteBuffer fromComparableBytes(ByteComparable value, AbstractType<?> type, ByteComparable.Version version)
     {
-        if (type instanceof InetAddressType || type instanceof IntegerType || type instanceof DecimalType)
-            return ByteBuffer.wrap(ByteSourceInverse.readBytes(value.asComparableBytes(version)));
+        return fromComparableBytes(value.asComparableBytes(version), type, version);
+    }
 
-        return type.fromComparableBytes(ByteSource.peekable(value.asComparableBytes(version)), version);
+    public static ByteBuffer fromComparableBytes(ByteSource bytes, AbstractType<?> type, ByteComparable.Version version)
+    {
+        if (isInetAddress(type) || isBigInteger(type) || isBigDecimal(type))
+            return ByteBuffer.wrap(ByteSourceInverse.readBytes(bytes));
+
+        return type.fromComparableBytes(ByteSource.peekable(bytes), version);
     }
 
     public static ByteComparable asComparableBytes(ByteBuffer value, AbstractType<?> type)
@@ -213,14 +247,30 @@ public class TypeUtil
 
     public static ByteSource asComparableBytes(ByteBuffer value, AbstractType<?> type, ByteComparable.Version version)
     {
-        if (type instanceof InetAddressType || type instanceof IntegerType || type instanceof DecimalType)
+        // These types are indexed in their non-reversed form even on DESC clustering columns (see #isIndexedUnreversed),
+        // so this must also hold for a ReversedType, as it does in the on-disk balanced tree (see #toComparableBytes).
+        if (isInetAddress(type) || isBigInteger(type) || isBigDecimal(type))
             return ByteSource.optionalFixedLength(ByteBufferAccessor.instance, value);
         // The LongType.asComparableBytes uses variableLengthInteger which doesn't play well with
         // the balanced tree because it is expecting fixed length data. So for SAI we use a optionalSignedFixedLengthNumber
         // to keep all comparable values the same length
         else if (type instanceof LongType)
             return ByteSource.optionalSignedFixedLengthNumber(ByteBufferAccessor.instance, value);
+        // A DESC bigint column is indexed reversed (see #isIndexedUnreversed), in the same fixed length.
+        else if (type.isReversed() && type.unwrap() instanceof LongType)
+            return type.asComparableBytes(value, BYTE_COMPARABLE_VERSION);
         return type.asComparableBytes(value, version);
+    }
+
+    /**
+     * The bytes of an index term. A term read from an index is preencoded in the version of its component, which for
+     * {@link Version#AA} on sstables of a later byte-comparable version isn't {@link #BYTE_COMPARABLE_VERSION}, but
+     * its bytes are those of that version.
+     */
+    public static ByteSource termBytes(ByteComparable term)
+    {
+        return term.asComparableBytes(term instanceof ByteComparable.Preencoded ? ((ByteComparable.Preencoded) term).encodingVersion()
+                                                                                : BYTE_COMPARABLE_VERSION);
     }
 
     /**
@@ -248,11 +298,11 @@ public class TypeUtil
     public static void toComparableBytes(ByteBuffer value, AbstractType<?> type, byte[] bytes)
     {
         if (isInetAddress(type))
-            ByteBufferUtil.copyBytes(value, value.hasArray() ? value.arrayOffset() + value.position() : value.position(), bytes, 0, INET_ADDRESS_SIZE);
+            ByteBufferUtil.copyBytes(value, value.position(), bytes, 0, INET_ADDRESS_SIZE);
         else if (isBigInteger(type))
-            ByteBufferUtil.copyBytes(value, value.hasArray() ? value.arrayOffset() + value.position() : value.position(), bytes, 0, BIG_INTEGER_APPROXIMATION_BYTES);
+            ByteBufferUtil.copyBytes(value, value.position(), bytes, 0, BIG_INTEGER_APPROXIMATION_BYTES);
         else if (isBigDecimal(type))
-            ByteBufferUtil.copyBytes(value, value.hasArray() ? value.arrayOffset() + value.position() : value.position(), bytes, 0, DECIMAL_APPROXIMATION_BYTES);
+            ByteBufferUtil.copyBytes(value, value.position(), bytes, 0, DECIMAL_APPROXIMATION_BYTES);
         else
             ByteSourceInverse.readBytesMustFit(type.asComparableBytes(value, BYTE_COMPARABLE_VERSION), bytes);
     }
@@ -269,9 +319,228 @@ public class TypeUtil
             return encodeInetAddress(value);
         else if (isBigInteger(type))
             return encodeBigInteger(value);
-        else if (type instanceof DecimalType)
+        else if (isBigDecimal(type))
             return encodeDecimal(value);
+        else if (type instanceof CompositeType)
+            return canonicalizeComponents(value, (CompositeType) type);
+        else if (isFrozen(type) && !type.isVector() && hasNonUniqueSerialization(type))
+            return canonicalize(value, type);
         return value;
+    }
+
+    /**
+     * Whether the clustering has an empty value, such as {@code blobAsInt(0x)}, in a field of a tuple or UDT (also
+     * nested in another one or in a frozen collection) of a type that encodes an empty value as null. The field then
+     * has the byte-comparable form of a null field, which sorts before it, so the byte-comparable order of primary
+     * keys, which SAI requires to be the order of the rows, can differ from it, and the row decodes with a null field.
+     */
+    public static boolean hasEmptyFieldEncodedAsNull(ClusteringComparator comparator, Clustering<?> clustering)
+    {
+        for (int i = 0; i < clustering.size(); i++)
+        {
+            ByteBuffer value = clustering.bufferAt(i);
+            if (value != null && hasEmptyFieldEncodedAsNull(comparator.subtype(i), value))
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean hasEmptyFieldEncodedAsNull(AbstractType<?> type, ByteBuffer value)
+    {
+        type = type.unwrap();
+        if (!value.hasRemaining())
+            return false;
+
+        if (type instanceof TupleType)
+        {
+            TupleType tupleType = (TupleType) type;
+            ByteBuffer[] fields = tupleType.split(ByteBufferAccessor.instance, value);
+            for (int i = 0; i < fields.length; i++)
+            {
+                ByteBuffer field = fields[i];
+                if (field == null)
+                    continue;
+                AbstractType<?> fieldType = tupleType.type(i).unwrap();
+                if (field.hasRemaining() ? hasEmptyFieldEncodedAsNull(fieldType, field)
+                                         : fieldType.asComparableBytes(ByteBufferAccessor.instance, field, BYTE_COMPARABLE_VERSION) == null)
+                    return true;
+            }
+        }
+        else if (type instanceof CollectionType)
+        {
+            // the elements of a frozen list or set, or the keys and values of a frozen map
+            List<AbstractType<?>> elementTypes = type.subTypes();
+            int count = CollectionSerializer.readCollectionSize(value, ByteBufferAccessor.instance) * elementTypes.size();
+            int offset = CollectionSerializer.sizeOfCollectionSize();
+            for (int i = 0; i < count; i++)
+            {
+                ByteBuffer element = CollectionSerializer.readValue(value, ByteBufferAccessor.instance, offset);
+                offset += CollectionSerializer.sizeOfValue(element, ByteBufferAccessor.instance);
+                if (element != null && hasEmptyFieldEncodedAsNull(elementTypes.get(i % elementTypes.size()), element))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether equal values of the given type can have different serializations, so that the index must hold them in
+     * a canonical form (see {@link #canonicalize(ByteBuffer, AbstractType)}): decimals (2.5 and 2.50 differ by their
+     * scale), varints (0x0001 and 0x01), and the types that contain them (tuples, UDTs, frozen collections, map
+     * entries).
+     */
+    public static boolean hasNonUniqueSerialization(AbstractType<?> type)
+    {
+        // Every write and every query of a frozen or map entries index asks, so the answer is kept per type (there are
+        // few types, and an ALTER TYPE only adds one).
+        Boolean cached = NON_UNIQUE_SERIALIZATION.get(type);
+        if (cached == null)
+        {
+            cached = computeHasNonUniqueSerialization(type);
+            NON_UNIQUE_SERIALIZATION.put(type, cached);
+        }
+        return cached;
+    }
+
+    private static boolean computeHasNonUniqueSerialization(AbstractType<?> type)
+    {
+        type = baseType(type);
+        if (type instanceof DecimalType || type instanceof IntegerType)
+            return true;
+        for (AbstractType<?> subType : type.subTypes())
+        {
+            if (computeHasNonUniqueSerialization(subType))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Returns the canonical serialization of the given non-empty value of the given type: the one that its
+     * byte-comparable form decodes to, which is the same for all the values equal to it (e.g. 2.5, 2.50 and 2.500 give
+     * 2.50, and a tuple (2.5, 1) gives (2.50, 1)). It's also the form the storage engine gives map keys and set
+     * elements, which the trie memtable stores as byte-comparables.
+     */
+    public static ByteBuffer canonicalize(ByteBuffer value, AbstractType<?> type)
+    {
+        if (value == null || !value.hasRemaining())
+            return value;
+        type = baseType(type);
+        try
+        {
+            ByteSource bytes = type.asComparableBytes(ByteBufferAccessor.instance, value, BYTE_COMPARABLE_VERSION);
+            if (bytes == null)
+                return value;
+            ByteBuffer canonical = type.fromComparableBytes(ByteBufferAccessor.instance,
+                                                            ByteSource.peekable(bytes),
+                                                            BYTE_COMPARABLE_VERSION);
+            if (canonical.equals(value))
+                return value;
+            // The byte-comparable form of an empty element (e.g. blobAsDecimal(0x)) is that of a null, which a
+            // collection can't hold: the decoded collection is then invalid, and comparing it fails later (index view
+            // after a flush, compaction). Validation rejects it, and the value is indexed as written (below).
+            type.validate(canonical);
+            return canonical;
+        }
+        catch (RuntimeException e)
+        {
+            // The value doesn't parse with this type, or has no valid canonical form. The first happens to valid
+            // values: an index keeps the type its column had when it was created (IndexContext#validator), so after
+            // ALTER TYPE ... ADD the values of a UDT have more fields than the type the index knows. Index and search
+            // such a value as written, as was done before the canonical form: a write, a flush, a compaction or a read
+            // must not fail here.
+            return value;
+        }
+    }
+
+    /**
+     * Returns the composite value (a map entry, or a bound of a range over map entries: a key alone, possibly with an
+     * end-of-component byte of 1) with its components of a type with several serializations per value (see
+     * {@link #hasNonUniqueSerialization(AbstractType)}) replaced by their canonical serialization, the one they decode
+     * to from their byte-comparable form (see {@link #canonicalize(ByteBuffer, AbstractType)}), or the value itself if
+     * none changes. From {@link Version#DB}, entries are stored as byte-comparables, so their terms don't change.
+     */
+    public static ByteBuffer canonicalizeComponents(ByteBuffer value, CompositeType type)
+    {
+        if (value == null || !hasNonUniqueSerialization(type))
+            return value;
+
+        List<AbstractType<?>> types = type.subTypes();
+        ByteBuffer input = value.duplicate();
+        if (CompositeType.isStaticName(input, ByteBufferAccessor.instance))
+            return value;
+
+        List<ByteBuffer> components = new ArrayList<>(types.size());
+        List<Byte> endOfComponents = new ArrayList<>(types.size());
+        boolean changed = false;
+        while (input.hasRemaining())
+        {
+            // A value that doesn't parse as a composite is left alone: its validation will reject it.
+            if (input.remaining() < 2)
+                return value;
+            int length = ByteBufferUtil.readShortLength(input);
+            if (length < 0 || input.remaining() < length + 1)
+                return value;
+            ByteBuffer component = ByteBufferUtil.readBytes(input, length);
+            byte endOfComponent = input.get();
+
+            int i = components.size();
+            if (i < types.size() && hasNonUniqueSerialization(types.get(i)))
+            {
+                ByteBuffer canonical = canonicalize(component, types.get(i));
+                // The canonical form can be larger than the written one (2.5 is 5 bytes, 2.50 is 6): a component that
+                // no longer fits in a composite is left as written, rather than failing in writeShortLength below.
+                int maxSize = i == 0 ? MAX_MAP_ENTRY_KEY_SIZE : MAX_MAP_ENTRY_VALUE_SIZE;
+                if (canonical != component && canonical.remaining() <= maxSize)
+                {
+                    component = canonical;
+                    changed = true;
+                }
+            }
+            components.add(component);
+            endOfComponents.add(endOfComponent);
+        }
+
+        if (!changed)
+            return value;
+
+        int size = 0;
+        for (ByteBuffer component : components)
+            size += 2 + component.remaining() + 1;
+        ByteBuffer result = ByteBuffer.allocate(size);
+        for (int i = 0; i < components.size(); i++)
+        {
+            ByteBufferUtil.writeShortLength(result, components.get(i).remaining());
+            result.put(components.get(i).duplicate());
+            result.put(endOfComponents.get(i));
+        }
+        result.flip();
+        return result;
+    }
+
+    /**
+     * Whether the index term of a value of the type can differ from its term as written (see
+     * {@link #asIndexBytesAsWritten}): map entries, frozen values and varints.
+     */
+    public static boolean hasCanonicalIndexTerms(AbstractType<?> type)
+    {
+        return isComposite(type) || (isFrozen(type) && !type.isVector()) || isBigInteger(type);
+    }
+
+    /**
+     * The term of the value as written, as indexes written by Apache Cassandra 5.0 or without canonical terms hold it:
+     * the serialized bytes of a map entry or a frozen value as written, and a varint with its redundant sign bytes. For
+     * the other types, the same as {@link #asIndexBytes}.
+     */
+    public static ByteBuffer asIndexBytesAsWritten(ByteBuffer value, AbstractType<?> type)
+    {
+        if (value == null || value.remaining() == 0)
+            return value;
+        if (isBigInteger(type))
+            return encodeBigIntegerAsWritten(value);
+        if (isComposite(type) || (isFrozen(type) && !type.isVector()))
+            return value;
+        return asIndexBytes(value, type);
     }
 
     /**
@@ -288,7 +557,7 @@ public class TypeUtil
             return decodeInetAddress(value);
         else if (isBigInteger(type))
             return decodeBigInteger(value);
-        else if (type instanceof DecimalType)
+        else if (isBigDecimal(type))
             return decodeDecimal(value);
         return value;
     }
@@ -312,14 +581,15 @@ public class TypeUtil
     /**
      * This is used for value comparison in post-filtering - {@link Expression#isSatisfiedBy(ByteBuffer)}.
      *
-     * This allows types to decide whether they should be compared based on their encoded value or their
-     * raw value. At present only {@link InetAddressType} values are compared by their encoded values to
-     * allow for ipv4 -> ipv6 equivalency in searches.
+     * Values are compared as the column type compares them, so an IPv4 address and its IPv4-mapped IPv6 address,
+     * which have the same index term, are different values (see {@link Expression#searchedRanges()}).
      */
     public static int comparePostFilter(Expression.Value requestedValue, Expression.Value columnValue, AbstractType<?> type)
     {
-        if (isInetAddress(type))
-            return compareInet(requestedValue.encoded, columnValue.encoded);
+        // inet, varint and decimal values are indexed in their non-reversed form, and Expression doesn't swap their
+        // bounds on DESC clustering columns (see #isIndexedUnreversed), so they must be compared with the base type
+        if (isIndexedUnreversed(type))
+            return baseType(type).compare(requestedValue.raw, columnValue.raw);
         // Override comparisons for frozen collections
         else if (isFrozen(type))
             return FastByteOperations.compareUnsigned(requestedValue.raw, columnValue.raw);
@@ -327,17 +597,35 @@ public class TypeUtil
         return type.compare(requestedValue.raw, columnValue.raw);
     }
 
+    /**
+     * Returns the values of the live cells of the given collection, as indexed by an index of the given type.
+     * <p>
+     * The map entries that an {@link IndexTarget.Type#KEYS_AND_VALUES} index can't represent (see
+     * {@link #fitsMapEntryTerm(Cell)}) are left out, and given to {@code onUnindexableMapEntry} if it isn't null.
+     */
     public static Iterator<ByteBuffer> collectionIterator(AbstractType<?> validator,
                                                           ComplexColumnData cellData,
                                                           ColumnMetadata columnMetadata,
                                                           IndexTarget.Type indexType,
-                                                          long nowInSecs)
+                                                          long nowInSecs,
+                                                          @Nullable Consumer<Cell<?>> onUnindexableMapEntry)
     {
         if (cellData == null)
             return null;
 
-        Stream<ByteBuffer> stream = StreamSupport.stream(cellData.spliterator(), false).filter(cell -> cell != null && cell.isLive(nowInSecs))
-                                                 .map(cell -> cellValue(columnMetadata, indexType, cell));
+        Stream<Cell<?>> cells = StreamSupport.stream(cellData.spliterator(), false)
+                                             .filter(cell -> cell != null && cell.isLive(nowInSecs));
+        if (indexType == IndexTarget.Type.KEYS_AND_VALUES)
+        {
+            cells = cells.filter(cell -> {
+                if (fitsMapEntryTerm(cell))
+                    return true;
+                if (onUnindexableMapEntry != null)
+                    onUnindexableMapEntry.accept(cell);
+                return false;
+            });
+        }
+        Stream<ByteBuffer> stream = cells.map(cell -> cellValue(columnMetadata, indexType, cell));
 
         if (isInetAddress(validator))
             stream = stream.sorted((c1, c2) -> compareInet(encodeInetAddress(c1), encodeInetAddress(c2)));
@@ -345,14 +633,35 @@ public class TypeUtil
         return stream.iterator();
     }
 
-    public static Comparator<ByteBuffer> comparator(AbstractType<?> type, Version version)
+    /**
+     * Returns the elements of a serialized frozen collection: the keys of a map for {@link IndexTarget.Type#KEYS}, and
+     * otherwise its values, or the elements of a list or a set.
+     */
+    public static Iterator<ByteBuffer> frozenCollectionIterator(AbstractType<?> type, ByteBuffer value, IndexTarget.Type indexType)
     {
-        // Override the comparator for BigInteger, frozen collections (not including composite types) and
-        // composite types before DB version to maintain a consistent order between the in-memory index and the on-disk index.
-        if (useFastByteOperations(type, version))
-            return FastByteOperations::compareUnsigned;
+        if (!value.hasRemaining())
+            return Collections.emptyIterator();
 
-        return type;
+        boolean hasKeys = ((CollectionType<?>) baseType(type)).kind == CollectionType.Kind.MAP;
+        boolean getKeys = hasKeys && indexType == IndexTarget.Type.KEYS;
+        int size = CollectionSerializer.readCollectionSize(value, ByteBufferAccessor.instance);
+        int offset = CollectionSerializer.sizeOfCollectionSize();
+        List<ByteBuffer> elements = new ArrayList<>(size);
+        for (int i = 0; i < size; i++)
+        {
+            if (hasKeys)
+            {
+                ByteBuffer key = CollectionSerializer.readValue(value, ByteBufferAccessor.instance, offset);
+                if (getKeys)
+                    elements.add(key);
+                offset += CollectionSerializer.sizeOfValue(key, ByteBufferAccessor.instance);
+            }
+            ByteBuffer element = CollectionSerializer.readValue(value, ByteBufferAccessor.instance, offset);
+            if (!getKeys)
+                elements.add(element);
+            offset += CollectionSerializer.sizeOfValue(element, ByteBufferAccessor.instance);
+        }
+        return elements.iterator();
     }
 
     private static boolean useFastByteOperations(AbstractType<?> type, Version version)
@@ -376,7 +685,62 @@ public class TypeUtil
         return decomposeVector(indexContext.getValidator(), byteBuffer);
     }
 
-    private static ByteBuffer cellValue(ColumnMetadata columnMetadata, IndexTarget.Type indexType, Cell<?> cell)
+    /**
+     * Whether an entry term can be built for the map cell as written: its key at most
+     * {@link #MAX_MAP_ENTRY_KEY_SIZE} bytes and its value at most {@link #MAX_MAP_ENTRY_VALUE_SIZE}. Indexing and
+     * post-filtering use this: a component whose canonical form doesn't fit is held as written (see
+     * {@link #canonicalizeComponents}). Client writes are checked on the canonical sizes (see
+     * {@link #isIndexableMapEntry}).
+     */
+    public static boolean fitsMapEntryTerm(Cell<?> cell)
+    {
+        return cell.path().get(0).remaining() <= MAX_MAP_ENTRY_KEY_SIZE && cell.valueSize() <= MAX_MAP_ENTRY_VALUE_SIZE;
+    }
+
+    /**
+     * Whether a client write of the given map cell is accepted by an {@link IndexTarget.Type#KEYS_AND_VALUES} index of
+     * the given validator (the {@link CompositeType} of the map's key and value types), i.e. whether its key is at most
+     * {@link #MAX_MAP_ENTRY_KEY_SIZE} bytes and its value at most {@link #MAX_MAP_ENTRY_VALUE_SIZE} in canonical form
+     * (see {@link #mapEntryKeySize} and {@link #mapEntryValueSize}), so that the index holds them in that form. An
+     * entry that only fits as written, which reaches the index without this check, is indexed as written (see
+     * {@link #fitsMapEntryTerm}).
+     */
+    public static boolean isIndexableMapEntry(Cell<?> cell, AbstractType<?> validator)
+    {
+        return mapEntryKeySize(cell, validator) <= MAX_MAP_ENTRY_KEY_SIZE
+               && mapEntryValueSize(cell, validator) <= MAX_MAP_ENTRY_VALUE_SIZE;
+    }
+
+    /**
+     * The size of the key of the given map cell in the canonical form an entries index of the given validator holds it
+     * in when it fits (see {@link #canonicalizeComponents}), which can be larger than the written form (2.5 is 5
+     * bytes, 2.50 is 6).
+     */
+    public static int mapEntryKeySize(Cell<?> cell, AbstractType<?> validator)
+    {
+        return indexedComponentSize(cell.path().get(0), validator.subTypes().get(0), MAX_MAP_ENTRY_KEY_SIZE);
+    }
+
+    /**
+     * The size of the value of the given map cell as an entries index of the given validator holds it (see
+     * {@link #mapEntryKeySize}).
+     */
+    public static int mapEntryValueSize(Cell<?> cell, AbstractType<?> validator)
+    {
+        return indexedComponentSize(cell.buffer(), validator.subTypes().get(1), MAX_MAP_ENTRY_VALUE_SIZE);
+    }
+
+    private static int indexedComponentSize(ByteBuffer component, AbstractType<?> type, int maxSize)
+    {
+        int size = component.remaining();
+        // The canonical form can be much larger than the value as written, whatever its size: a tuple or UDT value
+        // written with fewer fields than its type is padded to all of them, 4 bytes per missing field.
+        if (size > maxSize || !hasNonUniqueSerialization(type))
+            return size;
+        return canonicalize(component, type).remaining();
+    }
+
+    public static ByteBuffer cellValue(ColumnMetadata columnMetadata, IndexTarget.Type indexType, Cell<?> cell)
     {
         if (columnMetadata.type.isCollection() && columnMetadata.type.isMultiCell())
         {
@@ -404,11 +768,12 @@ public class TypeUtil
 
     /**
      * Compares 2 InetAddress terms by ensuring that both addresses are represented as
-     * ipv6 addresses.
+     * ipv6 addresses. An empty value (which {@link InetAddressType} accepts) sorts before every address, as it does
+     * for {@link InetAddressType}.
      */
     private static int compareInet(ByteBuffer b1, ByteBuffer b2)
     {
-        assert isIPv6(b1) && isIPv6(b2);
+        assert (isIPv6(b1) || !b1.hasRemaining()) && (isIPv6(b2) || !b2.hasRemaining());
 
         return FastByteOperations.compareUnsigned(b1, b2);
     }
@@ -429,7 +794,7 @@ public class TypeUtil
     {
         if (value.remaining() == 4)
         {
-            int position = value.hasArray() ? value.arrayOffset() + value.position() : value.position();
+            int position = value.position();
             ByteBuffer mapped = ByteBuffer.allocate(INET_ADDRESS_SIZE);
             System.arraycopy(IPV4_PREFIX, 0, mapped.array(), 0, IPV4_PREFIX.length);
             ByteBufferUtil.copyBytes(value, position, mapped, IPV4_PREFIX.length, value.remaining());
@@ -462,8 +827,43 @@ public class TypeUtil
      */
     public static ByteBuffer encodeBigInteger(ByteBuffer value)
     {
+        return encodeBigIntegerAsWritten(withoutRedundantSignBytes(value));
+    }
+
+    /**
+     * Returns the given varint without its redundant leading sign bytes (0x0001 is 1, 0xFF80 is -128), which is the
+     * same for all the varints equal to it, so that they have the same index term. A varint written minimally, as
+     * clients and CQL literals do, is returned as it is.
+     */
+    private static ByteBuffer withoutRedundantSignBytes(ByteBuffer value)
+    {
+        int start = value.position();
+        int first = start;
+        while (value.limit() - first > 1)
+        {
+            byte b = value.get(first);
+            boolean nextIsNegative = (value.get(first + 1) & 0x80) != 0;
+            if ((b == 0 && !nextIsNegative) || (b == (byte) 0xFF && nextIsNegative))
+                first++;
+            else
+                break;
+        }
+        if (first == start)
+            return value;
+        ByteBuffer minimal = value.duplicate();
+        minimal.position(first);
+        return minimal;
+    }
+
+    /**
+     * The index term of the given varint as written, with its redundant sign bytes: the term an index written before
+     * {@link #encodeBigInteger} stripped them holds (see {@link #asIndexBytesAsWritten}), which is also the term of
+     * an index written by Apache Cassandra 5.0.
+     */
+    public static ByteBuffer encodeBigIntegerAsWritten(ByteBuffer value)
+    {
         int size = value.remaining();
-        int position = value.hasArray() ? value.arrayOffset() + value.position() : value.position();
+        int position = value.position();
         byte[] bytes = new byte[BIG_INTEGER_APPROXIMATION_BYTES];
         if (size < BIG_INTEGER_APPROXIMATION_BYTES - Integer.BYTES)
         {
@@ -527,11 +927,20 @@ public class TypeUtil
     /* Type comparison to get rid of ReversedType */
 
     /**
-     * Returns <code>true</code> if values of the given {@link AbstractType} should be indexed as literals.
+     * Returns <code>true</code> if values of the given {@link AbstractType} should be indexed as literals. This applies
+     * to string types, frozen types, composite types, the bytes (blob) type and the boolean type.
      */
     public static boolean isLiteral(AbstractType<?> type)
     {
-        return isUTF8OrAscii(type) || isCompositeOrFrozen(type) || baseType(type) instanceof BooleanType;
+        return isUTF8OrAscii(type) || isCompositeOrFrozen(type) || isBytes(type) || baseType(type) instanceof BooleanType;
+    }
+
+    /**
+     * Returns <code>true</code> if given {@link AbstractType} is the bytes (blob) type.
+     */
+    public static boolean isBytes(AbstractType<?> type)
+    {
+        return baseType(type) instanceof BytesType;
     }
 
     /**
@@ -589,6 +998,26 @@ public class TypeUtil
     }
 
     /**
+     * Returns {@code true} if the values of the type are indexed unreversed even as a DESC clustering column: inet,
+     * varint and decimal, whose index encodings are compared as unsigned bytes and written to the balanced tree without
+     * the reversal (see {@link #toComparableBytes}), so queries must treat the type as non-reversed. A DESC
+     * {@link LongType} column is indexed reversed.
+     */
+    public static boolean isIndexedUnreversed(AbstractType<?> type)
+    {
+        return isInetAddress(type) || isBigInteger(type) || isBigDecimal(type);
+    }
+
+    /**
+     * Returns {@code true} if the given type is a {@link org.apache.cassandra.db.marshal.ReversedType} of
+     * {@link DecimalType}, the type of a DESC decimal clustering column.
+     */
+    public static boolean isReversedDecimal(AbstractType<?> type)
+    {
+        return type.isReversed() && isBigDecimal(type);
+    }
+
+    /**
      * Returns <code>true</code> if given {@link AbstractType} is included in the types.
      */
     public static boolean isIn(AbstractType<?> type, Set<AbstractType<?>> types)
@@ -600,7 +1029,7 @@ public class TypeUtil
     /**
      * Returns <code>true</code> if given {@link AbstractType} is {@link InetAddressType}
      */
-    private static boolean isInetAddress(AbstractType<?> type)
+    public static boolean isInetAddress(AbstractType<?> type)
     {
         type = baseType(type);
         return type instanceof InetAddressType;
@@ -635,10 +1064,21 @@ public class TypeUtil
 
     /**
      * @return {@code true} if the empty values of the given type should be excluded from indexing, {@code false} otherwise.
+     * The answer is the same for a reversed type (a {@code DESC} clustering column) as for its base type.
      */
     public static boolean skipsEmptyValue(AbstractType<?> type)
     {
-        return !type.allowsEmpty() || !isLiteral(type);
+        return !baseType(type).allowsEmpty() || !isLiteral(type);
+    }
+
+    /**
+     * @return {@code true} if the given value of the given type belongs in the index: a non-null value, which is not
+     * empty unless the type indexes empty values (see {@link #skipsEmptyValue(AbstractType)}). Inserts and updates must
+     * agree on this, so that an update adds and removes exactly the values an insert would index.
+     */
+    public static boolean indexesValue(@Nullable ByteBuffer value, AbstractType<?> type)
+    {
+        return value != null && (value.hasRemaining() || !skipsEmptyValue(type));
     }
 
     /**

@@ -19,7 +19,9 @@ package org.apache.cassandra.index.sai;
 
 import java.lang.invoke.MethodHandles;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -70,8 +72,25 @@ public class SSTableContextManager
      * has invalid/missing components, then an empty optional is returned (and all invalid sstable will have had their
      * context removed, after a call to onInvalid).
      */
-    @SuppressWarnings("resource")
+    @VisibleForTesting
     public Optional<Set<SSTableContext>> update(Collection<SSTableReader> removed, Iterable<SSTableReader> added, boolean validate, Set<StorageAttachedIndex> indices)
+    {
+        return update(removed, added, validate, indices, new HashMap<>());
+    }
+
+    /**
+     * As {@link #update(Collection, Iterable, boolean, Set)}, also reporting the indexes that can't serve an added
+     * SSTable.
+     *
+     * @param unloadable to add the indexes that have complete components on an added SSTable whose per-SSTable
+     *                   components are incomplete, with those SSTables: they can't load them (see below)
+     */
+    @SuppressWarnings("resource")
+    public Optional<Set<SSTableContext>> update(Collection<SSTableReader> removed,
+                                                Iterable<SSTableReader> added,
+                                                boolean validate,
+                                                Set<StorageAttachedIndex> indices,
+                                                Map<StorageAttachedIndex, Set<SSTableReader>> unloadable)
     {
         release(removed);
 
@@ -86,6 +105,15 @@ public class SSTableContextManager
                 continue;
             }
 
+            if (sstable.openReason == SSTableReader.OpenReason.EARLY)
+            {
+                // A compaction result opened early may still be writing its index components, and the
+                // compaction adds the final reader, equal to this one: a descriptor loaded now would be cached,
+                // incomplete, for it.
+                logger.debug("Skipped tracking sstable {} because it's opened early", sstable);
+                continue;
+            }
+
             IndexDescriptor indexDescriptor = getOrLoadIndexDescriptor(sstable, indices);
             var perSSTableComponents = indexDescriptor.perSSTableComponents();
             if (!perSSTableComponents.isComplete())
@@ -96,6 +124,14 @@ public class SSTableContextManager
                 // not ready yet. We know a future call of this method will be triggered for that sstable once the
                 // index finishes building.
                 logger.debug("Skipped tracking sstable {} because per sstable components are not complete (components={})", sstable, perSSTableComponents.all());
+                // An index with complete components here was built on per-SSTable components that are gone
+                // (deleted by a full rebuild of another index): it can't load the sstable. Our caller decides, once
+                // the views are updated, whether it can stay queryable.
+                for (StorageAttachedIndex index : indices)
+                {
+                    if (indexDescriptor.perIndexComponents(index.getIndexContext()).isComplete())
+                        unloadable.computeIfAbsent(index, i -> new HashSet<>()).add(sstable);
+                }
                 continue;
             }
 
@@ -134,7 +170,11 @@ public class SSTableContextManager
         //    from a complete set, so if it is not complete, it means the previous components have been corrupted, and
         //    we want to use the new one (a rebuild)).
         // 3. it uses "up-to-date" per-sstable components.
-        if (previousContext != null && previousContext.usedPerSSTableComponents().isComplete() && previousContext.usedPerSSTableComponents().buildId().equals(perSSTableComponents.buildId()))
+        // 4. for Apache Cassandra's components, which have no generations, it uses the same ones: a build of new
+        //    components has the same build id.
+        IndexComponents.ForRead previous = previousContext == null ? null : previousContext.usedPerSSTableComponents();
+        if (previous != null && previous.isComplete() && previous.buildId().equals(perSSTableComponents.buildId())
+            && (!perSSTableComponents.version().isApache() || previous == perSSTableComponents))
             return previousContext;
 
         // Now, if we create a new one, we should close the previous one if it exists.
@@ -200,6 +240,20 @@ public class SSTableContextManager
         sstableContexts.clear();
     }
 
+    /**
+     * Forgets the cached descriptors of those of the specified SSTables that aren't tracked, i.e. that have no
+     * {@link SSTableContext}. An index can be built on SSTables before they are added to the table, which may never
+     * happen: their descriptors are loaded again if they are.
+     */
+    void forgetUntrackedDescriptors(Collection<SSTableReader> sstables)
+    {
+        for (SSTableReader sstable : sstables)
+        {
+            if (!sstableContexts.containsKey(sstable))
+                sstableDescriptors.remove(sstable);
+        }
+    }
+
     @SuppressWarnings("resource")
     private void remove(SSTableReader sstable)
     {
@@ -207,6 +261,13 @@ public class SSTableContextManager
         SSTableContext context = sstableContexts.remove(sstable);
         if (context != null)
             context.close();
+    }
+
+    /** @return the descriptor cached for the given sstable, if any, without loading one */
+    @Nullable
+    IndexDescriptor cachedIndexDescriptor(SSTableReader sstable)
+    {
+        return sstableDescriptors.get(sstable);
     }
 
     /**
@@ -219,6 +280,10 @@ public class SSTableContextManager
     IndexDescriptor getOrLoadIndexDescriptor(SSTableReader sstable, Set<StorageAttachedIndex> indices)
     {
         Set<IndexContext> requested = contexts(indices);
+        // A compaction result opened early may not have all its index components yet, and the final reader that the
+        // compaction adds is equal to it: whoever asks for its descriptor, it must not be cached (see update).
+        if (sstable.openReason == SSTableReader.OpenReason.EARLY)
+            return IndexDescriptor.load(sstable, requested);
         return sstableDescriptors.compute(sstable, (k, existing) -> {
             // load for the 1st time
             if (existing == null)
@@ -234,6 +299,32 @@ public class SSTableContextManager
             existing = existing.loadIfAbsent(sstable, requested);
             return existing;
         });
+    }
+
+    /**
+     * Reloads, from the disk, the descriptor cached for the given sstable if it isn't the provided one, which a build
+     * wrote through: the sstable was removed and added again meanwhile (e.g. by an aborted compaction that had opened
+     * its result early), and the cache loaded another descriptor, without the build's components. It is reloaded in
+     * place, as the contexts of the sstable may refer to it. The caller holds the sstable's build lock exclusively and
+     * the group's monitor; the one load outside them, {@link StorageAttachedIndexGroup#descriptorFor}, only adds absent
+     * entries ({@link IndexDescriptor#loadIfAbsent}), so it can't undo the reload.
+     *
+     * @return whether the cached descriptor was reloaded
+     */
+    boolean reloadDescriptorIfReplaced(SSTableReader sstable, IndexDescriptor built, Set<StorageAttachedIndex> indices)
+    {
+        IndexDescriptor cached = sstableDescriptors.get(sstable);
+        // (if none is cached, the next load reads the disk as it is now)
+        if (cached == null || cached == built)
+            return false;
+        cached.reload(sstable, contexts(indices));
+        return true;
+    }
+
+    void forgetPerIndexComponentsOfName(String indexName)
+    {
+        for (IndexDescriptor descriptor : sstableDescriptors.values())
+            descriptor.forgetPerIndexComponentsOfName(indexName);
     }
 
     @VisibleForTesting

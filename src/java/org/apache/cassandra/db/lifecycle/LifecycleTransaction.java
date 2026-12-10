@@ -21,12 +21,17 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BiPredicate;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -34,14 +39,17 @@ import com.google.common.base.Predicate;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.Runnables;
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
+import org.apache.cassandra.db.compaction.CompactionSSTable;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -73,6 +81,7 @@ import static org.apache.cassandra.db.lifecycle.Helpers.prepareForObsoletion;
 import static org.apache.cassandra.db.lifecycle.Helpers.select;
 import static org.apache.cassandra.db.lifecycle.Helpers.selectFirst;
 import static org.apache.cassandra.db.lifecycle.Helpers.setReplaced;
+import static org.apache.cassandra.db.lifecycle.View.replaceSSTables;
 import static org.apache.cassandra.db.lifecycle.View.updateCompacting;
 import static org.apache.cassandra.db.lifecycle.View.updateLiveSet;
 import static org.apache.cassandra.utils.Throwables.maybeFail;
@@ -305,7 +314,15 @@ public class LifecycleTransaction extends Transactional.AbstractTransactional im
         // replace all updated readers with a version restored to its original state
         List<SSTableReader> restored = restoreUpdatedOriginals();
         List<SSTableReader> invalid = Lists.newArrayList(Iterables.concat(logged.update, logged.obsolete));
-        accumulate = tracker.apply(updateLiveSet(logged.update, restored), accumulate);
+
+        Map<SSTableReader, SSTableReader> replacementMap = Collections.emptyMap();
+        if (!isOffline())
+            replacementMap = getReplacementMap(logged.update, restored);
+        if (!replacementMap.isEmpty())
+            accumulate = tracker.apply(replaceSSTables(logged.update, restored, replacementMap, tracker.maybeGetSSTableIntervalTreeLatencyMetrics()), accumulate);
+        else
+            accumulate = tracker.apply(updateLiveSet(logged.update, restored, tracker.maybeGetSSTableIntervalTreeLatencyMetrics()), accumulate);
+
         accumulate = tracker.notifySSTablesChanged(invalid, restored, OperationType.COMPACTION, Optional.of(log.id()), accumulate);
         // setReplaced immediately preceding versions that have not been obsoleted
         accumulate = setReplaced(logged.update, accumulate);
@@ -397,8 +414,15 @@ public class LifecycleTransaction extends Transactional.AbstractTransactional im
         // ensure any new readers are in the compacting set, since we aren't done with them yet
         // and don't want anyone else messing with them
         // apply atomically along with updating the live set of readers
-        tracker.apply(compose(updateCompacting(emptySet(), fresh),
-                              updateLiveSet(toUpdate, staged.update)));
+        Map<SSTableReader, SSTableReader> replacementMap = Collections.emptyMap();
+        if (!isOffline())
+            replacementMap = getReplacementMap(toUpdate, staged.update);
+        if (!replacementMap.isEmpty())
+            tracker.apply(compose(updateCompacting(emptySet(), fresh),
+                                  replaceSSTables(toUpdate, staged.update, replacementMap, tracker.maybeGetSSTableIntervalTreeLatencyMetrics())));
+        else
+            tracker.apply(compose(updateCompacting(emptySet(), fresh),
+                                  updateLiveSet(toUpdate, staged.update, tracker.maybeGetSSTableIntervalTreeLatencyMetrics())));
 
         // log the staged changes and our newly marked readers
         marked.addAll(fresh);
@@ -427,6 +451,39 @@ public class LifecycleTransaction extends Transactional.AbstractTransactional im
         // We may have added some sstable states in the identities list, which we aren't removing. This is fine, the
         // next time we try to checkpoint we will use different readers.
         return accumulate;
+    }
+
+    // Match the SSTableReaders from the existing ones to the new one to be added (with same ranges)
+    // Returns the map of toRemove <-> toAdd. Return empty map if such 1-1 replacement doesn't exist
+    private static Map<SSTableReader, SSTableReader> getReplacementMap(final Set<SSTableReader> remove, final Collection<SSTableReader> add)
+    {
+        if (remove.size() != add.size())
+            return Collections.emptyMap();
+
+        List<SSTableReader> toAdds = new ArrayList<>(add);
+        List<SSTableReader> toRemoves = new ArrayList<>(remove);
+        // sort the SSTableReader list by (first, last, descriptor.id). The view is per cfs so id will be unique
+        Comparator<SSTableReader> comp = Comparator.comparing(SSTableReader::getFirst)
+                                                   .thenComparing(SSTableReader::getLast)
+                                                   .thenComparing(CompactionSSTable.idComparator);
+        toRemoves.sort(comp);
+        toAdds.sort(comp);
+
+        Map<SSTableReader, SSTableReader> replacementMap = Maps.newHashMapWithExpectedSize(toAdds.size());
+        // toAdd and toRemove have the same size
+        for (int i = 0; i < toAdds.size(); i++)
+        {
+            SSTableReader toRemove = toRemoves.get(i);
+            SSTableReader toAdd = toAdds.get(i);
+            // optimization: here we don't check the descriptor. If we're able to match those to be removed with those
+            // to be added, we ensure that the pairs have the same (first, last) range
+            if (toRemove.getFirst().equals(toAdd.getFirst()) && toRemove.getLast().equals(toAdd.getLast()))
+                replacementMap.put(toRemove, toAdd);
+            else
+                // stop and return empty map if toAdd and toRemove can't match
+                return Collections.emptyMap();
+        }
+        return replacementMap;
     }
 
     /**
@@ -571,8 +628,7 @@ public class LifecycleTransaction extends Transactional.AbstractTransactional im
     public void cancel(SSTableReader cancel)
     {
         logger.trace("Cancelling {} from transaction", cancel);
-        assert originals.contains(cancel) : "may only cancel a reader in the 'original' set: " + cancel + " vs " + originals;
-        assert !(staged.contains(cancel) || logged.contains(cancel)) : "may only cancel a reader that has not been updated or obsoleted in this transaction: " + cancel;
+        checkCancellable(cancel);
         originals.remove(cancel);
         marked.remove(cancel);
         identities.remove(cancel.instanceId);
@@ -580,12 +636,35 @@ public class LifecycleTransaction extends Transactional.AbstractTransactional im
     }
 
     /**
-     * remove the readers from the set we're modifying
+     * remove the readers from the set we're modifying, with a single update to the tracker's View
+     * <p>
+     * Every View update makes any concurrent one that started from an older View retry, and flushes and
+     * compactions rebuild the whole interval tree on each attempt, so unmarking readers one by one can starve
+     * them (CASSANDRA-20159).
      */
     public void cancel(Iterable<SSTableReader> cancels)
     {
-        for (SSTableReader cancel : cancels)
-            cancel(cancel);
+        Set<SSTableReader> cancelled = copyOf(cancels);
+        if (cancelled.isEmpty())
+            return;
+
+        logger.trace("Cancelling {} from transaction", cancelled);
+        for (SSTableReader cancel : cancelled)
+            checkCancellable(cancel);
+
+        for (SSTableReader cancel : cancelled)
+        {
+            originals.remove(cancel);
+            marked.remove(cancel);
+            identities.remove(cancel.instanceId);
+        }
+        maybeFail(unmarkCompacting(cancelled, null));
+    }
+
+    private void checkCancellable(SSTableReader cancel)
+    {
+        assert originals.contains(cancel) : "may only cancel a reader in the 'original' set: " + cancel + " vs " + originals;
+        assert !(staged.contains(cancel) || logged.contains(cancel)) : "may only cancel a reader that has not been updated or obsoleted in this transaction: " + cancel;
     }
 
     /**
@@ -730,6 +809,29 @@ public class LifecycleTransaction extends Transactional.AbstractTransactional im
     public static void waitForDeletions()
     {
         FBUtilities.waitOnFuture(ScheduledExecutors.nonPeriodicTasks.schedule(Runnables.doNothing(), 0, TimeUnit.MILLISECONDS));
+    }
+
+    /**
+     * Waits, at most for {@code timeout}, for the deletions queued so far.
+     *
+     * @return false if the deletions didn't finish in time
+     */
+    public static boolean waitForDeletions(long timeout, TimeUnit unit)
+    {
+        Future<?> deletions = ScheduledExecutors.nonPeriodicTasks.schedule(Runnables.doNothing(), 0, TimeUnit.MILLISECONDS);
+        try
+        {
+            Uninterruptibles.getUninterruptibly(deletions, timeout, unit);
+            return true;
+        }
+        catch (TimeoutException e)
+        {
+            return false;
+        }
+        catch (ExecutionException e)
+        {
+            throw Throwables.cleaned(e);
+        }
     }
 
     // a class representing the current state of the reader within this transaction, encoding the actions both logged

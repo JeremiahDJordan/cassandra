@@ -18,33 +18,45 @@
 
 package org.apache.cassandra.index.sai;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Predicate;
 import com.google.common.base.Predicates;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Sets;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.Operator;
@@ -53,6 +65,7 @@ import org.apache.cassandra.db.CassandraWriteContext;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.RegularAndStaticColumns;
@@ -62,7 +75,11 @@ import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.lifecycle.SSTableSet;
+import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.CompositeType;
+import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
@@ -72,7 +89,9 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.LocalPartitioner;
 import org.apache.cassandra.dht.OrderPreservingPartitioner;
 import org.apache.cassandra.dht.RandomPartitioner;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexBuildDecider;
 import org.apache.cassandra.index.IndexRegistry;
@@ -85,15 +104,27 @@ import org.apache.cassandra.index.sai.analyzer.AnalyzerEqOperatorSupport;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.NonTokenizingOptions;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
+import org.apache.cassandra.index.sai.disk.format.ComponentsBuildId;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.format.IndexDefinitionDigest;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
+import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.index.sai.view.View;
 import org.apache.cassandra.index.transactions.IndexTransaction;
+import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
+import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.SSTableStreamRebuildState;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.nodes.IPeerInfo;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -102,17 +133,47 @@ import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
+import org.apache.cassandra.utils.concurrent.OpOrder;
+import org.apache.cassandra.utils.concurrent.Ref;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.RANGE_READ_ENDPOINT_GROUPING_ENABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VALIDATE_TERMS_AT_COORDINATOR;
 import static org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig.MAX_TOP_K;
 
 public class StorageAttachedIndex implements Index
 {
     public static final String NAME = "sai";
+    public static final String QUERY_VALUE_TOO_LARGE_ERROR_MESSAGE =
+    "%s of column %s is too large to be sent to the replicas: %d bytes, the maximum is %d bytes.";
+    public static final String MAP_ENTRY_TOO_LARGE_ERROR_MESSAGE =
+    "%s of column %s is too large: %d bytes, the maximum is %d bytes.";
+    public static final String MAP_KEY_TOO_LARGE_FOR_ENTRIES_INDEX_ERROR_MESSAGE =
+    "%s of column %s is too large for its entries index: %d bytes, the maximum is %d bytes.";
+    /**
+     * The largest first component of a {@link CompositeType} value, such as the map key of an entries index term: a
+     * component length is an unsigned short, and 0xFFFF is reserved for the first one (the static prefix).
+     */
+    public static final int MAX_COMPOSITE_FIRST_COMPONENT_SIZE = FBUtilities.MAX_UNSIGNED_SHORT - 1;
+    public static final String VECTOR_NON_FLOAT_ERROR = "SAI ANN indexes are only allowed on vector columns with float elements";
+    public static final String VECTOR_ELEMENTS_ERROR = "Cannot create %s() index on column %s, whose %s are vectors";
+    public static final String DROPPED_INDEX_STILL_BUILDING_MESSAGE =
+    "Cannot create index %s while a build of a dropped index of the same name is still running on this node; retry once it has stopped";
+    public static final String BLOB_INDEX_UNSUPPORTED_BY_NODES_MESSAGE =
+    "Cannot create a storage-attached index on the blob values of column %s while there are nodes on a messaging " +
+    "version below DS 21 (5.0.10): nodes %s don't support it";
+    public static final String EMPTY_CLUSTERING_FIELD_ERROR =
+    "Cannot write a row whose clustering has an empty value, such as blobAsInt(0x), in a tuple or UDT field of a " +
+    "type that orders it like a null value, to a table with storage-attached index %s: use null instead, or a range " +
+    "deletion to delete such a row";
+    public static final String EMPTY_CLUSTERING_FIELD_ROW_ERROR =
+    "Cannot index the row %s: its clustering has an empty value, such as blobAsInt(0x), in a tuple or UDT field of " +
+    "a type that orders it like a null value, and storage-attached indexes cannot order it with the rows that have " +
+    "a null value there";
     public static final String NGRAM_WITHOUT_QUERY_ANALYZER_WARNING =
     "Using an ngram analyzer without defining a query_analyzer. " +
     "This means that the same ngram analyzer will be applied to both indexed and queried column values. " +
@@ -123,9 +184,14 @@ public class StorageAttachedIndex implements Index
     private static final Logger logger = LoggerFactory.getLogger(StorageAttachedIndex.class);
 
     private static final boolean VALIDATE_TERMS_AT_COORDINATOR = SAI_VALIDATE_TERMS_AT_COORDINATOR.getBoolean();
+    private static final boolean ENDPOINT_GROUPING_ENABLED = RANGE_READ_ENDPOINT_GROUPING_ENABLED.getBoolean();
 
     private static class StorageAttachedIndexBuildingSupport implements IndexBuildingSupport
     {
+        /** Maximum number of blocked sstable names to log when a rebuild is rejected, to keep the message bounded. */
+        private static final int MAX_LOGGED_SSTABLES = 16;
+
+        /** Reserves the stream rebuild status of every returned sstable; the builders created by the caller release it. */
         public NavigableMap<SSTableReader, Set<StorageAttachedIndex>> prepareSSTablesToBuild(StorageAttachedIndexGroup group,
                                                        Set<Index> indexes,
                                                        Collection<SSTableReader> sstablesToRebuild,
@@ -133,6 +199,8 @@ public class StorageAttachedIndex implements Index
         {
             NavigableMap<SSTableReader, Set<StorageAttachedIndex>> sstables = new TreeMap<>(SSTableReader.idComparator);
 
+            // First resolve, without mutating anything, which SSTables each index will rebuild.
+            Map<StorageAttachedIndex, Collection<SSTableReader>> targets = new LinkedHashMap<>();
             indexes.stream()
                    .filter((i) -> i instanceof StorageAttachedIndex)
                    .forEach((i) ->
@@ -142,23 +210,93 @@ public class StorageAttachedIndex implements Index
 
                                 // If this is not a full manual index rebuild we can skip SSTables that already have an
                                 // attached index. Otherwise, we override any pre-existent index.
-                                Collection<SSTableReader> ss = sstablesToRebuild;
+                                // A compaction result opened early is still being written, with its index
+                                // components, by the compaction, which adds it when it completes: never build it.
+                                Collection<SSTableReader> ss = sstablesToRebuild.stream()
+                                                                                .filter(s -> s.openReason != SSTableReader.OpenReason.EARLY)
+                                                                                .collect(Collectors.toList());
                                 if (!isFullRebuild)
                                 {
-                                    ss = sstablesToRebuild.stream()
-                                                          .filter(s -> !IndexDescriptor.isIndexBuildCompleteOnDisk(s, indexContext))
-                                                          .collect(Collectors.toList());
+                                    ss = ss.stream()
+                                           .filter(s -> !IndexDescriptor.isIndexBuildCompleteOnDisk(s, indexContext))
+                                           .collect(Collectors.toList());
                                 }
 
-                                group.prepareIndexSSTablesForRebuild(ss, sai);
-
-                                ss.forEach((sstable) ->
-                                           {
-                                               Set<StorageAttachedIndex> toBuild = sstables.get(sstable);
-                                               if (toBuild == null) sstables.put(sstable, (toBuild = new HashSet<>()));
-                                               toBuild.add(sai);
-                                           });
+                                targets.put(sai, ss);
                             });
+
+            // Reserve the per-sstable rebuild status for every unique target sstable BEFORE preparing (and possibly
+            // deleting) any index components. A zero-copy stream reserves the same status when its outgoing file is
+            // constructed, so this ensures a rebuild cannot delete/rewrite SAI components underneath an in-flight
+            // stream. The returned builder(s) own these reservations and release them when they finish.
+            Set<SSTableReader> reserved = new LinkedHashSet<>();
+            for (Collection<SSTableReader> ss : targets.values())
+            {
+                for (SSTableReader sstable : ss)
+                {
+                    if (reserved.contains(sstable))
+                        continue;
+                    if (sstable.streamRebuildState().tryBeginRebuild())
+                    {
+                        reserved.add(sstable);
+                    }
+                    else
+                    {
+                        reserved.forEach(s -> s.streamRebuildState().endRebuild());
+
+                        // For debugging, list the SSTables that are blocking this rebuild because they are not in a
+                        // NORMAL state: a zero-copy stream is in flight, or another build holds them (e.g. the other
+                        // builders of a rebuild that has just failed, which go on after it has returned). Their states
+                        // are read once, after the failed reservation: whatever held the SSTable may have let go of it
+                        // since. Cap the list so the message stays bounded.
+                        Map<SSTableReader, SSTableStreamRebuildState.State> blocked = new LinkedHashMap<>();
+                        targets.values().stream().flatMap(Collection::stream).distinct().forEach(s -> {
+                            SSTableStreamRebuildState.State state = s.streamRebuildState().state();
+                            if (state != SSTableStreamRebuildState.State.NORMAL)
+                                blocked.put(s, state);
+                        });
+                        String reason;
+                        if (blocked.containsValue(SSTableStreamRebuildState.State.ZCS_STREAMING))
+                            reason = "Cannot build SAI index while entire SSTable streaming is in progress. ";
+                        else if (!blocked.isEmpty())
+                            reason = "Cannot build SAI index while another index build holds some of its SSTables (e.g. the " +
+                                     "builders of a rebuild that has just failed, which go on for a while after it has " +
+                                     "returned): retry once it is done. ";
+                        else
+                            reason = "Cannot build SAI index: an entire SSTable stream or another index build held one of its " +
+                                     "SSTables until just now: retry. ";
+                        String blockedSSTables = blocked.entrySet()
+                                                        .stream()
+                                                        .map(e -> e.getKey().descriptor + " (" + e.getValue() + ')')
+                                                        .limit(MAX_LOGGED_SSTABLES)
+                                                        .collect(Collectors.joining(", "));
+                        throw new RuntimeException(reason + String.format("Couldn't reserve %s.", sstable.descriptor) +
+                                                   (blocked.isEmpty() ? "" : String.format(" Blocked sstable(s) (up to %d shown): %s",
+                                                                                           MAX_LOGGED_SSTABLES, blockedSSTables)));
+                    }
+                }
+            }
+
+            // Now it is safe to prepare the index views/components and assemble the build map.
+            try
+            {
+                targets.forEach((sai, ss) ->
+                                {
+                                    group.prepareIndexSSTablesForRebuild(ss, sai);
+
+                                    ss.forEach((sstable) ->
+                                               {
+                                                   Set<StorageAttachedIndex> toBuild = sstables.get(sstable);
+                                                   if (toBuild == null) sstables.put(sstable, (toBuild = new HashSet<>()));
+                                                   toBuild.add(sai);
+                                               });
+                                });
+            }
+            catch (RuntimeException | Error e)
+            {
+                reserved.forEach(s -> s.streamRebuildState().endRebuild());
+                throw e;
+            }
 
             return sstables;
         }
@@ -168,7 +306,8 @@ public class StorageAttachedIndex implements Index
         {
             StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
             NavigableMap<SSTableReader, Set<StorageAttachedIndex>> sstables = prepareSSTablesToBuild(group, indexes, sstablesToRebuild, isFullRebuild);
-            return new StorageAttachedIndexBuilder(group, sstables, isFullRebuild, false);
+            // the builder owns (and releases) the stream rebuild status reserved by prepareSSTablesToBuild
+            return new StorageAttachedIndexBuilder(group, sstables, isFullRebuild, false, true);
         }
 
         @Override
@@ -185,7 +324,23 @@ public class StorageAttachedIndex implements Index
                 SortedMap<SSTableReader, Set<StorageAttachedIndex>> current = new TreeMap<>(Comparator.comparing(sstable -> sstable.descriptor.id));
                 group.forEach(sstable -> current.put(sstable, sstables.get(sstable)));
 
-                builders.add(new StorageAttachedIndexBuilder(indexGroup, current, isFullRebuild, false));
+                // each builder owns (and releases) the stream rebuild status reserved by prepareSSTablesToBuild for
+                // its own subset of the sstables; the groups partition the reserved sstables
+                builders.add(new StorageAttachedIndexBuilder(indexGroup, current, isFullRebuild, false, true));
+            }
+
+            // the last builder of a full rebuild checks that the rebuilt indexes have every live sstable in their views
+            if (isFullRebuild && !builders.isEmpty())
+            {
+                Set<StorageAttachedIndex> rebuilt = new HashSet<>();
+                for (Index index : indexes)
+                {
+                    if (index instanceof StorageAttachedIndex)
+                        rebuilt.add((StorageAttachedIndex) index);
+                }
+                StorageAttachedIndexBuilder.FullRebuild fullRebuild =
+                    new StorageAttachedIndexBuilder.FullRebuild(indexGroup, rebuilt, builders.size());
+                builders.forEach(builder -> ((StorageAttachedIndexBuilder) builder).partOf(fullRebuild));
             }
 
             logger.info("Creating {} parallel index builds over {} total sstables for {}...", builders.size(), sstables.size(), cfs.metadata());
@@ -196,6 +351,25 @@ public class StorageAttachedIndex implements Index
 
     // Used to build indexes on newly added SSTables:
     private static final StorageAttachedIndexBuildingSupport INDEX_BUILDER_SUPPORT = new StorageAttachedIndexBuildingSupport();
+
+    /**
+     * Serializes the discarding of the components of an index name ({@link #onAddedToExistingTable}) with the deletion
+     * of the files of a dropped index once its last reader is released ({@link SSTableIndex#release}): both go by file
+     * names, which an index created again with the same name reuses.
+     */
+    public static final Object SAME_NAME_FILES_LOCK = new Object();
+
+    /** How many times the initial build of an index builds the sstables it missed, see buildSSTablesMissedByInitialBuild. */
+    @VisibleForTesting
+    static final int MAX_BUILDS_OF_MISSED_SSTABLES = 10;
+
+    /**
+     * The compactions that the initial build of an index stops, and waits for, before it selects the sstables to build:
+     * those that rewrite sstables, with writers that may have been created without the index. Major compactions aren't
+     * in {@link OperationType#REWRITES_SSTABLES}, which other code uses.
+     */
+    private static final Predicate<OperationType> COMPACTIONS_STOPPED_BY_INITIAL_BUILD =
+        type -> OperationType.REWRITES_SSTABLES.apply(type) || type == OperationType.MAJOR_COMPACTION;
 
     private static final Set<String> VALID_OPTIONS = ImmutableSet.of(NonTokenizingOptions.CASE_SENSITIVE,
                                                                      NonTokenizingOptions.NORMALIZE,
@@ -224,7 +398,8 @@ public class StorageAttachedIndex implements Index
                                                                         CQL3Type.Native.SMALLINT, CQL3Type.Native.TEXT, CQL3Type.Native.TIME,
                                                                         CQL3Type.Native.TIMESTAMP, CQL3Type.Native.TIMEUUID, CQL3Type.Native.TINYINT,
                                                                         CQL3Type.Native.UUID, CQL3Type.Native.VARCHAR, CQL3Type.Native.INET,
-                                                                        CQL3Type.Native.VARINT, CQL3Type.Native.DECIMAL, CQL3Type.Native.BOOLEAN);
+                                                                        CQL3Type.Native.VARINT, CQL3Type.Native.DECIMAL, CQL3Type.Native.BOOLEAN,
+                                                                        CQL3Type.Native.BLOB);
 
     private static final Set<Class<? extends IPartitioner>> ILLEGAL_PARTITIONERS =
             ImmutableSet.of(OrderPreservingPartitioner.class, LocalPartitioner.class, ByteOrderedPartitioner.class, RandomPartitioner.class);
@@ -239,6 +414,19 @@ public class StorageAttachedIndex implements Index
     // Tracks whether the index has been dropped due to removal, a table drop, etc or index schema is unloaded after schema unassignment
     private volatile boolean dropped = false;
     private volatile boolean unloaded = false;
+
+    // Why this index must not be built and made queryable, if it must not: components of its name that it must not use
+    // may be left on disk (see onAddedToExistingTable). Only the initialization task, which SecondaryIndexManager runs
+    // once per instance, and the pre-join and truncate tasks read it. It is never cleared: a rebuild (nodetool
+    // rebuild_index) doesn't read it, and builds every SSTable from the data, deleting the files of the index's names
+    // first.
+    private volatile String cannotBuildReason = null;
+    // set for an index added to an existing table until its initial build is over (see onAddedToExistingTable)
+    private volatile boolean addedToExistingTable = false;
+
+    // SSTables added without this index while it was being built, which its initial build must build before it
+    // completes (see StorageAttachedIndexGroup#checkSSTableAttachedIndexesAfterAdding).
+    private final Set<SSTableReader> toBuildBeforeQueryable = ConcurrentHashMap.newKeySet();
 
     /**
      * Called via reflection from SecondaryIndexManager
@@ -258,6 +446,76 @@ public class StorageAttachedIndex implements Index
                                              target.right,
                                              config,
                                              baseCfs);
+    }
+
+    /**
+     * Rejects the creation of an index on vectors that SAI can't search: the elements, keys or values of a collection
+     * of vectors ({@link #VECTOR_ELEMENTS_ERROR}), and vectors whose elements aren't floats
+     * ({@link #VECTOR_NON_FLOAT_ERROR}), which only exist with {@code -Dcassandra.float_only_vectors=false}. Only checked
+     * when the index is created, so that an index created on such a column by an earlier version keeps working and
+     * doesn't block schema changes.
+     */
+    public static void validateVectorTarget(ColumnMetadata column, IndexTarget.Type target)
+    {
+        AbstractType<?> type = TypeUtil.cellValueType(column, target);
+        if (!type.isVector())
+            return;
+        if (column.type.unwrap().isCollection())
+            throw new InvalidRequestException(String.format(VECTOR_ELEMENTS_ERROR, target, column, target));
+        if (!(((VectorType<?>) type).elementType instanceof FloatType))
+            throw new InvalidRequestException(VECTOR_NON_FLOAT_ERROR);
+    }
+
+    /**
+     * Rejects the creation of an index on blob values (CASSANDRA-20012), on a blob column or on the elements, keys,
+     * values or entries of a non-frozen collection of blobs, while some node of the cluster may not be able to build
+     * it: only DataStax nodes on messaging version DS 21 or later support them (see {@link DataStaxFeatureSupport}).
+     * Frozen ({@code FULL}) indexes of blobs aren't affected. Only checked when the index is created, so that an
+     * existing index doesn't block other schema changes.
+     */
+    public static void validateSupportedByAllNodes(TableMetadata table, IndexMetadata index)
+    {
+        Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(table, index);
+        if (target == null || !indexesBlobTerms(TypeUtil.cellValueType(target.left, target.right)))
+            return;
+
+        if (DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
+            return;
+
+        // The schema reaches every node: the endpoints with a host ID, which include the ring members, and the other
+        // peers known to Nodes, such as joining nodes. A node that is down gets it when it comes back, so a node whose
+        // version isn't known counts even when it's down.
+        Iterable<InetAddressAndPort> nodes = Iterables.concat(StorageService.instance.getTokenMetadataForKeyspace(table.keyspace).getAllEndpoints(),
+                                                              Nodes.peers().get()
+                                                                   .filter(peer -> !peer.isRemoved())
+                                                                   .map(IPeerInfo::getPeerAddressAndPort)
+                                                                   .collect(Collectors.toList()));
+        Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesNotSupporting(nodes, true);
+        if (!unsupported.isEmpty())
+            throw new InvalidRequestException(String.format(BLOB_INDEX_UNSUPPORTED_BY_NODES_MESSAGE, target.left.name, unsupported));
+    }
+
+    /**
+     * Rejects the creation of an index while a build of a dropped SAI index of the same name on the table is still
+     * running on this node, as it writes files of the names the new index uses. The other nodes aren't checked.
+     */
+    public static void validateNoBuildOfDroppedIndex(TableMetadata table, String indexName)
+    {
+        if (StorageAttachedIndexBuilder.isBuildingDroppedIndex(table.id, indexName))
+            throw new InvalidRequestException(String.format(DROPPED_INDEX_STILL_BUILDING_MESSAGE, indexName));
+    }
+
+    /**
+     * Whether an index on values of the given type has blob terms, i.e. the type is blob or a composite (map entries)
+     * with a blob component.
+     */
+    public static boolean indexesBlobTerms(AbstractType<?> type)
+    {
+        if (TypeUtil.isBytes(type))
+            return true;
+        if (TypeUtil.isComposite(type))
+            return type.subTypes().stream().anyMatch(TypeUtil::isBytes);
+        return false;
     }
 
     /**
@@ -335,6 +593,12 @@ public class StorageAttachedIndex implements Index
 
         AbstractType<?> type = TypeUtil.cellValueType(target.left, target.right);
 
+        // Blob values can't be analyzed, alone or in map entries. Unlike the other non-string types, whose
+        // index_analyzer is ignored with a warning, reject any analyzer option, query_analyzer included: blob indexes
+        // are new (CASSANDRA-20012), so no existing index has one.
+        if (indexesBlobTerms(type) && (AbstractAnalyzer.isAnalyzed(options) || options.containsKey(LuceneAnalyzer.QUERY_ANALYZER)))
+            throw new InvalidRequestException("CQL type " + CQL3Type.Native.BLOB + " cannot be analyzed.");
+
         // Validate analyzers by building them
         try (AbstractAnalyzer.AnalyzerFactory analyzerFactory = AbstractAnalyzer.fromOptions(targetColumn, type, options))
         {
@@ -369,8 +633,8 @@ public class StorageAttachedIndex implements Index
                 StorageAttachedIndexGroup indexGroup = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
                 if (indexGroup != null)
                 {
-                    Version version = indexGroup.getMinVersion();
-                    if (!version.onOrAfter(Version.JVECTOR_EARLIEST))
+                    Version version = indexGroup.versionWithoutJVector();
+                    if (version != null)
                         throw new InvalidRequestException(vectorUnsupportedByExistingVersionError(version));
                 }
             }
@@ -380,7 +644,8 @@ public class StorageAttachedIndex implements Index
 
             // vectors of fixed length types are fixed length too, so we can reject the index creation
             // if that fixed length is over the max term size for vectors
-            if (type.isValueLengthFixed() && IndexContext.MAX_VECTOR_TERM_SIZE < type.valueLengthIfFixed())
+            long maxVectorTermSize = IndexContext.maxVectorTermSize();
+            if (type.isValueLengthFixed() && maxVectorTermSize < type.valueLengthIfFixed())
             {
                 AbstractType<?> elementType = ((VectorType<?>) type).elementType;
                 var error = String.format("Vector index created with %s will produce terms of %s, " +
@@ -388,8 +653,8 @@ public class StorageAttachedIndex implements Index
                                           "That sets an implicit limit of %d dimensions for %s vectors.",
                                           type.asCQL3Type(),
                                           FBUtilities.prettyPrintMemory(type.valueLengthIfFixed()),
-                                          FBUtilities.prettyPrintMemory(IndexContext.MAX_VECTOR_TERM_SIZE),
-                                          IndexContext.MAX_VECTOR_TERM_SIZE / elementType.valueLengthIfFixed(),
+                                          FBUtilities.prettyPrintMemory(maxVectorTermSize),
+                                          maxVectorTermSize / elementType.valueLengthIfFixed(),
                                           elementType.asCQL3Type());
                 // VSTODO until we can safely differentiate client and system requests, we can only log here
                 // Ticket for this: https://github.com/riptano/VECTOR-SEARCH/issues/85
@@ -431,6 +696,311 @@ public class StorageAttachedIndex implements Index
         return false;
     }
 
+    public static boolean isStorageAttachedIndexClass(String className)
+    {
+        // Subclasses are storage-attached indexes too, e.g. they run StorageAttachedIndex#onAddedToExistingTable. A
+        // class that can't be found isn't taken for one.
+        try
+        {
+            FBUtilities.classForNameWithoutInitialization(className, "Index", StorageAttachedIndex.class);
+            return true;
+        }
+        catch (ConfigurationException | LinkageError e)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * Whether the table has a storage-attached index of the provided name.
+     */
+    static boolean hasStorageAttachedIndexNamed(TableMetadata metadata, String name)
+    {
+        return metadata.indexes.get(name)
+                               .map(index -> isStorageAttachedIndexClass(index.getIndexClassName()))
+                               .orElse(false);
+    }
+
+    /**
+     * Discards the per-index components named after this index that are already on disk for the table's SSTables and
+     * weren't built for its definition, so that it is built from the data: in particular, components written before
+     * their completion marker carried the definition of their index (see {@link IndexDefinitionDigest}) don't say which
+     * index they were written for (e.g. a dropped index of the same name). They are found from the TOC and from the
+     * files on disk, and deleted right away, even while a stream or a rebuild holds the SSTable, as the build of this
+     * index would append to them (an entire-SSTable stream sending them fails). If a completion marker of them is still
+     * on disk afterwards, the initial build of this index fails rather than use them.
+     * <p>
+     * The components Apache Cassandra wrote for an index of this name are discarded the same way (see
+     * {@link StorageAttachedIndexGroup#discardApacheIndexComponents}).
+     */
+    @Override
+    public void onAddedToExistingTable()
+    {
+        addedToExistingTable = true;
+        synchronized (SAME_NAME_FILES_LOCK)
+        {
+            // The live SSTables, and the sources a running compaction has written out of the live set: it restores them
+            // if it is stopped. The instances of the canonical set first, as those are the ones it restores.
+            Set<SSTableReader> sstables = Sets.newHashSet(baseCfs.getSSTables(SSTableSet.CANONICAL));
+            sstables.addAll(baseCfs.getLiveSSTables());
+            Map<SSTableReader, Set<String>> filesOnDisk;
+            try
+            {
+                filesOnDisk = Objects.requireNonNull(SSTableWatcher.instance.listSAIComponentFiles(sstables),
+                                                     "SSTableWatcher#listSAIComponentFiles returned null");
+            }
+            catch (Throwable t)
+            {
+                // Files of the name that the TOC doesn't list may be left: don't build over them
+                JVMStabilityInspector.inspectThrowable(t);
+                logger.error(indexContext.logMessage("Could not list the SAI files of the table's SSTables, " +
+                                                     "to find the components of an index of the same name. " +
+                                                     "This index won't be built on this node until it is rebuilt: " +
+                                                     "run nodetool rebuild_index before restarting this node."), t);
+                cannotBuildReason = "could not list the SAI files of the table's SSTables, to find the components of an index of the same name";
+                filesOnDisk = Collections.emptyMap();
+            }
+            for (SSTableReader sstable : sstables)
+            {
+                if (!discardComponentsOfName(sstable, filesOnDisk.getOrDefault(sstable, Collections.emptySet())))
+                    cannotBuildReason = "could not delete the components of an index of the same name on " + sstable.descriptor;
+            }
+
+            indexContext.setUsesApacheComponents(false);
+            if (!StorageAttachedIndexGroup.discardApacheIndexComponents(baseCfs, indexContext.getIndexName(), sstables, filesOnDisk))
+                cannotBuildReason = "could not delete the Apache Cassandra components of an index of the same name";
+            // Those of an index of the same name are gone: the components in Apache Cassandra's format that flushes and
+            // builds write from now on in storage_compatibility_mode CASSANDRA_5 are this index's
+            if (cannotBuildReason == null && Version.forNewComponents(baseCfs.keyspace.getName()).isApache())
+                indexContext.setUsesApacheComponents(true);
+
+            // A descriptor cached for another index of the table may still describe the deleted components, which
+            // the new index would otherwise try to load
+            StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
+            if (group != null)
+                group.forgetCachedComponentsOfName(indexContext.getIndexName());
+        }
+    }
+
+    /**
+     * Unregisters from the TOC, and deletes, the per-index components named after this index on the provided SSTable
+     * that it doesn't use: those the TOC lists, and those of the provided files on disk.
+     *
+     * @param filesOnDisk names of SAI component files of the SSTable on disk (see {@link SSTableWatcher#listSAIComponentFiles})
+     * @return false if a completion marker of those components is still on disk, so that they could still be used
+     */
+    private boolean discardComponentsOfName(SSTableReader sstable, Set<String> filesOnDisk)
+    {
+        String name = indexContext.getIndexName();
+        Map<Component, ComponentsBuildId> listed = new HashMap<>();
+        Set<ComponentsBuildId> builds = new HashSet<>();
+        for (Component component : sstable.components())
+        {
+            Optional<Version.ParsedFileName> parsed = tryParseFileName(component.name, indexContext);
+            // Apache Cassandra's are discarded by StorageAttachedIndexGroup#discardApacheIndexComponents
+            if (parsed.isEmpty() || !name.equals(parsed.get().indexName) || parsed.get().buildId.version().isApache())
+                continue;
+            listed.put(component, parsed.get().buildId);
+            builds.add(parsed.get().buildId);
+        }
+        for (String file : filesOnDisk)
+        {
+            Optional<Version.ParsedFileName> parsed = tryParseFileName(file, indexContext);
+            if (parsed.isPresent() && name.equals(parsed.get().indexName) && !parsed.get().buildId.version().isApache())
+                builds.add(parsed.get().buildId);
+        }
+
+        // Components built for this definition are what a build of this index would write. Those the TOC lists are
+        // kept, and so is the build the SSTable's descriptor holds for an index of this definition: DROP INDEX unlisted
+        // it while a reader kept its files, and this index loads it. Others, e.g. a generation an earlier rebuild
+        // replaced, are discarded.
+        IndexDescriptor descriptor = IndexDescriptor.empty(sstable.descriptor, sstable.metadata().comparator);
+        Set<ComponentsBuildId> listedBuilds = new HashSet<>(listed.values());
+        ComponentsBuildId loaded = listedBuilds.isEmpty() ? loadedBuild(sstable) : null;
+        Set<ComponentsBuildId> kept = new HashSet<>();
+        for (ComponentsBuildId buildId : builds)
+        {
+            boolean used = listedBuilds.contains(buildId) || buildId.equals(loaded);
+            if (used && isBuiltForDefinition(descriptor, buildId))
+                kept.add(buildId);
+        }
+        builds.removeAll(kept);
+        if (loaded != null && kept.contains(loaded))
+            listKeptBuild(sstable, descriptor, loaded);
+        if (builds.isEmpty())
+            return true;
+        Set<Component> stale = new HashSet<>();
+        listed.forEach((component, buildId) -> {
+            if (builds.contains(buildId))
+                stale.add(component);
+        });
+
+        Ref<? extends SSTableReader> ref = sstable.tryRef();
+        if (ref == null)
+            return true; // gone, and its files with it
+        try
+        {
+            try
+            {
+                if (!stale.isEmpty())
+                    sstable.unregisterComponents(stale, baseCfs.getTracker());
+            }
+            catch (Throwable t)
+            {
+                // Deleting the files, completion markers included, is then what keeps them from being used.
+                JVMStabilityInspector.inspectThrowable(t);
+                logger.warn(indexContext.logMessage("Failed to unregister the components of an index of the same " +
+                                                    "name from {}. Deleting their files."),
+                            sstable.descriptor, t);
+            }
+
+            boolean discarded = true;
+            for (ComponentsBuildId buildId : builds)
+            {
+                // All types, including any the TOC doesn't list: the build of this index would append to them.
+                EnumSet<IndexComponentType> types = EnumSet.allOf(IndexComponentType.class);
+                IndexComponents.ForWrite components =
+                    descriptor.perIndexComponentsOfBuild(indexContext, buildId, types);
+                try
+                {
+                    SSTableWatcher.instance.onIndexDropped(sstable.metadata(), components);
+                }
+                catch (Throwable t)
+                {
+                    // The local check below doesn't see storage that isn't local: a failure counts as such
+                    JVMStabilityInspector.inspectThrowable(t);
+                    logger.warn(indexContext.logMessage("Failed to delete the components of an index of the same " +
+                                                        "name from {}"),
+                                sstable.descriptor, t);
+                    discarded = false;
+                }
+                discarded &= completionMarkerDeleted(descriptor, buildId);
+            }
+            if (discarded)
+                logger.info(indexContext.logMessage("Discarded the components of an index of the same name on {}"), sstable.descriptor);
+            else
+                logger.error(indexContext.logMessage("Could not delete the completion marker of the components " +
+                                                     "of an index of the same name on {}. " +
+                                                     "This index won't be built on this node until they are deleted " +
+                                                     "and the index is rebuilt."),
+                             sstable.descriptor);
+            return discarded;
+        }
+        finally
+        {
+            ref.release();
+        }
+    }
+
+    /**
+     * @return the parsed SAI file name, or empty if it isn't one, or is of a version this node doesn't know, which
+     * index discovery doesn't read either
+     */
+    static Optional<Version.ParsedFileName> tryParseFileName(String name, IndexContext context)
+    {
+        try
+        {
+            return Version.tryParseFileName(name);
+        }
+        catch (IllegalArgumentException e)
+        {
+            logger.warn(context.logMessage("Ignoring SAI file {}: {}"), name, e.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * @return the build of this index's name that the descriptor cached for the provided SSTable holds, complete, for
+     * an index of this definition (that of a dropped index of the same definition), or null
+     */
+    private @Nullable ComponentsBuildId loadedBuild(SSTableReader sstable)
+    {
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
+        if (group == null)
+            return null;
+        IndexDescriptor cached = group.cachedDescriptorFor(sstable);
+        if (cached == null || !cached.includedIndexes().contains(indexContext))
+            return null;
+        IndexComponents.ForRead components = cached.perIndexComponents(indexContext);
+        return components.isComplete() ? components.buildId() : null;
+    }
+
+    /**
+     * Registers in the TOC the components of the provided build of this index's name on disk.
+     */
+    private void listKeptBuild(SSTableReader sstable, IndexDescriptor descriptor, ComponentsBuildId buildId)
+    {
+        EnumSet<IndexComponentType> types = EnumSet.allOf(IndexComponentType.class);
+        IndexComponents.ForWrite components = descriptor.perIndexComponentsOfBuild(indexContext, buildId, types);
+        Set<Component> kept = components.allAsCustomComponents();
+        if (kept.isEmpty())
+            return;
+
+        Ref<? extends SSTableReader> ref = sstable.tryRef();
+        if (ref == null)
+            return;
+        try
+        {
+            Tracker tracker = baseCfs.getTracker();
+            sstable.registerComponents(kept, tracker.getView().liveSSTables().contains(sstable) ? tracker : null);
+        }
+        catch (Throwable t)
+        {
+            JVMStabilityInspector.inspectThrowable(t);
+            logger.warn(indexContext.logMessage("Failed to register the components of this index's definition on {}"),
+                        sstable.descriptor, t);
+        }
+        finally
+        {
+            ref.release();
+        }
+    }
+
+    /**
+     * Whether the completion marker of the provided build of this index's name holds the digest of this index's
+     * definition (see {@link IndexDefinitionDigest}).
+     */
+    private boolean isBuiltForDefinition(IndexDescriptor descriptor, ComponentsBuildId buildId)
+    {
+        EnumSet<IndexComponentType> types = EnumSet.of(IndexComponentType.COLUMN_COMPLETION_MARKER);
+        IndexComponents.ForWrite marker = descriptor.perIndexComponentsOfBuild(indexContext, buildId, types);
+        if (!marker.has(IndexComponentType.COLUMN_COMPLETION_MARKER))
+            return false;
+        try
+        {
+            File file = marker.get(IndexComponentType.COLUMN_COMPLETION_MARKER).file();
+            return Arrays.equals(IndexDefinitionDigest.readMarker(file), IndexDefinitionDigest.markerContent(config));
+        }
+        catch (IOException e)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * Makes sure the completion marker of the provided build of this index's name is not on disk: deletes it if it is.
+     *
+     * @return whether the completion marker is not on disk
+     */
+    private boolean completionMarkerDeleted(IndexDescriptor descriptor, ComponentsBuildId buildId)
+    {
+        EnumSet<IndexComponentType> types = EnumSet.of(IndexComponentType.COLUMN_COMPLETION_MARKER);
+        IndexComponents.ForWrite marker = descriptor.perIndexComponentsOfBuild(indexContext, buildId, types);
+        if (!marker.has(IndexComponentType.COLUMN_COMPLETION_MARKER))
+            return true;
+        File file = marker.get(IndexComponentType.COLUMN_COMPLETION_MARKER).file();
+        try
+        {
+            file.delete();
+        }
+        catch (Throwable t)
+        {
+            JVMStabilityInspector.inspectThrowable(t);
+            logger.warn(indexContext.logMessage("Failed to delete {}"), file, t);
+        }
+        return !file.exists();
+    }
+
     @Override
     public Callable<?> getInitializationTask()
     {
@@ -438,7 +1008,253 @@ public class StorageAttachedIndex implements Index
         // New storage-attached indexes will be available for queries after on disk index data are built.
         // Memtable data will be indexed via flushing triggered by schema change
         // We only want to validate the index files if we are starting up
-        return () -> startInitialBuild(baseCfs, StorageService.instance.isStarting(), decision.skipped()).get();
+        boolean isStarting = StorageService.instance.isStarting();
+
+        // If we are starting up and the index is already built for every live SSTable, mark it queryable right away,
+        // before gossip starts, so peers never see this node UP with a non-queryable index (CASSANDRA-20732).
+        // Not for an index added to an existing table (see onAddedToExistingTable) until its initial build is over, as
+        // it must build from the data: it doesn't use the components that were on disk before it, and fails its initial
+        // build if components of a same-name index stand in the way (see checkCanBuild).
+        if (isStarting && !decision.skipped() && cannotBuildReason == null
+            && indexContext.usesApacheComponents() && !addedToExistingTable)
+        {
+            try
+            {
+                if (tryMarkQueryableWithoutInitialBuild())
+                    return () -> null;
+            }
+            catch (Throwable t)
+            {
+                JVMStabilityInspector.inspectThrowable(t);
+                // This runs synchronously while the table is opened, so don't fail there. The initial build will
+                // validate the index again and fail it if it has to.
+                logger.warn(indexContext.logMessage("Failed to check whether the index can skip its initial build. " +
+                                                    "Falling back to the initial build."), t);
+            }
+        }
+
+        return () -> {
+            try
+            {
+                checkCanBuild();
+                Object result = startInitialBuild(baseCfs, isStarting, decision.skipped()).get();
+                if (!decision.skipped())
+                {
+                    buildSSTablesAddedDuringInitialBuild();
+                    buildSSTablesMissedByInitialBuild();
+                }
+                return result;
+            }
+            finally
+            {
+                // The components written by Apache Cassandra of the SSTables that arrive from now on are this index's.
+                indexContext.setUsesApacheComponents(true);
+                addedToExistingTable = false;
+            }
+        };
+    }
+
+    /**
+     * Marks this index queryable without an initial build if every live SSTable already has a valid index, and
+     * nothing else stands in the way.
+     * <p>
+     * This is only safe when there is no memtable data: rows written before the index was created are not in the
+     * memtable index, and the initial build flushes them so they get indexed. That holds on startup, where this is
+     * called before the commit log is replayed. It also checks the memtables, in case something leaves the node in
+     * STARTING mode for longer (unit tests, for example).
+     *
+     * @return {@code true} if the index was marked queryable, {@code false} if the initial build must run as usual
+     */
+    private boolean tryMarkQueryableWithoutInitialBuild()
+    {
+        for (Memtable memtable : baseCfs.getTracker().getView().getAllMemtables())
+        {
+            if (!memtable.isClean())
+                return false;
+        }
+
+        StorageAttachedIndexGroup indexGroup = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
+        assert indexGroup != null : "Index group does not exist for table " + baseCfs.keyspace + '.' + baseCfs.name;
+
+        // Leave version incompatibilities to the initial build, which fails the index with a clear error.
+        if (vectorVersionIncompatibility(indexGroup) != null)
+            return false;
+
+        // If SSTables are being added without this index's components (streamed or imported), leave it to the initial
+        // build, which selects them once added
+        Boolean loaded =
+            baseCfs.indexManager.trySelectSSTablesForInitialBuild(() -> isIndexLoadedForAllSSTables(indexGroup));
+        if (!Boolean.TRUE.equals(loaded))
+            return false;
+
+        // CNDB may want the index to stay non-queryable after the initial build.
+        if (!IndexBuildDecider.instance.isIndexQueryableAfterInitialBuild(baseCfs))
+            return false;
+
+        // From now on, all memtables will have an attached memtable index, so it is safe to flush indexes directly
+        // from flushing memtables.
+        canFlushFromMemtableIndex = true;
+        baseCfs.indexManager.makeIndexQueryable(this, Status.BUILD_SUCCEEDED);
+        logger.debug(indexContext.logMessage("Skipping initial build, as the index is already built for all SSTables..."));
+        return true;
+    }
+
+    /**
+     * Loads the index of every live SSTable into the view, validating its components.
+     *
+     * @return {@code true} if every component was valid and every live SSTable is now in the view, {@code false}
+     * otherwise, in which case the initial build must take care of it
+     */
+    private synchronized boolean isIndexLoadedForAllSSTables(StorageAttachedIndexGroup indexGroup)
+    {
+        Set<SSTableReader> sstables = baseCfs.getLiveSSTables();
+        if (!indexGroup.onSSTableChanged(Collections.emptyList(), sstables, Collections.singleton(this), true).isEmpty())
+            return false;
+
+        // Unlike findNonIndexedSSTables, don't trust completion markers on disk: an SSTable that isn't in the view
+        // can't be queried, whatever the reason, so the index isn't ready.
+        View view = indexContext.getView();
+        for (SSTableReader sstable : sstables)
+        {
+            if (!sstable.isMarkedCompacted() && !view.containsSSTableIndex(sstable.descriptor))
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * @return the error message if this is a vector index and either the current on-disk format version or the
+     * version of other indexes on the existing SSTables doesn't support vectors, or {@code null} otherwise
+     */
+    private String vectorVersionIncompatibility(StorageAttachedIndexGroup indexGroup)
+    {
+        if (!indexContext.isVector())
+            return null;
+
+        // The current version must support vectors
+        Version currentVersion = indexContext.version();
+        if (currentVersion.compareTo(Version.JVECTOR_EARLIEST) < 0)
+            return vectorUnsupportedByCurrentVersionError(currentVersion);
+
+        // Also, any pre-existing indexes must be in a version compatible with vectors
+        Version withoutJVector = indexGroup.versionWithoutJVector();
+        if (withoutJVector != null)
+            return vectorUnsupportedByExistingVersionError(withoutJVector);
+
+        return null;
+    }
+
+    private void checkCanBuild()
+    {
+        String reason = cannotBuildReason;
+        if (reason != null)
+            throw new IllegalStateException(indexContext.logMessage("Cannot build the index: " + reason + ". " +
+                                                                    "Rebuild the index once the cause is fixed."));
+    }
+
+    /**
+     * Builds this index on the sstables that are still without it once its initial build is over, until there are
+     * none. The builders skip an sstable they can't reference any more: that's right when a compaction has replaced it
+     * (its result has the index, as its writers were created after the initial build stopped the compactions of the
+     * table), but not when that compaction was then stopped, which restores its sources as other readers.
+     *
+     * @throws IllegalStateException if some sstables are still without this index after several attempts
+     */
+    private void buildSSTablesMissedByInitialBuild() throws Exception
+    {
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
+        if (group == null || !group.containsIndex(this))
+            return;
+
+        for (int builds = 0; ; builds++)
+        {
+            // What the index lost so far (e.g. components found invalid as the build loaded them) is missing from its
+            // view, and built below: only what it loses from now on fails the initial build.
+            baseCfs.indexManager.forgetRunningBuildInvalidations(this);
+            // Usually, every sstable is in the view: don't reload the index on all of them to find that out.
+            View view = indexContext.getView();
+            boolean anyMissing = false;
+            for (SSTableReader sstable : baseCfs.getSSTables(SSTableSet.CANONICAL))
+                anyMissing |= !view.containsSSTableIndex(sstable.descriptor) && !sstable.isMarkedCompacted();
+            if (!anyMissing)
+                return;
+            if (builds == MAX_BUILDS_OF_MISSED_SSTABLES)
+                throw new IllegalStateException(indexContext.logMessage("SSTables are still without this index after its initial build"));
+
+            List<SSTableReader> nonIndexed = findNonIndexedSSTables(baseCfs, group, false);
+            if (nonIndexed.isEmpty() || !group.containsIndex(this))
+                return;
+
+            logger.info(indexContext.logMessage("Building {} SSTables that are still without this index after its initial build: {}"),
+                        nonIndexed.size(), nonIndexed.stream().map(sstable -> sstable.descriptor).collect(Collectors.toList()));
+            buildSSTables(group, nonIndexed);
+        }
+    }
+
+    /**
+     * Hands the specified live SSTables, which have been added without this index while it is being built, to its
+     * initial build, which builds them before it completes, as it may have selected the SSTables to build before they
+     * were added.
+     */
+    void buildBeforeQueryable(Collection<SSTableReader> sstables)
+    {
+        toBuildBeforeQueryable.addAll(sstables);
+    }
+
+    void forgetBuildBeforeQueryable(Collection<SSTableReader> sstables)
+    {
+        toBuildBeforeQueryable.removeAll(sstables);
+    }
+
+    /**
+     * Builds this index on the SSTables that have been handed to its initial build by {@link #buildBeforeQueryable},
+     * if it hasn't built them yet, so that it doesn't become queryable without them.
+     *
+     * @throws IllegalStateException if some of those SSTables are still live without this index once built
+     */
+    private void buildSSTablesAddedDuringInitialBuild() throws Exception
+    {
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
+        if (group == null || !group.containsIndex(this))
+            return;
+
+        Set<SSTableReader> handled = new HashSet<>();
+        while (!toBuildBeforeQueryable.isEmpty())
+        {
+            List<SSTableReader> sstables = new ArrayList<>(toBuildBeforeQueryable);
+            toBuildBeforeQueryable.removeAll(sstables);
+            handled.addAll(sstables);
+
+            List<SSTableReader> unindexed = group.unindexedLiveSSTables(this, sstables)
+                                                 .stream()
+                                                 .filter(sstable -> !IndexDescriptor.isIndexBuildCompleteOnDisk(sstable, indexContext))
+                                                 .collect(Collectors.toList());
+            if (unindexed.isEmpty())
+                continue;
+
+            logger.info(indexContext.logMessage("Building {} SSTables added without this index during its initial build: {}"),
+                        unindexed.size(), unindexed.stream().map(sstable -> sstable.descriptor).collect(Collectors.toList()));
+            buildSSTables(group, unindexed);
+        }
+
+        List<SSTableReader> missing = group.unindexedLiveSSTables(this, handled);
+        if (!missing.isEmpty() && group.containsIndex(this))
+            throw new IllegalStateException(indexContext.logMessage(
+                "SSTables added during the initial build are still missing from the index after building them: " +
+                missing.stream().map(sstable -> sstable.descriptor).collect(Collectors.toList())));
+    }
+
+    private void buildSSTables(StorageAttachedIndexGroup group, List<SSTableReader> sstables) throws Exception
+    {
+        List<Future<?>> futures = new ArrayList<>();
+        for (List<SSTableReader> sstablesGroup : groupBySize(sstables, DatabaseDescriptor.getConcurrentCompactors()))
+        {
+            SortedMap<SSTableReader, Set<StorageAttachedIndex>> current = new TreeMap<>(SSTableReader.idComparator);
+            sstablesGroup.forEach(sstable -> current.put(sstable, Collections.singleton(this)));
+            StorageAttachedIndexBuilder builder = new StorageAttachedIndexBuilder(group, current, false, true);
+            futures.add(CompactionManager.instance.submitIndexBuild(builder));
+        }
+        FutureCombiner.allOf(futures).get();
     }
 
     private Future<?> startInitialBuild(ColumnFamilyStore baseCfs, boolean validate, boolean skipIndexBuild)
@@ -473,27 +1289,16 @@ public class StorageAttachedIndex implements Index
         assert indexGroup != null;
 
         // verify the compatibility of the on-disk format version with the vector index
-        if (indexContext.isVector())
-        {
-            // The current version must support vectors
-            Version currentVersion = indexContext.version();
-            if (currentVersion.compareTo(Version.JVECTOR_EARLIEST) < 0)
-            {
-                throw new FeatureNeedsIndexRebuildException(vectorUnsupportedByCurrentVersionError(currentVersion));
-            }
+        String vectorVersionError = vectorVersionIncompatibility(indexGroup);
+        if (vectorVersionError != null)
+            throw new FeatureNeedsIndexRebuildException(vectorVersionError);
 
-            // Also, any pre-existing indexes must be in a version compatible with vectors
-            Version minVersion = indexGroup.getMinVersion();
-            if (minVersion.compareTo(Version.JVECTOR_EARLIEST) < 0)
-            {
-                throw new FeatureNeedsIndexRebuildException(vectorUnsupportedByExistingVersionError(minVersion));
-            }
-        }
-
-        // stop in-progress compaction tasks to prevent compacted sstables not being indexed.
+        // Stop in-progress compaction tasks, and wait for them to stop, to prevent compacted sstables not being indexed:
+        // their writers were created without this index, and their results could be added after the sstables to build
+        // are selected below.
         logger.debug(indexContext.logMessage("Stopping active compactions to make sure all sstables are indexed after initial build."));
         CompactionManager.instance.interruptCompactionFor(Collections.singleton(baseCfs.metadata()),
-                                                          OperationType.REWRITES_SSTABLES,
+                                                          COMPACTIONS_STOPPED_BY_INITIAL_BUILD,
                                                           Predicates.alwaysTrue(),
                                                           true,
                                                           TableOperation.StopTrigger.INDEX_BUILD);
@@ -508,7 +1313,8 @@ public class StorageAttachedIndex implements Index
         // From now on, all memtable will have attached memtable index. It is now safe to flush indexes directly from flushing Memtables.
         canFlushFromMemtableIndex = true;
 
-        List<SSTableReader> nonIndexed = findNonIndexedSSTables(baseCfs, indexGroup, validate);
+        // Wait for SSTables being added without this index's components (streamed or imported), so they are selected
+        List<SSTableReader> nonIndexed = baseCfs.indexManager.selectSSTablesForInitialBuild(() -> findNonIndexedSSTables(baseCfs, indexGroup, validate));
 
         if (nonIndexed.isEmpty())
         {
@@ -618,6 +1424,9 @@ public class StorageAttachedIndex implements Index
                 var components = sstableIndex.usedPerIndexComponents();
                 sstableIndex.getSSTable().unregisterComponents(components.allAsCustomComponents(), baseCfs.getTracker());
             }
+            // The SSTables not in the view may still have this index's Apache Cassandra components (e.g. while it is
+            // rebuilt, or after a failed build): they must not be left for an index created later with the same name.
+            StorageAttachedIndexGroup.removeApacheIndexComponents(baseCfs, indexContext.getIndexName());
 
             indexContext.invalidate(true);
             return null;
@@ -679,9 +1488,12 @@ public class StorageAttachedIndex implements Index
             }
 
             StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
-            Collection<SSTableReader> nonIndexed = findNonIndexedSSTables(baseCfs, group, true);
 
-            if (nonIndexed.isEmpty())
+            // If SSTables are being added without this index's components (streamed or imported), leave it to the
+            // initial build, which selects them once added, to make the index queryable
+            Collection<SSTableReader> nonIndexed = baseCfs.indexManager.trySelectSSTablesForInitialBuild(() -> findNonIndexedSSTables(baseCfs, group, true));
+
+            if (nonIndexed != null && nonIndexed.isEmpty() && cannotBuildReason == null)
             {
                 // If the index is complete, mark it queryable before the node starts accepting requests:
                 baseCfs.indexManager.makeIndexQueryable(this, Status.BUILD_SUCCEEDED);
@@ -701,9 +1513,60 @@ public class StorageAttachedIndex implements Index
         /*
          * index files will be removed as part of base sstable lifecycle in {@link LogTransaction#delete(java.io.File)}
          * asynchronously, but we need to mark the index queryable because if the truncation is during the initial
-         * build of the index it won't get marked queryable by the build.
+         * build of the index it won't get marked queryable by the build. An SSTable kept by the truncation that the
+         * index doesn't cover leaves the index as it is.
          */
         return () -> {
+            // The index may be dropped while the table is truncated
+            StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
+            if (group == null || !group.containsIndex(this))
+                return null;
+
+            // Until the initialization task flushes them, the memtables can have rows written before the index was
+            // created, which its memtable index doesn't have. That task makes the index queryable once they're flushed.
+            if (!canFlushFromMemtableIndex)
+                return null;
+
+            // The SSTables may have the components of a dropped index of the same name, which mustn't be loaded
+            String reason = cannotBuildReason;
+            if (reason != null)
+            {
+                logger.warn(indexContext.logMessage("Not making index queryable during table truncation: {}"), reason);
+                return null;
+            }
+
+            List<SSTableReader> nonIndexed;
+            try
+            {
+                nonIndexed = baseCfs.indexManager.selectSSTablesForInitialBuild(() -> {
+                    // Checked again once the selection can start: the SSTables mustn't be loaded for an index that was
+                    // dropped, or found unbuildable, while this waited for it
+                    if (dropped || !group.containsIndex(this) || cannotBuildReason != null)
+                        return null;
+                    return findNonIndexedSSTables(baseCfs, group, false);
+                });
+            }
+            catch (Throwable t)
+            {
+                JVMStabilityInspector.inspectThrowable(t);
+                // Failing here would fail the truncation after its SSTables are discarded
+                logger.warn(indexContext.logMessage("Not making index queryable during table truncation"), t);
+                return null;
+            }
+
+            if (nonIndexed == null)
+                return null;
+
+            if (!nonIndexed.isEmpty())
+            {
+                logger.info(indexContext.logMessage("Not making index queryable during table truncation, as the kept SSTables {} are not indexed"),
+                            nonIndexed.stream().map(sstable -> sstable.descriptor).collect(Collectors.toList()));
+                return null;
+            }
+
+            if (dropped || !group.containsIndex(this))
+                return null;
+
             logger.info(indexContext.logMessage("Making index queryable during table truncation"));
             baseCfs.indexManager.makeIndexQueryable(this, Status.BUILD_SUCCEEDED);
             return null;
@@ -720,6 +1583,15 @@ public class StorageAttachedIndex implements Index
     public boolean isSSTableAttached()
     {
         return true;
+    }
+
+    @Override
+    public boolean notifyIndexerAboutRowsInFullyExpiredSSTables()
+    {
+        // The index components of a fully expired SSTable are deleted together with it, and the index doesn't need to
+        // hear about its rows (indexerFor doesn't even return an indexer for compaction), so don't make compaction
+        // read the whole SSTable just to drop it.
+        return false;
     }
 
     @Override
@@ -812,6 +1684,15 @@ public class StorageAttachedIndex implements Index
     @Override
     public void validate(ReadCommand command) throws InvalidRequestException
     {
+        // With range read endpoint grouping (the default), an SAI range read is always sent through messaging, even to
+        // this node, and so is a top-k one. A single-partition read, or without endpoint grouping a range read, served
+        // by this node's replica alone isn't serialized, and works with larger values.
+        boolean serialized = command instanceof PartitionRangeReadCommand
+                             && (ENDPOINT_GROUPING_ENABLED || command.isTopK());
+        if (serialized)
+            validateSerializedValueSizes(command.rowFilter().root());
+        validateMapEntrySizes(command.rowFilter().root());
+
         var indexQueryPlan = command.indexQueryPlan();
         if (indexQueryPlan == null || !indexQueryPlan.isTopK())
             return;
@@ -822,6 +1703,74 @@ public class StorageAttachedIndex implements Index
                                                             MAX_TOP_K, command.limits().isUnlimited() ? "NO LIMIT" : command.limits().count()));
 
         indexContext.validate(command.rowFilter());
+    }
+
+    /**
+     * Rejects the query values of a range read sent through messaging, on any column, that are larger than
+     * {@link FBUtilities#MAX_UNSIGNED_SHORT} bytes, the most the read command can serialize. The whole value of an IN
+     * restriction (the packed list) is serialized as one value, and a map entry's key and value separately.
+     * <p>
+     * Values larger than the index's maximum term size aren't rejected: that limit is a write-time guardrail, which
+     * may have been different when the indexed values were written, and such a value can only match nothing.
+     */
+    private static void validateSerializedValueSizes(RowFilter.FilterElement element)
+    {
+        for (RowFilter.Expression expression : element.expressions())
+        {
+            if (expression instanceof RowFilter.SimpleExpression)
+            {
+                validateValueSize(QUERY_VALUE_TOO_LARGE_ERROR_MESSAGE,
+                                  expression.operator() == Operator.IN ? "IN list" : "Query value",
+                                  expression.column(), expression.getIndexValue(), FBUtilities.MAX_UNSIGNED_SHORT);
+            }
+            else if (expression instanceof RowFilter.MapComparisonExpression)
+            {
+                RowFilter.MapComparisonExpression entry = (RowFilter.MapComparisonExpression) expression;
+                validateValueSize(QUERY_VALUE_TOO_LARGE_ERROR_MESSAGE, "Map key", expression.column(),
+                                  entry.getMapKey(), FBUtilities.MAX_UNSIGNED_SHORT);
+                validateValueSize(QUERY_VALUE_TOO_LARGE_ERROR_MESSAGE, "Map value", expression.column(),
+                                  entry.getMapValue(), FBUtilities.MAX_UNSIGNED_SHORT);
+            }
+        }
+
+        for (RowFilter.FilterElement child : element.children())
+            validateSerializedValueSizes(child);
+    }
+
+    /**
+     * Rejects, in any read that SAI plans, the map entry comparisons whose key or value can't be encoded in a
+     * {@link CompositeType} entry term, on any map column, indexed or not, as range reads can't send them either: a
+     * component length is an unsigned short, so the key and value can have at most 65535 bytes. On an entries index
+     * the key is limited to 65534 bytes, as {@code 0xFFFF} is reserved for the length of the first component of a
+     * composite.
+     */
+    private void validateMapEntrySizes(RowFilter.FilterElement element)
+    {
+        boolean entriesIndex = TypeUtil.isComposite(indexContext.getValidator());
+        for (RowFilter.Expression expression : element.expressions())
+        {
+            if (expression instanceof RowFilter.MapComparisonExpression)
+            {
+                RowFilter.MapComparisonExpression entry = (RowFilter.MapComparisonExpression) expression;
+                validateValueSize(MAP_ENTRY_TOO_LARGE_ERROR_MESSAGE, "Map key", expression.column(),
+                                  entry.getMapKey(), FBUtilities.MAX_UNSIGNED_SHORT);
+                validateValueSize(MAP_ENTRY_TOO_LARGE_ERROR_MESSAGE, "Map value", expression.column(),
+                                  entry.getMapValue(), FBUtilities.MAX_UNSIGNED_SHORT);
+
+                if (entriesIndex && expression.column().equals(indexContext.getDefinition()))
+                    validateValueSize(MAP_KEY_TOO_LARGE_FOR_ENTRIES_INDEX_ERROR_MESSAGE, "Map key", expression.column(),
+                                      entry.getMapKey(), MAX_COMPOSITE_FIRST_COMPONENT_SIZE);
+            }
+        }
+
+        for (RowFilter.FilterElement child : element.children())
+            validateMapEntrySizes(child);
+    }
+
+    private static void validateValueSize(String message, String what, ColumnMetadata column, ByteBuffer value, int max)
+    {
+        if (value != null && value.remaining() > max)
+            throw new InvalidRequestException(String.format(message, what, column.name, value.remaining(), max));
     }
 
     @Override
@@ -845,12 +1794,45 @@ public class StorageAttachedIndex implements Index
     @Override
     public void validate(PartitionUpdate update, ClientState state) throws InvalidRequestException
     {
+        if (update.metadata().comparator.size() > 0)
+        {
+            for (Row row : update.rows())
+            {
+                if (TypeUtil.hasEmptyFieldEncodedAsNull(update.metadata().comparator, row.clustering()))
+                    throw new InvalidRequestException(String.format(EMPTY_CLUSTERING_FIELD_ERROR, indexContext.getIndexName()));
+            }
+        }
+
         if (!VALIDATE_TERMS_AT_COORDINATOR)
             return;
 
+        ColumnMetadata column = indexContext.getDefinition();
+        // the rows of the update have no cells of the regular and static columns it doesn't have
+        if (!column.isPrimaryKeyColumn() && !update.columns().contains(column))
+            return;
+
         DecoratedKey key = update.partitionKey();
-        for (Row row : update.rows())
-            indexContext.validate(key, row);
+        Boolean validateMaxTermSize = IndexContext.validateMaxTermSizeAtCoordinator();
+        if (column.isPartitionKey())
+        {
+            // the same term for every row, and indexed with the static row too, if it has live data
+            Row row = Iterables.getFirst(update.rows(), null);
+            if (row == null && update.staticRow().hasLiveData(FBUtilities.nowInSeconds(), false))
+                row = update.staticRow();
+            if (row != null)
+                indexContext.validate(key, row, state, validateMaxTermSize);
+        }
+        else if (column.isStatic())
+        {
+            Row staticRow = update.staticRow();
+            if (!staticRow.isEmpty())
+                indexContext.validate(key, staticRow, state, validateMaxTermSize);
+        }
+        else
+        {
+            for (Row row : update.rows())
+                indexContext.validate(key, row, state, validateMaxTermSize);
+        }
     }
 
 
@@ -867,34 +1849,75 @@ public class StorageAttachedIndex implements Index
      * synchronized so that the view is unchanged between validation and the selection of non-indexed SSTables.
      *
      * @return a list SSTables without attached indexes
+     * @throws IllegalStateException if the index of some SSTables failed to load although their components are
+     * complete, and neither missing nor corrupt: they aren't rebuilt, and the index can't be made queryable
      */
     private synchronized List<SSTableReader> findNonIndexedSSTables(ColumnFamilyStore baseCfs, StorageAttachedIndexGroup group, boolean validate)
     {
-        Set<SSTableReader> sstables = baseCfs.getLiveSSTables();
+        // The canonical set: the sources of a running compaction as they were, rather than the readers whose starts it
+        // has moved (which can't be built, as their first keys aren't readable) or its results opened early.
+        Set<SSTableReader> sstables = Sets.newHashSet(baseCfs.getSSTables(SSTableSet.CANONICAL));
 
-        // Initialize the SSTable indexes w/ valid existing components...
+        // Initialize the SSTable indexes w/ valid existing components (the startup fast path may already have loaded
+        // some of them)...
         assert group != null : "Missing index group on " + baseCfs.name;
-        group.onSSTableChanged(Collections.emptyList(), sstables, Collections.singleton(this), validate);
+        if (group.onSSTableChanged(Collections.emptyList(), sstablesNotInView(sstables), Collections.singleton(this), validate).contains(this))
+        {
+            // Some components were invalid, and have been invalidated. An invalid per-SSTable component fails the
+            // whole batch, so the valid SSTables may not have been added to the view either. Load the SSTables that
+            // aren't in the view again, now that the invalid components are out of the way: the valid ones are added,
+            // and the ones whose components were invalidated are reported as not indexed below, and rebuilt.
+            group.onSSTableChanged(Collections.emptyList(), sstablesNotInView(sstables), Collections.singleton(this), validate);
+        }
 
         // ...then identify and rebuild the SSTable indexes that are missing.
         List<SSTableReader> nonIndexed = new ArrayList<>();
-        View view = indexContext.getView();
-
-        for (SSTableReader sstable : sstables)
+        List<SSTableReader> failedToLoad = new ArrayList<>();
+        for (SSTableReader sstable : sstablesNotInView(sstables))
         {
-            // An SSTable is considered not indexed if:
-            //   1. The current view does not contain the SSTable
-            //   2. The SSTable is not marked compacted
-            //   3. The column index does not have a completion marker
-            if (!view.containsSSTableIndex(sstable.descriptor)
-                && !sstable.isMarkedCompacted()
-                && !IndexDescriptor.isIndexBuildCompleteOnDisk(sstable, indexContext))
-            {
+            if (sstable.isMarkedCompacted())
+                continue;
+
+            // A compaction result opened early is still being written, with its index components, by the compaction,
+            // which adds it when it completes: it isn't missing, and can't be built.
+            if (sstable.openReason == SSTableReader.OpenReason.EARLY)
+                continue;
+
+            // The view doesn't contain the SSTable after the load above. If its components are still complete on
+            // disk, they are neither missing nor corrupt (corrupt components are invalidated when they fail to
+            // validate or to load), so loading them failed for another reason (e.g. too many open files, out of
+            // direct memory, or the mmap limit). Rebuilding wouldn't help, and would replace healthy components.
+            if (IndexDescriptor.isIndexBuildCompleteOnDisk(sstable, indexContext))
+                failedToLoad.add(sstable);
+            else
                 nonIndexed.add(sstable);
-            }
+        }
+
+        if (!failedToLoad.isEmpty())
+        {
+            String message = String.format("Failed to load the index of %d SSTable(s) whose index components are " +
+                                           "complete: %s. They are not rebuilt, as the failure isn't corruption " +
+                                           "(see the errors above), and the index stays non-queryable. Once the " +
+                                           "cause is fixed, restart the node, or rebuild the index.",
+                                           failedToLoad.size(),
+                                           failedToLoad.stream().map(s -> s.descriptor.toString())
+                                                       .collect(Collectors.joining(", ")));
+            throw new IllegalStateException(indexContext.logMessage(message));
         }
 
         return nonIndexed;
+    }
+
+    private List<SSTableReader> sstablesNotInView(Collection<SSTableReader> sstables)
+    {
+        View view = indexContext.getView();
+        List<SSTableReader> notInView = new ArrayList<>();
+        for (SSTableReader sstable : sstables)
+        {
+            if (!view.containsSSTableIndex(sstable.descriptor))
+                notInView.add(sstable);
+        }
+        return notInView;
     }
 
     private class UpdateIndexer extends IndexerAdapter
@@ -902,24 +1925,38 @@ public class StorageAttachedIndex implements Index
         private final DecoratedKey key;
         private final Memtable mt;
         private final WriteContext writeContext;
+        // the vector graph inserts of the update, done once the memtable no longer holds the partition's locks
+        @Nullable
+        private final CassandraOnHeapGraph.PendingInserts graphInserts;
 
         UpdateIndexer(DecoratedKey key, Memtable mt, WriteContext writeContext)
         {
             this.key = key;
             this.mt = mt;
             this.writeContext = writeContext;
+            this.graphInserts = indexContext.isVector() ? new CassandraOnHeapGraph.PendingInserts() : null;
         }
 
         @Override
         public void insertRow(Row row)
         {
-            indexContext.index(key, row, mt, CassandraWriteContext.fromContext(writeContext).getGroup());
+            indexContext.index(key, row, mt, CassandraWriteContext.fromContext(writeContext).getGroup(), graphInserts);
         }
 
         @Override
         public void updateRow(Row oldRow, Row newRow)
         {
-            indexContext.update(key, oldRow, newRow, mt, CassandraWriteContext.fromContext(writeContext).getGroup());
+            indexContext.update(key, oldRow, newRow, mt, CassandraWriteContext.fromContext(writeContext).getGroup(), graphInserts);
+        }
+
+        @Override
+        public void afterPut()
+        {
+            if (graphInserts != null)
+            {
+                OpOrder.Group opGroup = CassandraWriteContext.fromContext(writeContext).getGroup();
+                graphInserts.complete(bytes -> mt.markExtraOnHeapUsed(bytes, opGroup));
+            }
         }
 
         @Override
@@ -941,6 +1978,17 @@ public class StorageAttachedIndex implements Index
         {
             // Initialize the memtable index to ensure proper SAI views of the data
             indexContext.initializeMemtableIndex(mt);
+        }
+
+        /**
+         * Removes the values the memtable removed for the row without writing anything in their place (e.g. a trie
+         * memtable on a range or partition deletion), so that a row written again doesn't keep the old values in the
+         * index. Only the removed values: the row may still exist (see {@link Index.Indexer#removeRowData}).
+         */
+        @Override
+        public void removeRowData(Row oldRowData)
+        {
+            indexContext.removeRowData(key, oldRowData, mt, CassandraWriteContext.fromContext(writeContext).getGroup());
         }
     }
 
@@ -1008,7 +2056,11 @@ public class StorageAttachedIndex implements Index
      */
     public void makeIndexNonQueryable()
     {
+        // a build of the index that is running may have built data the index no longer serves
+        baseCfs.indexManager.invalidateRunningBuilds(this);
         baseCfs.indexManager.makeIndexNonQueryable(this, Status.BUILD_FAILED);
-        logger.warn(indexContext.logMessage("Storage-attached index is no longer queryable. Please restart this node to repair it."));
+        logger.warn(indexContext.logMessage("Storage-attached index is no longer queryable. See the error logged with this for " +
+                                            "its cause: unless it says otherwise, restarting this node, which builds the index " +
+                                            "again, or nodetool rebuild_index repairs it."));
     }
 }

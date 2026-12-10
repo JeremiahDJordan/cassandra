@@ -24,11 +24,14 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
+import org.apache.cassandra.config.Config;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.LikePatterns;
@@ -39,20 +42,26 @@ import org.apache.cassandra.cql3.Term;
 import org.apache.cassandra.cql3.Terms;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.statements.Bound;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.MultiClusteringBuilder;
 import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.db.marshal.StringType;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.LocalStrategy;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.serializers.ListSerializer;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Pair;
 
-import static com.google.common.base.Preconditions.checkNotNull;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkBindValueSet;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
@@ -206,6 +215,17 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             return builder;
         }
 
+        /**
+         * The value of the column, as {@link #appendTo} would append it.
+         */
+        ByteBuffer value(QueryOptions options)
+        {
+            ByteBuffer value = term.bindAndGet(options);
+            checkFalse(value == null, "Invalid null value in condition for column %s", columnDef.name);
+            checkFalse(value == ByteBufferUtil.UNSET_BYTE_BUFFER, "Invalid unset value for column %s", columnDef.name);
+            return value;
+        }
+
         @Override
         public String toString()
         {
@@ -275,13 +295,25 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                                    IndexHints indexHints)
         {
             List<ByteBuffer> values = this.terms.bindAndGet(options, columnDef.name);
+            // A null element of a filtered IN matches no value, so it is left out, and an IN with only null elements
+            // matches nothing. This includes a primary key column that is filtered rather than used to select the
+            // partitions or the clustering, which rejects a null element (see appendTo).
+            List<ByteBuffer> nonNullValues = new ArrayList<>(values.size());
             for (ByteBuffer v : values)
             {
-                checkNotNull(v, "Invalid null value for column %s", columnDef.name);
                 checkBindValueSet(v, "Invalid unset value for column %s", columnDef.name);
+                if (v != null)
+                    nonNullValues.add(v);
             }
-            ByteBuffer buffer = ListSerializer.pack(values, values.size());
-            filter.add(columnDef, Operator.IN, buffer);
+            addToRowFilter(filter, nonNullValues);
+        }
+
+        /**
+         * Adds the given bound values of this IN to the row filter.
+         */
+        protected void addToRowFilter(RowFilter.Builder filter, List<ByteBuffer> values)
+        {
+            filter.add(columnDef, Operator.IN, ListSerializer.pack(values, values.size()));
         }
 
         @Override
@@ -300,6 +332,35 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         public String toString()
         {
             return String.format("IN(%s)", terms);
+        }
+    }
+
+    /**
+     * The IN of a non-primary-key column whose analyzed index serves EQ as MATCH, as {@link AnalyzerMatchesRestriction}
+     * is the EQ: the row filter gets the disjunction of the {@code :} of its values, which, as for EQ, a node without
+     * the analyzer can't evaluate.
+     */
+    public static class AnalyzerMatchesINRestriction extends INRestriction
+    {
+        public AnalyzerMatchesINRestriction(ColumnMetadata columnDef, MarkerOrTerms terms)
+        {
+            super(columnDef, terms);
+        }
+
+        @Override
+        protected void addToRowFilter(RowFilter.Builder filter, List<ByteBuffer> values)
+        {
+            // an IN without values matches no row, as the plain IN does
+            if (values.isEmpty())
+                super.addToRowFilter(filter, values);
+            else
+                filter.addDisjunction(columnDef, Operator.ANALYZER_MATCHES, values);
+        }
+
+        @Override
+        public String toString()
+        {
+            return String.format("ANALYZER_MATCHES_IN(%s)", terms);
         }
     }
 
@@ -979,6 +1040,10 @@ public abstract class SingleColumnRestriction implements SingleRestriction
 
     public static final class LikeRestriction extends SingleColumnRestriction
     {
+        public static final String LIKE_UNSUPPORTED_BY_NODES_MESSAGE =
+        "LIKE restriction on column %s isn't supported while the query can contact nodes on a messaging version " +
+        "below DS 21 (5.0.10): nodes %s may evaluate it with other LIKE semantics";
+
         /** The token of a {@code '%'} wildcard in {@link #tokenize}. */
         @VisibleForTesting
         static final int ANY_STRING = -1;
@@ -1043,18 +1108,61 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                                    ANNOptions annOptions,
                                    IndexHints indexHints)
         {
-            Pair<Operator, ByteBuffer> operation = makeSpecific(value.bindAndGet(options), bindEscape(options));
+            ByteBuffer pattern = value.bindAndGet(options);
+            if (pattern == null || pattern == ByteBufferUtil.UNSET_BYTE_BUFFER)
+                throw invalidRequest("Invalid null or unset value for LIKE on column %s", columnDef.name);
 
-            // there must be a suitable INDEX for LIKE_XXX expressions
+            Pair<Operator, ByteBuffer> operation = makeSpecific(pattern, bindEscape(options));
+
             RowFilter.SimpleExpression expression = filter.add(columnDef, operation.left, operation.right);
-            indexRegistry.getBestIndexFor(expression, indexHints)
-                         .orElseThrow(() -> invalidRequest("%s is only supported on properly indexed columns",
-                                                           expression));
 
-            // whatever index serves it, the rows are filtered with the pattern (Operator#isSatisfiedBy): reject a
-            // pattern that can't be compiled here rather than on the replicas
-            if (operation.left != Operator.LIKE_PREFIX)
+            // Without a suitable index, the rows are filtered with the pattern (CASSANDRA-17198). StatementRestrictions
+            // only lets that happen with ALLOW FILTERING, on string columns.
+            if (!indexRegistry.getBestIndexFor(expression, indexHints).isPresent())
+                checkTrue(supportsFiltering(columnDef), "%s is only supported on properly indexed columns", expression);
+
+            // whether an index serves it or not, the replicas filter the rows with the pattern; the nodes are the same
+            // for all the LIKE restrictions of the query
+            filter.checkOnce(LikeRestriction.class,
+                             () -> checkReplicasSupportLike(columnDef, options.getConsistency()));
+
+            // the rows are filtered with the automaton of a LIKE_MATCHES pattern: reject one that can't be compiled here
+            // rather than on the replicas (an index searching with the automaton of a suffix or contains literal is
+            // checked by its query plan, see StorageAttachedIndexQueryPlan#validate)
+            if (operation.left == Operator.LIKE_MATCHES)
                 LikePatterns.forPatternOperator(operation.left, operation.right, columnDef.name);
+        }
+
+        /**
+         * Whether a LIKE restriction on the given column can be evaluated by filtering: string columns, as LIKE
+         * patterns are matched against UTF-8 bytes.
+         */
+        public static boolean supportsFiltering(ColumnMetadata columnDef)
+        {
+            return columnDef.type.unwrap() instanceof StringType;
+        }
+
+        /**
+         * Rejects a LIKE restriction on the given column while the read can contact a node below DS 21 (see
+         * {@link DataStaxFeatureSupport#nodesNotSupportingRead}), unless {@link Config#new_feature_peer_version_check}
+         * is {@code none}: such a node may evaluate the pattern with other semantics, and return wrong rows.
+         */
+        private static void checkReplicasSupportLike(ColumnMetadata columnDef, ConsistencyLevel consistency)
+        {
+            // only this node holds the rows of virtual and local tables
+            KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(columnDef.ksName);
+            if (keyspace != null
+                && (keyspace.kind == KeyspaceMetadata.Kind.VIRTUAL
+                    || keyspace.params.replication.klass == LocalStrategy.class))
+                return;
+
+            if (DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
+                return;
+
+            Set<InetAddressAndPort> unsupported =
+                DataStaxFeatureSupport.nodesNotSupportingRead(columnDef.ksName, consistency);
+            if (!unsupported.isEmpty())
+                throw invalidRequest(LIKE_UNSUPPORTED_BY_NODES_MESSAGE, columnDef.name, unsupported);
         }
 
         /**
@@ -1541,12 +1649,12 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public boolean shouldMerge(SingleRestriction other)
         {
-            // we don't want to merge MATCH restrictions with ORDER BY BM25
+            // we don't want to merge MATCH restrictions, nor an IN of them, with ORDER BY BM25
             // so shouldMerge = false for that scenario, and true for others
             // (because even though we can't meaningfully merge with others, we want doMergeWith to be called to throw)
             //
             // (Note that because ORDER BY is processed before WHERE, we only need this check in the BM25 class)
-            return !other.isAnalyzerMatches();
+            return !other.isAnalyzerMatches() && !(other instanceof AnalyzerMatchesINRestriction);
         }
     }
 

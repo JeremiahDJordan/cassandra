@@ -24,7 +24,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
-import com.vdurmont.semver4j.Semver;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
@@ -41,17 +40,16 @@ public class MixedModeIndexTestBase extends UpgradeTestBase
 {
     private static final AtomicInteger TABLE_INDEX = new AtomicInteger(1);
 
-    protected static void testIndex(Semver initial) throws Throwable
+    protected static void testIndex(TestCase testCase) throws Throwable
     {
         List<Tester> testers = new ArrayList<>();
         testers.addAll(Tester.create(1, ALL));
         testers.addAll(Tester.create(2, ALL, QUORUM));
         testers.addAll(Tester.create(3, ALL, QUORUM, ONE));
 
-        new TestCase()
+        testCase
         .nodes(3)
         .nodesToUpgrade(1)
-        .upgradesToCurrentFrom(initial)
         .withConfig(config -> config.set("read_request_timeout_in_ms", SECONDS.toMillis(30))
                                     .set("write_request_timeout_in_ms", SECONDS.toMillis(30)))
         .setup(cluster -> {

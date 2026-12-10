@@ -132,7 +132,7 @@ public enum Operator
         @Override
         public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
         {
-            CollectionType<?> collectionType = (CollectionType<?>) type;
+            CollectionType<?> collectionType = (CollectionType<?>) type.unwrap();
             return collectionType.contains(leftOperand, rightOperand);
         }
     },
@@ -147,7 +147,7 @@ public enum Operator
         @Override
         public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
         {
-            MapType<?, ?> mapType = (MapType<?, ?>) type;
+            MapType<?, ?> mapType = (MapType<?, ?>) type.unwrap();
             return mapType.containsKey(leftOperand, rightOperand);
         }
     },
@@ -165,6 +165,12 @@ public enum Operator
         {
             return type.compareForCQL(leftOperand, rightOperand) != 0;
 
+        }
+
+        @Override
+        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
+        {
+            return !EQ.isSatisfiedByAnalyzed(type, leftTokens, rightTokens);
         }
     },
     IS_NOT(9)
@@ -400,6 +406,10 @@ public enum Operator
         @Override
         public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
         {
+            // a value the analyzer makes no terms of, such as stop words, matches no row, as with the index
+            if (rightTokens.isEmpty())
+                return false;
+
             Iterator<ByteBuffer> it = rightTokens.iterator();
 
             do
@@ -518,6 +528,18 @@ public enum Operator
     }
 
     /**
+     * Whether this operator only exists in DataStax's Cassandra, so that only nodes on a DataStax messaging version
+     * ({@code MessagingService.VERSION_DS_10} or later) can deserialize it. Apache Cassandra 5.0 nodes only know
+     * the operators up to {@link #ANN}, and fail to deserialize a read command carrying any other one.
+     *
+     * @return {@code true} if this operator can't be sent to nodes on a messaging version below DS 10
+     */
+    public boolean isDataStaxOnly()
+    {
+        return b > ANN.b;
+    }
+
+    /**
      * Deserializes a <code>Operator</code> instance from the specified input.
      *
      * @param input the input to read from
@@ -630,5 +652,15 @@ public enum Operator
     public boolean isContainsKey()
     {
         return this == CONTAINS_KEY;
+    }
+
+    /**
+     * Checks if only an index can evaluate this operator: ANN, BM25, ORDER BY and the analyzer match operator, whose
+     * {@link #isSatisfiedBy} throws.
+     * @return {@code true} if a filter with this operator can't be applied without an index, {@code false} otherwise.
+     */
+    public boolean requiresIndex()
+    {
+        return this == ANN || this == BM25 || this == ORDER_BY_ASC || this == ORDER_BY_DESC || this == ANALYZER_MATCHES;
     }
 }

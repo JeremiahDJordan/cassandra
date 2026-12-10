@@ -18,22 +18,18 @@
 
 package org.apache.cassandra.distributed.upgrade;
 
+import java.time.Duration;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 
 import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.UpgradeableCluster;
-import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
-import static org.apache.cassandra.distributed.shared.AssertUtils.fail;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 
 public class MixedModeRepairTest extends UpgradeTestBase
@@ -44,17 +40,27 @@ public class MixedModeRepairTest extends UpgradeTestBase
     public static final String SELECT = withKeyspace("SELECT * FROM %s.t WHERE k=?");
 
     /**
-     * Test that repairs fail during a major upgrade. If the repaired node is >= 4.0 thanks to CASSANDRA-13944 there
-     * will be an informative message. Otherwise, if the repaired node is below 4.0, there won't be such an informative
-     * message and the repair will take very long to timeout.
+     * Test that repairs fail during a major upgrade. If the repaired node is upgraded, thanks to CASSANDRA-13944 there
+     * will be an informative message. Otherwise, the upgraded node refuses the prepare message with that message, and
+     * the repair fails.
      */
     @Test
     public void testRepairDuringMajorUpgrade() throws Throwable
     {
-        new UpgradeTestBase.TestCase()
+        testRepairDuringMajorUpgrade(new TestCase().upgradesToCurrentFrom(v40));
+    }
+
+    @Test
+    public void testRepairDuringMajorUpgradeFromDataStax40() throws Throwable
+    {
+        testRepairDuringMajorUpgrade(new TestCase().upgradesToCurrentFromDataStax40());
+    }
+
+    private void testRepairDuringMajorUpgrade(TestCase testCase) throws Throwable
+    {
+        testCase
         .nodes(2)
         .nodesToUpgrade(UPGRADED_NODE)
-        .upgradesToCurrentFrom(v40)
         .withConfig(config -> config.with(NETWORK, GOSSIP))
         .setup(cluster -> {
             cluster.schemaChange(CREATE_TABLE);
@@ -92,24 +98,15 @@ public class MixedModeRepairTest extends UpgradeTestBase
                                .errorContains(errorMessage);
                         assertLogHas(cluster, repairedNode, errorMessage);
                     }
-                    // if the node issuing the repair is the not updated node we don't have specific error management,
-                    // so the repair will produce a failure in the upgraded node, and it will take one hour to time out in
-                    // the not upgraded node. Since we don't want to wait that long, we only wait a few seconds for the
-                    // repair before verifying the "unknown verb id" error in the upgraded node.
                     else
                     {
-                        try
-                        {
-                            IUpgradeableInstance instance = cluster.get(repairedNode);
-                            CompletableFuture.supplyAsync(() -> instance.nodetoolResult("repair", "--full", KEYSPACE))
-                                             .get(10, TimeUnit.SECONDS);
-                            fail("Repair in the not upgraded node should have timed out");
-                        }
-                        catch (TimeoutException e)
-                        {
-                            assertLogHas(cluster, UPGRADED_NODE, "unexpected exception caught while processing inbound messages");
-                            assertLogHas(cluster, UPGRADED_NODE, "java.lang.IllegalArgumentException: Unknown verb id");
-                        }
+                        long mark = cluster.get(UPGRADED_NODE).logs().mark();
+                        cluster.get(repairedNode)
+                               .nodetoolResult("repair", "--full", KEYSPACE)
+                               .asserts()
+                               .failure();
+                        assertLogHas(cluster, repairedNode, "Got negative replies from endpoints");
+                        cluster.get(UPGRADED_NODE).logs().watchFor(mark, Duration.ofMinutes(1), "Repair is not supported in mixed major version clusters");
                     }
 
                     // verify that the previous failed repair hasn't repaired the data

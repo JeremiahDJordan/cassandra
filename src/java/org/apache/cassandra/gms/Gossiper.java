@@ -72,6 +72,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
@@ -165,7 +166,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
 
     /* live member set */
     @VisibleForTesting
-    final Set<InetAddressAndPort> liveEndpoints = new ConcurrentSkipListSet<>();
+    public final Set<InetAddressAndPort> liveEndpoints = new ConcurrentSkipListSet<>();
 
     /* Inflight echo requests. */
     private final Map<InetAddressAndPort, EndpointState> inflightEcho = new ConcurrentHashMap<>();
@@ -197,8 +198,6 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
 
     private volatile long lastProcessedMessageAt = currentTimeMillis();
 
-    private volatile boolean hasNodeWithUnknownVersion = false;
-
     @VisibleForTesting
     public void clearUnsafe()
     {
@@ -211,6 +210,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         endpointStateMap.clear();
         endpointShadowStateMap.clear();
         seedsInShadowRound.clear();
+        minVersionOfKnownNodes = null;
         Nodes.peers().get().forEach(peer -> Nodes.peers().remove(peer.getPeerAddressAndPort(), true, true));
     }
 
@@ -223,6 +223,8 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         // minimum time that needs to pass after the cluster is detected as fully upgraded
         // to report that there is no upgrade in progress
         private final long MIN_STABLE_DURATION_MS = CLUSTER_VERSION_PROVIDER_MIN_STABLE_DURATION.getLong();
+
+        private volatile boolean hasNodeWithUnknownVersion = false;
 
         private final Supplier<ExpiringMemoizingSupplier.ReturnValue<CassandraVersion>> upgradeFromVersionSupplier = () ->
         {
@@ -313,6 +315,12 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
             long stableDuration = notUpgradingSince < 0 ? -1 : Clock.Global.currentTimeMillis() - notUpgradingSince;
             return stableDuration < MIN_STABLE_DURATION_MS;
         }
+
+        @Override
+        public boolean hasNodeWithUnknownVersion()
+        {
+            return hasNodeWithUnknownVersion;
+        }
     }
 
     // For testing only
@@ -324,6 +332,9 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
 
     @VisibleForTesting
     public final IClusterVersionProvider clusterVersionProvider;
+
+    // the minimum version of the known nodes and the time it was read at, reused for a second
+    private volatile Pair<Long, CassandraVersion> minVersionOfKnownNodes;
 
     private static IClusterVersionProvider maybeCustomClusterVersionProvider()
     {
@@ -738,7 +749,12 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         if (shutdown == null)
             throw new AssertionError("Remote shutdown sent but missing STATUS_WITH_PORT; " + remoteState);
         remoteState.forceHighestPossibleVersionUnsafe();
-        endpointStateMap.put(endpoint, remoteState);
+        // removeEndpoint() keeps the state of an endpoint that left the ring, but unwires it from Nodes. The shutdown
+        // state of such an endpoint stays unwired, so that it doesn't bring the removed peer back into Nodes.
+        if (epState.hasUpdater())
+            putEndpointState(endpoint, remoteState);
+        else
+            endpointStateMap.put(endpoint, remoteState);
         markDead(endpoint, remoteState);
         FailureDetector.instance.forceConviction(endpoint);
         GossiperDiagnostics.markedAsShutdown(this, endpoint);
@@ -769,6 +785,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
     private void evictFromMembership(InetAddressAndPort endpoint)
     {
         checkProperThreadForStateMutation();
+        inflightEcho.remove(endpoint);
         unreachableEndpoints.remove(endpoint);
         removeEndpointState(endpoint);
         Nodes.peers().remove(endpoint, true, true);
@@ -964,7 +981,9 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         epState.addApplicationState(ApplicationState.STATUS, StorageService.instance.valueFactory.removedNonlocal(hostId, expireTime));
         logger.info("Completing removal of {}", endpoint);
         addExpireTimeForEndpoint(endpoint, expireTime);
-        putEndpointState(endpoint, epState);
+        // A plain put leaves the state's wiring to Nodes as it is: removeNode() has already excised (unwired) the
+        // endpoint, and forceRemoveCompletion() excises it afterwards.
+        endpointStateMap.put(endpoint, epState);
         // ensure at least one gossip round occurs before returning
         Uninterruptibles.sleepUninterruptibly(intervalInMillis * 2, TimeUnit.MILLISECONDS);
     }
@@ -1630,13 +1649,30 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         {
             Message<NoPayload> echoMessage = Message.out(ECHO_REQ, noPayload);
             logger.trace("Sending ECHO_REQ to {}", addr);
-            RequestCallback echoHandler = msg ->
+            RequestCallback echoHandler = new RequestCallback()
             {
-                runInGossipStageBlocking(() -> {
-                    EndpointState epState = inflightEcho.remove(addr);
-                    if (epState != null)
-                        realMarkAlive(addr, epState);
-                });
+                @Override
+                public void onResponse(Message msg)
+                {
+                    runInGossipStageBlocking(() -> {
+                        EndpointState epState = inflightEcho.remove(addr);
+                        if (epState != null)
+                            realMarkAlive(addr, epState);
+                    });
+                }
+
+                @Override
+                public boolean invokeOnFailure()
+                {
+                    return true;
+                }
+
+                @Override
+                public void onFailure(InetAddressAndPort from, RequestFailureReason failureReason)
+                {
+                    logger.trace("ECHO_REQ to {} failed ({})", addr, failureReason);
+                    inflightEcho.remove(addr);
+                }
             };
             MessagingService.instance().sendWithCallback(echoMessage, addr, echoHandler);
         }
@@ -2191,6 +2227,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         EndpointState localState = endpointStateMap.get(getBroadcastAddressAndPort());
         localState.addApplicationStates(preloadLocalStates);
         clusterVersionProvider.reset();
+        minVersionOfKnownNodes = null;
 
         //notify snitches that Gossiper is about to start
         DatabaseDescriptor.getEndpointSnitch().gossiperStarting();
@@ -2489,7 +2526,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         logger.info("Announcing shutdown");
         addLocalApplicationState(ApplicationState.STATUS_WITH_PORT, StorageService.instance.valueFactory.shutdown(true));
         addLocalApplicationState(ApplicationState.STATUS, StorageService.instance.valueFactory.shutdown(true));
-        Message message = Message.out(Verb.GOSSIP_SHUTDOWN, noPayload);
+        Message<GossipShutdown> message = shutdownMessage();
         for (InetAddressAndPort ep : liveEndpoints)
             MessagingService.instance().send(message, ep);
         Uninterruptibles.sleepUninterruptibly(SHUTDOWN_ANNOUNCE_DELAY_IN_MS.getInt(), TimeUnit.MILLISECONDS);
@@ -2741,7 +2778,7 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
         return isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_4_0) || // this is quite obvious
                // this is not so obvious:// however if we discovered only nodes at current version so far (in particular only this node),
                // but still there are nodes with unknown version, we also want to report that the cluster may have nodes at 3.x
-               hasNodeWithUnknownVersion;
+               clusterVersionProvider.hasNodeWithUnknownVersion();
     }
 
     /**
@@ -2750,6 +2787,65 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
     public boolean isUpgradingFromVersionLowerThan(CassandraVersion referenceVersion)
     {
         return getMinVersion().compareTo(referenceVersion) < 0;
+    }
+
+    /**
+     * Returns the minimum version of the nodes in the cluster as soon as the version of every node is known, without
+     * waiting for the default cluster version provider to consider the cluster stable, or NULL_VERSION while the
+     * version of some node is unknown. The result can be up to a second old. With a custom cluster version provider,
+     * this is {@link #getMinVersion()}.
+     */
+    public CassandraVersion getMinVersionOfKnownNodes()
+    {
+        return getMinVersionOfKnownNodes(nanoTime());
+    }
+
+    @VisibleForTesting
+    CassandraVersion getMinVersionOfKnownNodes(long nowNanos)
+    {
+        if (!(clusterVersionProvider instanceof DefaultClusterVersionProvider))
+            return getMinVersion();
+
+        // before gossip starts, the other nodes are not known
+        if (!isEnabled())
+            return DatabaseDescriptor.isDaemonInitialized() && !CassandraRelevantProperties.CLUSTER_VERSION_PROVIDER_SKIP_WAIT_FOR_GOSSIP.getBoolean()
+                   ? CassandraVersion.NULL_VERSION
+                   : SystemKeyspace.CURRENT_VERSION;
+
+        Pair<Long, CassandraVersion> cached = minVersionOfKnownNodes;
+        if (cached != null && nowNanos - cached.left < TimeUnit.SECONDS.toNanos(1))
+            return cached.right;
+
+        CassandraVersion minVersion = SystemKeyspace.CURRENT_VERSION;
+        for (Map.Entry<InetAddressAndPort, EndpointState> entry : endpointStateMap.entrySet())
+        {
+            InetAddressAndPort endpoint = entry.getKey();
+            EndpointState state = entry.getValue();
+            if (justRemovedEndpoints.containsKey(endpoint))
+                continue;
+            // a hibernating node is still a member, unlike a node that left, was removed or was replaced
+            boolean hibernatingMember = VersionedValue.HIBERNATE.equals(getGossipStatus(state))
+                                        && (liveEndpoints.contains(endpoint) || unreachableEndpoints.containsKey(endpoint) || inflightEcho.containsKey(endpoint));
+            if (isDeadState(state) && !hibernatingMember)
+                continue;
+
+            CassandraVersion version = getReleaseVersion(endpoint);
+            if (version == null)
+            {
+                minVersion = CassandraVersion.NULL_VERSION;
+                break;
+            }
+            if (version.compareTo(minVersion) < 0)
+                minVersion = version;
+        }
+        minVersionOfKnownNodes = Pair.create(nowNanos, minVersion);
+        return minVersion;
+    }
+
+    @VisibleForTesting
+    void invalidateMinVersionOfKnownNodes()
+    {
+        minVersionOfKnownNodes = null;
     }
 
     /**
@@ -2863,8 +2959,18 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
 
     public void unsafeSendShutdown(InetAddressAndPort to)
     {
-        Message<?> message = Message.out(Verb.GOSSIP_SHUTDOWN, noPayload);
-        MessagingService.instance().send(message, to);
+        MessagingService.instance().send(shutdownMessage(), to);
+    }
+
+    /**
+     * A GOSSIP_SHUTDOWN message carrying this node's endpoint state. The verb's serializer ({@link GossipShutdown#serializer})
+     * casts the payload to {@link GossipShutdown} on 5.0-family messaging versions, so a message with no payload fails to
+     * serialize there and is never delivered. The state is cloned so it can't change between serializedSize and serialize.
+     */
+    private Message<GossipShutdown> shutdownMessage()
+    {
+        EndpointState mystate = endpointStateMap.get(getBroadcastAddressAndPort());
+        return Message.out(Verb.GOSSIP_SHUTDOWN, new GossipShutdown(new EndpointState(mystate)));
     }
 
     public void unsafeSendLocalEndpointStateTo(InetAddressAndPort ep)
@@ -2918,6 +3024,8 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
             prev.maybeRemoveUpdater();
 
         state.maybeUpdate();
+        if (prev != state)
+            PeerCheckCache.peersChanged();
 
         return prev;
     }
@@ -2932,6 +3040,8 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
             state.maybeRemoveUpdater();
         else
             state.maybeUpdate();
+        if (prev == null)
+            PeerCheckCache.peersChanged();
 
         return prev;
     }
@@ -2940,7 +3050,10 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
     {
         EndpointState removedState = endpointStateMap.remove(endpoint);
         if (removedState != null)
+        {
             removedState.maybeRemoveUpdater();
+            PeerCheckCache.peersChanged();
+        }
         return removedState;
     }
 }

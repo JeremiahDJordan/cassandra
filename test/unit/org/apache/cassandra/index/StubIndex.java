@@ -53,7 +53,7 @@ public class StubIndex implements Index
     public List<DeletionTime> partitionDeletions = new ArrayList<>();
     public List<RangeTombstone> rangeTombstones = new ArrayList<>();
     public List<Row> rowsInserted = new ArrayList<>();
-    public List<Row> rowsDeleted = new ArrayList<>();
+    public List<Row> rowsDeleted = Collections.synchronizedList(new ArrayList<>());
     public List<Pair<Row,Row>> rowsUpdated = new ArrayList<>();
     public volatile boolean preJoinInvocation;
     private IndexMetadata indexMetadata;
@@ -227,7 +227,7 @@ public class StubIndex implements Index
     {
         private final ReadCommand command;
 
-        Searcher(ReadCommand command)
+        protected Searcher(ReadCommand command)
         {
             this.command = command;
         }

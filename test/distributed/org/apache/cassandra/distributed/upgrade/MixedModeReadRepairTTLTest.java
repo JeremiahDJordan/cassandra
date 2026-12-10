@@ -39,9 +39,20 @@ public class MixedModeReadRepairTTLTest extends UpgradeTestBase
     @Test
     public void mixedModeReadRepairRowTTL() throws Throwable
     {
+        mixedModeReadRepairRowTTL(allUpgrades(2, 1));
+    }
+
+    @Test
+    public void mixedModeReadRepairRowTTLFromDataStax40() throws Throwable
+    {
+        mixedModeReadRepairRowTTL(allUpgradesFromDataStax40(2, 1));
+    }
+
+    private void mixedModeReadRepairRowTTL(TestCase testCase) throws Throwable
+    {
         Object[] row1 = row(0, 1, 10);
 
-        allUpgrades(2, 1)
+        testCase
         .setup(cluster -> cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int, c int, v int, PRIMARY KEY (k, c))")))
         .runBeforeClusterUpgrade(cluster -> {
             // Insert a row with a TTL, so digests will contain a non-empty local deletion time:

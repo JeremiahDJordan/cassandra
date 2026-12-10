@@ -104,6 +104,9 @@ public abstract class AbstractType<T> implements Comparator<ByteBuffer>, Assignm
 
     private final int hashCode;
 
+    // computed on first use, see containsSetOrMap()
+    private volatile Boolean containsSetOrMap;
+
     protected AbstractType(ComparisonType comparisonType)
     {
         this(comparisonType, false, ImmutableList.of());
@@ -163,7 +166,7 @@ public abstract class AbstractType<T> implements Comparator<ByteBuffer>, Assignm
             }
         });
 
-        hashCode = Objects.hash(getClass(), this.isMultiCell, this.subTypes);
+        hashCode = Objects.hash(getClass().getName(), this.isMultiCell, this.subTypes);
     }
 
     static <VL, VR, T extends Comparable<T>> int compareComposed(VL left, ValueAccessor<VL> accessorL, VR right, ValueAccessor<VR> accessorR, AbstractType<T> type)
@@ -780,6 +783,23 @@ public abstract class AbstractType<T> implements Comparator<ByteBuffer>, Assignm
     }
 
     /**
+     * Whether this type, unwrapped, is or contains a set or a map, at any depth.
+     */
+    public final boolean containsSetOrMap()
+    {
+        Boolean contains = containsSetOrMap;
+        if (contains == null)
+        {
+            AbstractType<?> type = unwrap();
+            contains = type instanceof SetType
+                       || type instanceof MapType
+                       || type.subTypes().stream().anyMatch(AbstractType::containsSetOrMap);
+            containsSetOrMap = contains;
+        }
+        return contains;
+    }
+
+    /**
      * Whether this type is or contains any UDT.
      */
     public final boolean referencesUserTypes()
@@ -839,6 +859,32 @@ public abstract class AbstractType<T> implements Comparator<ByteBuffer>, Assignm
         return subTypes().stream().anyMatch(AbstractType::referencesDuration);
     }
 
+    /**
+     * Whether a column of this type has a duration where values are sorted: anywhere in a primary key column, or in the
+     * keys or elements of a non-frozen map or set.
+     */
+    public boolean hasSortedDuration(boolean isPrimaryKeyColumn)
+    {
+        return sortedDurations(isPrimaryKeyColumn) > 0;
+    }
+
+    /**
+     * The number of durations where values are sorted in a column of this type, see {@link #hasSortedDuration}.
+     */
+    public int sortedDurations(boolean isPrimaryKeyColumn)
+    {
+        if (isPrimaryKeyColumn)
+            return durations();
+        return isMultiCell() && this instanceof MultiCellCapableType
+               ? ((MultiCellCapableType<?>) this).nameComparator().durations()
+               : 0;
+    }
+
+    private int durations()
+    {
+        return this instanceof DurationType ? 1 : subTypes().stream().mapToInt(AbstractType::durations).sum();
+    }
+
     public final boolean referencesCounter()
     {
         return isCounter() || subTypes().stream().anyMatch(AbstractType::referencesCounter);
@@ -864,7 +910,23 @@ public abstract class AbstractType<T> implements Comparator<ByteBuffer>, Assignm
         if (receiverType.isValueCompatibleWith(this))
             return AssignmentTestable.TestResult.WEAKLY_ASSIGNABLE;
 
+        if (isNonFrozenUdtAcceptedByTuple(receiverType, this))
+            return AssignmentTestable.TestResult.WEAKLY_ASSIGNABLE;
+
         return AssignmentTestable.TestResult.NOT_ASSIGNABLE;
+    }
+
+    /**
+     * Whether a value of the provided non-frozen UDT type, which is handed on in its frozen form, can be assigned to the
+     * provided frozen tuple receiver. {@link #isValueCompatibleWith} never relates a multi-cell type to a frozen one.
+     */
+    public static boolean isNonFrozenUdtAcceptedByTuple(AbstractType<?> receiverType, AbstractType<?> valueType)
+    {
+        return valueType.isMultiCell()
+               && valueType.isUDT()
+               && receiverType.unwrap().isTuple()
+               && !receiverType.isMultiCell()
+               && receiverType.isValueCompatibleWith(valueType.freeze());
     }
 
     /**
@@ -881,11 +943,27 @@ public abstract class AbstractType<T> implements Comparator<ByteBuffer>, Assignm
      * @param isCounterTable     whether the table the {@code columnName} is part of is a counter table.
      * @throws InvalidColumnTypeException if this type is not a valid column type for {@code columnName}.
      */
+    public final void validateForColumn(ByteBuffer columnName,
+                                        boolean isPrimaryKeyColumn,
+                                        boolean isCounterTable,
+                                        boolean isDroppedColumn,
+                                        boolean isForOfflineTool)
+    {
+        validateForColumn(columnName, isPrimaryKeyColumn, isCounterTable, isDroppedColumn, isForOfflineTool, false);
+    }
+
+    /**
+     * @param allowSortedDuration whether to accept a duration where values are sorted, see {@link #hasSortedDuration}.
+     *                            New columns must not have one (CNDB-9753), but existing schemas and sstables can, like
+     *                            a duration nested in a set element or a map key. Durations compare by their serialized
+     *                            bytes, so such columns are readable.
+     */
     public void validateForColumn(ByteBuffer columnName,
                                   boolean isPrimaryKeyColumn,
                                   boolean isCounterTable,
                                   boolean isDroppedColumn,
-                                  boolean isForOfflineTool)
+                                  boolean isForOfflineTool,
+                                  boolean allowSortedDuration)
     {
         if (isPrimaryKeyColumn)
         {
@@ -899,7 +977,7 @@ public abstract class AbstractType<T> implements Comparator<ByteBuffer>, Assignm
             // We don't allow durations in anything sorted (primary key here, or in the "name-comparator" part of
             // collections below). This isn't really a technical limitation, but duration sorts in a somewhat random
             // way, so CASSANDRA-11873 decided to reject them when sorting was involved.
-            if (referencesDuration())
+            if (!allowSortedDuration && referencesDuration())
                 throw columnException(columnName,
                                       "duration types are not supported within PRIMARY KEY columns");
 
@@ -935,7 +1013,7 @@ public abstract class AbstractType<T> implements Comparator<ByteBuffer>, Assignm
                 {
                     AbstractType<?> nameComparator = ((MultiCellCapableType<?>) this).nameComparator();
                     // As mentioned above, CASSANDRA-11873 decided to reject durations when sorting was involved.
-                    if (nameComparator.referencesDuration())
+                    if (!allowSortedDuration && nameComparator.referencesDuration())
                     {
                         // Trying to profile a more precise error message
                         String what = this instanceof MapType

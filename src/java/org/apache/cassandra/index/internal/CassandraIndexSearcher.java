@@ -106,6 +106,16 @@ public abstract class CassandraIndexSearcher implements Index.Searcher
             ByteBuffer pk = sprc.partitionKey().getKey();
             ClusteringIndexFilter filter = sprc.clusteringIndexFilter();
 
+            // The entries of an index on a static column hold no clustering of the base table, so they can't be
+            // restricted by the clustering filter of the command. That filter is applied when reading the base
+            // partition of the entries instead.
+            if (index.indexedColumn.isStatic())
+            {
+                Slice slice = Slice.make(makeIndexBound(pk, BufferClusteringBound.BOTTOM),
+                                         makeIndexBound(pk, BufferClusteringBound.TOP));
+                return new ClusteringIndexSliceFilter(Slices.with(index.getIndexComparator(), slice), false);
+            }
+
             if (filter instanceof ClusteringIndexNamesFilter)
             {
                 if (index instanceof CollectionValueIndex)

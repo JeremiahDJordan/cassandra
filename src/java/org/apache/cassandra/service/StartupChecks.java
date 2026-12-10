@@ -44,10 +44,12 @@ import com.google.common.base.Joiner;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Range;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.vdurmont.semver4j.Semver;
 import net.jpountz.lz4.LZ4Factory;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
@@ -69,6 +71,8 @@ import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.UUIDBasedSSTableId;
+import org.apache.cassandra.io.sstable.format.Version;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
@@ -83,9 +87,11 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JavaUtils;
 import org.apache.cassandra.utils.INativeLibrary;
 import org.apache.cassandra.utils.SigarLibrary;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_JMX_LOCAL_PORT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.COM_SUN_MANAGEMENT_JMXREMOTE_PORT;
+import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORE_KERNEL_BUG_1057843_CHECK;
 import static org.apache.cassandra.config.CassandraRelevantProperties.JAVA_VERSION;
 import static org.apache.cassandra.config.CassandraRelevantProperties.JAVA_VM_NAME;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
@@ -140,7 +146,8 @@ public class StartupChecks
     // The default set of pre-flight checks to run. Order is somewhat significant in that we probably
     // always want the system keyspace check run last, as this actually loads the schema for that
     // keyspace. All other checks should not require any schema initialization.
-    private final List<StartupCheck> DEFAULT_TESTS = ImmutableList.of(checkJemalloc,
+    private final List<StartupCheck> DEFAULT_TESTS = ImmutableList.of(checkKernelBug1057843,
+                                                                      checkJemalloc,
                                                                       checkLz4Native,
                                                                       checkValidLaunchDate,
                                                                       checkJMXPorts,
@@ -201,6 +208,64 @@ public class StartupChecks
             }
         }
     }
+
+    // https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=1057843
+    public static final StartupCheck checkKernelBug1057843 = new StartupCheck()
+    {
+        @Override
+        public void execute(StartupChecksOptions startupChecksOptions) throws StartupException
+        {
+            if (startupChecksOptions.isDisabled(getStartupCheckType()))
+                return;
+
+            if (!FBUtilities.isLinux)
+                return;
+
+            Set<Path> directIOWritePaths = new HashSet<>();
+            if (DatabaseDescriptor.getCommitLogWriteDiskAccessMode() == Config.DiskAccessMode.direct)
+                directIOWritePaths.add(DatabaseDescriptor.getCommitLogLocation().toPath());
+            // TODO: add data directories when direct IO is supported for flushing and compaction
+
+            if (!directIOWritePaths.isEmpty() && IGNORE_KERNEL_BUG_1057843_CHECK.getBoolean())
+            {
+                logger.info("Ignoring check for the kernel bug 1057843 against the following paths configured to be accessed with Direct IO: {}", directIOWritePaths);
+                return;
+            }
+
+            Set<String> affectedFileSystemTypes = Set.of("ext4");
+            Set<Path> affectedPaths = new HashSet<>();
+            for (Path path : directIOWritePaths)
+            {
+                try
+                {
+                    if (affectedFileSystemTypes.contains(Files.getFileStore(path).type().toLowerCase()))
+                        affectedPaths.add(path);
+                }
+                catch (IOException e)
+                {
+                    throw new StartupException(StartupException.ERR_WRONG_MACHINE_STATE, "Failed to determine file system type for path " + path, e);
+                }
+            }
+
+            if (affectedPaths.isEmpty())
+                return;
+
+            Range<Semver> affectedKernels = Range.closedOpen(new Semver("6.1.64", Semver.SemverType.LOOSE),
+                                                             new Semver("6.1.66", Semver.SemverType.LOOSE));
+
+            Semver kernelVersion = FBUtilities.getKernelVersion();
+            if (!affectedKernels.contains(kernelVersion.withClearedSuffixAndBuild()))
+                return;
+
+            throw new StartupException(StartupException.ERR_WRONG_MACHINE_STATE,
+                                       String.format("Detected kernel version %s with affected file system types %s and direct IO enabled for paths %s. " +
+                                                     "This combination is known to cause data corruption. To start Cassandra in this environment, " +
+                                                     "you have to disable direct IO for the affected paths. If you are sure the verification provided " +
+                                                     "a false positive result, you can suppress it by setting '" + IGNORE_KERNEL_BUG_1057843_CHECK.getKey() + "' system property to 'true'. " +
+                                                     "Please see https://bugs.debian.org/cgi-bin/bugreport.cgi?bug=1057843 for more information.",
+                                                     kernelVersion, affectedFileSystemTypes, affectedPaths));
+        }
+    };
 
     public static final StartupCheck checkJemalloc = new StartupCheck()
     {
@@ -554,6 +619,8 @@ public class StartupChecks
             if (options.isDisabled(getStartupCheckType()))
                 return;
             final Set<String> invalid = new HashSet<>();
+            final Set<String> refusedByCompatibilityMode = new HashSet<>();
+            final Set<Descriptor> newerThanCompatibilityMode = new HashSet<>();
             final Set<String> nonSSTablePaths = new HashSet<>();
             final List<String> withIllegalGenId = new ArrayList<>();
             nonSSTablePaths.add(FileUtils.getCanonicalPath(DatabaseDescriptor.getCommitLogLocation()));
@@ -573,13 +640,18 @@ public class StartupChecks
                         Descriptor desc = Descriptor.fromFileWithComponent(file, false).left;
                         if (!desc.isCompatible())
                             invalid.add(file.toString());
+                        else if (desc.version.isNewerThanStorageCompatibilityMode())
+                            newerThanCompatibilityMode.add(desc);
 
                         if (!DatabaseDescriptor.isUUIDSSTableIdentifiersEnabled() && desc.id instanceof UUIDBasedSSTableId)
                             withIllegalGenId.add(file.toString());
                     }
                     catch (Exception e)
                     {
-                        invalid.add(file.toString());
+                        if (Descriptor.isRefusedByStorageCompatibilityMode(file))
+                            refusedByCompatibilityMode.add(file.toString());
+                        else
+                            invalid.add(file.toString());
                     }
                     return FileVisitResult.CONTINUE;
                 }
@@ -648,6 +720,40 @@ public class StartupChecks
                                                          "all required intermediate versions, running " +
                                                          "upgradesstables",
                                                          Joiner.on(",").join(invalid)));
+
+            if (!refusedByCompatibilityMode.isEmpty())
+                throw new StartupException(StartupException.ERR_WRONG_DISK_STATE,
+                                           String.format("Detected sstables %s of versions newer than storage_compatibility_mode %s " +
+                                                         "reads. To use this mode, restart with storage_compatibility_mode %s and " +
+                                                         "the %s sstable format, rewrite these sstables with nodetool upgradesstables -a, " +
+                                                         "which writes them as %s, then restart with storage_compatibility_mode %s. " +
+                                                         "See NEWS.txt",
+                                                         Joiner.on(",").join(refusedByCompatibilityMode),
+                                                         DatabaseDescriptor.getStorageCompatibilityMode(),
+                                                         StorageCompatibilityMode.HCD_1,
+                                                         BigFormat.NAME,
+                                                         BigFormat.STORAGE_COMPATIBILITY_4_VERSION,
+                                                         DatabaseDescriptor.getStorageCompatibilityMode()));
+
+            if (!newerThanCompatibilityMode.isEmpty())
+                logger.warn("Found {} sstables of versions newer than a release of storage_compatibility_mode {} reads " +
+                            "(big {}, bti {}), in {}. A downgrade to such a release isn't possible while they exist; see " +
+                            "NEWS.txt for how to rewrite them",
+                            newerThanCompatibilityMode.size(),
+                            DatabaseDescriptor.getStorageCompatibilityMode(),
+                            BigFormat.STORAGE_COMPATIBILITY_4_VERSION,
+                            BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION,
+                            newerThanCompatibilityMode.stream().map(d -> d.ksname + '.' + d.cfname).distinct().sorted().collect(Collectors.joining(", ")));
+
+            Version btiVersion = BtiFormat.getInstance().getLatestVersion();
+            if (btiVersion.isNewerThanStorageCompatibilityMode())
+                logger.warn("-D{}={} makes this node write bti sstables of a version newer than a release of " +
+                            "storage_compatibility_mode {} reads ({}). A downgrade to such a release isn't possible while " +
+                            "they exist; see NEWS.txt",
+                            CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getKey(),
+                            btiVersion,
+                            DatabaseDescriptor.getStorageCompatibilityMode(),
+                            BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION);
 
             if (!withIllegalGenId.isEmpty())
                 throw new StartupException(StartupException.ERR_WRONG_CONFIG,
@@ -837,7 +943,8 @@ public class StartupChecks
                 logger.warn("num_tokens {} too high. Values over 16 poorly impact repairs and node bootstrapping/decommissioning. {}",
                             DatabaseDescriptor.getNumTokens(), WARN_SUFFIX);
 
-            if (!BtiFormat.NAME.equals(DatabaseDescriptor.getSelectedSSTableFormat().name()))
+            if (!BtiFormat.NAME.equals(DatabaseDescriptor.getSelectedSSTableFormat().name())
+                && DatabaseDescriptor.getStorageCompatibilityMode() != StorageCompatibilityMode.CASSANDRA_4)
                 logger.warn("Trie-based SSTables (bti) should always be the default (current is {}). {}", DatabaseDescriptor.getSelectedSSTableFormat().name(), WARN_SUFFIX);
 
             // ServerTestUtils.prepare() enables transient replication, so we have to skip this when we're inside a unit test

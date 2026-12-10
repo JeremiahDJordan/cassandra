@@ -44,7 +44,6 @@ import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.memtable.TrieMemtableFactory;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.serializers.MarshalException;
-import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 /**
@@ -153,6 +152,17 @@ public final class MemtableParams
     public static Set<String> knownDefinitions()
     {
         return CONFIGURATION_DEFINITIONS.keySet();
+    }
+
+    /**
+     * The fully qualified class of the memtable configuration {@code configurationKey}, or null if it isn't defined.
+     */
+    public static String configurationClassName(String configurationKey)
+    {
+        ParameterizedClass definition = CONFIGURATION_DEFINITIONS.get(configurationKey);
+        if (definition == null || definition.class_name == null)
+            return null;
+        return definition.class_name.contains(".") ? definition.class_name : "org.apache.cassandra.db.memtable." + definition.class_name;
     }
 
     public static MemtableParams get(String key)
@@ -286,19 +296,25 @@ public final class MemtableParams
         try
         {
             Memtable.Factory factory;
-            Class<?> clazz = Class.forName(className);
+            Class<?> clazz = Class.forName(className, false, MemtableParams.class.getClassLoader());
             final Map<String, String> parametersCopy = options.parameters != null
                                                        ? new HashMap<>(options.parameters)
                                                        : new HashMap<>();
             try
             {
                 Method factoryMethod = clazz.getDeclaredMethod("factory", Map.class);
+                if (!Memtable.Factory.class.isAssignableFrom(factoryMethod.getReturnType()))
+                    throw new ClassCastException("Memtable factory method on " + className +
+                                                 " must return " + Memtable.Factory.class.getName());
                 factory = (Memtable.Factory) factoryMethod.invoke(null, parametersCopy);
             }
             catch (NoSuchMethodException e)
             {
                 // continue with FACTORY field
                 Field factoryField = clazz.getDeclaredField("FACTORY");
+                if (!Memtable.Factory.class.isAssignableFrom(factoryField.getType()))
+                    throw new ClassCastException("Memtable FACTORY field on " + className +
+                                                 " must be of type " + Memtable.Factory.class.getName());
                 factory = (Memtable.Factory) factoryField.get(null);
             }
             if (!parametersCopy.isEmpty())
@@ -425,7 +441,7 @@ public final class MemtableParams
 
     /**
      * Returns the memtable value as a map for CC4 compatibility mode.
-     * Used when storage_compatibility_mode is HCD_1 or CASSANDRA_4.
+     * Used when storage_compatibility_mode is HCD_1.
      *
      * @return Map representation for CC4 schema (frozen&lt;map&lt;text,text&gt;&gt;)
      * @throws ConfigurationException if the memtable type is not compatible with CC4
@@ -446,8 +462,8 @@ public final class MemtableParams
     @VisibleForTesting
     Map<String, String> asSchemaValueMap(StorageCompatibilityMode mode)
     {
-        if (!mode.isBefore(CassandraVersion.CASSANDRA_5_0.major))
-            throw new IllegalStateException("Cannot get map value in CC5 mode. Use asSchemaValueText() instead.");
+        if (mode != StorageCompatibilityMode.HCD_1)
+            throw new IllegalStateException("Cannot get map value outside of CC4 compatibility mode. Use asSchemaValueText() instead.");
 
         // CC4 writes empty map {} for "default" configuration
         if ("default".equals(configurationKey))
@@ -471,7 +487,7 @@ public final class MemtableParams
 
     /**
      * Returns the memtable value as text for CC5 mode.
-     * Used when storage_compatibility_mode is NONE.
+     * Used when storage_compatibility_mode is not HCD_1.
      *
      * @return String representation for CC5 schema (text)
      */
@@ -491,7 +507,7 @@ public final class MemtableParams
     @VisibleForTesting
     String asSchemaValueText(StorageCompatibilityMode mode)
     {
-        if (mode.isBefore(CassandraVersion.CASSANDRA_5_0.major))
+        if (mode == StorageCompatibilityMode.HCD_1)
             throw new IllegalStateException("Cannot get text value in CC4 compatibility mode. Use asSchemaValueMap() instead.");
 
         return configurationKey;
@@ -518,7 +534,7 @@ public final class MemtableParams
             throw new ConfigurationException(
                 String.format("Memtable configuration '%s' is not compatible with CC4. " +
                              "Sharded memtable types were introduced in CC5. " +
-                             "Please use 'skiplist' or 'trie' when storage_compatibility_mode is HCD_1 or CASSANDRA_4.",
+                             "Please use 'skiplist' or 'trie' when storage_compatibility_mode is HCD_1.",
                              configKey));
         }
 

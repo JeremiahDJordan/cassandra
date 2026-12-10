@@ -83,13 +83,20 @@ public class PaxosCleanup extends AsyncFuture<Void> implements Runnable
     public static PaxosCleanup cleanup(SharedContext ctx, Collection<InetAddressAndPort> endpoints, TableMetadata table, Collection<Range<Token>> ranges, boolean skippedReplicas, Executor executor)
     {
         PaxosCleanup cleanup = new PaxosCleanup(ctx, endpoints, table, ranges, skippedReplicas, executor);
-        executor.execute(cleanup);
+        // with no participants nobody can run the cleanup, and no response would ever complete it
+        if (endpoints.isEmpty())
+            cleanup.tryFailure(new PaxosCleanupException("No live participants to clean up Paxos state for " + table + " in " + ranges));
+        else
+            executor.execute(cleanup);
         return cleanup;
     }
 
     public void run()
     {
         EndpointState localEpState = ctx.gossiper().getEndpointStateForEndpoint(ctx.broadcastAddressAndPort());
+        // copy the local state to avoid it changing between serializedSize and serialize calls
+        if (localEpState != null)
+            localEpState = new EndpointState(localEpState);
         startPrepare = PaxosStartPrepareCleanup.prepare(ctx, table.id, endpoints, localEpState, ranges);
         addCallback(startPrepare, this::finishPrepare);
     }
@@ -124,7 +131,7 @@ public class PaxosCleanup extends AsyncFuture<Void> implements Runnable
                                                                  .get(ctx.broadcastAddressAndPort())
                                                                  .ranges());
 
-        RangesAtEndpoint pendingRanges = StorageService.instance.getTokenMetadata().getPendingRanges(ksName, ctx.broadcastAddressAndPort());
+        RangesAtEndpoint pendingRanges = StorageService.instance.getTokenMetadataForKeyspace(ksName).getPendingRanges(ksName, ctx.broadcastAddressAndPort());
         if (!pendingRanges.isEmpty())
         {
             localRanges.addAll(pendingRanges.ranges());

@@ -165,7 +165,17 @@ public class FileHandle extends SharedCloseableImpl
 
     public RandomAccessReader createReaderForScan()
     {
-        return createReader(null, true, sliceDescriptor.dataStart, ReadPattern.SEQUENTIAL);
+        return createReaderForScan(null);
+    }
+
+    public RandomAccessReader createReaderForScan(RateLimiter limiter)
+    {
+        return createReader(limiter, true, sliceDescriptor.dataStart, ReadPattern.SEQUENTIAL);
+    }
+
+    public RandomAccessReader createReaderForScan(long position)
+    {
+        return createReader(null, true, position, ReadPattern.SEQUENTIAL);
     }
 
     public RandomAccessReader createReader(ReadPattern accessPattern)
@@ -215,17 +225,22 @@ public class FileHandle extends SharedCloseableImpl
      */
     public void dropPageCache(long before)
     {
+        if (before == 0)
+        {
+            channel.trySkipCache(0, onDiskLength);
+            return;
+        }
+
         long position = compressionMetadata.map(metadata -> {
-            if (before >= metadata.dataLength)
-                return 0L;
+            if (before >= metadata.dataLength + sliceDescriptor.sliceStart)
+                return onDiskLength;
             else
                 return metadata.chunkFor(before).offset - metadata.chunkFor(sliceDescriptor.sliceStart).offset;
         }).orElse(before - sliceDescriptor.sliceStart);
 
+        // nothing to drop when before is in the first chunk
         if (position > 0)
             channel.trySkipCache(0, position);
-        else
-            channel.trySkipCache(0, onDiskLength);
     }
 
     public Rebufferer instantiateRebufferer(RateLimiter limiter, ReadPattern accessPattern)
@@ -236,7 +251,7 @@ public class FileHandle extends SharedCloseableImpl
     public Rebufferer instantiateRebufferer(RateLimiter limiter, boolean forScan, ReadPattern accessPattern)
     {
         Rebufferer rebufferer = accessPattern == ReadPattern.SEQUENTIAL
-                                ? PrefetchingRebufferer.withPrefetching(rebuffererFactory)
+                                ? PrefetchingRebufferer.withPrefetching(rebuffererFactory, forScan)
                                 : rebuffererFactory.instantiateRebufferer(forScan);
 
         if (limiter != null && limiter.getRate() < Double.MAX_VALUE)

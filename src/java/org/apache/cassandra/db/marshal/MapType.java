@@ -137,7 +137,7 @@ public class MapType<K, V> extends CollectionType<Map<K, V>>
             offsetL += CollectionSerializer.sizeOfValue(k1, accessorL);
             TR k2 = CollectionSerializer.readValue(right, accessorR, offsetR);
             offsetR += CollectionSerializer.sizeOfValue(k2, accessorR);
-            int cmp = keysComparator.compare(k1, accessorL, k2, accessorR);
+            int cmp = compareElements(keysComparator, k1, accessorL, k2, accessorR);
             if (cmp != 0)
                 return cmp;
 
@@ -145,7 +145,7 @@ public class MapType<K, V> extends CollectionType<Map<K, V>>
             offsetL += CollectionSerializer.sizeOfValue(v1, accessorL);
             TR v2 = CollectionSerializer.readValue(right, accessorR, offsetR);
             offsetR += CollectionSerializer.sizeOfValue(v2, accessorR);
-            cmp = valuesComparator.compare(v1, accessorL, v2, accessorR);
+            cmp = compareElements(valuesComparator, v1, accessorL, v2, accessorR);
             if (cmp != 0)
                 return cmp;
         }
@@ -177,6 +177,11 @@ public class MapType<K, V> extends CollectionType<Map<K, V>>
         int offset = 0;
         int size = CollectionSerializer.readCollectionSize(data, accessor);
         offset += CollectionSerializer.sizeOfCollectionSize();
+        // each key and value takes at least the 4 bytes of its length: don't allocate for a count the value
+        // can't hold
+        if (size < 0 || size > (accessor.size(data) - offset) / 8)
+            throw new MarshalException("Invalid map: " + size + " entries declared in " + accessor.size(data) +
+                                       " bytes");
         ByteSource[] srcs = new ByteSource[size * 2];
         for (int i = 0; i < size; ++i)
         {
@@ -204,12 +209,13 @@ public class MapType<K, V> extends CollectionType<Map<K, V>>
         int separator = comparableBytes.next();
         while (separator != ByteSource.TERMINATOR)
         {
+            // Maps hold no nulls: a null component is an empty key or value of a type that encodes it as null.
             buffers.add(ByteSourceInverse.nextComponentNull(separator)
-                        ? null
+                        ? accessor.empty()
                         : keysComparator.fromComparableBytes(accessor, comparableBytes, version));
             separator = comparableBytes.next();
             buffers.add(ByteSourceInverse.nextComponentNull(separator)
-                        ? null
+                        ? accessor.empty()
                         : valuesComparator.fromComparableBytes(accessor, comparableBytes, version));
             separator = comparableBytes.next();
         }
@@ -281,7 +287,8 @@ public class MapType<K, V> extends CollectionType<Map<K, V>>
             // map keys must be JSON strings, so convert non-string keys to strings
             ByteBuffer kv = CollectionSerializer.readValue(value, ByteBufferAccessor.instance, offset);
             offset += CollectionSerializer.sizeOfValue(kv, ByteBufferAccessor.instance);
-            String key = keys.toJSONString(kv, protocolVersion);
+            // a map built by a selector, like {k: v}, has a null key for a null value
+            String key = kv == null ? "null" : keys.toJSONString(kv, protocolVersion);
             if (key.startsWith("\""))
                 sb.append(key);
             else
@@ -290,7 +297,10 @@ public class MapType<K, V> extends CollectionType<Map<K, V>>
             sb.append(": ");
             ByteBuffer vv = CollectionSerializer.readValue(value, ByteBufferAccessor.instance, offset);
             offset += CollectionSerializer.sizeOfValue(vv, ByteBufferAccessor.instance);
-            sb.append(values.toJSONString(vv, protocolVersion));
+            if (vv == null)
+                sb.append("null");
+            else
+                sb.append(values.toJSONString(vv, protocolVersion));
         }
         return sb.append("}").toString();
     }

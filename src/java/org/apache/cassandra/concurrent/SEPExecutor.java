@@ -62,6 +62,8 @@ public class SEPExecutor implements LocalAwareExecutorPlus, SEPExecutorMBean
     private final AtomicLong completedTasks = new AtomicLong();
 
     volatile boolean shuttingDown = false;
+    // set by shutdownNow(), which returns the queued tasks instead of running them
+    volatile boolean aborted = false;
     final Condition shutdown = newOneTimeCondition();
 
     // TODO: see if other queue implementations might improve throughput
@@ -109,7 +111,7 @@ public class SEPExecutor implements LocalAwareExecutorPlus, SEPExecutorMBean
     // will self-assign to it in the immediate future
     boolean maybeSchedule()
     {
-        if (pool.spinningCount.get() > 0 || !takeWorkPermit(true))
+        if (aborted || pool.spinningCount.get() > 0 || !takeWorkPermit(true))
             return false;
 
         pool.schedule(new Work(this));
@@ -121,18 +123,9 @@ public class SEPExecutor implements LocalAwareExecutorPlus, SEPExecutorMBean
         // we add to the queue first, so that when a worker takes a task permit it can be certain there is a task available
         // this permits us to schedule threads non-spuriously; it also means work is serviced fairly
         tasks.add(task);
-        int taskPermits;
-        while (true)
-        {
-            long current = permits.get();
-            taskPermits = taskPermits(current);
-            // because there is no difference in practical terms between the work permit being added or not (the work is already in existence)
-            // we always add our permit, but block after the fact if we breached the queue limit
-            if (permits.compareAndSet(current, updateTaskPermits(current, taskPermits + 1)))
-                break;
-        }
 
-        if (taskPermits == 0)
+        long prev = permits.getAndAdd(updateTaskPermits(0, 1));
+        if (taskPermits(prev) == 0)
         {
             // we only need to schedule a thread if there are no tasks already waiting to be processed, as
             // the original enqueue will have started a thread to service its work which will have itself
@@ -187,16 +180,36 @@ public class SEPExecutor implements LocalAwareExecutorPlus, SEPExecutorMBean
     // takes a worker permit and (optionally) a task permit simultaneously; if one of the two is unavailable, returns false
     boolean takeWorkPermit(boolean takeTaskPermit)
     {
+        // no fresh claim after shutdownNow(), whose queued tasks are returned to its caller; a task claimed just before
+        // may still start, and termination waits for it
+        if (aborted)
+            return false;
         int taskDelta = takeTaskPermit ? 1 : 0;
         while (true)
         {
             long current = permits.get();
-            int workPermits = workPermits(current);
-            int taskPermits = taskPermits(current);
-            if (workPermits <= 0 || taskPermits == 0)
+            int newWorkPermits = workPermits(current) - 1;
+            int newTaskPermits = taskPermits(current) - taskDelta;
+            if (newWorkPermits < 0 || newTaskPermits < 0)
                 return false;
-            if (permits.compareAndSet(current, combine(taskPermits - taskDelta, workPermits - 1)))
+            if (permits.compareAndSet(current, combine(newTaskPermits, newWorkPermits)))
             {
+                // termination is decided under this lock, so it either counted this permit or was signalled before
+                // it was taken, and no task may start after it; nor may one run inline once shutdownNow() has run,
+                // but a task permit taken while shutdownNow() takes the queue keeps its task, which then runs
+                if (shuttingDown)
+                {
+                    synchronized (this)
+                    {
+                        if (shutdown.isSignalled() || (taskDelta == 0 && aborted))
+                        {
+                            permits.addAndGet(combine(taskDelta, 1));
+                            // a refused inline claim may have held the last permit once shutdownNow() took the queue
+                            maybeSignalTermination();
+                            return false;
+                        }
+                    }
+                }
                 return true;
             }
         }
@@ -205,13 +218,13 @@ public class SEPExecutor implements LocalAwareExecutorPlus, SEPExecutorMBean
     // gives up a work permit
     void returnWorkPermit()
     {
-        while (true)
-        {
-            long current = permits.get();
-            int workPermits = workPermits(current);
-            if (permits.compareAndSet(current, updateWorkPermits(current, workPermits + 1)))
-                return;
-        }
+        permits.addAndGet(updateWorkPermits(0, 1));
+    }
+
+    // gives back the permits of a claim whose task wasn't started
+    void returnClaim()
+    {
+        permits.addAndGet(combine(1, 1));
     }
 
     @Override
@@ -224,19 +237,35 @@ public class SEPExecutor implements LocalAwareExecutorPlus, SEPExecutorMBean
         }
         else
         {
+            ImmediateTaskHolder taskHolder = getImmediateTaskHolder();
+            Runnable previousTask = taskHolder.setImmediateTask(task);
             try
             {
                 task.run();
             }
             finally
             {
+                taskHolder.setImmediateTask(previousTask);
+                onCompletion();
                 returnWorkPermit();
                 // we have to maintain our invariant of always scheduling after any work is performed
                 // in this case in particular we are not processing the rest of the queue anyway, and so
                 // the work permit may go wasted if we don't immediately attempt to spawn another worker
                 maybeSchedule();
+                // shutdown() may have run while this task held its work permit
+                maybeSignalTermination();
             }
         }
+    }
+
+    private static ImmediateTaskHolder getImmediateTaskHolder()
+    {
+        Thread currentThread = Thread.currentThread();
+        if (currentThread instanceof SEPWorker.WorkerThread)
+        {
+            return ((SEPWorker.WorkerThread) currentThread).immediateTaskHolder();
+        }
+        return ImmediateTaskHolder.NO_OP;
     }
 
     @Override
@@ -299,21 +328,60 @@ public class SEPExecutor implements LocalAwareExecutorPlus, SEPExecutorMBean
             return;
         shuttingDown = true;
         pool.executors.remove(this);
-        if (getActiveTaskCount() == 0)
-            shutdown.signalAll();
+        // shutdownNow() signals once it has taken the queued tasks
+        if (!aborted)
+            maybeSignalTermination();
 
         // release metrics
         metrics.release();
         MBeanWrapper.instance.unregisterMBean(mbeanName);
     }
 
+    void maybeSignalTermination()
+    {
+        if (!shuttingDown)
+            return;
+
+        // serialised with shutdown() and setMaximumPoolSize(), which change what getActiveTaskCount() reads,
+        // and with the check in takeWorkPermit()
+        synchronized (this)
+        {
+            if (shutdown.isSignalled() || getActiveTaskCount() > 0)
+                return;
+
+            // tasks queued before shutdown() still run, unless shutdownNow() took them: with no worker left on this
+            // executor, hand them to one, which takes queued tasks until none is left and then calls this again
+            if (aborted || getPendingTaskCount() == 0 || pool.shuttingDown || !takeWorkPermit(true))
+            {
+                // a claim that raced the checks above holds a work permit, and calls this again when its task is done
+                if (getActiveTaskCount() == 0)
+                    shutdown.signalAll();
+                return;
+            }
+        }
+
+        // the permit taken keeps termination from being signalled until the worker returns it
+        try
+        {
+            pool.schedule(new Work(this));
+        }
+        catch (Throwable t)
+        {
+            returnClaim();
+            throw t;
+        }
+    }
+
     public synchronized List<Runnable> shutdownNow()
     {
+        aborted = true;
         shutdown();
-        List<Runnable> aborted = new ArrayList<>();
+        List<Runnable> notRun = new ArrayList<>();
         while (takeTaskPermit(false) == TOOK_PERMIT)
-            aborted.add(tasks.poll());
-        return aborted;
+            notRun.add(tasks.poll());
+        // shutdown() doesn't signal termination when aborted: this does, once the queue is taken
+        maybeSignalTermination();
+        return notRun;
     }
 
     public boolean isShutdown()

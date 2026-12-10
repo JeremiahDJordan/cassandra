@@ -35,7 +35,6 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.memtable.TrieMemtableStage1;
 import org.apache.cassandra.db.memtable.TrieMemtableStage2;
 import org.apache.cassandra.db.memtable.TrieMemtableStage3;
-import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.cql3.Duration;
 import org.apache.cassandra.db.Mutation;
@@ -645,9 +644,9 @@ public class CreateTest extends CQLTester
         assertSame(MemtableParams.DEFAULT.factory(), getCurrentColumnFamilyStore().metadata().params.memtable.factory());
         Class<? extends Memtable> defaultClass = getCurrentColumnFamilyStore().getTracker().getView().getCurrentMemtable().getClass();
 
-        if (mode.isBefore(CassandraVersion.CASSANDRA_5_0.major))
+        if (mode == StorageCompatibilityMode.HCD_1)
         {
-            // In CC4/HCD_1 mode, memtable is stored as frozen<map<text,text>> in schema
+            // In HCD_1 mode, memtable is stored as frozen<map<text,text>> in schema
             assertMemtableOptionVersion4(null, null);
 
             testMemtableConfigVersion4("skiplist", map("class", "SkipListMemtable"), SkipListMemtable.FACTORY, SkipListMemtable.class);
@@ -685,7 +684,9 @@ public class CreateTest extends CQLTester
             testMapMemtableConfig("", null, MemtableParams.DEFAULT.factory(), defaultClass);
             testMapMemtableConfig("SkipListMemtable", "skiplist", MemtableParams.get("skiplist").factory(), SkipListMemtable.class);
             testMapMemtableConfig("TrieMemtable","trie", MemtableParams.get("trie").factory(), TrieMemtable.class);
-            testMapMemtableConfig("TrieMemtableStage1", "trie", MemtableParams.get("trie").factory(), TrieMemtable.class);
+            testMapMemtableConfig("TrieMemtableStage1", "trie_stage1", MemtableParams.get("trie_stage1").factory(), TrieMemtableStage1.class);
+            testMapMemtableConfig("TrieMemtableStage2", "trie_stage2", MemtableParams.get("trie_stage2").factory(), TrieMemtableStage2.class);
+            testMapMemtableConfig("TrieMemtableStage3", "trie_stage3", MemtableParams.get("trie_stage3").factory(), TrieMemtableStage3.class);
             testMapMemtableConfig("PersistentMemoryMemtable", "persistent_memory", MemtableParams.get("persistent_memory").factory(), PersistentMemoryMemtable.class);
         }
 
@@ -827,6 +828,18 @@ public class CreateTest extends CQLTester
         assertThrowsConfigurationException("Unknown compression options unknownOption",
                                            "CREATE TABLE %s (a text, b int, c int, primary key (a, b))"
                                             + " WITH compression = { 'class' : 'SnappyCompressor', 'unknownOption' : 32 };");
+    }
+
+    @Test
+    public void testCreateTableWithInvalidUnifiedCompactionOptions() throws Throwable
+    {
+        assertThrowsConfigurationException("max_sstables_per_shard_factor 0.9 must be 0 to disable or a number greater than or equal to 1",
+                                           "CREATE TABLE %s (a text, b int, c int, primary key (a, b))"
+                                           + " WITH compaction = { 'class' : 'UnifiedCompactionStrategy', 'max_sstables_per_shard_factor' : 0.9 };");
+
+        assertThrowsConfigurationException("abc is not a parsable number for max_sstables_per_shard_factor",
+                                           "CREATE TABLE %s (a text, b int, c int, primary key (a, b))"
+                                           + " WITH compaction = { 'class' : 'UnifiedCompactionStrategy', 'max_sstables_per_shard_factor' : 'abc' };");
     }
 
     private void assertThrowsConfigurationException(String errorMsg, String createStmt)

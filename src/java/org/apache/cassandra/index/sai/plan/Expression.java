@@ -39,6 +39,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.CompositeType;
@@ -58,6 +59,10 @@ import org.apache.lucene.util.automaton.CompiledAutomaton;
 public class Expression
 {
     private static final Logger logger = LoggerFactory.getLogger(Expression.class);
+
+    private static final int IPV4_ADDRESS_SIZE = 4;
+    private static final byte[] IPV4_MIN = new byte[]{ 0, 0, 0, 0 };
+    private static final byte[] IPV4_MAX = new byte[]{ -1, -1, -1, -1 };
 
     public enum Op
     {
@@ -155,6 +160,9 @@ public class Expression
     public final IndexContext context;
     public final AbstractType<?> validator;
 
+    // whether the bounds are swapped: a DESC clustering column indexed reversed (see TypeUtil#isIndexedUnreversed)
+    private final boolean reversed;
+
     @VisibleForTesting
     protected Op operation;
 
@@ -193,11 +201,48 @@ public class Expression
 
     final List<ByteBuffer> exclusions = new ArrayList<>();
 
+    // The terms of an analyzed CONTAINS, CONTAINS KEY, NOT CONTAINS or NOT CONTAINS KEY value of several terms, of
+    // which the lower bound is one: an element or key holds the value if it holds all of them (see #addAllTerms)
+    private List<ByteBuffer> allTerms;
+
+    // The row filter expression this expression filters with, without bounds, when no index scan serves it: a map
+    // entry comparison, whose key or value can be too large for a CompositeType component, or an analyzed != (see
+    // Operation#analyzeGroup)
+    RowFilter.Expression unindexed;
+
+    // Whether the query analyzer makes no terms of the value of this expression (see #withoutTerms)
+    private boolean withoutTerms;
+
     public Expression(IndexContext indexContext)
     {
         this.context = indexContext;
         this.analyzerFactory = indexContext.getAnalyzerFactory();
         this.validator = indexContext.getValidator();
+        this.reversed = indexContext.getDefinition() != null
+                        && indexContext.getDefinition().isReversedType()
+                        && !TypeUtil.isIndexedUnreversed(validator);
+    }
+
+    /**
+     * @return an expression that filters the rows with the given row filter expression, which no index scan serves
+     */
+    static Expression unindexed(IndexContext indexContext, RowFilter.Expression unindexed)
+    {
+        Expression expression = new Expression(indexContext);
+        expression.operation = Op.valueOf(unindexed.operator());
+        expression.unindexed = unindexed;
+        return expression;
+    }
+
+    /**
+     * @return an expression of the given operator on a value that the query analyzer makes no terms of: like
+     * {@code Operator.ANALYZER_MATCHES#isSatisfiedByAnalyzed}, it matches no value, and its negation matches every value
+     */
+    static Expression withoutTerms(IndexContext indexContext, Operator operator)
+    {
+        Expression expression = new Expression(indexContext).add(operator, ByteBuffer.allocate(0));
+        expression.withoutTerms = true;
+        return expression;
     }
 
     public boolean isLiteral()
@@ -261,7 +306,7 @@ public class Expression
                 break;
 
             case LTE:
-                if (context.getDefinition().isReversedType())
+                if (reversed)
                 {
                     this.lowerInclusive = true;
                     lowerInclusive = true;
@@ -273,14 +318,14 @@ public class Expression
                 }
             case LT:
                 operation = Op.RANGE;
-                if (context.getDefinition().isReversedType())
+                if (reversed)
                     lower = new Bound(value, validator, lowerInclusive);
                 else
                     upper = new Bound(value, validator, upperInclusive);
                 break;
 
             case GTE:
-                if (context.getDefinition().isReversedType())
+                if (reversed)
                 {
                     this.upperInclusive = true;
                     upperInclusive = true;
@@ -292,7 +337,7 @@ public class Expression
                 }
             case GT:
                 operation = Op.RANGE;
-                if (context.getDefinition().isReversedType())
+                if (reversed)
                     upper = new Bound(value, validator,  upperInclusive);
                 else
                     lower = new Bound(value, validator, lowerInclusive);
@@ -328,6 +373,9 @@ public class Expression
         if (columnValue == null)
             return false;
 
+        if (withoutTerms)
+            return operation.isNonEquality();
+
         // ORDER_BY is not indepently verifiable, so we always return true
         if (operation == Op.ORDER_BY)
             return true;
@@ -338,7 +386,12 @@ public class Expression
             return false;
         }
 
-        Value value = new Value(columnValue, validator);
+        // The encoded form of a value isn't used to check it (validateStringValue and comparePostFilter compare values
+        // as they are), and can be costly to compute (the canonical form of a frozen value, decimals, varints and inet
+        // addresses). Vectors need their decomposed vector.
+        Value value = validator.isVector()
+                      ? new Value(columnValue, validator)
+                      : new Value(columnValue, columnValue, null);
 
         if (operation == Op.BOUNDED_ANN)
         {
@@ -392,12 +445,21 @@ public class Expression
         // this covers EQ/RANGE with exclusions.
         for (ByteBuffer term : exclusions)
         {
-            if (TypeUtil.isLiteral(validator) && validateStringValue(value.raw, term) ||
-                TypeUtil.comparePostFilter(new Value(term, validator), value, validator) == 0)
+            if (TypeUtil.isLiteral(validator) ? holdsTerm(value.raw, term)
+                                              : TypeUtil.comparePostFilter(new Value(term, term, null), value, validator) == 0)
                 return false;
         }
 
         return true;
+    }
+
+    /**
+     * @return whether the bounds are reversed: for a DESC clustering column indexed reversed (see
+     * {@link TypeUtil#isIndexedUnreversed(AbstractType)}), the lower bound holds the greatest value of the range
+     */
+    public boolean hasReversedBounds()
+    {
+        return reversed;
     }
 
     /**
@@ -561,8 +623,33 @@ public class Expression
         return success;
     }
 
+    /**
+     * Whether one of the terms of the given literal value is the given term, whatever the operation of this expression.
+     */
+    private boolean holdsTerm(ByteBuffer columnValue, ByteBuffer term)
+    {
+        AbstractAnalyzer analyzer = analyzerFactory.create();
+        analyzer.reset(columnValue);
+        try
+        {
+            while (analyzer.hasNext())
+            {
+                if (validator.compare(analyzer.next(), term) == 0)
+                    return true;
+            }
+            return false;
+        }
+        finally
+        {
+            analyzer.end();
+        }
+    }
+
     private boolean validateStringValue(ByteBuffer columnValue, ByteBuffer requestedValue)
     {
+        if (allTerms != null)
+            return holdsAllTerms(columnValue) != operation.isNonEquality();
+
         AbstractAnalyzer analyzer = analyzerFactory.create();
         analyzer.reset(columnValue);
         try
@@ -585,7 +672,11 @@ public class Expression
                     case NOT_EQ:
                     case NOT_CONTAINS_KEY:
                     case NOT_CONTAINS_VALUE:
-                        isMatch = validator.compare(term, requestedValue) != 0;
+                        // A value satisfies a negated operation if none of its terms is the requested value: a term
+                        // that differs from it doesn't make up for another that matches it (an analyzed value has
+                        // several terms)
+                        if (validator.compare(term, requestedValue) == 0)
+                            return false;
                         break;
                     case RANGE:
                         isMatch = isLowerSatisfiedBy(term) && isUpperSatisfiedBy(term);
@@ -596,21 +687,75 @@ public class Expression
                         break;
 
                     case AUTOMATON:
-                        // pattern matching over the (possibly normalized) term, with the exact same automaton
-                        // used by the index searchers
-                        isMatch = LikePatterns.accepts(getAutomaton(), term);
+                        // pattern matching over the (possibly normalized) term: a suffix or contains literal by its
+                        // bytes, as its automaton may not compile (see StorageAttachedIndexQueryPlan#validatePatterns),
+                        // any other pattern with the automaton of the index searchers
+                        isMatch = patternOperator == Operator.LIKE_MATCHES
+                                  ? LikePatterns.accepts(getAutomaton(), term)
+                                  : patternOperator.isSatisfiedBy(validator, term, requestedValue);
                         break;
                 }
 
                 if (isMatch)
                     return true;
             }
-            return false;
+            // No term matched: this satisfies a negated operation, and no other
+            return operation.isNonEquality();
         }
         finally
         {
             analyzer.end();
         }
+    }
+
+    /**
+     * Makes this expression of an analyzed value of several terms (CONTAINS, CONTAINS KEY, NOT CONTAINS or
+     * NOT CONTAINS KEY) about all the given terms together: an element or key holds the value if it holds all of
+     * them, as the coordinator's recheck decides (see {@code RowFilter.SimpleExpression#contains}). CONTAINS keeps one
+     * such expression per term, NOT CONTAINS a single one (see Operation).
+     */
+    public Expression addAllTerms(List<ByteBuffer> terms)
+    {
+        assert operation == Op.NOT_CONTAINS_VALUE || operation == Op.NOT_CONTAINS_KEY
+               || operation == Op.CONTAINS_VALUE || operation == Op.CONTAINS_KEY : operation;
+        assert terms.contains(lower.value.raw);
+        allTerms = terms;
+        return this;
+    }
+
+    /**
+     * @return whether the terms of the given value include all of {@link #allTerms}
+     */
+    private boolean holdsAllTerms(ByteBuffer columnValue)
+    {
+        List<ByteBuffer> terms = new ArrayList<>();
+        AbstractAnalyzer analyzer = analyzerFactory.create();
+        analyzer.reset(columnValue);
+        try
+        {
+            while (analyzer.hasNext())
+                terms.add(analyzer.next());
+        }
+        finally
+        {
+            analyzer.end();
+        }
+
+        for (ByteBuffer required : allTerms)
+        {
+            boolean found = false;
+            for (ByteBuffer term : terms)
+            {
+                if (validator.compare(term, required) == 0)
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+                return false;
+        }
+        return true;
     }
 
     public Op getOp()
@@ -659,14 +804,15 @@ public class Expression
 
     public String toString(boolean redact)
     {
-        return String.format("Expression{name: %s, op: %s, lower: (%s, %s), upper: (%s, %s), exclusions: %s}",
+        return String.format("Expression{name: %s, op: %s, lower: (%s, %s), upper: (%s, %s), exclusions: %s%s}",
                              context.getColumnName(),
                              patternOperator == null ? operation : operation + " " + patternOperator,
                              lower == null ? "null" : validator.getString(lower.value.raw, redact ? Redaction.REDACT : Redaction.NONE),
                              lower != null && lower.inclusive,
                              upper == null ? "null" : validator.getString(upper.value.raw, redact ? Redaction.REDACT : Redaction.NONE),
                              upper != null && upper.inclusive,
-                             Iterators.toString(Iterators.transform(exclusions.iterator(), x -> validator.getString(x, redact ? Redaction.REDACT : Redaction.NONE))));
+                             Iterators.toString(Iterators.transform(exclusions.iterator(), x -> validator.getString(x, redact ? Redaction.REDACT : Redaction.NONE))),
+                             allTerms == null ? "" : ", all terms: " + Iterators.toString(Iterators.transform(allTerms.iterator(), x -> validator.getString(x, redact ? Redaction.REDACT : Redaction.NONE))));
     }
 
     public String getIndexName()
@@ -681,7 +827,10 @@ public class Expression
                                     .append(patternOperator)
                                     .append(validator)
                                     .append(lower).append(upper)
-                                    .append(exclusions).build();
+                                    .append(exclusions)
+                                    .append(allTerms)
+                                    .append(unindexed)
+                                    .append(withoutTerms).build();
     }
 
     public boolean equals(Object other)
@@ -700,7 +849,214 @@ public class Expression
                 && patternOperator == o.patternOperator
                 && Objects.equals(lower, o.lower)
                 && Objects.equals(upper, o.upper)
-                && exclusions.equals(o.exclusions);
+                && exclusions.equals(o.exclusions)
+                && Objects.equals(allTerms, o.allTerms)
+                && Objects.equals(unindexed, o.unindexed)
+                && withoutTerms == o.withoutTerms;
+    }
+
+    /**
+     * Whether a bound of this expression is an empty value that the index doesn't store. Indexes on non-literal types
+     * don't index empty values (see {@link TypeUtil#skipsEmptyValue}, CASSANDRA-20313), and their index structures
+     * can't encode an empty term, so such an expression must not be searched as it is. Nor must the empty value of an
+     * expression without terms (see {@link #withoutTerms}), which matches no indexed value, not even the empty term.
+     * See {@link #withoutUnindexedEmptyBounds()}.
+     */
+    public boolean hasUnindexedEmptyValue()
+    {
+        return isUnindexedEmpty(lower) || isUnindexedEmpty(upper);
+    }
+
+    private boolean isUnindexedEmpty(Bound bound)
+    {
+        return bound != null && !bound.value.raw.hasRemaining() && (withoutTerms || TypeUtil.skipsEmptyValue(validator));
+    }
+
+    /**
+     * Returns the expression to search the index with for an equality or a range with an empty value the index
+     * doesn't store (see {@link #hasUnindexedEmptyValue()}). An empty value sorts first, so an equality on it matches
+     * nothing, an empty lower bound is dropped and an empty upper bound matches nothing. Rows whose value is empty
+     * aren't found.
+     *
+     * @return {@code null} if nothing can match, the expression without its empty lower bound, or this expression
+     */
+    public Expression withoutUnindexedEmptyBounds()
+    {
+        if (!hasUnindexedEmptyValue())
+            return this;
+
+        switch (operation)
+        {
+            case EQ:
+            case MATCH:
+            case CONTAINS_KEY:
+            case CONTAINS_VALUE:
+                return null;
+            case RANGE:
+                // The bounds are in the order of the index, which is the reverse of the order of the column's values
+                // for a descending clustering column whose type isn't indexed unreversed (see #reversed and #add).
+                if (isUnindexedEmpty(reversed ? lower : upper))
+                    return null;
+
+                Expression result = new Expression(context);
+                result.operation = operation;
+                result.lower = reversed ? lower : null;
+                result.upper = reversed ? null : upper;
+                result.lowerInclusive = lowerInclusive;
+                result.upperInclusive = upperInclusive;
+                result.exclusions.addAll(exclusions);
+                return result;
+            default:
+                return this;
+        }
+    }
+
+    /**
+     * For an expression on map entries, a frozen type or a varint (see {@link TypeUtil#hasCanonicalIndexTerms}), the
+     * same expression with its bounds as written (see {@link TypeUtil#asIndexBytesAsWritten}), to also find the
+     * values an index holds as written. Returns {@code null} if the bounds are already in that form, if they are in
+     * the wrong order in that form, or for a non-equality expression.
+     */
+    public Expression withUncanonicalizedBounds()
+    {
+        if (!TypeUtil.hasCanonicalIndexTerms(validator) || operation == null || operation.isNonEquality())
+            return null;
+
+        Bound uncanonicalizedLower = lower == null ? null : lower.uncanonicalized(validator);
+        Bound uncanonicalizedUpper = upper == null ? null
+                                                   : upper == lower ? uncanonicalizedLower
+                                                                    : upper.uncanonicalized(validator);
+        if (uncanonicalizedLower == lower && uncanonicalizedUpper == upper)
+            return null;
+
+        // A range whose bounds as written are in the wrong order (vi > 0x000001 AND vi <= 255: as written, the lower
+        // bound has 3 bytes and sorts after the upper one) matches nothing in an index holding the values as written,
+        // and the memtable index rejects such a range.
+        if (uncanonicalizedLower != null && uncanonicalizedUpper != null && uncanonicalizedLower != uncanonicalizedUpper
+            && !TypeUtil.isComposite(validator)
+            && TypeUtil.compare(uncanonicalizedLower.value.encoded, uncanonicalizedUpper.value.encoded,
+                                validator, context.version()) > 0)
+            return null;
+
+        Expression result = new Expression(context);
+        result.operation = operation;
+        result.lower = uncanonicalizedLower;
+        result.upper = uncanonicalizedUpper;
+        result.lowerInclusive = lowerInclusive;
+        result.upperInclusive = upperInclusive;
+        result.exclusions.addAll(exclusions);
+        return result;
+    }
+
+    /**
+     * Returns the expressions to search the index with for this expression: this expression, except for a range on an
+     * inet column. The index orders the addresses in their 16-byte form, in which an IPv4 address is its IPv4-mapped
+     * IPv6 address, while the column type orders the 4-byte and the 16-byte values by their bytes. The 4-byte values
+     * and the 16-byte values of a range are each a range of index terms, which hold the values of the other form with
+     * the same term too, for post-filtering to reject.
+     *
+     * @return the ranges of index terms that hold the values this expression matches, none if it matches nothing
+     */
+    public List<Expression> searchedRanges()
+    {
+        if (operation != Op.RANGE || !TypeUtil.isInetAddress(validator))
+            return Collections.singletonList(this);
+
+        assert !reversed : "inet is indexed unreversed";
+        Expression ipv4 = inetRange(IPV4_ADDRESS_SIZE);
+        Expression ipv6 = inetRange(TypeUtil.INET_ADDRESS_SIZE);
+        if (ipv4 == null)
+            return ipv6 == null ? Collections.emptyList() : Collections.singletonList(ipv6);
+        if (ipv6 == null)
+            return Collections.singletonList(ipv4);
+
+        // the terms of the IPv4 addresses are contiguous, and often in the range of the 16-byte values
+        if (isBelow(ipv6.upper, ipv4.lower) || isBelow(ipv4.upper, ipv6.lower))
+            return List.of(ipv4, ipv6);
+        return Collections.singletonList(inetRange(lowest(ipv4.lower, ipv6.lower), highest(ipv4.upper, ipv6.upper)));
+    }
+
+    /**
+     * Returns the range of this inet range's values of the given size, or {@code null} if it has none.
+     */
+    private Expression inetRange(int size)
+    {
+        Bound lowerBound = inetBound(lower, size, true);
+        Bound upperBound = inetBound(upper, size, false);
+        if (lowerBound != null && upperBound != null)
+        {
+            int cmp = ByteBufferUtil.compareUnsigned(lowerBound.value.raw, upperBound.value.raw);
+            if (cmp > 0 || (cmp == 0 && !(lowerBound.inclusive && upperBound.inclusive)))
+                return null;
+        }
+
+        return inetRange(lowerBound, upperBound);
+    }
+
+    private Expression inetRange(Bound lowerBound, Bound upperBound)
+    {
+        Expression result = new Expression(context);
+        result.operation = Op.RANGE;
+        result.lower = lowerBound;
+        result.upper = upperBound;
+        result.lowerInclusive = lowerBound != null && lowerBound.inclusive;
+        result.upperInclusive = upperBound != null && upperBound.inclusive;
+        result.exclusions.addAll(exclusions);
+        return result;
+    }
+
+    /**
+     * Returns the bound of the values of the given size that is equivalent to the given bound in the column type's
+     * order, which sorts a value before the longer values that start with it.
+     */
+    private Bound inetBound(Bound bound, int size, boolean isLower)
+    {
+        // the 4-byte values are bounded by the smallest and greatest IPv4 addresses, so that their range of terms
+        // holds no other term
+        if (bound == null)
+            return size == IPV4_ADDRESS_SIZE ? new Bound(ByteBuffer.wrap(isLower ? IPV4_MIN : IPV4_MAX), validator, true) : null;
+
+        ByteBuffer value = bound.value.raw;
+        if (value.remaining() == size)
+            return bound;
+
+        ByteBuffer converted = ByteBuffer.allocate(size);
+        ByteBufferUtil.copyBytes(value, value.position(), converted, 0, IPV4_ADDRESS_SIZE);
+        // A 16-byte value sorts after the 4-byte values up to its first 4 bytes and before the greater ones, and a
+        // 4-byte value sorts before the 16-byte values that start with it and after the smaller ones.
+        return new Bound(converted, validator, size == IPV4_ADDRESS_SIZE ? !isLower : isLower);
+    }
+
+    /**
+     * Whether the terms up to the upper bound all sort before the terms from the lower bound.
+     */
+    private boolean isBelow(Bound upperBound, Bound lowerBound)
+    {
+        if (upperBound == null || lowerBound == null)
+            return false;
+        int cmp = compareTerms(upperBound, lowerBound);
+        return cmp < 0 || (cmp == 0 && !(upperBound.inclusive && lowerBound.inclusive));
+    }
+
+    private Bound lowest(Bound a, Bound b)
+    {
+        if (a == null || b == null)
+            return null;
+        int cmp = compareTerms(a, b);
+        return cmp < 0 || (cmp == 0 && a.inclusive) ? a : b;
+    }
+
+    private Bound highest(Bound a, Bound b)
+    {
+        if (a == null || b == null)
+            return null;
+        int cmp = compareTerms(a, b);
+        return cmp > 0 || (cmp == 0 && a.inclusive) ? a : b;
+    }
+
+    private int compareTerms(Bound a, Bound b)
+    {
+        return TypeUtil.compare(a.value.encoded, b.value.encoded, validator, context.version());
     }
 
     /**
@@ -708,6 +1064,9 @@ public class Expression
      */
     public Expression negated()
     {
+        // The negation of an expression of several terms isn't an index search: the rows the index matches for one
+        // term are a superset of those with an element holding all the terms, so subtracting them would lose rows
+        assert allTerms == null : "Can't negate an expression of several terms: " + this;
         Expression result = new Expression(context);
         result.lower = lower;
         result.upper = upper;
@@ -750,6 +1109,13 @@ public class Expression
             this.vector = type.isVector() ? TypeUtil.decomposeVector(type, raw) : null;
         }
 
+        private Value(ByteBuffer raw, ByteBuffer encoded, float[] vector)
+        {
+            this.raw = raw;
+            this.encoded = encoded;
+            this.vector = vector;
+        }
+
         @Override
         public boolean equals(Object other)
         {
@@ -779,6 +1145,25 @@ public class Expression
         {
             this.value = new Value(value, type);
             this.inclusive = inclusive;
+        }
+
+        private Bound(Value value, boolean inclusive)
+        {
+            this.value = value;
+            this.inclusive = inclusive;
+        }
+
+        /**
+         * This bound with its value as written (see {@link TypeUtil#asIndexBytesAsWritten}), or this bound if equal.
+         */
+        private Bound uncanonicalized(AbstractType<?> type)
+        {
+            if (value.raw == null)
+                return this;
+            ByteBuffer asWritten = TypeUtil.asIndexBytesAsWritten(value.raw, type);
+            if (asWritten.equals(value.encoded))
+                return this;
+            return new Bound(new Value(value.raw, asWritten, value.vector), inclusive);
         }
 
         @Override

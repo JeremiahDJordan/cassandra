@@ -28,6 +28,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
@@ -40,6 +41,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.ParamType;
+import org.apache.cassandra.net.ReadRequestCallback;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
@@ -62,7 +64,7 @@ import static java.util.concurrent.atomic.AtomicIntegerFieldUpdater.newUpdater;
 import static org.apache.cassandra.tracing.Tracing.isTracing;
 import static org.apache.cassandra.utils.concurrent.Condition.newOneTimeCondition;
 
-public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<E, P>> implements RequestCallback<ReadResponse>
+public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<E, P>> implements ReadRequestCallback<ReadResponse>
 {
     protected static final Logger logger = LoggerFactory.getLogger(ReadCallback.class);
 
@@ -81,11 +83,21 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
     private volatile WarningContext warningContext;
     private static final AtomicReferenceFieldUpdater<ReadCallback, WarningContext> warningsUpdater
         = AtomicReferenceFieldUpdater.newUpdater(ReadCallback.class, WarningContext.class, "warningContext");
-    private final boolean couldSpeculate;
+    private volatile boolean couldSpeculate;
+    private final int initialContacts;
     private final RequestSensors requestSensors;
     private final ExecutionTimeSensorAccumulator execTimeAccumulator;
 
     public ReadCallback(ResponseResolver<E, P> resolver, ReadCommand command, ReplicaPlan.Shared<E, P> replicaPlan, Dispatcher.RequestTime requestTime)
+    {
+        this(resolver, command, replicaPlan, requestTime, false);
+    }
+
+    /**
+     * @param couldSpeculate whether the caller may send one more request, to a read candidate it hasn't contacted, for
+     * a speculative retry (see {@link #onFailure})
+     */
+    public ReadCallback(ResponseResolver<E, P> resolver, ReadCommand command, ReplicaPlan.Shared<E, P> replicaPlan, Dispatcher.RequestTime requestTime, boolean couldSpeculate)
     {
         this.command = command;
         this.resolver = resolver;
@@ -95,12 +107,8 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         this.failureReasonByEndpoint = new ConcurrentHashMap<>();
         // we don't support read repair (or rapid read protection) for range scans yet (CASSANDRA-6897)
         assert !(command instanceof PartitionRangeReadCommand) || blockFor >= replicaPlan().contacts().size();
-        SpeculativeRetryPolicy retry = replicaPlan()
-                .keyspace()
-                .getColumnFamilyStore(command.metadata().id)
-                .metadata()
-                .params.speculativeRetry;
-        this.couldSpeculate = !NeverSpeculativeRetryPolicy.INSTANCE.equals(retry);
+        this.couldSpeculate = couldSpeculate;
+        this.initialContacts = replicaPlan().contacts().size();
 
         if (logger.isTraceEnabled())
             logger.trace("Blockfor is {}; setting up requests to {}", blockFor, this.replicaPlan);
@@ -119,6 +127,12 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
     }
 
     @Override
+    public Context sensorsContext()
+    {
+        return Context.from(command);
+    }
+
+    @Override
     public RequestSensors getRequestSensors()
     {
         return requestSensors;
@@ -128,6 +142,11 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
     public void accumulateExecutionTimeSensor(Context context, Type type, double value)
     {
         execTimeAccumulator.accumulate(context, type, value);
+    }
+
+    public ConsistencyLevel consistencyLevel()
+    {
+        return replicaPlan().consistencyLevel();
     }
 
     public boolean await(long commandTimeout, TimeUnit unit)
@@ -271,7 +290,6 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         if (!ReplicaResponseSizeMetrics.isMetricsEnabled())
             return;
 
-        // Only track remote responses (local responses have null from field)
         // check that we have a valid payload and serializer and the response type supports size tracking
         if (message != null && message.from() != null && message.payload != null
             && message.verb().serializer() != null && message.payload.supportsResponseSizeTracking())
@@ -302,12 +320,25 @@ public class ReadCallback<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
                 
         failureReasonByEndpoint.put(from, failureReason);
 
+        // counted before couldSpeculate is read, so that either this or onNoSpeculativeRetry sees both changes
+        int failed = failuresUpdater.incrementAndGet(this);
         int numContacts = replicaPlan().contacts().size();
         int numCandidates = replicaPlan().readCandidates().size();
-        // If potentially there is a replica which could be requested as part of the speculative read path
-        // then increase the number of nodes we wait for in case of failures.
-        int failFastPoint = (numContacts < numCandidates && couldSpeculate) ? numContacts + 1 : numContacts;
-        if (blockFor + failuresUpdater.incrementAndGet(this) > failFastPoint)
+        // If the caller may still request a replica as part of the speculative read path, then increase the number of
+        // nodes we wait for in case of failures. It requests at most one more than the replicas it contacted first.
+        int failFastPoint = (initialContacts < numCandidates && couldSpeculate) ? Math.max(numContacts, initialContacts + 1) : numContacts;
+        if (blockFor + failed > failFastPoint)
+            condition.signalAll();
+    }
+
+    /**
+     * Called by a caller that may speculate once it has decided not to send its speculative retry: from then on, the
+     * read fails as soon as the replicas it contacted can't give enough responses.
+     */
+    public void onNoSpeculativeRetry()
+    {
+        couldSpeculate = false;
+        if (blockFor + failures > replicaPlan().contacts().size())
             condition.signalAll();
     }
 

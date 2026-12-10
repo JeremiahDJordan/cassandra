@@ -23,6 +23,7 @@ import java.lang.reflect.Field;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.AsynchronousFileChannel;
 import java.nio.channels.FileChannel;
+import java.nio.file.NoSuchFileException;
 import java.util.concurrent.TimeUnit;
 
 import org.apache.cassandra.io.util.File;
@@ -209,6 +210,10 @@ public class NativeLibrary implements INativeLibrary
         {
             trySkipCache(getfd(fis.getChannel()), offset, len, f.path());
         }
+        catch (NoSuchFileException e)
+        {
+            // deleted or moved since the exists() check
+        }
         catch (IOException e)
         {
             logger.error("Could not open file to skip cache", e);
@@ -334,7 +339,7 @@ public class NativeLibrary implements INativeLibrary
         catch (NativeError e)
         {
             if (REQUIRE)
-                logger.error("open({}, O_RDONLY) failed, error {}", path, e.getMessage());
+                NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, 10, TimeUnit.MINUTES, "open(" + path + ", O_RDONLY) failed, error {}", e.getMessage());
         }
         return -1;
     }

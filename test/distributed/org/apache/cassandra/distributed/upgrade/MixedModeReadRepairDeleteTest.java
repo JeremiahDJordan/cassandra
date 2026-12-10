@@ -39,11 +39,22 @@ public class MixedModeReadRepairDeleteTest extends UpgradeTestBase
     @Test
     public void mixedModeReadRepairDeleteRow() throws Throwable
     {
+        mixedModeReadRepairDeleteRow(allUpgrades(2, 1));
+    }
+
+    @Test
+    public void mixedModeReadRepairDeleteRowFromDataStax40() throws Throwable
+    {
+        mixedModeReadRepairDeleteRow(allUpgradesFromDataStax40(2, 1));
+    }
+
+    private void mixedModeReadRepairDeleteRow(TestCase testCase) throws Throwable
+    {
         // rows for columns (k, c, v, s)
         Object[] row1 = row(0, 1, 10, 8);
         Object[] row2 = row(0, 2, 20, 8);
 
-        allUpgrades(2, 1)
+        testCase
         .setup(cluster -> {
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int, c int, v int, s int static, PRIMARY KEY (k, c))"));
         })
@@ -79,11 +90,22 @@ public class MixedModeReadRepairDeleteTest extends UpgradeTestBase
     @Test
     public void mixedModeReadRepairDeletePartition() throws Throwable
     {
+        mixedModeReadRepairDeletePartition(allUpgrades(2, 1));
+    }
+
+    @Test
+    public void mixedModeReadRepairDeletePartitionFromDataStax40() throws Throwable
+    {
+        mixedModeReadRepairDeletePartition(allUpgradesFromDataStax40(2, 1));
+    }
+
+    private void mixedModeReadRepairDeletePartition(TestCase testCase) throws Throwable
+    {
         // partitions for columns (k, c, v, s)
         Object[][] partition1 = new Object[][]{ row(1, 1, 11, 10), row(1, 2, 12, 10) };
         Object[][] partition2 = new Object[][]{ row(2, 1, 21, 20), row(2, 2, 22, 20) };
 
-        allUpgrades(2, 1)
+        testCase
         .setup(cluster -> {
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int, c int, v int, s int static, PRIMARY KEY (k, c))"));
         })

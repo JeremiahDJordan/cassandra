@@ -32,10 +32,20 @@ public class DropCompactStorageTest extends UpgradeTestBase
     @Test
     public void testDropCompactStorage() throws Throwable
     {
-        new TestCase()
+        testDropCompactStorage(new TestCase().upgradesToCurrentFrom(OLDEST));
+    }
+
+    @Test
+    public void testDropCompactStorageFromDataStax40() throws Throwable
+    {
+        testDropCompactStorage(new TestCase().upgradesToCurrentFromDataStax40());
+    }
+
+    private void testDropCompactStorage(TestCase testCase) throws Throwable
+    {
+        testCase
         .nodes(2)
         .nodesToUpgrade(1, 2)
-        .upgradesToCurrentFrom(OLDEST)
         .withConfig(config -> config.with(GOSSIP, NETWORK).set("enable_drop_compact_storage", true))
         .setup((cluster) -> {
             cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, ck int, PRIMARY KEY (pk, ck)) WITH COMPACT STORAGE");

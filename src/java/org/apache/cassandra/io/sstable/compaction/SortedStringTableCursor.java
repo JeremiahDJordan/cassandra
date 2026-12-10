@@ -41,8 +41,8 @@ import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.RandomAccessReader;
-import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
@@ -56,6 +56,7 @@ public class SortedStringTableCursor implements SSTableCursor
     private final SSTableReader sstable;
     private final DeserializationHelper helper;
     private final SerializationHeader header;
+    private final boolean skipStaticRows;
 
     private DecoratedKey partitionKey;
     private ClusteringPrefix<?> clusteringKey;
@@ -84,17 +85,17 @@ public class SortedStringTableCursor implements SSTableCursor
 
     public SortedStringTableCursor(SSTableReader sstable)
     {
-        this(sstable, sstable.openDataReader(ReadPattern.SEQUENTIAL), null);
+        this(sstable, sstable.openDataReaderForScan(), null);
     }
 
     public SortedStringTableCursor(SSTableReader sstable, Range<Token> range)
     {
-        this(sstable, sstable.openDataReader(ReadPattern.SEQUENTIAL), range);
+        this(sstable, sstable.openDataReaderForScan(), range);
     }
 
     public SortedStringTableCursor(SSTableReader sstable, Range<Token> tokenRange, RateLimiter limiter)
     {
-        this(sstable, sstable.openDataReader(limiter, ReadPattern.SEQUENTIAL), tokenRange);
+        this(sstable, sstable.openDataReaderForScan(limiter), tokenRange);
     }
 
     public SortedStringTableCursor(SSTableReader sstable, RandomAccessReader dataFile, Range<Token> tokenRange)
@@ -103,7 +104,13 @@ public class SortedStringTableCursor implements SSTableCursor
         {
             this.dataFile = dataFile;
             this.header = sstable.header;
-            this.helper = new DeserializationHelper(sstable.metadata(), sstable.descriptor.version.correspondingMessagingVersion(), DeserializationHelper.Flag.LOCAL);
+            TableMetadata metadata = sstable.metadata();
+            this.helper = new DeserializationHelper(metadata,
+                                                    sstable.descriptor.version.correspondingMessagingVersion(),
+                                                    DeserializationHelper.Flag.LOCAL);
+            // A table without static columns drops the static rows, even cells newer than the drop, as iterator
+            // compaction does (UnfilteredRowIterators.mergeStaticRows).
+            this.skipStaticRows = header.hasStatic() && header.isForSSTable() && metadata.staticColumns().isEmpty();
             this.sstable = sstable;
             this.activeRangeDeletion = DeletionTime.LIVE;
             this.regularColumns = toArray(header.columns(false));
@@ -119,8 +126,9 @@ public class SortedStringTableCursor implements SSTableCursor
             }
             else
             {
-                // The range is empty. Rather than fail, use 0/0 as bounds which will not return any data.
-                this.endPosition = this.startPosition = 0;
+                // The range is empty. Rather than fail, use bounds which will not return any data, at the start of
+                // the data (of a slice, see ZeroCopyMetadata, the data file can't seek before it).
+                this.endPosition = this.startPosition = sstable.getDataFileSliceDescriptor().dataStart;
             }
         }
         catch (Throwable t)
@@ -215,7 +223,7 @@ public class SortedStringTableCursor implements SSTableCursor
 
         if (bound.kind().isEnd())
         {
-            DeletionTime endDeletion = header.readDeletionTime(dataFile);
+            DeletionTime endDeletion = header.readDeletionTime(dataFile, helper.version);
             if (!endDeletion.equals(activeRangeDeletion))
                 throw new IOException(String.format("Invalid tombstone end boundary in partition %s, expected %s was %s",
                                                     partitionKey.toString(),
@@ -224,7 +232,7 @@ public class SortedStringTableCursor implements SSTableCursor
         }
 
         if (bound.kind().isStart())
-            rowLevelDeletion = header.readDeletionTime(dataFile);
+            rowLevelDeletion = header.readDeletionTime(dataFile, helper.version);
         else
             rowLevelDeletion = DeletionTime.LIVE;
 
@@ -249,6 +257,12 @@ public class SortedStringTableCursor implements SSTableCursor
                 throw new IOException(String.format("Static row encountered in partition %s on table without static columns",
                                                     partitionKey.toString()));
 
+            if (skipStaticRows)
+            {
+                UnfilteredSerializer.serializer.skipRowBody(dataFile);
+                return false;
+            }
+
             clusteringKey = Clustering.STATIC_CLUSTERING;
         }
         else
@@ -271,7 +285,7 @@ public class SortedStringTableCursor implements SSTableCursor
         {
             long timestamp = header.readTimestamp(dataFile);
             int ttl = hasTTL ? header.readTTL(dataFile) : LivenessInfo.NO_TTL;
-            long localDeletionTime = hasTTL ? header.readLocalDeletionTime(dataFile) : LivenessInfo.NO_EXPIRATION_TIME;
+            long localDeletionTime = hasTTL ? header.readLocalDeletionTime(dataFile, helper.version) : LivenessInfo.NO_EXPIRATION_TIME;
             localDeletionTime = Cell.decodeLocalDeletionTime(localDeletionTime, ttl, helper);
             rowLivenessInfo = LivenessInfo.withExpirationTime(timestamp, ttl, localDeletionTime);
             if (rowLivenessInfo.isExpiring() && (rowLivenessInfo.ttl() < 0 || rowLivenessInfo.localExpirationTime() < 0))
@@ -282,7 +296,7 @@ public class SortedStringTableCursor implements SSTableCursor
 
         if (hasDeletion)
         {
-            rowLevelDeletion = header.readDeletionTime(dataFile);
+            rowLevelDeletion = header.readDeletionTime(dataFile, helper.version);
             if (!rowLevelDeletion.validate())
                 UnfilteredValidation.handleInvalid(sstable.metadata(), partitionKey, sstable, "rowLevelDeletion="+rowLevelDeletion.toString());
         }
@@ -325,7 +339,7 @@ public class SortedStringTableCursor implements SSTableCursor
                     DeletionTime complexDeletion = DeletionTime.LIVE;
                     if ((rowFlags & UnfilteredSerializer.HAS_COMPLEX_DELETION) != 0)
                     {
-                        complexDeletion = header.readDeletionTime(dataFile);
+                        complexDeletion = header.readDeletionTime(dataFile, helper.version);
                         if (!complexDeletion.validate())
                             UnfilteredValidation.handleInvalid(sstable.metadata(), partitionKey, sstable,
                                                                "complexColumnDeletion="+complexDeletion.toString()+" column="+columnMetadata.name);
@@ -425,6 +439,14 @@ public class SortedStringTableCursor implements SSTableCursor
     public Type type()
     {
         return currentType;
+    }
+
+    /**
+     * Whether this cursor skips the static rows of the sstable, because the table has no static column any more.
+     */
+    public boolean skipsStaticRows()
+    {
+        return skipStaticRows;
     }
 
     public DecoratedKey partitionKey()

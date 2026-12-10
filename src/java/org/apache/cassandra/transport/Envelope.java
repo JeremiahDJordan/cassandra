@@ -45,6 +45,9 @@ public class Envelope
     public final Header header;
     public final ByteBuf body;
 
+    /** Whether {@link #body} has {@link Header#LENGTH} free bytes before its readable bytes, for a V3 or V4 header. */
+    private final boolean bodyHasHeaderRoom;
+
     /**
      * An on-wire message envelope consists of a header and a body.
      *
@@ -59,8 +62,14 @@ public class Envelope
      */
     public Envelope(Header header, ByteBuf body)
     {
+        this(header, body, false);
+    }
+
+    private Envelope(Header header, ByteBuf body, boolean bodyHasHeaderRoom)
+    {
         this.header = header;
         this.body = body;
+        this.bodyHasHeaderRoom = bodyHasHeaderRoom;
     }
 
     public void retain()
@@ -81,15 +90,44 @@ public class Envelope
 
     public static Envelope create(Message.Type type, int streamId, ProtocolVersion version, EnumSet<Header.Flag> flags, ByteBuf body)
     {
+        return create(type, streamId, version, flags, body, false);
+    }
+
+    /**
+     * @param bodyHasHeaderRoom whether {@code body} has {@link Header#LENGTH} free bytes before its readable bytes, for
+     *                          the header of a V3 or V4 envelope
+     */
+    static Envelope create(Message.Type type, int streamId, ProtocolVersion version, EnumSet<Header.Flag> flags, ByteBuf body, boolean bodyHasHeaderRoom)
+    {
         Header header = new Header(version, flags, streamId, type, body.readableBytes());
-        return new Envelope(header, body);
+        return new Envelope(header, body, bodyHasHeaderRoom);
     }
 
     // used by V4 and earlier in Encoder.encode
     public ByteBuf encodeHeader()
     {
         ByteBuf buf = CBUtil.allocator.buffer(Header.LENGTH);
+        writeHeader(buf, body.readableBytes());
+        return buf;
+    }
 
+    /**
+     * Moves the reader index of the body back over the header room and writes the header there, so the body holds the
+     * whole envelope.
+     */
+    private ByteBuf encodeIntoBody()
+    {
+        int bodyLength = body.readableBytes();
+        int start = body.readerIndex() - Header.LENGTH;
+        int end = body.writerIndex();
+        body.readerIndex(start).writerIndex(start);
+        writeHeader(body, bodyLength);
+        body.writerIndex(end);
+        return body;
+    }
+
+    private void writeHeader(ByteBuf buf, int bodyLength)
+    {
         Message.Type type = header.type;
         buf.writeByte(type.direction.addToVersion(header.version.asInt()));
         buf.writeByte(Header.Flag.serialize(header.flags));
@@ -102,8 +140,7 @@ public class Envelope
             buf.writeByte(header.streamId);
 
         buf.writeByte(type.opcode);
-        buf.writeInt(body.readableBytes());
-        return buf;
+        buf.writeInt(bodyLength);
     }
 
     // Used by V5 and later
@@ -140,6 +177,11 @@ public class Envelope
         public final int streamId;
         public final Message.Type type;
         public final long bodySizeInBytes;
+
+        public static Header dummy(int streamId, Message.Type type)
+        {
+            return new Header(ProtocolVersion.CURRENT, Flag.deserialize(0), streamId, type, 0);
+        }
 
         private Header(ProtocolVersion version, EnumSet<Flag> flags, int streamId, Message.Type type, long bodySizeInBytes)
         {
@@ -242,7 +284,7 @@ public class Envelope
                 // This throws a protocol exception if the version number is unsupported,
                 // the opcode is unknown or invalid flags are set for the version
                 version = ProtocolVersion.decode(versionNum, DatabaseDescriptor.getNativeTransportAllowOlderProtocols());
-                decodedFlags = decodeFlags(version, flags);
+                decodedFlags = decodeFlags(version, flags, streamId);
                 type = Message.Type.fromOpcode(opcode, direction);
                 return new HeaderExtractionResult.Success(new Header(version, decodedFlags, streamId, type, bodyLength));
             }
@@ -255,6 +297,10 @@ public class Envelope
                 // further errors and once it breaches its threshold for consecutive errors, it will
                 // cause the channel to be closed.
                 return new HeaderExtractionResult.Error(e, streamId, bodyLength);
+            }
+            catch (ErrorMessage.WrappedException e)
+            {
+                return new HeaderExtractionResult.Error((ProtocolException) e.getCause(), e.getStreamId(), bodyLength);
             }
         }
 
@@ -354,7 +400,8 @@ public class Envelope
             Message.Direction direction = Message.Direction.extractFromVersion(firstByte);
             int versionNum = firstByte & PROTOCOL_VERSION_MASK;
 
-            ProtocolVersion version;
+            ProtocolVersion version = null;
+            ProtocolException protocolException = null;
             
             try
             {
@@ -362,19 +409,43 @@ public class Envelope
             }
             catch (ProtocolException e)
             {
-                // Skip the remaining useless bytes. Otherwise the channel closing logic may try to decode again. 
-                buffer.skipBytes(readableBytes);
-                throw e;
+                // defer throw to attempt to extract the stream id
+                protocolException = e;
             }
 
             // Wait until we have the complete header
             if (readableBytes < Header.LENGTH)
+            {
+                if (protocolException != null)
+                {
+                    // Skip the remaining useless bytes. Otherwise the channel closing logic may try to decode again.
+                    buffer.skipBytes(readableBytes);
+                    // The header is incomplete, so there is no stream id to recover. Wrap with the unset
+                    // sentinel; the channel-level exception handler sees it has no routable stream id and
+                    // closes the connection rather than emit an unroutable error frame.
+                    throw protocolException;
+                }
                 return null;
+            }
 
             int flags = buffer.getByte(idx++);
-            EnumSet<Header.Flag> decodedFlags = decodeFlags(version, flags);
-
             int streamId = buffer.getShort(idx);
+
+            if (protocolException != null)
+            {
+                // Protocol versions 1 and 2 use a shorter header with a single-byte stream id. Reading a
+                // 16-bit stream id from such a header splices the stream id byte together with the opcode
+                // byte and recovers a bogus id, routing the error to a stream the client never used
+                // (CASSANDRA-21508). A v1/v2 client that downgrades would then never see the error and time
+                // out, so recover the stream id using the attempted version's header layout.
+                int recoveredStreamId = versionNum < ProtocolVersion.V3.asInt() ? buffer.getByte(idx) : streamId;
+                // Skip the remaining useless bytes. Otherwise the channel closing logic may try to decode again.
+                buffer.skipBytes(readableBytes);
+                throw ErrorMessage.wrap(protocolException, recoveredStreamId);
+            }
+
+            EnumSet<Header.Flag> decodedFlags = decodeFlags(version, flags, streamId);
+
             idx += 2;
 
             // This throws a protocol exceptions if the opcode is unknown
@@ -420,13 +491,14 @@ public class Envelope
             return new Envelope(new Header(version, decodedFlags, streamId, type, bodyLength), body);
         }
 
-        private EnumSet<Header.Flag> decodeFlags(ProtocolVersion version, int flags)
+        private EnumSet<Header.Flag> decodeFlags(ProtocolVersion version, int flags, int streamId)
         {
             EnumSet<Header.Flag> decodedFlags = Header.Flag.deserialize(flags);
 
             if (version.isBeta() && !decodedFlags.contains(Header.Flag.USE_BETA))
-                throw new ProtocolException(String.format("Beta version of the protocol used (%s), but USE_BETA flag is unset", version),
-                                            version);
+                throw ErrorMessage.wrap(new ProtocolException(String.format("Beta version of the protocol used (%s), but USE_BETA flag is unset", version),
+                                                              version),
+                                        streamId);
             return decodedFlags;
         }
 
@@ -467,6 +539,15 @@ public class Envelope
 
         public void encode(ChannelHandlerContext ctx, Envelope source, List<Object> results)
         {
+            if (source.bodyHasHeaderRoom)
+            {
+                ByteBuf envelope = source.encodeIntoBody();
+                ClientMessageSizeMetrics.bytesSent.inc(envelope.readableBytes());
+                ClientMessageSizeMetrics.bytesSentPerResponse.update(envelope.readableBytes());
+                results.add(envelope);
+                return;
+            }
+
             ByteBuf serializedHeader = source.encodeHeader();
             int messageSize = serializedHeader.readableBytes() + source.body.readableBytes();
             ClientMessageSizeMetrics.bytesSent.inc(messageSize);

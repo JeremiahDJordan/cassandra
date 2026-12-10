@@ -16,21 +16,21 @@
 package org.apache.cassandra.db.filter;
 
 import java.io.IOException;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.ClientState;
-import org.apache.cassandra.utils.FBUtilities;
 import org.apache.commons.lang3.StringUtils;
 
 /**
@@ -50,7 +50,7 @@ public class ANNOptions
         }
 
         @Override
-        public void validate(ClientState state, String keyspace, int limit)
+        public void validate(ClientState state, String keyspace, ConsistencyLevel consistency, int limit)
         {
             // no validation needed for NONE
         }
@@ -87,7 +87,7 @@ public class ANNOptions
     /**
      * Validates the ANN options by checking that they are within the guardrails and that peers support the options.
      */
-    public void validate(ClientState state, String keyspace, int limit)
+    public void validate(ClientState state, String keyspace, ConsistencyLevel consistency, int limit)
     {
         if (rerankK != null)
         {
@@ -97,13 +97,9 @@ public class ANNOptions
             Guardrails.annRerankKMaxValue.guard(rerankK, "ANN options", false, state);
         }
 
-        // Ensure that all nodes in the cluster are in a version that supports ANN options, including this one
+        // this node and the nodes the query can contact must support ANN options
         assert keyspace != null;
-        Set<InetAddressAndPort> badNodes = MessagingService.instance().endpointsWithConnectionsOnVersionBelow(keyspace, MessagingService.VERSION_DS_11);
-        if (MessagingService.current_version < MessagingService.VERSION_DS_11)
-            badNodes.add(FBUtilities.getBroadcastAddressAndPort());
-        if (!badNodes.isEmpty())
-            throw new InvalidRequestException("ANN options are not supported in clusters below DS 11.");
+        DataStaxFeatureSupport.checkConnectionsSupport(keyspace, consistency, MessagingService.VERSION_DS_11, "ANN options are not supported in clusters below DS 11.");
     }
 
     /**
@@ -158,7 +154,7 @@ public class ANNOptions
 
     private static boolean parseUsePruning(String value)
     {
-        value = value.toLowerCase();
+        value = value.toLowerCase(Locale.US);
         if (!value.equals("true") && !value.equals("false"))
             throw new InvalidRequestException(String.format("Invalid '%s' ANN option. Expected a boolean but found: %s",
                                                             USE_PRUNING_OPTION_NAME, value));

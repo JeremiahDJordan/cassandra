@@ -425,6 +425,8 @@ public class StatementRestrictions
             ClusteringColumnRestrictions.Builder clusteringColumnsRestrictionSet = ClusteringColumnRestrictions.builder(table, allowFiltering, indexRegistry, indexHints);
             RestrictionSet.Builder nonPrimaryKeyRestrictionSet = RestrictionSet.builder();
             ImmutableSet.Builder<ColumnMetadata> notNullColumnsBuilder = ImmutableSet.builder();
+            // a view's filter is evaluated without indexes, so = and IN on an analyzed column compare raw values
+            IndexRegistry restrictionIndexes = forView ? null : indexRegistry;
 
 
             // ORDER BY clause. We add it first because orderings are not really restrictions
@@ -456,13 +458,20 @@ public class StatementRestrictions
                     if (!forView)
                         throw invalidRequest("Unsupported restriction: %s", relation);
 
-                    notNullColumnsBuilder.addAll(relation.toRestriction(table, boundNames, indexHints).getColumnDefs());
+                    notNullColumnsBuilder.addAll(relation.toRestriction(table, boundNames, restrictionIndexes, indexHints).getColumnDefs());
                 }
                 else
                 {
-                    Restriction restriction = relation.toRestriction(table, boundNames, indexHints);
+                    Restriction restriction = relation.toRestriction(table, boundNames, restrictionIndexes, indexHints);
 
-                    if (relation.isLIKE() && (!type.allowUseOfSecondaryIndices() || !restriction.hasSupportingIndex(indexRegistry, indexHints)))
+                    // A LIKE restriction that no index supports is filtered on string columns of a SELECT, which
+                    // requires ALLOW FILTERING; LikeRestriction#addToRowFilter checks that the replicas support it.
+                    // Views have no index registry and never support LIKE.
+                    if (relation.isLIKE()
+                        && (!type.allowUseOfSecondaryIndices()
+                            || forView
+                            || (!restriction.hasSupportingIndex(indexRegistry, indexHints)
+                                && !SingleColumnRestriction.LikeRestriction.supportsFiltering(restriction.getFirstColumn()))))
                     {
                         if (getColumnsWithUnsupportedIndexRestrictions(table, indexHints, ImmutableList.of(restriction)).isEmpty())
                         {
@@ -479,7 +488,7 @@ public class StatementRestrictions
                         {
                             throw invalidRequest("Invalid query. %s does not support use of secondary indices, but %s restriction requires a secondary index.", type.name(), relation.toString());
                         }
-                        if (!restriction.hasSupportingIndex(indexRegistry, indexHints))
+                        if (indexRegistry == null || !restriction.hasSupportingIndex(indexRegistry, indexHints))
                         {
                             if (getColumnsWithUnsupportedIndexRestrictions(table, indexHints, ImmutableList.of(restriction)).isEmpty())
                             {
@@ -635,10 +644,19 @@ public class StatementRestrictions
             {
                 checkFalse(clusteringColumnsRestrictions.hasContains() && !hasQueryableIndex && !allowFiltering,
                            "Clustering columns can only be restricted with CONTAINS with a secondary index or filtering");
+
+                // A LIKE restriction on a clustering column that no index supports is filtered (CASSANDRA-17198), even
+                // in a single partition, so it needs ALLOW FILTERING.
+                if (!allowFiltering)
+                {
+                    List<Restriction> unsupportedLikes = likesWithoutSupportingIndex(clusteringColumnsRestrictions, indexRegistry);
+                    if (!unsupportedLikes.isEmpty())
+                        throwRequiresAllowFilteringError(table, indexHints, unsupportedLikes, state);
+                }
     
                 if (!clusteringColumnsRestrictions.isEmpty() && clusteringColumnsRestrictions.needFiltering())
                 {
-                    if (hasQueryableIndex || forView)
+                    if (hasQueryableIndex)
                     {
                         usesSecondaryIndexing = true;
                     }
@@ -668,11 +686,19 @@ public class StatementRestrictions
                 usesSecondaryIndexing = true;
 
             // Because an ANN queries limit the result set based within the SAI, clustering column restrictions
-            // must be added to the filter restrictions.
-            if (orderings.stream().anyMatch(o -> o.expression.hasNonClusteredOrdering()))
+            // must be added to the filter restrictions, unless the clustering index filter of the query applies them:
+            // see clusteringRestrictionsAppliedBySlices (CASSANDRA-19544).
+            boolean hasNonClusteredOrdering = orderings.stream().anyMatch(o -> o.expression.hasNonClusteredOrdering());
+            if (hasNonClusteredOrdering)
                 usesSecondaryIndexing = true;
 
-            if (usesSecondaryIndexing || clusteringColumnsRestrictions.needFiltering())
+            boolean clusteringRestrictionsAppliedBySlices = hasNonClusteredOrdering
+                                                            && clusteringRestrictionsAppliedBySlices(partitionKeyRestrictions,
+                                                                                                     clusteringColumnsRestrictions,
+                                                                                                     isKeyRange,
+                                                                                                     indexRegistry);
+
+            if ((usesSecondaryIndexing && !clusteringRestrictionsAppliedBySlices) || clusteringColumnsRestrictions.needFiltering())
                 filterRestrictionsBuilder.add(clusteringColumnsRestrictions);
 
             // Even if usesSecondaryIndexing is false at this point, we'll still have to use one if
@@ -697,7 +723,7 @@ public class StatementRestrictions
                     if (vectorColumn.isPresent())
                     {
                         var vc = vectorColumn.get();
-                        var hasIndex = indexRegistry.listNotExcludedIndexes(indexHints).stream().anyMatch(i -> i.dependsOn(vc));
+                        var hasIndex = indexRegistry != null && indexRegistry.listNotExcludedIndexes(indexHints).stream().anyMatch(i -> i.dependsOn(vc));
                         var isBoundedANN = nonPrimaryKeyRestrictions.restrictions().stream().anyMatch(SingleRestriction::isBoundedAnn);
                         var isIndexBasedOrdering = nonPrimaryKeyRestrictions.restrictions().stream().anyMatch(SingleRestriction::isIndexBasedOrdering);
                         if (hasIndex)
@@ -723,7 +749,10 @@ public class StatementRestrictions
                 filterRestrictionsBuilder.add(nonPrimaryKeyRestrictions);
             }
 
-            if (usesSecondaryIndexing)
+            // An index query can't read a set of partitions given by an IN on the partition key. That doesn't apply
+            // when the partition key restrictions are only part of the row filter of a key range query (a partially
+            // restricted partition key, or a disjunction), e.g. an SAI index serving "pk_component IN (...)".
+            if (usesSecondaryIndexing && !isKeyRange)
                 checkFalse(partitionKeyRestrictions.hasIN(), INDEX_WITH_IN_ON_PK_MESSAGE);
 
             ImmutableList.Builder<StatementRestrictions> children = ImmutableList.builder();
@@ -743,6 +772,47 @@ public class StatementRestrictions
                                              hasRegularColumnsRestrictions,
                                              filterRestrictionsBuilder.build(),
                                              children.build());
+        }
+
+        /**
+         * Whether the clustering column restrictions of a query ordered by an index (ANN, BM25 or generic ORDER BY) are
+         * left to the clustering index filter of the query rather than added to its row filter: in a single, fully
+         * specified partition, when they don't need filtering and some has no supporting index. The ordered index
+         * search skips the keys that the clustering index filter doesn't select before counting them (see
+         * {@code QueryController#selects}).
+         */
+        private boolean clusteringRestrictionsAppliedBySlices(PartitionKeyRestrictions partitionKeyRestrictions,
+                                                              ClusteringColumnRestrictions clusteringColumnsRestrictions,
+                                                              boolean isKeyRange,
+                                                              IndexRegistry indexRegistry)
+        {
+            if (isKeyRange
+                || clusteringColumnsRestrictions.isEmpty()
+                || clusteringColumnsRestrictions.needFiltering()
+                || partitionKeyRestrictions.hasUnrestrictedPartitionKeyComponents(table)
+                || partitionKeyRestrictions.needFiltering(table))
+                return false;
+
+            for (Restriction restriction : clusteringColumnsRestrictions.restrictions())
+                if (!restriction.hasSupportingIndex(indexRegistry, indexHints))
+                    return true;
+
+            return false;
+        }
+
+        /**
+         * Returns the given restrictions that are LIKE restrictions no index supports. Without an index registry
+         * (views), no index supports anything.
+         */
+        private List<Restriction> likesWithoutSupportingIndex(RestrictionSetWrapper restrictions, IndexRegistry indexRegistry)
+        {
+            List<Restriction> likes = new ArrayList<>();
+            for (SingleRestriction restriction : restrictions.restrictions())
+            {
+                if (restriction.isLIKE() && (indexRegistry == null || !restriction.hasSupportingIndex(indexRegistry, indexHints)))
+                    likes.add(restriction);
+            }
+            return likes;
         }
 
         /**
@@ -779,7 +849,7 @@ public class StatementRestrictions
                 {
                     var type = column.type.asCQL3Type().getType();
                     // This is a slight hack, but once we support a way to order these types, we can remove it.
-                    if (type instanceof IntegerType || type instanceof DecimalType)
+                    if (type instanceof IntegerType || type instanceof DecimalType || type.isTuple() || type.isUDT())
                         throw new InvalidRequestException(String.format("SAI based ordering on column %s of type %s is not supported",
                                                                         column,
                                                                         column.type.asCQL3Type()));
@@ -870,14 +940,24 @@ public class StatementRestrictions
         return !tableNullable.allowFilteringImplicitly();
     }
 
-    public boolean hasIndxBasedOrdering()
+    private boolean hasAnnOrdering()
     {
-        return nonPrimaryKeyRestrictions.restrictions().stream().anyMatch(SingleRestriction::isIndexBasedOrdering);
+        return nonPrimaryKeyRestrictions.restrictions().stream().anyMatch(r -> r instanceof SingleColumnRestriction.AnnRestriction);
+    }
+
+    public boolean hasIndexBasedOrdering()
+    {
+        for (SingleRestriction restriction : nonPrimaryKeyRestrictions.restrictions())
+        {
+            if (restriction.isIndexBasedOrdering())
+                return true;
+        }
+        return false;
     }
 
     public void throwRequiresAllowFilteringError(TableMetadata table, ClientState state)
     {
-        if (hasIndxBasedOrdering())
+        if (hasIndexBasedOrdering())
             throw invalidRequest(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE);
 
         throwRequiresAllowFilteringError(table, indexHints, allColumnRestrictions(clusteringColumnsRestrictions, nonPrimaryKeyRestrictions), state);
@@ -1095,6 +1175,20 @@ public class StatementRestrictions
         return false;
     }
 
+    /**
+     * Checks if the secondary index needs to be queried for the restrictions of this level, not counting the
+     * restrictions nested in it, unlike {@link #usesSecondaryIndexing()}. Whether an index serves the nested
+     * restrictions depends on the shape of the tree (an index can't serve a disjunction with a branch that it doesn't
+     * support, such as "x = 1 OR (a = 1 AND b = 2)" with x unindexed), which only the index query plan of the read
+     * says.
+     *
+     * @return {@code true} if the secondary index needs to be queried for these restrictions, {@code false} otherwise
+     */
+    public boolean usesSecondaryIndexingAtThisLevel()
+    {
+        return usesSecondaryIndexing;
+    }
+
     public boolean hasPartitionKeyRestrictions()
     {
         return !partitionKeyRestrictions.isEmpty();
@@ -1152,6 +1246,9 @@ public class StatementRestrictions
             return RowFilter.none();
         }
 
+        if (hasAnnOptions && !hasAnnOrdering())
+            throw new InvalidRequestException(ANN_OPTIONS_WITHOUT_ORDER_BY_ANN);
+
         // If there is only one replica, we don't need reconciliation at any consistency level.
         boolean needsReconciliation = !table.isVirtual()
                                       && options.getConsistency().needsReconciliation()
@@ -1161,12 +1258,8 @@ public class StatementRestrictions
         OptimizerOptions optimizerOptions = selectOptions.parseOptimizerOptions();
 
         RowFilter.Builder filterBuilder = new RowFilter.Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions);
-        RowFilter rowFilter = filterBuilder.buildFromRestrictions(this, table, options, clientState, annOptions);
-
-        if (hasAnnOptions && !rowFilter.hasANN())
-            throw new InvalidRequestException(ANN_OPTIONS_WITHOUT_ORDER_BY_ANN);
-
-        return rowFilter;
+        return filterBuilder.buildFromRestrictions(this, table, options, clientState, annOptions)
+                            .withReplicaFilteringStrictness(table.keyspace, options.getConsistency());
     }
 
     /**
@@ -1293,13 +1386,18 @@ public class StatementRestrictions
     }
 
     /**
-     * Checks if the query has any cluster column restrictions that do not also have a supporting index.
+     * Checks if the query has any cluster column restrictions in its row filter that do not also have a supporting index.
+     * Clustering column restrictions that are applied by the clustering index filter of the query rather than its row
+     * filter (see {@code Builder#clusteringRestrictionsAppliedBySlices}) don't need an index.
      * @param table the table metadata
      * @return <code>true</code> if the query has any cluster column restrictions that do not also have a supporting index,
      * <code>false</code> otherwise.
      */
     public boolean hasClusterColumnRestrictionWithoutSupportingIndex(TableMetadata table)
     {
+        if (filterRestrictions.getRestrictions().stream().noneMatch(r -> r == clusteringColumnsRestrictions))
+            return false;
+
         IndexRegistry registry = IndexRegistry.obtain(table);
         for (Restriction restriction : clusteringColumnsRestrictions.restrictions())
             if (!restriction.hasSupportingIndex(registry, indexHints))
@@ -1498,8 +1596,39 @@ public class StatementRestrictions
 
         // The general rationale is that if some rows are specifically selected by the query (have clustering or
         // regular columns restrictions), we ignore partitions that are empty outside of static content, but if it's
-        // a full partition query, then we include that content.
-        return queriesFullPartitions();
+        // a full partition query, then we include that content, if its static row alone can satisfy the restrictions
+        // nested in disjunctions, as the row filter and the limits see it
+        // (RowFilter#canKeepPartitionsWithOnlyStaticData).
+        return queriesFullPartitions() && isSatisfiableByStaticRow();
+    }
+
+    /**
+     * Whether the static row of a partition without rows can satisfy these restrictions on its own (see
+     * {@link org.apache.cassandra.db.filter.RowFilter.FilterElement#isSatisfiableByStaticRow()}).
+     */
+    private boolean isSatisfiableByStaticRow()
+    {
+        boolean hasRowLevelRestrictions = !clusteringColumnsRestrictions.isEmpty()
+                                          || nonPrimaryKeyRestrictions.hasRestrictionFor(ColumnMetadata.Kind.REGULAR)
+                                          || nonPrimaryKeyRestrictions.hasRestrictionFor(ColumnMetadata.Kind.CLUSTERING);
+        if (isDisjunction)
+        {
+            // a disjunction has no partition key restriction: those must be at the top level, which is a conjunction
+            if (nonPrimaryKeyRestrictions.hasRestrictionFor(ColumnMetadata.Kind.STATIC))
+                return true;
+            for (StatementRestrictions child : children)
+                if (child.isSatisfiableByStaticRow())
+                    return true;
+            // an empty disjunction is always satisfied
+            return !hasRowLevelRestrictions && children.isEmpty();
+        }
+
+        if (hasRowLevelRestrictions)
+            return false;
+        for (StatementRestrictions child : children)
+            if (!child.isSatisfiableByStaticRow())
+                return false;
+        return true;
     }
 
     @Override

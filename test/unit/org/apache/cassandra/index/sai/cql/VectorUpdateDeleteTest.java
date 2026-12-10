@@ -18,14 +18,21 @@
 
 package org.apache.cassandra.index.sai.cql;
 
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.marshal.VectorType;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
+import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 
 import static org.apache.cassandra.index.sai.cql.VectorTypeTest.assertContainsInt;
@@ -87,6 +94,44 @@ public class VectorUpdateDeleteTest extends VectorTester.VersionedWithChecksums
         result = execute("SELECT * FROM %s ORDER BY val ann of [2.5, 3.5, 4.5] LIMIT 1");
         assertThat(result).hasSize(1);
         assertContainsInt(result, "pk", 0);
+    }
+
+    // the row has no live data after the delete, and then gets a new vector
+    @Test
+    public void rowDeleteThenInsertVectorInMemoryAndFlushTest() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, val vector<float, 2>, PRIMARY KEY(pk, ck))");
+        createVectorIndex("%s", "val");
+
+        execute("INSERT INTO %s (pk, ck, val) VALUES (0, 0, [0.9, 0.1])");
+        execute("INSERT INTO %s (pk, ck, val) VALUES (1, 0, [0.1, 0.9])");
+        execute("INSERT INTO %s (pk, ck, val) VALUES (2, 0, [1.0, 0.0])");
+        execute("DELETE FROM %s WHERE pk = 2 AND ck = 0");
+        execute("INSERT INTO %s (pk, ck, val) VALUES (2, 0, [0.0, 1.0])");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk FROM %s ORDER BY val ANN OF [1.0, 0.0] LIMIT 1"), row(0));
+            assertRows(execute("SELECT pk FROM %s ORDER BY val ANN OF [1.0, 0.0] LIMIT 3"), row(0), row(1), row(2));
+        });
+    }
+
+    // a row written by UPDATE has no row marker, so it has no live data after its vector is deleted
+    @Test
+    public void deleteVectorOfRowWithoutRowMarkerThenUpdateInMemoryAndFlushTest() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, val vector<float, 2>, PRIMARY KEY(pk))");
+        createVectorIndex("%s", "val");
+
+        execute("INSERT INTO %s (pk, val) VALUES (0, [0.9, 0.1])");
+        execute("INSERT INTO %s (pk, val) VALUES (1, [0.1, 0.9])");
+        execute("UPDATE %s SET val = [1.0, 0.0] WHERE pk = 2");
+        execute("DELETE val FROM %s WHERE pk = 2");
+        execute("UPDATE %s SET val = [0.0, 1.0] WHERE pk = 2");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk FROM %s ORDER BY val ANN OF [1.0, 0.0] LIMIT 1"), row(0));
+            assertRows(execute("SELECT pk FROM %s ORDER BY val ANN OF [1.0, 0.0] LIMIT 3"), row(0), row(1), row(2));
+        });
     }
 
     @Test
@@ -219,6 +264,144 @@ public class VectorUpdateDeleteTest extends VectorTester.VersionedWithChecksums
         result = execute("SELECT * FROM %s WHERE str_val = 'A' ORDER BY val ann of [0.5, 1.5, 2.5] LIMIT 1");
         assertThat(result).hasSize(1);
         assertContainsInt(result, "pk", 2);
+    }
+
+    // Range and partition deletions don't update the memtable index, so the vector of a row they delete keeps the key
+    // of the row. A row written again in the same memtable has its key under its old and its new vector; the flush must
+    // accept it.
+    @Test
+    public void rowDeletedByRangeOrPartitionDeletionAndWrittenAgainTest() throws Throwable
+    {
+        for (String deletion : new String[]{ "DELETE FROM %s WHERE pk = 0 AND ck >= 0 AND ck < 2", "DELETE FROM %s WHERE pk = 0" })
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, val vector<float, 2>, PRIMARY KEY(pk, ck))");
+            createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'euclidean'}");
+            disableCompaction();
+
+            execute("INSERT INTO %s (pk, ck, val) VALUES (0, 0, [1.0, 1.0])");
+            execute("INSERT INTO %s (pk, ck, val) VALUES (0, 1, [1.5, 1.5])");
+            execute("INSERT INTO %s (pk, ck, val) VALUES (1, 0, [2.0, 2.0])");
+            execute(deletion);
+            // written again with another vector, and without a vector
+            execute("INSERT INTO %s (pk, ck, val) VALUES (0, 0, [9.0, 9.0])");
+            execute("INSERT INTO %s (pk, ck) VALUES (0, 1)");
+
+            beforeAndAfterFlush(() -> {
+                assertRows(execute("SELECT pk, ck FROM %s ORDER BY val ANN OF [1.0, 1.0] LIMIT 1"), row(1, 0));
+                assertRows(execute("SELECT pk, ck FROM %s ORDER BY val ANN OF [1.0, 1.0] LIMIT 3"), row(1, 0), row(0, 0));
+                assertRows(execute("SELECT pk, ck FROM %s ORDER BY val ANN OF [9.0, 9.0] LIMIT 1"), row(0, 0));
+            });
+
+            compact();
+            assertRows(execute("SELECT pk, ck FROM %s ORDER BY val ANN OF [1.0, 1.0] LIMIT 1"), row(1, 0));
+            assertRows(execute("SELECT pk, ck FROM %s ORDER BY val ANN OF [1.0, 1.0] LIMIT 3"), row(1, 0), row(0, 0));
+            assertRows(execute("SELECT pk, ck FROM %s ORDER BY val ANN OF [9.0, 9.0] LIMIT 1"), row(0, 0));
+        }
+    }
+
+    // A row deleted by a range or partition deletion and written again with the same vector is indexed under that
+    // vector again: the trie memtables report the rows such a deletion removes to the index.
+    @Test
+    public void rowDeletedByRangeOrPartitionDeletionAndWrittenAgainWithSameVectorTest() throws Throwable
+    {
+        for (String memtable : new String[]{ "trie", "trie_stage3" })
+        {
+            for (String deletion : new String[]{ "DELETE FROM %s WHERE pk = 0 AND ck >= 0 AND ck < 2", "DELETE FROM %s WHERE pk = 0" })
+            {
+                createTable("CREATE TABLE %s (pk int, ck int, val vector<float, 2>, PRIMARY KEY(pk, ck)) WITH memtable = '" + memtable + "'");
+                createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'euclidean'}");
+                disableCompaction();
+
+                execute("INSERT INTO %s (pk, ck, val) VALUES (0, 0, [1.0, 1.0])");
+                execute("INSERT INTO %s (pk, ck, val) VALUES (1, 0, [2.0, 2.0])");
+                execute(deletion);
+                execute("INSERT INTO %s (pk, ck, val) VALUES (0, 0, [1.0, 1.0])");
+
+                beforeAndAfterFlush(() -> {
+                    assertRows(execute("SELECT pk, ck FROM %s ORDER BY val ANN OF [1.0, 1.0] LIMIT 1"), row(0, 0));
+                    assertRows(execute("SELECT pk, ck FROM %s ORDER BY val ANN OF [1.0, 1.0] LIMIT 2"), row(0, 0), row(1, 0));
+                });
+            }
+        }
+    }
+
+    // A row that gets its vector by an update must be found by a key restricted search of the memtable index, which
+    // only considers the keys the memtable index knows to have a vector.
+    @Test
+    public void keyRestrictedSearchOfRowThatGetsItsVectorByUpdateTest() throws Throwable
+    {
+        String[][] histories = {
+        { "INSERT INTO %s (pk, ck) VALUES (0, 0)" },
+        { "INSERT INTO %s (pk, ck, val) VALUES (0, 0, [1.0, 1.0])", "UPDATE %s SET val = null WHERE pk = 0 AND ck = 0" },
+        { "INSERT INTO %s (pk, ck, val) VALUES (0, 0, [1.0, 1.0])", "DELETE FROM %s WHERE pk = 0 AND ck = 0", "INSERT INTO %s (pk, ck) VALUES (0, 0)" },
+        { "INSERT INTO %s (pk, ck, val) VALUES (0, 0, [1.0, 1.0])", "DELETE FROM %s WHERE pk = 0 AND ck >= 0 AND ck < 2", "INSERT INTO %s (pk, ck) VALUES (0, 0)" },
+        };
+        for (String memtable : new String[]{ "trie", "skiplist" })
+        {
+            for (String[] history : histories)
+            {
+                createTable("CREATE TABLE %s (pk int, ck int, val vector<float, 2>, PRIMARY KEY(pk, ck)) WITH memtable = '" + memtable + "'");
+                createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'euclidean'}");
+                for (String statement : history)
+                    execute(statement);
+                execute("UPDATE %s SET val = [2.0, 2.0] WHERE pk = 0 AND ck = 0");
+                execute("INSERT INTO %s (pk, ck, val) VALUES (1, 0, [3.0, 3.0])");
+
+                beforeAndAfterFlush(() -> {
+                    assertRows(execute("SELECT pk, ck FROM %s WHERE pk = 0 ORDER BY val ANN OF [2.0, 2.0] LIMIT 3"), row(0, 0));
+                    assertRows(execute("SELECT pk, ck FROM %s ORDER BY val ANN OF [2.0, 2.0] LIMIT 1"), row(0, 0));
+                });
+            }
+        }
+    }
+
+    // Rows and static rows with the same vector share its postings in the memtable index, each once, whatever the
+    // history of their writes.
+    @Test
+    public void rowsWithSameVectorInPostingsOnceTest() throws Throwable
+    {
+        for (String memtable : new String[]{ "skiplist", "trie" })
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, s vector<float, 2> static, val vector<float, 2>, PRIMARY KEY(pk, ck)) WITH memtable = '" + memtable + "'");
+            String index = createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'euclidean'}");
+            String staticIndex = createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'euclidean'}");
+            disableCompaction();
+
+            for (int pk = 0; pk < 3; pk++)
+            {
+                execute("INSERT INTO %s (pk, ck, s, val) VALUES (?, 0, [1.0, 1.0], [1.0, 1.0])", pk);
+                execute("INSERT INTO %s (pk, ck, val) VALUES (?, 1, [1.0, 1.0])", pk);
+            }
+            // the same vector again
+            execute("UPDATE %s SET s = [1.0, 1.0], val = [1.0, 1.0] WHERE pk = 0 AND ck = 0");
+            // another vector, then back
+            execute("UPDATE %s SET s = [2.0, 2.0], val = [2.0, 2.0] WHERE pk = 1 AND ck = 1");
+            execute("UPDATE %s SET s = [1.0, 1.0], val = [1.0, 1.0] WHERE pk = 1 AND ck = 1");
+            // deleted, then written again
+            execute("DELETE s FROM %s WHERE pk = 2");
+            execute("DELETE FROM %s WHERE pk = 2 AND ck = 0");
+            execute("UPDATE %s SET s = [1.0, 1.0], val = [1.0, 1.0] WHERE pk = 2 AND ck = 0");
+
+            assertPostingsSize(index, 6, 0);
+            assertPostingsSize(staticIndex, 3, 0);
+            beforeAndAfterFlush(() -> {
+                assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s ORDER BY val ANN OF [1.0, 1.0] LIMIT 10"),
+                                        row(0, 0), row(0, 1), row(1, 0), row(1, 1), row(2, 0), row(2, 1));
+                assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s ORDER BY s ANN OF [1.0, 1.0] LIMIT 10"),
+                                        row(0, 0), row(0, 1), row(1, 0), row(1, 1), row(2, 0), row(2, 1));
+            });
+        }
+    }
+
+    private void assertPostingsSize(String index, int withVector, int withOtherVector)
+    {
+        IndexContext context = getIndexContext(index);
+        VectorMemtableIndex memtableIndex = (VectorMemtableIndex) context.getLiveMemtables().get(getCurrentColumnFamilyStore().getCurrentMemtable());
+        VectorType<Float> type = VectorType.getInstance(FloatType.instance, 2);
+        Collection<PrimaryKey> keys = memtableIndex.getGraph().keysOf(type.decompose(List.of(1.0f, 1.0f)));
+        assertEquals(withVector, keys.size());
+        assertEquals(withVector, new HashSet<>(keys).size());
+        assertEquals(withOtherVector, memtableIndex.getGraph().keysOf(type.decompose(List.of(2.0f, 2.0f))).size());
     }
 
     @Test
@@ -919,6 +1102,29 @@ public class VectorUpdateDeleteTest extends VectorTester.VersionedWithChecksums
     }
 
     @Test
+    public void testVectorIndexWithAllOrdinalsDeletedAndSomeViaColumnDeletion()
+    {
+        CassandraRelevantProperties.SAI_QUERY_OPT_LEVEL.setInt(0);
+        setMaxBruteForceRows(0);
+        createTable(KEYSPACE, "CREATE TABLE %s (pk int, a int, str_val text, val vector<float, 3>, PRIMARY KEY(pk, a))");
+        createIndex("CREATE CUSTOM INDEX ON %s(str_val) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "val");
+        disableCompaction(KEYSPACE);
+
+        execute("INSERT INTO %s (pk, a, str_val, val) VALUES (1, 1, 'A', [1.0, 2.0, 3.0])");
+        execute("INSERT INTO %s (pk, a, str_val, val) VALUES (2, 1, 'A', [1.0, 2.0, 4.0])");
+        execute("INSERT INTO %s (pk, a, str_val, val) VALUES (3, 1, 'A', [1.0, 2.0, 5.0])");
+
+        execute("DELETE FROM %s WHERE pk = 1");
+        execute("DELETE val FROM %s WHERE pk = 2 AND a = 1");
+        execute("DELETE val FROM %s WHERE pk = 3 AND a = 1");
+        flush();
+
+        assertRows(execute("SELECT PK FROM %s WHERE str_val = 'A' ORDER BY val ann of [1.0, 2.0, 3.0] LIMIT 1"));
+        assertRows(execute("SELECT PK FROM %s WHERE pk = 2 ORDER BY val ann of [1.0, 2.0, 3.0] LIMIT 1"));
+    }
+
+    @Test
     public void ensureCompressedVectorsCanFlush()
     {
         createTable("CREATE TABLE %s (pk int, val vector<float, 4>, PRIMARY KEY(pk))");
@@ -1015,5 +1221,23 @@ public class VectorUpdateDeleteTest extends VectorTester.VersionedWithChecksums
             UntypedResultSet allData = execute("SELECT * FROM %s ORDER BY embedding ANN OF [0.8, 0.8, 0.8, 0.8, 0.8] LIMIT 1000");
             assertThat(allData).hasSize(2);
         }
+    }
+
+    /** Updating a static vector column through another row of its partition (CASSANDRA-20086). */
+    @Test
+    public void testUpdatedVectorStaticVectorColumnIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, val vector<float, 2> static, PRIMARY KEY(pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+
+        // This counts as an update because the indexed column is static and is therefore operated on at the partition
+        // level.
+        execute("INSERT INTO %s (pk, ck, val) VALUES (0, 1, [0,2])");
+        execute("INSERT INTO %s (pk, ck, val) VALUES (0, 2, [1,0])");
+        execute("INSERT INTO %s (pk, ck, val) VALUES (1, 3, [0,1])");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT ck FROM %s ORDER BY val ANN OF [1,0] LIMIT 2"), row(1), row(2));
+        });
     }
 }

@@ -24,6 +24,7 @@ import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -367,7 +368,8 @@ public class LocalSessions
         return releaseRepairData(cfs, sessionIds, force);
     }
 
-    private CleanupSummary releaseRepairData(ColumnFamilyStore cfs, Collection<TimeUUID> sessions, boolean force)
+    @VisibleForTesting
+    public CleanupSummary releaseRepairData(ColumnFamilyStore cfs, Collection<TimeUUID> sessions, boolean force)
     {
         if (force)
         {
@@ -375,8 +377,15 @@ public class LocalSessions
                 TimeUUID session = sst.getPendingRepair();
                 return session != null && sessions.contains(session);
             };
-            return cfs.runWithCompactionsDisabled(() -> doReleaseRepairData(cfs, sessions),
-                                                  predicate, OperationType.STREAM, false, true, true, TableOperation.StopTrigger.CLEANUP);
+            CleanupSummary summary = cfs.runWithCompactionsDisabled(() -> doReleaseRepairData(cfs, sessions),
+                                                                    predicate, OperationType.STREAM, false, false, true, TableOperation.StopTrigger.CLEANUP);
+            if (summary == null)
+            {
+                logger.warn("Unable to cancel in-progress compactions for {}.{}, could not force release repair data for sessions {}",
+                            cfs.getKeyspaceName(), cfs.name, sessions);
+                return new CleanupSummary(cfs, Collections.emptySet(), new HashSet<>(sessions));
+            }
+            return summary;
         }
         else
         {
@@ -430,7 +439,16 @@ public class LocalSessions
         long repairedAt = getFinalSessionRepairedAt(session);
         boolean isTransient = sstables.iterator().next().isTransient();
         LifecycleTransaction txn = realm.tryModify(sstables, OperationType.COMPACTION);
-        return txn == null ? null : new RepairFinalizationOperation(realm, txn, session, repairedAt, isTransient);
+        if (txn == null)
+            return null;
+
+        // the sstables can leave the session between the caller's selection and tryModify
+        if (!Iterables.all(txn.originals(), sstable -> session.equals(sstable.getPendingRepair())))
+        {
+            txn.abort();
+            return null;
+        }
+        return new RepairFinalizationOperation(realm, txn, session, repairedAt, isTransient);
     }
 
     /**
@@ -442,10 +460,11 @@ public class LocalSessions
         for (CompactionSSTable sstable : sstables)
         {
             TableMetadata tableMetadata = Schema.instance.getTableMetadata(sstable.getKeyspaceName(), sstable.getColumnFamilyName());
-            if (tableMetadata != null && sstable.isPendingRepair() && canCleanup(sstable.getPendingRepair()))
+            TimeUUID pendingRepair = sstable.getPendingRepair();
+            if (tableMetadata != null && pendingRepair != null && canCleanup(pendingRepair))
             {
-                logger.debug("Going to cleanup sstable {} for already finalized repair {}", sstable.getPendingRepair(), tableMetadata.toDebugString());
-                finalizations.computeIfAbsent(sstable.getPendingRepair(), pr -> new ArrayList<>()).add(sstable);
+                logger.debug("Going to cleanup sstable {} for already completed repair {}", sstable, pendingRepair);
+                finalizations.computeIfAbsent(pendingRepair, pr -> new ArrayList<>()).add(sstable);
             }
         }
 
@@ -913,7 +932,7 @@ public class LocalSessions
                 }
                 else if (session.getState() != FAILED)
                 {
-                    logger.info("Failing local repair session {} (coordinator={})", session.sessionID, session.coordinator);
+                    logger.info("Failing local repair session {} (coordinator={})", session.sessionID, session.coordinator, new RuntimeException());
                     setStateAndSave(session, FAILED);
                 }
             }
@@ -926,7 +945,7 @@ public class LocalSessions
 
     public synchronized void deleteSession(TimeUUID sessionID)
     {
-        logger.debug("Deleting local repair session {}", sessionID);
+        logger.debug("Deleting local repair session {}", sessionID, new RuntimeException());
         LocalSession session = getSession(sessionID);
         Preconditions.checkArgument(session.isCompleted(), "Cannot delete incomplete sessions");
 
@@ -1200,7 +1219,7 @@ public class LocalSessions
         else
         {
             sendMessage(from, Message.out(STATUS_RSP, new StatusResponse(sessionID, session.getState())));
-            logger.debug("Responding to status response message for incremental repair session {} with local state {}", sessionID, session.getState());
+            logger.debug("Responding to status response message for incremental repair session {} with local state {} to {}", sessionID, session.getState(), from);
        }
     }
 

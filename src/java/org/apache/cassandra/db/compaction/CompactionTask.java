@@ -20,7 +20,6 @@ package org.apache.cassandra.db.compaction;
 import java.io.Closeable;
 import java.io.IOException;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -47,22 +46,15 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Directories;
-import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
-import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.compaction.unified.UnifiedCompactionTask;
 import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
 import org.apache.cassandra.db.compaction.writers.DefaultCompactionWriter;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
-import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
-import org.apache.cassandra.index.Index;
-import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.FSWriteError;
-import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.ScannerList;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
@@ -96,6 +88,9 @@ public class CompactionTask extends AbstractCompactionTask
     @Nullable
     private final CompactionStrategy strategy;
     protected OperationTotals totals;
+    /** The tombstone option of a garbage collection, see {@link #setGarbageCollection}. */
+    @Nullable
+    private CompactionParams.TombstoneOption tombstoneOption;
 
     public CompactionTask(CompactionRealm realm,
                           ILifecycleTransaction txn,
@@ -140,20 +135,10 @@ public class CompactionTask extends AbstractCompactionTask
 
     public static class GarbageCollectionTask extends CompactionTask
     {
-        private final CompactionParams.TombstoneOption tombstoneOption;
-
         public GarbageCollectionTask(CompactionRealm realm, ILifecycleTransaction txn, long gcBefore, CompactionParams.TombstoneOption tombstoneOption)
         {
             super(realm, txn, gcBefore, false, null);
-            this.tombstoneOption = tombstoneOption;
-            setCompactionType(OperationType.GARBAGE_COLLECT);
-            setUserDefined(true);
-        }
-
-        @Override
-        protected CompactionController getCompactionController(Set<SSTableReader> toCompact)
-        {
-            return new CompactionController(realm, toCompact, gcBefore, null, tombstoneOption);
+            setGarbageCollection(tombstoneOption);
         }
 
         @Override
@@ -225,7 +210,8 @@ public class CompactionTask extends AbstractCompactionTask
         if (DatabaseDescriptor.isSnapshotBeforeCompaction())
         {
             Instant creationTime = now();
-            realm.snapshotWithoutMemtable(creationTime.toEpochMilli() + "-compact-" + realm.getTableName(), creationTime);
+            // the tasks of a parallel compaction can start in the same millisecond
+            realm.snapshotWithoutMemtable(creationTime.toEpochMilli() + "-compact-" + transaction.opId(), creationTime);
         }
 
         // The set of sstables given here may be later modified by buildCompactionCandidatesForAvailableDiskSpace() and
@@ -282,13 +268,6 @@ public class CompactionTask extends AbstractCompactionTask
     private CompactionOperation createCompactionOperation(CompactionController controller, CompactionStrategy strategy)
     {
         Set<CompactionSSTable> fullyExpiredSSTables = controller.getFullyExpiredSSTables();
-        maybeNotifyIndexersAboutRowsInFullyExpiredSSTables(fullyExpiredSSTables);
-
-        if (!fullyExpiredSSTables.isEmpty())
-        {
-            logger.debug("Compaction {} dropping expired sstables: {}", transaction.opId().toString(), fullyExpiredSSTables);
-            fullyExpiredSSTables.forEach(reader -> { if (reader instanceof SSTableReader) transaction.obsolete((SSTableReader)reader); });
-        }
         Set<SSTableReader> actuallyCompact = new HashSet<>(inputSSTables());
         actuallyCompact.removeAll(fullyExpiredSSTables);
         // select SSTables to compact based on available disk space.
@@ -299,6 +278,15 @@ public class CompactionTask extends AbstractCompactionTask
             // and tracker will reflect the changed set of sstables made by LifecycleTransaction.cancel(),
             // so refreshing the overlaps will be based on the updated set of sstables.
             controller.refreshOverlaps();
+        }
+
+        FullyExpiredSSTablesIndexNotifier.notifyIndexes(realm, fullyExpiredSSTables, tokenRange(), transaction.opId(), this::isAborted);
+        // Obsoleting them now keeps early open from moving their starts. Tasks that keep their originals or share them
+        // with other tasks must not drop them on their own.
+        if (!fullyExpiredSSTables.isEmpty() && !keepOriginals && tokenRange() == null)
+        {
+            logger.debug("Compaction {} dropping expired sstables: {}", transaction.opIdString(), fullyExpiredSSTables);
+            fullyExpiredSSTables.forEach(reader -> { if (reader instanceof SSTableReader) transaction.obsolete((SSTableReader)reader); });
         }
 
         // Calculate the operation total sizes if not already set
@@ -573,10 +561,14 @@ public class CompactionTask extends AbstractCompactionTask
                     {
                         updateCompactionHistory(taskId, realm.getKeyspaceName(), realm.getTableName(), this, ImmutableMap.of(COMPACTION_TYPE_PROPERTY, compactionType.type));
                     }
-                    CompactionManager.instance.incrementRemovedExpiredSSTables(fullyExpiredSSTablesCount);
-                    if (!transaction.originals().isEmpty() && actuallyCompact.isEmpty())
-                        // this CompactionOperation only deleted fully expired SSTables without compacting anything
-                        CompactionManager.instance.incrementDeleteOnlyCompactions();
+                    // Tasks that keep their originals don't drop the fully expired SSTables
+                    if (!keepOriginals)
+                    {
+                        CompactionManager.instance.incrementRemovedExpiredSSTables(fullyExpiredSSTablesCount);
+                        if (!transaction.originals().isEmpty() && actuallyCompact.isEmpty())
+                            // this CompactionOperation only deleted fully expired SSTables without compacting anything
+                            CompactionManager.instance.incrementDeleteOnlyCompactions();
+                    }
                 }
 
                 if (logger.isDebugEnabled())
@@ -759,7 +751,7 @@ public class CompactionTask extends AbstractCompactionTask
                 if (writer.append(partition) != null)
                     totalKeysWritten++;
 
-                long bytesScanned = compactionIterator.bytesRead();
+                long bytesScanned = compactionIterator.currentBytesRead();
 
                 // Rate limit the scanners, and account for compression
                 if (CompactionManager.instance.compactionRateLimiterAcquire(limiter, bytesScanned, lastBytesScanned, compressionRatio))
@@ -1034,7 +1026,7 @@ public class CompactionTask extends AbstractCompactionTask
                 for (File directory : newCompactionDatadirs)
                     expectedNewWriteSize.put(directory, writeSizePerOutputDatadir);
 
-                Map<File, Long> expectedWriteSize = CompactionManager.instance.active.estimatedRemainingWriteBytes();
+                Map<File, Long> expectedWriteSize = CompactionManager.instance.active.estimatedRemainingWriteToDiskBytes();
 
                 // todo: abort streams if they block compactions
                 if (realm.getDirectories().hasDiskSpaceForCompactionsAndStreams(expectedNewWriteSize, expectedWriteSize))
@@ -1065,7 +1057,9 @@ public class CompactionTask extends AbstractCompactionTask
                                            taskId,
                                            realm.getKeyspaceName(),
                                            realm.getTableName(),
-                                           Math.max(1, writeSize / strategy.getMaxSSTableBytes()),
+                                           strategy != null && strategy.getMaxSSTableBytes() > 0
+                                           ? Math.max(1, writeSize / strategy.getMaxSSTableBytes())
+                                           : 1,
                                            writeSize);
                 logger.warn(msg);
                 CompactionManager.instance.incrementAborted();
@@ -1093,7 +1087,19 @@ public class CompactionTask extends AbstractCompactionTask
 
     protected CompactionController getCompactionController(Set<SSTableReader> toCompact)
     {
-        return new CompactionController(realm, toCompact, gcBefore);
+        return new CompactionController(realm, toCompact, gcBefore, null,
+                                        tombstoneOption != null ? tombstoneOption : realm.getCompactionParams().tombstoneOption());
+    }
+
+    /**
+     * Makes this task collect deleted data: its controller purges with the given tombstone option.
+     */
+    public CompactionTask setGarbageCollection(CompactionParams.TombstoneOption tombstoneOption)
+    {
+        this.tombstoneOption = tombstoneOption;
+        setCompactionType(OperationType.GARBAGE_COLLECT);
+        setUserDefined(true);
+        return this;
     }
 
     protected boolean partialCompactionsAcceptable()
@@ -1110,71 +1116,6 @@ public class CompactionTask extends AbstractCompactionTask
                 max = sstable.maxDataAge;
         }
         return max;
-    }
-
-    private void maybeNotifyIndexersAboutRowsInFullyExpiredSSTables(Set<CompactionSSTable> fullyExpiredSSTables)
-    {
-        if (fullyExpiredSSTables.isEmpty())
-            return;
-
-        List<Index> indexes = new ArrayList<>();
-        for (Index index : realm.getIndexManager().listIndexes())
-        {
-            if (index.notifyIndexerAboutRowsInFullyExpiredSSTables())
-                indexes.add(index);
-        }
-
-        if (indexes.isEmpty())
-            return;
-
-        for (CompactionSSTable expiredSSTable : fullyExpiredSSTables)
-        {
-            if (expiredSSTable instanceof SSTableReader)
-            {
-                try (ISSTableScanner scanner = ((SSTableReader)expiredSSTable).getScanner())
-                {
-                    while (scanner.hasNext())
-                    {
-                        try (UnfilteredRowIterator partition = scanner.next();
-                             WriteContext ctx = Keyspace.open(realm.metadata().keyspace).getWriteHandler().createContextForIndexing())
-                        {
-                            List<Index.Indexer> indexers = new ArrayList<>();
-                            for (int i = 0; i < indexes.size(); i++)
-                            {
-                                Index.Indexer indexer = indexes.get(i).indexerFor(partition.partitionKey(),
-                                                                                  partition.columns(),
-                                                                                  FBUtilities.nowInSeconds(),
-                                                                                  ctx,
-                                                                                  IndexTransaction.Type.COMPACTION,
-                                                                                  null);
-
-                                if (indexer != null)
-                                    indexers.add(indexer);
-                            }
-
-                            if (!indexers.isEmpty())
-                            {
-                                for (Index.Indexer indexer : indexers)
-                                    indexer.begin();
-
-                                while (partition.hasNext())
-                                {
-                                    Unfiltered unfiltered = partition.next();
-                                    if (unfiltered instanceof Row)
-                                    {
-                                        for (Index.Indexer indexer : indexers)
-                                            indexer.removeRow((Row) unfiltered);
-                                    }
-                                }
-
-                                for (Index.Indexer indexer : indexers)
-                                    indexer.finish();
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     private void debugLogCompactionSummaryInfo(String taskId,

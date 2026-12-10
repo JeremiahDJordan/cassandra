@@ -23,7 +23,6 @@ import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
-import java.nio.file.Files;
 import java.nio.file.FileStore;
 import java.util.Arrays;
 import java.util.Collection;
@@ -45,8 +44,11 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PathUtils;
+import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.security.EncryptionContext;
 import org.apache.cassandra.security.EncryptionContextGenerator;
+import org.apache.cassandra.utils.ClassLoadingTestNonAssignable;
+import org.apache.cassandra.utils.ClassLoadingTestSupport;
 import org.assertj.core.api.Assertions;
 import org.mockito.MockedStatic;
 import org.apache.cassandra.io.util.File;
@@ -79,6 +81,25 @@ public class DatabaseDescriptorTest
     public static void setupDatabaseDescriptor()
     {
         DatabaseDescriptor.daemonInitialization();
+    }
+
+    @Test
+    public void testCreateEndpointSnitchWrongTypeRejectedWithoutInitializing()
+    {
+        ClassLoadingTestSupport.assertNotInitialized(ClassLoadingTestNonAssignable.class);
+
+        assertThatThrownBy(() -> DatabaseDescriptor.createEndpointSnitch(false, ClassLoadingTestNonAssignable.class.getName()))
+        .isInstanceOf(ConfigurationException.class)
+        .hasMessageContaining("must extend or implement " + IEndpointSnitch.class.getName());
+
+        assertThat(ClassLoadingTestSupport.wasInitialized(ClassLoadingTestNonAssignable.class)).isFalse();
+    }
+
+    @Test
+    public void testCreateEndpointSnitchValidClassResolves()
+    {
+        IEndpointSnitch snitch = DatabaseDescriptor.createEndpointSnitch(false, "SimpleSnitch");
+        assertThat(snitch).isNotNull();
     }
 
     // this came as a result of CASSANDRA-995
@@ -888,20 +909,16 @@ public class DatabaseDescriptorTest
         ParameterizedClass savedCompression = DatabaseDescriptor.getCommitLogCompression();
         EncryptionContext savedEncryptionContexg = DatabaseDescriptor.getEncryptionContext();
         Config.DiskAccessMode savedCommitLogDOS = DatabaseDescriptor.getCommitLogWriteDiskAccessMode();
-        File savedCommitLogLocation = DatabaseDescriptor.getCommitLogLocation();
 
         try
         {
-            // block size available
-            DatabaseDescriptor.setCommitLogLocation(new File(Files.createTempDirectory("testCommitLogDiskAccessMode")));
-
-            // no encryption or compression
+            // block size available, no encryption or compression
             DatabaseDescriptor.setCommitLogCompression(null);
             DatabaseDescriptor.setEncryptionContext(null);
             DatabaseDescriptor.getRawConfig().disk_optimization_strategy = Config.DiskOptimizationStrategy.spinning;
-            assertCommitLogDiskAccessModes(Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.direct);
+            assertCommitLogDiskAccessModes(Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.direct, Config.DiskAccessMode.standard);
             DatabaseDescriptor.getRawConfig().disk_optimization_strategy = Config.DiskOptimizationStrategy.ssd;
-            assertCommitLogDiskAccessModes(Config.DiskAccessMode.mmap, Config.DiskAccessMode.direct, Config.DiskAccessMode.mmap, Config.DiskAccessMode.direct);
+            assertCommitLogDiskAccessModes(Config.DiskAccessMode.mmap, Config.DiskAccessMode.direct, Config.DiskAccessMode.mmap, Config.DiskAccessMode.direct, Config.DiskAccessMode.standard);
 
             // compression enabled
             DatabaseDescriptor.setCommitLogCompression(new ParameterizedClass("LZ4Compressor", null));
@@ -930,9 +947,9 @@ public class DatabaseDescriptorTest
                 DatabaseDescriptor.setCommitLogCompression(null);
                 DatabaseDescriptor.setEncryptionContext(null);
                 DatabaseDescriptor.getRawConfig().disk_optimization_strategy = Config.DiskOptimizationStrategy.spinning;
-                assertCommitLogDiskAccessModes(Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap);
+                assertCommitLogDiskAccessModes(Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.standard);
                 DatabaseDescriptor.getRawConfig().disk_optimization_strategy = Config.DiskOptimizationStrategy.ssd;
-                assertCommitLogDiskAccessModes(Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap);
+                assertCommitLogDiskAccessModes(Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.mmap, Config.DiskAccessMode.standard);
 
                 // compression enabled
                 DatabaseDescriptor.setCommitLogCompression(new ParameterizedClass("LZ4Compressor", null));
@@ -956,7 +973,6 @@ public class DatabaseDescriptorTest
             DatabaseDescriptor.setCommitLogCompression(savedCompression);
             DatabaseDescriptor.setEncryptionContext(savedEncryptionContexg);
             DatabaseDescriptor.setCommitLogWriteDiskAccessMode(savedCommitLogDOS);
-            DatabaseDescriptor.setCommitLogLocation(savedCommitLogLocation);
         }
     }
 
@@ -990,13 +1006,54 @@ public class DatabaseDescriptorTest
     }
     
     @Test
+    public void testCommitLogDiskAccessModeOnStartup() throws IOException
+    {
+        Config config = DatabaseDescriptor.loadConfig();
+        File commitLogLocation = new File(temporaryFolder.getRoot(), "commitlog");
+        config.commitlog_directory = commitLogLocation.absolutePath();
+        config.commitlog_compression = null;
+        config.transparent_data_encryption_options = new TransparentDataEncryptionOptions();
+        config.commitlog_disk_access_mode = Config.DiskAccessMode.auto;
+        config.disk_optimization_strategy = Config.DiskOptimizationStrategy.ssd;
+
+        try
+        {
+            DatabaseDescriptor.resetUnsafe();
+            // a starting node has no commit log directory yet
+            DatabaseDescriptor.setCommitLogLocation(null);
+            DatabaseDescriptor.daemonInitialization(() -> config);
+            assertThat(DatabaseDescriptor.getCommitLogWriteDiskAccessMode()).isEqualTo(Config.DiskAccessMode.direct);
+            assertThat(DatabaseDescriptor.getCommitLogLocation()).isEqualTo(commitLogLocation);
+        }
+        finally
+        {
+            DatabaseDescriptor.resetUnsafe();
+            DatabaseDescriptor.daemonInitialization();
+        }
+    }
+
+    @Test
     public void testDataFileDirectoriesMinTotalSpaceInGB() throws IOException
     {
-        DatabaseDescriptor.setDataDirectories(new File[] {});
-        assertEquals(0L, DatabaseDescriptor.getDataFileDirectoriesMinTotalSpaceInGB());
+        File[] dataDirectories = DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations();
+        File localSystemDataDirectory = DatabaseDescriptor.useSpecificLocationForLocalSystemData()
+                                        ? DatabaseDescriptor.getLocalSystemKeyspacesDataFileLocations()[0]
+                                        : null;
+        try
+        {
+            // the local system keyspaces directory doesn't count
+            DatabaseDescriptor.setSpecificLocationForLocalSystemData(new File(temporaryFolder.newFolder("system")));
+            DatabaseDescriptor.setDataDirectories(new File[] {});
+            assertEquals(0L, DatabaseDescriptor.getDataFileDirectoriesMinTotalSpaceInGB());
 
-        DatabaseDescriptor.setDataDirectories(new File[] { new File(temporaryFolder.newFolder("data"))});
-        assertTrue(DatabaseDescriptor.getDataFileDirectoriesMinTotalSpaceInGB() > 0);
+            DatabaseDescriptor.setDataDirectories(new File[] { new File(temporaryFolder.newFolder("data"))});
+            assertTrue(DatabaseDescriptor.getDataFileDirectoriesMinTotalSpaceInGB() > 0);
+        }
+        finally
+        {
+            DatabaseDescriptor.setSpecificLocationForLocalSystemData(localSystemDataDirectory);
+            DatabaseDescriptor.setDataDirectories(dataDirectories);
+        }
 
         Multiset<FileStore> fileStoreMultiset = HashMultiset.create();
 
@@ -1051,6 +1108,30 @@ public class DatabaseDescriptorTest
         finally
         {
             DatabaseDescriptor.daemonInitialization();
+        }
+    }
+
+    @Test
+    public void testSetCompressedReadAheadBufferSizeInKb()
+    {
+        int original = DatabaseDescriptor.getCompressedReadAheadBufferSizeInKB();
+        try
+        {
+            // 0 should be a legal value, and represents disabling read-ahead buffer
+            DatabaseDescriptor.setCompressedReadAheadBufferSizeInKb(0);
+            assertEquals(0, DatabaseDescriptor.getCompressedReadAheadBufferSizeInKB());
+            assertEquals(0, DatabaseDescriptor.getCompressedReadAheadBufferSize());
+
+            Assertions.assertThatThrownBy(() -> DatabaseDescriptor.setCompressedReadAheadBufferSizeInKb(255))
+                      .isInstanceOf(IllegalArgumentException.class)
+                      .hasMessage("compressed_read_ahead_buffer_size_in_kb must be at least 256KiB (set to 0 to disable)");
+
+            DatabaseDescriptor.setCompressedReadAheadBufferSizeInKb(256);
+            assertEquals(256, DatabaseDescriptor.getCompressedReadAheadBufferSizeInKB());
+        }
+        finally
+        {
+            DatabaseDescriptor.setCompressedReadAheadBufferSizeInKb(original);
         }
     }
 }

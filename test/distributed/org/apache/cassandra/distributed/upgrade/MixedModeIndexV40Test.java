@@ -28,6 +28,6 @@ public class MixedModeIndexV40Test extends MixedModeIndexTestBase
     @Test
     public void testIndex() throws Throwable
     {
-        testIndex(v40);
+        testIndex(new TestCase().upgradesToCurrentFrom(v40));
     }
 }

@@ -147,6 +147,22 @@ public class ReadMessageTest
         assertEquals(rm.toString(), rm2.toString());
     }
 
+    @Test
+    public void testReadMessageWithoutSyntheticColumnsKeepsTableMetadata() throws IOException
+    {
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_FOR_READ_TEST);
+
+        ReadCommand rm = Util.cmd(cfs, Util.dk("key1"))
+                             .includeRow("col1", "col2")
+                             .build();
+        assertSame(cfs.metadata(), serializeAndDeserializeReadMessage(rm).metadata());
+
+        rm = Util.cmd(cfs)
+                 .columns("a")
+                 .build();
+        assertSame(cfs.metadata(), serializeAndDeserializeReadMessage(rm).metadata());
+    }
+
     private ReadCommand serializeAndDeserializeReadMessage(ReadCommand rm) throws IOException
     {
         IVersionedSerializer<ReadCommand> rms = ReadCommand.serializer;

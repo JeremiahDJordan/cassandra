@@ -42,7 +42,7 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.fql.FullQueryLoggerOptions;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.io.compress.BufferType;
-import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
 import org.apache.cassandra.service.StartupChecks.StartupCheckType;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -288,9 +288,10 @@ public class Config
     @Replaces(oldName = "internode_tcp_user_timeout_in_ms", converter = Converters.MILLIS_DURATION_INT, deprecated = true)
     public volatile DurationSpec.IntMillisecondsBound internode_tcp_user_timeout = new DurationSpec.IntMillisecondsBound("30s");
     // Similar to internode_tcp_user_timeout but used specifically for streaming connection.
-    // The default is 5 minutes. Increase it or set it to 0 in order to increase the timeout.
+    // The default is 10 minutes. Increase it or set it to 0 in order to increase the timeout.
+    // Make sure it is long enough for keep-alives to fit in. Increased to 10m as per HCD-587.
     @Replaces(oldName = "internode_streaming_tcp_user_timeout_in_ms", converter = Converters.MILLIS_DURATION_INT, deprecated = true)
-    public volatile DurationSpec.IntMillisecondsBound internode_streaming_tcp_user_timeout = new DurationSpec.IntMillisecondsBound("300s"); // 5 minutes
+    public volatile DurationSpec.IntMillisecondsBound internode_streaming_tcp_user_timeout = new DurationSpec.IntMillisecondsBound("600s"); // 10 minutes
 
     public boolean start_native_transport = true;
     public int native_transport_port = 9042;
@@ -352,6 +353,7 @@ public class Config
     public volatile Integer concurrent_compactors;
     @Replaces(oldName = "compaction_throughput_mb_per_sec", converter = Converters.MEBIBYTES_PER_SECOND_DATA_RATE, deprecated = true)
     public volatile DataRateSpec.LongBytesPerSecondBound compaction_throughput = new DataRateSpec.LongBytesPerSecondBound("64MiB/s");
+    public volatile boolean compaction_low_thread_priority_enabled = true;
     @Replaces(oldName = "min_free_space_per_drive_in_mb", converter = Converters.MEBIBYTES_DATA_STORAGE_INT, deprecated = true)
     public DataStorageSpec.IntMebibytesBound min_free_space_per_drive = new DataStorageSpec.IntMebibytesBound("50MiB");
 
@@ -365,6 +367,8 @@ public class Config
 
     // The number of executors to use for building secondary indexes
     public volatile int concurrent_index_builders = 2;
+
+    public volatile double repair_disk_headroom_reject_ratio = 0.0; // disabled by default on 5.0 for backward-compatibility
 
     /**
      * @deprecated retry support removed on CASSANDRA-10992
@@ -385,7 +389,8 @@ public class Config
 
     public static class SSTableConfig
     {
-        public String selected_format = BtiFormat.NAME;
+        // bti, or big in storage_compatibility_mode CASSANDRA_4, when not set
+        public String selected_format;
         public Map<String, Map<String, String>> format = new HashMap<>();
     }
 
@@ -415,6 +420,7 @@ public class Config
     public ParameterizedClass commitlog_compression;
     public FlushCompression flush_compression;
     public int commitlog_max_compression_buffers_in_pool = 3;
+    public DataStorageSpec.IntMebibytesBound commitlog_buffer_space;
     public DiskAccessMode commitlog_disk_access_mode = DiskAccessMode.legacy;
     @Replaces(oldName = "periodic_commitlog_sync_lag_block_in_ms", converter = Converters.MILLIS_DURATION_INT, deprecated = true)
     public DurationSpec.IntMillisecondsBound periodic_commitlog_sync_lag_block;
@@ -616,6 +622,10 @@ public class Config
     @Replaces(oldName = "enable_materialized_views", converter = Converters.IDENTITY, deprecated = true)
     public boolean materialized_views_enabled = false;
 
+    // When true, materialized views data in SSTable go through commit logs during internodes streaming, e.g. repair
+    // When false, it behaves the same as normal streaming.
+    public volatile boolean materialized_views_on_repair_enabled = true;
+
     @Replaces(oldName = "enable_transient_replication", converter = Converters.IDENTITY, deprecated = true)
     public boolean transient_replication_enabled = false;
 
@@ -716,6 +726,11 @@ public class Config
     public volatile int max_concurrent_automatic_sstable_upgrades = 1;
     public boolean stream_entire_sstables = true;
     public boolean netty_zerocopy_enabled = true;
+
+    /**
+     * When receiving a zero-copy stream, validate Digest.crc32 before the sstable is made visible.
+     */
+    public volatile boolean entire_sstable_stream_digest_validation_enabled = false;
 
     public volatile boolean skip_stream_disk_space_check = false;
 
@@ -932,11 +947,13 @@ public class Config
     public volatile boolean secondary_indexes_enabled = true;
 
     /**
-     * If we encounter a Gossip bug where {@link org.apache.cassandra.gms.Gossiper#getMinVersion} is
-     * unable to accurately report a minimum version for the cluster, optionally force the optimized
-     * index status format added in CASSANDRA-20058.
+     * Has no effect: the optimized index status format added in CASSANDRA-20058 is always gossiped, and it is rewritten
+     * in the legacy format for peers whose messaging version needs it.
      */
     public volatile boolean force_optimized_index_status_format = false;
+
+    /** @see NewFeaturePeerVersionCheck */
+    public volatile NewFeaturePeerVersionCheck new_feature_peer_version_check = NewFeaturePeerVersionCheck.messaging;
 
     public volatile String default_secondary_index = CassandraIndex.NAME;
     public volatile boolean default_secondary_index_enabled = true;
@@ -984,6 +1001,8 @@ public class Config
     public volatile int sai_sstable_indexes_per_query_fail_threshold = -1;
     public volatile DataStorageSpec.LongBytesBound sai_string_term_size_warn_threshold = new DataStorageSpec.LongBytesBound("1KiB");
     public volatile DataStorageSpec.LongBytesBound sai_string_term_size_fail_threshold = new DataStorageSpec.LongBytesBound("8KiB");
+    public volatile DataStorageSpec.LongBytesBound sai_blob_term_size_warn_threshold = new DataStorageSpec.LongBytesBound("1KiB");
+    public volatile DataStorageSpec.LongBytesBound sai_blob_term_size_fail_threshold = new DataStorageSpec.LongBytesBound("8KiB");
     public volatile DataStorageSpec.LongBytesBound sai_frozen_term_size_warn_threshold = new DataStorageSpec.LongBytesBound("1KiB");
     public volatile DataStorageSpec.LongBytesBound sai_frozen_term_size_fail_threshold = new DataStorageSpec.LongBytesBound("8KiB");
     public volatile DataStorageSpec.LongBytesBound sai_vector_term_size_warn_threshold = new DataStorageSpec.LongBytesBound("16KiB");
@@ -1014,6 +1033,8 @@ public class Config
     // Limit the number of column value filters per SELECT query (after applying analyzers, in case they are used)
     public volatile int query_filters_warn_threshold = -1;
     public volatile int query_filters_fail_threshold = -1;
+
+    public volatile AutoRepairConfig auto_repair = new AutoRepairConfig();
 
     /**
      * The variants of paxos implementation and semantics supported by Cassandra.
@@ -1158,7 +1179,7 @@ public class Config
 
     /**
      * If true, a quorum will be required for the global and local quorum checks. If false, we will
-     * accept a quorum OR n - 1 live nodes. This is to allow for topologies like 2:2:2, where paxos queries
+     * accept a quorum OR n - 1 live nodes, with at least one live replica of the range. This is to allow for topologies like 2:2:2, where paxos queries
      * always use SERIAL, and a single node down in a dc should not preclude a paxos repair
      */
     public boolean paxos_topology_repair_strict_each_quorum = false;
@@ -1238,6 +1259,26 @@ public class Config
     public enum InternodeCompression
     {
         all, none, dc
+    }
+
+    /**
+     * How the requests using a feature that older nodes don't support, or evaluate differently, check the messaging
+     * versions of the other nodes (see {@code org.apache.cassandra.gms.DataStaxFeatureSupport}): LIKE restrictions
+     * and the DataStax-only SELECT features, which every node that the query can contact must evaluate the same way,
+     * ANN options, index hints and SAI optimizer options, which they must read, and CREATE INDEX on blob values, which
+     * every node must support.
+     */
+    public enum NewFeaturePeerVersionCheck
+    {
+        /**
+         * Every node involved must speak a messaging version that supports the feature.
+         */
+        messaging,
+        /**
+         * Nothing is checked. Only for a deployment that guarantees that every node runs the same build and messaging
+         * version, such as one without gossip.
+         */
+        none
     }
 
     public enum DiskAccessMode

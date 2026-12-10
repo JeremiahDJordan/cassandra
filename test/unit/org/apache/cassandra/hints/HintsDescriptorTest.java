@@ -25,10 +25,15 @@ import java.util.Collections;
 import java.util.Optional;
 import java.util.UUID;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.io.ByteStreams;
 import org.apache.cassandra.io.util.File;
 import org.junit.Test;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.io.compress.LZ4Compressor;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -125,11 +130,12 @@ public class HintsDescriptorTest
     public void testMessagingVersion()
     {
         String errorMsg = "Please update the current Hints messaging version to match the current messaging version";
+        int currentVersion = MessagingService.serializationVersion(MessagingService.current_version);
         int messageVersion = HintsDescriptor.messagingVersion(HintsDescriptor.CURRENT_VERSION);
-        assertEquals(errorMsg, messageVersion, MessagingService.current_version);
+        assertEquals(errorMsg, messageVersion, currentVersion);
 
         HintsDescriptor descriptor = new HintsDescriptor(UUID.randomUUID(), HintsDescriptor.CURRENT_VERSION, System.currentTimeMillis(), ImmutableMap.of());
-        assertEquals(errorMsg, descriptor.messagingVersion(), MessagingService.current_version);
+        assertEquals(errorMsg, descriptor.messagingVersion(), currentVersion);
     }
 
     @Test
@@ -172,8 +178,20 @@ public class HintsDescriptorTest
         assertThat(actual.statistics().totalCount()).isEqualTo(1234567L);
 
         new File(directory, HintsDescriptor.statisticsFileName(actual.hostId, actual.timestamp, actual.version)).tryDelete();
-        actual.loadStatsComponent(directory.toPath());
+        Logger logger = (Logger) LoggerFactory.getLogger(HintsDescriptor.class);
+        ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        logger.addAppender(logs);
+        try
+        {
+            actual.loadStatsComponent(directory.toPath());
+        }
+        finally
+        {
+            logger.detachAppender(logs);
+        }
         assertThat(actual.statistics()).isEqualTo(HintsDescriptor.EMPTY_STATS);
+        assertThat(logs.list).extracting(ILoggingEvent::getLevel).containsExactly(Level.WARN);
     }
 
     private static void testSerializeDeserializeLoop(HintsDescriptor descriptor) throws IOException
@@ -228,11 +246,15 @@ public class HintsDescriptorTest
                     assertEquals("Mode " + mode + " should use VERSION_40 for hints storage",
                                  MessagingService.VERSION_40, expectedVersion);
                     break;
+                case CASSANDRA_5:
+                    assertEquals("Mode " + mode + " should use VERSION_50 for hints storage",
+                                 MessagingService.VERSION_50, expectedVersion);
+                    break;
                 case UPGRADING:
                 case NONE:
-                    // These modes should use current_version
+                    // These modes should use the serialization of current_version
                     assertEquals("Mode " + mode + " should use current_version for hints storage",
-                                 MessagingService.current_version, expectedVersion);
+                                 MessagingService.serializationVersion(MessagingService.current_version), expectedVersion);
                     break;
                 default:
                     throw new AssertionError("Undefined hints storage version behaviour for mode " + mode);

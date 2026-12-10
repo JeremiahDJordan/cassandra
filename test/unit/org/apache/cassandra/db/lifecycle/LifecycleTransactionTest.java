@@ -18,11 +18,16 @@
 */
 package org.apache.cassandra.db.lifecycle;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+
+import com.google.common.base.Function;
+import com.google.common.base.Predicate;
 
 import org.junit.After;
 import org.junit.Before;
@@ -38,6 +43,7 @@ import org.apache.cassandra.db.lifecycle.LifecycleTransaction.ReaderState.Action
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction.ReaderState;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.MockSchema;
+import org.apache.cassandra.utils.IntervalTree;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.AbstractTransactionalTest;
 import org.apache.cassandra.utils.concurrent.Transactional.AbstractTransactional.State;
@@ -140,6 +146,76 @@ public class LifecycleTransactionTest extends AbstractTransactionalTest
     }
 
     @Test
+    public void testSameBoundsReplacementInIntervalTree() throws Exception
+    {
+        ColumnFamilyStore cfs = MockSchema.newCFS();
+        Tracker tracker = cfs.getTracker();
+        SSTableReader[] readers = readersArray(0, 7, cfs);
+        SSTableReader[] readers2 = readersArray(0, 7, cfs);
+        tracker.addInitialSSTables(copyOf(readers));
+        LifecycleTransaction txn = tracker.tryModify(copyOf(readers), OperationType.UNKNOWN);
+        // replacements are only applied to the interval tree in place for online transactions
+        Assert.assertFalse(txn.isOffline());
+
+        // Replace a reader with a new instance that has the same first and last key, as index summary redistribution
+        // does (early open moves the first key, so it takes the update path). IntervalTree.update() rebuilds every
+        // node, while replace() only rebuilds the path to the replaced interval, so the new tree shares a subtree with
+        // the old one only if checkpoint() took the replace path.
+        Object headBefore = intervalTreeHead(tracker.getView());
+        txn.update(readers2[0], true);
+        txn.checkpoint();
+        View afterCheckpoint = tracker.getView();
+        SSTableReader[] expected = readers.clone();
+        expected[0] = readers2[0];
+        assertIntervalTreeHolds(afterCheckpoint, expected);
+        Object headAfterCheckpoint = intervalTreeHead(afterCheckpoint);
+        Assert.assertNotSame(headBefore, headAfterCheckpoint);
+        Assert.assertTrue("checkpoint did not share any IntervalNode: replace path not taken",
+                          sharesChildNode(headBefore, headAfterCheckpoint));
+
+        // abort restores instances of the originals, also through the replace path
+        Assert.assertNull(txn.abort(null));
+        assertIntervalTreeHolds(tracker.getView(), readers);
+        Assert.assertNotSame(readers2[0], tracker.getView().sstablesMap.get(readers[0]));
+        Assert.assertTrue("abort did not share any IntervalNode: replace path not taken",
+                          sharesChildNode(headAfterCheckpoint, intervalTreeHead(tracker.getView())));
+    }
+
+    private static Object intervalTreeHead(View view) throws ReflectiveOperationException
+    {
+        Field head = IntervalTree.class.getDeclaredField("head");
+        head.setAccessible(true);
+        return head.get(view.intervalTree);
+    }
+
+    private static boolean sharesChildNode(Object before, Object after) throws ReflectiveOperationException
+    {
+        for (String side : new String[]{ "left", "right" })
+        {
+            Field child = before.getClass().getDeclaredField(side);
+            child.setAccessible(true);
+            Object b = child.get(before);
+            if (b != null && b == child.get(after))
+                return true;
+        }
+        return false;
+    }
+
+    private static void assertIntervalTreeHolds(View view, SSTableReader... expected)
+    {
+        Assert.assertEquals(expected.length, view.sstables.size());
+        Assert.assertEquals(expected.length, view.intervalTree.intervalCount());
+        for (SSTableReader reader : expected)
+        {
+            SSTableReader live = view.sstablesMap.get(reader);
+            Assert.assertNotNull(live);
+            List<SSTableReader> found = view.intervalTree.search(reader.getFirst());
+            Assert.assertEquals(1, found.size());
+            Assert.assertSame(live, found.get(0));
+        }
+    }
+
+    @Test
     public void testCancellation()
     {
         ColumnFamilyStore cfs = MockSchema.newCFS();
@@ -181,6 +257,45 @@ public class LifecycleTransactionTest extends AbstractTransactionalTest
         Assert.assertEquals(2, tracker.getView().compacting.size());
         Assert.assertEquals(2, size(txn.current()));
         Assert.assertTrue(all(of(readers.get(1), fresh), idIn(tracker.getView().compacting)));
+    }
+
+    /** A batch cancel is one View update, and is validated in full before anything changes. */
+    @Test
+    public void testBatchCancellation()
+    {
+        ColumnFamilyStore cfs = MockSchema.newCFS();
+        AtomicInteger viewUpdates = new AtomicInteger();
+        Tracker tracker = new Tracker(cfs.metadata, null, false)
+        {
+            @Override
+            Pair<View, View> apply(Predicate<View> permit, Function<View, View> function)
+            {
+                viewUpdates.incrementAndGet();
+                return super.apply(permit, function);
+            }
+        };
+        List<SSTableReader> readers = readers(0, 5, cfs);
+        tracker.addInitialSSTables(readers);
+        LifecycleTransaction txn = tracker.tryModify(readers, OperationType.UNKNOWN);
+        SSTableReader notPresent = readers(5, 6, cfs).get(0);
+
+        viewUpdates.set(0);
+        testBadCancel(txn, of(readers.get(0), notPresent));
+        Assert.assertEquals(0, viewUpdates.get());
+        Assert.assertEquals(5, txn.originals().size());
+
+        txn.cancel(readers.subList(0, 4));
+        Assert.assertEquals(1, viewUpdates.get());
+        Assert.assertEquals(1, txn.originals().size());
+        Assert.assertEquals(1, tracker.getView().compacting.size());
+        Assert.assertTrue(all(readers.subList(4, 5), idIn(tracker.getView().compacting)));
+        for (SSTableReader cancelled : readers.subList(0, 4))
+            testBadCancel(txn, cancelled);
+
+        // closing unmarks the one reader still in 'marked'; the cancelled readers were already removed from it,
+        // so nothing is double-unmarked and the tracker ends with no compacting sstables
+        txn.close();
+        Assert.assertTrue(tracker.getView().compacting.isEmpty());
     }
 
     @Test
@@ -252,6 +367,20 @@ public class LifecycleTransactionTest extends AbstractTransactionalTest
     }
 
     private static void testBadCancel(LifecycleTransaction txn, SSTableReader cancel)
+    {
+        boolean failed = false;
+        try
+        {
+            txn.cancel(cancel);
+        }
+        catch (Throwable t)
+        {
+            failed = true;
+        }
+        Assert.assertTrue(failed);
+    }
+
+    private static void testBadCancel(LifecycleTransaction txn, Iterable<SSTableReader> cancel)
     {
         boolean failed = false;
         try

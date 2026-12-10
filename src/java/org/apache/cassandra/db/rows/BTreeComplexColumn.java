@@ -46,7 +46,7 @@ public class BTreeComplexColumn extends ComplexColumnData
 {
     static final Cell<?>[] NO_CELLS = new Cell<?>[0];
 
-    private static final long EMPTY_SIZE = ObjectSizes.measure(
+    static final long EMPTY_SIZE = ObjectSizes.measure(
         new BTreeComplexColumn(ColumnMetadata.regularColumn("",
                                                             "",
                                                             "",
@@ -151,12 +151,6 @@ public class BTreeComplexColumn extends ComplexColumnData
     }
 
     @Override
-    public int liveDataSize(long nowInSec)
-    {
-        return complexDeletion.isLive() ? dataSize() : 0;
-    }
-
-    @Override
     public long unsharedHeapSize()
     {
         long heapSize = EMPTY_SIZE + BTree.sizeOnHeapOf(cells) + complexDeletion.unsharedHeapSize();
@@ -166,7 +160,7 @@ public class BTreeComplexColumn extends ComplexColumnData
     @Override
     public long unsharedHeapSizeExcludingData()
     {
-        long heapSize = EMPTY_SIZE + BTree.sizeOnHeapOf(cells);
+        long heapSize = EMPTY_SIZE + BTree.sizeOnHeapOf(cells) + complexDeletion.unsharedHeapSize();
         // TODO: this can be turned into a simple multiplication, at least while we have only one Cell implementation
         for (Cell<?> cell : this)
             heapSize += cell.unsharedHeapSizeExcludingData();
@@ -215,7 +209,7 @@ public class BTreeComplexColumn extends ComplexColumnData
             boolean isShadowed = activeDeletion.deletes(cell);
             boolean isFetchedCell = cellTester == null || cellTester.fetches(path);
             boolean isQueriedCell = isQueriedColumn && isFetchedCell && (cellTester == null || cellTester.fetchedCellIsQueried(path));
-            boolean isSkippableCell = !isFetchedCell || (!isQueriedCell && cell.timestamp() < rowLiveness.timestamp());
+            boolean isSkippableCell = !isFetchedCell || (!isQueriedCell && DeserializationHelper.dropsOlderNotQueriedCells(rowLiveness) && cell.timestamp() < rowLiveness.timestamp());
             if (isForDropped || isShadowed || isSkippableCell)
                 return null;
             // We should apply the same "optimization" as in Cell.deserialize to avoid discrepances

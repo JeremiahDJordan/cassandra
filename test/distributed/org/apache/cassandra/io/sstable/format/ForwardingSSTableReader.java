@@ -249,9 +249,21 @@ public abstract class ForwardingSSTableReader extends SSTableReader
     }
 
     @Override
+    public KeyReader keyReaderForScan() throws IOException
+    {
+        return delegate.keyReaderForScan();
+    }
+
+    @Override
     public KeyIterator keyIterator() throws IOException
     {
         return delegate.keyIterator();
+    }
+
+    @Override
+    public KeyIterator keyIteratorForScan() throws IOException
+    {
+        return delegate.keyIteratorForScan();
     }
 
     @Override
@@ -546,6 +558,18 @@ public abstract class ForwardingSSTableReader extends SSTableReader
     public RandomAccessReader openDataReader(ReadPattern accessPattern)
     {
         return delegate.openDataReader(accessPattern);
+    }
+
+    @Override
+    public RandomAccessReader openDataReaderForScan()
+    {
+        return delegate.openDataReaderForScan();
+    }
+
+    @Override
+    public RandomAccessReader openDataReaderForScan(RateLimiter limiter)
+    {
+        return delegate.openDataReaderForScan(limiter);
     }
 
     @Override

@@ -32,10 +32,20 @@ public class GroupByTest extends UpgradeTestBase
     @Test
     public void testReads() throws Throwable
     {
+        testReads(new TestCase().upgradesToCurrentFrom(OLDEST));
+    }
+
+    @Test
+    public void testReadsFromDataStax40() throws Throwable
+    {
+        testReads(new TestCase().upgradesToCurrentFromDataStax40());
+    }
+
+    private void testReads(TestCase testCase) throws Throwable
+    {
         // CASSANDRA-16582: group-by across mixed version cluster would fail with ArrayIndexOutOfBoundException
-        new UpgradeTestBase.TestCase()
+        testCase
         .nodes(2)
-        .upgradesToCurrentFrom(OLDEST)
         .nodesToUpgrade(1)
         .withConfig(config -> config.with(GOSSIP, NETWORK))
         .setup(cluster -> {

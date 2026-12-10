@@ -21,6 +21,7 @@ package org.apache.cassandra.db.rows;
 import java.util.ArrayList;
 import java.util.List;
 
+import com.google.common.base.Predicates;
 import com.google.common.collect.Lists;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -32,17 +33,27 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.context.CounterContext;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.CounterColumnType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
+import org.apache.cassandra.db.tries.InMemoryDeletionAwareTrie;
+import org.apache.cassandra.db.tries.RangeTrie;
+import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.memory.HeapCloner;
 
+import static org.apache.cassandra.db.partitions.TrieBackedPartition.mergeTombstoneRanges;
+import static org.apache.cassandra.db.partitions.TrieBackedPartition.noConflictInData;
+import static org.apache.cassandra.db.partitions.TrieBackedPartition.noExistingSelfDeletion;
+import static org.apache.cassandra.db.partitions.TrieBackedPartition.noIncomingSelfDeletion;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertTrue;
@@ -120,6 +131,21 @@ public class TrieBackedRowTest
         builder.addRowDeletion(new Row.Deletion(DeletionTime.build(deletionTimestamp, FBUtilities.nowInSeconds()), false));
         Row row = builder.build();
         assertEquals(deletionTimestamp, row.minTimestamp());
+    }
+
+    /// The filter queries a column added to the table after the row was built.
+    @Test
+    public void testWithOnlyQueriedDataOfAColumnTheRowHasNoIdFor()
+    {
+        TableMetadata altered = metadata.unbuild().addRegularColumn("v3", Int32Type.instance).build();
+        ColumnMetadata v3Metadata = altered.getColumn(ByteBufferUtil.bytes("v3"));
+        Row row = row(1, cell(v1Metadata, 1, 1000), cell(v2Metadata, 2, 1000)).build();
+        ColumnFilter filter = ColumnFilter.allRegularColumnsBuilder(altered, false).add(v1Metadata).add(v3Metadata).build();
+
+        Row queried = row.withOnlyQueriedData(filter);
+
+        assertEquals(1, queried.columnCount());
+        assertEquals(ByteBufferUtil.bytes(1), queried.getCell(v1Metadata).buffer());
     }
 
     @Test
@@ -212,6 +238,78 @@ public class TrieBackedRowTest
         builder.newRow(Util.clustering(counterTable.comparator, 1));
         builder.addCell(BufferCell.live(c, 800, CounterContext.instance().createLocal(5)));
         assertToBTreeRow(counterTable, List.of(builder.build()));
+    }
+
+    @Test
+    public void testToBTreeRowManyComplexDeletions()
+    {
+        TableMetadata.Builder tableBuilder = TableMetadata.builder("ks", "tbl")
+                                                          .addPartitionKeyColumn("pk", Int32Type.instance)
+                                                          .addClusteringColumn("ck", Int32Type.instance)
+                                                          .addRegularColumn("a", Int32Type.instance)
+                                                          .addRegularColumn("b", UTF8Type.instance);
+        for (int i = 0; i < 7; ++i)
+            tableBuilder.addRegularColumn("m" + i, MapType.getInstance(Int32Type.instance, UTF8Type.instance, true));
+        TableMetadata table = tableBuilder.build();
+        ColumnMetadata a = table.getColumn(ByteBufferUtil.bytes("a"));
+        ColumnMetadata b = table.getColumn(ByteBufferUtil.bytes("b"));
+        long now = FBUtilities.nowInSeconds();
+
+        List<Row> rows = new ArrayList<>();
+        for (boolean rowDeletion : new boolean[]{ false, true })
+        {
+            // Complex deletions in columns m0 to m6, cells in m1, m2 and m4, and a deletion only in the last column.
+            Row.Builder builder = TrieBackedRow.builder(table.regularColumns());
+            builder.newRow(Util.clustering(table.comparator, rows.size()));
+            builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(100, now));
+            if (rowDeletion)
+                builder.addRowDeletion(Row.Deletion.regular(DeletionTime.build(99, now)));
+            builder.addCell(BufferCell.live(a, 100, ByteBufferUtil.bytes(1)));
+            builder.addCell(BufferCell.live(b, 100, ByteBufferUtil.bytes("one")));
+            for (int i = 0; i < 7; ++i)
+            {
+                ColumnMetadata m = table.getColumn(ByteBufferUtil.bytes("m" + i));
+                builder.addComplexDeletion(m, DeletionTime.build(100 + i, now));
+                if (i == 1 || i == 2 || i == 4)
+                    builder.addCell(BufferCell.live(m, 200, ByteBufferUtil.bytes("x" + i), CellPath.create(ByteBufferUtil.bytes(i))));
+            }
+            rows.add(builder.build());
+        }
+        assertToBTreeRow(table, rows);
+    }
+
+    @Test
+    public void testToBTreeRowDeletionBranchWithoutRowMarkers()
+    {
+        TableMetadata table = TableMetadata.builder("ks", "tbl")
+                                           .addPartitionKeyColumn("pk", Int32Type.instance)
+                                           .addClusteringColumn("ck", Int32Type.instance)
+                                           .addRegularColumn("a", Int32Type.instance)
+                                           .addRegularColumn("m", MapType.getInstance(Int32Type.instance, UTF8Type.instance, true))
+                                           .build();
+        ColumnMetadata a = table.getColumn(ByteBufferUtil.bytes("a"));
+        ColumnMetadata m = table.getColumn(ByteBufferUtil.bytes("m"));
+        long now = FBUtilities.nowInSeconds();
+
+        // A deletion branch holding only a complex column deletion, which ends below the row root.
+        InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> data = TrieBackedRow.newTrie();
+        try
+        {
+            data.putRecursive(ByteComparable.EMPTY, LivenessInfo.create(100, now), (x, y) -> y);
+            data.putRecursive(TrieBackedRow.encodeUnsignedInt(0), BufferCell.live(a, 100, ByteBufferUtil.bytes(1)), (x, y) -> y);
+            CellPath path = CellPath.create(ByteBufferUtil.bytes(1));
+            data.putRecursive(TrieBackedRow.cellKey(1, m, path), BufferCell.live(m, 102, ByteBufferUtil.bytes("x"), path), (x, y) -> y);
+            data.putRecursive(TrieBackedRow.encodeUnsignedInt(1), TrieBackedRow.COMPLEX_COLUMN_MARKER, (x, y) -> y);
+            data.mutator(noConflictInData(), mergeTombstoneRanges(), noIncomingSelfDeletion(), noExistingSelfDeletion(), true, Predicates.alwaysFalse())
+                .delete(RangeTrie.branch(TrieBackedRow.encodeUnsignedInt(1),
+                                         TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                         TrieTombstoneMarker.covering(DeletionTime.build(101, now), TrieTombstoneMarker.Kind.COLUMN)));
+        }
+        catch (TrieSpaceExhaustedException e)
+        {
+            throw new AssertionError(e);
+        }
+        assertToBTreeRow(table, List.of(TrieBackedRow.create(table, Util.clustering(table.comparator, 1), data)));
     }
 
     private static void assertToBTreeRow(TableMetadata table, List<Row> rows)
@@ -376,6 +474,36 @@ public class TrieBackedRowTest
     {
         DeletionTime rowDeletion = row.deletion().time();
         return ccd != null && ccd.complexDeletion().supersedes(rowDeletion) ? ccd.complexDeletion() : rowDeletion;
+    }
+
+    @Test
+    public void testPurgeOfEveryCellOfComplexColumnLeavesNoEmptyColumn()
+    {
+        long nowInSec = FBUtilities.nowInSeconds();
+        Row.Builder builder = new TrieBackedRow.Builder(complexMetadata.regularColumns());
+        builder.newRow(Util.clustering(complexMetadata.comparator, 1));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(10, nowInSec));
+        builder.addCell(BufferCell.live(vMetadata, 10, ByteBufferUtil.bytes(1)));
+        builder.addCell(BufferCell.tombstone(mMetadata, 10, nowInSec - 7200, CellPath.create(ByteBufferUtil.bytes(1))));
+        Row purged = builder.build().purge((timestamp, localDeletionTime) -> localDeletionTime < nowInSec - 3600, nowInSec, false);
+        assertEquals(1, purged.columnCount());
+        assertEquals(List.of(vMetadata), Lists.newArrayList(purged.columns()));
+    }
+
+    @Test
+    public void testPurgeOfEveryCellOfComplexColumnKeepsItsDeletion()
+    {
+        long nowInSec = FBUtilities.nowInSeconds();
+        Row.Builder builder = new TrieBackedRow.Builder(complexMetadata.regularColumns());
+        builder.newRow(Util.clustering(complexMetadata.comparator, 1));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(10, nowInSec));
+        builder.addCell(BufferCell.live(vMetadata, 10, ByteBufferUtil.bytes(1)));
+        builder.addComplexDeletion(mMetadata, DeletionTime.build(5, nowInSec));
+        builder.addCell(BufferCell.tombstone(mMetadata, 10, nowInSec - 7200, CellPath.create(ByteBufferUtil.bytes(1))));
+        Row purged = builder.build().purge((timestamp, localDeletionTime) -> localDeletionTime < nowInSec - 3600, nowInSec, false);
+        assertEquals(2, purged.columnCount());
+        assertEquals(List.of(vMetadata, mMetadata), Lists.newArrayList(purged.columns()));
+        assertEquals(DeletionTime.build(5, nowInSec), purged.getComplexColumnData(mMetadata).complexDeletion());
     }
 
     private static List<Cell<?>> cells(ComplexColumnData ccd)

@@ -18,13 +18,22 @@
 package org.apache.cassandra.service;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileStore;
+import java.nio.file.FileSystem;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.FileTime;
+import java.nio.file.spi.FileSystemProvider;
 import java.time.Instant;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.stream.Collectors;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
@@ -32,15 +41,17 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 
 import org.junit.After;
-import org.junit.AfterClass;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.slf4j.LoggerFactory;
 
+import com.vdurmont.semver4j.Semver;
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.config.Config.DiskAccessMode;
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.StartupChecksOptions;
@@ -53,30 +64,41 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.StartupException;
+import org.apache.cassandra.io.filesystem.ForwardingFileSystem;
+import org.apache.cassandra.io.filesystem.ForwardingFileSystemProvider;
+import org.apache.cassandra.io.filesystem.ForwardingPath;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.DataResurrectionCheck.Heartbeat;
 import org.apache.cassandra.utils.Clock;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.util.Collections.singletonList;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_INVALID_LEGACY_SSTABLE_ROOT;
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_LEGACY_SSTABLE_ROOT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_CASSANDRA_TESTTAG;
 import static org.apache.cassandra.io.util.FileUtils.createTempFile;
 import static org.apache.cassandra.service.DataResurrectionCheck.HEARTBEAT_FILE_CONFIG_PROPERTY;
 import static org.apache.cassandra.service.StartupChecks.StartupCheckType.check_data_resurrection;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class StartupChecksTest
 {
     StartupChecks startupChecks;
     Path sstableDir;
-    static File heartbeatFile;
+    File heartbeatFile;
     private ListAppender<ILoggingEvent> testAppender;
 
     StartupChecksOptions options = new StartupChecksOptions();
@@ -84,7 +106,6 @@ public class StartupChecksTest
     @BeforeClass
     public static void setupServer()
     {
-        heartbeatFile = createTempFile("cassandra-heartbeat-", "");
         SchemaLoader.prepareServer();
     }
 
@@ -99,6 +120,8 @@ public class StartupChecksTest
         File dataDir = DatabaseDescriptor.getAllDataFileLocations()[0];
         sstableDir = Paths.get(dataDir.absolutePath(), "Keyspace1", "Standard1");
         Files.createDirectories(sstableDir);
+
+        heartbeatFile = createTempFile("cassandra-heartbeat-" + UUID.randomUUID(), "");
 
         options.enable(check_data_resurrection);
         options.getConfig(check_data_resurrection)
@@ -118,11 +141,6 @@ public class StartupChecksTest
         new File(sstableDir).deleteRecursive();
         ((Logger) LoggerFactory.getLogger(StartupChecks.class)).detachAppender(testAppender);
         testAppender.stop();
-    }
-
-    @AfterClass
-    public static void tearDownClass()
-    {
         heartbeatFile.delete();
     }
 
@@ -155,6 +173,77 @@ public class StartupChecksTest
         Files.createDirectories(systemDir);
         copyInvalidLegacySSTables(systemDir);
         startupChecks.verify(options);
+    }
+
+    @Test
+    public void checkNewerSSTablesInStorageCompatibilityMode() throws Exception
+    {
+        startupChecks = startupChecks.withTest(StartupChecks.checkSSTablesFormat);
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            for (String version : new String[]{ "na", "oa", "da" })
+            {
+                new File(sstableDir).deleteRecursive();
+                Files.createDirectories(sstableDir);
+                copyLegacySSTables(version, sstableDir);
+
+                boolean newer = !version.equals("na");
+                DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+                // as in Apache Cassandra, CASSANDRA_4 refuses big oa but reads bti da
+                testAppender.list.clear();
+                if (version.equals("oa"))
+                    verifyFailure(startupChecks, "newer than storage_compatibility_mode CASSANDRA_4");
+                else
+                    startupChecks.verify(options);
+                assertTrue(testAppender.list.stream().noneMatch(event -> event.getFormattedMessage().contains("sstables of versions newer than a release of storage_compatibility_mode")));
+
+                for (StorageCompatibilityMode compatibilityMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.HCD_1, StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE })
+                {
+                    DatabaseDescriptor.setStorageCompatibilityMode(compatibilityMode);
+                    testAppender.list.clear();
+                    startupChecks.verify(options);
+                    assertEquals(version + " in " + compatibilityMode,
+                                 newer && compatibilityMode == StorageCompatibilityMode.HCD_1,
+                                 testAppender.list.stream().anyMatch(event -> event.getFormattedMessage().contains("sstables of versions newer than a release of storage_compatibility_mode")));
+                }
+            }
+
+            new File(sstableDir).deleteRecursive();
+            Files.createDirectories(sstableDir);
+            copyLegacySSTables("oa", sstableDir);
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+            verifyFailure(startupChecks, "To use this mode, restart with storage_compatibility_mode HCD_1 and the big sstable format, rewrite these sstables " +
+                                         "with nodetool upgradesstables -a, which writes them as nb, then restart with storage_compatibility_mode CASSANDRA_4");
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_1);
+            testAppender.list.clear();
+            startupChecks.verify(options);
+            assertTrue(testAppender.list.stream().anyMatch(event -> Level.WARN == event.getLevel() &&
+                                                                    event.getFormattedMessage().contains("Found 1 sstables of versions newer than a release of storage_compatibility_mode HCD_1 " +
+                                                                                                         "reads (big nb, bti cc), in Keyspace1.Standard1. A downgrade to such a release " +
+                                                                                                         "isn't possible while they exist; see NEWS.txt for how to rewrite them")));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
+    @Test
+    public void failStartupIfInvalidSSTableOfNewerVersionFound() throws Exception
+    {
+        startupChecks = startupChecks.withTest(StartupChecks.checkSSTablesFormat);
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        Files.write(sstableDir.resolve("oa-badid-big-Data.db"), new byte[0]);
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+            verifyFailure(startupChecks, "Detected unreadable sstables");
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 
     @Test
@@ -237,6 +326,163 @@ public class StartupChecksTest
         startupChecks.withTest(check);
 
         verifyFailure(startupChecks, "Invalid tables: abc.def");
+    }
+
+    @Test
+    public void testDataResurrectionCheckLastModifiedFallback() throws Exception
+    {
+        DataResurrectionCheck check = new DataResurrectionCheck() {
+            @Override
+            List<String> getKeyspaces()
+            {
+                return singletonList("test_ks");
+            }
+
+            @Override
+            List<TableGCPeriod> getTablesGcPeriods(String userKeyspace)
+            {
+                return singletonList(new TableGCPeriod("test_table", 10));
+            }
+        };
+
+        int originalHintWindow = DatabaseDescriptor.getMaxHintWindow();
+        try
+        {
+            DatabaseDescriptor.setMaxHintWindow(5 * 1000);
+
+            // Empty file
+            Files.write(heartbeatFile.toPath(), "".getBytes(StandardCharsets.UTF_8));
+            Instant recentTimestamp = Instant.ofEpochMilli(Clock.Global.currentTimeMillis());
+            Files.setLastModifiedTime(heartbeatFile.toPath(), FileTime.from(recentTimestamp));
+
+            startupChecks.withTest(check);
+            verifySuccess(startupChecks);
+        }
+        finally
+        {
+            DatabaseDescriptor.setMaxHintWindow(originalHintWindow);
+        }
+    }
+
+    private void verifySuccess(StartupChecks tests) {
+        try
+        {
+            tests.verify(options);
+        }
+        catch (StartupException e)
+        {
+            fail("Failed startup check with error: " + e.getMessage());
+        }
+    }
+
+    @Test
+    public void testKernelBug1057843Check() throws Exception
+    {
+        Assume.assumeTrue(DatabaseDescriptor.getCommitLogCompression() == null); // we would not be able to enable direct io otherwise
+        testKernelBug1057843Check("ext4", DiskAccessMode.direct, new Semver("6.1.63.1-generic"), false);
+        testKernelBug1057843Check("ext4", DiskAccessMode.direct, new Semver("6.1.64.1-generic"), true);
+        testKernelBug1057843Check("ext4", DiskAccessMode.direct, new Semver("6.1.65.1-generic"), true);
+        testKernelBug1057843Check("ext4", DiskAccessMode.direct, new Semver("6.1.66.1-generic"), false);
+        testKernelBug1057843Check("tmpfs", DiskAccessMode.direct, new Semver("6.1.64.1-generic"), false);
+        testKernelBug1057843Check("ext4", DiskAccessMode.mmap, new Semver("6.1.64.1-generic"), false);
+    }
+
+    private <R> void withPathOverriddingFileSystem(Map<String, String> pathOverrides, Callable<? extends R> callable) throws Exception
+    {
+        Map<String, FileStore> fileStores = Set.copyOf(pathOverrides.values()).stream().collect(Collectors.toMap(s -> s, s -> {
+            FileStore fs = mock(FileStore.class);
+            when(fs.type()).thenReturn(s);
+            return fs;
+        }));
+        FileSystem savedFileSystem = File.unsafeGetFilesystem();
+        try
+        {
+            ForwardingFileSystemProvider fsp = new ForwardingFileSystemProvider(savedFileSystem.provider())
+            {
+                @Override
+                public FileStore getFileStore(Path path) throws IOException
+                {
+                    String override = pathOverrides.get(path.toString());
+                    if (override != null)
+                        return fileStores.get(override);
+
+                    return super.getFileStore(path);
+                }
+            };
+
+            ForwardingFileSystem fs = new ForwardingFileSystem(File.unsafeGetFilesystem())
+            {
+                private final FileSystem thisFileSystem = this;
+
+                @Override
+                public FileSystemProvider provider()
+                {
+                    return fsp;
+                }
+
+                @Override
+                protected Path wrap(Path p)
+                {
+                    return new ForwardingPath(p)
+                    {
+                        @Override
+                        public FileSystem getFileSystem()
+                        {
+                            return thisFileSystem;
+                        }
+                    };
+                }
+            };
+            File.unsafeSetFilesystem(fs);
+            callable.call();
+        }
+        finally
+        {
+            File.unsafeSetFilesystem(savedFileSystem);
+        }
+    }
+
+    private void testKernelBug1057843Check(String fsType, DiskAccessMode diskAccessMode, Semver kernelVersion, boolean expectToFail) throws Exception
+    {
+        File commitLogLocation = new File(Files.createTempDirectory("testKernelBugCheck"));
+
+        File savedCommitLogLocation = DatabaseDescriptor.getCommitLogLocation();
+        DiskAccessMode savedCommitLogWriteDiskAccessMode = DatabaseDescriptor.getCommitLogWriteDiskAccessMode();
+        Semver savedKernelVersion = FBUtilities.getKernelVersion();
+        try
+        {
+            DatabaseDescriptor.setCommitLogLocation(commitLogLocation);
+            DatabaseDescriptor.setCommitLogWriteDiskAccessMode(diskAccessMode);
+            DatabaseDescriptor.initializeCommitLogDiskAccessMode();
+            assertThat(DatabaseDescriptor.getCommitLogWriteDiskAccessMode()).isEqualTo(diskAccessMode);
+            FBUtilities.setKernelVersionSupplier(() -> kernelVersion);
+            withPathOverriddingFileSystem(Map.of(commitLogLocation.path(), fsType), () -> {
+                // the location is a File, whose path stays on the file system it was created on
+                DatabaseDescriptor.setCommitLogLocation(new File(commitLogLocation.path()));
+                if (expectToFail)
+                    assertThatExceptionOfType(StartupException.class).isThrownBy(() -> StartupChecks.checkKernelBug1057843.execute(options));
+                else
+                    StartupChecks.checkKernelBug1057843.execute(options);
+                return null;
+            });
+        }
+        finally
+        {
+            DatabaseDescriptor.setCommitLogLocation(savedCommitLogLocation);
+            DatabaseDescriptor.setCommitLogWriteDiskAccessMode(savedCommitLogWriteDiskAccessMode);
+            DatabaseDescriptor.initializeCommitLogDiskAccessMode();
+            FBUtilities.setKernelVersionSupplier(() -> savedKernelVersion);
+        }
+    }
+
+    private void copyLegacySSTables(String version, Path targetDir) throws IOException
+    {
+        File legacySSTableDir = new File(Paths.get(TEST_LEGACY_SSTABLE_ROOT.getString(),
+                                                   version,
+                                                   "legacy_tables",
+                                                   String.format("legacy_%s_simple", version)));
+        for (File f : legacySSTableDir.tryList())
+            Files.copy(f.toPath(), targetDir.resolve(f.name()));
     }
 
     private void copyInvalidLegacySSTables(Path targetDir) throws IOException

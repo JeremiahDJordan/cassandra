@@ -48,6 +48,7 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.internal.CassandraIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -222,7 +223,7 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         IndexMetadata index = IndexMetadata.fromIndexTargets(indexTargets, name, kind, options);
 
         String className = index.getIndexClassName();
-        if (isUnknownCustomIndexCreateStatement() && INDEX_UNKNOWN_IGNORE.getBoolean())
+        if (INDEX_UNKNOWN_IGNORE.getBoolean() && isUnknownCustomIndexCreateStatement())
         {
             logger.error("Cannot find index type {}, but '{}' is true so ignoring index {} creation",
                          className, INDEX_UNKNOWN_IGNORE.getKey(), indexName);
@@ -259,8 +260,24 @@ public final class CreateIndexStatement extends AlterSchemaStatement
             throw ire(INDEX_DUPLICATE_OF_EXISTING, index.name, equalIndex.name);
         }
 
+        // SAI can't search the vectors that are the elements of a collection, and SAI ANN indexes are only created on
+        // vectors of floats. Both are checked before the table is validated, which would reject a single-dimension
+        // vector with cosine similarity first.
+        if (guardRails == IndexGuardrails.SAI)
+        {
+            for (IndexTarget target : indexTargets)
+                StorageAttachedIndex.validateVectorTarget(table.getColumn(target.column), target.type);
+        }
+
         TableMetadata newTable = table.withSwapped(table.indexes.with(index));
-        newTable.validate();
+        newTable.validate(table);
+
+        // SAI indexes on blob values (CASSANDRA-20012) are only created once every node supports them
+        if (guardRails == IndexGuardrails.SAI)
+            StorageAttachedIndex.validateSupportedByAllNodes(table, index);
+
+        if (StorageAttachedIndex.isStorageAttachedIndexClass(className))
+            StorageAttachedIndex.validateNoBuildOfDroppedIndex(table, index.name);
 
         return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.tables.withSwapped(newTable)));
     }
@@ -270,7 +287,7 @@ public final class CreateIndexStatement extends AlterSchemaStatement
     {
         if (isDseIndexCreateStatement())
             return ImmutableSet.of(String.format(DSE_INDEX_WARNING, indexName, attrs.customClass));
-        if (isUnknownCustomIndexCreateStatement() && INDEX_UNKNOWN_IGNORE.getBoolean())
+        if (INDEX_UNKNOWN_IGNORE.getBoolean() && isUnknownCustomIndexCreateStatement())
             return ImmutableSet.of(String.format(UNKNOWN_INDEX_WARNING, indexName, attrs.customClass));
 
         return ImmutableSet.of();
@@ -293,9 +310,9 @@ public final class CreateIndexStatement extends AlterSchemaStatement
     {
         try
         {
-            // mimic what IndexMetadata.validate(..) does
+            // only a class that isn't found is unknown; IndexMetadata.validate(..) rejects a class that isn't an Index
             if (attrs.isCustom)
-                FBUtilities.classForName(IndexMetadata.expandAliases(attrs.customClass), "custom indexer");
+                FBUtilities.classForName(IndexMetadata.expandAliases(attrs.customClass), Object.class, "custom indexer");
             return false;
         }
         catch (ConfigurationException ex)
@@ -420,13 +437,17 @@ public final class CreateIndexStatement extends AlterSchemaStatement
                 throw ire(KEYSPACE_DOES_NOT_MATCH_INDEX, keyspaceName, tableName);
 
             // Set the configured default 2i implementation if one isn't specified with USING:
-            if (attrs.customClass == null)
+            if (attrs.customClass == null && !attrs.isClassSpecified)
             {
                 if (DatabaseDescriptor.getDefaultSecondaryIndexEnabled())
                     attrs.customClass = DatabaseDescriptor.getDefaultSecondaryIndex();
                 else
                     // However, operators may require an implementation be specified
                     throw ire(MUST_SPECIFY_INDEX_IMPLEMENTATION);
+            }
+            else
+            {
+                attrs.isClassSpecified = true;
             }
 
             // If we explicitly specify the index type "legacy_local_table", we can just clear the custom class, and the

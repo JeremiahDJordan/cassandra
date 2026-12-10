@@ -19,7 +19,6 @@
 package org.apache.cassandra.index.sai.utils;
 
 import java.nio.ByteBuffer;
-import java.util.Arrays;
 
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import org.apache.cassandra.db.memtable.Memtable;
@@ -65,14 +64,13 @@ public class PrimaryKeyWithByteComparable extends PrimaryKeyWithSortKey
     {
         if (context.isLiteral())
         {
-            ByteSource byteSource = byteComparable.asComparableBytes(TypeUtil.BYTE_COMPARABLE_VERSION);
+            ByteSource byteSource = TypeUtil.termBytes(byteComparable);
             byte[] indexedValue = ByteSourceInverse.readBytes(byteSource);
-            byte[] liveValue = ByteBufferUtil.getArray(value);
-            return Arrays.compare(indexedValue, liveValue) == 0;
+            return ByteBufferUtil.compare(indexedValue, value) == 0;
         }
         else
         {
-            var peekableBytes = ByteSource.peekable(byteComparable.asComparableBytes(TypeUtil.BYTE_COMPARABLE_VERSION));
+            var peekableBytes = ByteSource.peekable(TypeUtil.termBytes(byteComparable));
             var bytes = context.getValidator().fromComparableBytes(peekableBytes, TypeUtil.BYTE_COMPARABLE_VERSION);
             return value.compareTo(bytes) == 0;
         }
@@ -84,7 +82,7 @@ public class PrimaryKeyWithByteComparable extends PrimaryKeyWithSortKey
         if (!(o instanceof PrimaryKeyWithByteComparable))
             throw new IllegalArgumentException("Cannot compare PrimaryKeyWithByteComparable with " + o.getClass().getSimpleName());
 
-        return ByteComparable.compare(byteComparable, ((PrimaryKeyWithByteComparable) o).byteComparable, TypeUtil.BYTE_COMPARABLE_VERSION);
+        return ByteSource.compare(TypeUtil.termBytes(byteComparable), TypeUtil.termBytes(((PrimaryKeyWithByteComparable) o).byteComparable));
     }
 
     @Override

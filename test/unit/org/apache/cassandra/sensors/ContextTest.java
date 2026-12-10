@@ -18,6 +18,11 @@ package org.apache.cassandra.sensors;
 
 import org.junit.Test;
 
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.schema.TableMetadata;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class ContextTest
@@ -111,11 +116,33 @@ public class ContextTest
     }
 
     @Test
+    public void testTableContextFromTableMetadata()
+    {
+        TableMetadata table = tableMetadata(TableId.generate());
+        Context ctx = Context.from(table);
+        assertThat(ctx).isEqualTo(new Context("ks", "tbl", table.id.toString()));
+        assertThat(Context.from(table)).isSameAs(ctx);
+
+        // a table dropped and re-created with the same name has a new id
+        TableMetadata recreated = tableMetadata(TableId.generate());
+        assertThat(Context.from(recreated)).isEqualTo(new Context("ks", "tbl", recreated.id.toString()))
+                                           .isNotEqualTo(ctx);
+    }
+
+    @Test
     public void testTableContextNotEqualToFromContext()
     {
         RequestSensors sensors = new ActiveRequestSensors();
         Context tableCtx = new Context("ks", "tbl", "uuid-1");
         assertThat(tableCtx).isNotEqualTo(Context.from(sensors));
         assertThat(Context.from(sensors)).isNotEqualTo(tableCtx);
+    }
+
+    private static TableMetadata tableMetadata(TableId id)
+    {
+        return TableMetadata.builder("ks", "tbl", id)
+                            .partitioner(Murmur3Partitioner.instance)
+                            .addPartitionKeyColumn("k", Int32Type.instance)
+                            .build();
     }
 }

@@ -38,8 +38,19 @@ public class CompressionUpgradeTest extends UpgradeTestBase
     @Test
     public void testCompressors() throws Throwable
     {
+        testCompressors(new TestCase().upgradesToCurrentFrom(OLDEST));
+    }
+
+    @Test
+    public void testCompressorsFromDataStax40() throws Throwable
+    {
+        testCompressors(new TestCase().upgradesToCurrentFromDataStax40());
+    }
+
+    private void testCompressors(TestCase testCase) throws Throwable
+    {
         String[][] zstdQueries = forZstd();
-        run(new String[][]{
+        run(testCase, new String[][]{
         zstdQueries[0], // min
         zstdQueries[1], // max
         zstdQueries[2], // default
@@ -83,13 +94,12 @@ public class CompressionUpgradeTest extends UpgradeTestBase
         };
     }
 
-    private void run(String[][] queries) throws Throwable
+    private void run(TestCase testCase, String[][] queries) throws Throwable
     {
-        new TestCase()
+        testCase
         .nodes(2)
         .nodesToUpgrade(1)
         .withConfig((cfg) -> cfg.with(NETWORK, GOSSIP))
-        .upgradesToCurrentFrom(OLDEST)
         .setup((cluster) -> {
             for (int i = 0; i < queries.length; i++)
             {

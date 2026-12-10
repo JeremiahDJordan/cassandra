@@ -755,6 +755,7 @@ class TestCqlshCompletion(CqlshCompletionCase):
                                      'sstable_growth', 'max_sstables_to_compact',
                                      'enabled', 'expired_sstable_check_frequency_seconds',
                                      'unsafe_aggressive_sstable_expiration', 'overlap_inclusion_method',
+                                     'max_sstables_per_shard_factor',
                                      'tombstone_threshold', 'tombstone_compaction_interval',
                                      'unchecked_tombstone_compaction', 'provide_overlapping_tombstones',
                                      'max_threshold', 'only_purge_repaired_tombstones'])
@@ -1097,3 +1098,33 @@ class TestCqlshCompletion(CqlshCompletionCase):
         self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 WITH a', immediate='nn_options = { ',)
         self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 WITH i', immediate='ncluded_indexes = { ',)
         self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 WITH e', immediate='xcluded_indexes = { ',)
+
+
+class FakeUsersSession(object):
+    def __init__(self, names):
+        self.names = names
+
+    def execute(self, query):
+        assert query == 'LIST USERS'
+        return [{'name': name} for name in self.names]
+
+
+class FakeUsersConnection(object):
+    def __init__(self, names):
+        self.session = FakeUsersSession(names)
+
+
+class TestCqlshUserNameCompletion(BaseTestCase):
+
+    def test_complete_in_alter_and_drop_user(self):
+        # user names can't be quoted names, and no keyword, such as user, is an identifier there, so the names that
+        # aren't plain identifiers or are keywords complete as string literals
+        cass = FakeUsersConnection(['jane', 'Jane Doe', "o'brien", 'user', 'ann', 'like', 'per', 'true'])
+        for statement, keywords in (('ALTER USER ', ['IF']), ('DROP USER IF EXISTS ', [])):
+            self.assertCountEqual(CqlRuleSet.cql_complete(statement, '', cassandra_conn=cass),
+                                  keywords + ['jane', "'Jane Doe'", "'o''brien'", "'user'", "'ann'", "'like'", "'per'",
+                                              "'true'"])
+            # a single completion comes with what follows it, a space or the closing ;
+            for prefix, name in (('ja', 'jane'), ("'Jane", "'Jane Doe'"), ("'us", "'user'")):
+                completions = CqlRuleSet.cql_complete(statement, prefix, cassandra_conn=cass)
+                self.assertEqual([c.rstrip(' ;') for c in completions], [name])

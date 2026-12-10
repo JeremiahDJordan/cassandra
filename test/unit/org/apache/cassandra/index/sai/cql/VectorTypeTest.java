@@ -34,8 +34,6 @@ import org.junit.runners.Parameterized;
 import io.github.jbellis.jvector.graph.GraphSearcher;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import org.apache.cassandra.cql3.UntypedResultSet;
-import org.apache.cassandra.db.ColumnFamilyStore;
-import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -57,45 +55,6 @@ import static org.junit.Assert.assertTrue;
 @RunWith(Parameterized.class)
 public class VectorTypeTest extends VectorTester.VersionedWithChecksums
 {
-    // Flag to skip checksum verification for tests that use V3 format vector indexes
-    private boolean skipChecksumForVectorTests = false;
-    
-    @Override
-    public void flush()
-    {
-        // V3 format doesn't support checksums for vector indexes
-        // Call the grandparent's flush to skip VersionedWithChecksums' checksum verification
-        if (skipChecksumForVectorTests)
-        {
-            // Call the base flush() directly, skipping checksum verification
-            // We need to call through the Versioned class
-            Keyspace.open(KEYSPACE).getColumnFamilyStore(currentTable()).forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
-        }
-        else
-        {
-            // Normal path with checksum verification
-            super.flush();
-        }
-    }
-    
-    @Override
-    public void compact()
-    {
-        // V3 format doesn't support checksums for vector indexes
-        // Call the grandparent's compact to skip VersionedWithChecksums' checksum verification
-        if (skipChecksumForVectorTests)
-        {
-            // Call the base compact() directly, skipping checksum verification
-            ColumnFamilyStore store = Keyspace.open(KEYSPACE).getColumnFamilyStore(currentTable());
-            store.forceMajorCompaction();
-        }
-        else
-        {
-            // Normal path with checksum verification
-            super.compact();
-        }
-    }
-    
     @Test
     public void endToEndTest()
     {
@@ -1014,9 +973,6 @@ public class VectorTypeTest extends VectorTester.VersionedWithChecksums
     {
         // jvector version is tied to sai version, so the test parameterization covers all relevant cases.
         // Configure the version to ensure we don't fail for settings that are unsupported on earlier versions of jvector
-        
-        // V3 format doesn't support checksums for vector indexes
-        skipChecksumForVectorTests = true;
 
         // This test ensures that we can set and retrieve new jvector parameters
         // (neighborhood_overflow, alpha, enable_hierarchy), and that they are honored at index build time.
@@ -1196,6 +1152,65 @@ public class VectorTypeTest extends VectorTester.VersionedWithChecksums
             // Run a search on each as a sanity check
             assertRowCount(execute("SELECT pk FROM %s ORDER BY val1 ANN OF ? LIMIT 10", randomVectorBoxed(128)), 10);
             assertRowCount(execute("SELECT pk FROM %s ORDER BY val2 ANN OF ? LIMIT 10", randomVectorBoxed(128)), 10);
+        });
+    }
+
+    /**
+     * ANN with a partition restriction and a map entry predicate, when another partition gets a matching row
+     * (CASSANDRA-19404).
+     */
+    @Test
+    public void multiPartitionUpdateMultiIndexTest()
+    {
+        createTable("CREATE TABLE %s (pk int, row_v vector<float, 2>, metadata map<text, text>, PRIMARY KEY(pk))");
+        createIndex("CREATE CUSTOM INDEX ON %s(entries(metadata)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(row_v) USING 'StorageAttachedIndex'");
+
+        String select = "SELECT * FROM %s WHERE metadata['map_k'] = 'map_v' AND pk = 0 ORDER BY row_v ann of [0.1, 0.2] LIMIT 4";
+        assertRows(execute(select));
+
+        execute("INSERT INTO %s (pk, metadata, row_v) VALUES (0, {'map_k' : 'map_v'}, [0.11, 0.19])");
+        Object[] row = row(0, map("map_k", "map_v"), vector(0.11f, 0.19f));
+        assertRows(execute(select), row);
+
+        execute("INSERT INTO %s (pk, metadata, row_v) VALUES (10, {'map_k' : 'map_v'}, [0.11, 0.19])");
+        assertRows(execute(select), row);
+    }
+
+    /** ANN on a static vector column returns every row of the partitions (CASSANDRA-20086). */
+    @Test
+    public void testStaticVectorColumnIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, val vector<float, 2> static, PRIMARY KEY(pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+
+        execute("INSERT INTO %s (pk, ck, val) VALUES (0, 1, [1,0])");
+        execute("INSERT INTO %s (pk, ck)      VALUES (0, 2)");
+        execute("INSERT INTO %s (pk, ck, val) VALUES (1, 3, [0,-1])");
+        execute("INSERT INTO %s (pk, ck, val) VALUES (2, 4, [0,1])");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT ck FROM %s ORDER BY val ANN OF [0,1] LIMIT 3"), row(4), row(1), row(2));
+            assertRows(execute("SELECT ck FROM %s ORDER BY val ANN OF [0,1] LIMIT 2"), row(4), row(1));
+        });
+    }
+
+    /**
+     * A hybrid query matching many keys: the planner picks the strategy, only the result is checked (CASSANDRA-20086).
+     */
+    @Test
+    public void testHybridQueryMatchingManyKeys() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int primary key, i int, val vector<float, 2>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(i) USING 'StorageAttachedIndex'");
+
+        for (int i = 1; i <= 100; i++)
+            execute("INSERT INTO %s (pk, i, val) VALUES (?, ?, [1,0])", i, i);
+
+        beforeAndAfterFlush(() -> {
+            UntypedResultSet rows = execute("SELECT pk FROM %s WHERE i < ? ORDER BY val ANN OF [0,1] LIMIT 3", 20);
+            assertRowCount(rows, 3);
         });
     }
 }

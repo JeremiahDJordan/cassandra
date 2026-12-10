@@ -22,6 +22,7 @@ package org.apache.cassandra.cql3.validation.operations;
 import java.io.IOException;
 import java.util.Collections;
 
+import com.google.common.collect.Iterables;
 import org.junit.After;
 import org.junit.Assume;
 import org.junit.Before;
@@ -37,6 +38,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ExpirationDateOverflowHandling;
 import org.apache.cassandra.db.ExpirationDateOverflowHandling.ExpirationDateOverflowPolicy;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.compaction.CompactionController;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.Int32Type;
@@ -45,7 +47,9 @@ import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.io.sstable.IScrubber;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.apache.cassandra.io.util.FileOutputStreamPlus;
@@ -73,6 +77,7 @@ public class TTLTest extends CQLTester
     public static final String SIMPLE_CLUSTERING = "table2";
     public static final String COMPLEX_NOCLUSTERING = "table3";
     public static final String COMPLEX_CLUSTERING = "table4";
+    public static final String SIMPLE_NOCLUSTERING_VALID_AND_OVERFLOWED = "table5";
     private Config.CorruptedTombstoneStrategy corruptTombstoneStrategy;
 
     // We should start applying overflow policies depending on supported sstable formats. Either in year 2038 or 2086
@@ -251,6 +256,55 @@ public class TTLTest extends CQLTester
     }
 
     @Test
+    public void testImprovedMaxTTLFullyExpiredSSTables() throws Throwable
+    {
+        Assume.assumeFalse(DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5));
+        SSTableFormat<?, ?> previousFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        try
+        {
+            for (SSTableFormat<?, ?> format : DatabaseDescriptor.getSSTableFormats().values())
+            {
+                DatabaseDescriptor.setSelectedSSTableFormat(format);
+                createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+                disableCompaction();
+                long t0 = Clock.Global.currentTimeMillis() / 1000;
+                execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 1) USING TTL " + MAX_TTL);
+                flush();
+                execute("INSERT INTO %s (k, c, v) VALUES (1, 2, 2) USING TTL " + MAX_TTL);
+                flush();
+                ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+                for (SSTableReader flushed : cfs.getLiveSSTables())
+                    flushed.reloadSSTableMetadata();
+                compact();
+                long t1 = Clock.Global.currentTimeMillis() / 1000;
+
+                SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+                sstable.reloadSSTableMetadata();
+                Version version = sstable.descriptor.version;
+                if (version.hasUIntDeletionTime())
+                    assertThat(sstable.getMaxLocalDeletionTime()).as(version.toFormatAndVersionString()).isBetween(t0 + MAX_TTL, t1 + MAX_TTL);
+                else
+                    assertThat(sstable.getMaxLocalDeletionTime()).as(version.toFormatAndVersionString()).isEqualTo(CellData.NO_DELETION_TIME);
+
+                long afterCap = CellData.MAX_DELETION_TIME_2038_LEGACY_CAP + 1L;
+                assertThat(CompactionController.getFullyExpiredSSTables(cfs, cfs.getLiveSSTables(), c -> Collections.emptySet(), afterCap))
+                .as(version.toFormatAndVersionString())
+                .isEmpty();
+                // versions without unsigned deletion times can't hold the max
+                assertThat(CompactionController.getFullyExpiredSSTables(cfs, cfs.getLiveSSTables(), c -> Collections.emptySet(), t1 + MAX_TTL + 1))
+                .as(version.toFormatAndVersionString())
+                .hasSize(version.hasUIntDeletionTime() ? 1 : 0);
+
+                assertRows(execute("SELECT c, v FROM %s WHERE k = 1"), row(1, 1), row(2, 2));
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(previousFormat);
+        }
+    }
+
+    @Test
     public void testRecoverOverflowedExpirationWithScrub() throws Throwable
     {
         // this tests writes corrupt tombstones on purpose, disable the strategy:
@@ -262,6 +316,51 @@ public class TTLTest extends CQLTester
         baseTestRecoverOverflowedExpiration(false, true, false);
         baseTestRecoverOverflowedExpiration(false, true, true);
         // we reset the corrupted ts strategy after each test in @After above
+    }
+
+    @Test
+    public void testValidExpirationNextToOverflowedOne() throws Throwable
+    {
+        DatabaseDescriptor.setCorruptedTombstoneStrategy(Config.CorruptedTombstoneStrategy.disabled);
+        testValidExpirationNextToOverflowedOne(false, false);
+        testValidExpirationNextToOverflowedOne(true, false);
+        testValidExpirationNextToOverflowedOne(true, true);
+    }
+
+    /**
+     * Loads an nb sstable written by 4.1 holding an overflowed expiration time (k = 1), a valid one expiring at
+     * 2038-01-19T03:14:06Z (k = 2) and a deleted cell (k = 3), so its minimum local deletion time is negative.
+     */
+    private void testValidExpirationNextToOverflowedOne(boolean runScrub, boolean reinsertOverflowedTTL) throws Throwable
+    {
+        createTable(true, false);
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        copySSTablesToTableDir(currentTable(), SIMPLE_NOCLUSTERING_VALID_AND_OVERFLOWED);
+        cfs.loadNewSSTables();
+
+        if (runScrub)
+            cfs.scrub(true, IScrubber.options().checkData().reinsertOverflowedTTLRows(reinsertOverflowedTTL).build(), 1);
+        assertValidExpirationNextToOverflowedOne(runScrub, reinsertOverflowedTTL);
+
+        cfs.forceMajorCompaction();
+        assertValidExpirationNextToOverflowedOne(runScrub, reinsertOverflowedTTL);
+    }
+
+    private void assertValidExpirationNextToOverflowedOne(boolean runScrub, boolean reinsertOverflowedTTL) throws Throwable
+    {
+        assertRows(execute("SELECT k, a, b FROM %s WHERE k IN (2, 3)"), row(2, 2, 2), row(3, 3, null));
+        long now = Clock.Global.currentTimeMillis() / 1000;
+        assertThat(now + execute("SELECT ttl(b) FROM %s WHERE k = 2").one().getInt("ttl(b)")).isCloseTo(Integer.MAX_VALUE - 1, Offset.offset(5L));
+
+        if (reinsertOverflowedTTL)
+        {
+            assertRows(execute("SELECT k, a, b FROM %s WHERE k = 1"), row(1, 1, 1));
+            assertThat(execute("SELECT ttl(b) FROM %s WHERE k = 1").one().getInt("ttl(b)")).isPositive();
+        }
+        else if (runScrub)
+        {
+            assertEmpty(execute("SELECT * FROM %s WHERE k = 1"));
+        }
     }
 
     public void testCapExpirationDateOverflowPolicy(ExpirationDateOverflowHandling.ExpirationDateOverflowPolicy policy) throws Throwable
@@ -431,9 +530,14 @@ public class TTLTest extends CQLTester
             if (reinsertOverflowedTTL)
             {
                 if (simple)
+                {
                     assertRows(execute("SELECT * from %s"), row(1, 1, 1), row(2, 2, null));
+                    assertThat(execute("SELECT ttl(b) FROM %s WHERE k = 1").one().getInt("ttl(b)")).isPositive();
+                }
                 else
+                {
                     assertRows(execute("SELECT * from %s"), row(1, 1, set("v11", "v12", "v13", "v14")), row(2, 2, set("v21", "v22", "v23", "v24")));
+                }
 
                 cfs.forceMajorCompaction();
 
@@ -482,17 +586,17 @@ public class TTLTest extends CQLTester
 
     private void copySSTablesToTableDir(String table, boolean simple, boolean clustering) throws IOException
     {
+        copySSTablesToTableDir(table, getTableName(simple, clustering));
+    }
+
+    private void copySSTablesToTableDir(String table, String sourceTable) throws IOException
+    {
         File destDir = Keyspace.open(keyspace()).getColumnFamilyStore(table).getDirectories().getCFDirectories().iterator().next();
-        File sourceDir = getTableDir(table, simple, clustering);
+        File sourceDir = new File(String.format(NEGATIVE_LOCAL_EXPIRATION_TEST_DIR, sourceTable));
         for (File file : sourceDir.tryList())
         {
             copyFile(file, destDir);
         }
-    }
-
-    private static File getTableDir(String table, boolean simple, boolean clustering)
-    {
-        return new File(String.format(NEGATIVE_LOCAL_EXPIRATION_TEST_DIR, getTableName(simple, clustering)));
     }
 
     private static void copyFile(File src, File dest) throws IOException

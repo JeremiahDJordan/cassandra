@@ -63,6 +63,7 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.github.jamm.Unmetered;
@@ -185,6 +186,8 @@ public class TableMetadata implements SchemaElement
 
     // performance hacks; TODO see if all are really necessary
     public final DataResource resource;
+    // built on first use, as the metadata is only validated after it is built
+    private Context sensorsContext;
 
     protected TableMetadata(Builder builder)
     {
@@ -223,6 +226,14 @@ public class TableMetadata implements SchemaElement
         comparator = new ClusteringComparator(transform(clusteringColumns, c -> c.type));
 
         resource = DataResource.table(keyspace, name);
+    }
+
+    public Context sensorsContext()
+    {
+        Context context = sensorsContext;
+        if (context == null)
+            sensorsContext = context = new Context(keyspace, name, id.toString());
+        return context;
     }
 
     public static Builder builder(String keyspace, String table)
@@ -500,15 +511,36 @@ public class TableMetadata implements SchemaElement
         return false;
     }
 
-    public void validate()
+    public final void validate()
     {
-        KeyspaceMetadata.validateKeyspaceName(keyspace, this::prepareConfigurationException);
+        validate(null);
+    }
+
+    /**
+     * Validates this table as the result of a schema change.
+     *
+     * @param previous the table before the schema change (the base table for a new view), or {@code null} for a new
+     *                 table. A column that has durations where values are sorted in {@code previous} can keep them, so
+     *                 that such a table, its keyspace and its types can still be altered; it cannot get another one,
+     *                 and new columns cannot have one.
+     */
+    public void validate(@Nullable TableMetadata previous)
+    {
+        KeyspaceMetadata.validateKeyspaceName(keyspace, message -> prepareConfigurationException("%s", message));
 
         validateTableName();
 
         params.validate();
 
-        columns().forEach(c -> c.validate(isCounter()));
+        for (ColumnMetadata column : columns())
+        {
+            ColumnMetadata before = previous == null ? null : previous.getColumn(column.name);
+            boolean keepsSortedDurations = before != null
+                                           && before.isPrimaryKeyColumn() == column.isPrimaryKeyColumn()
+                                           && column.type.sortedDurations(column.isPrimaryKeyColumn())
+                                              <= before.type.sortedDurations(before.isPrimaryKeyColumn());
+            column.validate(isCounter(), keepsSortedDurations);
+        }
 
         // All tables should have a partition key
         if (partitionKeyColumns.isEmpty())
@@ -1804,9 +1836,10 @@ public class TableMetadata implements SchemaElement
             return compactValueColumn.type instanceof EmptyType;
         }
 
-        public void validate()
+        @Override
+        public void validate(@Nullable TableMetadata previous)
         {
-            super.validate();
+            super.validate(previous);
 
             // A compact table should always have a clustering
             if (!Flag.isCQLTable(flags) && clusteringColumns.isEmpty())

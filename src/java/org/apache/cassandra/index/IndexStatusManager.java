@@ -24,6 +24,8 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -44,7 +46,7 @@ import org.apache.cassandra.locator.Endpoints;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.service.StorageService;
-import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
@@ -81,12 +83,10 @@ public class IndexStatusManager
      * @param keyspace to be queried
      * @param indexQueryPlan index query plan used in the read command
      * @param level consistency level of read command
+     * @param queryableNonSucceeded collects the queryable endpoints whose indexes are not all built
      */
-    public <E extends Endpoints<E>> E filterForQuery(E liveEndpoints, Keyspace keyspace, Index.QueryPlan indexQueryPlan, ConsistencyLevel level)
+    public <E extends Endpoints<E>> E filterForQuery(E liveEndpoints, Keyspace keyspace, Index.QueryPlan indexQueryPlan, ConsistencyLevel level, Set<Replica> queryableNonSucceeded)
     {
-        // UNKNOWN states are transient/rare; only a few replicas should have this state at any time. See CASSANDRA-19400
-        Set<Replica> queryableNonSucceeded = new HashSet<>(4);
-
         Map<InetAddressAndPort, Index.Status> indexStatusMap = new HashMap<>();
 
         E queryableEndpoints = liveEndpoints.filter(replica -> {
@@ -110,10 +110,6 @@ public class IndexStatusManager
 
             return true;
         });
-
-        // deprioritize replicas with queryable but non-succeeded indexes
-        if (!queryableNonSucceeded.isEmpty() && queryableNonSucceeded.size() != queryableEndpoints.size())
-            queryableEndpoints = queryableEndpoints.sorted(Comparator.comparingInt(e -> queryableNonSucceeded.contains(e) ? 1 : -1));
 
         int initial = liveEndpoints.size();
         int filtered = queryableEndpoints.size();
@@ -139,6 +135,22 @@ public class IndexStatusManager
                 throw new ReadFailureException(level, filtered, required, false, failureReasons);
             }
         }
+
+        return queryableEndpoints;
+    }
+
+    /**
+     * Move the endpoints that {@link #filterForQuery} found queryable but not all built behind the others,
+     * keeping the order within each group.
+     *
+     * @param queryableEndpoints endpoints returned by {@link #filterForQuery}, in any order
+     * @param queryableNonSucceeded the endpoints {@link #filterForQuery} collected as not all built
+     */
+    public static <E extends Endpoints<E>> E prioritizeForQuery(E queryableEndpoints, Set<Replica> queryableNonSucceeded)
+    {
+        // deprioritize replicas with queryable but non-succeeded indexes
+        if (!queryableNonSucceeded.isEmpty() && queryableNonSucceeded.size() != queryableEndpoints.size())
+            return queryableEndpoints.sorted(Comparator.comparingInt(e -> queryableNonSucceeded.contains(e) ? 1 : -1));
 
         return queryableEndpoints;
     }
@@ -199,8 +211,7 @@ public class IndexStatusManager
             // logged and this causes a number of dtests to fail.
             if (Gossiper.instance.isEnabled())
             {
-                CassandraVersion minVersion = Gossiper.instance.getMinVersion();
-                String newSerializedStatusMap = IndexStatusFormat.toSerializedFormat(minVersion, statusMap);
+                String newSerializedStatusMap = IndexStatusFormat.toSerializedFormat(statusMap);
 
                 statusPropagationExecutor.submit(() -> {
                     // schedule gossiper update asynchronously to avoid potential deadlock when another thread is holding
@@ -254,5 +265,11 @@ public class IndexStatusManager
     private String identifier(String keyspace, String index)
     {
         return keyspace + '.' + index;
+    }
+
+    @VisibleForTesting
+    public void shutdownAndWait(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
+    {
+        ExecutorUtils.shutdownAndWait(timeout, unit, statusPropagationExecutor);
     }
 }

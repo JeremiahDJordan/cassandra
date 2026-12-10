@@ -30,10 +30,21 @@ public class BatchUpgradeTest extends UpgradeTestBase
     @Test
     public void batchTest() throws Throwable
     {
-        new TestCase()
+        batch(new TestCase().upgradesToCurrentFrom(v40));
+    }
+
+    @Test
+    public void batchFromDataStax40Test() throws Throwable
+    {
+        batch(new TestCase().upgradesToCurrentFromDataStax40());
+    }
+
+    private void batch(TestCase testCase) throws Throwable
+    {
+        testCase
         .nodes(2)
         .nodesToUpgrade(2)
-        .upgradesToCurrentFrom(v40).setup((cluster) -> {
+        .setup((cluster) -> {
             cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".users (" +
                                  "userid uuid PRIMARY KEY," +
                                  "firstname ascii," +

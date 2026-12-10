@@ -20,9 +20,13 @@ package org.apache.cassandra.io.util;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.google.common.util.concurrent.Uninterruptibles;
 import org.awaitility.Awaitility;
@@ -32,12 +36,15 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.mockito.Mockito;
 
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -52,6 +59,7 @@ public class PrefetchingRebuffererTest
 
     private RebuffererFactory source;
     private final Map<Long, TestBufferHolder> buffers = new ConcurrentHashMap<>();
+    private final List<Rebufferer> rebufferers = new CopyOnWriteArrayList<>();
 
     @BeforeClass
     public static void setUpClass()
@@ -65,13 +73,14 @@ public class PrefetchingRebuffererTest
     {
         Rebufferer mock = Mockito.mock(Rebufferer.class);
         when(mock.rebuffer(anyLong())).thenAnswer(inv -> buffer(inv.getArgument(0)));
+        rebufferers.add(mock);
         return mock;
     }
 
     Rebufferer.BufferHolder buffer(long offset)
     {
         TestBufferHolder ret = buffers.computeIfAbsent(offset, o -> new TestBufferHolder(ByteBuffer.allocate(PAGE_SIZE), o));
-        ret.numRequested++;
+        ret.numRequested.incrementAndGet();
         return ret;
     }
 
@@ -83,13 +92,14 @@ public class PrefetchingRebuffererTest
         when(source.fileLength()).thenReturn(Long.MAX_VALUE);
         when(source.instantiateRebufferer(false)).thenAnswer(__ -> newMockedRebuffer());
         buffers.clear();
+        rebufferers.clear();
         PrefetchingRebufferer.metrics.reset();
     }
 
     @Test
     public void testPrefetchSamePage()
     {
-        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source);
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
         assertNotNull(rebufferer);
         assertSame(PrefetchingRebufferer.class, rebufferer.getClass());
 
@@ -113,14 +123,165 @@ public class PrefetchingRebuffererTest
 
         // This test is not super realistic: by requesting the same page over and over, it is effectively "seeking
         // backward", which effectively drop all pretch, so we will re-fetch all buffers every time.
-        assertEquals(PAGE_SIZE, buffers.get(0L).numRequested); // requested many times
-        assertEquals(PAGE_SIZE, buffers.get((long)PAGE_SIZE).numRequested); // prefetched only once
-        assertEquals(PAGE_SIZE, buffers.get((long)PAGE_SIZE * 2).numRequested); // prefetched only once
+        assertEquals(PAGE_SIZE, buffers.get(0L).numRequested.get()); // requested many times
+        assertEquals(PAGE_SIZE, buffers.get((long)PAGE_SIZE).numRequested.get()); // prefetched once per call
+        assertEquals(PAGE_SIZE, buffers.get((long)PAGE_SIZE * 2).numRequested.get()); // prefetched once per call
 
         for (TestBufferHolder buffer : buffers.values())
             assertTrue(buffer.released); // make sure closeReader is effective in releasing prefetched buffers
 
         verify(source, times(1)).close();
+    }
+
+    @Test
+    public void testCloseReaderWaitsForDiscardedPrefetches()
+    {
+        when(source.instantiateRebufferer(false)).thenAnswer(__ -> {
+            Rebufferer mock = Mockito.mock(Rebufferer.class);
+            when(mock.rebuffer(anyLong())).thenAnswer(inv -> {
+                long pos = inv.getArgument(0);
+                if (pos != 0)
+                    Uninterruptibles.sleepUninterruptibly(100, TimeUnit.MILLISECONDS);
+                return buffer(pos);
+            });
+            return mock;
+        });
+
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
+        rebufferer.rebuffer(0).release();
+        rebufferer.closeReader();
+
+        // pages 1 and 2 are still being prefetched when closeReader discards them
+        for (long pos : new long[]{ PAGE_SIZE, PAGE_SIZE * 2 })
+        {
+            TestBufferHolder buffer = buffers.get(pos);
+            assertNotNull(buffer);
+            assertEquals(1, buffer.numRequested.get());
+            assertTrue(buffer.released);
+        }
+
+        rebufferer.close();
+    }
+
+    @Test(timeout = 60_000)
+    public void testErrorDuringPrefetch()
+    {
+        when(source.instantiateRebufferer(false)).thenAnswer(__ -> {
+            Rebufferer mock = Mockito.mock(Rebufferer.class);
+            when(mock.rebuffer(anyLong())).thenAnswer(inv -> {
+                long pos = inv.getArgument(0);
+                if (pos != 0)
+                    throw new FSReadError(new IOException("Failed"), "fakeFile");
+                return buffer(pos);
+            });
+            return mock;
+        });
+
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
+        rebufferer.rebuffer(0).release();
+        assertThrows(FSReadError.class, () -> rebufferer.rebuffer(PAGE_SIZE));
+        rebufferer.closeReader(); // discards the failed prefetches of pages 2 and 3
+        rebufferer.close();
+    }
+
+    @Test
+    public void testCloseReaderClosesEveryRebufferer()
+    {
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
+        rebufferer.rebuffer(0).release();
+        rebufferer.closeReader();
+        rebufferer.close();
+
+        assertEquals(3, rebufferers.size()); // 1 for the returned buffer and 2 prefetching
+        for (Rebufferer r : rebufferers)
+            verify(r).closeReader();
+    }
+
+    @Test
+    public void testCloseReaderAfterEndOfFile()
+    {
+        long fileLength = PAGE_SIZE * 2;
+        when(source.fileLength()).thenReturn(fileLength);
+
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
+        rebufferer.rebuffer(0).release();
+        assertSame(Rebufferer.EMPTY, rebufferer.rebuffer(fileLength));
+        assertSame(Rebufferer.EMPTY, rebufferer.rebuffer(fileLength));
+        rebufferer.closeReader();
+        rebufferer.close();
+
+        assertEquals(2, rebufferers.size()); // the file has no third page to prefetch
+        for (Rebufferer r : rebufferers)
+            verify(r).closeReader();
+    }
+
+    @Test
+    public void testCloseReaderAfterFailedRead()
+    {
+        Mockito.doAnswer(__ -> {
+            Rebufferer mock = Mockito.mock(Rebufferer.class);
+            when(mock.rebuffer(anyLong())).thenThrow(CorruptSSTableException.class);
+            rebufferers.add(mock);
+            return mock;
+        }).when(source).instantiateRebufferer(false);
+
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
+        assertThrows(CorruptSSTableException.class, () -> rebufferer.rebuffer(0));
+        rebufferer.closeReader();
+        rebufferer.close();
+
+        assertEquals(3, rebufferers.size()); // 1 for the failed read and 2 prefetching
+        for (Rebufferer r : rebufferers)
+            verify(r).closeReader();
+    }
+
+    @Test
+    public void testPrefetchingIgnoresScan()
+    {
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, true);
+        assertSame(PrefetchingRebufferer.class, rebufferer.getClass());
+
+        rebufferer.rebuffer(0).release();
+        rebufferer.closeReader();
+        rebufferer.close();
+
+        verify(source, atLeastOnce()).instantiateRebufferer(false);
+        verify(source, never()).instantiateRebufferer(true);
+    }
+
+    @Test
+    public void testReadsAfterFailedReadDoNotShareRebufferers()
+    {
+        AtomicBoolean failNextRead = new AtomicBoolean(true);
+        Mockito.doAnswer(__ -> {
+            // like BufferManagingRebufferer, a rebufferer has one buffer, at the offset of its last read
+            TestBufferHolder holder = new TestBufferHolder(ByteBuffer.allocate(PAGE_SIZE), -1);
+            Rebufferer mock = Mockito.mock(Rebufferer.class);
+            when(mock.rebuffer(anyLong())).thenAnswer(inv -> {
+                long pos = inv.getArgument(0);
+                if (pos == PAGE_SIZE && failNextRead.getAndSet(false))
+                    throw new FSReadError(new IOException("Failed"), "fakeFile");
+                holder.offset = pos;
+                return holder;
+            });
+            rebufferers.add(mock);
+            return mock;
+        }).when(source).instantiateRebufferer(false);
+
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
+        rebufferer.rebuffer(0).release();
+        assertThrows(FSReadError.class, () -> rebufferer.rebuffer(PAGE_SIZE));
+        for (long pos = PAGE_SIZE; pos < 8 * PAGE_SIZE; pos += PAGE_SIZE)
+        {
+            Rebufferer.BufferHolder buf = rebufferer.rebuffer(pos);
+            assertEquals(pos, buf.offset());
+            buf.release();
+        }
+        rebufferer.closeReader();
+        rebufferer.close();
+
+        for (Rebufferer r : rebufferers)
+            verify(r).closeReader();
     }
 
     @Test
@@ -147,7 +308,7 @@ public class PrefetchingRebuffererTest
             {
                 long pos = (long)k * PAGE_SIZE;
                 assertTrue("Should have buffer at position " + pos, buffers.containsKey(pos));
-                assertEquals(1, buffers.get(pos).numRequested);
+                assertEquals(1, buffers.get(pos).numRequested.get());
             }
         }
 
@@ -169,7 +330,7 @@ public class PrefetchingRebuffererTest
         // including the end of the file.
         when(source.fileLength()).thenReturn((long)numPages * PAGE_SIZE);
 
-        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source);
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
         assertNotNull(rebufferer);
 
         for (int i = 0; i < numPages; i++)
@@ -197,7 +358,7 @@ public class PrefetchingRebuffererTest
         {
             TestBufferHolder buffer = buffers.get((long) i * PAGE_SIZE);
             assertNotNull(buffer);
-            assertEquals(1, buffer.numRequested);
+            assertEquals(1, buffer.numRequested.get());
             assertTrue(buffer.released);
         }
 
@@ -212,7 +373,7 @@ public class PrefetchingRebuffererTest
     @Test
     public void testNonSequentialAccess()
     {
-        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source);
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
         assertNotNull(rebufferer);
 
         long[] offsets = new long[] { 0, PAGE_SIZE * 2, PAGE_SIZE };
@@ -244,7 +405,7 @@ public class PrefetchingRebuffererTest
                 // - 2 to find 2 prefetched above (having discarded 1) and prefetch 3 and 4.
                 // - 1 is a seek backward so it discard everything, fetch 1 and prefetch 2 and 3.
                 // Overall, 0 and 4 are only requested once, but the other indexes are requested twice.
-                assertEquals("For index " + i, i == 0 || i == 4 ? 1 : 2, buffer.numRequested);
+                assertEquals("For index " + i, i == 0 || i == 4 ? 1 : 2, buffer.numRequested.get());
                 assertTrue(buffer.released);
             }
 
@@ -277,7 +438,7 @@ public class PrefetchingRebuffererTest
             for (int k = i; k <= i + windowSize; k ++)
             {
                 assertTrue(buffers.containsKey((long)k * PAGE_SIZE));
-                assertEquals(1, buffers.get((long)k * PAGE_SIZE).numRequested);
+                assertEquals(1, buffers.get((long)k * PAGE_SIZE).numRequested.get());
             }
         }
 
@@ -300,7 +461,7 @@ public class PrefetchingRebuffererTest
     @Test(expected = CorruptSSTableException.class)
     public void testExceptionInSourceRebuffer()
     {
-        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source);
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
         assertNotNull(rebufferer);
 
         when(source.instantiateRebufferer(false)).thenAnswer(__ -> {
@@ -315,7 +476,7 @@ public class PrefetchingRebuffererTest
     @Test
     public void testExceptionInSourceRebufferDuringPrefetch()
     {
-        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source);
+        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
         assertNotNull(rebufferer);
 
         when(source.instantiateRebufferer(false)).thenAnswer(__ -> {
@@ -349,7 +510,7 @@ public class PrefetchingRebuffererTest
         final ByteBuffer buffer;
         boolean released;
         long offset;
-        int numRequested;
+        final AtomicInteger numRequested = new AtomicInteger();
 
         TestBufferHolder(ByteBuffer buffer, long offset)
         {

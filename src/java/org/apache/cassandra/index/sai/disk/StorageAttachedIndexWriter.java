@@ -24,11 +24,14 @@ import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
+import javax.annotation.Nullable;
+
 import com.google.common.base.Stopwatch;
 import com.google.common.collect.Sets;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
@@ -36,15 +39,19 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndexBuilder;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.memory.RowMapping;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.SSTable;
+import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.Clock;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Throwables;
 
 /**
@@ -63,6 +70,14 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
     private final RowMapping rowMapping;
     private final OperationType opType;
     private final TableMetrics tableMetrics;
+    private final Collection<StorageAttachedIndex> nonQueryableOnAbort;
+    // whether the expected components of every index were listed before they were written (see complete)
+    private final boolean componentsListedUpFront;
+    // Apache Cassandra's row ids leave out rows without live data
+    private final boolean skipRowsWithoutLiveData;
+    @Nullable
+    private final PrimaryKeyMap existingRowIds;
+    private final long nowInSeconds = FBUtilities.nowInSeconds();
 
     private DecoratedKey currentKey;
     private boolean tokenOffsetWriterCompleted = false;
@@ -71,6 +86,10 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
     private long sstableRowId = 0;
     private long totalTimeSpent = 0;
 
+    /**
+     * Writer of the indexes of an SSTable written by {@link SSTableWriter}, which lists the components of every index
+     * before they are written.
+     */
     public StorageAttachedIndexWriter(IndexDescriptor indexDescriptor,
                                       TableMetadata tableMetadata,
                                       Collection<StorageAttachedIndex> indices,
@@ -78,9 +97,12 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
                                       long keyCount,
                                       TableMetrics tableMetrics) throws IOException
     {
-        this(indexDescriptor, tableMetadata, indices, lifecycleNewTracker, keyCount, false, tableMetrics);
+        this(indexDescriptor, tableMetadata, indices, indices, lifecycleNewTracker, keyCount, false, true, null, tableMetrics);
     }
 
+    /**
+     * Writer of the indexes of an existing SSTable, which lists the components once they are written.
+     */
     public StorageAttachedIndexWriter(IndexDescriptor indexDescriptor,
                                       TableMetadata tableMetadata,
                                       Collection<StorageAttachedIndex> indices,
@@ -89,9 +111,49 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
                                       boolean perIndexComponentsOnly,
                                       TableMetrics tableMetrics) throws IOException
     {
-        // We always use the version of the existing per-sstable components, if any, or the configured current version
-        // if there are no previously existing per-sstable components.
-        OnDiskFormat onDiskFormat = indexDescriptor.versionForNewComponents().onDiskFormat();
+        this(indexDescriptor, tableMetadata, indices, indices, lifecycleNewTracker, keyCount, perIndexComponentsOnly, null, tableMetrics);
+    }
+
+    /**
+     * Writer of the indexes of an existing SSTable, which lists the components once they are written.
+     *
+     * @param nonQueryableOnAbort the indexes to make non-queryable if the write is aborted because of an index error
+     *                            (see {@link #abort(Throwable, boolean)}), usually all the indexes written
+     * @param existingRowIds the primary key map of the existing per-SSTable components that per-index components only
+     *                       are written for, to take the row IDs from, or null to number the rows as they come
+     */
+    public StorageAttachedIndexWriter(IndexDescriptor indexDescriptor,
+                                      TableMetadata tableMetadata,
+                                      Collection<StorageAttachedIndex> indices,
+                                      Collection<StorageAttachedIndex> nonQueryableOnAbort,
+                                      LifecycleNewTracker lifecycleNewTracker,
+                                      long keyCount,
+                                      boolean perIndexComponentsOnly,
+                                      @Nullable PrimaryKeyMap existingRowIds,
+                                      TableMetrics tableMetrics) throws IOException
+    {
+        this(indexDescriptor, tableMetadata, indices, nonQueryableOnAbort, lifecycleNewTracker, keyCount, perIndexComponentsOnly, false, existingRowIds, tableMetrics);
+    }
+
+    private StorageAttachedIndexWriter(IndexDescriptor indexDescriptor,
+                                       TableMetadata tableMetadata,
+                                       Collection<StorageAttachedIndex> indices,
+                                       Collection<StorageAttachedIndex> nonQueryableOnAbort,
+                                       LifecycleNewTracker lifecycleNewTracker,
+                                       long keyCount,
+                                       boolean perIndexComponentsOnly,
+                                       boolean componentsListedUpFront,
+                                       @Nullable PrimaryKeyMap existingRowIds,
+                                       TableMetrics tableMetrics) throws IOException
+    {
+        assert existingRowIds == null || perIndexComponentsOnly;
+        this.nonQueryableOnAbort = nonQueryableOnAbort;
+        this.existingRowIds = existingRowIds;
+        // The version of the existing per-sstable components, if any, or that of new components (see
+        // IndexDescriptor#versionForNewComponents).
+        Version version = indexDescriptor.versionForNewComponents();
+        OnDiskFormat onDiskFormat = version.onDiskFormat();
+        this.skipRowsWithoutLiveData = version.isApache();
         this.indexDescriptor = indexDescriptor;
         // Note: I think there is a silent assumption here. That is, the PK factory we use here must be for the current
         // format version, because that is what `IndexContext.keyFactory` always uses (see ctor)
@@ -113,6 +175,12 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
                                 ? PerSSTableWriter.NONE
                                 : onDiskFormat.newPerSSTableWriter(indexDescriptor);
         this.tableMetrics = tableMetrics;
+        this.componentsListedUpFront = componentsListedUpFront;
+    }
+
+    public long rowCount()
+    {
+        return existingRowIds == null ? sstableRowId : existingRowIds.count();
     }
 
     @Override
@@ -151,9 +219,13 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
         if (!unfiltered.isRow())
             return;
 
+        Row row = (Row) unfiltered;
+        if (skipRowsWithoutLiveData && !row.hasLiveData(nowInSeconds, false))
+            return;
+
         try
         {
-            addRow((Row) unfiltered);
+            addRow(row);
         }
         catch (Throwable t)
         {
@@ -170,6 +242,9 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
         if (aborted) return;
 
         if (staticRow.isEmpty())
+            return;
+        // Rows aren't indexed once they have expired, whether or not the existing components number them
+        if (existingRowIds != null && !staticRow.hasLiveData(nowInSeconds, false))
             return;
 
         try
@@ -240,23 +315,25 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
                 {
                     perIndexWriter.complete(stopwatch);
 
-                    // The handling of components when we flush/compact is a tad backward: instead of registering the
+                    // The handling of components when we write an sstable is a tad backward: instead of registering the
                     // components as we write them, all the components are collected beforehand in `SSTableWriter#create`,
                     // which means this is a superset of possible components, but if any components are not written for
                     // those reason, this needs to be fixed afterward. One case for SAI component for instance is empty
                     // indexes: if a particular sstable has nothing indexed for a particular index, then only the completion
                     // marker for that index is kept on disk but no other components, so we need to remove the components
                     // that were "optimistically" added (and more generally, future index implementation may have some
-                    // components that are only optionally present based on specific conditions).
+                    // components that are only optionally present based on specific conditions). Another case is an index
+                    // dropped while the sstable is written, which writes none of its components.
                     // Note 1: for index build/rebuild on existing sstable, `SSTableWriter#create` is not used, and instead
                     //   we do only register components written (see `StorageAttachedIndexBuilder#completeSSTable`).
                     // Note 2: as hinted above, an alternative here would be to change the whole handling of components,
                     //   registering components only as they are effectively written. This is a larger refactor, with some
                     //   subtleties involved, so it is left as potential future work.
-                    if (opType == OperationType.FLUSH || opType == OperationType.COMPACTION)
+                    if (componentsListedUpFront)
                     {
                         var writtenComponents = perIndexWriter.writtenComponents().allAsCustomComponents();
-                        var registeredComponents = IndexDescriptor.perIndexComponentsForNewlyFlushedSSTable(perIndexWriter.indexContext());
+                        var registeredComponents = IndexDescriptor.perIndexComponentsForNewlyFlushedSSTable(perIndexWriter.indexContext(),
+                                                                                                            perIndexWriter.writtenComponents().version());
                         var toRemove = Sets.difference(registeredComponents, writtenComponents);
                         if (!toRemove.isEmpty())
                         {
@@ -267,8 +344,8 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
                                              perIndexWriter.indexContext().getIndexName());
                             }
 
-                            // During flush, this happens as we finalize the sstable and before its size is tracked, so not
-                            // passing a tracker is correct and intended (there is nothing to update in the tracker).
+                            // This happens as we finalize the sstable and before its size is tracked, so not passing a
+                            // tracker is correct and intended (there is nothing to update in the tracker).
                             sstable.unregisterComponents(toRemove, null);
                         }
                     }
@@ -326,7 +403,7 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
         // also on the other nodes. If the problem with compaction or flush repeats, then it is better to fail
         // on this node only and let the rest of the cluster operate normally.
         if (fromIndex && opType != OperationType.COMPACTION && opType != OperationType.FLUSH)
-            indices.forEach(StorageAttachedIndex::makeIndexNonQueryable);
+            nonQueryableOnAbort.forEach(StorageAttachedIndex::makeIndexNonQueryable);
 
         for (PerIndexWriter perIndexWriter : perIndexWriters)
         {
@@ -362,14 +439,27 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
         // and ApproximateTime.nanoTime() precision is 2 milliseconds
         long now = Clock.Global.nanoTime();
         PrimaryKey primaryKey = primaryKeyFactory.create(currentKey, row.clustering());
+        long rowId = sstableRowId++;
+        if (existingRowIds != null)
+        {
+            // The rows that have expired since the existing components were written have row IDs there
+            rowId = existingRowIds.exactRowIdOrInvertedCeiling(primaryKey);
+            // a static key matches the first row of its partition, which is a regular row if the static row isn't numbered
+            if (rowId >= 0 && row.isStatic()
+                && !existingRowIds.primaryKeyFromRowId(rowId).loadDeferred().clustering().equals(Clustering.STATIC_CLUSTERING))
+                rowId = -1;
+            if (rowId < 0)
+                throw new IllegalStateException(indexDescriptor.logMessage(String.format("The per-SSTable index components of %s don't number the row %s. %s",
+                                                                                         indexDescriptor.descriptor, primaryKey,
+                                                                                         StorageAttachedIndexBuilder.REBUILD_ALL_INDEXES)));
+        }
         perSSTableWriter.nextRow(primaryKey);
-        rowMapping.add(primaryKey, sstableRowId);
+        rowMapping.add(primaryKey, rowId);
 
         for (PerIndexWriter w : perIndexWriters)
         {
-            w.addRow(primaryKey, row, sstableRowId);
+            w.addRow(primaryKey, row, rowId);
         }
-        sstableRowId++;
 
         totalTimeSpent += (Clock.Global.nanoTime() - now);
     }

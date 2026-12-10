@@ -151,8 +151,10 @@ public class BigSSTableReaderLoadingBuilder extends SortedTableReaderLoadingBuil
             if (builder.getFilter() == null)
             {
                 builder.setFilter(FilterFactory.AlwaysPresent);
-                logger.warn("Could not recreate or deserialize existing bloom filter, continuing with a pass-through " +
-                            "bloom filter but this will significantly impact reads performance");
+                // offline opens (standalone tools) never load the filter, so a pass-through filter is expected there
+                if (filterNeeded)
+                    logger.warn("Could not recreate or deserialize existing bloom filter, continuing with a pass-through " +
+                                "bloom filter but this will significantly impact reads performance");
             }
             else if (rebuildFilter)
             {
@@ -196,7 +198,7 @@ public class BigSSTableReaderLoadingBuilder extends SortedTableReaderLoadingBuil
         checkNotNull(serializationHeader);
 
         RowIndexEntry.IndexSerializer serializer = new RowIndexEntry.Serializer(descriptor.version, serializationHeader, tableMetrics);
-        return BigTableKeyReader.create(indexFile, serializer);
+        return BigTableKeyReader.createForScan(indexFile, serializer);
     }
 
     /**
@@ -293,7 +295,7 @@ public class BigSSTableReaderLoadingBuilder extends SortedTableReaderLoadingBuil
     {
         checkNotNull(indexFile);
 
-        try (RandomAccessReader indexReader = indexFile.createReader())
+        try (RandomAccessReader indexReader = indexFile.createReaderForScan())
         {
             // collect sizes for the first 10000 keys, or first 10 mebibytes of data
             final int samplesCap = 10000;

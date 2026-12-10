@@ -25,6 +25,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import javax.annotation.Nullable;
 
@@ -45,9 +46,12 @@ import org.apache.cassandra.db.compaction.CompactionSSTable;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.metrics.StorageMetrics;
+import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.notifications.INotification;
 import org.apache.cassandra.notifications.INotificationConsumer;
 import org.apache.cassandra.notifications.InitialSSTableAddedNotification;
@@ -61,6 +65,7 @@ import org.apache.cassandra.notifications.SSTableListChangedNotification;
 import org.apache.cassandra.notifications.SSTableRepairStatusChanged;
 import org.apache.cassandra.notifications.TruncationNotification;
 import org.apache.cassandra.schema.TableMetadataRef;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
@@ -161,7 +166,6 @@ public class Tracker
 
     // METHODS FOR ATOMICALLY MODIFYING THE VIEW
 
-    @VisibleForTesting
     public Pair<View, View> apply(Function<View, View> function)
     {
         return apply(Predicates.alwaysTrue(), function);
@@ -284,6 +288,20 @@ public class Tracker
         addSSTablesInternal(sstables, operationType, false, true, true);
     }
 
+    // sstables added by streaming, import or refresh can be of a version that a downgrade can't read; warned at most
+    // hourly per table
+    private void warnIfNewerThanStorageCompatibilityMode(Collection<SSTableReader> sstables)
+    {
+        long newer = sstables.stream().filter(sstable -> sstable.descriptor.version.isNewerThanStorageCompatibilityMode()).count();
+        if (newer > 0)
+            NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, "newer sstables in " + cfstore.getKeyspaceName() + '.' + cfstore.name, 1, TimeUnit.HOURS,
+                             "Added {} sstables to {}.{} of versions newer than a release of storage_compatibility_mode {} reads " +
+                             "(big {}, bti {}). A downgrade to such a release isn't possible while they exist; see NEWS.txt for " +
+                             "how to rewrite them",
+                             newer, cfstore.getKeyspaceName(), cfstore.name, DatabaseDescriptor.getStorageCompatibilityMode(),
+                             BigFormat.STORAGE_COMPATIBILITY_4_VERSION, BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION);
+    }
+
     private void addSSTablesInternal(Collection<SSTableReader> sstables,
                                      OperationType operationType,
                                      boolean isInitialSSTables,
@@ -293,7 +311,9 @@ public class Tracker
         notifyAdding(sstables, operationType);
         if (!isDummy())
             setupOnline(sstables);
-        apply(updateLiveSet(emptySet(), sstables));
+        apply(updateLiveSet(emptySet(), sstables, maybeGetSSTableIntervalTreeLatencyMetrics()));
+        if (!isInitialSSTables && !isDummy())
+            warnIfNewerThanStorageCompatibilityMode(sstables);
         if(updateSize)
             maybeFail(updateSizeTracking(emptySet(), sstables, null));
         if (maybeIncrementallyBackup)
@@ -361,9 +381,9 @@ public class Tracker
                                                                                                     LifecycleTransaction.newId(),
                                                                                                     metadata))
         {
-            Pair<View, View> result = apply(view -> {
-                Set<SSTableReader> toremove = copyOf(filter(view.sstables, and(remove, notIn(view.compacting))));
-                return updateLiveSet(toremove, emptySet()).apply(view);
+            Pair<View, View> result = apply(current -> {
+                Set<SSTableReader> toremove = copyOf(filter(current.sstables, and(remove, notIn(current.compacting))));
+                return updateLiveSet(toremove, emptySet(), maybeGetSSTableIntervalTreeLatencyMetrics()).apply(current);
             });
 
             Set<SSTableReader> removed = Sets.difference(result.left.sstables, result.right.sstables);
@@ -392,7 +412,7 @@ public class Tracker
                 if (err == null && cfstore != null && cfstore.isValid())
                 {
                     // if the obsoletions were cancelled and the table is still valid, i.e. not dropped, restore the sstables since they are valid, and for CNDB they are in etcd as well
-                    err = apply(updateLiveSet(emptySet(), removed), accumulate);
+                    err = apply(updateLiveSet(emptySet(), removed, maybeGetSSTableIntervalTreeLatencyMetrics()), accumulate);
                 }
                 else if (cfstore != null && !cfstore.isValid())
                 {
@@ -431,9 +451,9 @@ public class Tracker
 
     public Throwable unloadSSTables(@Nullable Throwable accumulate)
     {
-        Pair<View, View> result = apply(view -> {
-            Set<SSTableReader> toUnload = copyOf(filter(view.sstables, notIn(view.compacting)));
-            return updateLiveSet(toUnload, emptySet()).apply(view);
+        Pair<View, View> result = apply(current -> {
+            Set<SSTableReader> toUnload = copyOf(filter(current.sstables, notIn(current.compacting)));
+            return updateLiveSet(toUnload, emptySet(), maybeGetSSTableIntervalTreeLatencyMetrics()).apply(current);
         });
 
         // compacting sstables will be cleaned up by their transaction in {@link LifecycleTransaction#unmarkCompacting}
@@ -506,7 +526,8 @@ public class Tracker
         {
             // sstable may be null if we flushed batchlog and nothing needed to be retained
             // if it's null, we don't care what state the cfstore is in, we just replace it and continue
-            apply(View.replaceFlushed(memtable, null));
+            apply(View.replaceFlushed(memtable, null, maybeGetSSTableIntervalTreeLatencyMetrics()));
+            notifyDiscarded(memtable);
             return;
         }
 
@@ -517,7 +538,7 @@ public class Tracker
         Throwable fail;
         fail = notifyAdding(sstables, memtable, null, OperationType.FLUSH, operationId);
 
-        apply(View.replaceFlushed(memtable, sstables));
+        apply(View.replaceFlushed(memtable, sstables, maybeGetSSTableIntervalTreeLatencyMetrics()));
 
         fail = updateSizeTracking(emptySet(), sstables, fail);
 
@@ -723,12 +744,19 @@ public class Tracker
     @VisibleForTesting
     public void removeUnsafe(Set<SSTableReader> toRemove)
     {
-        apply(view -> updateLiveSet(toRemove, emptySet()).apply(view));
+        apply(current -> updateLiveSet(toRemove, emptySet(), maybeGetSSTableIntervalTreeLatencyMetrics()).apply(current));
     }
 
     @VisibleForTesting
     public void removeCompactingUnsafe(Set<SSTableReader> toRemove)
     {
         apply(view -> updateCompacting(toRemove, emptySet()).apply(view));
+    }
+
+    public TableMetrics.TableLatencyMetrics maybeGetSSTableIntervalTreeLatencyMetrics()
+    {
+        if (cfstore == null)
+            return null;
+        return cfstore.metric != null ? cfstore.metric.viewSSTableIntervalTree : null;
     }
 }

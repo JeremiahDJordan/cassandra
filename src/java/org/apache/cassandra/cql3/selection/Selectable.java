@@ -107,6 +107,18 @@ public interface Selectable extends AssignmentTestable
     }
 
     /**
+     * Returns the type that the elements of a list or set literal are expected to be of: the possibly non-frozen type of
+     * the elements if it is known, like {@code v} in {@code [v, (v)]} (see {@link Lists#getElementType}).
+     */
+    private static AbstractType<?> elementType(TableMetadata table,
+                                               List<Selectable> selectables,
+                                               AbstractType<?> collectionElementType)
+    {
+        AbstractType<?> type = Lists.getElementType(selectables, s -> s.getExactTypeIfKnown(table.keyspace));
+        return type != null && type.freeze().equals(collectionElementType) ? type : collectionElementType;
+    }
+
+    /**
      * Checks if any processing is performed on the selected columns, {@code false} otherwise.
      * @return {@code true} if any processing is performed on the selected columns, {@code false} otherwise.
      */
@@ -502,7 +514,7 @@ public interface Selectable extends AssignmentTestable
             Selector.Factory factory = factories.get(0);
 
             // If the user is trying to cast a type on its own type we simply ignore it.
-            if (type.getType().equals(factory.getReturnType()))
+            if (type.getType().equals(factory.getReturnType().unwrap()))
                 return factory;
 
             FunctionName name = FunctionName.nativeFunction(CastFcts.getFunctionName(type));
@@ -662,6 +674,50 @@ public interface Selectable extends AssignmentTestable
             return Tuples.testTupleAssignment(receiver, selectables);
         }
 
+        /**
+         * A selected value of a non-frozen type is returned in its frozen form, so it is also of the expected type if its
+         * frozen form is.
+         */
+        @Override
+        public void validateType(TableMetadata table, AbstractType<?> type)
+        {
+            if (selectables.size() == 1 && !type.isTuple())
+            {
+                Selectable selectable = selectables.get(0);
+                while (selectable instanceof BetweenParenthesesOrWithTuple && ((BetweenParenthesesOrWithTuple) selectable).selectables.size() == 1)
+                    selectable = ((BetweenParenthesesOrWithTuple) selectable).selectables.get(0);
+                AbstractType<?> elementType = selectable.getExactTypeIfKnown(table.keyspace);
+                if (elementType != null
+                    && elementType.isMultiCell()
+                    && elementType.freeze().testAssignment(type).isAssignable())
+                    return;
+            }
+            Selectable.super.validateType(table, type);
+        }
+
+        @Override
+        public TestResult testAssignmentToInferredType(String keyspace, ColumnSpecification receiver)
+        {
+            if (selectables.size() == 1 && !receiver.type.isTuple())
+                return selectables.get(0).testAssignmentToInferredType(keyspace, receiver);
+
+            // the component types of a tuple type are frozen, so test the components as Tuples.testTupleAssignment does,
+            // only letting collection literals among them test their own elements
+            if (!Tuples.checkIfTupleType(receiver.type))
+                return TestResult.NOT_ASSIGNABLE;
+
+            if (selectables.size() > Tuples.getTupleType(receiver.type).size())
+                return TestResult.NOT_ASSIGNABLE;
+
+            for (int i = 0; i < selectables.size(); i++)
+            {
+                ColumnSpecification componentSpec = Tuples.componentSpecOf(receiver, i);
+                if (!selectables.get(i).testAssignmentToInferredType(keyspace, componentSpec).isAssignable())
+                    return TestResult.NOT_ASSIGNABLE;
+            }
+            return TestResult.WEAKLY_ASSIGNABLE;
+        }
+
         @Override
         public Factory newSelectorFactory(TableMetadata cfm,
                                           AbstractType<?> expectedType,
@@ -786,21 +842,34 @@ public interface Selectable extends AssignmentTestable
             this.selectables = selectables;
         }
 
+        private static boolean isListOrVector(AbstractType<?> type)
+        {
+            return type instanceof ListType || (type != null && type.isVector());
+        }
+
         private Selectable target(AbstractType<?> target)
         {
             // when the target isn't known, fallback to list; cases like "SELECT [1, 2]" can't be known, but used to be list type!
             // If a vector is actually desired, then can use type cast/hints: "SELECT (vector<int, 2>) [k, v1]"
-            if (target == null || target instanceof ListType)
-                return new WithList(selectables);
-            else if (target.isVector())
+            if (target != null && target.isVector())
                 return new WithVector(selectables);
-            throw new IllegalArgumentException("Unsupported target type: " + target.asCQL3Type());
+            return new WithList(selectables);
         }
 
         @Override
         public TestResult testAssignment(String keyspace, ColumnSpecification receiver)
         {
-            return target(receiver == null ? null : receiver.type).testAssignment(keyspace, receiver);
+            AbstractType<?> type = receiver == null ? null : receiver.type;
+            if (type != null && !isListOrVector(type))
+                return TestResult.NOT_ASSIGNABLE;
+
+            return target(type).testAssignment(keyspace, receiver);
+        }
+
+        @Override
+        public TestResult testAssignmentToInferredType(String keyspace, ColumnSpecification receiver)
+        {
+            return target(receiver == null ? null : receiver.type).testAssignmentToInferredType(keyspace, receiver);
         }
 
         @Override
@@ -809,7 +878,10 @@ public interface Selectable extends AssignmentTestable
                                           List<ColumnMetadata> defs,
                                           VariableSpecifications boundNames)
         {
-            return target(expectedType).newSelectorFactory(cfm, expectedType, defs, boundNames);
+            // any other expected type comes from a selection assignable through the literal's own type, like a slice of the
+            // literal passed to a blob parameter
+            AbstractType<?> type = isListOrVector(expectedType) ? expectedType : null;
+            return target(type).newSelectorFactory(cfm, type, defs, boundNames);
         }
 
         @Override
@@ -876,6 +948,15 @@ public interface Selectable extends AssignmentTestable
         }
 
         @Override
+        public TestResult testAssignmentToInferredType(String keyspace, ColumnSpecification receiver)
+        {
+            if (!(receiver.type instanceof ListType) || selectables.isEmpty())
+                return testAssignment(keyspace, receiver);
+
+            return AssignmentTestable.testAllToInferredType(keyspace, Lists.valueSpecOf(receiver), selectables);
+        }
+
+        @Override
         public Factory newSelectorFactory(TableMetadata cfm,
                                           AbstractType<?> expectedType,
                                           List<ColumnMetadata> defs,
@@ -890,11 +971,10 @@ public interface Selectable extends AssignmentTestable
                                          this);
             }
 
-            ListType<?> listType = (ListType<?>) type;
-
+            AbstractType<?> elementType = elementType(cfm, selectables, ((ListType<?>) type).getElementsType());
             List<AbstractType<?>> expectedTypes = new ArrayList<>(selectables.size());
             for (int i = 0, m = selectables.size(); i < m; i++)
-                expectedTypes.add(listType.getElementsType());
+                expectedTypes.add(elementType);
 
             SelectorFactories factories = createFactoriesAndCollectColumnDefinitions(selectables,
                                                                                      expectedTypes,
@@ -928,6 +1008,12 @@ public interface Selectable extends AssignmentTestable
         public TestResult testAssignment(String keyspace, ColumnSpecification receiver)
         {
             return Vectors.testVectorAssignment(receiver, selectables);
+        }
+
+        @Override
+        public TestResult testAssignmentToInferredType(String keyspace, ColumnSpecification receiver)
+        {
+            return testAssignment(keyspace, receiver);
         }
 
         @Override
@@ -996,6 +1082,15 @@ public interface Selectable extends AssignmentTestable
         }
 
         @Override
+        public TestResult testAssignmentToInferredType(String keyspace, ColumnSpecification receiver)
+        {
+            if (!(receiver.type instanceof SetType) || selectables.isEmpty())
+                return testAssignment(keyspace, receiver);
+
+            return AssignmentTestable.testAllToInferredType(keyspace, Sets.valueSpecOf(receiver), selectables);
+        }
+
+        @Override
         public Factory newSelectorFactory(TableMetadata cfm,
                                           AbstractType<?> expectedType,
                                           List<ColumnMetadata> defs,
@@ -1020,9 +1115,10 @@ public interface Selectable extends AssignmentTestable
             if (setType.getElementsType() == DurationType.instance)
                 throw invalidRequest("Durations are not allowed inside sets: %s", setType.asCQL3Type());
 
+            AbstractType<?> elementType = elementType(cfm, selectables, setType.getElementsType());
             List<AbstractType<?>> expectedTypes = new ArrayList<>(selectables.size());
             for (int i = 0, m = selectables.size(); i < m; i++)
-                expectedTypes.add(setType.getElementsType());
+                expectedTypes.add(elementType);
 
             SelectorFactories factories = createFactoriesAndCollectColumnDefinitions(selectables,
                                                                                      expectedTypes,
@@ -1366,7 +1462,7 @@ public interface Selectable extends AssignmentTestable
             public Selectable prepare(TableMetadata cfm)
             {
                 Selectable selectable = raw.prepare(cfm);
-                AbstractType<?> type = this.typeRaw.prepare(cfm.keyspace).getType().freeze();
+                AbstractType<?> type = this.typeRaw.prepare(cfm.keyspace).getType().unwrap().freeze();
                 return new WithTypeHint(typeRaw.toString(), type, selectable);
             }
         }

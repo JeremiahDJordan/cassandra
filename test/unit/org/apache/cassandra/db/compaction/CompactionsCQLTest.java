@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.FileStore;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Random;
@@ -52,6 +53,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.LegacySSTableTest;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -90,7 +92,7 @@ public class CompactionsCQLTest extends CQLTester
     public void before() throws IOException
     {
         strategy = DatabaseDescriptor.getCorruptedTombstoneStrategy();
-        
+
         CommitLog.instance.resetUnsafe(true);
     }
 
@@ -941,7 +943,9 @@ public class CompactionsCQLTest extends CQLTester
             execute("insert into %s (id, i) values (?,?)", i, i);
             getCurrentColumnFamilyStore().forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
         }
-        AbstractTableOperation holder = holder(OperationType.COMPACTION);
+        // When we have an existing compaction with sstables of total size more than double the available space,
+        // we should not be able to then run a major compaction
+        AbstractTableOperation holder = holder(OperationType.COMPACTION, 2);
         try (NonThrowingCloseable c = CompactionManager.instance.active.onOperationStart(holder))
         {
             getCurrentColumnFamilyStore().forceMajorCompaction();
@@ -952,14 +956,21 @@ public class CompactionsCQLTest extends CQLTester
             // expected
         }
         // don't block compactions if there is a huge validation
-        holder = holder(OperationType.VALIDATION);
+        holder = holder(OperationType.VALIDATION, 2);
+        try (NonThrowingCloseable c = CompactionManager.instance.active.onOperationStart(holder))
+        {
+            getCurrentColumnFamilyStore().forceMajorCompaction();
+        }
+
+        // Should be able to run when the sstables in question are 90% of the total available space
+        holder = holder(OperationType.COMPACTION, 0.9);
         try (NonThrowingCloseable c = CompactionManager.instance.active.onOperationStart(holder))
         {
             getCurrentColumnFamilyStore().forceMajorCompaction();
         }
     }
 
-    private AbstractTableOperation holder(OperationType opType)
+    private AbstractTableOperation holder(OperationType opType, double availableSpaceMultiplier)
     {
         AbstractTableOperation holder = new AbstractTableOperation()
         {
@@ -969,12 +980,16 @@ public class CompactionsCQLTest extends CQLTester
                 for (File f : getCurrentColumnFamilyStore().getDirectories().getCFDirectories())
                     availableSpace += PathUtils.tryGetSpace(f.toPath(), FileStore::getUsableSpace);
 
-                return new OperationProgress(getCurrentColumnFamilyStore().metadata(), 
-                                             opType,                                               
-                                             +0,                                               
-                                             +availableSpace * 2, 
-                                             nextTimeUUID(),                                                                                                                   
-                                             getCurrentColumnFamilyStore().getLiveSSTables());
+                Set<SSTableReader> liveSSTables = getCurrentColumnFamilyStore().getLiveSSTables();
+                long totalDiskUsage = (long)(availableSpace * availableSpaceMultiplier);
+                // Arbitrary compression ratio of 3.4
+                long totalUncompressedSize = (long) ((double) totalDiskUsage * 3.4);
+                return new OperationProgress(getCurrentColumnFamilyStore().metadata(),
+                                             opType,
+                                             +0,
+                                             totalUncompressedSize,
+                                             nextTimeUUID(),
+                                             liveSSTables).withTotalCompressed(totalDiskUsage);
             }
 
             public boolean isGlobal()
@@ -995,9 +1010,65 @@ public class CompactionsCQLTest extends CQLTester
         assertTrue(cs.periodicReportsCalled > prCount);
     }
 
+    @Test
+    public void testScrubSplitsAtUCSShards() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int k = 0; k < 100; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, k);
+        flush();
+        assertEquals(1, cfs.getLiveSSTables().size());
+
+        execute("ALTER TABLE %s WITH compaction = {'class': 'UnifiedCompactionStrategy', 'base_shard_count': '4', 'min_sstable_size': '0B'}");
+        cfs.disableAutoCompaction();
+        assertEquals(CompactionManager.AllSSTableOpStatus.SUCCESSFUL, cfs.scrub(true, IScrubber.options().checkData().build(), 1));
+
+        assertEquals(4, cfs.getLiveSSTables().size());
+        assertEquals(100, execute("SELECT * FROM %s").size());
+        assertTrue(CompactionManager.instance.active.getScheduledTasks().stream().noneMatch(task -> task.affectsAny(cfs, sstable -> true)));
+    }
+
+    @Test
+    public void testSnapshotBeforeParallelMajorCompaction() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'UnifiedCompactionStrategy', 'base_shard_count': '8', 'min_sstable_size': '0B'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        boolean snapshotBeforeCompaction = DatabaseDescriptor.getRawConfig().snapshot_before_compaction;
+        try
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                for (int k = 0; k < 2000; k++)
+                    execute("INSERT INTO %s (k, v) VALUES (?, ?)", i * 2000 + k, i);
+                flush();
+            }
+            Set<SSTableReader> before = cfs.getLiveSSTables();
+
+            DatabaseDescriptor.getRawConfig().snapshot_before_compaction = true;
+            cfs.forceMajorCompaction(true, 8);
+
+            assertTrue(Collections.disjoint(before, cfs.getLiveSSTables()));
+            // one snapshot per task
+            Set<String> snapshots = cfs.listSnapshots().keySet();
+            assertTrue(snapshots.size() > 1);
+            assertTrue(snapshots.toString(), snapshots.stream().allMatch(tag -> tag.matches("\\d+-compact-[0-9a-f-]{36}")));
+            assertEquals(8000, execute("SELECT * FROM %s").size());
+        }
+        finally
+        {
+            DatabaseDescriptor.getRawConfig().snapshot_before_compaction = snapshotBeforeCompaction;
+            cfs.clearSnapshot("");
+        }
+    }
+
     private void loadTestSStables(ColumnFamilyStore cfs, File ksDir) throws IOException
     {
         Keyspace.open(cfs.getKeyspaceName()).getColumnFamilyStore(cfs.name).truncateBlocking();
+        // truncate deletes the flushed sstables asynchronously; loadNewSSTables() must not find them half-deleted
+        LifecycleTransaction.waitForDeletions();
         for (File cfDir : cfs.getDirectories().getCFDirectories())
         {
             File tableDir = new File(ksDir, cfs.name);

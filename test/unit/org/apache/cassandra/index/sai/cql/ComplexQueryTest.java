@@ -274,7 +274,7 @@ public class ComplexQueryTest extends SAITester
     public void indexNotSupportingDisjunctionTest()
     {
         createTable("CREATE TABLE %s (pk int, a int, PRIMARY KEY(pk))");
-        createIndex("CREATE INDEX ON %s(a)");
+        createIndex("CREATE INDEX ON %s(a) USING 'legacy_local_table'");
 
         execute("INSERT INTO %s (pk, a) VALUES (?, ?)", 1, 1);
         execute("INSERT INTO %s (pk, a) VALUES (?, ?)", 2, 2);
@@ -343,5 +343,155 @@ public class ComplexQueryTest extends SAITester
             assertRowsIgnoringOrder(execute("SELECT ck FROM %s WHERE pk = 1 AND a = 10"), row(1), row(3));
             assertRowsIgnoringOrder(execute("SELECT ck FROM %s WHERE pk = 1 AND a = 15"), row(2));
         });
+    }
+
+    /**
+     * A null element of a filtered (c) IN ((x), (y)) matches no row, also when an index serves a restriction of the
+     * query, and the other elements are matched.
+     */
+    @Test
+    public void testMultiColumnInWithNullElement() throws Throwable
+    {
+        for (String type : new String[]{ "int", "text" })
+        {
+            Object[] values = type.equals("int") ? new Object[]{ 0, 1, 2 } : new Object[]{ "a", "b", "c" };
+            String literal = type.equals("int") ? "1" : "'b'";
+            for (String indexed : new String[]{ "v", "c2" })
+            {
+                createTable("CREATE TABLE %s (pk int, c1 int, c2 " + type + ", v int, u int, PRIMARY KEY (pk, c1, c2))");
+                createIndex("CREATE CUSTOM INDEX ON %s(" + indexed + ") USING 'StorageAttachedIndex'");
+                for (int i = 0; i < 3; i++)
+                    execute("INSERT INTO %s (pk, c1, c2, v, u) VALUES (?, ?, ?, ?, ?)", i, i, values[i], i, i);
+
+                beforeAndAfterFlush(() -> {
+                    // v is indexed or not, u is never indexed
+                    for (String column : new String[]{ "v", "u" })
+                    {
+                        String select = "SELECT pk FROM %s WHERE (c2) IN ";
+                        String eq = " AND " + column + " = 1 ALLOW FILTERING";
+                        String gt = " AND " + column + " >= 0 ALLOW FILTERING";
+                        assertRows(execute(select + "((?), (?))" + eq, null, values[1]), row(1));
+                        assertRows(execute(select + "((?), (?))" + eq, values[1], null), row(1));
+                        assertRowsIgnoringOrder(execute(select + "((?), (?), (?))" + gt, values[1], null, values[2]), row(1), row(2));
+                        assertRows(execute(select + "((?), (?))" + gt, null, null));
+                        assertRows(execute(select + "((null), (" + literal + "))" + eq), row(1));
+                        assertRows(execute(select + "?" + eq, list(tuple(new Object[]{ null }), tuple(values[1]))), row(1));
+                        assertRows(execute("SELECT pk FROM %s WHERE pk = 1 AND (c2) IN ((?), (?))" + eq, null, values[1]), row(1));
+                    }
+                    assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE (c2) IN ((?), (?), (?)) ALLOW FILTERING", null, values[0], values[2]),
+                                            row(0), row(2));
+                });
+            }
+        }
+    }
+
+    /**
+     * A query restricting a non-indexed column whose type is a composite with a multi-cell map in it.
+     */
+    @Test
+    public void compositeTypeWithMapInsideQuery()
+    {
+        createTable(KEYSPACE, "CREATE TABLE %s (" +
+                              "pk1 frozen<map<'CompositeType(IntegerType,SimpleDateType)', 'DynamicCompositeType(Q=>LongType,I=>ByteType,6=>LexicalUUIDType)'>>," +
+                              "pk2 frozen<tuple<frozen<tuple<float>>>>," +
+                              "ck1 frozen<list<frozen<map<'LexicalUUIDType', ascii>>>>," +
+                              "ck2 tinyint," +
+                              "r1 frozen<list<'DynamicCompositeType(X=>DecimalType,y=>TimestampType,f=>BooleanType)'>> static," +
+                              "r2 'DynamicCompositeType(P=>ShortType)'," +
+                              "r3 'CompositeType(FrozenType(ListType(DoubleType)),FrozenType(MapType(LongType,DoubleType)),DoubleType)'," +
+                              "r4 frozen<list<frozen<list<time>>>>," +
+                              "r5 'CompositeType(CompositeType(ShortType,SimpleDateType,BooleanType),CompositeType(FloatType),MapType(ByteType,TimeType))'," +
+                              "r6 set<smallint>," +
+                              "PRIMARY KEY ((pk1, pk2), ck1, ck2))");
+
+        createIndex("CREATE CUSTOM INDEX ON %s (FULL(ck1)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s (FULL(pk1)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s (FULL(r4)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s (r2) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s (r3) USING 'StorageAttachedIndex'");
+
+        UntypedResultSet withMultipleColumns = execute("SELECT pk1 FROM " +
+                                                       "%s " +
+                                                       "WHERE r5 = 0x0010000230bd00000457f0bd31000001000000000700049f647252000000260000000200000001f300000008000001c4e14bba4b00000001260000000800003f2b300d385d00" +
+                                                       " AND r3 = 0x001c00000002000000083380d171eace676900000008e153bb97fdd5c22e00006d000000030000000897c5493857999fc000000013f08cc4fad0f04d0de51cff28d4ae743d2da1c40000000857108e8c372c868400000013f0cc6bca55f0ee240b27ff12c77a7b7dc3c665000000086c07d25fcdd3403500000013f0745922bdf0ac44c9b5ffd80f025ded9a211d000008200547f5da7a43aa00" +
+                                                       " AND  r2 = 0x8050000255e200 " +
+                                                       " AND pk2 = ((-1.2651989E-23))" +
+                                                       " ALLOW FILTERING;");
+
+        assertRowCount(withMultipleColumns, 0);
+
+        UntypedResultSet withoutSAI = execute("SELECT pk1 FROM " +
+                                              "%s " +
+                                              " WHERE r5 = 0x001c00000002000000083380d171eace676900000008e153bb97fdd5c22e00006d000000030000000897c5493857999fc000000013f08cc4fad0f04d0de51cff28d4ae743d2da1c40000000857108e8c372c868400000013f0cc6bca55f0ee240b27ff12c77a7b7dc3c665000000086c07d25fcdd3403500000013f0745922bdf0ac44c9b5ffd80f025ded9a211d000008200547f5da7a43aa00" +
+                                              " ALLOW FILTERING;");
+
+        assertRowCount(withoutSAI, 0);
+    }
+
+    /**
+     * A null element of IN matches nothing on a regular or a static column, with or without an index, and on a filtered
+     * primary key column; it is rejected where the restriction selects the partitions or the clustering.
+     */
+    @Test
+    public void testInWithNullElements() throws Throwable
+    {
+        for (String schema : new String[]{ "CREATE TABLE %s (pk int, ck int, v int, u int, PRIMARY KEY (pk, ck))",
+                                           "CREATE TABLE %s (pk int, ck int, v int static, u int static, PRIMARY KEY (pk, ck))" })
+        {
+            // the unindexed column u holds the same values as the indexed column v
+            createTable(schema);
+            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+            for (int i = 0; i < 3; i++)
+                execute("INSERT INTO %s (pk, ck, v, u) VALUES (?, 0, ?, ?)", i, i, i);
+            execute("INSERT INTO %s (pk, ck) VALUES (3, 0)");
+
+            beforeAndAfterFlush(() -> {
+                for (String column : new String[]{ "v", "u" })
+                {
+                    String select = "SELECT pk FROM %s WHERE " + column;
+                    String filtering = " ALLOW FILTERING";
+                    assertRows(execute(select + " IN (?, ?)" + filtering, 1, null), row(1));
+                    assertRows(execute(select + " IN (?, ?)" + filtering, null, null));
+                    assertRows(execute(select + " IN (1, null)" + filtering), row(1));
+                    assertRows(execute(select + " IN ?" + filtering, list(1, null)), row(1));
+                    assertRows(execute(select + " IN (?, ?) AND pk = 1" + filtering, 1, null), row(1));
+                    assertRows(execute(select + " IN (?, ?) AND pk = 2" + filtering, 1, null));
+                    assertRowsIgnoringOrder(execute(select + " IN (?, ?, ?) OR " + column + " = 2" + filtering, null, 0, null), row(0), row(2));
+                }
+                // the index serves IN without ALLOW FILTERING
+                assertRows(execute("SELECT pk FROM %s WHERE v IN (?, ?)", null, 2), row(2));
+                assertRows(execute("SELECT pk FROM %s WHERE v IN (?, ?)", null, null));
+            });
+        }
+
+        // On a primary key column, a null element is rejected where the restriction selects the partitions or the
+        // clustering, and matches nothing where the column is filtered.
+        String invalid = "Invalid null value in condition for column ";
+        createTable("CREATE TABLE %s (pk int, c1 int, c2 int, v int, PRIMARY KEY (pk, c1, c2))");
+        execute("INSERT INTO %s (pk, c1, c2, v) VALUES (1, 1, 1, 1)");
+        execute("INSERT INTO %s (pk, c1, c2, v) VALUES (1, 2, 2, 2)");
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT c2 FROM %s WHERE c2 IN (?, ?) ALLOW FILTERING", 1, null), row(1));
+            assertRows(execute("SELECT c2 FROM %s WHERE c2 IN (?, ?) ALLOW FILTERING", null, 2), row(2));
+            assertRows(execute("SELECT c2 FROM %s WHERE pk = 1 AND c2 IN (?, ?) ALLOW FILTERING", 1, null), row(1));
+            assertInvalidMessage(invalid + "c1", "SELECT * FROM %s WHERE pk = 1 AND c1 IN (?, ?)", 1, null);
+            assertInvalidMessage(invalid + "c2", "SELECT * FROM %s WHERE pk = 1 AND c1 = 1 AND c2 IN (?, ?)", 1, null);
+        });
+
+        createTable("CREATE TABLE %s (p1 int, p2 int, v int, PRIMARY KEY ((p1, p2)))");
+        execute("INSERT INTO %s (p1, p2, v) VALUES (1, 1, 1)");
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT p1 FROM %s WHERE p1 IN (?, ?) ALLOW FILTERING", 1, null), row(1));
+            assertRows(execute("SELECT p1 FROM %s WHERE p2 IN (?, ?) ALLOW FILTERING", null, 1), row(1));
+            assertInvalidMessage(invalid + "p2", "SELECT * FROM %s WHERE p1 = 1 AND p2 IN (?, ?)", 1, null);
+        });
+
+        // an IN on the first clustering column selects the clustering, with or without an index on it
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(ck) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 1)");
+        assertInvalidMessage(invalid + "ck", "SELECT * FROM %s WHERE ck IN (?, ?)", 1, null);
+        assertInvalidMessage(invalid + "ck", "SELECT * FROM %s WHERE ck IN (?, ?) ALLOW FILTERING", null, 1);
+        assertInvalidMessage(invalid + "ck", "SELECT * FROM %s WHERE pk = 1 AND ck IN (?, ?)", 1, null);
     }
 }

@@ -33,7 +33,7 @@
     <property name="debuglevel" value="source,lines,vars"/>
 
     <!-- default version and SCM information -->
-    <property name="base.version" value="5.0.7.0"/>
+    <property name="base.version" value="5.0.10.0"/>
     <property name="scm.connection" value="scm:git:ssh://git@github.com:datastax/cassandra.git"/>
     <property name="scm.developerConnection" value="scm:git:ssh://git@github.com:datastax/cassandra.git"/>
     <property name="scm.url" value="scm:git:ssh://git@github.com:datastax/cassandra.git"/>
@@ -57,6 +57,14 @@
     <property name="build.lib" value="${basedir}/lib"/>
     <property name="build.dir" value="${basedir}/build"/>
     <property name="build.dir.lib" value="${build.dir}/lib"/>
+    <!-- the directory under ${build.lib} with the Amazon Corretto Crypto Provider jar for this machine, as bin/cassandra.in.sh picks it -->
+    <condition property="accp.lib.dir" value="arm64">
+        <os family="mac" arch="aarch64"/>
+    </condition>
+    <condition property="accp.lib.dir" value="aarch64">
+        <os arch="aarch64"/>
+    </condition>
+    <property name="accp.lib.dir" value="x86_64"/>
     <property name="build.test.dir" value="${build.dir}/test"/>
     <property name="build.test.output.dir" value="${build.test.dir}/output"/>
     <property name="build.test.report.dir" value="${build.test.dir}/reports" />
@@ -97,7 +105,6 @@
     <!-- Use build/test/cassandra for temp files if not otherwise specified. Because Ant properties are immutable, this has no effect if
          the user specifies the tmp.dir property -->
     <property name="tmp.dir" value="${build.test.dir}/cassandra"/>
-    <property name="test.logback.configurationFile" value="${test.conf}/logback-test.xml"/>
     <property name="doc.dir" value="${basedir}/doc"/>
     <property name="repetition" value=""/>
 
@@ -143,6 +150,13 @@
     <property name="cassandra.test.messagingService.nonGracefulShutdown" value="true"/>
 
     <property name="cassandra.test.fail_on_forbidden_log_entries" value="false"/>
+    <!-- logback-dtest.xml has no ForbiddenLogEntriesFilter -->
+    <condition property="test.logback.configurationFile" value="${test.conf}/logback-dtest.xml" else="${test.conf}/logback-test.xml">
+        <and>
+            <equals arg1="${test.classlistprefix}" arg2="distributed"/>
+            <isfalse value="${cassandra.test.fail_on_forbidden_log_entries}"/>
+        </and>
+    </condition>
 
     <property name="test.noverify" value="false"/>
 
@@ -319,7 +333,6 @@
         <string>--add-opens java.base/java.lang=ALL-UNNAMED</string>
         <string>--add-opens java.base/java.util=ALL-UNNAMED</string>
         <string>--add-opens java.base/java.nio=ALL-UNNAMED</string>
-        <string>--add-opens java.base/java.nio.file.attribute=ALL-UNNAMED</string>
 
         <string>--add-opens java.rmi/sun.rmi.transport.tcp=ALL-UNNAMED</string>
     </resources>
@@ -361,7 +374,6 @@
         <string>--add-opens java.base/java.util=ALL-UNNAMED</string>
         <string>--add-opens java.base/java.util.concurrent.atomic=ALL-UNNAMED</string>
         <string>--add-opens java.base/java.nio=ALL-UNNAMED</string>
-        <string>--add-opens java.base/java.nio.file.attribute=ALL-UNNAMED</string>
 
         <string>--add-opens java.rmi/sun.rmi.transport.tcp=ALL-UNNAMED</string>
     </resources>
@@ -373,6 +385,8 @@
     <resources id="_jvm22_arg_items">
         <string>-XX:+UnlockDiagnosticVMOptions</string>
         <string>-Djdk.attach.allowAttachSelf=true</string>
+        <!-- zstd-jni uses the FFM API on JDK 22+, which warns unless native access is enabled -->
+        <string>--enable-native-access=ALL-UNNAMED</string>
         <string>-XX:+UseG1GC</string>
         <string>-XX:+ParallelRefProcEnabled</string>
         <!-- Below two are used in Cassandra, not in CNDB-->
@@ -429,8 +443,6 @@
         <string>--add-opens jdk.management.jfr/jdk.management.jfr=ALL-UNNAMED</string>
         <string>--add-opens jdk.management/com.sun.management.internal=ALL-UNNAMED</string>
         <string>--add-opens jdk.naming.dns/com.sun.jndi.dns=ALL-UNNAMED</string>
-        <!-- required for org.apache.cassandra.Util.getSupportedMTimeGranularity-->
-        <string>--add-opens java.base/java.nio.file.attribute=ALL-UNNAMED</string>
 
         <!-- below 2 were added to support jamm and fix BatchCommitLogTest -->
         <string>--add-opens java.base/java.util.concurrent=ALL-UNNAMED</string>
@@ -517,7 +529,9 @@
         <file file="${build.dir}/${final.name}.jar"/> <!-- we need the jar for tests and benchmarks (multi-version jar) -->
         <fileset dir="${build.dir.lib}">
             <include name="**/*.jar" />
+            <exclude name="**/AmazonCorrettoCryptoProvider-*.jar" /> <!-- for the build machine; tests may run on another -->
         </fileset>
+        <fileset dir="${build.lib}/${accp.lib.dir}" includes="*.jar" erroronmissingdir="false"/>
         <fileset dir="${test.lib}/jars">
             <include name="**/*.jar" />
             <exclude name="**/ant-*.jar"/>
@@ -1004,6 +1018,13 @@
     </target>
 
     <!--
+        The db-all-jar target copies the main jar to its db-all name, the name the deb and rpm packages install.
+    -->
+    <target name="db-all-jar" depends="jar" description="Assemble DSE DB JAR files, and copy the main jar to its db-all name">
+      <copy file="${build.dir}/${final.name}.jar" tofile="${build.dir}/${new.artifact.name}.jar"/>
+    </target>
+
+    <!--
         The javadoc-jar target makes cassandra-javadoc.jar output required for publishing to Maven central repository.
     -->
     <target name="javadoc-jar" depends="javadoc" unless="no-javadoc" description="Assemble DSE DB JavaDoc JAR file">
@@ -1153,7 +1174,7 @@
           <include name="tools/bin/*"/>
           <exclude name="tools/bin/*.in.sh" />
           <include name=".build/**/*.sh"/>
-          <include name="doc/scripts/process-native-protocol-specs-in-docker.sh"/>
+          <include name="doc/scripts/gen-native-protocol-docs.sh"/>
         </tarfileset>
       </tar>
 
@@ -1440,9 +1461,13 @@
       <mkdir dir="${build.test.output.dir}"/>
       <mkdir dir="${build.test.output.dir}/@{tag}"/>
       <mkdir dir="${tmp.dir}"/>
+      <mkdir dir="${build.test.dir}/logs"/>
       <junit-timeout fork="on" forkmode="@{forkmode}" failureproperty="testfailed" maxmemory="1024m" timeout="@{timeout}" showoutput="@{showoutput}">
         <formatter classname="org.apache.cassandra.CassandraXMLJUnitResultFormatter" extension=".xml" usefile="true"/>
         <formatter classname="org.apache.cassandra.CassandraBriefJUnitResultFormatter" usefile="false"/>
+        <!-- Same as cassandra-env.sh: glibc otherwise creates up to 8 arenas per host core, and the native memory they
+             retain (netty/direct buffer chunks) can push a test JVM past the CI container memory limit -->
+        <env key="MALLOC_ARENA_MAX" value="4"/>
         <jvmarg value="-Dstorage-config=${test.conf}"/>
         <jvmarg value="-Djava.awt.headless=true"/>
         <!-- Cassandra 3.0+ needs <jvmarg line="... ${additionalagent}" /> here! (not value=) -->
@@ -1459,6 +1484,8 @@
         <jvmarg value="-XX:SoftRefLRUPolicyMSPerMB=0" />
         <jvmarg value="-XX:ActiveProcessorCount=${cassandra.test.processorCount}" />
         <jvmarg value="-XX:HeapDumpPath=${build.test.dir}" />
+        <jvmarg value="-XX:ErrorFile=${build.test.dir}/hs_err_pid%p.log" />
+        <jvmarg value="-Dcassandra.logdir=${build.test.dir}/logs"/>
         <jvmarg value="-Dcassandra.test.driver.connection_timeout_ms=${test.driver.connection_timeout_ms}"/>
         <jvmarg value="-Dcassandra.test.driver.read_timeout_ms=${test.driver.read_timeout_ms}"/>
         <jvmarg value="-Dcassandra.memtable_row_overhead_computation_step=100"/>
@@ -1504,7 +1531,7 @@
           <pathelement location="${fqltool.test.classes}"/>
           <pathelement location="${test.conf}"/>
           <pathelement path="${java.class.path}"/>
-          <path refid="cassandra.classpath" />
+          <pathelement location="${build.classes.main}"/>
           <fileset dir="${test.lib}">
             <include name="**/*.jar" />
               <exclude name="**/ant-*.jar"/>
@@ -1652,6 +1679,28 @@
         <jvmarg value="-Dcassandra.test.storage_compatibility_mode=NONE"/>
         <jvmarg value="-Dcassandra.skip_sync=true" />
 
+        <jvmarg value="-Dlogback.configurationFile=file://${test.logback.configurationFile}"/>
+      </testmacrohelper>
+    </sequential>
+  </macrodef>
+
+  <macrodef name="testlist-bigtable">
+    <attribute name="test.file.list"/>
+    <attribute name="test.name" default="${test.name}"/>
+    <sequential>
+      <property name="bigtable_yaml" value="${build.test.dir}/cassandra.bigtable.yaml"/>
+      <concat destfile="${bigtable_yaml}">
+        <fileset file="${test.conf}/cassandra.yaml"/>
+        <fileset file="${test.conf}/bigtable.yaml"/>
+      </concat>
+      <testmacrohelper inputdir="${test.dir}/${test.classlistprefix}" filelist="@{test.file.list}" testname="@{test.name}"
+                       exclude="**/*.java" timeout="${test.timeout}" testtag="bigtable">
+        <jvmarg value="-Dlegacy-sstable-root=${test.data}/legacy-sstables"/>
+        <jvmarg value="-Dinvalid-legacy-sstable-root=${test.data}/invalid-legacy-sstables"/>
+        <jvmarg value="-Dcassandra.ring_delay_ms=1000"/>
+        <jvmarg value="-Dcassandra.tolerate_sstable_size=true"/>
+        <jvmarg value="-Dcassandra.skip_sync=true" />
+        <jvmarg value="-Dcassandra.config=file:///${bigtable_yaml}"/>
         <jvmarg value="-Dlogback.configurationFile=file://${test.logback.configurationFile}"/>
       </testmacrohelper>
     </sequential>
@@ -2480,6 +2529,7 @@
   <classpathentry kind="src" output="${test.classes}" path="test/distributed"/>
   <classpathentry kind="src" output="${test.classes}" path="test/simulator/asm"/>
   <classpathentry kind="src" output="${test.classes}" path="test/simulator/main"/>
+  <classpathentry kind="src" output="${test.classes}" path="test/simulator/test"/>
   <classpathentry kind="src" output="${test.classes}" path="test/resources" />
   <classpathentry kind="src" path="tools/stress/src"/>
   <classpathentry kind="src" path="tools/fqltool/src"/>
@@ -2487,8 +2537,8 @@
   <classpathentry kind="src" output="build/test/fqltool-classes" path="tools/fqltool/test/unit" />
   <classpathentry kind="con" path="org.eclipse.jdt.launching.JRE_CONTAINER"/>
   <classpathentry kind="output" path="build/classes/eclipse"/>
+  <classpathentry kind="lib" path="${build.classes.main}"/>
   <classpathentry kind="lib" path="test/conf"/>
-  <classpathentry kind="lib" path="${java.home}/../lib/tools.jar"/>
   ${eclipse-libs-list}
 </classpath>
 ]]>

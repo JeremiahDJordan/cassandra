@@ -47,8 +47,8 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterators;
 import com.google.common.collect.Sets;
-import com.google.common.util.concurrent.Uninterruptibles;
 import org.apache.cassandra.io.sstable.format.*;
 import org.apache.cassandra.utils.*;
 import org.junit.After;
@@ -75,9 +75,11 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.SerializationHeader;
+import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.View;
@@ -99,6 +101,7 @@ import org.apache.cassandra.io.sstable.format.big.BigFormat.Components;
 import org.apache.cassandra.io.sstable.format.big.BigTableReader;
 import org.apache.cassandra.io.sstable.format.big.IndexSummaryComponent;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.sstable.format.bti.BtiTableReader;
 import org.apache.cassandra.io.sstable.indexsummary.IndexSummarySupport;
 import org.apache.cassandra.io.sstable.keycache.KeyCache;
 import org.apache.cassandra.io.sstable.keycache.KeyCacheSupport;
@@ -968,10 +971,56 @@ public class SSTableReaderTest
         Mockito.reset(listener);
     }
 
+    @Test
+    public void testRowIteratorListenerCalls()
+    {
+        // a table without key caching, whose bloom filter statistics no other test checks
+        SSTableReaderWithFilter sstable = prepareGetPositions(CF_STANDARD_LOW_INDEX_INTERVAL);
+        boolean isBti = sstable instanceof BtiTableReader;
+        ColumnFilter columns = ColumnFilter.all(sstable.metadata());
+        SSTableReadsListener listener = Mockito.mock(SSTableReadsListener.class);
+        for (boolean reversed : new boolean[]{ false, true })
+        {
+            // keys 5, 6, 7 and 9 have a single row, keys 3 and 4 a row index
+            for (int key : new int[]{ 4, 7 })
+            {
+                try (UnfilteredRowIterator partition = sstable.rowIterator(dk(key), Slices.ALL, columns, reversed, listener))
+                {
+                    assertEquals(dk(key), partition.partitionKey());
+                    assertEquals(key == 4 ? 2000 : 1, Iterators.size(partition));
+                }
+                if (isBti)
+                    Mockito.verify(listener).onSSTableSelected(sstable, SSTableReadsListener.SelectionReason.INDEX_ENTRY_FOUND);
+                Mockito.reset(listener);
+
+                try (UnfilteredRowIterator partition = sstable.rowIterator(dk(key), Slices.NONE, columns, reversed, listener))
+                {
+                    assertFalse(partition.hasNext());
+                }
+                if (isBti)
+                    Mockito.verify(listener).onSSTableSelected(sstable, SSTableReadsListener.SelectionReason.INDEX_ENTRY_FOUND);
+                Mockito.reset(listener);
+            }
+
+            try (UnfilteredRowIterator partition = sstable.rowIterator(collisionFor(5), Slices.ALL, columns, reversed, listener))
+            {
+                assertTrue(partition.isEmpty());
+            }
+            if (isBti)
+                Mockito.verify(listener).onSSTableSkipped(sstable, SSTableReadsListener.SkippingReason.INDEX_ENTRY_NOT_FOUND);
+            Mockito.reset(listener);
+        }
+    }
+
     private SSTableReaderWithFilter prepareGetPositions()
     {
+        return prepareGetPositions(CF_STANDARD_SMALL_BLOOM_FILTER);
+    }
+
+    private SSTableReaderWithFilter prepareGetPositions(String table)
+    {
         Keyspace keyspace = Keyspace.open(KEYSPACE1);
-        ColumnFamilyStore store = keyspace.getColumnFamilyStore(CF_STANDARD_SMALL_BLOOM_FILTER);
+        ColumnFamilyStore store = keyspace.getColumnFamilyStore(table);
         store.truncateBlocking();
         partitioner = store.getPartitioner();
         CacheService.instance.keyCache.setCapacity(1000);
@@ -1978,10 +2027,10 @@ public class SSTableReaderTest
         SSTableReader target = null;
         try
         {
+            // backdate the filter so that a rewrite gives a newer mtime whatever the file system's timestamp granularity
+            if (bfFile.exists())
+                Files.setLastModifiedTime(bfFile.toPath(), FileTime.from(Instant.EPOCH));
             FileTime bf0Time = bfFile.exists() ? Files.getLastModifiedTime(bfFile.toPath()) : FileTime.from(Instant.MIN);
-
-            // make sure we wait enough - some JDK implementations use seconds granularity and we need to wait a bit to actually see the change
-            Uninterruptibles.sleepUninterruptibly(1, Util.supportedMTimeGranularity);
 
             target = SSTableReader.open(cfs,
                                         desc,

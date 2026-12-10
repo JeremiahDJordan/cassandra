@@ -225,12 +225,23 @@ public abstract class CollectionType<T> extends MultiCellCapableType<T>
             offsetL += CollectionSerializer.sizeOfValue(v1, accessorL);
             VR v2 = CollectionSerializer.readValue(right, accessorR, offsetR);
             offsetR += CollectionSerializer.sizeOfValue(v2, accessorR);
-            int cmp = elementsComparator.compare(v1, accessorL, v2, accessorR);
+            int cmp = compareElements(elementsComparator, v1, accessorL, v2, accessorR);
             if (cmp != 0)
                 return cmp;
         }
 
         return Integer.compare(sizeL, sizeR);
+    }
+
+    /**
+     * Compares two elements, keys or values of frozen collections, ordering a null first. A collection built in the
+     * selection, like {@code {v1, v2}}, has a null element for a null value.
+     */
+    static <VL, VR> int compareElements(AbstractType<?> comparator, VL left, ValueAccessor<VL> accessorL, VR right, ValueAccessor<VR> accessorR)
+    {
+        if (left == null || right == null)
+            return Boolean.compare(right == null, left == null);
+        return comparator.compare(left, accessorL, right, accessorR);
     }
 
     static <V> ByteSource asComparableBytesListOrSet(AbstractType<?> elementsComparator,
@@ -244,6 +255,10 @@ public abstract class CollectionType<T> extends MultiCellCapableType<T>
         int offset = 0;
         int size = CollectionSerializer.readCollectionSize(data, accessor);
         offset += CollectionSerializer.sizeOfCollectionSize();
+        // each element takes at least the 4 bytes of its length: don't allocate for a count the value can't hold
+        if (size < 0 || size > (accessor.size(data) - offset) / 4)
+            throw new MarshalException("Invalid collection: " + size + " elements declared in " + accessor.size(data) +
+                                       " bytes");
         ByteSource[] srcs = new ByteSource[size];
         for (int i = 0; i < size; ++i)
         {
@@ -267,10 +282,11 @@ public abstract class CollectionType<T> extends MultiCellCapableType<T>
         int separator = comparableBytes.next();
         while (separator != ByteSource.TERMINATOR)
         {
+            // Collections hold no nulls: a null component is an empty element of a type that encodes it as null.
             if (!ByteSourceInverse.nextComponentNull(separator))
                 buffers.add(elementType.fromComparableBytes(accessor, comparableBytes, version));
             else
-                buffers.add(null);
+                buffers.add(accessor.empty());
             separator = comparableBytes.next();
         }
         return CollectionSerializer.pack(buffers, accessor, buffers.size());
@@ -288,7 +304,11 @@ public abstract class CollectionType<T> extends MultiCellCapableType<T>
                 sb.append(", ");
             ByteBuffer element = CollectionSerializer.readValue(value, ByteBufferAccessor.instance, offset);
             offset += CollectionSerializer.sizeOfValue(element, ByteBufferAccessor.instance);
-            sb.append(elementsType.toJSONString(element, protocolVersion));
+            // a list built by a selector, like [v1, v2], has a null element for a null value
+            if (element == null)
+                sb.append("null");
+            else
+                sb.append(elementsType.toJSONString(element, protocolVersion));
         }
         return sb.append("]").toString();
     }

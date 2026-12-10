@@ -346,7 +346,7 @@ public interface IndexRegistry
 
     default void registerIndex(Index index)
     {
-        registerIndex(index, new Index.Group.Key(index), SingletonIndexGroup::new);
+        registerIndex(index, new Index.Group.Key(index), () -> new SingletonIndexGroup(index));
     }
     void registerIndex(Index index, Index.Group.Key groupKey, Supplier<Index.Group> groupSupplier);
     void unregisterIndex(Index index, Index.Group.Key groupKey);
@@ -381,7 +381,23 @@ public interface IndexRegistry
 
     default Optional<Index.Analyzer> getAnalyzerFor(ColumnMetadata column, Operator operator, ByteBuffer value, IndexHints hints)
     {
+        // != is the negation of =: although no index serves it on an analyzed column, it uses the analyzer of the
+        // indexes that serve = as a match (see getEqBehavior), and compares raw values otherwise, also where = is
+        // ambiguous, and on primary key columns, as = does where it restricts the key
+        if (operator == Operator.NEQ)
+            return getNotEqualsAnalyzerIndex(column, hints).flatMap(i -> i.getAnalyzer(value));
+
         return getBestIndexFor(column, operator, hints).flatMap(i -> i.getAnalyzer(value));
+    }
+
+    /**
+     * Returns the index whose analyzer a != on the given column uses (see {@link #getAnalyzerFor}), if any.
+     */
+    default Optional<Index> getNotEqualsAnalyzerIndex(ColumnMetadata column, IndexHints hints)
+    {
+        if (column.isPrimaryKeyColumn() || getEqBehavior(column, hints).behavior != EqBehavior.MATCH)
+            return Optional.empty();
+        return getBestIndexFor(column, Operator.EQ, hints);
     }
 
     Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator);

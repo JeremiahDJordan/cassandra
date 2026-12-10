@@ -36,6 +36,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SSTableContext;
+import org.apache.cassandra.index.sai.disk.apache.ApacheSegmentMetadata;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.ModernResettableByteBuffersIndexOutput;
 import org.apache.cassandra.index.sai.disk.PostingList;
@@ -50,6 +51,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.lucene.index.CorruptIndexException;
 
 /**
  * Multiple {@link SegmentMetadata} are stored in {@link IndexComponentType#META} file, each corresponds to an on-disk
@@ -115,18 +117,18 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
      */
     public final ComponentMetadataMap componentMetadatas;
 
-    SegmentMetadata(long segmentRowIdOffset,
-                    long numRows,
-                    long minSSTableRowId,
-                    long maxSSTableRowId,
-                    PrimaryKey minKey,
-                    PrimaryKey maxKey,
-                    ByteBuffer minTerm,
-                    ByteBuffer maxTerm,
-                    TermsDistribution termsDistribution,
-                    ComponentMetadataMap componentMetadatas,
-                    long totalTermCount,
-                    Version version)
+    public SegmentMetadata(long segmentRowIdOffset,
+                           long numRows,
+                           long minSSTableRowId,
+                           long maxSSTableRowId,
+                           PrimaryKey minKey,
+                           PrimaryKey maxKey,
+                           ByteBuffer minTerm,
+                           ByteBuffer maxTerm,
+                           TermsDistribution termsDistribution,
+                           ComponentMetadataMap componentMetadatas,
+                           long totalTermCount,
+                           Version version)
     {
         // numRows can exceed Integer.MAX_VALUE because it is the count of unique term and segmentRowId pairs.
         Objects.requireNonNull(minKey);
@@ -176,6 +178,12 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
             final PrimaryKey min, max;
             try (var pkm = sstableContext.primaryKeyMapFactory().newPerSSTablePrimaryKeyMap())
             {
+                // Row IDs beyond the per-SSTable components: these per-index components were built on other ones,
+                // so they must be rebuilt, like corrupt ones.
+                if (minSSTableRowId < 0 || maxSSTableRowId >= pkm.count())
+                    throw new CorruptIndexException(String.format("Segment of index %s has row IDs [%d, %d], but the per-SSTable index components have %d rows",
+                                                                  context.getIndexName(), minSSTableRowId, maxSSTableRowId, pkm.count()),
+                                                    String.valueOf(sstableContext.descriptor()));
                 // We need to load eagerly to allow us to close the partition key map.
                 min = pkm.primaryKeyFromRowId(minSSTableRowId).loadDeferred();
                 max = pkm.primaryKeyFromRowId(maxSSTableRowId).loadDeferred();
@@ -270,6 +278,9 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
      */
     private static List<SegmentMetadata> load(MetadataSource source, IndexContext context, SSTableContext sstableContext, boolean loadFullResolutionBounds) throws IOException
     {
+        // Apache Cassandra's segment metadata has its own layout.
+        if (source.getVersion().isApache())
+            return ApacheSegmentMetadata.load(source, context, loadFullResolutionBounds ? sstableContext : null);
 
         IndexInput input = source.get(NAME);
 
@@ -371,7 +382,8 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
             case NOT_CONTAINS_KEY:
             case NOT_CONTAINS_VALUE:
             {
-                if (TypeUtil.supportsRounding(predicate.validator))
+                // The search returns all the rows when it can't subtract the matches of the negated expression
+                if (TypeUtil.supportsRounding(predicate.validator) || !IndexContext.canSubtractMatches(predicate))
                     return numRows;
                 else
                 {

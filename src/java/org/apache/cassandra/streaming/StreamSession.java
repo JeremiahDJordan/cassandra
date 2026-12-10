@@ -684,6 +684,16 @@ public class StreamSession
      */
     public void onInitializationComplete()
     {
+        try
+        {
+            checkTransfersCanBeSent();
+        }
+        catch (RuntimeException e)
+        {
+            onError(e);
+            return;
+        }
+
         // send prepare message
         state(State.PREPARING);
         PrepareSynMessage prepare = new PrepareSynMessage();
@@ -787,6 +797,11 @@ public class StreamSession
         metrics.countStreamedIn(isEntireSSTable);
     }
 
+    public void countEntireSSTableDigestMismatch()
+    {
+        metrics.countEntireSSTableDigestMismatch();
+    }
+
     /**
      * Finish preparing the session. This method is blocking (memtables are flushed in {@link #addTransferRanges}),
      * so the logic should not execute on the main IO thread (read: netty event loop).
@@ -797,6 +812,7 @@ public class StreamSession
         if (StreamOperation.REPAIR == streamOperation())
             checkAvailableDiskSpaceAndCompactions(summaries);
         processStreamRequests(requests);
+        checkTransfersCanBeSent();
         for (StreamSummary summary : summaries)
             prepareReceiving(summary);
 
@@ -819,6 +835,16 @@ public class StreamSession
             completePreview();
         else
             maybeCompleted();
+    }
+
+    // fails the session before anything is sent if a stream can't be sent to the peer; previews send nothing
+    private void checkTransfersCanBeSent()
+    {
+        if (isPreview())
+            return;
+        for (StreamTransferTask task : transfers.values())
+            for (OutgoingStreamMessage message : task.getFileMessages())
+                message.stream.checkCanSend();
     }
 
     private void prepareSynAck(PrepareSynAckMessage msg)
@@ -933,7 +959,7 @@ public class StreamSession
             for (FileStore fs : allWriteableFileStores)
                 newStreamBytesToWritePerFileStore.merge(fs, totalBytesInPerFileStore, Long::sum);
         }
-        Map<FileStore, Long> totalCompactionWriteRemaining = Directories.perFileStore(CompactionManager.instance.active.estimatedRemainingWriteBytes(),
+        Map<FileStore, Long> totalCompactionWriteRemaining = Directories.perFileStore(CompactionManager.instance.active.estimatedRemainingWriteToDiskBytes(),
                                                                                       fileStoreMapper);
         long totalStreamRemaining = StreamManager.instance.getTotalRemainingOngoingBytes();
         long totalBytesStreamRemainingPerFileStore = totalStreamRemaining / Math.max(1, allFileStores.size());
