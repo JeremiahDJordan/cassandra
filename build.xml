@@ -117,6 +117,8 @@
               value="${build.src.resources}/org/apache/cassandra/config/" />
     <property name="final.name" value="${ant.project.name}-${version}"/>
 
+    <property name="jamm.dir" value="modules/jamm" />
+
     <property name="local.repository" value="${user.home}/.m2/repository" />
 
     <!-- details of how and which Maven repository we publish to -->
@@ -169,7 +171,6 @@
     </condition>
 
     <property name="jflex.version" value="1.8.2"/>
-    <property name="jamm.version" value="0.4.0"/>
     <property name="ecj.version" value="3.33.0"/>
     <!-- When updating ASM, please, do consider whether you might need to update also FBUtilities#ASM_BYTECODE_VERSION
       and the simulator InterceptClasses#BYTECODE_VERSION, in particular if we are looking to provide Cassandra support
@@ -429,6 +430,7 @@
         <delete dir="${version.properties.dir}" />
         <delete dir="${jacoco.export.dir}" />
         <delete dir="${jacoco.partials.dir}"/>
+        <delete dir="${jamm.build.dir}" />
     </target>
     <target depends="clean" name="cleanall"/>
 
@@ -517,7 +519,7 @@
         </classpath>
         <jvmarg value="-Dstorage-config=${test.conf}"/>
         <jvmarg value="-Dcassandra.reads.thresholds.coordinator.defensive_checks_enabled=true" /> <!-- enable defensive checks -->
-        <jvmarg value="-javaagent:${build.dir.lib}/jars/jamm-${jamm.version}.jar" />
+        <jvmarg value="-javaagent:${build.dir.lib}/jars/cassandra-jamm-${version}.jar" />
         <jvmarg value="-ea"/>
         <jvmarg line="${java-jvmargs}"/>
       </java>
@@ -721,7 +723,6 @@
         <filterset id="pom-template">
             <filter token="version" value="${version}"/>
             <filter token="final.name" value="${final.name}"/>
-            <filter token="jamm.version" value="${jamm.version}"/>
             <filter token="allocation-instrumenter.version" value="${allocation-instrumenter.version}"/>
             <filter token="ecj.version" value="${ecj.version}"/>
             <filter token="asm.version" value="${asm.version}"/>
@@ -1029,7 +1030,7 @@
     <antcall target="build-test" inheritRefs="true"/>
   </target>
 
-  <target name="build-test" depends="_main-jar,stress-build-test,fqltool-build,resolver-dist-lib,simulator-jars"
+  <target name="build-test" depends="_main-jar,stress-build-test,fqltool-build,resolver-dist-lib,simulator-jars,jamm-build-test"
           description="Compile test classes">
     <antcall target="_build-test"/>
     <antcall target="_check-test-names"/>
@@ -1174,7 +1175,7 @@
         <jvmarg value="-Dstorage-config=${test.conf}"/>
         <jvmarg value="-Djava.awt.headless=true"/>
         <!-- Cassandra 3.0+ needs <jvmarg line="... ${additionalagent}" /> here! (not value=) -->
-        <jvmarg line="-javaagent:${build.dir.lib}/jars/jamm-${jamm.version}.jar ${additionalagent}" />
+        <jvmarg line="-javaagent:${build.dir.lib}/jars/cassandra-jamm-${version}.jar ${additionalagent}" />
         <jvmarg value="-ea"/>
         <jvmarg value="-Djava.io.tmpdir=${tmp.dir}"/>
         <jvmarg value="-Dcassandra.debugrefcount=true"/>
@@ -1531,7 +1532,7 @@
         <formatter type="brief" usefile="false"/>
         <jvmarg value="-Dstorage-config=${test.conf}"/>
         <jvmarg value="-Djava.awt.headless=true"/>
-        <jvmarg value="-javaagent:${build.dir.lib}/jars/jamm-${jamm.version}.jar" />
+        <jvmarg value="-javaagent:${build.dir.lib}/jars/cassandra-jamm-${version}.jar" />
         <jvmarg value="-ea"/>
         <jvmarg value="${jvm_xss}"/>
         <jvmarg value="-Dcassandra.memtable_row_overhead_computation_step=100"/>
@@ -1577,7 +1578,7 @@
         <formatter type="brief" usefile="false"/>
         <jvmarg value="-Dstorage-config=${test.conf}"/>
         <jvmarg value="-Djava.awt.headless=true"/>
-        <jvmarg value="-javaagent:${build.dir.lib}/jars/jamm-${jamm.version}.jar" />
+        <jvmarg value="-javaagent:${build.dir.lib}/jars/cassandra-jamm-${version}.jar" />
         <jvmarg value="-ea"/>
         <jvmarg value="${jvm_xss}"/>
         <jvmarg value="-Dcassandra.test.use_prepared=${cassandra.test.use_prepared}"/>
@@ -2020,6 +2021,8 @@
   <classpathentry kind="src" path="tools/fqltool/src"/>
   <classpathentry kind="src" output="build/test/stress-classes" path="tools/stress/test/unit" />
   <classpathentry kind="src" output="build/test/fqltool-classes" path="tools/fqltool/test/unit" />
+  <classpathentry kind="src" path="modules/jamm/src"/>
+  <classpathentry kind="src" output="build/jamm/test-classes" path="modules/jamm/test" />
   <classpathentry kind="con" path="org.eclipse.jdt.launching.JRE_CONTAINER"/>
   <classpathentry kind="output" path="build/classes/eclipse"/>
   <classpathentry kind="lib" path="${build.classes.main}"/>
@@ -2057,8 +2060,18 @@
 
   <!-- Installs artifacts to local Maven repository -->
   <target name="mvn-install"
-          depends="jar,sources-jar,javadoc-jar"
+          depends="jar,sources-jar,javadoc-jar,jamm-sources-jar,jamm-javadoc-jar"
           description="Installs the artifacts in the Maven Local Repository">
+
+    <!-- the cassandra-jamm jar -->
+    <install pomFile="${jamm.pom}"
+             file="${jamm.jar}"/>
+    <install pomFile="${jamm.pom}"
+             file="${jamm.build.dir}/${jamm.build.name}-sources.jar"
+             classifier="sources"/>
+    <install pomFile="${jamm.pom}"
+             file="${jamm.build.dir}/${jamm.build.name}-javadoc.jar"
+             classifier="javadoc"/>
 
     <!-- the parent -->
     <install pomFile="${build.dir}/${final.name}-parent.pom"
@@ -2080,6 +2093,16 @@
   <target name="publish"
           depends="mvn-install,artifacts"
           description="Publishes the artifacts to the Maven repository">
+
+    <!-- the cassandra-jamm jar -->
+    <deploy pomFile="${jamm.pom}"
+            file="${jamm.jar}"/>
+    <deploy pomFile="${jamm.pom}"
+            file="${jamm.build.dir}/${jamm.build.name}-sources.jar"
+            classifier="sources"/>
+    <deploy pomFile="${jamm.pom}"
+            file="${jamm.build.dir}/${jamm.build.name}-javadoc.jar"
+            classifier="javadoc"/>
 
     <!-- the parent -->
     <deploy pomFile="${build.dir}/${final.name}-parent.pom"
@@ -2110,4 +2133,5 @@
   <import file="${build.helpers.dir}/build-cqlsh.xml"/>
   <import file="${build.helpers.dir}/build-bench.xml"/>
   <import file="${build.helpers.dir}/build-sonar.xml"/>
+  <import file="${build.helpers.dir}/build-jamm.xml" />
 </project>

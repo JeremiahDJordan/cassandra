@@ -51,6 +51,8 @@ print_help()
   echo "                   -e REPEATED_UTESTS_COUNT=500"
   echo "                   -e REPEATED_UTESTS_FQLTOOL=org.apache.cassandra.fqltool.FQLCompareTest"
   echo "                   -e REPEATED_UTESTS_FQLTOOL_COUNT=500"
+  echo "                   -e REPEATED_UTESTS_JAMM=org.github.jamm.MemoryMeterTest"
+  echo "                   -e REPEATED_UTESTS_JAMM_COUNT=500"
   echo "                   -e REPEATED_UTESTS_LONG=org.apache.cassandra.db.commitlog.CommitLogStressTest"
   echo "                   -e REPEATED_UTESTS_LONG_COUNT=100"
   echo "                   -e REPEATED_UTESTS_STRESS=org.apache.cassandra.stress.generate.DistributionGaussianTest"
@@ -131,6 +133,8 @@ if $has_env_vars && $check_env_vars; then
        [ "$key" != "REPEATED_UTESTS_COUNT" ] &&
        [ "$key" != "REPEATED_UTESTS_FQLTOOL" ] &&
        [ "$key" != "REPEATED_UTESTS_FQLTOOL_COUNT" ] &&
+       [ "$key" != "REPEATED_UTESTS_JAMM" ] &&
+       [ "$key" != "REPEATED_UTESTS_JAMM_COUNT" ] &&
        [ "$key" != "REPEATED_UTESTS_LONG" ] &&
        [ "$key" != "REPEATED_UTESTS_LONG_COUNT" ] &&
        [ "$key" != "REPEATED_UTESTS_STRESS" ] &&
@@ -241,6 +245,7 @@ if $detect_changed_tests; then
   add_diff_tests "REPEATED_UTESTS_LONG" "test/long/" "org.apache.cassandra"
   add_diff_tests "REPEATED_UTESTS_STRESS" "tools/stress/test/unit/" "org.apache.cassandra.stress"
   add_diff_tests "REPEATED_UTESTS_FQLTOOL" "tools/fqltool/test/unit/" "org.apache.cassandra.fqltool"
+  add_diff_tests "REPEATED_UTESTS_JAMM" "modules/jamm/test/" "org.github.jamm"
   add_diff_tests "REPEATED_SIMULATOR_DTESTS" "test/simulator/test/" "org.apache.cassandra.simulator.test"
   add_diff_tests "REPEATED_JVM_DTESTS" "test/distributed/" "org.apache.cassandra.distributed.test"
   add_diff_tests "REPEATED_JVM_UPGRADE_DTESTS" "test/distributed/" "org.apache.cassandra.distributed.upgrade"
@@ -304,6 +309,10 @@ delete_repeated_jobs()
   if (! (echo "$env_vars" | grep -q "REPEATED_UTESTS_FQLTOOL=")); then
     delete_job "$1" "j11_utests_fqltool_repeat"
     delete_job "$1" "j17_utests_fqltool_repeat"
+  fi
+  if (! (echo "$env_vars" | grep -q "REPEATED_UTESTS_JAMM=")); then
+    delete_job "$1" "j11_utests_jamm_repeat"
+    delete_job "$1" "j17_utests_jamm_repeat"
   fi
   if (! (echo "$env_vars" | grep -q "REPEATED_SIMULATOR_DTESTS=")); then
     delete_job "$1" "j11_simulator_dtests_repeat"
@@ -386,6 +395,7 @@ build_dev_min_jobs()
   delete_job "$1" "j11_utests_cdc"
   delete_job "$1" "j11_utests_compression"
   delete_job "$1" "j11_utests_fqltool"
+  delete_job "$1" "j11_utests_jamm"
   delete_job "$1" "j11_utests_long"
   delete_job "$1" "j11_utests_stress"
   delete_job "$1" "j11_utests_system_keyspace_directory"
@@ -394,6 +404,7 @@ build_dev_min_jobs()
   delete_job "$1" "j17_utests_cdc"
   delete_job "$1" "j17_utests_compression"
   delete_job "$1" "j17_utests_fqltool"
+  delete_job "$1" "j17_utests_jamm"
   delete_job "$1" "j17_utests_long"
   delete_job "$1" "j17_utests_stress"
   delete_job "$1" "j11_utests_latest"
@@ -403,6 +414,7 @@ build_dev_min_jobs()
   delete_job "$1" "start_utests_stress"
   delete_job "$1" "start_utests_long"
   delete_job "$1" "start_utests_fqltool"
+  delete_job "$1" "start_utests_jamm"
   delete_job "$1" "start_utests_compression"
   delete_job "$1" "start_utests_cdc"
   delete_job "$1" "start_j17_cqlsh-dtests-latest"
