@@ -96,10 +96,11 @@ public class SharedTableOperation extends AbstractTableOperation implements Tabl
 
         if (isStopRequested())
             operation.stop(trigger());
-        return this::closeOne;
+        return () -> {};
     }
 
-    private void closeOne()
+    /// Called once by each subtask when it completes, also when it is rejected or ends before starting its operation.
+    public void completeSubtask()
     {
         final int stillToClose = toClose.decrementAndGet();
         if (stillToClose == 0 && obsCloseable != null)
