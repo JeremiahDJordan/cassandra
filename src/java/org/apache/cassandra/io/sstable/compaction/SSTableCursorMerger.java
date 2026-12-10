@@ -270,7 +270,8 @@ public class SSTableCursorMerger extends Reducer<SSTableCursor, SSTableCursor> i
                     return null;
                 break;
             case COMPLEX_COLUMN:
-                if (complexColumnDeletion.supersedes(mergedRowDeletion))
+                // kept unless the row's deletion supersedes it, as Row.Merger does
+                if (!complexColumnDeletion.isLive() && !mergedRowDeletion.supersedes(complexColumnDeletion))
                     mergedCellDeletion = complexColumnDeletion;
                 else
                 {
