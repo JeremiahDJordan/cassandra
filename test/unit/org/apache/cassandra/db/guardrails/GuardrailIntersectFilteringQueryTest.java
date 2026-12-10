@@ -34,7 +34,7 @@ public class GuardrailIntersectFilteringQueryTest extends GuardrailTester
     {
         // the reads need reconciliation only with several replicas
         schemaChange("ALTER KEYSPACE " + KEYSPACE + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '2'}");
-        createTable("CREATE TABLE %s (k int, c int, st int static, a int, b int, PRIMARY KEY (k, c))");
+        createTable("CREATE TABLE %s (k int, c int, st int static, a int, b int, s set<int>, PRIMARY KEY (k, c))");
     }
 
     @After
@@ -50,10 +50,15 @@ public class GuardrailIntersectFilteringQueryTest extends GuardrailTester
         assertWarns(() -> select("st = 1 AND a = 2"), WARNING);
         assertWarns(() -> select("a = 1 AND (b = 2 OR st = 1)"), WARNING);
         assertWarns(() -> select("(st = 1 AND a = 1) OR b = 2"), WARNING);
+        assertWarns(() -> select("s CONTAINS 1 AND s CONTAINS 2"), WARNING);
+        assertWarns(() -> select("a = 1 AND (b = 2 OR s CONTAINS 1)"), WARNING);
+        assertWarns(() -> select("s CONTAINS 1 AND (s CONTAINS 2 OR c = 1)"), WARNING);
 
         // the branches of a disjunction aren't intersected
         assertValid(() -> select("a = 1 OR b = 2"));
         assertValid(() -> select("st = 1 OR a = 2"));
+        assertValid(() -> select("s CONTAINS 1 OR s CONTAINS 2"));
+        assertValid(() -> select("k = 1 AND (s CONTAINS 1 OR s CONTAINS 2)"));
     }
 
     private void select(String where)
