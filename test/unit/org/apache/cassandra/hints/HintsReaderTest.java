@@ -20,7 +20,9 @@ package org.apache.cassandra.hints;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Iterator;
 import java.util.UUID;
@@ -34,9 +36,11 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import net.openhft.chronicle.core.util.ThrowingFunction;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.commitlog.ShortWriteChannel;
 import org.apache.cassandra.db.marshal.ValueAccessors;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
@@ -85,7 +89,12 @@ public class HintsReaderTest
 
     private void generateHints(int num, String ks) throws IOException
     {
-        try (HintsWriter writer = HintsWriter.create(directory, descriptor))
+        generateHints(num, ks, path -> FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW));
+    }
+
+    private void generateHints(int num, String ks, ThrowingFunction<Path, FileChannel, IOException> channelFactory) throws IOException
+    {
+        try (HintsWriter writer = HintsWriter.create(directory, descriptor, channelFactory))
         {
             ByteBuffer buffer = ByteBuffer.allocateDirect(256 * 1024);
             long cnt0 = HintsServiceMetrics.hintsOnDisk.getCount();
@@ -238,6 +247,32 @@ public class HintsReaderTest
         finally
         {
             directory.tryDelete();
+        }
+    }
+
+    @Test
+    public void testShortWrites() throws IOException
+    {
+        String ks = "testShortWrites";
+        SchemaLoader.createKeyspace(ks,
+                                    KeyspaceParams.simple(1),
+                                    SchemaLoader.standardCFMD(ks, CF_STANDARD1),
+                                    SchemaLoader.standardCFMD(ks, CF_STANDARD2));
+        int numTable = 2;
+        directory = new File(Files.createTempDirectory(null));
+        try
+        {
+            // the descriptor and the hints are written through a channel that writes at most 5 bytes at a time
+            generateHints(3, ks, path -> {
+                ShortWriteChannel channel = new ShortWriteChannel(FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW));
+                channel.maxWrite = 5;
+                return channel;
+            });
+            readHints(3 * numTable, numTable);
+        }
+        finally
+        {
+            directory.deleteRecursive();
         }
     }
 
