@@ -511,6 +511,9 @@ public class GrantAndRevokeTest extends CQLTester
     @Test
     public void testAddIdentityToRoleWithInheritedSuperuserStatus() throws Throwable
     {
+        Assume.assumeFalse("ADD IDENTITY requires Cassandra 5.0+",
+                          DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major));
+
         String baseSuper = "base_super";
         String intermediate = "intermediate";
         String inheritsSuper = "inherits_super";
@@ -558,6 +561,9 @@ public class GrantAndRevokeTest extends CQLTester
     @Test
     public void testAddIdentityRequiresAlterOnTargetRole() throws Throwable
     {
+        Assume.assumeFalse("ADD IDENTITY requires Cassandra 5.0+",
+                          DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major));
+
         String privileged = "privileged_role";
         String altered = "altered_role";
         String created = "created_role";
