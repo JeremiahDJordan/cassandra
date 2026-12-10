@@ -17,6 +17,8 @@
  */
 package org.apache.cassandra.service.reads;
 
+import java.util.concurrent.TimeUnit;
+
 import org.junit.Before;
 import org.junit.Test;
 
@@ -31,8 +33,10 @@ import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.locator.ReplicaUtils.full;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -82,9 +86,54 @@ public class ReadCallbackReplicaTimingTest extends AbstractReadResponseTest
         }
     }
 
+    @Test
+    public void testLoadFinishedOnceForEachRequest()
+    {
+        long[] before = outstanding(EP1, EP2, EP3);
+        ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback = callback();
+        ReadCallback.ReplicaTiming timing = callback.startReplicaTiming(true);
+        timing.sent(EP1);
+        timing.sent(EP2);
+        timing.sent(EP3);
+        assertThat(outstanding(EP1, EP2, EP3)).containsExactly(before[0] + 1, before[1] + 1, before[2] + 1);
+
+        callback.onResponse(data(EP1));
+        // a local read whose response handling throws also fails
+        callback.onFailure(EP1, RequestFailureReason.UNKNOWN);
+        callback.onResponse(digest(EP2));
+        assertThat(callback.condition.isSignalled()).isTrue();
+        assertThat(outstanding(EP1, EP2, EP3)).containsExactly(before[0], before[1], before[2] + 1);
+
+        callback.onResponse(digest(EP3));
+        assertThat(outstanding(EP1, EP2, EP3)).containsExactly(before);
+    }
+
+    @Test
+    public void testLoadFinishedWhenLocalReadDropped()
+    {
+        InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
+        long before = ReplicaLoad.instance.outstanding(local);
+        ReadCallback<EndpointsForToken, ReplicaPlan.ForTokenRead> callback = callback();
+        callback.startReplicaTiming(true).sent(local);
+        assertThat(ReplicaLoad.instance.outstanding(local)).isEqualTo(before + 1);
+
+        // past its deadline when it runs
+        long startedAt = System.nanoTime() - TimeUnit.DAYS.toNanos(1);
+        new StorageProxy.LocalReadRunnable(command, callback, new Dispatcher.RequestTime(startedAt, startedAt)).run();
+        assertThat(ReplicaLoad.instance.outstanding(local)).isEqualTo(before);
+    }
+
+    private static long[] outstanding(InetAddressAndPort... endpoints)
+    {
+        long[] counts = new long[endpoints.length];
+        for (int i = 0; i < endpoints.length; i++)
+            counts[i] = ReplicaLoad.instance.outstanding(endpoints[i]);
+        return counts;
+    }
+
     private static ReadCallback.ReplicaTiming sent(ReadCallback<?, ?> callback, InetAddressAndPort... to)
     {
-        ReadCallback.ReplicaTiming timing = callback.startReplicaTiming();
+        ReadCallback.ReplicaTiming timing = callback.startReplicaTiming(false);
         for (InetAddressAndPort endpoint : to)
             timing.sent(endpoint);
         return timing;
