@@ -27,13 +27,13 @@ import java.nio.channels.WritableByteChannel;
  * A file channel that writes at most {@link #maxWrite} bytes at a time and, once {@link #spaceLeft} bytes have been
  * written, fails writes as on a full disk.
  */
-class ShortWriteChannel extends FileChannel
+public class ShortWriteChannel extends FileChannel
 {
     private final FileChannel channel;
-    int maxWrite = Integer.MAX_VALUE;
-    long spaceLeft = Long.MAX_VALUE;
+    public int maxWrite = Integer.MAX_VALUE;
+    public long spaceLeft = Long.MAX_VALUE;
 
-    ShortWriteChannel(FileChannel channel)
+    public ShortWriteChannel(FileChannel channel)
     {
         this.channel = channel;
     }
