@@ -19,7 +19,11 @@
 package org.apache.cassandra.transport;
 
 import java.io.IOException;
+import java.net.SocketAddress;
+import java.util.concurrent.TimeUnit;
 
+import io.netty.channel.Channel;
+import org.awaitility.Awaitility;
 import org.junit.After;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryOptions;
@@ -144,6 +148,26 @@ public abstract class NativeProtocolLimitsTestBase extends CQLTester
             query.append('a');
         query.append("')");
         return new QueryMessage(query.toString(), queryOptions());
+    }
+
+    protected static Channel findServerChannel(SimpleClient client)
+    {
+        SocketAddress clientLocal = client.channel.localAddress();
+        for (Channel ch : allChannels())
+        {
+            if (clientLocal.equals(ch.remoteAddress()))
+                return ch;
+        }
+        throw new AssertionError("Server channel not found for " + clientLocal);
+    }
+
+    protected static void closeServerChannel(Channel serverChannel) throws InterruptedException
+    {
+        serverChannel.close().sync();
+        Awaitility.await()
+                  .atMost(10, TimeUnit.SECONDS)
+                  .pollInterval(10, TimeUnit.MILLISECONDS)
+                  .until(() -> !serverChannel.isRegistered());
     }
 
     protected void emulateInFlightConcurrentMessage(long length)
