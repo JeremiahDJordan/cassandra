@@ -29,6 +29,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -168,6 +169,12 @@ public class Server implements CassandraDaemon.Server
     public List<ClientStat> recentClientStats()
     {
         return connectionTracker.protocolVersionTracker.getAll();
+    }
+
+    @VisibleForTesting
+    public ChannelGroup allChannels()
+    {
+        return connectionTracker.allChannels;
     }
 
     @Override

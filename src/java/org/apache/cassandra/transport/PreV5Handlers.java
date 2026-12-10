@@ -26,7 +26,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.netty.channel.Channel;
-import io.netty.channel.ChannelConfig;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandler;
@@ -66,6 +65,7 @@ public class PreV5Handlers
         
         /** The cause of the current connection pause, or {@link Overload#NONE} if it is unpaused. */
         private Overload backpressure = Overload.NONE;
+        private boolean paused;
 
         LegacyDispatchHandler(Dispatcher dispatcher, ClientResourceLimits.Allocator endpointPayloadTracker)
         {
@@ -113,11 +113,9 @@ public class PreV5Handlers
             // Note: This path is only relevant when part of a pre-V5 pipeline, as only in this case is
             // paused ever set to true. In pipelines configured for V5 or later, backpressure and control
             // over the inbound pipeline's autoread status are handled by the FrameDecoder/FrameProcessor.
-            ChannelConfig config = item.channel.config();
-
             if (backpressure == Overload.BYTES_IN_FLIGHT && (channelPayloadBytesInFlight == 0 || globalInFlightBytesBelowLimit))
             {
-                unpauseConnection(config);
+                unpauseConnection(item.channel);
             }
         }
 
@@ -181,7 +179,7 @@ public class PreV5Handlers
                         pauseConnection(ctx);
                         
                         // A permit isn't immediately available, so schedule an unpause for when it is.
-                        ctx.channel().eventLoop().schedule(() -> unpauseConnection(ctx.channel().config()), delay, RATE_LIMITER_DELAY_UNIT);
+                        ctx.channel().eventLoop().schedule(() -> unpauseConnection(ctx.channel()), delay, RATE_LIMITER_DELAY_UNIT);
                         backpressure = Overload.REQUESTS;
                     }
                 }
@@ -190,21 +188,24 @@ public class PreV5Handlers
 
         private void pauseConnection(ChannelHandlerContext ctx)
         {
-            if (ctx.channel().config().isAutoRead())
+            if (!paused && ctx.channel().config().isAutoRead())
             {
                 ctx.channel().config().setAutoRead(false);
                 ClientMetrics.instance.pauseConnection();
+                paused = true;
             }
         }
 
-        private void unpauseConnection(ChannelConfig config)
+        private void unpauseConnection(Channel channel)
         {
             backpressure = Overload.NONE;
-            
-            if (!config.isAutoRead())
+
+            if (paused)
             {
+                paused = false;
                 ClientMetrics.instance.unpauseConnection();
-                config.setAutoRead(true);
+                if (channel.isOpen())
+                    channel.config().setAutoRead(true);
             }
         }
 
@@ -233,8 +234,10 @@ public class PreV5Handlers
         public void channelInactive(ChannelHandlerContext ctx)
         {
             endpointPayloadTracker.release();
-            if (!ctx.channel().config().isAutoRead())
+            backpressure = Overload.NONE;
+            if (paused)
             {
+                paused = false;
                 ClientMetrics.instance.unpauseConnection();
             }
             ctx.fireChannelInactive();

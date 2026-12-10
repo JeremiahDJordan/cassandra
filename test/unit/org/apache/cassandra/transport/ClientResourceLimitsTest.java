@@ -19,6 +19,8 @@
 package org.apache.cassandra.transport;
 
 import java.io.IOException;
+import java.net.SocketAddress;
+import java.util.Collections;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -31,6 +33,7 @@ import com.google.common.primitives.Ints;
 import org.apache.cassandra.service.StorageService;
 import org.junit.*;
 
+import io.netty.channel.Channel;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryOptions;
@@ -301,6 +304,95 @@ public class ClientResourceLimitsTest extends CQLTester
             query.append('a');
         query.append("')");
         return new QueryMessage(query.toString(), V5_DEFAULT_OPTIONS);
+    }
+
+    @Test
+    public void testPausedPreV5ConnectionCloseWithInFlightRequest() throws Throwable
+    {
+        Awaitility.await()
+                  .atMost(10, TimeUnit.SECONDS)
+                  .untilAsserted(() -> assertEquals(0, ClientResourceLimits.getCurrentGlobalUsage()));
+
+        CountDownLatch queryStarted = new CountDownLatch(1);
+        CountDownLatch releaseQuery = new CountDownLatch(1);
+        String table = createTableName();
+        TableMetadata tableMetadata = TableMetadata.builder(table, table)
+                                                   .kind(TableMetadata.Kind.VIRTUAL)
+                                                   .addPartitionKeyColumn("pk", UTF8Type.instance)
+                                                   .addRegularColumn("v", Int32Type.instance)
+                                                   .build();
+        VirtualTable vt = new AbstractVirtualTable.SimpleTable(tableMetadata, () -> {
+            queryStarted.countDown();
+            try
+            {
+                releaseQuery.await(30, TimeUnit.SECONDS);
+            }
+            catch (InterruptedException e)
+            {
+                Thread.currentThread().interrupt();
+            }
+            return new SimpleDataSet(tableMetadata);
+        });
+        VirtualKeyspaceRegistry.instance.register(new VirtualKeyspace(table, ImmutableList.of(vt)));
+
+        ClientResourceLimits.Allocator allocator = ClientResourceLimits.getAllocatorForEndpoint(FBUtilities.getJustLocalAddress());
+        ClientResourceLimits.ResourceProvider resourceProvider = new ClientResourceLimits.ResourceProvider.Default(allocator);
+        resourceProvider.globalLimit().allocate(LOW_LIMIT);
+        resourceProvider.endpointLimit().allocate(LOW_LIMIT);
+        try
+        {
+            Channel serverChannel;
+            try (SimpleClient client = SimpleClient.builder(nativeAddr.getHostAddress(), nativePort)
+                                                   .protocolVersion(ProtocolVersion.V4)
+                                                   .build()
+                                                   .connect(false, false))
+            {
+                serverChannel = findServerChannel(client);
+                QueryMessage query = new QueryMessage(String.format("SELECT * FROM %s.%s", table, table), QueryOptions.DEFAULT);
+                query.attach(client.connection);
+                client.channel.writeAndFlush(Collections.singletonList(query)).sync();
+
+                assertTrue(queryStarted.await(10, TimeUnit.SECONDS));
+                assertEquals(1, getPausedConnectionsGauge().getValue().intValue());
+            }
+
+            closeServerChannel(serverChannel);
+            assertEquals(0, getPausedConnectionsGauge().getValue().intValue());
+
+            releaseQuery.countDown();
+            Awaitility.await()
+                      .atMost(10, TimeUnit.SECONDS)
+                      .untilAsserted(() -> assertEquals(LOW_LIMIT, ClientResourceLimits.getCurrentGlobalUsage()));
+            serverChannel.eventLoop().submit(() -> {}).sync();
+
+            assertEquals(0, getPausedConnectionsGauge().getValue().intValue());
+        }
+        finally
+        {
+            releaseQuery.countDown();
+            resourceProvider.globalLimit().release(LOW_LIMIT);
+            resourceProvider.endpointLimit().release(LOW_LIMIT);
+        }
+    }
+
+    static Channel findServerChannel(SimpleClient client)
+    {
+        SocketAddress clientLocal = client.channel.localAddress();
+        for (Channel ch : allChannels())
+        {
+            if (clientLocal.equals(ch.remoteAddress()))
+                return ch;
+        }
+        throw new AssertionError("Server channel not found for " + clientLocal);
+    }
+
+    static void closeServerChannel(Channel serverChannel) throws InterruptedException
+    {
+        serverChannel.close().sync();
+        Awaitility.await()
+                  .atMost(10, TimeUnit.SECONDS)
+                  .pollInterval(10, TimeUnit.MILLISECONDS)
+                  .until(() -> !serverChannel.isRegistered());
     }
 
     @Test
