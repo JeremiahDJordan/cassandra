@@ -196,6 +196,8 @@ public abstract class CommitLogTest
     @Test
     public void testHeaderOnlyFileFiltering() throws Exception
     {
+        Assume.assumeTrue(!DatabaseDescriptor.getEncryptionContext().isEnabled());
+
         File directory = Files.createTempDir();
 
         CommitLogDescriptor desc1 = new CommitLogDescriptor(CommitLogDescriptor.current_version, 1, null, DatabaseDescriptor.getEncryptionContext());
@@ -639,6 +641,54 @@ public abstract class CommitLogTest
             testRecovery(desc, new byte[0]);
             return null;
         }, CommitLogReplayException.class);
+    }
+
+    @Test
+    public void testRecoveryWithBadCompressorInLastSegment() throws Exception
+    {
+        CommitLogDescriptor desc = new CommitLogDescriptor(4, new ParameterizedClass("UnknownCompressor", null), EncryptionContextGenerator.createDisabledContext());
+        runExpecting(() -> {
+            testRecoveryOfLastSegment(desc);
+            return null;
+        }, CommitLogReplayException.class);
+    }
+
+    @Test
+    public void testRecoveryWithoutKeyProviderInLastSegment() throws Exception
+    {
+        CommitLogDescriptor desc = new CommitLogDescriptor(4, null, EncryptionContextGenerator.createContext(true));
+        EncryptionContext context = DatabaseDescriptor.getEncryptionContext();
+        DatabaseDescriptor.setEncryptionContext(EncryptionContextGenerator.createDisabledContext());
+        try
+        {
+            runExpecting(() -> {
+                testRecoveryOfLastSegment(desc);
+                return null;
+            }, CommitLogReplayException.class);
+        }
+        finally
+        {
+            DatabaseDescriptor.setEncryptionContext(context);
+        }
+    }
+
+    /**
+     * Replays a segment holding one section of data as the last segment of a replay, which tolerates truncation.
+     */
+    private void testRecoveryOfLastSegment(CommitLogDescriptor desc) throws Exception
+    {
+        File logFile = tmpFile(desc.version);
+        CommitLogDescriptor fromFile = CommitLogDescriptor.fromFileName(logFile.getName());
+        desc = new CommitLogDescriptor(desc.version, fromFile.id, desc.compression, desc.getEncryptionContext());
+        ByteBuffer buf = ByteBuffer.allocate(1024);
+        CommitLogDescriptor.writeHeader(buf, desc, getAdditionalHeaders(desc.getEncryptionContext()));
+        int sectionEnd = buf.position() + CommitLogSegment.SYNC_MARKER_SIZE + 100;
+        CommitLogSegment.writeSyncMarker(desc.id, buf, buf.position(), buf.position(), sectionEnd);
+        try (OutputStream lout = new FileOutputStream(logFile))
+        {
+            lout.write(buf.array(), 0, sectionEnd);
+        }
+        CommitLog.instance.recoverFiles(logFile);
     }
 
     protected void runExpecting(Callable<Void> r, Class<?> expected)
