@@ -30,6 +30,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.SortedLocalRanges;
 import org.apache.cassandra.db.compaction.AbstractCompactionTask;
+import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.CompactionStrategyFactory;
 import org.apache.cassandra.db.compaction.OperationType;
@@ -114,6 +115,26 @@ public class ParallelizedTasksTest extends ShardingTestBase
         cfs.truncateBlocking();
     }
 
+    @Test
+    public void testRejectedTask() throws Throwable
+    {
+        ColumnFamilyStore cfs = getColumnFamilyStore();
+        cfs.disableAutoCompaction();
+
+        populate(PARTITIONS, false);
+
+        ShardManager shardManager = new ShardManagerNoDisks(SortedLocalRanges.forTestingFull(cfs));
+        LifecycleTransaction transaction = cfs.getTracker().tryModify(cfs.getLiveSSTables(), OperationType.COMPACTION, UnifiedCompactionStrategy.nextTimeUUID());
+        List<AbstractCompactionTask> tasks = createParallelizedTasks(cfs, transaction, shardManager, 3);
+        for (AbstractCompactionTask task : tasks.subList(1, tasks.size()))
+            task.execute(CompactionManager.instance.active);
+        tasks.get(0).rejected(new CompactionInterruptedException(transaction.opId(), TableOperation.StopTrigger.UNIT_TESTS));
+
+        assertEquals(Transactional.AbstractTransactional.State.ABORTED, transaction.state());
+        assertEquals(List.of(), CompactionManager.instance.getOperationsInvolving(List.of(cfs.metadata()), sstable -> true));
+        cfs.truncateBlocking();
+    }
+
     private void testParallelized(int numShards, int rowCount, int numOutputSSTables, boolean compact, boolean useCursors) throws Throwable
     {
         CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION.setBoolean(useCursors);
@@ -132,7 +153,22 @@ public class ParallelizedTasksTest extends ShardingTestBase
     private int compactParallelized(ColumnFamilyStore cfs, ShardManager shardManager, int numShards)
     {
         LifecycleTransaction transaction = cfs.getTracker().tryModify(cfs.getLiveSSTables(), OperationType.COMPACTION, UnifiedCompactionStrategy.nextTimeUUID());
+        List<AbstractCompactionTask> tasks = createParallelizedTasks(cfs, transaction, shardManager, numShards);
 
+        List<Future<?>> futures = tasks.stream()
+                                       .map(t -> ForkJoinPool.commonPool()
+                                                             .submit(() -> {
+                                                                 t.execute(CompactionManager.instance.active);
+                                                             }))
+                                       .collect(Collectors.toList());
+
+        FBUtilities.waitOnFutures(futures);
+        assertTrue(transaction.state() == Transactional.AbstractTransactional.State.COMMITTED);
+        return tasks.size();
+    }
+
+    private List<AbstractCompactionTask> createParallelizedTasks(ColumnFamilyStore cfs, LifecycleTransaction transaction, ShardManager shardManager, int numShards)
+    {
         Controller mockController = Mockito.mock(Controller.class);
         Mockito.when(mockController.getNumShards(Mockito.anyDouble())).thenReturn(numShards);
         Mockito.when(mockController.getScalingParameter(Mockito.anyInt(), Mockito.any())).thenCallRealMethod();
@@ -168,16 +204,6 @@ public class ParallelizedTasksTest extends ShardingTestBase
                                       sharedOperation)
         );
         compositeTransaction.completeInitialization();
-
-        List<Future<?>> futures = tasks.stream()
-                                       .map(t -> ForkJoinPool.commonPool()
-                                                             .submit(() -> {
-                                                                 t.execute(CompactionManager.instance.active);
-                                                             }))
-                                       .collect(Collectors.toList());
-
-        FBUtilities.waitOnFutures(futures);
-        assertTrue(transaction.state() == Transactional.AbstractTransactional.State.COMMITTED);
-        return tasks.size();
+        return tasks;
     }
 }
