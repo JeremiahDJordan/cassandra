@@ -29,10 +29,12 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICoordinator;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.WAIT_FOR_TRACING_EVENTS_TIMEOUT_SECS;
 import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
 
 public class ReadDigestConsistencyTest extends TestBaseImpl
@@ -63,6 +65,47 @@ public class ReadDigestConsistencyTest extends TestBaseImpl
             insertData(cluster.coordinator(1));
             testDigestConsistency(cluster.coordinator(1));
             testDigestConsistency(cluster.coordinator(2));
+        }
+    }
+
+    @Test
+    public void testDigestConsistencyWithCollectionDeletionAtTheTimeOfACoveringDeletion() throws Exception
+    {
+        try (WithProperties properties = new WithProperties().set(WAIT_FOR_TRACING_EVENTS_TIMEOUT_SECS, 1);
+             Cluster cluster = init(builder().withNodes(2).start()))
+        {
+            String table = KEYSPACE + ".covered";
+            cluster.schemaChange("CREATE TABLE " + table + " (k int, c int, v int, m map<int, int>, PRIMARY KEY (k, c)) " +
+                                 "WITH read_repair = 'NONE' AND compaction = {'class': 'SizeTieredCompactionStrategy', 'enabled': 'false'}");
+            String[] deletions = { "DELETE FROM " + table + " USING TIMESTAMP 10 WHERE k = ? AND c = 0",
+                                   "DELETE FROM " + table + " USING TIMESTAMP 10 WHERE k = ?",
+                                   "DELETE FROM " + table + " USING TIMESTAMP 10 WHERE k = ? AND c >= 0" };
+            for (int k = 0; k < deletions.length; k++)
+            {
+                cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, v, m) VALUES (?, 0, 1, {1: 1}) USING TIMESTAMP 5", ConsistencyLevel.ALL, k);
+                // a row newer than the deletions, so that reads don't skip the sstable of the older row
+                cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, v) VALUES (?, 1, 1) USING TIMESTAMP 20", ConsistencyLevel.ALL, k);
+            }
+            // node 2 holds the older rows in an sstable, node 1 in its memtable with the newer writes
+            cluster.get(2).flush(KEYSPACE);
+            // the INSERT of the collection writes a collection deletion at timestamp 10, in the same mutation as the row,
+            // partition or range deletion at 10
+            for (int k = 0; k < deletions.length; k++)
+                cluster.coordinator(1).execute("BEGIN UNLOGGED BATCH " + deletions[k] + "; INSERT INTO " + table + " (k, c, m) VALUES (?, 0, {2: 2}) USING TIMESTAMP 11; APPLY BATCH",
+                                               ConsistencyLevel.ALL, k, k);
+            // in memtables, then flushed, then with node 2's sstables compacted into one
+            for (int step = 0; step < 3; step++)
+            {
+                if (step == 1)
+                    cluster.forEach(i -> i.flush(KEYSPACE));
+                if (step == 2)
+                    cluster.get(2).forceCompact(KEYSPACE, "covered");
+                for (int node = 1; node <= 2; node++)
+                {
+                    for (int k = 0; k < deletions.length; k++)
+                        checkTraceForDigestMismatch(cluster.coordinator(node), "SELECT * FROM " + table + " WHERE k = ?", k);
+                }
+            }
         }
     }
 
