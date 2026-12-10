@@ -166,4 +166,8 @@ public interface StorageProxyMBean
 
     double getSpeculativeRetryBudgetPercent();
     void setSpeculativeRetryBudgetPercent(double percent);
+    boolean getReadReplicaLoadBalancingEnabled();
+    void setReadReplicaLoadBalancingEnabled(boolean enabled);
+    /** @return the single-partition read requests this coordinator has in flight to each replica it tracks */
+    Map<String, Long> getReplicaReadsOutstanding();
 }
