@@ -1016,25 +1016,12 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
     @Override
     UnfilteredPartitionIterator digestedData(UnfilteredPartitionIterator data)
     {
-        if (!(clusteringIndexFilter() instanceof ClusteringIndexNamesFilter)
-            || queriesMulticellType()
-            || hasTransientReplicas())
+        if (!(clusteringIndexFilter() instanceof ClusteringIndexNamesFilter) || queriesMulticellType())
+            return super.digestedData(data);
+        if (hasTransientReplicas())
             return data;
 
-        return Transformation.apply(data, new Transformation<UnfilteredRowIterator>()
-        {
-            @Override
-            protected UnfilteredRowIterator applyToPartition(UnfilteredRowIterator partition)
-            {
-                return Transformation.apply(partition, this);
-            }
-
-            @Override
-            protected Row applyToRow(Row row)
-            {
-                return withoutDataOlderThanQueriedData(row);
-            }
-        });
+        return withDigestedRows(data, this::withoutDataOlderThanQueriedData);
     }
 
     private Row withoutDataOlderThanQueriedData(Row row)
@@ -1052,16 +1039,6 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
             oldest = Math.min(oldest, cell.timestamp());
         }
         return row.purgeDataOlderThan(oldest, metadata().enforceStrictLiveness());
-    }
-
-    private boolean queriesMulticellType()
-    {
-        for (ColumnMetadata column : columnFilter().queriedColumns())
-        {
-            if (column.type.isMultiCell())
-                return true;
-        }
-        return false;
     }
 
     /**
