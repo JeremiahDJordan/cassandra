@@ -46,6 +46,7 @@ import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.disk.apache.ApacheOnDiskFormat;
 import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.io.IndexInput;
 import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
@@ -105,7 +106,7 @@ public class IndexDescriptor
     private IndexDescriptor(Descriptor descriptor, ClusteringComparator comparator)
     {
         this.descriptor = descriptor;
-        this.emptyGroupMarker = ComponentsBuildId.of(Version.current(descriptor.ksname), -1);
+        this.emptyGroupMarker = ComponentsBuildId.of(Version.forNewComponents(descriptor.ksname), -1);
         this.comparator = comparator;
         this.hasClustering = comparator.size() > 0;
     }
@@ -143,7 +144,43 @@ public class IndexDescriptor
     private void initializeIndexes(Set<IndexContext> indices, SSTableIndexComponentsState discovered)
     {
         for (var context : indices)
-            perIndexes.put(context, initializeGroup(context, discovered.perIndexBuild(context.getIndexName())));
+            perIndexes.put(context, initializeGroup(context, usablePerIndexBuild(context, discovered)));
+    }
+
+    /**
+     * The discovered per-index build of the index, or null if it can't be used: a per-index group is usable only if it
+     * is Apache's exactly when the per-sstable group is (their row ids differ), and if Apache's, only if it is readable
+     * and the index uses the Apache components on disk (see {@link IndexContext#usesApacheComponents}).
+     */
+    private @Nullable ComponentsBuildId usablePerIndexBuild(IndexContext context, SSTableIndexComponentsState discovered)
+    {
+        ComponentsBuildId build = discovered.perIndexBuild(context.getIndexName());
+        if (build == null)
+            return null;
+
+        boolean apacheIndex = build.version().isApache();
+        boolean apacheSSTable = perSSTable.isComplete() && perSSTable.version().isApache();
+        if (apacheIndex != apacheSSTable)
+        {
+            logger.info(logMessage("Ignoring the per-index components of {} for SSTable {} ({}): they don't match its per-SSTable components ({}), so the index will be rebuilt"),
+                        context.getIndexName(), descriptor, build, perSSTable.buildId());
+            return null;
+        }
+
+        if (apacheIndex && !context.usesApacheComponents())
+        {
+            logger.info(logMessage("Not using the Apache Cassandra components of {} for SSTable {}: they were on disk before the index was created, so the index will be built"),
+                        context.getIndexName(), descriptor);
+            return null;
+        }
+
+        if (apacheIndex && !ApacheOnDiskFormat.instance.isReadable(context))
+        {
+            logger.info(logMessage("Cannot read the Apache Cassandra components of index {} for SSTable {}, so the index will be rebuilt"),
+                        context.getIndexName(), descriptor);
+            return null;
+        }
+        return build;
     }
 
     private Set<IndexComponentType> expectedComponentsForVersion(Version version, @Nullable IndexContext context)
@@ -210,13 +247,14 @@ public class IndexDescriptor
     }
 
     /**
-     * The set of per-index components _expected_ to be written for a newly flushed sstable for the provided index.
+     * The set of per-index components _expected_ to be written in the given version for a newly flushed sstable for the
+     * provided index.
      * <p>
      * This is a subset of {@link #componentsForNewlyFlushedSSTable(Collection, Version, boolean)} and has the same caveats.
      */
-    public static Set<Component> perIndexComponentsForNewlyFlushedSSTable(IndexContext context)
+    public static Set<Component> perIndexComponentsForNewlyFlushedSSTable(IndexContext context, Version version)
     {
-        return addPerIndexComponentsForNewlyFlushedSSTable(new HashSet<>(), ComponentsBuildId.forNewSSTable(context.version()), context);
+        return addPerIndexComponentsForNewlyFlushedSSTable(new HashSet<>(), ComponentsBuildId.forNewSSTable(version), context);
     }
 
     private static Set<Component> addPerIndexComponentsForNewlyFlushedSSTable(Set<Component> addTo, ComponentsBuildId buildId, IndexContext context)
@@ -276,18 +314,21 @@ public class IndexDescriptor
         Preconditions.checkArgument(sstable.getDescriptor().equals(this.descriptor));
         SSTableIndexComponentsState discovered = IndexComponentDiscovery.instance().discoverComponents(sstable);
         for (var context : indices)
-            perIndexes.computeIfAbsent(context, k -> initializeGroup(context, discovered.perIndexBuild(context.getIndexName())));
+            perIndexes.computeIfAbsent(context, k -> initializeGroup(context, usablePerIndexBuild(context, discovered)));
         return this;
     }
 
     /**
      * Returns the version that should be used for new components for the sstable of this descriptor.
-     * It is the version of the per-sstable components, which is either the version of the existing per-sstable
-     * components if any, or the current version if there is no existing components.
+     * It is the version of the existing per-sstable components if any, or {@link Version#forNewComponents(String)}
+     * if there are none, or if they were written in Apache Cassandra's format outside storage_compatibility_mode
+     * CASSANDRA_5.
      */
     public Version versionForNewComponents()
     {
-        return perSSTableComponents().version();
+        Version version = perSSTableComponents().version();
+        // Outside the mode, new components for an sstable with Apache Cassandra's replace them, in the current version.
+        return version.isApache() ? Version.forNewComponents(descriptor.ksname) : version;
     }
 
     public IndexComponents.ForRead perSSTableComponents()
@@ -586,6 +627,10 @@ public class IndexDescriptor
         @Override
         public void forceDeleteAllComponents()
         {
+            // the completion marker first: the group is incomplete as soon as any of its files is gone
+            IndexComponentImpl marker = components.remove(completionMarkerComponent());
+            if (marker != null)
+                marker.delete();
             components.values().forEach(IndexComponentImpl::delete);
             components.clear();
         }
@@ -593,7 +638,12 @@ public class IndexDescriptor
         @Override
         public void markComplete() throws IOException
         {
-            addOrGet(completionMarkerComponent()).createEmpty();
+            IndexComponentImpl marker = (IndexComponentImpl) addOrGet(completionMarkerComponent());
+            if (isPerIndexGroup() && buildId.version().isApache())
+                // the marker is the only component of an empty index
+                marker.create(ApacheOnDiskFormat.completionMarkerContent(components.size() == 1));
+            else
+                marker.createEmpty();
             sealed = true;
             // Until this call, the group is not attached to the parent. This create the link.
             updateParentLink(this);
@@ -727,6 +777,8 @@ public class IndexDescriptor
             {
                 if (buildId.version() == Version.AA)
                     return new EndiannessReverserChecksumIndexInput(indexInput, buildId.version());
+                else if (buildId.version().isApache())
+                    return IndexFileUtils.getBufferedChecksumIndexInput(indexInput, buildId.version()); // CRC32C
                 else
                     return new BufferedChecksumIndexInput(indexInput);
             }
@@ -748,6 +800,15 @@ public class IndexDescriptor
             public void createEmpty() throws IOException
             {
                 com.google.common.io.Files.touch(file().toJavaIOFile());
+            }
+
+            private void create(byte[] content) throws IOException
+            {
+                // synced on close, as the other components are
+                try (IndexOutputWriter output = openOutput(false))
+                {
+                    output.writeBytes(content, content.length);
+                }
             }
 
             @Override

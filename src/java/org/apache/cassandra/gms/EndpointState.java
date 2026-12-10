@@ -330,13 +330,19 @@ public class EndpointState
     @VisibleForTesting
     public void markAlive()
     {
+        boolean wasAlive = isAlive;
         isAlive = true;
+        if (!wasAlive)
+            PeerCheckCache.peersChanged();
     }
 
     @VisibleForTesting
     public void markDead()
     {
+        boolean wasAlive = isAlive;
         isAlive = false;
+        if (wasAlive)
+            PeerCheckCache.peersChanged();
     }
 
     public boolean isStateEmpty()
@@ -487,6 +493,8 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
 {
     private static final Logger logger = LoggerFactory.getLogger(EndpointStateSerializer.class);
 
+    private static final int APACHE_40_STATES = 29;
+
     public void serialize(EndpointState epState, DataOutputPlus out, int version) throws IOException
     {
         /* serialize the HeartBeatState */
@@ -551,9 +559,26 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
                 filteredStates.addAll(filterOutgoingState(state, version).entrySet());
             return filteredStates;
         }
+        if (version == MessagingService.VERSION_40)
+            states = withApache40States(states);
         if (version < MessagingService.VERSION_DS_20)
             return withLegacyIndexStatus(states);
         return states;
+    }
+
+    /**
+     * Apache Cassandra 4.0 knows {@link #APACHE_40_STATES} states and 4.1 one more, and their gossip fails on a state
+     * past those, so the later padding states are left out at {@link MessagingService#VERSION_40}.
+     */
+    private static Set<Map.Entry<ApplicationState, VersionedValue>> withApache40States(Set<Map.Entry<ApplicationState, VersionedValue>> states)
+    {
+        Set<Map.Entry<ApplicationState, VersionedValue>> filteredStates = new HashSet<>();
+        for (Map.Entry<ApplicationState, VersionedValue> state : states)
+        {
+            if (state.getKey().ordinal() < APACHE_40_STATES)
+                filteredStates.add(state);
+        }
+        return filteredStates;
     }
 
     /**

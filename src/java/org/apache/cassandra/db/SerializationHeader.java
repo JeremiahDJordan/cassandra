@@ -50,6 +50,8 @@ import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.DroppedColumn;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.serializers.AbstractTypeSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -110,9 +112,38 @@ public class SerializationHeader
             stats.updateTimestamp(sstable.getMinTimestamp());
             stats.updateLocalDeletionTime(sstable.getMinLocalDeletionTime());
             stats.updateTTL(sstable.getMinTTL());
-            columns.addAll(sstable.header.columns());
+            for (ColumnMetadata column : sstable.header.columns())
+            {
+                // no cell of a deprecated system column survives a read, so the result doesn't need the column
+                if (!isDeprecatedSystemColumn(metadata, column))
+                    columns.add(column);
+            }
         }
         return new SerializationHeader(true, metadata, columns.build(), stats.get());
+    }
+
+    /**
+     * The header of an sstable written with {@code columns}, such as by a flush. A deprecated system column is left
+     * out, as in {@link #make(TableMetadata, Collection)}.
+     */
+    public static SerializationHeader make(TableMetadata metadata, RegularAndStaticColumns columns, EncodingStats stats)
+    {
+        RegularAndStaticColumns written = columns;
+        for (ColumnMetadata column : columns)
+        {
+            if (isDeprecatedSystemColumn(metadata, column))
+                written = written.without(column);
+        }
+        return new SerializationHeader(true, metadata, written, stats);
+    }
+
+    private static boolean isDeprecatedSystemColumn(TableMetadata metadata, ColumnMetadata column)
+    {
+        // not checked against the columns: the metadata of a trie memtable's flush has its dropped columns as columns
+        if (!SchemaConstants.isLocalSystemKeyspace(metadata.keyspace))
+            return false;
+        DroppedColumn dropped = metadata.droppedColumns.get(column.name.bytes);
+        return dropped != null && dropped.droppedTime == Long.MAX_VALUE;
     }
 
     private static Collection<SSTableReader> orderByDescendingGeneration(Collection<SSTableReader> sstables)
@@ -193,16 +224,25 @@ public class SerializationHeader
         out.writeUnsignedVInt32(ttl - stats.minTTL);
     }
 
-    public void writeDeletionTime(DeletionTime dt, DataOutputPlus out) throws IOException
+    /**
+     * @param hasUIntDeletionTime whether the reader has unsigned int local deletion times; readers with signed int ones
+     *                            take a deletion as LIVE only if its local deletion time is {@code Integer.MAX_VALUE}
+     */
+    public void writeDeletionTime(DeletionTime dt, boolean hasUIntDeletionTime, DataOutputPlus out) throws IOException
     {
         writeTimestamp(dt.markedForDeleteAt(), out);
+        writeLocalDeletionTime(localDeletionTimeToWrite(dt, hasUIntDeletionTime), out);
+    }
+
+    private long localDeletionTimeToWrite(DeletionTime dt, boolean hasUIntDeletionTime)
+    {
+        if (!dt.isLive())
+            return dt.localDeletionTime();
         // LIVE DeletionTime has localDeletionTime=Long.MAX_VALUE which overflows the 32-bit delta encoding
-        // (Long.MAX_VALUE - minLocalDeletionTime doesn't fit in an int). Write a zero delta instead;
-        // the read side recognizes LIVE by markedForDeleteAt == Long.MIN_VALUE.
-        if (dt.isLive())
-            writeLocalDeletionTime(stats.minLocalDeletionTime, out);
-        else
-            writeLocalDeletionTime(dt.localDeletionTime(), out);
+        // (Long.MAX_VALUE - minLocalDeletionTime doesn't fit in an int). Readers with unsigned int deletion times
+        // recognize LIVE by markedForDeleteAt == Long.MIN_VALUE, so they get a zero delta; readers with signed int
+        // ones need Integer.MAX_VALUE.
+        return hasUIntDeletionTime ? stats.minLocalDeletionTime : Integer.MAX_VALUE;
     }
 
     public long readTimestamp(DataInputPlus in) throws IOException
@@ -247,10 +287,10 @@ public class SerializationHeader
         return TypeSizes.sizeofUnsignedVInt(ttl - stats.minTTL);
     }
 
-    public long deletionTimeSerializedSize(DeletionTime dt)
+    public long deletionTimeSerializedSize(DeletionTime dt, boolean hasUIntDeletionTime)
     {
         return timestampSerializedSize(dt.markedForDeleteAt())
-               + localDeletionTimeSerializedSize(dt.isLive() ? stats.minLocalDeletionTime : dt.localDeletionTime());
+               + localDeletionTimeSerializedSize(localDeletionTimeToWrite(dt, hasUIntDeletionTime));
     }
 
     public void skipTimestamp(DataInputPlus in) throws IOException
@@ -345,7 +385,7 @@ public class SerializationHeader
 
             try
             {
-                type.validateForColumn(columnName, isPrimaryKeyColumn, metadata.isCounter(), dropped, isForOfflineTool);
+                type.validateForColumn(columnName, isPrimaryKeyColumn, metadata.isCounter(), dropped, isForOfflineTool, true);
                 return type;
             }
             catch (InvalidColumnTypeException e)
@@ -410,7 +450,7 @@ public class SerializationHeader
                 try
                 {
                     // Make doubly sure the fixed type is valid before returning it.
-                    fixed.validateForColumn(name, isPrimaryKeyColumn, isCounterTable, isDroppedColumn, isForOfflineTool);
+                    fixed.validateForColumn(name, isPrimaryKeyColumn, isCounterTable, isDroppedColumn, isForOfflineTool, true);
                     return fixed;
                 }
                 catch (InvalidColumnTypeException e2)

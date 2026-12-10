@@ -20,9 +20,11 @@ package org.apache.cassandra.db;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.function.BiFunction;
@@ -57,6 +59,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.format.Version;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.DataInputBuffer;
@@ -64,10 +67,17 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
+import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.INT_DELETION_TIME_ROW;
+import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.UINT_DELETION_TIME_ROW;
+import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.setsRow;
+import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.setsStats;
+import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.setsTable;
 import static org.assertj.core.api.Assertions.assertThat;
 
 
@@ -182,6 +192,76 @@ public class SerializationHeaderTest
     }
 
     @Test
+    public void testLiveComplexDeletionInSSTables() throws IOException
+    {
+        TableMetadata sets = setsTable().unbuild().compression(CompressionParams.noCompression()).build();
+        Supplier<SequenceBasedSSTableId> id = Util.newSeqGen();
+        File dir = new File(Files.createTempDir());
+        try
+        {
+            for (Version version : new Version[]{ BigFormat.getInstance().getVersion("nb"), BtiFormat.getInstance().getVersion("cc"),
+                                                  BigFormat.getInstance().getVersion("oa"), BtiFormat.getInstance().getVersion("da") })
+            {
+                Descriptor descriptor = new Descriptor(version, dir, sets.keyspace, sets.name, id.get());
+                try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, TableMetadataRef.forOfflineTools(sets));
+                     SSTableWriter writer = descriptor.getFormat().getWriterFactory()
+                                                      .builder(descriptor)
+                                                      .setTableMetadataRef(TableMetadataRef.forOfflineTools(sets))
+                                                      .setKeyCount(1)
+                                                      .setSerializationHeader(new SerializationHeader(true, sets, sets.regularAndStaticColumns(), setsStats()))
+                                                      .setMetadataCollector(new MetadataCollector(sets.comparator))
+                                                      .addDefaultComponents(Collections.emptySet())
+                                                      .build(txn, null))
+                {
+                    writer.append(PartitionUpdate.singleRowUpdate(sets, sets.partitioner.decorateKey(Int32Type.instance.decompose(0)), setsRow(sets)).unfilteredIterator());
+                    writer.finish(false, null);
+                    txn.finish();
+                }
+                String data = ByteBufferUtil.bytesToHex(ByteBuffer.wrap(Files.toByteArray(descriptor.fileFor(SSTableFormat.Components.DATA).toJavaIOFile())));
+                // the row body, after the row flags of the message form: the sizes before it in the sstable depend on the partition
+                String body = (version.hasUIntDeletionTime() ? UINT_DELETION_TIME_ROW : INT_DELETION_TIME_ROW).substring(2);
+                assertThat(data).as(version.toString()).contains(body);
+            }
+        }
+        finally
+        {
+            FileUtils.deleteRecursive(dir);
+        }
+    }
+
+    @Test
+    public void testWithoutDeprecatedSystemColumns()
+    {
+        TableMetadata system = TableMetadata.builder(SchemaConstants.SCHEMA_KEYSPACE_NAME, "tab")
+                                            .addPartitionKeyColumn("k", Int32Type.instance)
+                                            .addRegularColumn("v", Int32Type.instance)
+                                            .recordDeprecatedSystemColumn("old", Int32Type.instance)
+                                            .build();
+        assertThat(columnNames(system)).containsExactly("v");
+
+        // a user table keeps the column whatever the drop time
+        TableMetadata user = TableMetadata.builder(KEYSPACE, "tab")
+                                          .addPartitionKeyColumn("k", Int32Type.instance)
+                                          .addRegularColumn("v", Int32Type.instance)
+                                          .recordColumnDrop(ColumnMetadata.regularColumn(KEYSPACE, "tab", "old", Int32Type.instance), Long.MAX_VALUE)
+                                          .build();
+        assertThat(columnNames(user)).containsExactly("old", "v");
+    }
+
+    private static List<String> columnNames(TableMetadata metadata)
+    {
+        RegularAndStaticColumns columns = RegularAndStaticColumns.builder()
+                                                                 .add(metadata.getColumn(ByteBufferUtil.bytes("v")))
+                                                                 .add(metadata.getDroppedColumn(ByteBufferUtil.bytes("old")))
+                                                                 .build();
+        SerializationHeader header = SerializationHeader.make(metadata, columns, EncodingStats.NO_STATS);
+        List<String> names = new ArrayList<>();
+        for (ColumnMetadata column : header.columns())
+            names.add(column.name.toString());
+        return names;
+    }
+
+    @Test
     public void testDecodeFrozenTuplesEncodedAsNonFrozen() throws UnknownColumnException
     {
         TupleType multicellTupleType = new TupleType(Arrays.asList(Int32Type.instance, Int32Type.instance), true);
@@ -271,7 +351,7 @@ public class SerializationHeaderTest
 
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
-            header.writeDeletionTime(DeletionTime.LIVE, out);
+            header.writeDeletionTime(DeletionTime.LIVE, true, out);
 
             try (DataInputBuffer in = new DataInputBuffer(out.getData(), 0, out.getLength()))
             {

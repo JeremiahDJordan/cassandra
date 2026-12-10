@@ -459,12 +459,10 @@ public enum CassandraRelevantProperties
     DRAIN_EXECUTOR_TIMEOUT_MS("cassandra.drain_executor_timeout_ms", convertToString(TimeUnit.MINUTES.toMillis(5))),
     DROP_OVERSIZED_READ_REPAIR_MUTATIONS("cassandra.drop_oversized_readrepair_mutations"),
     /**
-     * The current messaging version. This is used when we add new messaging versions without adopting them immediately,
-     * or to force the node to use a specific version for testing purposes.
-     * @deprecated remove when cndb no longer supports bdp/6.8-cndb
+     * The current messaging version. A node can speak an earlier version than its default, such as DS 20 (110)
+     * during an upgrade from an earlier 5.0 release (see NEWS.txt), or for testing.
      */
-    @Deprecated(since = "5.0")
-    DS_CURRENT_MESSAGING_VERSION("ds.current_messaging_version", Integer.toString(MessagingService.VERSION_DS_20)),
+    DS_CURRENT_MESSAGING_VERSION("ds.current_messaging_version", Integer.toString(MessagingService.VERSION_DS_21)),
     DTEST_API_LOG_TOPOLOGY("cassandra.dtest.api.log.topology"),
     /** This property indicates if the code is running under the in-jvm dtest framework */
     DTEST_IS_IN_JVM_DTEST("org.apache.cassandra.dtest.is_in_jvm_dtest"),
@@ -887,6 +885,12 @@ public enum CassandraRelevantProperties
     SAI_MAX_VECTOR_TERM_SIZE("cassandra.sai.max_vector_term_size_kb", "16"),
 
     /**
+     * The minimum number of leaves below an internal node of the balanced tree of a numeric index written in Apache
+     * Cassandra 5.0's format for the node to get a posting list, as Apache's property of that name.
+     */
+    SAI_MINIMUM_POSTINGS_LEAVES("cassandra.sai.minimum_postings_leaves", "64"),
+
+    /**
      * Whether to log SAI-specific detailed execution info when logging slow SAI queries.
      * This execution info includes the query metrics and the query plan of the slow queries.
      * For non-SAI queries, see {@link #MONITORING_EXECUTION_INFO_ENABLED}.
@@ -902,6 +906,12 @@ public enum CassandraRelevantProperties
     SAI_NUMERIC_VALUES_MONOTONIC_BLOCK_SIZE("dse.sai.numeric_values.monotonic_block_size", "16384"),
     /** Controls the number of rows read in a single batch when fetching rows for a partition key */
     SAI_PARTITION_ROW_BATCH_SIZE("cassandra.sai.partition_row_batch_size", "100"),
+
+    /**
+     * Every how many levels the internal nodes of the balanced tree of a numeric index written in Apache Cassandra 5.0's
+     * format can get a posting list, as Apache's property of that name.
+     */
+    SAI_POSTINGS_SKIP("cassandra.sai.postings_skip", "3"),
 
     /**
      * Whether to enable SAI per-query metrics for different kinds of query, such as filter-only queries, top-k-only
@@ -951,6 +961,14 @@ public enum CassandraRelevantProperties
      */
     SAI_RANGE_QUERY_MAX_LAZY_POSTING_LISTS("cassandra.sai.range_query.max_lazy_posting_lists", "8192"),
 
+    /**
+     * Whether to read the SAI indexes Apache Cassandra 5.0 wrote (its on-disk version "aa", files named
+     * {@code SAI+aa+...}), which an SSTable carries after an upgrade from Apache Cassandra 5.0, an import, or
+     * entire-SSTable streaming. If false, those files are ignored, and the indexes of such SSTables are rebuilt in the
+     * current format (which then removes the Apache files).
+     */
+    SAI_READ_APACHE_FORMAT("cassandra.sai.read_apache_format", "true"),
+
     SAI_REDUCE_TOPK_ACROSS_SSTABLES("cassandra.sai.reduce_topk_across_sstables", "true"),
 
     /**
@@ -968,6 +986,9 @@ public enum CassandraRelevantProperties
 
     /** Whether to validate terms that will be SAI indexed at the coordinator */
     SAI_VALIDATE_TERMS_AT_COORDINATOR("cassandra.sai.validate_terms_at_coordinator", "true"),
+
+    /** Apache Cassandra 5.0's setting that allows custom vector index graph options, read by the schema compatibility checks. */
+    SAI_VECTOR_ALLOW_CUSTOM_PARAMETERS("cassandra.sai.vector.allow_custom_parameters", "false"),
 
     /**
      * Whether compaction should build vector indexes using a fused graph, i.e. a graph where the quantized vectors
@@ -1145,6 +1166,8 @@ public enum CassandraRelevantProperties
     TABLE_METRICS_EXPORT_GLOBALS("cassandra.table_metrics_export_globals", "true"),
 
     TEST_ALLOW_LOCAL_STRATEGY("test.allow.local_strategy"),
+    /** Directory with the Apache Cassandra dtest jar that mixed-cluster tests run their Apache nodes from. */
+    TEST_APACHE_DTEST_JAR_DIR("cassandra.test.apache_dtest_jar_dir"),
     TEST_BBFAILHELPER_ENABLED("test.bbfailhelper.enabled"),
     TEST_BLOB_SHARED_SEED("cassandra.test.blob.shared.seed"),
     TEST_BYTEMAN_TRANSFORMATIONS_DEBUG("cassandra.test.byteman.transformations.debug"),
@@ -1156,6 +1179,8 @@ public enum CassandraRelevantProperties
     TEST_CASSANDRA_TESTTAG("cassandra.testtag", "cassandra.testtag_IS_UNDEFINED"),
     TEST_COMPRESSION("cassandra.test.compression"),
     TEST_COMPRESSION_ALGO("cassandra.test.compression.algo", "lz4"),
+    /** Directory with the DataStax 4.0 dtest jar that upgrade tests run their 4.0 nodes from. */
+    TEST_DATASTAX_40_DTEST_JAR_DIR("cassandra.test.datastax_40_dtest_jar_dir"),
     TEST_DEBUG_REF_COUNT("cassandra.debugrefcount"),
     TEST_DRIVER_CONNECTION_TIMEOUT_MS("cassandra.test.driver.connection_timeout_ms", "5000"),
     TEST_DRIVER_READ_TIMEOUT_MS("cassandra.test.driver.read_timeout_ms", "12000"),
@@ -1213,9 +1238,10 @@ public enum CassandraRelevantProperties
     /** To be used for tests: whether trie cursors should be verified for correctness. */
     TRIE_DEBUG("cassandra.debug_tries"),
     /**
-     * Allows to set custom current trie index format. This node will produce sstables in this format.
+     * Allows to set custom current trie index format. This node will produce sstables in this format. By default, it
+     * is "cc" in storage compatibility mode HCD_1 and "da", as in Apache Cassandra, in the others (see BtiFormat).
      */
-    TRIE_INDEX_FORMAT_VERSION("cassandra.trie_index_format_version", "cc"),
+    TRIE_INDEX_FORMAT_VERSION("cassandra.trie_index_format_version"),
 
     /**
      * Number of shards for TrieMemtable. If not specified, defaults to {@link TrieMemtable#autoShardCount}
