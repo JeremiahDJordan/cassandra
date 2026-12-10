@@ -312,11 +312,12 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
         {
             // reads of tables that only purge repaired tombstones follow the memtables' min local deletion time
             boolean useMinLocalDeletionTime = cfs.onlyPurgeRepairedTombstones();
+            ColumnFilter sourceColumnFilter = sourceColumnFilter(view, controller);
 
             for (Memtable memtable : view.memtables)
             {
                 @SuppressWarnings("resource") // We close on exception and on closing the result returned by this method
-                Memtable.MemtableUnfilteredPartitionIterator iter = memtable.makePartitionIterator(columnFilter(), dataRange());
+                Memtable.MemtableUnfilteredPartitionIterator iter = memtable.makePartitionIterator(sourceColumnFilter, dataRange());
                 inputCollector.addMemtableIterator(RTBoundValidator.validate(iter, RTBoundValidator.Stage.MEMTABLE, false));
                 if (useMinLocalDeletionTime)
                     controller.updateMinOldestUnrepairedTombstone(memtable);
@@ -326,7 +327,7 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
             for (SSTableReader sstable : view.sstables)
             {
                 @SuppressWarnings("resource") // We close on exception and on closing the result returned by this method
-                UnfilteredPartitionIterator iter = sstable.getScanner(columnFilter(), dataRange(), readCountUpdater);
+                UnfilteredPartitionIterator iter = sstable.getScanner(sourceColumnFilter, dataRange(), readCountUpdater);
                 inputCollector.addSSTableIterator(sstable, RTBoundValidator.validate(iter, RTBoundValidator.Stage.SSTABLE, false));
 
                 if (!sstable.isRepaired())
@@ -336,9 +337,7 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
             if (inputCollector.isEmpty())
                 return EmptyIterators.unfilteredPartition(metadata());
 
-            return checkCacheFilter(UnfilteredPartitionIterators.mergeLazily(inputCollector.finalizeIterators(cfs, nowInSec(), controller.oldestUnrepairedTombstone()),
-                                                                             key -> readAgainListener(cfs, null, null, controller, key)),
-                                    cfs);
+            return checkCacheFilter(UnfilteredPartitionIterators.mergeLazily(inputCollector.finalizeIterators(cfs, nowInSec(), controller.oldestUnrepairedTombstone())), cfs);
         }
         catch (RuntimeException | Error e)
         {

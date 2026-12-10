@@ -26,10 +26,8 @@ import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 
-import javax.management.openmbean.CompositeData;
-
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -40,8 +38,8 @@ import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.SelectStatement;
-import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.ReadQuery;
@@ -52,7 +50,6 @@ import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.metrics.Sampler;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.ClientState;
@@ -62,6 +59,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -131,6 +129,16 @@ public class ExpiredRowMarkerTest extends CQLTester
     public static void setUpNetwork()
     {
         requireNetwork();
+    }
+
+    /**
+     * Writes skip the commit log, so that no flush of a full commit log moves to sstables the data that a test keeps in
+     * a memtable.
+     */
+    @Before
+    public void disableDurableWrites()
+    {
+        schemaChange("ALTER KEYSPACE " + KEYSPACE + " WITH durable_writes = false");
     }
 
     @Test
@@ -264,52 +272,11 @@ public class ExpiredRowMarkerTest extends CQLTester
     }
 
     /**
-     * A row whose older cell is in four sstables, each with a newer row marker without TTL, superseded by an expired
-     * row marker, is read again once by a read by name, which records one sstables per read entry and one READS sample.
-     */
-    @Test
-    public void testRowWithSupersededMarkersReadAgainOnce() throws Throwable
-    {
-        createTable(TABLE);
-        disableCompaction();
-        for (int sstable = 1; sstable <= 4; sstable++)
-        {
-            execute("INSERT INTO %s (k, c, r) VALUES (1, 1, 7) USING TIMESTAMP ?", 2L * sstable);
-            execute("INSERT INTO %s (k, c) VALUES (1, 1) USING TIMESTAMP ?", 2L * sstable + 1);
-            execute("INSERT INTO %s (k, c, r) VALUES (2, 1, 7) USING TIMESTAMP ?", 2L * sstable);
-            flush();
-        }
-        execute(EXPIRING_MARKER.replace("TIMESTAMP 10", "TIMESTAMP 100"));
-        awaitMarkerExpiry();
-
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        var reads = cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram();
-        long before = reads.getCount();
-        long sstableReadsBefore = sstableReads();
-        assertRows(execute("SELECT k, c, x FROM %s WHERE k = 2 AND c = 1"), row(2, 1, null));
-        assertEquals(before + 1, reads.getCount());
-        assertEquals(sstableReadsBefore + 4, sstableReads());
-
-        cfs.beginLocalSampling("READS", 5, 240000);
-        sstableReadsBefore = sstableReads();
-        assertRows(execute("SELECT k, c, x FROM %s WHERE k = 1 AND c = 1"), row(1, 1, null));
-        assertEquals(before + 2, reads.getCount());
-        // the read and the read again each read the row from every sstable
-        assertEquals(sstableReadsBefore + 8, sstableReads());
-        Sampler.samplerExecutor.submit(() -> {}).get(60, TimeUnit.SECONDS);
-
-        List<CompositeData> samples = cfs.finishLocalSampling("READS", 5);
-        assertEquals(1, samples.size());
-        assertEquals("1", samples.get(0).get("value"));
-        assertEquals(1L, samples.get(0).get("count"));
-    }
-
-    /**
-     * Reading a row again doesn't change the digest of the repaired data: the repaired sstable has the older cell and
+     * The digest of the repaired data doesn't depend on the unrepaired data: the repaired sstable has the older cell and
      * a newer row marker without TTL, and an expired row marker is added in the memtable.
      */
     @Test
-    public void testReadAgainKeepsRepairedDataDigest() throws Throwable
+    public void testRepairedDataDigestIndependentOfUnrepairedData() throws Throwable
     {
         createTable(TABLE);
         disableCompaction();
@@ -418,6 +385,8 @@ public class ExpiredRowMarkerTest extends CQLTester
                     }
                     assertEquals(message, 1, rows);
                 }
+                if (!storage.flushMarker)
+                    assertMemtableNotFlushed(marker + ", " + storage, table);
             }
         }
     }
@@ -457,19 +426,24 @@ public class ExpiredRowMarkerTest extends CQLTester
                     }
                     assertEquals(table.getKey() + ": " + query, 1, rows);
                 }
+                if (!table.getKey().flushMarker)
+                    assertMemtableNotFlushed(table.getKey().toString(), table.getValue());
             }
         }
     }
 
     /**
      * A row whose row marker has expired is still returned while some of its older cells are live, and isn't once
-     * those cells are deleted, with every memtable implementation.
+     * those cells are deleted, with every memtable implementation, also when the older cells are under a newer row
+     * marker without TTL, in an sstable read with the memtable holding the expired marker, or in the memtable read with
+     * the sstable holding it.
      */
     @Test
     public void testRowAliveByOlderCellsWithEveryMemtable() throws Throwable
     {
         Map<String, String> alive = new LinkedHashMap<>();
         Map<String, String> dead = new LinkedHashMap<>();
+        Map<String, String> supersededMarker = new LinkedHashMap<>();
         for (String memtable : MEMTABLES)
         {
             for (Storage storage : Storage.WITH_MEMTABLE)
@@ -482,6 +456,12 @@ public class ExpiredRowMarkerTest extends CQLTester
                                             FLUSH,
                                             "DELETE r FROM %s USING TIMESTAMP 2 WHERE k = 1 AND c = 1"));
             }
+            supersededMarker.put(memtable, createSupersededMarkerTable(memtable));
+            alive.put(memtable + ", expired marker in an sstable",
+                      createRowTable(memtable, Storage.MEMTABLE, "INSERT INTO %s (k, c) VALUES (1, 1) USING TIMESTAMP 2",
+                                     EXPIRING_MARKER,
+                                     FLUSH,
+                                     "INSERT INTO %s (k, c, r, l, m) VALUES (1, 1, 7, {7}, {'a': 7}) USING TIMESTAMP 1"));
         }
         awaitMarkerExpiry();
 
@@ -495,6 +475,13 @@ public class ExpiredRowMarkerTest extends CQLTester
                 assertRowsInternalAndNet(table.getKey(), table.getValue(), "SELECT k, c, l FROM %s" + restriction, row(1, 1, set(7)));
                 assertRowsInternalAndNet(table.getKey(), table.getValue(), "SELECT k, c, m['b'] FROM %s" + restriction, row(1, 1, null));
             }
+            assertMemtableNotFlushed(table.getKey(), table.getValue());
+        }
+        for (Map.Entry<String, String> table : supersededMarker.entrySet())
+        {
+            for (String restriction : RESTRICTIONS)
+                assertRowsInternalAndNet(table.getKey(), table.getValue(), "SELECT k, c, x FROM %s" + restriction, row(1, 1, null));
+            assertMemtableNotFlushed(table.getKey(), table.getValue());
         }
         for (Map.Entry<String, String> table : dead.entrySet())
         {
@@ -504,6 +491,7 @@ public class ExpiredRowMarkerTest extends CQLTester
                 assertRowsInternalAndNet(table.getKey(), table.getValue(), "SELECT * FROM %s" + restriction);
                 assertRowsInternalAndNet(table.getKey(), table.getValue(), "SELECT k, c, x FROM %s" + restriction);
             }
+            assertMemtableNotFlushed(table.getKey(), table.getValue());
         }
     }
 
@@ -523,9 +511,11 @@ public class ExpiredRowMarkerTest extends CQLTester
         // The digests include the local deletion and expiration times, so every write is done at the same time.
         int writeNowInSec = FBUtilities.nowInSeconds();
         List<Map<String, String>> tables = new ArrayList<>();
+        List<Map<String, String>> memtableTables = new ArrayList<>();
         for (String[] scenario : scenarios)
         {
             Map<String, String> scenarioTables = new LinkedHashMap<>();
+            Map<String, String> scenarioMemtableTables = new LinkedHashMap<>();
             Map<String, Storage> storages = new LinkedHashMap<>();
             for (String memtable : MEMTABLES)
             {
@@ -534,6 +524,8 @@ public class ExpiredRowMarkerTest extends CQLTester
                     String table = createTable(TABLE + withMemtable(memtable));
                     disableCompaction();
                     scenarioTables.put(memtable + ", " + storage, table);
+                    if (!storage.flushMarker)
+                        scenarioMemtableTables.put(memtable + ", " + storage, table);
                     storages.put(table, storage);
                 }
             }
@@ -551,6 +543,7 @@ public class ExpiredRowMarkerTest extends CQLTester
                     flush(KEYSPACE, table.getKey());
             }
             tables.add(scenarioTables);
+            memtableTables.add(scenarioMemtableTables);
         }
         awaitMarkerExpiry();
 
@@ -567,6 +560,8 @@ public class ExpiredRowMarkerTest extends CQLTester
                     assertEquals(String.join("; ", scenarios[i]) + ": " + query + ": " + digests, 1, digests.values().stream().distinct().count());
                 }
             }
+            for (Map.Entry<String, String> table : memtableTables.get(i).entrySet())
+                assertMemtableNotFlushed(table.getKey(), table.getValue());
         }
     }
 
@@ -652,6 +647,16 @@ public class ExpiredRowMarkerTest extends CQLTester
     }
 
     /**
+     * The older cell and a newer row marker without TTL in an sstable, and the expired row marker in the memtable.
+     */
+    private String createSupersededMarkerTable(String memtable) throws Throwable
+    {
+        return createRowTable(memtable, Storage.SSTABLE_AND_MEMTABLE, EXPIRING_MARKER,
+                              "INSERT INTO %s (k, c, r) VALUES (1, 1, 7) USING TIMESTAMP 1",
+                              "INSERT INTO %s (k, c) VALUES (1, 1) USING TIMESTAMP 2");
+    }
+
+    /**
      * Creates a table with the given memtable implementation, applies {@code olderWrites} then {@code markerWrite},
      * and flushes according to the storage (a compacted storage is compacted by {@link #writeRows}).
      */
@@ -679,11 +684,6 @@ public class ExpiredRowMarkerTest extends CQLTester
         return " WITH memtable = { 'class' : '" + memtable + "' }";
     }
 
-    private long sstableReads()
-    {
-        return getCurrentColumnFamilyStore().getLiveSSTables().stream().mapToLong(sstable -> sstable.getReadMeter().count()).sum();
-    }
-
     /** Also waits for the expired row marker to be purgeable with gc_grace_seconds = 0. */
     private static void awaitMarkerExpiry() throws InterruptedException
     {
@@ -693,6 +693,16 @@ public class ExpiredRowMarkerTest extends CQLTester
     private void assertRowsInternalAndNet(Map.Entry<Storage, String> table, String query, Object[]... rows) throws Throwable
     {
         assertRowsInternalAndNet(table.getKey().toString(), table.getValue(), query, rows);
+        if (!table.getKey().flushMarker)
+            assertMemtableNotFlushed(table.getKey().toString(), table.getValue());
+    }
+
+    /**
+     * Fails when a flush that the test didn't ask for, such as one of a full commit log, emptied the table's memtable.
+     */
+    private static void assertMemtableNotFlushed(String label, String table)
+    {
+        assertFalse(label + ": the memtable was flushed", Keyspace.open(KEYSPACE).getColumnFamilyStore(table).getCurrentMemtable().isClean());
     }
 
     private void assertRowsInternalAndNet(String label, String table, String query, Object[]... rows) throws Throwable

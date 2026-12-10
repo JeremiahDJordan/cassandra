@@ -22,7 +22,6 @@ import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
-import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Sets;
@@ -638,37 +637,20 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         if (Tracing.traceSinglePartitions())
             Tracing.trace("Executing single-partition query on {}; stage READ pending: {}, active: {}", cfs.name, Stage.READ.getPendingTaskCount(), Stage.READ.getActiveTaskCount());
 
-        return queryMemtableAndDiskInternal(cfs, view, rowTransformer, executionController, System.nanoTime(), true);
+        return queryMemtableAndDiskInternal(cfs, view, rowTransformer, executionController, System.nanoTime());
     }
 
-    /**
-     * Queries memtables and sstables like {@link #queryMemtableAndDisk} for a read that is part of another one, without
-     * recording the sstables iterated and the read samples.
-     *
-     * @param view the sources of the read, or null to select them
-     */
-    UnfilteredRowIterator queryMemtableAndDiskWithoutSSTablesIterated(ColumnFamilyStore cfs,
-                                                                      @Nullable ColumnFamilyStore.ViewFragment view,
-                                                                      @Nullable Function<Object, Transformation<BaseRowIterator<?>>> rowTransformer,
-                                                                      ReadExecutionController controller)
-    {
-        assert controller != null && controller.validForReadOn(cfs);
-        if (view == null)
-            view = cfs.select(View.select(SSTableSet.LIVE, partitionKey()));
-        return queryMemtableAndDiskInternal(cfs, view, rowTransformer, controller, System.nanoTime(), false);
-    }
 
     private UnfilteredRowIterator queryMemtableAndDiskInternal(ColumnFamilyStore cfs, ReadExecutionController controller, long startTimeNanos)
     {
         var view = cfs.select(View.select(SSTableSet.LIVE, partitionKey()));
-        return queryMemtableAndDiskInternal(cfs, view, null, controller, startTimeNanos, true);
+        return queryMemtableAndDiskInternal(cfs, view, null, controller, startTimeNanos);
     }
     private UnfilteredRowIterator queryMemtableAndDiskInternal(ColumnFamilyStore cfs,
                                                                ColumnFamilyStore.ViewFragment view,
                                                                Function<Object, Transformation<BaseRowIterator<?>>> rowTransformer,
                                                                ReadExecutionController controller,
-                                                               long startTimeNanos,
-                                                               boolean recordSSTablesIterated)
+                                                               long startTimeNanos)
     {
         /*
          * We have 2 main strategies:
@@ -692,7 +674,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
             && !queriesMulticellType()
             && !controller.isTrackingRepairedStatus())
         {
-            return queryMemtableAndSSTablesInTimestampOrder(cfs, view, rowTransformer, (ClusteringIndexNamesFilter)clusteringIndexFilter(), controller, startTimeNanos, recordSSTablesIterated);
+            return queryMemtableAndSSTablesInTimestampOrder(cfs, view, rowTransformer, (ClusteringIndexNamesFilter)clusteringIndexFilter(), controller, startTimeNanos);
         }
 
         if (Tracing.traceSinglePartitions())
@@ -700,6 +682,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
 
         view.sstables.sort(SSTableReader.maxTimestampDescending);
         ClusteringIndexFilter filter = clusteringIndexFilter();
+        ColumnFilter sourceColumnFilter = sourceColumnFilter(view, controller);
         long minTimestamp = Long.MAX_VALUE;
         long mostRecentPartitionTombstone = Long.MIN_VALUE;
         InputCollector<UnfilteredRowIterator> inputCollector = iteratorsForPartition(view, controller);
@@ -716,7 +699,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                     minTimestamp = Math.min(minTimestamp, memtable.getMinTimestamp());
 
                 @SuppressWarnings("resource") // 'iter' is added to iterators which is closed on exception, or through the closing of the final merged iterator
-                UnfilteredRowIterator iter = filter.getUnfilteredRowIterator(columnFilter(), partition);
+                UnfilteredRowIterator iter = filter.getUnfilteredRowIterator(sourceColumnFilter, partition);
 
                 var wrapped = rowTransformer != null ? Transformation.apply(iter, rowTransformer.apply(memtable)) : iter;
 
@@ -773,8 +756,8 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
 
                 @SuppressWarnings("resource")
                 UnfilteredRowIterator iter = intersects
-                                             ? makeIterator(cfs, sstable, metricsCollector)
-                                             : makeIteratorWithSkippedNonStaticContent(cfs, sstable, metricsCollector);
+                                             ? makeIterator(cfs, sstable, sourceColumnFilter, metricsCollector)
+                                             : makeIteratorWithSkippedNonStaticContent(cfs, sstable, sourceColumnFilter, metricsCollector);
                 if (!intersects)
                 {
                     nonIntersectingSSTables++;
@@ -813,12 +796,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
             StorageHook.instance.reportRead(cfs.metadata().id, partitionKey());
 
             List<UnfilteredRowIterator> iterators = inputCollector.finalizeIterators(cfs, nowInSec(), controller.oldestUnrepairedTombstone());
-            UnfilteredRowIterators.MergeListener mergeListener = iterators.size() > 1 ? readAgainListener(cfs, view, rowTransformer, controller, partitionKey()) : null;
-            @SuppressWarnings("resource") //  Closed through the closing of the result of the caller method.
-            UnfilteredRowIterator merged = mergeListener == null
-                                           ? UnfilteredRowIterators.merge(iterators)
-                                           : UnfilteredRowIterators.merge(iterators, mergeListener);
-            return recordSSTablesIterated ? withSSTablesIterated(merged, controller, view.sstables.size(), cfs.metric, metricsCollector, startTimeNanos) : merged;
+            return withSSTablesIterated(iterators, controller, view.sstables.size(), cfs.metric, metricsCollector, startTimeNanos);
         }
         catch (RuntimeException | Error e)
         {
@@ -852,26 +830,28 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
 
     private UnfilteredRowIteratorWithLowerBound makeIterator(ColumnFamilyStore cfs,
                                                              SSTableReader sstable,
+                                                             ColumnFilter columnFilter,
                                                              SSTableReadsListener listener)
     {
         return StorageHook.instance.makeRowIteratorWithLowerBound(cfs,
                                                                   partitionKey(),
                                                                   sstable,
                                                                   clusteringIndexFilter(),
-                                                                  columnFilter(),
+                                                                  columnFilter,
                                                                   listener);
 
     }
 
     private UnfilteredRowIterator makeIteratorWithSkippedNonStaticContent(ColumnFamilyStore cfs,
                                                                           SSTableReader sstable,
+                                                                          ColumnFilter columnFilter,
                                                                           SSTableReadsListener listener)
     {
         return StorageHook.instance.makeRowIterator(cfs,
                                                     sstable,
                                                     partitionKey(),
                                                     Slices.NONE,
-                                                    columnFilter(),
+                                                    columnFilter,
                                                     clusteringIndexFilter().isReversed(),
                                                     listener);
     }
@@ -881,6 +861,20 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
      * Note that we cannot use the Transformations framework because they greedily get the static row, which
      * would cause all iterators to be initialized and hence all sstables to be accessed.
      */
+    @SuppressWarnings("resource")
+    private UnfilteredRowIterator withSSTablesIterated(List<UnfilteredRowIterator> iterators,
+                                                       ReadExecutionController controller,
+                                                       int totalIntersectingSSTables,
+                                                       TableMetrics metrics,
+                                                       SSTableReadMetricsCollector metricsCollector,
+                                                       long startTimeNanos)
+    {
+        @SuppressWarnings("resource") //  Closed through the closing of the result of the caller method.
+        UnfilteredRowIterator merged = UnfilteredRowIterators.merge(iterators);
+
+        return withSSTablesIterated(merged, controller, totalIntersectingSSTables, metrics, metricsCollector, startTimeNanos);
+    }
+
     private UnfilteredRowIterator withSSTablesIterated(UnfilteredRowIterator iterator,
                                                        ReadExecutionController controller,
                                                        int totalIntersectingSSTables,
@@ -988,14 +982,13 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                                                                            Function<Object, Transformation<BaseRowIterator<?>>> rowTransformer,
                                                                            ClusteringIndexNamesFilter filter,
                                                                            ReadExecutionController controller,
-                                                                           long startTimeNanos,
-                                                                           boolean recordSSTablesIterated)
+                                                                           long startTimeNanos)
     {
         if (Tracing.traceSinglePartitions())
             Tracing.trace("Acquiring sstable references");
 
         ImmutableBTreePartition result = null;
-        DroppingRows droppingRows = mayNeedRowsReadAgain() ? new DroppingRows() : null;
+        ColumnFilter sourceColumnFilter = sourceColumnFilter(view, controller);
         // The sources applied the column filter: a filter that drops not queried cells would drop them from the merged
         // rows against their merged liveness info, which isn't the liveness info of each source
         ColumnFilter mergedRowsFilter = columnFilter().allFetchedColumnsAreQueried()
@@ -1012,7 +1005,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
             if (partition == null)
                 continue;
 
-            try (UnfilteredRowIterator iter = filter.getUnfilteredRowIterator(columnFilter(), partition))
+            try (UnfilteredRowIterator iter = filter.getUnfilteredRowIterator(sourceColumnFilter, partition))
             {
                 if (iter.isEmpty())
                     continue;
@@ -1021,7 +1014,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                     controller.updateMinOldestUnrepairedTombstone(memtable);
 
                 var wrapped = rowTransformer != null ? Transformation.apply(iter, rowTransformer.apply(memtable)) : iter;
-                result = add(DroppingRows.apply(RTBoundValidator.validate(wrapped, RTBoundValidator.Stage.MEMTABLE, false), droppingRows),
+                result = add(RTBoundValidator.validate(wrapped, RTBoundValidator.Stage.MEMTABLE, false),
                              result,
                              filter,
                              mergedRowsFilter);
@@ -1063,7 +1056,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                                                                                    sstable,
                                                                                    partitionKey(),
                                                                                    intersects ? filter.getSlices(metadata()) : Slices.NONE,
-                                                                                   columnFilter(),
+                                                                                   sourceColumnFilter,
                                                                                    filter.isReversed(),
                                                                                    metricsCollector))
             {
@@ -1088,7 +1081,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                     var wrapped = rowTransformer != null ? Transformation.apply(iter, rowTransformer.apply(sstable.getId())) : iter;
                     if (!sstable.isRepaired())
                         controller.updateMinOldestUnrepairedTombstone(sstable.getMinLocalDeletionTime());
-                    result = add(DroppingRows.apply(RTBoundValidator.validate(wrapped, RTBoundValidator.Stage.SSTABLE, false), droppingRows),
+                    result = add(RTBoundValidator.validate(wrapped, RTBoundValidator.Stage.SSTABLE, false),
                                  result,
                                  filter,
                                  mergedRowsFilter);
@@ -1098,49 +1091,15 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
 
         if (result == null || result.isEmpty())
         {
-            if (recordSSTablesIterated)
-                cfs.metric.updateSSTableIterated(metricsCollector.getMergedSSTables(), view.sstables.size(), System.nanoTime() - startTimeNanos);
+            cfs.metric.updateSSTableIterated(metricsCollector.getMergedSSTables(), view.sstables.size(), System.nanoTime() - startTimeNanos);
             return EmptyIterators.unfilteredRow(metadata(), partitionKey(), false);
         }
 
         StorageHook.instance.reportRead(cfs.metadata.id, partitionKey());
 
-        UnfilteredRowIterator iterator = result.unfilteredIterator(mergedRowsFilter, Slices.ALL, clusteringIndexFilter().isReversed());
-        if (droppingRows != null && droppingRows.seen)
-        {
-            iterator = Transformation.apply(iterator, new Transformation<>()
-            {
-                @Override
-                protected Row applyToRow(Row row)
-                {
-                    return mayNeedReadAgain(row) ? readAgain(cfs, view, rowTransformer, controller, partitionKey(), row) : row;
-                }
-            });
-        }
-        return recordSSTablesIterated ? withSSTablesIterated(iterator, controller, view.sstables.size(), cfs.metric, metricsCollector, startTimeNanos) : iterator;
+        var iterator = result.unfilteredIterator(mergedRowsFilter, Slices.ALL, clusteringIndexFilter().isReversed());
+        return withSSTablesIterated(iterator, controller, view.sstables.size(), cfs.metric, metricsCollector, startTimeNanos);
 
-    }
-
-    /**
-     * Records whether a row of the sources it is applied to has a liveness info that drops cells (see
-     * ReadCommand#mayNeedRowsReadAgain): the rows of the read whose merged liveness info isn't live are then read again.
-     */
-    private static final class DroppingRows extends Transformation<UnfilteredRowIterator>
-    {
-        private boolean seen;
-
-        private static UnfilteredRowIterator apply(UnfilteredRowIterator iter, @Nullable DroppingRows droppingRows)
-        {
-            return droppingRows == null ? iter : Transformation.apply(iter, droppingRows);
-        }
-
-        @Override
-        protected Row applyToRow(Row row)
-        {
-            if (DeserializationHelper.dropsOlderNotQueriedCells(row.primaryKeyLivenessInfo()))
-                seen = true;
-            return row;
-        }
     }
 
     private ImmutableBTreePartition add(UnfilteredRowIterator iter, ImmutableBTreePartition result, ClusteringIndexNamesFilter filter, ColumnFilter mergedRowsFilter)

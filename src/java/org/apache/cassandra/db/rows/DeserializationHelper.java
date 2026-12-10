@@ -108,7 +108,7 @@ public class DeserializationHelper
         // having a row at all (see #CASSANDRA-7085 for background). In the case where the column is not
         // actually requested by the user however (canSkipValue), we can skip the full cell if the cell
         // timestamp is lower than the row one and the row's liveness can't expire, because in that case, the row
-        // timestamp is enough proof of the liveness of the row (see ReadCommand#mayNeedRowsReadAgain for a newer
+        // timestamp is enough proof of the liveness of the row (see ReadCommand#sourceColumnFilter for a newer
         // liveness of another source). Otherwise, we'll only be able to skip the values of those cells.
         ColumnMetadata column = cell.column();
         if (column.isComplex())
@@ -126,16 +126,17 @@ public class DeserializationHelper
 
     /**
      * Whether a row liveness info proves that its row exists for good, so that the cells of fetched but not queried
-     * columns that are older than it can be dropped: a live liveness info that can't expire.
+     * columns that are older than it can be dropped: a live liveness info that can't expire, unless the filter keeps
+     * those cells (see {@link ColumnFilter#withOlderNotQueriedCellsKept}).
      */
-    public static boolean dropsOlderNotQueriedCells(LivenessInfo rowLiveness)
+    public static boolean dropsOlderNotQueriedCells(ColumnFilter filter, LivenessInfo rowLiveness)
     {
-        return !rowLiveness.isEmpty() && !rowLiveness.isExpiring();
+        return !filter.keepsOlderNotQueriedCells() && !rowLiveness.isEmpty() && !rowLiveness.isExpiring();
     }
 
-    private static boolean isOlderThanDroppingLiveness(Cell<?> cell, LivenessInfo rowLiveness)
+    private boolean isOlderThanDroppingLiveness(Cell<?> cell, LivenessInfo rowLiveness)
     {
-        return dropsOlderNotQueriedCells(rowLiveness) && cell.timestamp() < rowLiveness.timestamp();
+        return dropsOlderNotQueriedCells(columnsToFetch, rowLiveness) && cell.timestamp() < rowLiveness.timestamp();
     }
 
     public boolean includes(CellPath path)

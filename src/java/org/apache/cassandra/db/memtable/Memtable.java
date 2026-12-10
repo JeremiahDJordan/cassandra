@@ -279,6 +279,12 @@ public interface Memtable extends Comparable<Memtable>
      */
     int getMinLocalDeletionTime();
 
+    /** Whether some of the stored data may have a TTL */
+    default boolean hasExpiringData()
+    {
+        return true;
+    }
+
     /** Min partition key inserted so far. */
     DecoratedKey minPartitionKey();
 
