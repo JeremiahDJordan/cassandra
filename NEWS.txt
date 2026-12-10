@@ -92,15 +92,22 @@ Behaviour that differs from HCD 1.2:
       doesn't stream entire SSTables) fdatasync the data file, and the partition and row index files when indexes are
       encrypted, every `trickle_fsync_interval` (10 MiB by default) of uncompressed data. HCD 1.2 ignored
       `trickle_fsync` for these files. Set `trickle_fsync: false` to turn it off.
+    - Native transport connections that don't reach READY (TLS handshake, STARTUP and authentication) within
+      `native_transport_auth_timeout` (15 s by default) are closed without an error (CASSANDRA-21756). Set it to
+      `0ms` to turn it off.
+    - A STARTUP message with more than 64 options, an option key longer than 256 bytes, an option value longer than
+      1024 bytes, or a key or value with a control character is refused with a protocol error (CASSANDRA-21755).
+      The limits are the system properties `cassandra.startup_client_option.max_count`,
+      `cassandra.startup_client_option.key_max_length` and `cassandra.startup_client_option.value_max_length`; a
+      negative value means no limit.
 
 5.0.10
 ======
 
 New features
 ------------
-    - UnifiedCompactionStrategy has a new table option max_sstables_per_shard_factor (default 10). When a level has
-      no overlapping sstables to compact and one of its shards holds more than this factor times the level's fanout
-      sstables, all sstables in that shard are compacted together. Set it to 0 to keep the previous behaviour.
+    - The UnifiedCompactionStrategy table option max_sstables_per_shard_factor accepts 0, which turns off the
+      compaction of all sstables of a shard that holds more than this factor times the level's fanout sstables.
       (CASSANDRA-21615)
 
 Upgrading
@@ -108,11 +115,10 @@ Upgrading
     - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
       return the same value as the address column. This avoids the risk of client connections overwhelming
       DNS. (CASSANDRA-21539)
-    - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
-      5.0.10 or later. Earlier versions do not recognize the option. When one of them coordinates a schema change
-      that validates the whole table definition, such as ALTER TABLE ... ADD, it rejects the change for any table
-      that sets the option. Before downgrading, remove the option from those tables with ALTER TABLE ... WITH
-      compaction = {...} listing the other options only. (CASSANDRA-21615)
+    - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor to 0 until every node
+      runs this version or later. Earlier versions reject 0. When one of them coordinates a schema change that
+      validates the whole table definition, such as ALTER TABLE ... ADD, it rejects the change for any table that
+      sets the option to 0. Before downgrading, set the option to 1 or more on those tables. (CASSANDRA-21615)
 
 5.0.9
 =====
