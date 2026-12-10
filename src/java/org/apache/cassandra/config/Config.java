@@ -432,6 +432,7 @@ public class Config
 
     public volatile boolean speculative_retry_replica_latency_enabled = false;
     public volatile double speculative_retry_budget_percent = 5.0;
+    public volatile boolean read_replica_load_balancing_enabled = false;
 
     public String failure_detector = "FailureDetector";
 

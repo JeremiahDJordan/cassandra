@@ -17,6 +17,8 @@
  */
 package org.apache.cassandra.service.reads;
 
+import java.util.function.Predicate;
+
 import com.google.common.base.Preconditions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -79,6 +81,10 @@ public abstract class AbstractReadExecutor
     protected volatile PartitionIterator result = null;
     // whether this read uses the replica response times and the budget of speculative_retry_replica_latency_enabled
     protected final boolean replicaLatency = DatabaseDescriptor.getSpeculativeRetryReplicaLatencyEnabled();
+    // whether this read's requests count in ReplicaLoad, for read_replica_load_balancing_enabled
+    protected final boolean replicaLoad = DatabaseDescriptor.getReadReplicaLoadBalancingEnabled();
+    // whether the speculative retry goes to another replica than the first uncontacted one in plan order
+    boolean backupRedirected;
     protected ReadCallback.ReplicaTiming replicaTiming;
     private boolean inFlight;
 
@@ -190,8 +196,9 @@ public abstract class AbstractReadExecutor
         {
             SpeculationBudget.instance.readStarted();
             inFlight = true;
-            replicaTiming = handler.startReplicaTiming();
         }
+        if (replicaLatency || replicaLoad)
+            replicaTiming = handler.startReplicaTiming(replicaLoad);
         EndpointsForToken selected = replicaPlan().contacts();
         EndpointsForToken fullDataRequests = selected.filter(Replica::isFull, initialDataRequestCount);
         makeFullDataRequests(fullDataRequests);
@@ -212,6 +219,7 @@ public abstract class AbstractReadExecutor
         SpeculativeRetryPolicy retry = cfs.metadata().params.speculativeRetry;
 
         ReplicaPlan.ForTokenRead replicaPlan = ReplicaPlans.forRead(keyspace,
+                                                                    command.metadata().id,
                                                                     command.partitionKey().getToken(),
                                                                     command.indexQueryPlan(),
                                                                     consistencyLevel,
@@ -256,7 +264,7 @@ public abstract class AbstractReadExecutor
             return false;
         }
 
-        if (replicaTiming != null)
+        if (replicaLatency)
         {
             // the replica response times the threshold follows are measured from when the requests were sent
             long speculateAt = replicaTiming.requestsSentAtNanos() + sampleLatencyNanos;
@@ -296,6 +304,23 @@ public abstract class AbstractReadExecutor
     ReplicaPlan.ForTokenRead replicaPlan()
     {
         return replicaPlan.get();
+    }
+
+    /**
+     * @return the replica to send a speculative retry to, among the uncontacted candidates that are {@code eligible}:
+     * the first in plan order, or with read_replica_load_balancing_enabled one with fewer requests in flight; reads
+     * using an index keep the plan order, which prefers replicas whose index is built
+     */
+    Replica extraReplica(Predicate<Replica> eligible)
+    {
+        ReplicaPlan.ForTokenRead plan = replicaPlan();
+        Replica first = plan.firstUncontactedCandidate(eligible);
+        if (first == null || !replicaLoad || command.indexQueryPlan() != null || plan.replicationStrategy().hasTransientReplicas()
+            || plan.readCandidates().size() - plan.contacts().size() < 2)
+            return first;
+        Replica target = ReplicaLoad.instance.backupTarget(first, plan.readCandidates().filter(r -> !r.equals(first) && eligible.test(r) && !plan.contacts().contains(r)));
+        backupRedirected = target != first;
+        return target;
     }
 
     void onReadTimeout() {}
@@ -347,7 +372,7 @@ public abstract class AbstractReadExecutor
         {
             if (shouldSpeculateAndMaybeWait())
             {
-                if (replicaTiming != null)
+                if (replicaLatency)
                 {
                     speculateWithinBudget();
                     return;
@@ -357,12 +382,11 @@ public abstract class AbstractReadExecutor
                 cfs.metric.speculativeRetries.inc();
                 speculated = true;
 
-                ReplicaPlan.ForTokenRead replicaPlan = replicaPlan();
                 ReadCommand retryCommand;
                 Replica extraReplica;
                 if (handler.resolver.isDataPresent())
                 {
-                    extraReplica = replicaPlan.firstUncontactedCandidate(replica -> true);
+                    extraReplica = extraReplica(replica -> true);
 
                     // we should only use a SpeculatingReadExecutor if we have an extra replica to speculate against
                     assert extraReplica != null;
@@ -373,7 +397,7 @@ public abstract class AbstractReadExecutor
                 }
                 else
                 {
-                    extraReplica = replicaPlan.firstUncontactedCandidate(Replica::isFull);
+                    extraReplica = extraReplica(Replica::isFull);
                     retryCommand = command;
                     if (extraReplica == null)
                     {
@@ -393,7 +417,12 @@ public abstract class AbstractReadExecutor
                     traceState.trace("speculating read retry on {}", extraReplica);
                 logger.trace("speculating read retry on {}", extraReplica);
 
-                MessagingService.instance().sendWithCallback(retryCommand.createMessage(false, requestTime), extraReplica.endpoint(), handler);
+                Message<ReadCommand> message = retryCommand.createMessage(false, requestTime);
+                if (backupRedirected)
+                    cfs.metric.replicaLoadBackupRedirected.inc();
+                if (replicaTiming != null)
+                    replicaTiming.sent(extraReplica.endpoint());
+                MessagingService.instance().sendWithCallback(message, extraReplica.endpoint(), handler);
             }
         }
 
@@ -404,9 +433,7 @@ public abstract class AbstractReadExecutor
         private void speculateWithinBudget()
         {
             boolean dataPresent = handler.resolver.isDataPresent();
-            ReplicaPlan.ForTokenRead replicaPlan = replicaPlan();
-            Replica extraReplica = dataPresent ? replicaPlan.firstUncontactedCandidate(replica -> true)
-                                               : replicaPlan.firstUncontactedCandidate(Replica::isFull);
+            Replica extraReplica = dataPresent ? extraReplica(replica -> true) : extraReplica(Replica::isFull);
             if (extraReplica == null)
             {
                 cfs.metric.speculativeInsufficientReplicas.inc();
@@ -447,6 +474,8 @@ public abstract class AbstractReadExecutor
             cfs.metric.speculativeRetries.inc();
             speculated = true;
             super.replicaPlan.addToContacts(extraReplica);
+            if (backupRedirected)
+                cfs.metric.replicaLoadBackupRedirected.inc();
             if (traceState != null)
                 traceState.trace("speculating read retry on {}", extraReplica);
             logger.trace("speculating read retry on {}", extraReplica);
@@ -518,7 +547,7 @@ public abstract class AbstractReadExecutor
             handler.awaitResults();
             assert digestResolver.isDataPresent() : "awaitResults returned with no data present.";
             // reads that can't speculate, such as at ALL or EACH_QUORUM, would raise the threshold of those that can
-            if (replicaTiming != null && this instanceof SpeculatingReadExecutor && replicaTiming.latencyNanos() >= 0)
+            if (replicaLatency && this instanceof SpeculatingReadExecutor && replicaTiming.latencyNanos() >= 0)
                 cfs.recordReplicaReadLatency(replicaTiming.latencyNanos());
         }
         catch (ReadTimeoutException e)

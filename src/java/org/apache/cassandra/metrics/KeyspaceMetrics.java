@@ -114,6 +114,10 @@ public class KeyspaceMetrics
     public final Counter speculativeRetriesOverBudget;
     /** Sent above speculative_retry_budget_percent because most speculative retries in flight wait for the same replica **/
     public final Counter speculativeRetriesAroundSlowReplica;
+    /** Single-partition reads whose replicas read_replica_load_balancing_enabled put in another order than the snitch **/
+    public final Counter replicaLoadReordered;
+    /** Speculative retries read_replica_load_balancing_enabled sent to another replica than the next in plan order **/
+    public final Counter replicaLoadBackupRedirected;
     /** Needed to write to a transient replica to satisfy quorum **/
     public final Counter additionalWrites;
     /** Number of started repairs as coordinator on this keyspace */
@@ -264,6 +268,8 @@ public class KeyspaceMetrics
         speculativeInsufficientReplicas = createKeyspaceCounter("SpeculativeInsufficientReplicas", metric -> metric.speculativeInsufficientReplicas.getCount());
         speculativeRetriesOverBudget = createKeyspaceCounter("SpeculativeRetriesOverBudget", metric -> metric.speculativeRetriesOverBudget.getCount());
         speculativeRetriesAroundSlowReplica = createKeyspaceCounter("SpeculativeRetriesAroundSlowReplica", metric -> metric.speculativeRetriesAroundSlowReplica.getCount());
+        replicaLoadReordered = createKeyspaceCounter("ReplicaLoadReordered", metric -> metric.replicaLoadReordered.getCount());
+        replicaLoadBackupRedirected = createKeyspaceCounter("ReplicaLoadBackupRedirected", metric -> metric.replicaLoadBackupRedirected.getCount());
         additionalWrites = createKeyspaceCounter("AdditionalWrites", metric -> metric.additionalWrites.getCount());
         repairsStarted = createKeyspaceCounter("RepairJobsStarted", metric -> metric.repairsStarted.getCount());
         repairsCompleted = createKeyspaceCounter("RepairJobsCompleted", metric -> metric.repairsCompleted.getCount());

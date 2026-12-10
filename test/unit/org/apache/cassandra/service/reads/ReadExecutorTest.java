@@ -269,6 +269,66 @@ public class ReadExecutorTest
         }
     }
 
+    @Test
+    public void testLoadBalancingAloneKeepsSpeculationOutsideBudget()
+    {
+        InetAddressAndPort extra = targets.get(1).endpoint();
+        long outstandingBefore = ReplicaLoad.instance.outstanding(extra);
+        int acquired = 0;
+        DatabaseDescriptor.setReadReplicaLoadBalancingEnabled(true);
+        AbstractReadExecutor executor = new AbstractReadExecutor.SpeculatingReadExecutor(cfs, new MockSinglePartitionReadCommand(DAYS.toMillis(365)), plan(ConsistencyLevel.LOCAL_ONE, targets, targets.subList(0, 1)), Dispatcher.RequestTime.forImmediateExecution());
+        try
+        {
+            while (SpeculationBudget.instance.tryAcquire(null) != SpeculationBudget.Permit.REFUSED)
+                acquired++;
+
+            executor.executeAsync();
+            executor.maybeTryAdditionalReplicas();
+            assertEquals(1, cfs.metric.speculativeRetries.getCount());
+            assertEquals(outstandingBefore + 1, ReplicaLoad.instance.outstanding(extra));
+
+            executor.handler.onFailure(extra, RequestFailureReason.TIMEOUT);
+            assertEquals(outstandingBefore, ReplicaLoad.instance.outstanding(extra));
+        }
+        finally
+        {
+            executor.handler.onFailure(extra, RequestFailureReason.TIMEOUT);
+            executor.handler.onFailure(targets.get(0).endpoint(), RequestFailureReason.TIMEOUT);
+            DatabaseDescriptor.setReadReplicaLoadBalancingEnabled(false);
+            for (int i = 0; i < acquired; i++)
+                SpeculationBudget.instance.release(null);
+        }
+    }
+
+    @Test
+    public void testSpeculationGoesToReplicaWithFewerRequests()
+    {
+        InetAddressAndPort busy = targets.get(1).endpoint();
+        InetAddressAndPort idle = targets.get(2).endpoint();
+        long redirectedBefore = cfs.metric.replicaLoadBackupRedirected.getCount();
+        long idleBefore = ReplicaLoad.instance.outstanding(idle);
+        for (int i = 0; i < 5; i++)
+            ReplicaLoad.instance.sent(busy);
+        DatabaseDescriptor.setReadReplicaLoadBalancingEnabled(true);
+        AbstractReadExecutor executor = new AbstractReadExecutor.SpeculatingReadExecutor(cfs, new MockSinglePartitionReadCommand(DAYS.toMillis(365)), plan(ConsistencyLevel.LOCAL_ONE, targets, targets.subList(0, 1)), Dispatcher.RequestTime.forImmediateExecution());
+        try
+        {
+            executor.executeAsync();
+            executor.maybeTryAdditionalReplicas();
+            assertEquals(idleBefore + 1, ReplicaLoad.instance.outstanding(idle));
+            assertEquals(redirectedBefore + 1, cfs.metric.replicaLoadBackupRedirected.getCount());
+        }
+        finally
+        {
+            executor.handler.onFailure(targets.get(0).endpoint(), RequestFailureReason.TIMEOUT);
+            executor.handler.onFailure(idle, RequestFailureReason.TIMEOUT);
+            executor.handler.onFailure(busy, RequestFailureReason.TIMEOUT);
+            DatabaseDescriptor.setReadReplicaLoadBalancingEnabled(false);
+            for (int i = 0; i < 5; i++)
+                ReplicaLoad.instance.finished(busy);
+        }
+    }
+
     /**
      * Test that an async speculative execution racing with a local errored request does not violate assertions.
      * CASSANDRA-16097
