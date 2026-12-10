@@ -26,8 +26,11 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import com.google.common.base.Ticker;
+import io.netty.channel.Channel;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.service.StorageService;
+import org.awaitility.Awaitility;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -137,6 +140,57 @@ public class RateLimitingTest extends CQLTester
     public void shouldReleaseLargeMessageOnBytesInFlightOverload() throws Exception
     {
         testBytesInFlightOverload(LARGE_PAYLOAD_THRESHOLD_BYTES * 2);
+    }
+
+    @Test
+    public void shouldNotDoubleUnpauseWhenRateLimitedConnectionClosesBeforeWakeup() throws Exception
+    {
+        Assume.assumeTrue(version.isSmallerThan(ProtocolVersion.V5));
+
+        int payloadSize = LARGE_PAYLOAD_THRESHOLD_BYTES / 4;
+        try
+        {
+            StorageService.instance.setNativeTransportRateLimitingEnabled(false);
+            Channel serverChannel;
+            long pausedAtNanos;
+            try (SimpleClient client = client().connect(false, false))
+            {
+                serverChannel = ClientResourceLimitsTest.findServerChannel(client);
+                QueryMessage queryMessage = new QueryMessage("CREATE TABLE IF NOT EXISTS " + KEYSPACE + ".atable (pk int PRIMARY KEY, v text)", queryOptions());
+                client.execute(queryMessage);
+                StorageService.instance.setNativeTransportRateLimitingEnabled(true);
+                ClientResourceLimits.GLOBAL_REQUEST_LIMITER.setRate(OVERLOAD_PERMITS_PER_SECOND, ticker);
+
+                client.execute(queryMessage(payloadSize));
+                assertEquals(0, getPausedConnectionsGauge().getValue().intValue());
+
+                client.execute(queryMessage(payloadSize));
+                pausedAtNanos = System.nanoTime();
+                assertEquals(1, getPausedConnectionsGauge().getValue().intValue());
+
+                boolean stillPausedAtClose = serverChannel.eventLoop().submit(() -> {
+                    boolean paused = getPausedConnectionsGauge().getValue().intValue() == 1;
+                    serverChannel.close();
+                    return paused;
+                }).get(10, TimeUnit.SECONDS);
+                assertTrue(stillPausedAtClose);
+            }
+
+            ClientResourceLimitsTest.closeServerChannel(serverChannel);
+            assertEquals(0, getPausedConnectionsGauge().getValue().intValue());
+
+            long delayNanos = Math.max(1L, TimeUnit.SECONDS.toNanos(1) / OVERLOAD_PERMITS_PER_SECOND
+                                           + TimeUnit.MILLISECONDS.toNanos(100)
+                                           - (System.nanoTime() - pausedAtNanos));
+            serverChannel.eventLoop().schedule(() -> {}, delayNanos, TimeUnit.NANOSECONDS).sync();
+
+            assertEquals(0, getPausedConnectionsGauge().getValue().intValue());
+        }
+        finally
+        {
+            StorageService.instance.setNativeTransportRateLimitingEnabled(false);
+            Awaitility.await().untilAsserted(() -> assertEquals(0, ClientResourceLimits.getCurrentGlobalUsage()));
+        }
     }
 
     private void testBytesInFlightOverload(int payloadSize) throws Exception
