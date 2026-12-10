@@ -146,6 +146,7 @@ import org.apache.cassandra.service.paxos.PaxosUtils;
 import org.apache.cassandra.service.paxos.PrepareResponse;
 import org.apache.cassandra.service.reads.AbstractReadExecutor;
 import org.apache.cassandra.service.reads.ReadCallback;
+import org.apache.cassandra.service.reads.ReplicaLoad;
 import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
 import org.apache.cassandra.tracing.Tracing;
@@ -2875,6 +2876,12 @@ public class StorageProxy implements StorageProxyMBean
         }
 
         @Override
+        protected void onDropped()
+        {
+            handler.onLocalReadDropped();
+        }
+
+        @Override
         public long creationTimeNanos()
         {
             return requestTime.enqueuedAtNanos();
@@ -3273,6 +3280,7 @@ public class StorageProxy implements StorageProxyMBean
             {
                 long elapsed = nowNanos - requestTime.startedAtNanos();
                 MessagingService.instance().metrics.recordSelfDroppedMessage(verb, elapsed, NANOSECONDS);
+                onDropped();
                 return;
             }
             try
@@ -3286,6 +3294,10 @@ public class StorageProxy implements StorageProxyMBean
         }
 
         abstract protected void runMayThrow() throws Exception;
+
+        protected void onDropped()
+        {
+        }
     }
 
     /**
@@ -4030,6 +4042,24 @@ public class StorageProxy implements StorageProxyMBean
     public void setSpeculativeRetryBudgetPercent(double percent)
     {
         DatabaseDescriptor.setSpeculativeRetryBudgetPercent(percent);
+    }
+
+    @Override
+    public boolean getReadReplicaLoadBalancingEnabled()
+    {
+        return DatabaseDescriptor.getReadReplicaLoadBalancingEnabled();
+    }
+
+    @Override
+    public void setReadReplicaLoadBalancingEnabled(boolean enabled)
+    {
+        DatabaseDescriptor.setReadReplicaLoadBalancingEnabled(enabled);
+    }
+
+    @Override
+    public Map<String, Long> getReplicaReadsOutstanding()
+    {
+        return ReplicaLoad.instance.outstandingByReplica();
     }
 
 }
