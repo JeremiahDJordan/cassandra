@@ -233,10 +233,9 @@ public class EdgeCaseDifferentialCompactionTest extends DifferentialCompactionTe
      * TIMESTAMP value, and they are made in the same second, so their local deletion times are
      * equal as well.
      *
-     * The iterator keeps a complex deletion only if it supersedes the active deletion: see
-     * Row.Merger.ColumnDataReducer. If the two are equal, the iterator drops the complex deletion.
-     * A merge that instead keeps the deletion when the two are equal writes a spurious
-     * HAS_COMPLEX_DELETION flag and spurious deletion bytes.
+     * The iterator keeps a complex deletion unless the active deletion supersedes it: see
+     * Row.Merger.ColumnDataReducer. If the two are equal, the iterator keeps the complex deletion,
+     * and the cursor must write the same HAS_COMPLEX_DELETION flag and deletion bytes.
      *
      * The two deletions go into different sstables, so compaction reconciles them, and not the
      * memtable.
