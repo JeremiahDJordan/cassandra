@@ -199,6 +199,12 @@ public class SkipListMemtable extends AbstractAllocatorMemtable
     }
 
     @Override
+    public int getMinLocalDeletionTime()
+    {
+        return EncodingStats.mergeMinLocalDeletionTime(Integer.MAX_VALUE, statsCollector.get());
+    }
+
+    @Override
     public long getEstimatedAverageRowSize()
     {
         if (estimatedAverageRowSize == null || currentOperations.get() > estimatedAverageRowSize.operations * 1.5)
