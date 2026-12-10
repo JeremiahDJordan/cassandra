@@ -84,6 +84,7 @@ public class NodesPersistence implements INodesPersistence
                                                            "     broadcast_port, " +
                                                            "     cluster_name, " +
                                                            "     cql_version, " +
+                                                           "     gossip_generation, " +
                                                            "     listen_address, " +
                                                            "     listen_port, " +
                                                            "     native_protocol_version, " +
@@ -94,7 +95,7 @@ public class NodesPersistence implements INodesPersistence
                                                            "     %s) " +
                                                            "VALUES (%s)", LOCAL,
                                                            StringUtils.join(COMMON_COLUMNS, ", "),
-                                                           StringUtils.repeat("?", ", ", 13 + COMMON_COLUMNS.size()));
+                                                           StringUtils.repeat("?", ", ", 14 + COMMON_COLUMNS.size()));
 
     private static final String INSERT_PEER_STMT = format("INSERT INTO system.%s (" +
                                                           "     peer, " +
@@ -138,6 +139,7 @@ public class NodesPersistence implements INodesPersistence
             .setBootstrapState(readBootstrapState(row, "bootstrapped"))
             .setClusterName(row.has("cluster_name") ? row.getString("cluster_name") : null)
             .setCqlVersion(readCassandraVersion(row, "cql_version"))
+            .setGossipGeneration(row.has("gossip_generation") ? row.getInt("gossip_generation") : null)
             .setNativeProtocolVersion(readNativeProtocol(row, "native_protocol_version"))
             .setPartitionerClass(readPartitionerClass(row, "partitioner"))
             .setTruncationRecords(readTruncationRecords(row, "truncated_at"));
@@ -153,6 +155,7 @@ public class NodesPersistence implements INodesPersistence
                                                           serializePort(info.getBroadcastAddressAndPort()),
                                                           info.getClusterName(),
                                                           serializeCassandraVersion(info.getCqlVersion()),
+                                                          info.getGossipGeneration(),
                                                           serializeAddress(info.getListenAddressAndPort()),
                                                           serializePort(info.getListenAddressAndPort()),
                                                           serializeProtocolVersion(info.getNativeProtocolVersion()),
