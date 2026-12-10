@@ -1136,10 +1136,10 @@ public class CursorCompactor extends CompactionInfo.Holder
                     scratch.reset(d);
             }
         }
-        // The keep-condition of ColumnDataReducer: a deletion survives only if it supersedes the
-        // active deletion. Every real deletion supersedes LIVE. A row that the iterator does not
-        // merge never reaches ColumnDataReducer, so it keeps its deletion.
-        if (!rowNotMerged && !scratch.supersedes(activeDeletion))
+        // The keep-condition of ColumnDataReducer: a deletion survives unless the active deletion
+        // supersedes it, so a deletion equal to the active one survives. A row that the iterator does
+        // not merge never reaches ColumnDataReducer, so it keeps its deletion.
+        if (!rowNotMerged && activeDeletion.supersedes(scratch))
             scratch.resetLive();
     }
 
@@ -1160,11 +1160,9 @@ public class CursorCompactor extends CompactionInfo.Holder
     {
         currentComplexColumn = column;
         complexColumnStarted = false;
-        // The fold clamps against the active row, partition or range deletion. Equal deletions do
-        // not survive that clamp: a row delete and a column delete can share a timestamp and a
-        // second, and ColumnDataReducer then drops the complex deletion. Keeping it here would
-        // write a spurious HAS_COMPLEX_DELETION flag and spurious deletion bytes. A row that the
-        // iterator does not merge skips the clamp, and keeps an equal deletion.
+        // The fold clamps against the active row, partition or range deletion. A complex deletion
+        // equal to it survives that clamp, as in ColumnDataReducer: a row delete and a column delete
+        // can share a timestamp and a second. A row that the iterator does not merge skips the clamp.
         foldAndClampComplexDeletion(rowMergeLimit, currentComplexColumn, activeDeletion, mergedComplexDeletion);
         // The deletion purges like any other tombstone, but only in the output. It must still
         // shadow the older cells of this column during the merge: see shadowComplexDeletion. A

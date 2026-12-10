@@ -242,7 +242,7 @@ public class EdgeCaseDifferentialCompactionTest extends DifferentialCompactionTe
 
     /**
      * A row deletion and a collection deletion that are exactly equal, sharing one timestamp and
-     * one local deletion time. The merge must drop the equal complex deletion.
+     * one local deletion time. The merge must keep the equal complex deletion.
      */
     @Test
     public void rowAndComplexDeletionEqualityTies() throws Exception
