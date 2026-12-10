@@ -70,7 +70,7 @@ public class SharedTableOperationTest {
         verify(mockObserver, times(1)).onOperationStart(sharedTableOperation);
 
         // Close operation
-        closeable.close();
+        sharedTableOperation.completeSubtask();
         verify(mockCloseable, times(1)).close();
     }
 
@@ -87,7 +87,7 @@ public class SharedTableOperationTest {
         assertNotNull(closeable);
         // When stopped, an operation will also close itself
         Mockito.doAnswer(inv -> {
-            closeable.close();
+            sharedTableOperation.completeSubtask();
             return null;
         }).when(mockOperation1).stop(any());
 
@@ -116,7 +116,7 @@ public class SharedTableOperationTest {
         NonThrowingCloseable closeable2 = wrappedObserver.onOperationStart(mockOperation2);
         assertNotNull(closeable1);
         assertNotNull(closeable2);
-        closeable1.close();
+        sharedTableOperation.completeSubtask();
 
         verify(mockObserver, times(1)).onOperationStart(sharedTableOperation);
         verify(mockCloseable, times(0)).close();
@@ -125,8 +125,8 @@ public class SharedTableOperationTest {
         assertNotNull(closeable3);
 
         // Close operations
-        closeable2.close();
-        closeable3.close();
+        sharedTableOperation.completeSubtask();
+        sharedTableOperation.completeSubtask();
 
         verify(mockObserver, times(1)).onOperationStart(sharedTableOperation);
         verify(mockCloseable, times(1)).close();
@@ -147,7 +147,7 @@ public class SharedTableOperationTest {
         assertNotNull(closeable1);
         // When stopped, an operation will also close itself
         Mockito.doAnswer(inv -> {
-            closeable1.close();
+            sharedTableOperation.completeSubtask();
             return null;
         }).when(mockOperation1).stop(any());
 
@@ -167,9 +167,9 @@ public class SharedTableOperationTest {
         verify(mockOperation3, times(1)).stop(TableOperation.StopTrigger.CLEANUP);
 
         // In response to a stop request, the child process will finish and close itself as it executes
-        closeable3.close();
+        sharedTableOperation.completeSubtask();
         verify(mockCloseable, times(0)).close();
-        closeable2.close(); // simulating a bit of disorder here
+        sharedTableOperation.completeSubtask();
 
         // Verify observer communication
         verify(mockObserver, times(1)).onOperationStart(sharedTableOperation);
