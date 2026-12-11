@@ -65,6 +65,13 @@ public class WriteResponseHandler<T> extends AbstractWriteResponseHandler<T>
         logResponseToIdealCLDelegate(m);
     }
 
+    @Override
+    public void onHintWritten()
+    {
+        if (responsesUpdater.decrementAndGet(this) == 0)
+            signal();
+    }
+
     protected int ackCount()
     {
         return blockFor() - responses;
