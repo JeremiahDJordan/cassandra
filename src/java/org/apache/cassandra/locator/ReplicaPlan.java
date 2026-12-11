@@ -73,6 +73,8 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
         // Use the snapshot to calculate {@code blockFor} in order to have a consistent view of RS for the query.
         protected final AbstractReplicationStrategy replicationStrategy;
         protected final Epoch epoch;
+        // the cluster metadata the plan was made from
+        protected final ClusterMetadata metadata;
 
         // all nodes we will contact via any mechanism, including hints
         // i.e., for:
@@ -88,7 +90,7 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
         protected final Function<ClusterMetadata, P> recompute;
         protected List<InetAddressAndPort> contacted = new CopyOnWriteArrayList<>();
 
-        AbstractReplicaPlan(Keyspace keyspace, AbstractReplicationStrategy replicationStrategy, ConsistencyLevel consistencyLevel, E contacts, E liveAndDown, Function<ClusterMetadata, P> recompute, Epoch epoch)
+        AbstractReplicaPlan(Keyspace keyspace, AbstractReplicationStrategy replicationStrategy, ConsistencyLevel consistencyLevel, E contacts, E liveAndDown, Function<ClusterMetadata, P> recompute, ClusterMetadata metadata)
         {
             assert contacts != null;
             this.keyspace = keyspace;
@@ -97,7 +99,8 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
             this.contacts = contacts;
             this.liveAndDown = liveAndDown;
             this.recompute = recompute;
-            this.epoch = epoch;
+            this.metadata = metadata;
+            this.epoch = metadata.epoch;
         }
 
         public E contacts() { return contacts; }
@@ -109,6 +112,11 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
         public Epoch epoch()
         {
             return epoch;
+        }
+
+        public ClusterMetadata metadata()
+        {
+            return metadata;
         }
 
         public void collectSuccess(InetAddressAndPort addr)
@@ -134,9 +142,9 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
                         E contacts,
                         E liveAndDown,
                         Function<ClusterMetadata, P> recompute,
-                        Epoch epoch)
+                        ClusterMetadata metadata)
         {
-            super(keyspace, replicationStrategy, consistencyLevel, contacts, liveAndDown, recompute, epoch);
+            super(keyspace, replicationStrategy, consistencyLevel, contacts, liveAndDown, recompute, metadata);
             this.candidates = candidates;
             this.readQuorum = consistencyLevel.blockFor(replicationStrategy);
         }
@@ -208,15 +216,15 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
                             EndpointsForToken liveAndDown,
                             Function<ClusterMetadata, ReplicaPlan.ForTokenRead> recompute,
                             Function<ReplicaPlan<?, ?>, ReplicaPlan.ForWrite> repairPlan,
-                            Epoch epoch)
+                            ClusterMetadata metadata)
         {
-            super(keyspace, replicationStrategy, consistencyLevel, candidates, contacts, liveAndDown, recompute, epoch);
+            super(keyspace, replicationStrategy, consistencyLevel, candidates, contacts, liveAndDown, recompute, metadata);
             this.repairPlan = repairPlan;
         }
 
         public ForTokenRead withContacts(EndpointsForToken newContacts)
         {
-            ForTokenRead res = new ForTokenRead(keyspace, replicationStrategy, consistencyLevel, candidates, newContacts, liveAndDown, recompute, repairPlan, epoch);
+            ForTokenRead res = new ForTokenRead(keyspace, replicationStrategy, consistencyLevel, candidates, newContacts, liveAndDown, recompute, repairPlan, metadata);
             res.contacted.addAll(contacted);
             return res;
         }
@@ -246,9 +254,9 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
                             int vnodeCount,
                             Function<ClusterMetadata, ReplicaPlan.ForRangeRead> recompute,
                             BiFunction<ReplicaPlan<?, ?>, Token, ReplicaPlan.ForWrite> repairPlan,
-                            Epoch epoch)
+                            ClusterMetadata metadata)
         {
-            super(keyspace, replicationStrategy, consistencyLevel, candidates, contact, liveAndDown, recompute, epoch);
+            super(keyspace, replicationStrategy, consistencyLevel, candidates, contact, liveAndDown, recompute, metadata);
             this.range = range;
             this.vnodeCount = vnodeCount;
             this.repairPlan = repairPlan;
@@ -263,7 +271,7 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
 
         public ForRangeRead withContacts(EndpointsForRange newContact)
         {
-            ForRangeRead res = new ForRangeRead(keyspace, replicationStrategy, consistencyLevel, range, readCandidates(), newContact, liveAndDown, vnodeCount, recompute, repairPlan, epoch);
+            ForRangeRead res = new ForRangeRead(keyspace, replicationStrategy, consistencyLevel, range, readCandidates(), newContact, liveAndDown, vnodeCount, recompute, repairPlan, metadata);
             res.contacted.addAll(contacted);
             return res;
         }
@@ -289,13 +297,13 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
                                 EndpointsForRange contact,
                                 EndpointsForRange liveAndDown,
                                 int vnodeCount,
-                                Epoch epoch)
+                                ClusterMetadata metadata)
         {
             // A FullRangeRead plan, as part of a top K query, is not recomputed to check that it still applies should
             // the epoch change during the course of query execution so no recomputation function is supplied. Likewise,
             // no read repair is expected to be performed during this type of query so a null is also used in place of a
             // function for calculating the repair plan.
-            super(keyspace, replicationStrategy, consistencyLevel, range, candidates, contact, liveAndDown, vnodeCount, null, null, epoch);
+            super(keyspace, replicationStrategy, consistencyLevel, range, candidates, contact, liveAndDown, vnodeCount, null, null, metadata);
         }
 
         @Override
@@ -320,9 +328,9 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
                         EndpointsForToken live,
                         EndpointsForToken contact,
                         Function<ClusterMetadata, ForWrite> recompute,
-                        Epoch epoch)
+                        ClusterMetadata metadata)
         {
-            super(keyspace, replicationStrategy, consistencyLevel, contact, liveAndDown, recompute, epoch);
+            super(keyspace, replicationStrategy, consistencyLevel, contact, liveAndDown, recompute, metadata);
             this.pending = pending;
             this.live = live;
             this.writeQuorum = consistencyLevel.blockForWrite(replicationStrategy, pending);
@@ -349,7 +357,7 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
 
         private ForWrite copy(ConsistencyLevel newConsistencyLevel, EndpointsForToken newContact)
         {
-            ForWrite res = new ForWrite(keyspace, replicationStrategy, newConsistencyLevel, pending(), liveAndDown(), live(), newContact, recompute, epoch);
+            ForWrite res = new ForWrite(keyspace, replicationStrategy, newConsistencyLevel, pending(), liveAndDown(), live(), newContact, recompute, metadata);
             res.contacted.addAll(contacted);
             return res;
         }
@@ -421,9 +429,9 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
                       EndpointsForToken contact,
                       int requiredParticipants,
                       Function<ClusterMetadata, ForWrite> recompute,
-                      Epoch epoch)
+                      ClusterMetadata metadata)
         {
-            super(keyspace, keyspace.getReplicationStrategy(), consistencyLevel, pending, liveAndDown, live, contact, recompute, epoch);
+            super(keyspace, keyspace.getReplicationStrategy(), consistencyLevel, pending, liveAndDown, live, contact, recompute, metadata);
             this.requiredParticipants = requiredParticipants;
         }
 
