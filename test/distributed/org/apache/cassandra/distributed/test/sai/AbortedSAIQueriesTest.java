@@ -41,6 +41,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICoordinator;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.AbortedQueryLoggerTest;
 import org.apache.cassandra.distributed.test.SlowQueryLoggerTest;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
@@ -83,8 +84,12 @@ public class AbortedSAIQueriesTest extends TestBaseImpl
     {
         // effectively disable the scheduled monitoring task so we control it manually for better test stability
         CassandraRelevantProperties.MONITORING_REPORT_INTERVAL_MS.setLong(TimeUnit.HOURS.toMillis(1));
-
-        cluster = init(Cluster.build(2).withInstanceInitializer(AbortedSAIQueriesTest.BBHelper::install).start(), 1);
+        // the default role setup reads with the short read timeout of the first node, and its timed out reads would
+        // be reported by the second node's monitoring with the tested queries
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.SUPERUSER_SETUP_DELAY_MS, TimeUnit.HOURS.toMillis(1)))
+        {
+            cluster = init(Cluster.build(2).withInstanceInitializer(AbortedSAIQueriesTest.BBHelper::install).start(), 1);
+        }
 
         // Set a short read timeout in the coordinator. The replica will use the same timeout since it's sent as part of
         // the message in Verb.expiration.
