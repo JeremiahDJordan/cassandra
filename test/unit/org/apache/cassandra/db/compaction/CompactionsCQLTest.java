@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import org.apache.commons.lang3.StringUtils;
 import org.junit.After;
@@ -993,6 +994,12 @@ public class CompactionsCQLTest extends CQLTester
             }
 
             public boolean isGlobal()
+            {
+                return false;
+            }
+
+            // an operation the major compaction doesn't stop, whose disk space it counts
+            public boolean shouldStop(Predicate<SSTableReader> predicate)
             {
                 return false;
             }
