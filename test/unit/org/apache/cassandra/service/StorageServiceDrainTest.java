@@ -23,7 +23,6 @@ import java.util.concurrent.Executors;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
-import java.util.concurrent.ExecutionException;
 import java.util.stream.Collectors;
 
 import org.slf4j.LoggerFactory;
@@ -38,6 +37,7 @@ import org.junit.Test;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.concurrent.Stage;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
@@ -45,8 +45,13 @@ import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.KeyspaceParams;
 
+import static org.apache.cassandra.inject.ActionBuilder.newActionBuilder;
+import static org.apache.cassandra.inject.Expression.expr;
+import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -68,6 +73,7 @@ public class StorageServiceDrainTest
     static EmbeddedCassandraService service;
     private static ListAppender<ILoggingEvent> logAppender;
     private static ColumnFamilyStore cfs;
+    private static volatile int readMeterSyncs;
 
     @BeforeClass
     public static void startup() throws IOException
@@ -85,6 +91,7 @@ public class StorageServiceDrainTest
         logAppender = new ListAppender<>();
         logAppender.start();
         ((Logger) LoggerFactory.getLogger(StorageService.class)).addAppender(logAppender);
+        ((Logger) LoggerFactory.getLogger(Keyspace.class)).addAppender(logAppender);
     }
 
     @AfterClass
@@ -93,10 +100,28 @@ public class StorageServiceDrainTest
         if (logAppender != null)
         {
             ((Logger) LoggerFactory.getLogger(StorageService.class)).detachAppender(logAppender);
+            ((Logger) LoggerFactory.getLogger(Keyspace.class)).detachAppender(logAppender);
             logAppender.stop();
         }
+        Injections.deleteAll();
         if (service != null)
             service.stop();
+    }
+
+    public static void persistReadMeters()
+    {
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+        {
+            readMeterSyncs++;
+            try
+            {
+                sstable.maybePersistSSTableReadMeter();
+            }
+            catch (RuntimeException e)
+            {
+                // a failed scheduled sync only logs the write error
+            }
+        }
     }
 
     /**
@@ -106,9 +131,10 @@ public class StorageServiceDrainTest
      * 2. SSTable imports are aborted when drain starts
      * 3. Drain completes successfully and transitions to DRAINED mode
      * 4. All components are properly shut down
+     * 5. No errors are logged
      */
     @Test
-    public void testDrain() throws IOException, InterruptedException, ExecutionException
+    public void testDrain() throws Throwable
     {
         // Verify initial state - service should be in NORMAL mode
         assertEquals("NORMAL", StorageService.instance.getOperationMode());
@@ -116,6 +142,14 @@ public class StorageServiceDrainTest
         assertFalse("Service should not be draining initially", StorageService.instance.isDraining());
         assertTrue("Gossiper should be enabled initially", Gossiper.instance.isEnabled());
         assertFalse("Mutation executors should not be terminated initially", Stage.areMutationExecutorsTerminated());
+
+        // the read meter syncs of the sstables, including the one drain flushes, come due after drain's final write
+        // barrier
+        DatabaseDescriptor.setSStableReadRatePersistenceEnabled(true);
+        Injections.inject(Injections.newCustom("persist_read_meters_after_write_barrier")
+                                    .add(newInvokePoint().onClass(StorageService.class).onMethod("drain").atInvoke(Stage.class.getName() + ".shutdownAndAwaitMutatingExecutors"))
+                                    .add(newActionBuilder().actions().doAction(expr(StorageServiceDrainTest.class.getName()).method("persistReadMeters").args()))
+                                    .build());
 
         final ColumnFamilyStore table = Keyspace.open(KEYSPACE).getColumnFamilyStore(TABLE);
 
@@ -181,5 +215,12 @@ public class StorageServiceDrainTest
 
         assertTrue("Should log 'DRAINED'",
                   infoMessages.stream().anyMatch(msg -> msg.contains("DRAINED")));
+
+        List<String> errorMessages = logAppender.list.stream()
+                .filter(event -> Level.ERROR == event.getLevel())
+                .map(ILoggingEvent::getFormattedMessage)
+                .collect(Collectors.toList());
+        assertTrue("Should log no errors: " + errorMessages, errorMessages.isEmpty());
+        assertTrue("Read meter syncs should run after the final write barrier", readMeterSyncs > 0);
     }
 }
