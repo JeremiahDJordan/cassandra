@@ -24,6 +24,6 @@ public class LongQueryWriteLifecycleWithCompositePartitionKeySplit3Test extends 
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params()
     {
-        return allIndexVersionsParams(SingleNodeQueryTester::compositePartitionKeyParamsLarge, 3, 5);
+        return allIndexVersionsParams(SingleNodeQueryTester::compositePartitionKeyParamsLarge, 3, 10);
     }
 }

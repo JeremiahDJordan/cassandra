@@ -25,6 +25,6 @@ public class LongQueryTimeToLiveUpgradeSplit2Test extends LongQueryTimeToLiveUpg
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params() throws Throwable
     {
-        return params(2, 2);
+        return params(2, 4);
     }
 }

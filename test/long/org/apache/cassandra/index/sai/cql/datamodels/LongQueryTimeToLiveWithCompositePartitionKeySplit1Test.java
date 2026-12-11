@@ -1,4 +1,3 @@
-
 /*
  * Copyright IBM Corp.
  *
@@ -25,6 +24,6 @@ public class LongQueryTimeToLiveWithCompositePartitionKeySplit1Test extends Quer
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params()
     {
-        return allIndexVersionsParams(SingleNodeQueryTester::compositePartitionKeyParamsLarge, 1, 3);
+        return allIndexVersionsParams(SingleNodeQueryTester::compositePartitionKeyParamsLarge, 1, 5);
     }
 }

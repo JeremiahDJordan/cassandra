@@ -24,6 +24,6 @@ public class LongQueryWriteLifecycleWithBaseModelSplit2Test extends QueryWriteLi
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params()
     {
-        return allIndexVersionsParams(SingleNodeQueryTester::baseDataModelParamsLarge, 2, 2);
+        return allIndexVersionsParams(SingleNodeQueryTester::baseDataModelParamsLarge, 2, 4);
     }
 }

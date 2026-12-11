@@ -24,6 +24,6 @@ public class LongQueryWriteLifecycleWithCompoundKeyWithStaticsSplit1Test extends
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params()
     {
-        return allIndexVersionsParams(SingleNodeQueryTester::compoundKeyWithStaticsParamsLarge, 1, 2);
+        return allIndexVersionsParams(SingleNodeQueryTester::compoundKeyWithStaticsParamsLarge, 1, 4);
     }
 }

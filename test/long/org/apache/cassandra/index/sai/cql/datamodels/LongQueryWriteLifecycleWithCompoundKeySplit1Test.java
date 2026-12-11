@@ -24,6 +24,6 @@ public class LongQueryWriteLifecycleWithCompoundKeySplit1Test extends QueryWrite
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params()
     {
-        return allIndexVersionsParams(SingleNodeQueryTester::compoundKeyParamsLarge, 1, 2);
+        return allIndexVersionsParams(SingleNodeQueryTester::compoundKeyParamsLarge, 1, 4);
     }
 }

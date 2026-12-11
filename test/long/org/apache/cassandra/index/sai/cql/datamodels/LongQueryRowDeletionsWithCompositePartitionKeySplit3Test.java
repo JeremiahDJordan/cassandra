@@ -24,6 +24,6 @@ public class LongQueryRowDeletionsWithCompositePartitionKeySplit3Test extends Qu
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params()
     {
-        return allIndexVersionsParams(SingleNodeQueryTester::compositePartitionKeyParamsLarge, 3, 3);
+        return allIndexVersionsParams(SingleNodeQueryTester::compositePartitionKeyParamsLarge, 3, 5);
     }
 }

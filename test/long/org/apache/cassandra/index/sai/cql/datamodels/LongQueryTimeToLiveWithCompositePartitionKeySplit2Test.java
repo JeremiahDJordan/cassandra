@@ -24,6 +24,6 @@ public class LongQueryTimeToLiveWithCompositePartitionKeySplit2Test extends Quer
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params()
     {
-        return allIndexVersionsParams(SingleNodeQueryTester::compositePartitionKeyParamsLarge, 2, 3);
+        return allIndexVersionsParams(SingleNodeQueryTester::compositePartitionKeyParamsLarge, 2, 5);
     }
 }

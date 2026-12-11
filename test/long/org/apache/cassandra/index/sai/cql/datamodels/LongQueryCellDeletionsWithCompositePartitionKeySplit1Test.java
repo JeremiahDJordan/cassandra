@@ -1,4 +1,3 @@
-
 /*
  * Copyright IBM Corp.
  *
@@ -25,6 +24,6 @@ public class LongQueryCellDeletionsWithCompositePartitionKeySplit1Test extends Q
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params()
     {
-        return allIndexVersionsParams(SingleNodeQueryTester::compositePartitionKeyParamsLarge, 1, 2);
+        return allIndexVersionsParams(SingleNodeQueryTester::compositePartitionKeyParamsLarge, 1, 5);
     }
 }
