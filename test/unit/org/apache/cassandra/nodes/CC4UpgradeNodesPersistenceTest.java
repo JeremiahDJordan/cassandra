@@ -261,6 +261,7 @@ public class CC4UpgradeNodesPersistenceTest extends CQLTester
             assertThat(persistence.loadPeers().map(PeerInfo::getPeerAddressAndPort)).containsExactly(peer);
             LocalInfo local = basePersistence.loadLocal();
             assertThat(local.getHostId()).isEqualTo(hostId);
+            assertThat(local.getGossipGeneration()).isEqualTo(2000);
             assertThat(basePersistence.loadPeers().map(PeerInfo::getPeerAddressAndPort)).contains(peer).doesNotContain(removed);
         }
         finally

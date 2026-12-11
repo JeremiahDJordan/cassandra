@@ -47,6 +47,7 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.cql3.statements.schema.CreateIndexStatement;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -64,6 +65,7 @@ import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.index.IndexBuildInProgressException;
 import org.apache.cassandra.index.IndexNotAvailableException;
@@ -71,6 +73,7 @@ import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.index.internal.CustomCassandraIndex;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -81,6 +84,7 @@ import org.apache.cassandra.utils.Pair;
 import static java.lang.String.format;
 
 import static org.apache.cassandra.Util.throwAssert;
+import static org.apache.cassandra.config.CassandraRelevantProperties.DEFAULT_INDEX_CLASS;
 import static org.apache.cassandra.utils.ByteBufferUtil.EMPTY_BYTE_BUFFER;
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
@@ -220,6 +224,46 @@ public class SecondaryIndexTest extends CQLTester
             UUID id1 = UUID.fromString("550e8400-e29b-41d4-a716-446655440000");
             execute("INSERT INTO %s (userid, firstname, lastname, age) VALUES (?, 'Frodo', 'Baggins', 32)", id1);
             assertEmpty(execute("SELECT firstname FROM %s WHERE userid = ? AND age = 33", id1));
+        }
+        finally
+        {
+            DatabaseDescriptor.setDefaultSecondaryIndex(CassandraIndex.NAME);
+        }
+    }
+
+    @Test
+    public void shouldCreateCassandraIndexExplicitlyWithDefaultIndexClass() throws Throwable
+    {
+        try (WithProperties properties = new WithProperties().set(DEFAULT_INDEX_CLASS, StorageAttachedIndex.class.getName()))
+        {
+            createTable("CREATE TABLE %s (userid uuid PRIMARY KEY, firstname text, lastname text, age int)");
+            createIndex("CREATE INDEX byAge ON %s(age) USING 'legacy_local_table'");
+            createIndex("CREATE INDEX byFirstName ON %s(firstname)");
+
+            SecondaryIndexManager indexManager = getCurrentColumnFamilyStore().indexManager;
+            assertTrue(indexManager.getIndexByName("byage") instanceof CassandraIndex);
+            assertTrue(indexManager.getIndexByName("byfirstname") instanceof StorageAttachedIndex);
+        }
+    }
+
+    @Test
+    public void shouldCreateCassandraIndexExplicitlyWhenPreparedAgain() throws Throwable
+    {
+        createTable("CREATE TABLE %s (userid uuid PRIMARY KEY, firstname text, lastname text, age int)");
+        DatabaseDescriptor.setDefaultSecondaryIndex(StorageAttachedIndex.NAME);
+        try
+        {
+            CreateIndexStatement.Raw raw = (CreateIndexStatement.Raw) QueryProcessor.parseStatement(formatQuery("CREATE INDEX byAge ON %s(age) USING 'legacy_local_table'"));
+            raw.prepare(ClientState.forInternalCalls());
+            CreateIndexStatement statement = raw.prepare(ClientState.forInternalCalls());
+            statement.validate(ClientState.forInternalCalls());
+            IndexMetadata index = statement.apply(Schema.instance.distributedKeyspaces())
+                                           .getNullable(keyspace())
+                                           .getTableNullable(currentTable())
+                                           .indexes
+                                           .get("byage")
+                                           .get();
+            assertFalse(index.isCustom());
         }
         finally
         {
@@ -1191,12 +1235,13 @@ public class SecondaryIndexTest extends CQLTester
         ReadOnlyOnFailureIndex index = (ReadOnlyOnFailureIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(indexName);
         assertEquals(1, index.rowsInserted.size());
 
-        // Upon rebuild, both reads and writes still go through
+        // Upon rebuild, both reads and writes still go through; the rebuild indexes the row again from the
+        // flushed sstable
         getCurrentColumnFamilyStore().indexManager.rebuildIndexesBlocking(ImmutableSet.of(indexName));
-        assertEquals(1, index.rowsInserted.size());
+        assertEquals(2, index.rowsInserted.size());
         execute("SELECT value FROM %s WHERE value = 1");
         execute("INSERT INTO %s (pk, ck, value) VALUES (?, ?, ?)", 2, 1, 1);
-        assertEquals(2, index.rowsInserted.size());
+        assertEquals(3, index.rowsInserted.size());
         dropIndex(format("DROP INDEX %s.%s", KEYSPACE, indexName));
 
         // On bad initial build writes are not forwarded to the index
@@ -1229,12 +1274,13 @@ public class SecondaryIndexTest extends CQLTester
         WriteOnlyOnFailureIndex index = (WriteOnlyOnFailureIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(indexName);
         assertEquals(1, index.rowsInserted.size());
 
-        // Upon rebuild, both reads and writes still go through
+        // Upon rebuild, both reads and writes still go through; the rebuild indexes the row again from the
+        // flushed sstable
         getCurrentColumnFamilyStore().indexManager.rebuildIndexesBlocking(ImmutableSet.of(indexName));
-        assertEquals(1, index.rowsInserted.size());
+        assertEquals(2, index.rowsInserted.size());
         execute("SELECT value FROM %s WHERE value = 1");
         execute("INSERT INTO %s (pk, ck, value) VALUES (?, ?, ?)", 2, 1, 1);
-        assertEquals(2, index.rowsInserted.size());
+        assertEquals(3, index.rowsInserted.size());
         dropIndex(format("DROP INDEX %s.%s", KEYSPACE, indexName));
 
         // On bad initial build writes are forwarded to the index

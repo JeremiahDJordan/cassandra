@@ -27,7 +27,6 @@ import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.ResultSet;
-import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -49,6 +48,72 @@ public class GenericOrderByInvalidQueryTest extends SAITester
     public static void setupClass()
     {
         requireNetwork();
+    }
+
+    /**
+     * ORDER BY on a clustering column is rejected when the read uses an index, whatever the nesting of its
+     * restrictions.
+     */
+    @Test
+    public void cannotOrderByClusteringWithNestedIndexRestrictions()
+    {
+        createTable("CREATE TABLE %s (k int, c int, a int, b int, x int, PRIMARY KEY (k, c))");
+        createIndex("CREATE CUSTOM INDEX ON %s(a) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex'");
+
+        for (String where : new String[]{ "k = 0 AND a = 1 AND b = 2",
+                                          "k = 0 AND (a = 1 OR b = 2)",
+                                          "k = 0 AND ((a = 1 AND b = 2) OR (a = 7 AND b = 7))",
+                                          "k = 0 AND c > 0 AND ((a = 1 AND b = 2) OR (a = 7 AND b = 7))",
+                                          "k = 0 AND x = 1 AND ((a = 1 AND b = 2) OR (a = 7 AND b = 7))",
+                                          "k IN (0, 1) AND ((a = 1 AND b = 2) OR a = 7)" })
+        {
+            for (String order : new String[]{ "ASC", "DESC" })
+                assertInvalidMessage(SelectStatement.ORDER_BY_WITH_INDEX_MESSAGE,
+                                     "SELECT * FROM %s WHERE " + where + " ORDER BY c " + order + " ALLOW FILTERING");
+        }
+    }
+
+    /**
+     * ORDER BY on a clustering column is allowed when no index serves the read, as with a disjunction with a branch
+     * that no index supports, at any depth: the rows are in the requested order. A read of a full primary key whose row
+     * filter is strict, as here with a single replica, skips the index too (see
+     * CassandraRelevantProperties#SKIP_INDEXES_ON_FULL_PRIMARY_KEYS).
+     */
+    @Test
+    public void canOrderByClusteringWhenNoIndexServesTheRestrictions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, a int, b int, x int, PRIMARY KEY (k, c))");
+        createIndex("CREATE CUSTOM INDEX ON %s(a) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (k, c, a, b, x) VALUES (0, 0, 0, 0, 1)");
+        execute("INSERT INTO %s (k, c, a, b, x) VALUES (0, 1, 1, 2, 0)");
+        execute("INSERT INTO %s (k, c, a, b, x) VALUES (0, 2, 1, 5, 0)");
+        execute("INSERT INTO %s (k, c, a, b, x) VALUES (0, 3, 0, 0, 0)");
+        execute("INSERT INTO %s (k, c, a, b, x) VALUES (1, 0, 1, 2, 1)");
+
+        Object[][] queries = {
+            { "k = 0 AND (x = 1 OR a = 1)", new int[]{ 0, 1, 2 } },
+            { "k = 0 AND (x = 1 OR (a = 1 AND b = 2))", new int[]{ 0, 1 } },
+            { "k = 0 AND (x = 1 OR (a = 1 AND (b = 2 OR b = 9)))", new int[]{ 0, 1 } },
+            { "k = 0 AND c >= 0 AND (x = 1 OR (a = 1 AND b = 2))", new int[]{ 0, 1 } },
+            { "k = 0 AND c IN (0, 1, 2) AND ((a = 1 AND b = 2) OR (a = 7 AND b = 7))", new int[]{ 1 } },
+        };
+        beforeAndAfterFlush(() -> {
+            for (Object[] query : queries)
+            {
+                int[] clusterings = (int[]) query[1];
+                Object[][] ascending = new Object[clusterings.length][];
+                Object[][] descending = new Object[clusterings.length][];
+                for (int i = 0; i < clusterings.length; i++)
+                {
+                    ascending[i] = row(clusterings[i]);
+                    descending[clusterings.length - 1 - i] = row(clusterings[i]);
+                }
+                assertRows(execute("SELECT c FROM %s WHERE " + query[0] + " ORDER BY c ASC ALLOW FILTERING"), ascending);
+                assertRows(execute("SELECT c FROM %s WHERE " + query[0] + " ORDER BY c DESC ALLOW FILTERING"), descending);
+            }
+        });
     }
 
     @Test
@@ -86,6 +151,23 @@ public class GenericOrderByInvalidQueryTest extends SAITester
         createTable("CREATE TABLE %s (pk int primary key, val decimal)");
         createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
         executeOrderByAndAssertInvalidRequestException("decimal");
+    }
+
+    @Test
+    public void cannotOrderTupleColumn()
+    {
+        createTable("CREATE TABLE %s (pk int primary key, val frozen<tuple<int, int>>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        executeOrderByAndAssertInvalidRequestException("tuple<int, int>");
+    }
+
+    @Test
+    public void cannotOrderUDTColumn()
+    {
+        String udt = createType("CREATE TYPE %s (a int, b int)");
+        createTable("CREATE TABLE %s (pk int primary key, val frozen<" + udt + ">)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        executeOrderByAndAssertInvalidRequestException("frozen<" + udt + ">");
     }
 
     private void executeOrderByAndAssertInvalidRequestException(String cqlType)
@@ -137,7 +219,7 @@ public class GenericOrderByInvalidQueryTest extends SAITester
     }
 
     @Test
-    public void disallowClusteringColumnPredicateWithoutSupportingIndex()
+    public void allowClusteringColumnPredicateWithoutSupportingIndex()
     {
         createTable("CREATE TABLE %s (pk int, num int, v text, PRIMARY KEY(pk, num))");
         createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
@@ -145,15 +227,14 @@ public class GenericOrderByInvalidQueryTest extends SAITester
         execute("INSERT INTO %s (pk, num, v) VALUES (3, 4, 'b')");
         flush();
 
-        // If we didn't have the query planner fail this query, we would get incorrect results for both queries
-        // because the clustering columns are not yet available to restrict the ORDER BY result set.
-        assertThatThrownBy(() -> execute("SELECT num FROM %s WHERE pk=3 AND num > 3 ORDER BY v LIMIT 1"))
-        .isInstanceOf(InvalidRequestException.class)
-        .hasMessage(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE);
+        // the clustering restrictions are applied by the clustering index filter (CASSANDRA-19544): the ordered search
+        // skips the row num=1, which isn't selected
+        assertRows(execute("SELECT num FROM %s WHERE pk=3 AND num > 3 ORDER BY v LIMIT 1"), row(4));
+        assertRows(execute("SELECT num FROM %s WHERE pk=3 AND num = 4 ORDER BY v LIMIT 1"), row(4));
 
-        assertThatThrownBy(() -> execute("SELECT num FROM %s WHERE pk=3 AND num = 4 ORDER BY v LIMIT 1"))
-        .isInstanceOf(InvalidRequestException.class)
-        .hasMessage(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE);
+        // Without a restricted partition key, the clustering column restrictions need filtering
+        assertThatThrownBy(() -> execute("SELECT num FROM %s WHERE num = 4 ORDER BY v LIMIT 1"))
+        .isInstanceOf(InvalidRequestException.class);
 
         // Cover the alternative code path
         createIndex("CREATE CUSTOM INDEX ON %s(num) USING 'StorageAttachedIndex'");

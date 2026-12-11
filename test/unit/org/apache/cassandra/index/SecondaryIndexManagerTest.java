@@ -20,8 +20,11 @@ package org.apache.cassandra.index;
 import java.io.FileNotFoundException;
 import java.lang.reflect.Method;
 import java.net.SocketException;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -30,8 +33,13 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
+import javax.annotation.Nullable;
+
+import com.google.common.base.Throwables;
 import com.google.common.collect.Sets;
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -41,21 +49,35 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.notifications.SSTableAddedNotification;
 import org.apache.cassandra.notifications.SSTableListChangedNotification;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.SchemaTestUtil;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.serializers.SerializationUtils;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.ClassLoadingTestNonAssignable;
 import org.apache.cassandra.utils.ClassLoadingTestSupport;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMKiller;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.KillerForTests;
@@ -65,6 +87,9 @@ import org.mockito.Mockito;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -89,6 +114,9 @@ public class SecondaryIndexManagerTest extends CQLTester
     public void after()
     {
         TestingIndex.clear();
+        BlockingBuildIndex.clear();
+        FailingSecondBuilderIndex.clear();
+        ThrowingWhenBuiltIndex.shouldThrow = false;
     }
 
     @Test
@@ -109,6 +137,50 @@ public class SecondaryIndexManagerTest extends CQLTester
         String indexName = createIndex("CREATE INDEX ON %s(c)");
 
         assertMarkedAsBuilt(indexName);
+    }
+
+    @Test
+    public void singletonIndexGroupRemainsUsableAfterIndexIsDropped() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        String indexName = createIndex("CREATE INDEX ON %s(v) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (k, v) VALUES (0, 0)");
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        Index index = cfs.indexManager.getIndexByName(indexName);
+        Index.Group group = cfs.indexManager.getIndexGroup(index);
+        assertTrue(group instanceof SingletonIndexGroup);
+        assertTrue(group.containsIndex(index));
+        assertEquals(Collections.singleton(index), group.getIndexes());
+
+        // in-flight index builds, writes, compactions, flushes and reads can still hold the group after the drop
+        dropIndex("DROP INDEX %s." + indexName);
+        assertNull(cfs.indexManager.getIndexGroup(index));
+        assertFalse(group.containsIndex(index));
+        assertTrue(group.getIndexes().isEmpty());
+
+        // index build, write path, compaction and cleanup
+        DecoratedKey key = cfs.decorateKey(ByteBufferUtil.bytes(0));
+        for (IndexTransaction.Type type : IndexTransaction.Type.values())
+        {
+            try (WriteContext ctx = cfs.keyspace.getWriteHandler().createContextForIndexing())
+            {
+                assertNotNull(group.indexerFor(i -> true, key, cfs.metadata().regularAndStaticColumns(),
+                                               FBUtilities.nowInSeconds(), ctx, type, null));
+                assertNull(group.indexerFor(i -> false, key, cfs.metadata().regularAndStaticColumns(),
+                                            FBUtilities.nowInSeconds(), ctx, type, null));
+            }
+        }
+
+        // read path
+        RowFilter rowFilter = Util.cmd(cfs).filterOn("v", Operator.EQ, 0).build().rowFilter();
+        assertNotNull(group.queryPlanFor(rowFilter));
+
+        // sstable writers for flush and compaction: legacy indexes have no flush observer
+        assertNull(group.getFlushObserver(cfs.newSSTableDescriptor(cfs.getDirectories().getDirectoryForNewSSTables()),
+                                          null, cfs.metadata(), 0));
+
+        assertSame(index, ((SingletonIndexGroup) group).getIndex());
     }
 
     @Test
@@ -170,6 +242,30 @@ public class SecondaryIndexManagerTest extends CQLTester
         // create the index again and verify that it's added to the built indexes table
         createIndex(String.format("CREATE INDEX %s ON %%s(c)", indexName));
         assertMarkedAsBuilt(indexName);
+    }
+
+    @Test
+    public void redefiningIndexInOneSchemaChangeReplacesIt() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, t text)");
+        execute("INSERT INTO %s (k, t) VALUES (0, 'Quick')");
+        flush();
+        createIndex("CREATE CUSTOM INDEX t_idx ON %s (t) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+        waitForTableIndexesQueryable();
+        assertRows(execute("SELECT k FROM %s WHERE t = 'quick'"), row(0));
+
+        // the index dropped and created again with other options, applied as one schema change
+        TableMetadata table = currentTableMetadata();
+        IndexMetadata old = table.indexes.get("t_idx").get();
+        Map<String, String> options = new HashMap<>(old.options);
+        options.put("case_sensitive", "true");
+        IndexMetadata redefined = IndexMetadata.fromSchemaMetadata("t_idx", old.kind, options);
+        SchemaTestUtil.announceTableUpdate(table.unbuild().indexes(table.indexes.replace(redefined)).build());
+        waitForTableIndexesQueryable();
+
+        assertEquals(redefined, getCurrentColumnFamilyStore().indexManager.getIndexByName("t_idx").getIndexMetadata());
+        assertEmpty(execute("SELECT k FROM %s WHERE t = 'quick'"));
+        assertRows(execute("SELECT k FROM %s WHERE t = 'Quick'"), row(0));
     }
 
     @Test
@@ -578,6 +674,141 @@ public class SecondaryIndexManagerTest extends CQLTester
             assertTrue(ex.getMessage().contains("configured to fail"));
         }
         assertNotMarkedAsBuilt(indexName);
+    }
+
+    /**
+     * A write that an index fails after the memtable applied it stays in the memtable without the index; a rebuild
+     * flushes the memtable first, so that it indexes the row from the sstable.
+     */
+    @Test
+    public void rebuildIndexesRowsMissedInTheMemtable()
+    {
+        String[][] cases = { { "skiplist", "finish" }, { "trie", "finish" }, { "trie", "insertRow" } };
+        for (String[] c : cases)
+        {
+            String memtable = c[0];
+            String context = memtable + ", failing in " + c[1];
+            createTable("CREATE TABLE %s (a int, b int, c int, PRIMARY KEY (a, b)) WITH memtable = '" + memtable + "'");
+            String indexName = createIndex(String.format("CREATE CUSTOM INDEX ON %%s(c) USING '%s'", FailingIndex.class.getName()));
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            FailingIndex index = (FailingIndex) cfs.indexManager.getIndexByName(indexName);
+
+            FailingIndex.failingMethod = c[1];
+            try
+            {
+                execute("INSERT INTO %s (a, b, c) VALUES (0, 0, 0)");
+                fail(context + ": expected the index failure");
+            }
+            catch (RuntimeException e)
+            {
+                assertTrue(context + ": " + e, Throwables.getStackTraceAsString(e).contains(FailingIndex.FAILURE));
+            }
+            finally
+            {
+                FailingIndex.failingMethod = null;
+            }
+            // the write is applied, and the index missed it
+            assertRows(execute("SELECT a, b, c FROM %s"), row(0, 0, 0));
+            assertEquals(context, 0, index.rowsInserted.size());
+            assertEquals(context, 0, cfs.getLiveSSTables().size());
+
+            cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(indexName));
+            assertEquals(context, 1, cfs.getLiveSSTables().size());
+            assertEquals(context, 1, index.rowsInserted.size());
+        }
+    }
+
+    @Test
+    public void rebuildWithFailureOfOneIndexWaitsForTheOthers() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b int, c int, PRIMARY KEY (a, b))");
+        String failingIndex = createIndex(String.format("CREATE CUSTOM INDEX ON %%s(c) USING '%s'", TestingIndex.class.getName()));
+        String blockedIndex = createIndex(String.format("CREATE CUSTOM INDEX ON %%s(b) USING '%s'", BlockingBuildIndex.class.getName()));
+        execute("INSERT INTO %s (a, b, c) VALUES (1, 1, 1)");
+        flush();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+        // the two indexes are built by different building supports: one fails while the other is blocked
+        TestingIndex.shouldFailBuild = true;
+        BlockingBuildIndex.blockBuild();
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        Thread rebuild = rebuildInBackground(cfs, error, failingIndex, blockedIndex);
+        BlockingBuildIndex.waitBlockedOnBuild();
+        waitForAssert(() -> assertFalse(cfs.indexManager.isIndexBuilding(failingIndex)));
+        assertStillRunning("the rebuild must wait for the blocked index", rebuild);
+
+        BlockingBuildIndex.unblockBuild();
+        assertEnds(rebuild);
+        assertTrue(error.get().getMessage().contains("configured to fail"));
+        assertNotMarkedAsBuilt(failingIndex);
+        assertMarkedAsBuilt(blockedIndex);
+        assertTrue(isQueryable(blockedIndex));
+        assertFalse(cfs.indexManager.isIndexBuilding(blockedIndex));
+    }
+
+    @Test
+    public void rebuildWithFailureOfOneBuilderWaitsForTheOthers() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b int, c int, PRIMARY KEY (a, b))");
+        String indexName = createIndex(String.format("CREATE CUSTOM INDEX ON %%s(c) USING '%s'", FailingSecondBuilderIndex.class.getName()));
+        execute("INSERT INTO %s (a, b, c) VALUES (1, 1, 1)");
+        flush();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+        // the index is built by two builders: the second fails while the first is blocked
+        FailingSecondBuilderIndex.failBuild();
+        BlockingBuildIndex.blockBuild();
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        Thread rebuild = rebuildInBackground(cfs, error, indexName);
+        BlockingBuildIndex.waitBlockedOnBuild();
+        FailingSecondBuilderIndex.waitFailed();
+        assertStillRunning("the rebuild must wait for the blocked builder", rebuild);
+
+        BlockingBuildIndex.unblockBuild();
+        assertEnds(rebuild);
+        assertTrue(error.get().getMessage().contains("configured to fail"));
+        assertNotMarkedAsBuilt(indexName);
+        assertFalse(cfs.indexManager.isIndexBuilding(indexName));
+    }
+
+    @Test
+    public void rebuildEndsWhenMarkingAnIndexBuiltFails() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b int, c int, PRIMARY KEY (a, b))");
+        String failingIndex = createIndex(String.format("CREATE CUSTOM INDEX ON %%s(c) USING '%s'", TestingIndex.class.getName()));
+        String throwingIndex = createIndex(String.format("CREATE CUSTOM INDEX ON %%s(b) USING '%s'", ThrowingWhenBuiltIndex.class.getName()));
+        execute("INSERT INTO %s (a, b, c) VALUES (1, 1, 1)");
+        flush();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+        // the build of one index fails, and marking the other one built throws
+        TestingIndex.shouldFailBuild = true;
+        ThrowingWhenBuiltIndex.shouldThrow = true;
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        assertEnds(rebuildInBackground(cfs, error, failingIndex, throwingIndex));
+        assertNotNull(error.get());
+        assertNotMarkedAsBuilt(failingIndex);
+        assertNotMarkedAsBuilt(throwingIndex);
+        assertFalse(cfs.indexManager.isIndexBuilding(failingIndex));
+        assertFalse(cfs.indexManager.isIndexBuilding(throwingIndex));
+    }
+
+    @Test
+    public void rebuildEndsWhenTheBuildIsInterrupted() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b int, c int, PRIMARY KEY (a, b))");
+        String indexName = createIndex(String.format("CREATE CUSTOM INDEX ON %%s(c) USING '%s'", TestingIndex.class.getName()));
+        execute("INSERT INTO %s (a, b, c) VALUES (1, 1, 1)");
+        flush();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+        TestingIndex.shouldFailBuild = true;
+        TestingIndex.failedBuildTrowable = new InterruptedException();
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        assertEnds(rebuildInBackground(cfs, error, indexName));
+        assertNotNull(error.get());
+        assertNotMarkedAsBuilt(indexName);
+        assertFalse(cfs.indexManager.isIndexBuilding(indexName));
     }
 
     @Test
@@ -1039,6 +1270,35 @@ public class SecondaryIndexManagerTest extends CQLTester
         return done;
     }
 
+    /** Starts the blocking rebuild of the given indexes in another thread, which keeps its failure. */
+    private static Thread rebuildInBackground(ColumnFamilyStore cfs, AtomicReference<Throwable> error, String... indexNames)
+    {
+        Thread rebuild = new Thread(() -> {
+            try
+            {
+                cfs.indexManager.rebuildIndexesBlocking(Sets.newHashSet(indexNames));
+            }
+            catch (Throwable t)
+            {
+                error.set(t);
+            }
+        });
+        rebuild.start();
+        return rebuild;
+    }
+
+    private static void assertStillRunning(String message, Thread thread) throws InterruptedException
+    {
+        thread.join(1000);
+        assertTrue(message, thread.isAlive());
+    }
+
+    private static void assertEnds(Thread thread) throws InterruptedException
+    {
+        thread.join(TimeUnit.MINUTES.toMillis(1));
+        assertFalse("the rebuild doesn't end", thread.isAlive());
+    }
+
     private boolean isQueryable(String indexName)
     {
         SecondaryIndexManager manager = getCurrentColumnFamilyStore().indexManager;
@@ -1051,6 +1311,87 @@ public class SecondaryIndexManagerTest extends CQLTester
         SecondaryIndexManager manager = getCurrentColumnFamilyStore().indexManager;
         Index index = manager.getIndexByName(indexName);
         return manager.isIndexWritable(index);
+    }
+
+    /**
+     * A rewrite of a value with the same timestamp keeps its entry in a legacy index, also when only the TTL changes and
+     * the rewrite is deserialized from a message.
+     */
+    @Test
+    public void rewriteWithSameTimestampKeepsTheIndexEntry() throws Throwable
+    {
+        for (String memtable : new String[]{ "trie", "skiplist" })
+        {
+            for (int ttl : new int[]{ 0, 1000 })
+            {
+                for (boolean deserialized : new boolean[]{ false, true })
+                {
+                    createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH memtable = '" + memtable + "'");
+                    createIndex("CREATE INDEX ON %s(v)");
+                    TableMetadata metadata = currentTableMetadata();
+                    new RowUpdateBuilder(metadata, 10, 0).add("v", 1).build().apply();
+
+                    Mutation rewrite = new RowUpdateBuilder(metadata, 10, ttl, 0).add("v", 1).build();
+                    (deserialized ? SerializationUtils.cycleSerialization(rewrite, Mutation.serializer) : rewrite).apply();
+                    beforeAndAfterFlush(() -> assertRows(execute("SELECT k FROM %s WHERE v = 1"), row(0)));
+                }
+            }
+        }
+    }
+
+    /**
+     * An index whose indexer records the rows inserted when it finishes, and fails in {@link #failingMethod} (insertRow
+     * or finish) if set, so that it misses the rows of that update.
+     */
+    public static class FailingIndex extends StubIndex
+    {
+        static final String FAILURE = "Injected failure of FailingIndex";
+        @Nullable
+        static volatile String failingMethod;
+
+        public FailingIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, metadata);
+        }
+
+        @Override
+        public boolean shouldBuildBlocking()
+        {
+            return true;
+        }
+
+        @Override
+        public Indexer indexerFor(DecoratedKey key,
+                                  RegularAndStaticColumns columns,
+                                  long nowInSec,
+                                  WriteContext ctx,
+                                  IndexTransaction.Type transactionType,
+                                  Memtable memtable)
+        {
+            List<Row> inserted = new ArrayList<>();
+            return new Indexer()
+            {
+                @Override
+                public void insertRow(Row row)
+                {
+                    maybeFail("insertRow");
+                    inserted.add(row);
+                }
+
+                @Override
+                public void finish()
+                {
+                    maybeFail("finish");
+                    rowsInserted.addAll(inserted);
+                }
+            };
+        }
+
+        private static void maybeFail(String method)
+        {
+            if (method.equals(failingMethod))
+                throw new RuntimeException(FAILURE);
+        }
     }
 
     public static class TestingIndex extends StubIndex
@@ -1218,6 +1559,177 @@ public class SecondaryIndexManagerTest extends CQLTester
         @Override
         public void register(IndexRegistry registry)
         {
+        }
+    }
+
+    /**
+     * Index whose builds wait, once {@link #blockBuild()} is called, until {@link #unblockBuild()}.
+     */
+    public static class BlockingBuildIndex extends StubIndex
+    {
+        private static volatile CountDownLatch buildLatch;
+        private static volatile CountDownLatch buildWaitLatch;
+
+        public BlockingBuildIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, metadata);
+        }
+
+        static void blockBuild()
+        {
+            buildLatch = new CountDownLatch(1);
+            buildWaitLatch = new CountDownLatch(1);
+        }
+
+        static void unblockBuild()
+        {
+            buildLatch.countDown();
+        }
+
+        static void clear()
+        {
+            if (buildLatch != null)
+                buildLatch.countDown();
+            buildLatch = null;
+            buildWaitLatch = null;
+        }
+
+        static boolean isBlocked()
+        {
+            return buildLatch != null && buildLatch.getCount() > 0;
+        }
+
+        static void waitBlockedOnBuild() throws InterruptedException
+        {
+            assertTrue(buildWaitLatch.await(1, TimeUnit.MINUTES));
+        }
+
+        public IndexBuildingSupport getBuildTaskSupport()
+        {
+            return new CollatedViewIndexBuildingSupport()
+            {
+                public SecondaryIndexBuilder getIndexBuildTask(ColumnFamilyStore cfs, Set<Index> indexes, Collection<SSTableReader> sstables, boolean isFullRebuild)
+                {
+                    SecondaryIndexBuilder builder = super.getIndexBuildTask(cfs, indexes, sstables, isFullRebuild);
+                    return new SecondaryIndexBuilder()
+                    {
+                        @Override
+                        public void build()
+                        {
+                            CountDownLatch latch = buildLatch;
+                            if (latch != null)
+                            {
+                                buildWaitLatch.countDown();
+                                Uninterruptibles.awaitUninterruptibly(latch);
+                            }
+                            builder.build();
+                        }
+
+                        @Override
+                        public Progress getProgress()
+                        {
+                            return builder.getProgress();
+                        }
+                    };
+                }
+            };
+        }
+
+        public boolean shouldBuildBlocking()
+        {
+            return true;
+        }
+    }
+
+    /**
+     * {@link BlockingBuildIndex} whose builds have a second builder, which fails once {@link #failBuild()} is called.
+     */
+    public static class FailingSecondBuilderIndex extends BlockingBuildIndex
+    {
+        private static volatile CountDownLatch failedLatch;
+
+        public FailingSecondBuilderIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, metadata);
+        }
+
+        static void failBuild()
+        {
+            failedLatch = new CountDownLatch(1);
+        }
+
+        static void waitFailed() throws InterruptedException
+        {
+            assertTrue(failedLatch.await(1, TimeUnit.MINUTES));
+        }
+
+        static void clear()
+        {
+            failedLatch = null;
+        }
+
+        @Override
+        public IndexBuildingSupport getBuildTaskSupport()
+        {
+            IndexBuildingSupport support = super.getBuildTaskSupport();
+            return new IndexBuildingSupport()
+            {
+                public SecondaryIndexBuilder getIndexBuildTask(ColumnFamilyStore cfs, Set<Index> indexes, Collection<SSTableReader> sstables, boolean isFullRebuild)
+                {
+                    return support.getIndexBuildTask(cfs, indexes, sstables, isFullRebuild);
+                }
+
+                @Override
+                public List<SecondaryIndexBuilder> getParallelIndexBuildTasks(ColumnFamilyStore cfs, Set<Index> indexes, Collection<SSTableReader> sstables, boolean isFullRebuild)
+                {
+                    SecondaryIndexBuilder builder = support.getIndexBuildTask(cfs, indexes, sstables, isFullRebuild);
+                    SecondaryIndexBuilder failing = new SecondaryIndexBuilder()
+                    {
+                        @Override
+                        public void build()
+                        {
+                            CountDownLatch latch = failedLatch;
+                            if (latch == null)
+                                return;
+                            latch.countDown();
+                            throw new IllegalStateException("Second builder is configured to fail.");
+                        }
+
+                        @Override
+                        public Progress getProgress()
+                        {
+                            return builder.getProgress();
+                        }
+                    };
+                    return Arrays.asList(builder, failing);
+                }
+            };
+        }
+    }
+
+    /**
+     * Index whose {@link #isQueryable} throws for a successful build once {@link #shouldThrow} is set.
+     */
+    public static class ThrowingWhenBuiltIndex extends StubIndex
+    {
+        static volatile boolean shouldThrow = false;
+
+        public ThrowingWhenBuiltIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, metadata);
+        }
+
+        @Override
+        public boolean isQueryable(Status status)
+        {
+            if (shouldThrow && status == Status.BUILD_SUCCEEDED)
+                throw new IllegalStateException("Index is configured to fail when built.");
+            return super.isQueryable(status);
+        }
+
+        public boolean shouldBuildBlocking()
+        {
+            return true;
         }
     }
 

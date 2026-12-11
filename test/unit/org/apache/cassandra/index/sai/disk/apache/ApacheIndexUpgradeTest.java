@@ -18,6 +18,9 @@ package org.apache.cassandra.index.sai.disk.apache;
 
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -29,6 +32,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import org.junit.Test;
@@ -36,11 +40,15 @@ import org.junit.Test;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.marshal.InetAddressType;
+import org.apache.cassandra.db.marshal.IntegerType;
 import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
@@ -141,6 +149,60 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
     }
 
     /**
+     * Varints written with redundant sign bytes (e.g. {@code blobAsVarint(0x0001)} for 1). On Apache's index a literal
+     * finds the rows written the same way, and with our reader the minimal ones too; after a rebuild in our format
+     * every equal varint is found. Apache's own results (recorded with the data set) must be in ours.
+     */
+    @Test
+    public void testVarintsWithRedundantSignBytes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, vi varint, v int)");
+        disableCompaction();
+        createIndex("CREATE INDEX varints_vi ON %s(vi) USING 'sai'");
+        waitForTableIndexesQueryable();
+        loadApacheSSTables("varints");
+        assertReadFromApacheComponents("varints_vi");
+        // pk 1: 1, 2: 0x0001, 3: 0x000001, 4: 255, 5: 0x0000ff, 6: -1, 7: 0xffff, 8: 2, 9: 300, 10: 0
+
+        // query, Apache's results, ours on Apache's index, ours after a rebuild
+        Object[][] queries = {
+            { "vi = 1", List.of(1), List.of(1), List.of(1, 2, 3) },
+            { "vi = blobAsVarint(0x0001)", List.of(2), List.of(1, 2), List.of(1, 2, 3) },
+            { "vi = blobAsVarint(0x000001)", List.of(3), List.of(1, 3), List.of(1, 2, 3) },
+            { "vi = 255", List.of(4), List.of(4), List.of(4, 5) },
+            { "vi = blobAsVarint(0x0000ff)", List.of(5), List.of(4, 5), List.of(4, 5) },
+            { "vi = -1", List.of(6), List.of(6), List.of(6, 7) },
+            { "vi = blobAsVarint(0xffff)", List.of(7), List.of(6, 7), List.of(6, 7) },
+            { "vi > 0 AND vi < 3", List.of(1, 8), List.of(1, 8), List.of(1, 2, 3, 8) },
+            { "vi >= blobAsVarint(0x0001) AND vi <= blobAsVarint(0x000002)", List.of(2, 3), List.of(1, 2, 3, 8),
+              List.of(1, 2, 3, 8) },
+            { "vi >= 1", List.of(1, 2, 3, 4, 5, 8, 9), List.of(1, 2, 3, 4, 5, 8, 9), List.of(1, 2, 3, 4, 5, 8, 9) },
+            { "vi <= 1", List.of(1, 6, 7, 10), List.of(1, 6, 7, 10), List.of(1, 2, 3, 6, 7, 10) },
+        };
+        List<String> expected = new ArrayList<>();
+        List<String> actual = new ArrayList<>();
+        for (Object[] query : queries)
+        {
+            List<Integer> keys = keys("SELECT pk FROM %s WHERE " + query[0]);
+            assertThat(keys).as("%s on Apache's index: Apache's results", query[0])
+                            .containsAll((Iterable<Integer>) query[1]);
+            expected.add(query[0] + ": " + query[2]);
+            actual.add(query[0] + ": " + keys);
+        }
+        assertThat(actual).as("on Apache's index").isEqualTo(expected);
+
+        rebuildTableIndexes();
+        expected.clear();
+        actual.clear();
+        for (Object[] query : queries)
+        {
+            expected.add(query[0] + ": " + query[3]);
+            actual.add(query[0] + ": " + keys("SELECT pk FROM %s WHERE " + query[0]));
+        }
+        assertThat(actual).as("after a rebuild").isEqualTo(expected);
+    }
+
+    /**
      * @return the provided results of queries, without the queries that need an index (ORDER BY, LIKE)
      */
     private static Map<String, Object> unindexable(Map<String, Object> results)
@@ -148,6 +210,92 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
         Map<String, Object> filtered = new LinkedHashMap<>(results);
         filtered.keySet().removeIf(query -> query.contains("ORDER BY") || query.contains(" LIKE "));
         return filtered;
+    }
+
+    /**
+     * DESC clustering columns. Apache stores bigint, inet, varint and decimal terms unreversed, and the other types
+     * reversed. The results are checked against the rows filtered here; range queries on the DESC inet, varint and
+     * decimal columns (indexed unreversed, CASSANDRA-20100) also at the level of the candidate rows the indexes return,
+     * before and after a rebuild in our format.
+     */
+    @Test
+    public void testDescClusteringColumns() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, cb bigint, ci inet, cv varint, cd decimal, cn int, ct text, v int, " +
+                    "PRIMARY KEY (pk, cb, ci, cv, cd, cn, ct)) " +
+                    "WITH CLUSTERING ORDER BY (cb DESC, ci DESC, cv DESC, cd DESC, cn DESC, ct DESC)");
+        disableCompaction();
+        String[] indexes = { "descs_cb", "descs_ci", "descs_cv", "descs_cd", "descs_cn", "descs_ct", "descs_v" };
+        for (String index : indexes)
+            createIndex("CREATE INDEX " + index + " ON %s(" + index.substring(6) + ") USING 'sai'");
+        waitForTableIndexesQueryable();
+        loadApacheSSTables("descs");
+        assertReadFromApacheComponents(indexes);
+        assertMultiSegment("descs_cb", "descs_ci", "descs_cv", "descs_cd", "descs_cn");
+
+        List<DescRow> rows = descRows();
+        assertThat(rows).hasSize(1000);
+        long cb = rows.get(123).cb;
+        String select = "SELECT pk, cb, ci, cv, cd, cn, ct FROM %s WHERE ";
+        assertDescQuery(select + "cb = " + cb, rows, r -> r.cb == cb);
+        assertDescQuery(select + "cb > " + cb, rows, r -> r.cb > cb);
+        assertDescQuery(select + "cb <= " + cb, rows, r -> r.cb <= cb);
+        assertDescQuery(select + "cb > -100000000700 AND cb < 100000000700", rows, r -> r.cb > -100000000700L && r.cb < 100000000700L);
+        assertDescQuery(select + "cn = 7", rows, r -> r.cn == 7);
+        assertDescQuery(select + "cn > 400", rows, r -> r.cn > 400);
+        assertDescQuery(select + "cn >= -10 AND cn < 10", rows, r -> r.cn >= -10 && r.cn < 10);
+        assertDescQuery(select + "ct = 'ct3'", rows, r -> r.ct.equals("ct3"));
+        InetAddress ip4 = InetAddress.getByName("10.1.3.4");
+        assertDescQuery(select + "ci = '10.1.3.4'", rows, r -> r.ci.equals(ip4));
+        InetAddress ip6 = InetAddress.getByName("2001::50b");
+        assertDescQuery(select + "ci = '2001::50b'", rows, r -> r.ci.equals(ip6));
+        BigInteger cv = rows.get(321).cv;
+        assertDescQuery(select + "cv = " + cv, rows, r -> r.cv.equals(cv));
+        BigDecimal cd = rows.get(222).cd;
+        assertDescQuery(select + "cd = " + cd, rows, r -> r.cd.compareTo(cd) == 0);
+        assertDescQuery(select + "cb > " + cb + " AND cn < 300 AND v = 3", rows, r -> r.cb > cb && r.cn < 300 && r.v == 3);
+
+        InetAddress ci = InetAddress.getByName("10.1.10.0");
+        InetAddress ci6 = InetAddress.getByName("2001::50b");
+
+        // Range queries on the DESC inet, varint and decimal columns (indexed unreversed, CASSANDRA-20100), from the
+        // Apache components and then from ours, after a rebuild.
+        Map<String, Predicate<DescRow>> ranges = new LinkedHashMap<>();
+        ranges.put(select + "ci > '10.1.10.0'", r -> compareInet(r.ci, ci) > 0);
+        ranges.put(select + "ci <= '10.1.10.0'", r -> compareInet(r.ci, ci) <= 0);
+        ranges.put(select + "ci >= '2001::50b'", r -> compareInet(r.ci, ci6) >= 0);
+        ranges.put(select + "ci >= '10.1.3.4' AND ci < '10.1.10.0'", r -> compareInet(r.ci, ip4) >= 0 && compareInet(r.ci, ci) < 0);
+        // the IPv6 addresses sort before 64.0.0.0, and their index terms after it
+        InetAddress ci64 = InetAddress.getByName("64.0.0.0");
+        ranges.put(select + "ci < '64.0.0.0'", r -> compareInet(r.ci, ci64) < 0);
+        ranges.put(select + "ci > '64.0.0.0'", r -> compareInet(r.ci, ci64) > 0);
+        for (BigInteger bound : new BigInteger[]{ BigInteger.valueOf(1000000), BigInteger.valueOf(-100), BigInteger.TEN.pow(20).negate() })
+        {
+            ranges.put(select + "cv > " + bound, r -> r.cv.compareTo(bound) > 0);
+            ranges.put(select + "cv <= " + bound, r -> r.cv.compareTo(bound) <= 0);
+        }
+        ranges.put(select + "cv > -100 AND cv <= 1000000", r -> r.cv.compareTo(BigInteger.valueOf(-100)) > 0 && r.cv.compareTo(BigInteger.valueOf(1000000)) <= 0);
+        for (BigDecimal bound : new BigDecimal[]{ BigDecimal.valueOf(-1), new BigDecimal("10.5"), new BigDecimal("-123.45") })
+        {
+            ranges.put(select + "cd < " + bound, r -> r.cd.compareTo(bound) < 0);
+            ranges.put(select + "cd >= " + bound, r -> r.cd.compareTo(bound) >= 0);
+        }
+        ranges.put(select + "cd >= -123.45 AND cd < 10.5", r -> r.cd.compareTo(new BigDecimal("-123.45")) >= 0 && r.cd.compareTo(new BigDecimal("10.5")) < 0);
+        ranges.put(select + "cb > " + cb + " AND ci > '10.1.10.0' AND cv > -100 AND cd < 10.5",
+                   r -> r.cb > cb && compareInet(r.ci, ci) > 0 && r.cv.compareTo(BigInteger.valueOf(-100)) > 0 && r.cd.compareTo(new BigDecimal("10.5")) < 0);
+        ranges.forEach((query, filter) -> assertDescQuery(query, rows, filter));
+
+        rebuildIndexes(indexes);
+        waitForTableIndexesQueryable();
+        assertNoApacheComponents(indexes);
+        ranges.forEach((query, filter) -> assertDescQuery(query, rows, filter));
+        assertDescQuery(select + "cd = " + cd, rows, r -> r.cd.compareTo(cd) == 0);
+        assertDescQuery(select + "cv = " + cv, rows, r -> r.cv.equals(cv));
+    }
+
+    private static int compareInet(InetAddress a, InetAddress b)
+    {
+        return InetAddressType.instance.compare(InetAddressType.instance.decompose(a), InetAddressType.instance.decompose(b));
     }
 
     @Test
@@ -507,6 +655,49 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
     }
 
     /**
+     * Same as {@link #testCorruptedComponentIsRebuilt}, with a corrupted Apache per-SSTable component, which the
+     * segment metadata of every Apache index of the sstable reads.
+     */
+    @Test
+    public void testCorruptedApachePerSSTableComponentIsRebuilt() throws Throwable
+    {
+        createTable(WIDE);
+        disableCompaction();
+        createIndex("CREATE INDEX wide_s ON %s(s) USING 'sai'");
+        createIndex("CREATE INDEX wide_n ON %s(n) USING 'sai'");
+        waitForTableIndexesQueryable();
+        loadApacheSSTables("wide");
+        assertReadFromApacheComponents("wide_s", "wide_n");
+        List<String> queries = List.of("SELECT pk, ck FROM %s WHERE s = 'w1'", "SELECT pk, ck FROM %s WHERE n > 900", "SELECT pk, ck FROM %s WHERE s = 'w1' AND n < 500");
+        var before = runQueries(queries);
+
+        // break the footer of the clustering keys of one sstable
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+        SSTableReader corrupted = cfs.getLiveSSTables().iterator().next();
+        IndexComponents.ForRead perSSTable = group.descriptorFor(corrupted).perSSTableComponents();
+        breakFooter(perSSTable.get(IndexComponentType.CLUSTERING_KEY_BLOCKS).file());
+
+        // opening the indexes (as on a restart) finds it, and the initial build rebuilds that sstable
+        reloadSSTableIndexInPlace();
+        simulateNodeRestart();
+        assertThat(runQueries(queries)).isEqualTo(before);
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+        {
+            Version expected = sstable.equals(corrupted) ? Version.current(KEYSPACE) : Version.APACHE_AA;
+            IndexDescriptor descriptor = group.descriptorFor(sstable);
+            assertThat(descriptor.perSSTableComponents().version()).isEqualTo(expected);
+            assertThat(descriptor.perIndexComponents(getIndexContext("wide_s")).version()).isEqualTo(expected);
+            assertThat(descriptor.perIndexComponents(getIndexContext("wide_n")).version()).isEqualTo(expected);
+        }
+        String prefix = corrupted.descriptor.baseFile().name() + '-' + APACHE_PREFIX;
+        waitForAssert(() -> assertThat(apacheFiles()).noneMatch(f -> f.startsWith(prefix)), 30, TimeUnit.SECONDS);
+
+        simulateNodeRestart();
+        assertThat(runQueries(queries)).isEqualTo(before);
+    }
+
+    /**
      * Turning the reader off (cassandra.sai.read_apache_format=false) rebuilds the indexes in our format on the next
      * start, which replaces the Apache components; turning it on again changes nothing.
      */
@@ -653,6 +844,53 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
         }
         vectors.addAll(Arrays.asList(byPk));
         return vectors;
+    }
+
+    private List<DescRow> descRows()
+    {
+        List<DescRow> rows = new ArrayList<>();
+        for (UntypedResultSet.Row row : execute("SELECT pk, cb, ci, cv, cd, cn, ct, v FROM %s"))
+            rows.add(new DescRow(row));
+        return rows;
+    }
+
+    private void assertDescQuery(String query, List<DescRow> rows, Predicate<DescRow> filter)
+    {
+        Set<String> expected = rows.stream().filter(filter).map(DescRow::toString).collect(Collectors.toSet());
+        Set<String> actual = new HashSet<>();
+        for (UntypedResultSet.Row row : execute(query))
+            actual.add(new DescRow(row).toString());
+        assertThat(actual).as(query).isEqualTo(expected);
+    }
+
+    private static class DescRow
+    {
+        final int pk;
+        final long cb;
+        final InetAddress ci;
+        final BigInteger cv;
+        final BigDecimal cd;
+        final int cn;
+        final String ct;
+        final int v;
+
+        DescRow(UntypedResultSet.Row row)
+        {
+            pk = row.getInt("pk");
+            cb = row.getLong("cb");
+            ci = InetAddressType.instance.compose(row.getBytes("ci"));
+            cv = IntegerType.instance.compose(row.getBytes("cv"));
+            cd = DecimalType.instance.compose(row.getBytes("cd"));
+            cn = row.getInt("cn");
+            ct = row.getString("ct");
+            v = row.has("v") ? row.getInt("v") : -1;
+        }
+
+        @Override
+        public String toString()
+        {
+            return pk + "/" + cb + '/' + ci.getHostAddress() + '/' + cv + '/' + cd.stripTrailingZeros().toPlainString() + '/' + cn + '/' + ct;
+        }
     }
 
     private static void breakFooter(File file) throws IOException

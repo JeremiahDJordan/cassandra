@@ -28,15 +28,16 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
 import com.google.common.base.Predicates;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
-import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.Uninterruptibles;
 import org.assertj.core.api.Assertions;
 import org.junit.Assume;
@@ -508,9 +509,12 @@ public class CancelCompactionsTest extends CQLTester
     @Test
     public void testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled()
     {
-        // Only CompactionStrategyManager computes maximal tasks under runWithCompactionsDisabled (and so can return
-        // null); the default UCS selects them with tryModify, without pausing other operations.
-        ColumnFamilyStore cfs = MockSchema.newCFS(builder -> builder.compaction(CompactionParams.stcs(Collections.emptyMap())));
+        testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled(MockSchema.newCFS(builder -> builder.compaction(CompactionParams.stcs(Collections.emptyMap()))));
+        testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled(MockSchema.newCFS(builder -> builder.compaction(CompactionParams.ucs(Collections.emptyMap()))));
+    }
+
+    private void testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled(ColumnFamilyStore cfs)
+    {
         createSSTables(cfs, 3, 0);
 
         // Register a P0-priority compaction holder for this table to force runWithCompactionsDisabled
@@ -520,6 +524,73 @@ public class CancelCompactionsTest extends CQLTester
             // submitMaximal should no-op on null getMaximalTasks result
             assertTrue(CompactionManager.instance.submitMaximal(cfs, -1, false).isEmpty());
         }
+    }
+
+    @Test
+    public void testMajorCompactionStopsCompactionOfItsSSTables() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, v int) WITH compaction = {'class': 'UnifiedCompactionStrategy'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int i = 0; i < 4; i++)
+        {
+            execute("INSERT INTO %s (id, v) VALUES (?, ?)", i, i);
+            flush();
+        }
+        Set<SSTableReader> sstables = new HashSet<>(cfs.getLiveSSTables());
+        assertEquals(4, sstables.size());
+
+        TestCompactionTask tct = new TestCompactionTask(cfs, sstables);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        boolean stopRequested;
+        try
+        {
+            tct.start();
+            TableOperation compaction = Iterables.getOnlyElement(getActiveCompactionsForTable(cfs));
+            Future<?> major = executor.submit(() -> cfs.forceMajorCompaction());
+            // the fixture completes on its own after 10 seconds
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!compaction.isStopRequested() && !major.isDone() && System.nanoTime() < deadline)
+                Thread.sleep(10);
+            stopRequested = compaction.isStopRequested();
+            tct.resumeAndJoin();
+            major.get(1, TimeUnit.MINUTES);
+        }
+        finally
+        {
+            tct.resumeAndJoin();
+            executor.shutdownNow();
+        }
+        assertTrue(stopRequested);
+        assertEquals(1, cfs.getLiveSSTables().size());
+        assertTrue(Collections.disjoint(sstables, cfs.getLiveSSTables()));
+    }
+
+    @Test
+    public void testPausedUnifiedCompactionStrategySelectsNoBackgroundTasks() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, v int) WITH compaction = {'class': 'UnifiedCompactionStrategy', 'scaling_parameters': 'T4'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int i = 0; i < 4; i++)
+        {
+            execute("INSERT INTO %s (id, v) VALUES (?, ?)", 0, i);
+            flush();
+        }
+
+        CompactionStrategyContainer container = cfs.getCompactionStrategyContainer();
+        container.pause();
+        try
+        {
+            assertTrue(container.getNextBackgroundTasks(FBUtilities.nowInSeconds()).isEmpty());
+        }
+        finally
+        {
+            container.resume();
+        }
+        Collection<AbstractCompactionTask> tasks = container.getNextBackgroundTasks(FBUtilities.nowInSeconds());
+        assertFalse(tasks.isEmpty());
+        tasks.forEach(task -> task.rejected(null));
     }
 
     private List<SSTableReader> createSSTables(ColumnFamilyStore cfs, int count, int startGeneration)
@@ -546,6 +617,7 @@ public class CancelCompactionsTest extends CQLTester
         private Closeable closeable;
         private CountDownLatch resumeLatch = new CountDownLatch(1);
         private CountDownLatch startedLatch = new CountDownLatch(1);
+        private ExecutorService executor;
         private Future<?> future;
 
 
@@ -589,7 +661,18 @@ public class CancelCompactionsTest extends CQLTester
                 return;
 
             resumeLatch.countDown();
-            Futures.getUnchecked(future);
+            try
+            {
+                future.get(1, TimeUnit.MINUTES);
+            }
+            catch (InterruptedException | ExecutionException | TimeoutException e)
+            {
+                throw new RuntimeException(e);
+            }
+            finally
+            {
+                executor.shutdownNow();
+            }
         }
 
         @Override
@@ -606,7 +689,8 @@ public class CancelCompactionsTest extends CQLTester
 
         public void start()
         {
-            future = Executors.newSingleThreadExecutor().submit(() -> execute());
+            executor = Executors.newSingleThreadExecutor();
+            future = executor.submit(() -> execute());
             Uninterruptibles.awaitUninterruptibly(startedLatch,10, TimeUnit.SECONDS);
         }
     }

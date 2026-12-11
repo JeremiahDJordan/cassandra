@@ -1193,4 +1193,64 @@ public class ScrubTest
         Row rowWithMixedComplexCells = builder.build();
         assertTrue(SortedTableScrubber.NoTTLTransformer.hasAnyTTL(rowWithMixedComplexCells));
     }
+
+    @Test
+    @BMRules(rules = { @BMRule(name = "skip partition order verification",
+                               targetClass = "SortedTableWriter",
+                               targetMethod = "verifyPartition",
+                               action = "return true"),
+                       @BMRule(name = "the rows of a have an overflowed local expiration time",
+                               targetClass = "SortedTableScrubber$RowMergingSSTableIterator",
+                               targetMethod = "hasOverflowedLocalExpirationTimeRow",
+                               condition = "$0.partitionKey().getKey().equals(org.apache.cassandra.utils.ByteBufferUtil.bytes(\"a\"))",
+                               action = "return true") })
+    public void testScrubOutOfOrderPartitionWithOnlyDroppedRows()
+    {
+        Assume.assumeTrue(BigFormat.isSelected());
+
+        IPartitioner oldPartitioner = DatabaseDescriptor.getPartitioner();
+        DatabaseDescriptor.setPartitionerUnsafe(new ByteOrderedPartitioner());
+        File tempDataDir = new File(FileUtils.createTempFile("ScrubTest.testScrubOutOfOrderPartitionWithOnlyDroppedRows", "").parent(),
+                                    String.join(File.pathSeparator(), ksName, CF));
+        assertTrue(tempDataDir.tryCreateDirectories());
+        try
+        {
+            CompactionManager.instance.disableAutoCompaction();
+            ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF);
+            List<String> keys = Arrays.asList("t", "a");
+            Descriptor desc = cfs.newSSTableDescriptor(tempDataDir);
+            try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata);
+                 SSTableTxnWriter writer = new SSTableTxnWriter(txn, createTestWriter(desc, keys.size(), cfs, txn)))
+            {
+                for (String k : keys)
+                    writer.append(UpdateBuilder.create(cfs.metadata(), Util.dk(k)).newRow("someName").add("val", "someValue").build().unfilteredIterator());
+                writer.finish(false, null);
+            }
+
+            Set<Component> components = new HashSet<>(Arrays.asList(Components.DATA, Components.PRIMARY_INDEX, Components.FILTER,
+                                                                    Components.STATS, Components.SUMMARY, Components.TOC));
+            if (desc.fileFor(Components.COMPRESSION_INFO).exists())
+                components.add(Components.COMPRESSION_INFO);
+            SSTableReader sstable = SSTableReader.openNoValidation(desc, components, cfs);
+
+            // a is out of order and empty once its row is dropped
+            IScrubber.ScrubResult result;
+            try (LifecycleTransaction scrubTxn = LifecycleTransaction.offline(OperationType.SCRUB, sstable);
+                 IScrubber scrubber = sstable.descriptor.getFormat().getScrubber(cfs, scrubTxn, new OutputHandler.LogOutput(), new IScrubber.Options.Builder().checkData().build()))
+            {
+                result = scrubber.scrubWithResult();
+            }
+            assertEquals(1, result.goodPartitions);
+            assertEquals(1, result.emptyPartitions);
+            assertEquals(0, result.badPartitions);
+            LifecycleTransaction.waitForDeletions();
+            cfs.loadNewSSTables();
+            assertOrderedAll(cfs, 1);
+        }
+        finally
+        {
+            FileUtils.deleteRecursive(tempDataDir);
+            DatabaseDescriptor.setPartitionerUnsafe(oldPartitioner);
+        }
+    }
 }

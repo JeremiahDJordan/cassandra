@@ -57,7 +57,6 @@ import org.apache.cassandra.index.sai.disk.v9.V9OnDiskFormat;
 import org.apache.cassandra.index.sai.memory.RowMapping;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
-import org.apache.cassandra.utils.Hex;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 import org.apache.lucene.codecs.CodecUtil;
@@ -153,21 +152,8 @@ public class ApacheOnDiskFormat extends V9OnDiskFormat
         }
     };
 
-    // Apache Cassandra's per-index completion markers: a header, whether the index is empty, and a footer with the
-    // CRC32C of the bytes before it
-    private static final byte[] COMPLETION_MARKER_OF_INDEX = Hex.hexToBytes("3fd76c1702616100c02893e80000000000000000af214a74");
-    private static final byte[] COMPLETION_MARKER_OF_EMPTY_INDEX = Hex.hexToBytes("3fd76c1702616101c02893e800000000000000005b1f9c3c");
-
     protected ApacheOnDiskFormat()
     {}
-
-    /**
-     * @return the content of the completion marker Apache Cassandra writes for its per-index components
-     */
-    public static byte[] completionMarkerContent(boolean emptyIndex)
-    {
-        return (emptyIndex ? COMPLETION_MARKER_OF_EMPTY_INDEX : COMPLETION_MARKER_OF_INDEX).clone();
-    }
 
     /**
      * Formats the component part of a file name the way Apache Cassandra 5.0 does:

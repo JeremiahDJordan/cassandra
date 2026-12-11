@@ -52,8 +52,10 @@ import org.apache.cassandra.dht.ByteOrderedPartitioner;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.RandomPartitioner;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.gms.VersionedValue.VersionedValueFactory;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.SeedProvider;
 import org.apache.cassandra.locator.TokenMetadata;
@@ -61,6 +63,7 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.RequestCallbacks;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.CassandraGenerators;
 import org.apache.cassandra.utils.CassandraVersion;
@@ -70,6 +73,7 @@ import org.quicktheories.impl.Constraint;
 import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIP_DISABLE_THREAD_VALIDATION;
 import org.mockito.Mockito;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.SHUTDOWN_ANNOUNCE_DELAY_IN_MS;
 import static org.apache.cassandra.db.SystemKeyspace.CURRENT_VERSION;
 import static org.apache.cassandra.gms.ApplicationState.RELEASE_VERSION;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -248,9 +252,23 @@ public class GossiperTest
 
         when(cvp.isUpgradeInProgress()).thenReturn(true);
         when(cvp.getMinClusterVersion()).thenReturn(new CassandraVersion("4.1.0"));
+        when(cvp.hasNodeWithUnknownVersion()).thenCallRealMethod();
         assertThat(g.getMinVersion()).isEqualTo(new CassandraVersion("4.1.0"));
         assertThat(g.isUpgradingFromVersionLowerThan(new CassandraVersion("3.0.0"))).isFalse();
         assertThat(g.hasMajorVersion3OrUnknownNodes()).isFalse();
+    }
+
+    @Test
+    public void testHasVersion3NodesShouldReturnTrueWhenCustomProviderReportsUnknownVersion()
+    {
+        IClusterVersionProvider cvp = Mockito.mock(IClusterVersionProvider.class);
+        Gossiper g = new Gossiper(false, cvp);
+
+        when(cvp.isUpgradeInProgress()).thenReturn(true);
+        when(cvp.getMinClusterVersion()).thenReturn(new CassandraVersion("4.1.0"));
+        when(cvp.hasNodeWithUnknownVersion()).thenReturn(true);
+        assertThat(g.isUpgradingFromVersionLowerThan(CassandraVersion.CASSANDRA_4_0)).isFalse();
+        assertThat(g.hasMajorVersion3OrUnknownNodes()).isTrue();
     }
 
     @Test
@@ -983,6 +1001,76 @@ public class GossiperTest
             for (Message<?> echo : echoes)
                 MessagingService.instance().callbacks.remove(echo.id(), remote);
             Gossiper.instance.markDead(remote, Gossiper.instance.getEndpointStateForEndpoint(remote));
+        }
+    }
+
+    @Test
+    public void testShutdownStateIsWiredToNodes() throws UnknownHostException
+    {
+        Util.createInitialRing(ss, partitioner, endpointTokens, keyTokens, hosts, hostIds, 2);
+        try
+        {
+            InetAddressAndPort remoteHostAddress = hosts.get(1);
+            EndpointState initialRemoteState = Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress);
+
+            UUID schemaAtShutdown = UUID.randomUUID();
+            EndpointState shutdownState = new EndpointState(new HeartBeatState(initialRemoteState.getHeartBeatState().getGeneration()));
+            shutdownState.addApplicationState(ApplicationState.STATUS_WITH_PORT, factory.shutdown(true));
+            shutdownState.addApplicationState(ApplicationState.SCHEMA, factory.schema(schemaAtShutdown));
+            Gossiper.instance.markAsShutdown(remoteHostAddress, shutdownState);
+
+            assertFalse(Gossiper.instance.isAlive(remoteHostAddress));
+            // the state from the shutdown message reaches Nodes...
+            assertEquals(schemaAtShutdown, Nodes.getSchemaVersion(remoteHostAddress, null));
+
+            // ...and so do later changes to it
+            UUID laterSchema = UUID.randomUUID();
+            Gossiper.instance.getEndpointStateForEndpoint(remoteHostAddress).addApplicationState(ApplicationState.SCHEMA, factory.schema(laterSchema));
+            assertEquals(laterSchema, Nodes.getSchemaVersion(remoteHostAddress, null));
+
+            // while the state it replaced no longer updates Nodes
+            initialRemoteState.addApplicationState(ApplicationState.SCHEMA, factory.schema(UUID.randomUUID()));
+            assertEquals(laterSchema, Nodes.getSchemaVersion(remoteHostAddress, null));
+        }
+        finally
+        {
+            // clean up the gossip states
+            Gossiper.instance.endpointStateMap.clear();
+        }
+    }
+
+    /**
+     * {@link Gossiper#announceShutdown()} (used by a replacing node that gives up because it can't contact any seed)
+     * must send a GOSSIP_SHUTDOWN that the verb's serializer accepts (see {@code Gossiper.shutdownMessage}).
+     */
+    @Test
+    public void testAnnounceShutdownSendsGossipShutdownPayload() throws Exception
+    {
+        Gossiper.instance.start(0);
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
+        Gossiper.instance.liveEndpoints.add(peer);
+        List<Message<?>> sent = new CopyOnWriteArrayList<>();
+        MessagingService.instance().outboundSink.add((message, to) -> {
+            if (message.verb() == Verb.GOSSIP_SHUTDOWN && to.equals(peer))
+                sent.add(message);
+            return false;
+        });
+        try (WithProperties properties = new WithProperties().set(SHUTDOWN_ANNOUNCE_DELAY_IN_MS, 0))
+        {
+            Gossiper.instance.announceShutdown();
+        }
+        finally
+        {
+            MessagingService.instance().outboundSink.clear();
+            Gossiper.instance.liveEndpoints.remove(peer);
+        }
+
+        assertEquals(1, sent.size());
+        Message<?> message = sent.get(0);
+        assertTrue("payload: " + message.payload, message.payload instanceof GossipShutdown);
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            Message.serializer.serialize(message, out, MessagingService.current_version);
         }
     }
 }

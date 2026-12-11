@@ -673,7 +673,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
     {
         assert !cfStore.isIndex();
         Keyspace keyspace = cfStore.keyspace;
-        if (!StorageService.instance.getTokenMetadata().getPendingRanges(keyspace.getName(), FBUtilities.getBroadcastAddressAndPort()).isEmpty())
+        if (!StorageService.instance.getTokenMetadataForKeyspace(keyspace.getName()).getPendingRanges(keyspace.getName(), FBUtilities.getBroadcastAddressAndPort()).isEmpty())
         {
             logger.info("Cleanup cannot run while node has pending ranges for keyspace {} table {}, wait for node addition/decommission to complete and try again", cfStore.keyspace.getName(), cfStore.getTableName());
             return AllSSTableOpStatus.ABORTED;
@@ -1540,7 +1540,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                     if (writer.append(notCleaned) != null)
                         totalkeysWritten++;
 
-                    long bytesScanned = scanner.getBytesScanned();
+                    long bytesScanned = ci.currentBytesRead();
 
                     if (compactionRateLimiterAcquire(limiter, bytesScanned, lastBytesScanned, compressionRatio))
                         lastBytesScanned = bytesScanned;
@@ -1918,7 +1918,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                             // otherwise, append it to the unrepaired sstable
                             unrepairedWriter.append(partition);
                         }
-                        long bytesScanned = scanners.getTotalBytesScanned();
+                        long bytesScanned = ci.currentBytesRead();
                         if (compactionRateLimiterAcquire(limiter, bytesScanned, lastBytesScanned, compressionRatio))
                             lastBytesScanned = bytesScanned;
                     }
@@ -2557,7 +2557,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         for (TableOperation holder : active.getTableOperations())
         {
             TableOperation.Progress progress = holder.getProgress();
-            if (progress.metadata() == null || Iterables.contains(columnFamilies, progress.metadata()))
+            if (progress.metadata() == null || Iterables.any(columnFamilies, table -> isSameTable(table, progress.metadata())))
             {
                 if (progressPredicate.test(progress) && holder.shouldStop(sstablePredicate))
                     matched.add(holder);
@@ -2658,7 +2658,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             if ((info.operationType() == OperationType.VIEW_BUILD) && !interruptViewBuilds)
                 continue;
 
-            if (info.metadata() == null || Iterables.contains(columnFamilies, info.metadata()))
+            if (info.metadata() == null || Iterables.any(columnFamilies, table -> isSameTable(table, info.metadata())))
             {
                 if (operationSource.shouldStop(sstablePredicate))
                 {
@@ -2730,6 +2730,8 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
      * marked compacting and only create the tasks that process them later (e.g. {@code parallelAllSSTableOperation}
      * creates one task per sstable when it is executed), so they are not visible to the initial cancellation done by
      * {@link ColumnFamilyStore#runWithCompactionsDisabled} and would otherwise run to completion while we wait.
+     * It also waits for the interrupted operations of the tables to end, as some don't mark their sstables compacting
+     * (e.g. index builds).
      *
      * @param trigger the cause for interrupting compactions; if null, new operations are not interrupted
      */
@@ -2752,7 +2754,8 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
 
         while (nanoTime() - start < delay)
         {
-            if (!CompactionManager.instance.isCompacting(cfss, sstablePredicate))
+            if (!CompactionManager.instance.isCompacting(cfss, sstablePredicate)
+                && (trigger == null || !hasOperationToInterrupt(cfss, sstablePredicate, interruptValidation, interruptViewBuilds)))
                 break;
 
             if (trigger != null)
@@ -2762,6 +2765,35 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             }
             Uninterruptibles.sleepUninterruptibly(1, TimeUnit.MILLISECONDS);
         }
+    }
+
+    /**
+     * Whether an operation of the tables that {@link #interruptCompactionForCFs} interrupts is still running.
+     */
+    private boolean hasOperationToInterrupt(Iterable<ColumnFamilyStore> cfss, Predicate<SSTableReader> sstablePredicate, boolean interruptValidation, boolean interruptViewBuilds)
+    {
+        for (TableOperation operation : active.getTableOperations())
+        {
+            TableOperation.Progress info = operation.getProgress();
+            if (info.operationType() == OperationType.VALIDATION && !interruptValidation)
+                continue;
+
+            if (info.operationType() == OperationType.VIEW_BUILD && !interruptViewBuilds)
+                continue;
+
+            if (info.metadata() != null && Iterables.any(cfss, cfs -> isSameTable(cfs.metadata(), info.metadata())) && operation.shouldStop(sstablePredicate))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Whether both are the metadata of the same table, also across schema changes. Legacy index tables have the id of
+     * their base table.
+     */
+    private static boolean isSameTable(TableMetadata table, TableMetadata other)
+    {
+        return table.id.equals(other.id) && table.name.equals(other.name);
     }
 
 

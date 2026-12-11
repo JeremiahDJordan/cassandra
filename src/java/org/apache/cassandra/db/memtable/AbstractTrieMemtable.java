@@ -105,8 +105,20 @@ public abstract class AbstractTrieMemtable extends AbstractShardedMemtable
     }
 
     @Override
+    public boolean appliesUpdatesAtomically()
+    {
+        // A failed update leaves the trie without any of the update's rows and deletions, and put() completes the index
+        // transaction under the shard lock.
+        return true;
+    }
+
+    @Override
     public long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup)
     {
+        // EncodingStats uses a synthetic epoch for no local deletion time. The minimum goes down before the update is
+        // visible, for the reads that purge the tombstones older than it
+        if (update.stats().minLocalDeletionTime != EncodingStats.NO_STATS.minLocalDeletionTime)
+            updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
         if (!hasExpiringData && update.stats().minTTL != EncodingStats.NO_STATS.minTTL)
             hasExpiringData = true;
         DecoratedKey key = update.partitionKey();
@@ -143,15 +155,6 @@ public abstract class AbstractTrieMemtable extends AbstractShardedMemtable
         for (AbstractMemtableShard<?, ?> shard : getShards())
             min = EncodingStats.mergeMinTimestamp(min, shard.stats);
         return min != EncodingStats.NO_STATS.minTimestamp ? min : NO_MIN_TIMESTAMP;
-    }
-
-    @Override
-    public long getMinLocalDeletionTime()
-    {
-        long min = Long.MAX_VALUE;
-        for (AbstractMemtableShard<?, ?> shard : getShards())
-            min = EncodingStats.mergeMinLocalDeletionTime(min, shard.stats);
-        return min;
     }
 
     @Override
@@ -238,6 +241,18 @@ public abstract class AbstractTrieMemtable extends AbstractShardedMemtable
         {
             shard.allocator.setDiscarded();
             shard.discardBuffers();
+        }
+    }
+
+    @Override
+    @VisibleForTesting
+    public void overwriteAllData()
+    {
+        super.overwriteAllData();
+        for (AbstractMemtableShard<?, ?> shard : getShards())
+        {
+            shard.allocator.overwriteAllData();
+            shard.data.overwriteAllBuffers();
         }
     }
 
@@ -511,9 +526,9 @@ public abstract class AbstractTrieMemtable extends AbstractShardedMemtable
             acquireWriteLock();
             try
             {
-                // The stats give the minimum local deletion time, which goes down before the update is visible, for the
-                // reads that purge the tombstones older than it
-                stats = stats.mergeWith(update.stats());
+                // Merge columns before applying the update, because a reader may otherwise miss a column.
+                columns = columns.mergeTo(update.columns());
+                Throwable updateFailure = null;
                 try
                 {
                     indexer.start();
@@ -535,18 +550,29 @@ public abstract class AbstractTrieMemtable extends AbstractShardedMemtable
                     finally
                     {
                         allocator.offHeap().adjust(data.usedSizeOffHeap() - offHeap, opGroup);
-                        allocator.onHeap().adjust((data.usedSizeOnHeap() - onHeap) + updater.heapSize, opGroup);
-                        partitionCount += getUpdaterPartitionsAdded(updater);
+                        allocator.onHeap().adjust(data.usedSizeOnHeap() - onHeap, opGroup);
                     }
-                }
-                finally
-                {
-                    indexer.commit();
+                    // A failed update leaves the trie unchanged, so the update's effects must not be applied.
+                    allocator.onHeap().adjust(updater.heapSize, opGroup);
+                    partitionCount += getUpdaterPartitionsAdded(updater);
                     updateMinTimestamp(update.stats().minTimestamp);
                     updateLiveDataSize(updater.dataSize);
                     updateCurrentOperations(update.operationCount());
-
-                    columns = columns.mergeTo(update.columns());
+                    stats = stats.mergeWith(update.stats());
+                }
+                catch (Throwable t)
+                {
+                    updateFailure = t;
+                    throw t;
+                }
+                finally
+                {
+                    // A failed update leaves the trie without any of its rows and deletions, so the indexes must
+                    // not see it either.
+                    if (updateFailure == null)
+                        indexer.commit();
+                    else
+                        abortIndexTransaction(indexer, updateFailure);
                 }
             }
             finally

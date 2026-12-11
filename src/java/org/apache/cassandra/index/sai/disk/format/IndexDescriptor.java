@@ -51,6 +51,7 @@ import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.io.IndexInput;
 import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
 import org.apache.cassandra.index.sai.disk.oldlucene.EndiannessReverserChecksumIndexInput;
+import org.apache.cassandra.index.sai.disk.v1.V1SearchableIndex;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
@@ -59,6 +60,8 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.lucene.store.BufferedChecksumIndexInput;
@@ -117,6 +120,24 @@ public class IndexDescriptor
         return empty(descriptor, new ClusteringComparator());
     }
 
+    /**
+     * The per-index components of the build of the index that exist on disk, among the types, whether or not this
+     * descriptor uses them (e.g. to delete them through
+     * {@link org.apache.cassandra.io.sstable.SSTableWatcher#onIndexDropped}).
+     */
+    public IndexComponents.ForWrite perIndexComponentsOfBuild(IndexContext context, ComponentsBuildId buildId, Set<IndexComponentType> types)
+    {
+        IndexComponentsImpl components = new IndexComponentsImpl(context, buildId);
+        for (IndexComponentType type : types)
+        {
+            // Apache Cassandra's format has no files of some types
+            if (!buildId.version().isApache() || ApacheOnDiskFormat.hasFileName(type))
+                components.addIfExists(type);
+        }
+        components.sealed = true;
+        return components;
+    }
+
     public static IndexDescriptor empty(Descriptor descriptor, ClusteringComparator comparator)
     {
         IndexDescriptor created = new IndexDescriptor(descriptor, comparator);
@@ -131,6 +152,18 @@ public class IndexDescriptor
         SSTableIndexComponentsState discovered = IndexComponentDiscovery.instance().discoverComponents(sstable);
         IndexDescriptor descriptor = new IndexDescriptor(sstable.descriptor,
                                                          sstable.metadata().comparator);
+        descriptor.initialize(indices, discovered);
+        return descriptor;
+    }
+
+    /**
+     * Loads the descriptor of an SSTable that isn't open (e.g. one about to be imported); not cached. Prefer
+     * {@link #load(SSTableReader, Set)} when the SSTable is open.
+     */
+    public static IndexDescriptor load(Descriptor sstableDescriptor, TableMetadata metadata, Set<IndexContext> indices)
+    {
+        SSTableIndexComponentsState discovered = IndexComponentDiscovery.instance().discoverComponents(sstableDescriptor, metadata);
+        IndexDescriptor descriptor = new IndexDescriptor(sstableDescriptor, metadata.comparator);
         descriptor.initialize(indices, discovered);
         return descriptor;
     }
@@ -209,11 +242,12 @@ public class IndexDescriptor
             components.sealed = true;
 
             // We'll still track the group if it is incomplete because that's what discovery gave us, and all code know
-            // how to handle those, but this will mean some index won't be queriable because of this. Also, we'll only
-            // have incomplete groups if either 1) a build failed mid-way, 2) we detected some corrupted components and
-            // deleting the completion marker, or 3) we've lost the file, and all of those should be rare, so having
-            // a warning here feels appropriate.
-            if (!components.isComplete())
+            // how to handle those, but this will mean some index won't be queriable because of this. A per-index group
+            // whose completion marker holds another definition, or can't be read, is incomplete too, and is logged when
+            // the marker is read. A group has no completion marker if either 1) a build failed mid-way, 2) we detected
+            // some corrupted components and deleting the completion marker, or 3) we've lost the file, and all of those
+            // should be rare, so having a warning here feels appropriate.
+            if (!components.isComplete() && !components.has(components.completionMarkerComponent()))
             {
                 logger.warn("Discovered group of {} for SSTable {} has no completion marker and cannot be used. This will lead to some indexes not being queriable",
                              context == null ? "per-SSTable SAI components" : "per-index SAI components of " + context.getIndexName(), descriptor);
@@ -319,6 +353,15 @@ public class IndexDescriptor
     }
 
     /**
+     * Forgets the per-index components of any index of that name, e.g. those of a dropped index, whose files an index
+     * of the same name created since has deleted.
+     */
+    public void forgetPerIndexComponentsOfName(String indexName)
+    {
+        perIndexes.keySet().removeIf(context -> indexName.equals(context.getIndexName()));
+    }
+
+    /**
      * Returns the version that should be used for new components for the sstable of this descriptor.
      * It is the version of the existing per-sstable components if any, or {@link Version#forNewComponents(String)}
      * if there are none, or if they were written in Apache Cassandra's format outside storage_compatibility_mode
@@ -391,6 +434,23 @@ public class IndexDescriptor
                && descriptor.perIndexComponents(context).isComplete();
     }
 
+    /**
+     * Whether complete per-index components were written with an encoding this version can't read any more (see
+     * {@link V1SearchableIndex#hasObsoleteDescDecimalTerms}); false if their metadata can't be read.
+     */
+    public static boolean hasObsoleteEncoding(IndexComponents.ForRead perIndexComponents)
+    {
+        try
+        {
+            return V1SearchableIndex.hasObsoleteDescDecimalTerms(perIndexComponents);
+        }
+        catch (IOException | RuntimeException e)
+        {
+            logger.debug("Could not read the metadata of {} to check its encoding", perIndexComponents, e);
+            return false;
+        }
+    }
+
     public boolean isIndexEmpty(IndexContext context)
     {
         return perSSTableComponents().isComplete() && perIndexComponents(context).isEmpty();
@@ -438,6 +498,9 @@ public class IndexDescriptor
         // This is just to catch errors where we'd try to add a component after the completion marker was written.
         private volatile boolean sealed;
 
+        // Whether the completion marker of this per-index group was written for the definition of its index, once read
+        private volatile Boolean builtForDefinition;
+
         private IndexComponentsImpl(@Nullable IndexContext context, ComponentsBuildId buildId)
         {
             this.context = context;
@@ -478,6 +541,42 @@ public class IndexDescriptor
         public boolean has(IndexComponentType component)
         {
             return components.containsKey(component);
+        }
+
+        @Override
+        public boolean isComplete()
+        {
+            return has(completionMarkerComponent()) && (!isPerIndexGroup() || isBuiltForDefinition());
+        }
+
+        private boolean isBuiltForDefinition()
+        {
+            Boolean built = builtForDefinition;
+            if (built == null)
+            {
+                if (buildId.version().isApache())
+                {
+                    // Apache Cassandra's markers don't hold a definition: accepted as those written before the digest
+                    byte[] content = components.get(completionMarkerComponent()).readContent();
+                    built = content != null && IndexDefinitionDigest.isApacheMarker(content);
+                    if (content != null && !built)
+                        logger.warn(logMessage("Per-index SAI components of SSTable {} written by Apache Cassandra have " +
+                                               "an invalid completion marker and won't be used"),
+                                    descriptor);
+                }
+                else
+                {
+                    IndexMetadata index = context.getIndexMetadata();
+                    byte[] content = index == null ? null : components.get(completionMarkerComponent()).readContent();
+                    built = index == null || (content != null && IndexDefinitionDigest.matches(content, index));
+                    if (content != null && !built)
+                        logger.info(logMessage("Per-index SAI components of SSTable {} were built for another " +
+                                               "definition of the index and won't be used"),
+                                    descriptor);
+                }
+                builtForDefinition = built;
+            }
+            return built;
         }
 
         @Override
@@ -547,23 +646,31 @@ public class IndexDescriptor
         @Override
         public void invalidate(SSTable sstable, Tracker tracker)
         {
-            // This rewrite the TOC to stop listing the components, which ensures that if the node is restarted,
-            // then discovery will use an empty group for that context (like we add at the end of this method).
-            sstable.unregisterComponents(allAsCustomComponents(), tracker);
+            try
+            {
+                // This rewrite the TOC to stop listing the components, which ensures that if the node is restarted,
+                // then discovery will use an empty group for that context (like we add at the end of this method).
+                sstable.unregisterComponents(allAsCustomComponents(), tracker);
+            }
+            finally
+            {
+                // Whatever happens above, make sure the group can't be used anymore, on disk and in memory, or a
+                // failure to update the TOC could leave a group that looks complete.
 
-            // Also delete the completion marker, to make it clear the group of components shouldn't be used anymore.
-            // Note it's comparatively safe to do so in that the marker is never accessed during reads, so we cannot
-            // break ongoing operations here.
-            var marker = components.remove(completionMarkerComponent());
-            if (marker != null)
-                marker.delete();
+                // Also delete the completion marker, to make it clear the group of components shouldn't be used anymore.
+                // Note it's comparatively safe to do so in that the marker is never accessed during reads, so we cannot
+                // break ongoing operations here.
+                var marker = components.remove(completionMarkerComponent());
+                if (marker != null)
+                    marker.delete();
 
-            // Keeping legacy behavior if immutable components is disabled.
-            if (!buildId.version().useImmutableComponentFiles() && CassandraRelevantProperties.DELETE_CORRUPT_SAI_COMPONENTS.getBoolean())
-                forceDeleteAllComponents();
+                // Keeping legacy behavior if immutable components is disabled.
+                if (!buildId.version().useImmutableComponentFiles() && CassandraRelevantProperties.DELETE_CORRUPT_SAI_COMPONENTS.getBoolean())
+                    forceDeleteAllComponents();
 
-            // We replace ourselves by an explicitly empty group in the parent.
-            updateParentLink(createEmptyGroup(context));
+                // We replace ourselves by an explicitly empty group in the parent.
+                updateParentLink(createEmptyGroup(context));
+            }
         }
 
         @Override
@@ -639,11 +746,22 @@ public class IndexDescriptor
         public void markComplete() throws IOException
         {
             IndexComponentImpl marker = (IndexComponentImpl) addOrGet(completionMarkerComponent());
+            IndexMetadata index = isPerIndexGroup() ? context.getIndexMetadata() : null;
             if (isPerIndexGroup() && buildId.version().isApache())
+            {
                 // the marker is the only component of an empty index
-                marker.create(ApacheOnDiskFormat.completionMarkerContent(components.size() == 1));
-            else
+                marker.create(IndexDefinitionDigest.apacheMarkerContent(components.size() == 1));
+                builtForDefinition = true;
+            }
+            else if (index == null)
+            {
                 marker.createEmpty();
+            }
+            else
+            {
+                marker.create(IndexDefinitionDigest.markerContent(index));
+                builtForDefinition = true;
+            }
             sealed = true;
             // Until this call, the group is not attached to the parent. This create the link.
             updateParentLink(this);
@@ -811,6 +929,24 @@ public class IndexDescriptor
                 }
             }
 
+            /**
+             * @return the content of this completion marker (see {@link IndexDefinitionDigest#readMarker}), or null if
+             * it can't be read
+             */
+            private @Nullable byte[] readContent()
+            {
+                try
+                {
+                    return IndexDefinitionDigest.readMarker(file());
+                }
+                catch (IOException e)
+                {
+                    logger.warn(parent().logMessage("Unable to read storage attached index component file {}"),
+                                file(), e);
+                    return null;
+                }
+            }
+
             @Override
             public void delete()
             {
@@ -824,6 +960,7 @@ public class IndexDescriptor
                 {
                     logger.warn("Unable to delete storage attached index component file {} due to {}.", file, e.getMessage(), e);
                 }
+                IndexFileUtils.invalidateChecksum(file);
             }
 
             @Override

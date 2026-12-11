@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -74,6 +75,7 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.AbstractUnfilteredRowIterator;
 import org.apache.cassandra.db.rows.BaseRowIterator;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellPath;
@@ -81,7 +83,9 @@ import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.InvalidPatternException;
@@ -446,6 +450,25 @@ public class RowFilter
     }
 
     /**
+     * @return {@code true} if this filter has an expression that only an index can evaluate (see
+     * {@link Expression#requiresIndex()}), {@code false} otherwise.
+     */
+    public boolean requiresIndex()
+    {
+        return root.requiresIndex(false);
+    }
+
+    /**
+     * @return {@code true} if this filter has an expression with an operator that only an index can evaluate (see
+     * {@link Operator#requiresIndex()}), {@code false} otherwise. Unlike {@link #requiresIndex()}, this includes an
+     * analyzer match with an analyzer, which the filter could evaluate.
+     */
+    public boolean hasIndexOnlyOperator()
+    {
+        return root.requiresIndex(true);
+    }
+
+    /**
      * @return {@code true} if this filter contains any expression with an ANN operator, {@code false} otherwise.
      */
     public boolean hasANN()
@@ -527,70 +550,183 @@ public class RowFilter
 
     /**
      * @return true if this filter contains an intersection on either any static column, two regular mutable
-     *         columns, or multiple expressions against the same multi-cell collection column
+     *         columns, or multiple expressions against the same multi-cell collection column. The branches of a
+     *         disjunction aren't intersected.
      */
     public boolean isMutableIntersection()
     {
-        List<Expression> exprs = expressions();
-        Set<ColumnMetadata> columns = null;
-        for (Expression e : exprs)
+        return isMutableIntersection(root);
+    }
+
+    private static boolean isMutableIntersection(FilterElement element)
+    {
+        for (FilterElement child : element.children())
         {
-            if (e.column.isStatic() && exprs.size() > 1)
+            if (isMutableIntersection(child))
                 return true;
+        }
+        if (element.isDisjunction())
+            return false;
 
-            if (!e.column.isPrimaryKeyColumn())
+        // a conjunction intersects its expressions and its disjunctions, each with the columns of all its branches
+        List<List<Expression>> parts = new ArrayList<>();
+        for (Expression e : element.expressions())
+            parts.add(Collections.singletonList(e));
+        for (FilterElement child : element.children())
+            parts.add(child.traversedExpressions());
+
+        Set<ColumnMetadata> columns = new HashSet<>();
+        int mutableParts = 0;
+        for (List<Expression> part : parts)
+        {
+            Set<ColumnMetadata> partColumns = new HashSet<>();
+            for (Expression e : part)
             {
-                if (columns == null)
-                    columns = new HashSet<>(exprs.size());
-
-                // A frozen collection is a single cell, so this doesn't apply to it.
-                if (!columns.add(e.column) && e.column.type.isMultiCell())
+                if (e.column.isStatic() && parts.size() > 1)
                     return true;
 
-                if (columns.size() > 1)
+                // A frozen collection is a single cell, so two expressions on it aren't an intersection of cells.
+                if (!e.column.isPrimaryKeyColumn() && partColumns.add(e.column)
+                    && columns.contains(e.column) && e.column.type.isMultiCell())
                     return true;
             }
+            if (!partColumns.isEmpty())
+            {
+                mutableParts++;
+                columns.addAll(partColumns);
+            }
         }
-        return false;
+        return mutableParts > 1 && columns.size() > 1;
     }
 
     /**
-     * Checks if some of the expressions apply to clustering or regular columns.
-     * @return {@code true} if some of the expressions apply to clustering or regular columns, {@code false} otherwise.
+     * Whether this filter can keep a partition that has only static data, for its static row: whether the static row
+     * alone can satisfy the expression tree, an expression on a clustering or regular column never being satisfied by
+     * it (see {@link FilterElement#isSatisfiedByStaticRow}). Such a partition is returned as a row of its static
+     * content, so the limits must count it as a row (see {@link org.apache.cassandra.db.ReadQuery#selectsFullPartition()}).
+     * <p>
+     * Without a disjunction that mixes expressions on static or partition key columns and on other columns, this is
+     * whether no expression is on a clustering or regular column. With one, an expression on a regular column under an
+     * OR doesn't prevent it: {@code st = 0 OR v = 1} keeps the partitions with only a static row whose {@code st} is 0.
      */
-    public boolean hasExpressionOnClusteringOrRegularColumns()
+    public boolean canKeepPartitionsWithOnlyStaticData()
     {
-        for (Expression expression : expressions())
-        {
-            ColumnMetadata column = expression.column();
-            if (column.isClusteringColumn() || column.isRegular())
-                return true;
-        }
-        return false;
+        return root.isSatisfiableByStaticRow();
     }
 
-    protected Transformation<BaseRowIterator<?>> filter(TableMetadata metadata, long nowInSec)
+    /**
+     * Whether a replica can return a partition without matching rows as its static row alone, for its coordinator to
+     * reconcile, if the read asks for it (see {@link org.apache.cassandra.db.ReadCommand#returnsStaticCandidates()}).
+     * <p>
+     * For a read that needs reconciliation, a row can match with the static row of another replica, and replica
+     * filtering protection only reads the replicas that are silent for the static row, or whose static row is
+     * stricter, for partitions that some replica returned. A replica that drops a partition whose static row satisfies
+     * a static expression, because none of its rows in the command's slice match, can leave no replica returning it,
+     * e.g. on the page after the last matching row of the replica that has the static value. Filters that can keep
+     * partitions with only static data aren't relaxed (see {@link #canKeepPartitionsWithOnlyStaticData()}), as such a
+     * partition is a match for them.
+     */
+    public boolean canReturnStaticCandidates()
     {
+        return needsReconciliation() && hasStaticExpression() && !canKeepPartitionsWithOnlyStaticData();
+    }
+
+    /**
+     * The expressions on partition key columns at the top level of this filter, which every partition it selects
+     * satisfies, as they are the same on every replica.
+     */
+    private List<Expression> topLevelPartitionKeyExpressions()
+    {
+        List<Expression> expressions = new ArrayList<>();
+        if (!root.isDisjunction())
+        {
+            for (Expression e : root.expressions())
+                if (e.column().isPartitionKey())
+                    expressions.add(e);
+        }
+        return expressions;
+    }
+
+    private List<Expression> staticExpressions()
+    {
+        List<Expression> expressions = new ArrayList<>();
+        for (Expression e : expressions())
+            if (e.column().isStatic())
+                expressions.add(e);
+        return expressions;
+    }
+
+    /**
+     * Returns the given unfiltered partition as its partition deletion and static row alone, for when it has no
+     * matching rows, if the static row has live data and satisfies one of the given static expressions, and the
+     * partition key satisfies the given partition key expressions, or {@code null}. The coordinator holds the
+     * partitions whose merged static row has no live data until it reaches one that has some, so a static row with
+     * only deletions isn't returned. Like the rows that don't match, the markers are left out.
+     */
+    @Nullable
+    private static UnfilteredRowIterator staticRowOrNull(UnfilteredRowIterator partition,
+                                                         Row staticRow,
+                                                         List<Expression> staticExpressions,
+                                                         List<Expression> partitionKeyExpressions,
+                                                         TableMetadata metadata,
+                                                         long nowInSec)
+    {
+        if (!staticRow.hasLiveData(nowInSec, metadata.enforceStrictLiveness()))
+            return null;
+
+        for (Expression e : partitionKeyExpressions)
+            if (!e.isSatisfiedBy(metadata, partition.partitionKey(), staticRow, nowInSec))
+                return null;
+
+        for (Expression e : staticExpressions)
+        {
+            if (e.isSatisfiedBy(metadata, partition.partitionKey(), staticRow, nowInSec))
+                return UnfilteredRowIterators.noRowsIterator(metadata,
+                                                             partition.partitionKey(),
+                                                             staticRow,
+                                                             partition.partitionLevelDeletion(),
+                                                             partition.isReverseOrder());
+        }
+        return null;
+    }
+
+    /**
+     * @param staticCandidates whether to return partitions without matching rows as their static row alone (see
+     *                         {@link #canReturnStaticCandidates()}), only for unfiltered partitions
+     */
+    protected Transformation<BaseRowIterator<?>> filter(TableMetadata metadata, long nowInSec, boolean staticCandidates)
+    {
+        List<Expression> staticCandidateExpressions = staticCandidates ? staticExpressions() : null;
+        List<Expression> partitionKeyExpressions = staticCandidates ? topLevelPartitionKeyExpressions() : null;
+
+        if (root.hasMixedDisjunction())
+            return filterWithStaticRow(metadata, nowInSec, staticCandidateExpressions, partitionKeyExpressions);
+
         FilterElement partitionLevelOperation = root.partitionLevelTree();
         FilterElement rowLevelOperation = root.rowLevelTree();
 
-        final boolean filterNonStaticColumns = !rowLevelOperation.isEmpty();
+        // A tree can have children without expressions, e.g. after SAI removed the expressions it handles from a
+        // disjunction. Those are always satisfied, so they don't make a partition without matching rows a non-match.
+        final boolean filterNonStaticColumns = rowLevelOperation.hasExpressions();
 
         return new Transformation<>()
         {
             DecoratedKey pk;
+            boolean hasMatchingRow;
 
             @Override
             protected BaseRowIterator<?> applyToPartition(BaseRowIterator<?> partition)
             {
                 pk = partition.partitionKey();
+                hasMatchingRow = false;
 
                 // Short-circuit all partitions that won't match based on static and partition keys
+                Row staticRow = Rows.EMPTY_STATIC_ROW;
                 if (!partitionLevelOperation.isEmpty())
                 {
                     // If we purge deletions when reconciliation is required, we hide information replica filtering
                     // protection would require to filter rows that are no longer matches at the coordinator.
-                    Row staticRow = needsReconciliation() ? partition.staticRow() : partition.staticRow().purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.enforceStrictLiveness());
+                    staticRow = needsReconciliation() ? partition.staticRow() : partition.staticRow().purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.enforceStrictLiveness());
 
                     // A null static row here just means the static row itself has nothing live left to offer, but we
                     // still need to evaluate expressions against partition key columns.
@@ -599,8 +735,13 @@ public class RowFilter
 
                     if (!partitionLevelOperation.isSatisfiedBy(metadata, partition.partitionKey(), staticRow, nowInSec))
                     {
+                        UnfilteredRowIterator candidate = staticCandidateExpressions == null
+                                                          ? null
+                                                          : staticRowOrNull((UnfilteredRowIterator) partition, staticRow,
+                                                                            staticCandidateExpressions, partitionKeyExpressions,
+                                                                            metadata, nowInSec);
                         partition.close();
-                        return null;
+                        return candidate;
                     }
                 }
 
@@ -608,13 +749,18 @@ public class RowFilter
                                               ? Transformation.apply((UnfilteredRowIterator) partition, this)
                                               : Transformation.apply((RowIterator) partition, this);
 
-                if (filterNonStaticColumns && !iterator.hasNext())
-                {
-                    iterator.close();
-                    return null;
-                }
+                // hasNext() reads ahead the first content that passes the filter: the usual partition, where that
+                // is a row, is returned as it is
+                if (!filterNonStaticColumns || (iterator.hasNext() && hasMatchingRow))
+                    return iterator;
 
-                return iterator;
+                UnfilteredRowIterator candidate = staticCandidateExpressions == null
+                                                  ? null
+                                                  : staticRowOrNull((UnfilteredRowIterator) partition, staticRow,
+                                                                    staticCandidateExpressions, partitionKeyExpressions,
+                                                                    metadata, nowInSec);
+                BaseRowIterator<?> withRows = withRowsOrNull(iterator);
+                return withRows != null ? withRows : candidate;
             }
 
             @Override
@@ -630,9 +776,172 @@ public class RowFilter
                 if (!rowLevelOperation.isSatisfiedBy(metadata, pk, purged, nowInSec))
                     return null;
 
+                hasMatchingRow = true;
                 return row;
             }
         };
+    }
+
+    /**
+     * The filter for a tree with a disjunction of expressions on static columns and expressions on other columns,
+     * such as {@code v = 1 OR s = 2}. Such a tree can't be split into a partition-level tree, checked against the
+     * static row, and a row-level tree, checked against each row, because a row satisfies the disjunction if either
+     * side does, not only if both do. So each row is checked against the whole tree, taking the values of static
+     * columns from the static row. A partition without matching rows is kept, for its static row, only if its static
+     * row alone satisfies the tree, as for a partition without rows. This is how SAI's {@code FilterTree} evaluates
+     * the same tree on the replicas. A replica can also return it as its static row alone, for the coordinator to
+     * reconcile (see {@link #canReturnStaticCandidates()}).
+     */
+    private Transformation<BaseRowIterator<?>> filterWithStaticRow(TableMetadata metadata,
+                                                                   long nowInSec,
+                                                                   @Nullable List<Expression> staticCandidateExpressions,
+                                                                   @Nullable List<Expression> partitionKeyExpressions)
+    {
+        return new Transformation<>()
+        {
+            DecoratedKey pk;
+            Row staticRow;
+
+            @Override
+            protected BaseRowIterator<?> applyToPartition(BaseRowIterator<?> partition)
+            {
+                pk = partition.partitionKey();
+                // As in filter(), the static row is purged when the read doesn't need reconciliation, so that a
+                // deleted or expired element of a static collection doesn't count as an element; for a read that
+                // needs it, the expressions skip the cells that aren't live.
+                staticRow = partition.staticRow();
+                if (!needsReconciliation())
+                {
+                    staticRow = staticRow.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.enforceStrictLiveness());
+                    if (staticRow == null)
+                        staticRow = Rows.EMPTY_STATIC_ROW;
+                }
+
+                BaseRowIterator<?> iterator = partition instanceof UnfilteredRowIterator
+                                              ? Transformation.apply((UnfilteredRowIterator) partition, this)
+                                              : Transformation.apply((RowIterator) partition, this);
+
+                if (root.isSatisfiedByStaticRow(metadata, pk, staticRow, nowInSec))
+                    return iterator;
+
+                // The static row doesn't match on its own, so the partition is only a match if one of its live rows
+                // is: markers and rows without live data alone would make it look like a match for its static row.
+                // Withholding it doesn't hide its deletions from a coordinator that reconciles (replica filtering
+                // protection reads it again from the silent replicas), but a returned partition keeps all of them.
+                // A read that needs no reconciliation drops them.
+                if (iterator instanceof UnfilteredRowIterator)
+                {
+                    UnfilteredRowIterator candidate = staticCandidateExpressions == null
+                                                      ? null
+                                                      : staticRowOrNull((UnfilteredRowIterator) partition, staticRow,
+                                                                        staticCandidateExpressions, partitionKeyExpressions,
+                                                                        metadata, nowInSec);
+                    UnfilteredRowIterator withRows = UnfilteredRowIterators.withLiveRowsOrNull((UnfilteredRowIterator) iterator,
+                                                                                               needsReconciliation(),
+                                                                                               nowInSec,
+                                                                                               metadata.enforceStrictLiveness(),
+                                                                                               null,
+                                                                                               null);
+                    return withRows != null ? withRows : candidate;
+                }
+
+                return withRowsOrNull(iterator);
+            }
+
+            @Override
+            public Row applyToRow(Row row)
+            {
+                // If we purge deletions when reconciliation is required, we hide information replica filtering
+                // protection would require to filter rows that are no longer matches are the coordinator.
+                Row purged = needsReconciliation() ? row : row.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.enforceStrictLiveness());
+
+                if (purged == null)
+                    return null;
+
+                if (!root.isSatisfiedBy(metadata, pk, purged, staticRow, nowInSec))
+                    return null;
+
+                return row;
+            }
+        };
+    }
+
+    /**
+     * Returns the given filtered partition if it has rows, or closes it and returns {@code null} if it doesn't.
+     * <p>
+     * The range tombstone markers of an unfiltered partition aren't rows, so the partition doesn't have rows just
+     * because it has more contents: the markers before its first row are read ahead, and returned before that row, or
+     * dropped with the partition if it has no rows. Otherwise a partition whose rows all fail the filter, but which has
+     * a range deletion, would be returned with its static row, although that row doesn't satisfy the filter either.
+     *
+     * @param partition a partition filtered by this filter
+     * @return the partition, or {@code null} if it has no rows
+     */
+    @Nullable
+    private static BaseRowIterator<?> withRowsOrNull(BaseRowIterator<?> partition)
+    {
+        if (partition instanceof UnfilteredRowIterator)
+        {
+            UnfilteredRowIterator unfiltered = (UnfilteredRowIterator) partition;
+            List<Unfiltered> markers = null;
+            while (unfiltered.hasNext())
+            {
+                Unfiltered next = unfiltered.next();
+                if (next.isRow() && markers == null)
+                    return new PrefixedPartition(unfiltered, Collections.singletonList(next));
+
+                if (markers == null)
+                    markers = new ArrayList<>();
+                markers.add(next);
+
+                if (next.isRow())
+                    return new PrefixedPartition(unfiltered, markers);
+            }
+        }
+        else if (partition.hasNext())
+        {
+            return partition;
+        }
+
+        partition.close();
+        return null;
+    }
+
+    /**
+     * A partition whose first contents have already been read from it.
+     */
+    private static class PrefixedPartition extends AbstractUnfilteredRowIterator
+    {
+        private final UnfilteredRowIterator partition;
+        private final Iterator<Unfiltered> prefix;
+
+        PrefixedPartition(UnfilteredRowIterator partition, List<Unfiltered> prefix)
+        {
+            super(partition.metadata(),
+                  partition.partitionKey(),
+                  partition.partitionLevelDeletion(),
+                  partition.columns(),
+                  partition.staticRow(),
+                  partition.isReverseOrder(),
+                  partition.stats());
+            this.partition = partition;
+            this.prefix = prefix.iterator();
+        }
+
+        @Override
+        protected Unfiltered computeNext()
+        {
+            if (prefix.hasNext())
+                return prefix.next();
+
+            return partition.hasNext() ? partition.next() : endOfData();
+        }
+
+        @Override
+        public void close()
+        {
+            partition.close();
+        }
     }
 
     /**
@@ -645,7 +954,22 @@ public class RowFilter
      */
     public UnfilteredPartitionIterator filter(UnfilteredPartitionIterator iter, long nowInSec)
     {
-        return root.isEmpty() ? iter : Transformation.apply(iter, filter(iter.metadata(), nowInSec));
+        return filter(iter, nowInSec, false);
+    }
+
+    /**
+     * Filters the provided iterator so that only the row satisfying the expression of this filter
+     * are included in the resulting iterator.
+     *
+     * @param iter the iterator to filter
+     * @param nowInSec the time of query in seconds.
+     * @param staticCandidates whether to return partitions without matching rows as their static row alone (see
+     *                         {@link #canReturnStaticCandidates()})
+     * @return the filtered iterator.
+     */
+    public UnfilteredPartitionIterator filter(UnfilteredPartitionIterator iter, long nowInSec, boolean staticCandidates)
+    {
+        return root.isEmpty() ? iter : Transformation.apply(iter, filter(iter.metadata(), nowInSec, staticCandidates));
     }
 
     /**
@@ -658,7 +982,7 @@ public class RowFilter
      */
     public PartitionIterator filter(PartitionIterator iter, TableMetadata metadata, long nowInSec)
     {
-        return root.isEmpty() ? iter : Transformation.apply(iter, filter(metadata, nowInSec));
+        return root.isEmpty() ? iter : Transformation.apply(iter, filter(metadata, nowInSec, false));
     }
 
     /**
@@ -1023,8 +1347,18 @@ public class RowFilter
                 {
                     // Optimization:
                     // if there is one child, we can just add it directly to the current FilterElement,
-                    // making the result tree flatter
-                    current.children.add(builder.current.children.get(0));
+                    // making the result tree flatter, and a disjunction (such as an IN of analyzer matches) adds
+                    // its expressions and children, as the equivalent OR would
+                    FilterElement child = builder.current.children.get(0);
+                    if (child.isDisjunction)
+                    {
+                        current.expressions.addAll(child.expressions);
+                        current.children.addAll(child.children);
+                    }
+                    else
+                    {
+                        current.children.add(child);
+                    }
                 }
                 else
                 {
@@ -1060,6 +1394,35 @@ public class RowFilter
         }
 
         /**
+         * Adds the disjunction of the simple filter expressions of the given values to this builder.
+         *
+         * @param def the filtered column
+         * @param op the filtering operator, shouldn't be {@link Operator#ANN}.
+         * @param values the filtered values, at least one
+         */
+        public void addDisjunction(ColumnMetadata def, Operator op, List<ByteBuffer> values)
+        {
+            assert !values.isEmpty() : "A disjunction of no expressions would match every row";
+
+            // a single value needs no disjunction
+            if (values.size() == 1)
+            {
+                add(def, op, values.get(0));
+                return;
+            }
+
+            assert op != Operator.ANN : "ANN expressions should be added with the addANNExpression method";
+            FilterElement.Builder builder = new FilterElement.Builder(true);
+            for (ByteBuffer value : values)
+            {
+                SimpleExpression expression = new SimpleExpression(def, op, value, analyzer(def, op, value), null);
+                expression.validate();
+                builder.expressions.add(expression);
+            }
+            current.children.add(builder.build());
+        }
+
+        /**
          * Adds the specified ANN expression to this builder.
          *
          * @param def the column for ANN ordering
@@ -1079,6 +1442,10 @@ public class RowFilter
         @Nullable
         private Index.Analyzer analyzer(ColumnMetadata def, Operator op, ByteBuffer value)
         {
+            // an IN on an analyzed index is sent as a disjunction of analyzer matches, so an IN compares raw values
+            if (op == Operator.IN)
+                return null;
+
             return indexRegistry == null ? null : indexRegistry.getAnalyzerFor(def, op, value, indexHints).orElse(null);
         }
 
@@ -1212,6 +1579,21 @@ public class RowFilter
             return false;
         }
 
+        private boolean requiresIndex(boolean ignoreAnalyzers)
+        {
+            for (Expression expression : expressions)
+            {
+                if (ignoreAnalyzers ? expression.hasIndexOnlyOperator() : expression.requiresIndex())
+                    return true;
+            }
+            for (FilterElement child : children)
+            {
+                if (child.requiresIndex(ignoreAnalyzers))
+                    return true;
+            }
+            return false;
+        }
+
         private List<Expression> traversedExpressions()
         {
             List<Expression> allExpressions = new ArrayList<>(expressions);
@@ -1314,6 +1696,140 @@ public class RowFilter
         public int size()
         {
             return expressions.size() + children.stream().mapToInt(FilterElement::size).sum();
+        }
+
+        /**
+         * Whether a disjunction in this tree has both expressions on static or partition key columns and expressions
+         * on other columns, so that the tree can't be split into a {@link #partitionLevelTree()} and a
+         * {@link #rowLevelTree()}.
+         */
+        public boolean hasMixedDisjunction()
+        {
+            if (isDisjunction && hasExpression(true) && hasExpression(false))
+                return true;
+            for (FilterElement child : children)
+                if (child.hasMixedDisjunction())
+                    return true;
+            return false;
+        }
+
+        /**
+         * Whether this tree has any expression, at any level.
+         */
+        public boolean hasExpressions()
+        {
+            if (!expressions.isEmpty())
+                return true;
+            for (FilterElement child : children)
+                if (child.hasExpressions())
+                    return true;
+            return false;
+        }
+
+        /**
+         * Whether the static row of a partition without other rows can satisfy this tree for some values (see
+         * {@link #isSatisfiedByStaticRow}): an expression on a clustering or regular column is never satisfied, and
+         * any other expression can be.
+         */
+        public boolean isSatisfiableByStaticRow()
+        {
+            if (isEmpty())
+                return true;
+            if (isDisjunction)
+            {
+                for (Expression e : expressions)
+                    if (!isOnClusteringOrRegularColumn(e))
+                        return true;
+                for (FilterElement child : children)
+                    if (child.isSatisfiableByStaticRow())
+                        return true;
+                return false;
+            }
+            else
+            {
+                for (Expression e : expressions)
+                    if (isOnClusteringOrRegularColumn(e))
+                        return false;
+                for (FilterElement child : children)
+                    if (!child.isSatisfiableByStaticRow())
+                        return false;
+                return true;
+            }
+        }
+
+        private static boolean isOnClusteringOrRegularColumn(Expression expression)
+        {
+            ColumnMetadata column = expression.column();
+            return column.isClusteringColumn() || column.isRegular();
+        }
+
+        private boolean hasExpression(boolean partitionLevel)
+        {
+            for (Expression e : expressions)
+                if ((e.column.isStatic() || e.column.isPartitionKey()) == partitionLevel)
+                    return true;
+            for (FilterElement child : children)
+                if (child.hasExpression(partitionLevel))
+                    return true;
+            return false;
+        }
+
+        /**
+         * Whether a row satisfies this tree, taking the values of static columns from the given static row.
+         */
+        public boolean isSatisfiedBy(TableMetadata table, DecoratedKey key, Row row, Row staticRow, long nowInSec)
+        {
+            return isSatisfiedByRowOrStaticRow(table, key, row, staticRow, nowInSec);
+        }
+
+        /**
+         * Whether the static row of a partition without other rows satisfies this tree, as the only row of the
+         * partition: an expression on a regular or clustering column is never satisfied, since that row has no value
+         * for them.
+         */
+        public boolean isSatisfiedByStaticRow(TableMetadata table, DecoratedKey key, Row staticRow, long nowInSec)
+        {
+            return isSatisfiedByRowOrStaticRow(table, key, null, staticRow, nowInSec);
+        }
+
+        private boolean isSatisfiedByRowOrStaticRow(TableMetadata table, DecoratedKey key, @Nullable Row row, Row staticRow, long nowInSec)
+        {
+            if (isEmpty())
+                return true;
+            if (isDisjunction)
+            {
+                for (Expression e : expressions)
+                    if (isSatisfiedByRowOrStaticRow(e, table, key, row, staticRow, nowInSec))
+                        return true;
+                for (FilterElement child : children)
+                    if (child.isSatisfiedByRowOrStaticRow(table, key, row, staticRow, nowInSec))
+                        return true;
+                return false;
+            }
+            else
+            {
+                for (Expression e : expressions)
+                    if (!isSatisfiedByRowOrStaticRow(e, table, key, row, staticRow, nowInSec))
+                        return false;
+                for (FilterElement child : children)
+                    if (!child.isSatisfiedByRowOrStaticRow(table, key, row, staticRow, nowInSec))
+                        return false;
+                return true;
+            }
+        }
+
+        private static boolean isSatisfiedByRowOrStaticRow(Expression e,
+                                                           TableMetadata table,
+                                                           DecoratedKey key,
+                                                           @Nullable Row row,
+                                                           Row staticRow,
+                                                           long nowInSec)
+        {
+            if (e.column.isStatic())
+                return e.isSatisfiedBy(table, key, staticRow, nowInSec);
+            if (e.column.isPartitionKey())
+                return e.isSatisfiedBy(table, key, row == null ? staticRow : row, nowInSec);
+            return row != null && e.isSatisfiedBy(table, key, row, nowInSec);
         }
 
         public boolean isSatisfiedBy(TableMetadata table, DecoratedKey key, Row row, long nowInSec)
@@ -1729,6 +2245,10 @@ public class RowFilter
             if (operator == Operator.ANALYZER_MATCHES)
                 return isAnalyzedEquality(expression.column()) ? null : "The : operator (and = on an analyzed index)";
 
+            // nodes below DS 10 compare the raw values of !=
+            if (operator == Operator.NEQ && expression.analyzer() != null)
+                return "A != or NOT IN on an analyzed index";
+
             if (!operator.isDataStaxOnly())
                 return null;
 
@@ -1813,6 +2333,25 @@ public class RowFilter
         public Index.Analyzer analyzer()
         {
             return null;
+        }
+
+        /**
+         * Whether only an index can evaluate this expression (see {@link Operator#requiresIndex()}). The analyzer match
+         * operator can be evaluated with the analyzer this expression was given, the one of this node's index on the
+         * column.
+         */
+        public boolean requiresIndex()
+        {
+            return operator.requiresIndex() && !(operator == Operator.ANALYZER_MATCHES && analyzer() != null);
+        }
+
+        /**
+         * Whether this expression has an operator that only an index can evaluate (see {@link Operator#requiresIndex()}),
+         * with or without an analyzer.
+         */
+        public boolean hasIndexOnlyOperator()
+        {
+            return operator.requiresIndex();
         }
 
         public boolean isOrderingExpression()
@@ -2096,7 +2635,10 @@ public class RowFilter
                     case SIMPLE:
                         ByteBuffer value = ByteBufferUtil.readWithShortLength(in);
                         ANNOptions annOptions = operator == Operator.ANN ? ANNOptions.serializer.deserialize(in, version) : null;
-                        Index.Analyzer analyzer = indexRegistry.getAnalyzerFor(column, operator, value, indexHints).orElse(null);
+                        // nodes below DS 10 compare the raw values of !=
+                        Index.Analyzer analyzer = operator == Operator.IN || (operator == Operator.NEQ && version < MessagingService.VERSION_DS_10)
+                                                  ? null
+                                                  : indexRegistry.getAnalyzerFor(column, operator, value, indexHints).orElse(null);
                         return new SimpleExpression(column, operator, value, analyzer, annOptions);
                     case MAP_COMPARISON:
                         ByteBuffer key = ByteBufferUtil.readWithShortLength(in);
@@ -2205,6 +2747,7 @@ public class RowFilter
             switch (operator)
             {
                 case EQ:
+                case NEQ:
                 case IN:
                 case NOT_IN:
                 case LT:
@@ -2231,7 +2774,6 @@ public class RowFilter
                             return isSatisfiedBy(column.type, foundValue);
                         }
                     }
-                case NEQ:
                 case LIKE_PREFIX:
                 case LIKE_SUFFIX:
                 case LIKE_CONTAINS:
@@ -2280,6 +2822,10 @@ public class RowFilter
                         {
                             List<ByteBuffer> elementTokens = analyzer.indexedTokens(elementValue);
                             List<ByteBuffer> queriedTokens = analyzer.queriedTokens();
+                            // A value the analyzer makes no terms of (such as '' for a tokenizing analyzer) is held by
+                            // no element, as the index finds no term for it, rather than by all of them
+                            if (queriedTokens.isEmpty())
+                                return false;
                             if (Operator.ANALYZER_MATCHES.isSatisfiedByAnalyzed(elementType, elementTokens, queriedTokens))
                                 return true;
                         }
@@ -2308,7 +2854,11 @@ public class RowFilter
             {
                 if (analyzer != null)
                 {
-                    for (Cell<?> cell : row.getComplexColumnData(column))
+                    // A row without the map has no keys
+                    ComplexColumnData complexData = row.getComplexColumnData(column);
+                    if (complexData == null)
+                        return false;
+                    for (Cell<?> cell : complexData)
                     {
                         if (!cell.isLive(nowInSec))
                             continue;
@@ -2317,6 +2867,9 @@ public class RowFilter
                         ByteBuffer elementValue = cell.path().get(0);
                         List<ByteBuffer> elementTokens = analyzer.indexedTokens(elementValue);
                         List<ByteBuffer> queriedTokens = analyzer.queriedTokens();
+                        // As in contains(): a value of no terms is no key's
+                        if (queriedTokens.isEmpty())
+                            return false;
                         if (Operator.ANALYZER_MATCHES.isSatisfiedByAnalyzed(elementType, elementTokens, queriedTokens))
                             return true;
                     }
@@ -2427,6 +2980,22 @@ public class RowFilter
             checkBindValueSet(key, "Unsupported unset map key for column %s", column.name);
             checkNotNull(value, "Unsupported null map value for column %s", column.name);
             checkBindValueSet(value, "Unsupported unset map value for column %s", column.name);
+        }
+
+        /**
+         * @return the map key this expression compares the value of
+         */
+        public ByteBuffer getMapKey()
+        {
+            return key;
+        }
+
+        /**
+         * @return the value the map value at {@link #getMapKey()} is compared to
+         */
+        public ByteBuffer getMapValue()
+        {
+            return value;
         }
 
         @Override
@@ -2870,6 +3439,19 @@ public class RowFilter
         protected UserExpression(ColumnMetadata column, Operator operator, ByteBuffer value)
         {
             super(column, operator, value);
+        }
+
+        // a user expression evaluates itself, whatever its operator
+        @Override
+        public boolean requiresIndex()
+        {
+            return false;
+        }
+
+        @Override
+        public boolean hasIndexOnlyOperator()
+        {
+            return false;
         }
 
         @Override

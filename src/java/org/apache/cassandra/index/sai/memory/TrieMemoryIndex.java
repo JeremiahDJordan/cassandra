@@ -26,14 +26,17 @@ package org.apache.cassandra.index.sai.memory;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.math.MathContext;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashSet;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableSet;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.concurrent.atomic.LongAdder;
@@ -60,7 +63,7 @@ import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.sai.IndexContext;
-import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
+import org.apache.cassandra.index.sai.analyzer.ByteLimitedMaterializer;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.disk.v6.TermsDistribution;
@@ -72,6 +75,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeys;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.AbstractGuavaIterator;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.BinaryHeap;
@@ -93,7 +97,7 @@ public class TrieMemoryIndex extends MemoryIndex
     private final LongAdder primaryKeysHeapAllocations;
     private final PrimaryKeysAccumulator primaryKeysAccumulator;
     private final PrimaryKeysRemover primaryKeysRemover;
-    private final boolean analyzerTransformsValue;
+    private final SeenPrimaryKeys seenPrimaryKeys = new SeenPrimaryKeys();
     private final Map<PrimaryKey, Integer> docLengths = new HashMap<>();
     private volatile int indexedRows = 0;
     private volatile long totalTermCount = 0;
@@ -138,7 +142,6 @@ public class TrieMemoryIndex extends MemoryIndex
         this.primaryKeysHeapAllocations = new LongAdder();
         this.primaryKeysAccumulator = new PrimaryKeysAccumulator(primaryKeysHeapAllocations);
         this.primaryKeysRemover = new PrimaryKeysRemover(primaryKeysHeapAllocations);
-        this.analyzerTransformsValue = indexContext.getAnalyzerFactory().create().transformValue();
         this.data = InMemoryTrie.longLivedOrdered(TypeUtil.byteComparableVersionForTermsData(indexContext.version()), TrieMemtable.BUFFER_TYPE, indexContext.columnFamilyStore().readOrdering());
         this.memtable = memtable;
     }
@@ -172,7 +175,8 @@ public class TrieMemoryIndex extends MemoryIndex
                                  LongConsumer offHeapAllocationsTracker)
     {
         final PrimaryKey primaryKey = indexContext.keyFactory().create(key, clustering);
-        applyTransformer(primaryKey, value, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysAccumulator);
+        int tokenCount = applyTransformer(primaryKey, value, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysAccumulator);
+        recordAddedDocLength(primaryKey, tokenCount, onHeapAllocationsTracker);
     }
 
     public synchronized void update(DecoratedKey key,
@@ -183,29 +187,32 @@ public class TrieMemoryIndex extends MemoryIndex
                                     LongConsumer offHeapAllocationsTracker)
     {
         final PrimaryKey primaryKey = indexContext.keyFactory().create(key, clustering);
+
+        // A row has one value here: add the terms of the new value, resetting the frequency of each the first time it
+        // is seen, then remove the row from the old value's terms that the new value doesn't hold. Add before removing
+        // so the row is never missing from the index.
+        primaryKeysAccumulator.seenPrimaryKeys = seenPrimaryKeys;
+        primaryKeysRemover.seenPrimaryKeys = seenPrimaryKeys;
         try
         {
-            if (analyzerTransformsValue)
-            {
-                // Because an update can add and remove the same term, we collect the set of the seen PrimaryKeys
-                // objects touched by the new values and pass it to the remover to prevent removing the PrimaryKey from
-                // the PrimaryKeys object if it was updated during the add part of this update.
-                var seenPrimaryKeys = new HashSet<PrimaryKeys>();
-                primaryKeysAccumulator.setSeenPrimaryKeys(seenPrimaryKeys);
-                primaryKeysRemover.setSeenPrimaryKeys(seenPrimaryKeys);
-            }
-
-            // Add before removing to prevent a period where the value is not available in the index
-            if (newValue != null && newValue.hasRemaining())
-                applyTransformer(primaryKey, newValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysAccumulator);
-            if (oldValue != null && oldValue.hasRemaining())
+            boolean indexesNewValue = TypeUtil.indexesValue(newValue, indexContext.getValidator());
+            int newTokenCount = indexesNewValue
+                                ? applyTransformer(primaryKey, newValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysAccumulator)
+                                : 0;
+            if (TypeUtil.indexesValue(oldValue, indexContext.getValidator()))
                 applyTransformer(primaryKey, oldValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysRemover);
+
+            // The document length is that of the new value, or none if the update indexes no new value
+            if (indexesNewValue)
+                recordUpdatedDocLength(primaryKey, newTokenCount, onHeapAllocationsTracker);
+            else
+                forgetDocLength(primaryKey);
         }
         finally
         {
-            // Return the accumulator and remover to their default state.
-            primaryKeysAccumulator.setSeenPrimaryKeys(null);
-            primaryKeysRemover.setSeenPrimaryKeys(null);
+            primaryKeysAccumulator.seenPrimaryKeys = null;
+            primaryKeysRemover.seenPrimaryKeys = null;
+            seenPrimaryKeys.clear();
         }
     }
 
@@ -217,107 +224,119 @@ public class TrieMemoryIndex extends MemoryIndex
                                     LongConsumer offHeapAllocationsTracker)
     {
         final PrimaryKey primaryKey = indexContext.keyFactory().create(key, clustering);
-        try
+
+        // Add before removing so the row is never missing. Each term counts the occurrences of the row, so removing an
+        // old element releases only its own occurrence. The counts are exact because the memtable index sees each
+        // update once, in memtable order (see Index.Indexer#requiresAtomicUpdates).
+        while (newValues != null && newValues.hasNext())
         {
-            // Because an update can add and remove the same term, we collect the set of the seen PrimaryKeys
-            // objects touched by the new values and pass it to the remover to prevent removing the PrimaryKey from
-            // the PrimaryKeys object if it was updated during the add part of this update.
-            var seenPrimaryKeys = new HashSet<PrimaryKeys>();
-            primaryKeysAccumulator.setSeenPrimaryKeys(seenPrimaryKeys);
-            primaryKeysRemover.setSeenPrimaryKeys(seenPrimaryKeys);
-
-            // Add before removing to prevent a period where the values are not available in the index
-            while (newValues != null && newValues.hasNext())
+            ByteBuffer newValue = newValues.next();
+            if (TypeUtil.indexesValue(newValue, indexContext.getValidator()))
             {
-                ByteBuffer newValue = newValues.next();
-                if (newValue != null && newValue.hasRemaining())
-                    applyTransformer(primaryKey, newValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysAccumulator);
-            }
-
-            while (oldValues != null && oldValues.hasNext())
-            {
-                ByteBuffer oldValue = oldValues.next();
-                if (oldValue != null && oldValue.hasRemaining())
-                    applyTransformer(primaryKey, oldValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysRemover);
+                int tokenCount = applyTransformer(primaryKey, newValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysAccumulator);
+                recordAddedDocLength(primaryKey, tokenCount, onHeapAllocationsTracker);
             }
         }
-        finally
+
+        while (oldValues != null && oldValues.hasNext())
         {
-            // Return the accumulator and remover to their default state.
-            primaryKeysAccumulator.setSeenPrimaryKeys(null);
-            primaryKeysRemover.setSeenPrimaryKeys(null);
+            ByteBuffer oldValue = oldValues.next();
+            if (TypeUtil.indexesValue(oldValue, indexContext.getValidator()))
+            {
+                int tokenCount = applyTransformer(primaryKey, oldValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysRemover);
+                if (docLengths.containsKey(primaryKey))
+                    totalTermCount -= tokenCount;
+            }
         }
     }
 
-    private void applyTransformer(PrimaryKey primaryKey,
-                                  ByteBuffer value,
-                                  LongConsumer onHeapAllocationsTracker,
-                                  LongConsumer offHeapAllocationsTracker,
-                                  InMemoryTrie.UpsertTransformer<PrimaryKeys, PrimaryKey> transformer)
+    // Adds or removes the terms of a value of the row with the transformer, and returns the number of terms
+    private int applyTransformer(PrimaryKey primaryKey,
+                                 ByteBuffer value,
+                                 LongConsumer onHeapAllocationsTracker,
+                                 LongConsumer offHeapAllocationsTracker,
+                                 InMemoryTrie.UpsertTransformer<PrimaryKeys, PrimaryKey> transformer)
     {
-        AbstractAnalyzer analyzer = indexContext.getAnalyzerFactory().create();
-        try
+        // The terms the sstable writers produce (see SegmentBuilder#analyzeAndAdd), so a value is indexed the same way
+        // in memtables and sstables.
+        value = indexContext.asIndexTerm(value);
+        List<ByteBuffer> terms = ByteLimitedMaterializer.materializeTokens(indexContext.getAnalyzerFactory().create(), value, indexContext, primaryKey);
+        final long initialSizeOnHeap = data.usedSizeOnHeap();
+        final long initialSizeOffHeap = data.usedSizeOffHeap();
+        final long initialPrimaryKeysHeapAllocations = primaryKeysHeapAllocations.longValue();
+
+        int tokenCount = 0;
+        for (ByteBuffer term : terms)
         {
-            value = TypeUtil.asIndexBytes(value, indexContext.getValidator());
-            analyzer.reset(value);
-            final long initialSizeOnHeap = data.usedSizeOnHeap();
-            final long initialSizeOffHeap = data.usedSizeOffHeap();
-            final long initialPrimaryKeysHeapAllocations = primaryKeysHeapAllocations.longValue();
+            if (!indexContext.validateMaxTermSize(primaryKey.partitionKey(), term))
+                continue;
 
-            int tokenCount = 0;
-            while (analyzer.hasNext())
+            tokenCount++;
+
+            // Note that this term is already encoded once by the TypeUtil.encode call above.
+            setMinMaxTerm(term.duplicate());
+
+            final ByteComparable encodedTerm = asByteComparable(term.duplicate());
+
+            try
             {
-                final ByteBuffer term = analyzer.next();
-                if (!indexContext.validateMaxTermSize(primaryKey.partitionKey(), term))
-                    continue;
-
-                tokenCount++;
-
-                // Note that this term is already encoded once by the TypeUtil.encode call above.
-                setMinMaxTerm(term.duplicate());
-
-                final ByteComparable encodedTerm = asByteComparable(term.duplicate());
-
-                try
-                {
-                    data.putSingleton(encodedTerm, primaryKey, transformer, term.remaining() <= MAX_RECURSIVE_KEY_LENGTH);
-                }
-                catch (TrieSpaceExhaustedException e)
-                {
-                    Throwables.throwAsUncheckedException(e);
-                }
+                data.putSingleton(encodedTerm, primaryKey, transformer, term.remaining() <= MAX_RECURSIVE_KEY_LENGTH);
             }
-
-            Object prev = docLengths.put(primaryKey, tokenCount);
-            if (prev != null)
+            catch (TrieSpaceExhaustedException e)
             {
-                // An update first transforms with Accumulator to the new value,
-                // then transforms with Remover from the old value.
-                if (transformer instanceof PrimaryKeysAccumulator)
-                    totalTermCount += tokenCount;
-                if (transformer instanceof PrimaryKeysRemover)
-                    totalTermCount -= tokenCount;
-                // heap used for doc lengths
-                long heapUsed = RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY
-                                + primaryKey.ramBytesUsed() // TODO do we count these bytes?
-                                + Integer.BYTES;
-                onHeapAllocationsTracker.accept(heapUsed);
+                Throwables.throwAsUncheckedException(e);
             }
-            else
-            {
-                indexedRows++;
-                totalTermCount += tokenCount;
-            }
-
-            // memory used by the trie
-            onHeapAllocationsTracker.accept((data.usedSizeOnHeap() - initialSizeOnHeap) +
-                                            (primaryKeysHeapAllocations.longValue() - initialPrimaryKeysHeapAllocations));
-            offHeapAllocationsTracker.accept(data.usedSizeOffHeap() - initialSizeOffHeap);
         }
-        finally
+
+        // memory used by the trie
+        onHeapAllocationsTracker.accept((data.usedSizeOnHeap() - initialSizeOnHeap) +
+                                        (primaryKeysHeapAllocations.longValue() - initialPrimaryKeysHeapAllocations));
+        offHeapAllocationsTracker.accept(data.usedSizeOffHeap() - initialSizeOffHeap);
+        return tokenCount;
+    }
+
+    // A row with several values (collection elements) has the document length of the last; only BM25 uses it
+    private void recordAddedDocLength(PrimaryKey primaryKey, int tokenCount, LongConsumer onHeapAllocationsTracker)
+    {
+        Integer previous = docLengths.put(primaryKey, tokenCount);
+        totalTermCount += tokenCount;
+        if (previous == null)
+            indexedRows++;
+        else
+            onHeapAllocationsTracker.accept(docLengthHeapSize(primaryKey));
+    }
+
+    // Only the new value of an update sets the document length
+    private void recordUpdatedDocLength(PrimaryKey primaryKey, int tokenCount, LongConsumer onHeapAllocationsTracker)
+    {
+        Integer previous = docLengths.put(primaryKey, tokenCount);
+        if (previous == null)
         {
-            analyzer.end();
+            indexedRows++;
+            totalTermCount += tokenCount;
         }
+        else
+        {
+            totalTermCount += tokenCount - previous;
+            onHeapAllocationsTracker.accept(docLengthHeapSize(primaryKey));
+        }
+    }
+
+    private void forgetDocLength(PrimaryKey primaryKey)
+    {
+        Integer previous = docLengths.remove(primaryKey);
+        if (previous != null)
+        {
+            indexedRows--;
+            totalTermCount -= previous;
+        }
+    }
+
+    private static long docLengthHeapSize(PrimaryKey primaryKey)
+    {
+        return RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY
+               + primaryKey.ramBytesUsed() // TODO do we count these bytes?
+               + Integer.BYTES;
     }
 
     @Override
@@ -407,35 +426,33 @@ public class TrieMemoryIndex extends MemoryIndex
     {
         final ByteComparable prefix = expression.lower == null ? ByteComparable.EMPTY : asByteComparable(expression.lower.value.encoded);
         final PrimaryKeys primaryKeys = data.get(prefix);
-        if (primaryKeys == null || primaryKeys.keys().isEmpty())
-        {
+        if (primaryKeys == null)
             return KeyRangeIterator.empty();
-        }
-        return new FilteringKeyRangeIterator(new SortedSetKeyRangeIterator(primaryKeys.keys()), keyRange);
+
+        SortedSetKeyRangeIterator keys = SortedSetKeyRangeIterator.create(primaryKeys, mayHaveStaticKeys(), indexContext.keyFactory());
+        return keys == null ? KeyRangeIterator.empty() : new FilteringKeyRangeIterator(keys, keyRange);
+    }
+
+    // Only an index on a static or partition key column of a table with static columns holds static row keys; checked
+    // when a search starts, as a static column can be added during the lifetime of the memtable
+    private boolean mayHaveStaticKeys()
+    {
+        ColumnMetadata column = indexContext.getDefinition();
+        return (column.isStatic() || column.isPartitionKey()) && indexContext.columnFamilyStore().metadata().hasStaticColumns();
     }
 
     /**
-     * Accumulator that adds a primary key to the primary keys set.
+     * Accumulator that adds an occurrence of a primary key to the primary keys set; its frequency counts them.
      */
     static class PrimaryKeysAccumulator implements InMemoryTrie.UpsertTransformer<PrimaryKeys, PrimaryKey>
     {
         private final LongAdder heapAllocations;
-        private HashSet<PrimaryKeys> seenPrimaryKeys;
+        // the terms of the new single value seen so far during an update (under the lock of the TrieMemoryIndex)
+        private SeenPrimaryKeys seenPrimaryKeys;
 
         PrimaryKeysAccumulator(LongAdder heapAllocations)
         {
             this.heapAllocations = heapAllocations;
-        }
-
-        /**
-         * Set the PrimaryKeys set to check for each PrimaryKeys object updated by this transformer.
-         * Warning: This method is not thread-safe and should only be called from within the synchronized block
-         * of the TrieMemoryIndex class.
-         * @param seenPrimaryKeys the set of PrimaryKeys objects updated so far
-         */
-        private void setSeenPrimaryKeys(HashSet<PrimaryKeys> seenPrimaryKeys)
-        {
-            this.seenPrimaryKeys = seenPrimaryKeys;
         }
 
         @Override
@@ -447,42 +464,24 @@ public class TrieMemoryIndex extends MemoryIndex
                 heapAllocations.add(PrimaryKeys.unsharedHeapSize());
             }
 
-            // If we are tracking PrimaryKeys via the seenPrimaryKeys set, then we need to reset the
-            // counter on the first time seeing each PrimaryKeys object since an update means that the
-            // frequency should be reset.
-            boolean shouldResetFrequency = false;
-            if (seenPrimaryKeys != null)
-                shouldResetFrequency = seenPrimaryKeys.add(existing);
-
-            long bytesAdded = shouldResetFrequency ? existing.addAndResetFrequency(neww)
-                                                   : existing.addAndIncrementFrequency(neww);
-            heapAllocations.add(bytesAdded);
+            boolean reset = seenPrimaryKeys != null && seenPrimaryKeys.add(existing);
+            heapAllocations.add(reset ? existing.addAndResetFrequency(neww) : existing.addAndIncrementFrequency(neww));
             return existing;
         }
     }
 
     /**
-     * Transformer that removes a primary key from the primary keys set, if present.
+     * Transformer that removes an occurrence of a primary key, or the key from the terms a new single value lacks.
      */
     static class PrimaryKeysRemover implements InMemoryTrie.UpsertTransformer<PrimaryKeys, PrimaryKey>
     {
         private final LongAdder heapAllocations;
-        private Set<PrimaryKeys> seenPrimaryKeys;
+        // the terms of the new single value, which keep the key, during an update (under the TrieMemoryIndex lock)
+        private SeenPrimaryKeys seenPrimaryKeys;
 
         PrimaryKeysRemover(LongAdder heapAllocations)
         {
             this.heapAllocations = heapAllocations;
-        }
-
-        /**
-         * Set the set of seenPrimaryKeys.
-         * Warning: This method is not thread-safe and should only be called from within the synchronized block
-         * of the TrieMemoryIndex class.
-         * @param seenPrimaryKeys
-         */
-        private void setSeenPrimaryKeys(Set<PrimaryKeys> seenPrimaryKeys)
-        {
-            this.seenPrimaryKeys = seenPrimaryKeys;
         }
 
         @Override
@@ -491,13 +490,50 @@ public class TrieMemoryIndex extends MemoryIndex
             if (existing == null)
                 return null;
 
-            // This PrimaryKeys object was already seen during the add part of this update,
-            // so we skip removing the PrimaryKey from the PrimaryKeys class.
-            if (seenPrimaryKeys != null && seenPrimaryKeys.contains(existing))
+            if (seenPrimaryKeys != null)
+            {
+                if (!seenPrimaryKeys.contains(existing))
+                    heapAllocations.add(existing.remove(neww));
                 return existing;
-
-            heapAllocations.add(existing.remove(neww));
+            }
+            heapAllocations.add(existing.decrementFrequency(neww));
             return existing;
+        }
+    }
+
+    /**
+     * The primary keys of the terms of the new value seen during a single value update, by identity. A value has one
+     * term unless the index is analyzed, so only the terms after the first take a set.
+     */
+    static class SeenPrimaryKeys
+    {
+        private PrimaryKeys first;
+        private Set<PrimaryKeys> others;
+
+        /** Adds the primary keys of a term, and returns whether they weren't seen yet. */
+        boolean add(PrimaryKeys primaryKeys)
+        {
+            if (first == null)
+            {
+                first = primaryKeys;
+                return true;
+            }
+            if (first == primaryKeys)
+                return false;
+            if (others == null)
+                others = new HashSet<>();
+            return others.add(primaryKeys);
+        }
+
+        boolean contains(PrimaryKeys primaryKeys)
+        {
+            return first == primaryKeys || (others != null && others.contains(primaryKeys));
+        }
+
+        void clear()
+        {
+            first = null;
+            others = null;
         }
     }
 
@@ -602,9 +638,9 @@ public class TrieMemoryIndex extends MemoryIndex
             this.keySets = new SortingSingletonOrSetIterator(keySets);
         }
 
-        static Builder builder(AbstractBounds<PartitionPosition> keyRange, PrimaryKey.Factory factory, int capacity)
+        static Builder builder(AbstractBounds<PartitionPosition> keyRange, PrimaryKey.Factory factory, int capacity, boolean mayHaveStaticKeys)
         {
-            return new Builder(keyRange, factory, capacity);
+            return new Builder(keyRange, factory, capacity, mayHaveStaticKeys);
         }
 
         @Override
@@ -634,28 +670,42 @@ public class TrieMemoryIndex extends MemoryIndex
 
             private final PrimaryKey min;
             private final PrimaryKey max;
+            private final PrimaryKey.Factory factory;
+            private final boolean mayHaveStaticKeys;
             private long count;
 
 
-            Builder(AbstractBounds<PartitionPosition> keyRange, PrimaryKey.Factory factory, int capacity)
+            Builder(AbstractBounds<PartitionPosition> keyRange, PrimaryKey.Factory factory, int capacity, boolean mayHaveStaticKeys)
             {
                 this.min = factory.createTokenOnly(keyRange.left.getToken());
                 this.max = factory.createTokenOnly(keyRange.right.getToken());
+                this.factory = factory;
+                this.mayHaveStaticKeys = mayHaveStaticKeys;
                 this.keySets = new ArrayList<>(capacity);
             }
 
             public void add(PrimaryKeys primaryKeys)
             {
-                if (primaryKeys.isEmpty())
+                PrimaryKey first = primaryKeys.first();
+                if (first == null)
                     return;
 
-                int size = primaryKeys.size();
-                SortedSet<PrimaryKey> keys = primaryKeys.keys();
-                if (size == 1)
-                    keySets.add(keys.first());
-                else
-                    keySets.add(new SortedSetKeyRangeIterator(keys, min, max, size));
+                NavigableSet<PrimaryKey> keys = primaryKeys.keys();
+                if (keys.higher(first) == null)
+                {
+                    keySets.add(first);
+                    count++;
+                    return;
+                }
 
+                // the keys may have changed since first(): the item takes its first key from the iterator it continues
+                Iterator<PrimaryKey> iterator = keys.iterator();
+                if (!iterator.hasNext())
+                    return;
+
+                // the size can be 0 while keys are moved
+                long size = Math.max(1, primaryKeys.size());
+                keySets.add(new SortedSetKeyRangeIterator(keys, iterator, iterator.next(), min, max, size, mayHaveStaticKeys, factory));
                 count += size;
             }
 
@@ -678,48 +728,148 @@ public class TrieMemoryIndex extends MemoryIndex
 
     static class SortedSetKeyRangeIterator extends KeyRangeIterator
     {
+        // whether the bounds were read from the set, which can gain keys outside them
+        private final boolean boundedBySet;
+        // whether the set can hold keys of static rows, see mayHaveStaticKeys()
+        private final boolean mayHaveStaticKeys;
+        private final PrimaryKey.Factory keyFactory;
         private SortedSet<PrimaryKey> primaryKeySet;
         private Iterator<PrimaryKey> iterator;
         private PrimaryKey lastComputedKey;
+        // the lower bound of primaryKeySet, set by the last skip
+        private PrimaryKey skippedTo;
+        // whether keys are checked against the minimum: until the iterator returns its first key
+        private boolean checkMinimum;
 
-        public SortedSetKeyRangeIterator(SortedSet<PrimaryKey> source)
+        /**
+         * Returns an iterator over the keys of the set, bounded by its first and last keys, or null if it is empty.
+         */
+        static @Nullable SortedSetKeyRangeIterator create(PrimaryKeys keys, boolean mayHaveStaticKeys, PrimaryKey.Factory keyFactory)
         {
-            super(source.first(), source.last(), source.size());
-            this.primaryKeySet = source;
+            // a key present across both reads is between them: there is none if they are absent or inverted
+            PrimaryKey min = keys.first();
+            PrimaryKey max = min == null ? null : keys.last();
+            if (max == null || keys.keys().comparator().compare(min, max) > 0)
+                return null;
+
+            // the size can be 0 while keys are moved
+            return new SortedSetKeyRangeIterator(keys.keys(), min, max, Math.max(1, keys.size()), true, mayHaveStaticKeys, keyFactory);
         }
 
-        private SortedSetKeyRangeIterator(SortedSet<PrimaryKey> source, PrimaryKey min, PrimaryKey max, long count)
+        private SortedSetKeyRangeIterator(SortedSet<PrimaryKey> source,
+                                          PrimaryKey min,
+                                          PrimaryKey max,
+                                          long count,
+                                          boolean boundedBySet,
+                                          boolean mayHaveStaticKeys,
+                                          PrimaryKey.Factory keyFactory)
         {
             super(min, max, count);
             this.primaryKeySet = source;
+            this.boundedBySet = boundedBySet;
+            this.mayHaveStaticKeys = mayHaveStaticKeys;
+            this.keyFactory = keyFactory;
         }
 
+        // continues the iterator that read the first key, which the queue of the range search peeks at
+        private SortedSetKeyRangeIterator(SortedSet<PrimaryKey> source,
+                                          Iterator<PrimaryKey> iterator,
+                                          PrimaryKey first,
+                                          PrimaryKey min,
+                                          PrimaryKey max,
+                                          long count,
+                                          boolean mayHaveStaticKeys,
+                                          PrimaryKey.Factory keyFactory)
+        {
+            this(source, min, max, count, false, mayHaveStaticKeys, keyFactory);
+            this.iterator = iterator;
+            this.lastComputedKey = first;
+            this.next = first;
+            this.state = State.READY;
+        }
 
         @Override
         protected PrimaryKey computeNext()
         {
             // Skip can be called multiple times in a row, so defer iterator creation until needed
             if (iterator == null)
+            {
                 iterator = primaryKeySet.iterator();
-            lastComputedKey = iterator.hasNext() ? iterator.next() : endOfData();
-            return lastComputedKey;
+                checkMinimum = boundedBySet;
+            }
+            while (iterator.hasNext())
+            {
+                PrimaryKey key = iterator.next();
+                if (boundedBySet)
+                {
+                    // a key added after the bounds were read can be outside them; the set's order refines compareTo
+                    if (comparator().compare(key, getMaximum()) > 0)
+                        break;
+                    if (checkMinimum && comparator().compare(key, getMinimum()) < 0)
+                        continue;
+                    // later keys of this iterator sort higher
+                    checkMinimum = false;
+                }
+                lastComputedKey = key;
+                return key;
+            }
+            lastComputedKey = null;
+            return endOfData();
         }
 
         @Override
         protected void performSkipTo(PrimaryKey nextKey)
         {
-            // Avoid going backwards
-            if (lastComputedKey != null && nextKey.compareTo(lastComputedKey) <= 0)
+            // Avoid going backwards. This uses the order of the set, in which the STATIC key of a partition sorts
+            // before its WIDE keys, so that after returning the STATIC key we can still skip within its partition.
+            if (lastComputedKey != null && comparator().compare(nextKey, lastComputedKey) <= 0)
                 return;
 
-            // If this set holds static-row keys, convert the skip target to the static form of
-            // the same partition so that tailSet does not skip past the static key.  This mirrors
-            // the identical conversion in PostingListKeyRangeIterator.performSkipTo().
-            if (!primaryKeySet.isEmpty() && primaryKeySet.first().isStaticRow() && !nextKey.isStaticRow())
-                nextKey = nextKey.forStaticRow();
+            if (mayHaveStaticKeys)
+                nextKey = maybeSkipToStaticKey(nextKey);
 
+            // A previous skip that wasn't followed by computeNext() may have gone further already, and tailSet()
+            // throws for a key below the lower bound of a previous tailSet(). Equal keys are not necessarily the same
+            // position: a token-only key compares equal to every key with the same token.
+            if (skippedTo != null && comparator().compare(nextKey, skippedTo) < 0)
+                return;
+
+            skippedTo = nextKey;
             primaryKeySet = primaryKeySet.tailSet(nextKey);
             iterator = null;
+        }
+
+        /**
+         * tailSet(nextKey) would skip past the STATIC key of the target partition, which sorts first (see
+         * PrimaryKey#STATIC_BEFORE_ROWS) and matches the whole partition: skip to it if the set holds it and we
+         * haven't returned it. Not when the set has no STATIC key for that partition: an index on a partition key
+         * holds STATIC and WIDE keys.
+         */
+        private PrimaryKey maybeSkipToStaticKey(PrimaryKey nextKey)
+        {
+            // Check the token first: reading the clustering of the target can load it from disk. Note that contains()
+            // is false for a key outside the bounds of a previous tailSet.
+            if (nextKey.isTokenOnly() || !primaryKeySet.contains(keyFactory.createTokenOnly(nextKey.token())))
+                return nextKey;
+
+            if (nextKey.isStaticRow())
+                return nextKey;
+
+            PrimaryKey staticKey = nextKey.forStaticRow();
+            if (!primaryKeySet.contains(staticKey))
+                return nextKey;
+
+            // don't go back to a STATIC key we have already returned
+            if (lastComputedKey != null && comparator().compare(staticKey, lastComputedKey) <= 0)
+                return nextKey;
+
+            return staticKey;
+        }
+
+        private Comparator<? super PrimaryKey> comparator()
+        {
+            Comparator<? super PrimaryKey> comparator = primaryKeySet.comparator();
+            return comparator == null ? Comparator.naturalOrder() : comparator;
         }
 
         @Override
@@ -769,7 +919,7 @@ public class TrieMemoryIndex extends MemoryIndex
             throw new IllegalStateException("Automaton matching is only supported on non-composite literal indexes");
 
         var capacity = Math.max(MINIMUM_QUEUE_SIZE, lastQueueSize.get());
-        var mergingIteratorBuilder = MergingKeyRangeIterator.builder(keyBounds, indexContext.keyFactory(), capacity);
+        var mergingIteratorBuilder = MergingKeyRangeIterator.builder(keyBounds, indexContext.keyFactory(), capacity, mayHaveStaticKeys());
         lastQueueSize.set(mergingIteratorBuilder.size());
 
         acceptedEntries(subtrie.entrySet().iterator(), automaton).forEachRemaining(entry -> mergingIteratorBuilder.add(entry.getValue()));
@@ -782,7 +932,7 @@ public class TrieMemoryIndex extends MemoryIndex
     private KeyRangeIterator iterateSubtrie(Trie<PrimaryKeys> subtrie, Expression expression, AbstractBounds<PartitionPosition> keyRange)
     {
         var capacity = Math.max(MINIMUM_QUEUE_SIZE, lastQueueSize.get());
-        var mergingIteratorBuilder = MergingKeyRangeIterator.builder(keyBounds, indexContext.keyFactory(), capacity);
+        var mergingIteratorBuilder = MergingKeyRangeIterator.builder(keyBounds, indexContext.keyFactory(), capacity, mayHaveStaticKeys());
         lastQueueSize.set(mergingIteratorBuilder.size());
 
         if (!version.onOrAfter(Version.DB) && TypeUtil.isComposite(expression.validator))
@@ -813,14 +963,6 @@ public class TrieMemoryIndex extends MemoryIndex
             case CONTAINS_KEY:
             case CONTAINS_VALUE:
                 return estimateNumRowsMatchingExact(expression);
-            case NOT_EQ:
-            case NOT_CONTAINS_KEY:
-            case NOT_CONTAINS_VALUE:
-                if (TypeUtil.supportsRounding(expression.validator))
-                    return Memtable.estimateRowCount(memtable);
-                else
-                    // need to clamp at 0, because row count is imprecise
-                    return Math.max(0, Memtable.estimateRowCount(memtable) - estimateNumRowsMatchingExact(expression));
             case RANGE:
                 return estimateNumRowsMatchingRange(expression);
             case PREFIX:
@@ -833,7 +975,10 @@ public class TrieMemoryIndex extends MemoryIndex
     }
 
 
-    private int estimateNumRowsMatchingExact(Expression expression)
+    /**
+     * Returns the number of rows holding the term of the given expression, whatever its operator.
+     */
+    int estimateNumRowsMatchingExact(Expression expression)
     {
         final ByteComparable prefix = expression.lower == null ? ByteComparable.EMPTY : asByteComparable(expression.lower.value.encoded);
         final PrimaryKeys primaryKeys = data.get(prefix);
@@ -978,9 +1123,12 @@ public class TrieMemoryIndex extends MemoryIndex
         assert queryLowerBound.compareTo(queryUpperBound) <= 0
             : "query lower bound (" + queryLowerBound + ") should be less than or equal to query upper bound (" + queryUpperBound + ')';
 
-        double indexRangeSize = indexUpperBound.subtract(indexLowerBound).doubleValue() + Double.MIN_NORMAL;
-        double queryRangeSize = queryUpperBound.subtract(queryLowerBound).doubleValue() + Double.MIN_NORMAL;
-        double selectivity = queryRangeSize / indexRangeSize;
+        MathContext subtraction = TermsDistribution.subtractionContext(indexLowerBound, indexUpperBound, queryLowerBound, queryUpperBound);
+        BigDecimal indexRangeSize = TermsDistribution.subtract(indexUpperBound, indexLowerBound, subtraction);
+        BigDecimal queryRangeSize = TermsDistribution.subtract(queryUpperBound, queryLowerBound, subtraction);
+        double selectivity = indexRangeSize.signum() == 0
+                             ? 1.0
+                             : TermsDistribution.divide(queryRangeSize, indexRangeSize);
         assert selectivity >= 0.0 && selectivity <= 1.0 : "selectivity (" + selectivity + ") should be between 0.0 and 1.0";
         return Math.round(selectivity * indexedRows);
     }
@@ -1033,7 +1181,8 @@ public class TrieMemoryIndex extends MemoryIndex
 
     /**
      * Returns whether the given term range can't contain any term because its bounds are inverted
-     * (e.g. {@code v > 5 AND v < 3}) or equal with at least one exclusive side. A null bound is unbounded.
+     * (e.g. {@code v > 5 AND v < 3}) or equal with at least one exclusive side. A null upper bound is unbounded, and a
+     * null lower bound is the empty term, which sorts before every other term.
      * <p>
      * Trie slices reject out-of-order bounds, so this must be checked before slicing. Equal bounds with one exclusive
      * side would make a valid empty slice, they are also reported here only because they are empty.
@@ -1041,8 +1190,13 @@ public class TrieMemoryIndex extends MemoryIndex
     private boolean isEmptyRange(@Nullable ByteComparable lowerBound, boolean lowerInclusive,
                                  @Nullable ByteComparable upperBound, boolean upperInclusive)
     {
-        if (lowerBound == null || upperBound == null)
+        if (upperBound == null)
             return false;
+        if (lowerBound == null)
+        {
+            lowerBound = ByteComparable.EMPTY;
+            lowerInclusive = true;
+        }
 
         int cmp = ByteComparable.compare(lowerBound, upperBound, data.byteComparableVersion());
         return cmp > 0 || (cmp == 0 && !(lowerInclusive && upperInclusive));

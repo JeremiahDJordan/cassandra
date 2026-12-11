@@ -32,6 +32,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.FileUtils;
@@ -367,6 +368,57 @@ public class ApacheIndexLifecycleTest extends ApacheIndexTester
         assertThat(during).as("Apache files of the dropped index while a stream holds the sstables").isEqualTo(before);
         waitForAssert(() -> assertThat(apacheFilesOf("types_t")).isEmpty(), 30, TimeUnit.SECONDS);
         assertReadFromApacheComponents("types_i");
+    }
+
+    /**
+     * A query holds the readers of an index over Apache components across its DROP and the CREATE of an index of the
+     * same name: CREATE INDEX deletes the files that DROP INDEX left to the readers.
+     */
+    @Test
+    public void testReaderHeldAcrossDropAndCreate() throws Throwable
+    {
+        testReaderHeldAcrossDropAndCreate("CREATE INDEX types_t ON %s(t) USING 'sai'");
+    }
+
+    /**
+     * Same, when the index created with that name isn't a storage-attached index, so nothing deletes the Apache files on
+     * CREATE: the release of the readers must delete them.
+     */
+    @Test
+    public void testReaderHeldAcrossDropAndCreateOfLegacyIndex() throws Throwable
+    {
+        testReaderHeldAcrossDropAndCreate("CREATE INDEX types_t ON %s(t) USING 'legacy_local_table'");
+    }
+
+    private void testReaderHeldAcrossDropAndCreate(String create) throws Throwable
+    {
+        boolean sai = create.contains("'sai'");
+        createTable(TYPES);
+        disableCompaction();
+        createIndex("CREATE INDEX types_t ON %s(t) USING 'sai'");
+        createIndex("CREATE INDEX types_i ON %s(i) USING 'sai'");
+        waitForTableIndexesQueryable();
+        loadApacheSSTables(currentTable(), "types");
+        assertReadFromApacheComponents("types_t", "types_i");
+
+        List<SSTableIndex> held = new ArrayList<>(getIndexContext("types_t").getView().getIndexes());
+        assertThat(held).isNotEmpty();
+        for (SSTableIndex index : held)
+            assertThat(index.reference()).isTrue();
+        try
+        {
+            dropIndex("DROP INDEX %s.types_t");
+            assertThat(apacheFilesOf("types_t")).as("Apache files of the dropped index, left to its readers").isNotEmpty();
+            createIndexAsync(create);
+            if (sai)
+                assertThat(apacheFilesOf("types_t")).as("Apache files of the index's name once it is created").isEmpty();
+        }
+        finally
+        {
+            held.forEach(SSTableIndex::release);
+        }
+        waitForTableIndexesQueryable();
+        waitForAssert(() -> assertThat(apacheFilesOf("types_t")).isEmpty(), 30, TimeUnit.SECONDS);
     }
 
     /** Creates an index with the provided statement while its initial build fails, and returns its name. */

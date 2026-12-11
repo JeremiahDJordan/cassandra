@@ -590,8 +590,8 @@ public class LiteralRangeQueryTest extends SAITester.Versioned
     }
 
     /**
-     * Indexes with an analyzer don't serve ranges and inequalities, as the results of a query must not depend on the
-     * indexes on the column: without one of those, they compare the raw values, as without any index.
+     * Indexes with an analyzer don't serve ranges and inequalities. With ALLOW FILTERING, ranges compare the raw
+     * values, as without any index.
      */
     @Test
     public void testAnalyzedIndexes() throws Throwable
@@ -611,21 +611,20 @@ public class LiteralRangeQueryTest extends SAITester.Versioned
                     assertInvalidMessage("has an index but does not support the operators specified in the query",
                                          "SELECT pk FROM %s WHERE " + range);
 
-                // nor the inequalities, which exclude the raw value and not the rows with one of its terms
+                // nor the inequalities
                 for (String inequality : new String[]{ "v != 'paris'", "v NOT IN ('paris', 'rome')" })
                     assertInvalidMessage("has an index but does not support the operators specified in the query",
                                          "SELECT pk FROM %s WHERE " + inequality);
 
                 assertEquals(options, List.of(2), keys(execute("SELECT pk FROM %s WHERE v >= 'p' ALLOW FILTERING")));
                 assertEquals(options, List.of(1), keys(execute("SELECT pk FROM %s WHERE v < 'p' ALLOW FILTERING")));
-                assertEquals(options, List.of(1), keys(execute("SELECT pk FROM %s WHERE v != 'paris' ALLOW FILTERING")));
             });
         }
     }
 
     /**
-     * An analyzed index doesn't serve != and NOT IN: with ALLOW FILTERING they exclude only the equal values, not
-     * the rows with the same analyzed term. An = on the column can't be combined with them, as on any analyzed index.
+     * An analyzed index doesn't serve != and NOT IN: with ALLOW FILTERING they match the rows that = and IN don't
+     * match. An = on the column can't be combined with them, as on any analyzed index.
      */
     @Test
     public void testAnalyzedIndexInequalities() throws Throwable
@@ -636,12 +635,13 @@ public class LiteralRangeQueryTest extends SAITester.Versioned
         execute("INSERT INTO %s (pk, v) VALUES (2, 'paris')");
         execute("INSERT INTO %s (pk, v) VALUES (3, 'PARIS')");
         execute("INSERT INTO %s (pk, v) VALUES (4, 'rome')");
+        execute("INSERT INTO %s (pk, v) VALUES (5, 'Roma')");
 
         runThenFlushThenCompact(() -> {
             assertEquals(List.of(1, 2, 3), keys(execute("SELECT pk FROM %s WHERE v = 'paris'")));
-            assertEquals(List.of(2, 3, 4), keys(execute("SELECT pk FROM %s WHERE v != 'Paris' ALLOW FILTERING")));
-            assertEquals(List.of(2, 3), keys(execute("SELECT pk FROM %s WHERE v != 'Paris' AND v != 'rome' ALLOW FILTERING")));
-            assertEquals(List.of(1, 3), keys(execute("SELECT pk FROM %s WHERE v NOT IN ('paris', 'rome') ALLOW FILTERING")));
+            assertEquals(List.of(4, 5), keys(execute("SELECT pk FROM %s WHERE v != 'Paris' ALLOW FILTERING")));
+            assertEquals(List.of(5), keys(execute("SELECT pk FROM %s WHERE v != 'Paris' AND v != 'Rome' ALLOW FILTERING")));
+            assertEquals(List.of(5), keys(execute("SELECT pk FROM %s WHERE v NOT IN ('paris', 'ROME') ALLOW FILTERING")));
             assertInvalidMessage("cannot be restricted by other operators if it includes analyzer match",
                                  "SELECT pk FROM %s WHERE v = 'paris' AND v != 'Paris' ALLOW FILTERING");
         });

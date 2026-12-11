@@ -1164,6 +1164,37 @@ public class IndexHintsTest extends CQLTester
     }
 
     @Test
+    public void testMultipleIndexesPerColumnAndMatchInOnAnalyzer()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        String literal = createIndex("CREATE CUSTOM INDEX literal ON %s(v) USING 'StorageAttachedIndex'");
+        String analyzed = createIndex("CREATE CUSTOM INDEX analyzed ON %s(v) USING 'StorageAttachedIndex' " +
+                                      "WITH OPTIONS = { 'equals_behaviour_when_analyzed': 'MATCH', 'index_analyzer': 'standard' }");
+
+        String insert = "INSERT INTO %s (k, v) VALUES (?, ?)";
+        Object[] row1 = new Object[]{ 1, "Richard Strauss" };
+        Object[] row2 = new Object[]{ 2, "Johann Strauss" };
+        Object[] row3 = new Object[]{ 3, "Strauss" };
+        execute(insert, row1);
+        execute(insert, row2);
+        execute(insert, row3);
+
+        // IN queries using the analyzed index should emit the same warning as equality queries
+        String warning = format(AnalyzerEqOperatorSupport.EQ_RESTRICTION_ON_ANALYZED_WARNING, 'v', analyzed);
+
+        // IN is a disjunction of equalities, so it is ambiguous as they are, and the hints disambiguate it the same way
+        for (String query : new String[]{ "SELECT * FROM %s WHERE v IN ('Strauss', 'Bach') ", "SELECT * FROM %s WHERE v IN ('Strauss') " })
+        {
+            assertEqualityPredicateIsAmbiguous(query);
+            assertEqualityPredicateIsAmbiguous(query + "WITH included_indexes={literal,analyzed}");
+            assertThatIndexQueryPlanFor(query + "WITH included_indexes={literal}", row3).selects(literal).doesntWarn();
+            assertThatIndexQueryPlanFor(query + "WITH included_indexes={analyzed}", row1, row2, row3).selects(analyzed).warns(warning);
+            assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={analyzed}", row3).selects(literal).doesntWarn();
+            assertThatIndexQueryPlanFor(query + "WITH excluded_indexes={literal}", row1, row2, row3).selects(analyzed).warns(warning);
+        }
+    }
+
+    @Test
     public void testMultipleIndexesPerColumnAndContains()
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v list<text>)");
@@ -1207,7 +1238,7 @@ public class IndexHintsTest extends CQLTester
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Johann' WITH included_indexes={analyzed}", row1, row2).selects(analyzed).doesntWarn();
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard' WITH included_indexes={analyzed}", row2).selects(analyzed).doesntWarn();
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Debussy' WITH included_indexes={analyzed}").selects(analyzed).doesntWarn();
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard Strauss' WITH included_indexes={analyzed}").selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard Strauss' WITH included_indexes={analyzed}", row1).selects(analyzed).doesntWarn();
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Strauss' WITH included_indexes={analyzed}").selects(analyzed).doesntWarn();
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Johann' WITH included_indexes={analyzed}").selects(analyzed).doesntWarn();
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard' WITH included_indexes={analyzed}", row1).selects(analyzed).doesntWarn();
@@ -1233,7 +1264,7 @@ public class IndexHintsTest extends CQLTester
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Johann' WITH excluded_indexes={literal}").selects(legacy).warns(warning);
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Richard' WITH excluded_indexes={literal}").selects(legacy).warns(warning);
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v CONTAINS 'Debussy' WITH excluded_indexes={literal}").selects(legacy).warns(warning);
-        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard Strauss' WITH excluded_indexes={literal}").selects(analyzed).doesntWarn();
+        assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard Strauss' WITH excluded_indexes={literal}", row1).selects(analyzed).doesntWarn();
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Strauss' WITH excluded_indexes={literal}").selects(analyzed).doesntWarn();
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Johann' WITH excluded_indexes={literal}").selects(analyzed).doesntWarn();
         assertThatIndexQueryPlanFor("SELECT * FROM %s WHERE v NOT CONTAINS 'Richard' WITH excluded_indexes={literal}", row1).selects(analyzed).doesntWarn();
@@ -1375,6 +1406,36 @@ public class IndexHintsTest extends CQLTester
             Assertions.assertThatThrownBy(() -> IndexHints.serializer.serialize(hints, out, MessagingService.VERSION_DS_12))
                       .isInstanceOf(AssertionError.class)
                       .hasMessageContaining(TOO_MANY_INDEXES_ERROR + indexes.size());
+        }
+    }
+
+    /**
+     * Tests that the index hints serialization accepts as many indexes as the validation accepts.
+     */
+    @Test
+    public void testMaxHintsOnSerializationAtTheLimit() throws IOException
+    {
+        // prepare a set of indexes that reaches the limit without exceeding it
+        Set<IndexMetadata> indexes = new HashSet<>();
+        for (int i = 0; i < Short.MAX_VALUE; i++)
+            indexes.add(IndexMetadata.fromSchemaMetadata("idx" + i, IndexMetadata.Kind.CUSTOM, Collections.emptyMap()));
+
+        // test the limit of included indexes
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            IndexHints hints = IndexHints.create(indexes, null);
+            IndexHints.serializer.serialize(hints, out, MessagingService.VERSION_DS_12);
+            Assertions.assertThat((long) out.getLength())
+                      .isEqualTo(IndexHints.serializer.serializedSize(hints, MessagingService.VERSION_DS_12));
+        }
+
+        // test the limit of excluded indexes
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            IndexHints hints = IndexHints.create(null, indexes);
+            IndexHints.serializer.serialize(hints, out, MessagingService.VERSION_DS_12);
+            Assertions.assertThat((long) out.getLength())
+                      .isEqualTo(IndexHints.serializer.serializedSize(hints, MessagingService.VERSION_DS_12));
         }
     }
 

@@ -404,12 +404,30 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
 
             if (command.rowFilter().hasStaticExpression())
             {
+                fetchWhereOnlyStaticRowIsReturned();
                 fetchWhereStaticRowIsStricter();
                 completeFetchedPartitions();
             }
 
             for (int i = 0; i < sources.size(); i++)
                 originalPartitions.get(i).add(builders.get(i));
+        }
+
+        /**
+         * Fetches the entire partition from each replica that returned it without rows while another replica returned
+         * rows of it. A read that returns static candidates gets a partition without matching rows as its static row
+         * alone from a replica whose static row satisfies a static expression (see ReadCommand#returnsStaticCandidates),
+         * and that replica can still have rows that match with the columns of other replicas, which it would have been
+         * read for in full had it returned nothing.
+         */
+        private void fetchWhereOnlyStaticRowIsReturned()
+        {
+            if (!command.returnsStaticCandidates() || !Iterables.any(builders, builder -> builder.returnedRows))
+                return;
+
+            for (PartitionBuilder builder : builders)
+                if (builder.returnedPartition && !builder.returnedRows)
+                    builder.fetchEntirePartition();
         }
 
         /**
@@ -723,9 +741,6 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
     private class CompleteRows
     {
         private final DataLimits.Counter counter;
-        // the partition-level (static and partition key) and row-level parts of the row filter, as RowFilter#filter does
-        private final RowFilter.FilterElement partitionLevelFilter;
-        private final RowFilter.FilterElement rowLevelFilter;
         private final boolean filtersRows;
 
         private DecoratedKey partitionKey;
@@ -740,11 +755,8 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         private CompleteRows(DataLimits.Counter counter)
         {
             this.counter = counter;
-            RowFilter rowFilter = command.rowFilter();
             // key columns are immutable and never need to participate in replica filtering
-            this.filtersRows = rowFilter.hasNonKeyExpression();
-            this.partitionLevelFilter = rowFilter.root().partitionLevelTree();
-            this.rowLevelFilter = rowFilter.root().rowLevelTree();
+            this.filtersRows = command.rowFilter().hasNonKeyExpression();
         }
 
         private void startPartition(DecoratedKey key)
@@ -823,15 +835,12 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
             if (!filtersRows)
                 return true;
 
-            TableMetadata metadata = command.metadata();
-            long nowInSec = command.nowInSec();
-            if (!partitionLevelFilter.isSatisfiedBy(metadata, partitionKey, staticRow, nowInSec))
-                return false;
-
-            // a partition without rows is dropped if the filter has row-level expressions
+            // the whole tree, with the values of static columns from the static row, as RowFilter#filter does for a
+            // disjunction of static and other columns; a partition without rows matches if its static row alone does
+            RowFilter.FilterElement filter = command.rowFilter().root();
             return row == null
-                   ? rowLevelFilter.isEmpty()
-                   : rowLevelFilter.isSatisfiedBy(metadata, partitionKey, row, nowInSec);
+                   ? filter.isSatisfiedByStaticRow(command.metadata(), partitionKey, staticRow, command.nowInSec())
+                   : filter.isSatisfiedBy(command.metadata(), partitionKey, row, staticRow, command.nowInSec());
         }
     }
 
@@ -853,6 +862,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         private boolean unresolvedStatic = false;
         private ReadResponse fetched;
         private final boolean returnedPartition;
+        private boolean returnedRows;
 
         private PartitionBuilder(DecoratedKey key, Replica source, RegularAndStaticColumns columns, EncodingStats stats, boolean returned)
         {
@@ -885,6 +895,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
             }
             else
             {
+                returnedRows = true;
                 addReopenMarker();
                 contents.add(row);
             }

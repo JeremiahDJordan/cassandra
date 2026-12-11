@@ -27,6 +27,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
@@ -446,6 +447,23 @@ public class LuceneAnalyzerTest extends SAITester
     }
 
     @Test
+    public void testFiltersWithoutTokenizer()
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, val text)");
+
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer':'{\n" +
+                    "\t\"filters\":[{\"name\":\"lowercase\"}]\n" +
+                    "}'}");
+
+        execute("INSERT INTO %s (id, val) VALUES ('1', 'Hello World')");
+
+        flush();
+
+        assertEquals(1, execute("SELECT * FROM %s WHERE val : 'HELLO WORLD'").size());
+        assertEquals(0, execute("SELECT * FROM %s WHERE val : 'hello'").size());
+    }
+
+    @Test
     public void testNGramfilter()
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY, val text)");
@@ -740,20 +758,16 @@ public class LuceneAnalyzerTest extends SAITester
                     "\"filters\":[{\"name\":\"lowercase\"}]}'}");
         String query = "INSERT INTO %s (id, val) VALUES (0, 'abcdedfghijklmnopqrstuvwxyz abcdedfghijklmnopqrstuvwxyz')";
 
-        boolean validate = CassandraRelevantProperties.SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR.getBoolean();
-        try
+        // WithProperties restores the previous value on close, including no value at all, which applies the guardrail
+        try (WithProperties properties = new WithProperties())
         {
-            CassandraRelevantProperties.SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR.setBoolean(false);
+            properties.set(CassandraRelevantProperties.SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR, false);
             execute(query);
 
-            CassandraRelevantProperties.SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR.setBoolean(true);
+            properties.set(CassandraRelevantProperties.SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR, true);
             assertThatThrownBy(() -> execute(query))
                     .hasMessage("Term's analyzed size for column val exceeds the cumulative limit for index. Max allowed size 8.000KiB.")
                     .isInstanceOf(InvalidRequestException.class);
-        }
-        finally
-        {
-            CassandraRelevantProperties.SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR.setBoolean(validate);
         }
     }
 
@@ -864,14 +878,23 @@ public class LuceneAnalyzerTest extends SAITester
         assertNoWarning("{'index_analyzer': 'whitespace'}");
 
         // custom non-ngram analyzer
+        assertNoWarning("{'index_analyzer': '{\"filters\":[{\"name\":\"lowercase\"}]}'}");
+        assertNoWarning("{'index_analyzer': '{\"charFilters\":[{\"name\":\"htmlstrip\"}]}'}");
 
         // ngram analyzer without query_analyzer
+        assertClientWarningOnNGram("{'index_analyzer': '{" +
+                                   "   \"filters\":[{\"name\":\"ngram\", \"args\":{\"minGramSize\":\"2\", \"maxGramSize\":\"3\"}}]}'}");
         assertClientWarningOnNGram("{'index_analyzer': '{" +
                                    "   \"tokenizer\":{\"name\":\"ngram\", \"args\":{\"minGramSize\":\"2\", \"maxGramSize\":\"3\"}}," +
                                    "   \"filters\":[{\"name\":\"lowercase\"}]}'}");
         assertClientWarningOnNGram("{'index_analyzer': '{" +
                                    "   \"tokenizer\":{\"name\":\"whitespace\"}," +
                                    "   \"filters\":[{\"name\":\"ngram\", \"args\":{\"minGramSize\":\"2\", \"maxGramSize\":\"3\"}}]}'}");
+        assertClientWarningOnNGram("{'index_analyzer': '{" +
+                                   "   \"tokenizer\":{\"name\":\"nGram\", \"args\":{\"minGramSize\":\"2\", \"maxGramSize\":\"3\"}}}'}");
+        assertClientWarningOnNGram("{'index_analyzer': '{" +
+                                   "   \"tokenizer\":{\"name\":\"whitespace\"}," +
+                                   "   \"filters\":[{\"name\":\"NGram\", \"args\":{\"minGramSize\":\"2\", \"maxGramSize\":\"3\"}}]}'}");
 
         // ngram analyzer with ngram query_analyzer
         assertNoWarning("{'index_analyzer': '{" +
@@ -886,6 +909,9 @@ public class LuceneAnalyzerTest extends SAITester
                         "'query_analyzer': '{" +
                         "   \"tokenizer\":{\"name\":\"whitespace\"}," +
                         "   \"filters\":[{\"name\":\"porterstem\"}]}'}");
+        assertNoWarning("{'index_analyzer': '{" +
+                        "   \"tokenizer\":{\"name\":\"ngram\", \"args\":{\"minGramSize\":\"2\", \"maxGramSize\":\"3\"}}}'," +
+                        "'query_analyzer': '{\"filters\":[{\"name\":\"lowercase\"}]}'}");
     }
 
     @Test
