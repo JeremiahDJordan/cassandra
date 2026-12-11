@@ -421,6 +421,7 @@ public class Config
     public ParameterizedClass commitlog_compression;
     public FlushCompression flush_compression;
     public int commitlog_max_compression_buffers_in_pool = 3;
+    public DataStorageSpec.IntMebibytesBound commitlog_buffer_space;
     public DiskAccessMode commitlog_disk_access_mode = DiskAccessMode.legacy;
     @Replaces(oldName = "periodic_commitlog_sync_lag_block_in_ms", converter = Converters.MILLIS_DURATION_INT, deprecated = true)
     public DurationSpec.IntMillisecondsBound periodic_commitlog_sync_lag_block;
@@ -1175,7 +1176,7 @@ public class Config
 
     /**
      * If true, a quorum will be required for the global and local quorum checks. If false, we will
-     * accept a quorum OR n - 1 live nodes. This is to allow for topologies like 2:2:2, where paxos queries
+     * accept a quorum OR n - 1 live nodes, with at least one live replica of the range. This is to allow for topologies like 2:2:2, where paxos queries
      * always use SERIAL, and a single node down in a dc should not preclude a paxos repair
      */
     public boolean paxos_topology_repair_strict_each_quorum = false;

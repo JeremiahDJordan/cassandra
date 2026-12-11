@@ -19,12 +19,21 @@
 package org.apache.cassandra.cql3.selection;
 
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 import org.junit.Test;
 
+import com.datastax.driver.core.UDTValue;
+import com.datastax.driver.core.exceptions.InvalidQueryException;
+
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.Duration;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -33,7 +42,11 @@ import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.TypeParser;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.serializers.CollectionSerializer;
+import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.junit.Assert.assertEquals;
 
@@ -552,6 +565,115 @@ public class TermSelectionTest extends CQLTester
     }
 
     @Test
+    public void testSetAndMapLiteralsWithNullElements() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (a int, b int)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i int, i2 int, t text, t2 text, u frozen<" + type + ">, u2 frozen<" + type + ">)");
+        execute("INSERT INTO %s (k, i, t, u) VALUES (0, 7, 'x', {a: 1, b: 2})");
+
+        // a null element is kept, as in a list literal, and sorted first
+        assertEquals(CollectionSerializer.pack(Arrays.asList(null, ByteBufferUtil.bytes(7)), 2),
+                     selectedValue("SELECT {i, i2} FROM %s"));
+        assertEquals(CollectionSerializer.pack(Arrays.asList(null, ByteBufferUtil.bytes(7)), 2),
+                     selectedValue("SELECT {i, i2, i} FROM %s"));
+        assertEquals(CollectionSerializer.pack(Arrays.asList(null, ByteBufferUtil.bytes(7)), 2),
+                     selectedValue("SELECT (set<int>){i, i2} FROM %s"));
+        assertEquals(CollectionSerializer.pack(Arrays.asList(null, ByteBufferUtil.bytes(7)), 1),
+                     selectedValue("SELECT (map<int, int>){i2: i} FROM %s"));
+        assertEquals(CollectionSerializer.pack(Arrays.asList(ByteBufferUtil.bytes(7), null), 1),
+                     selectedValue("SELECT (map<int, int>){i: i2} FROM %s"));
+
+        // a key given twice is kept once, with the last value
+        assertEquals(CollectionSerializer.pack(Arrays.asList(ByteBufferUtil.bytes(7), ByteBufferUtil.bytes(7)), 1),
+                     selectedValue("SELECT (map<int, int>){i: k, i: i} FROM %s"));
+        assertEquals(CollectionSerializer.pack(Arrays.asList(null, ByteBufferUtil.bytes(0)), 1),
+                     selectedValue("SELECT (map<int, int>){i2: i, i2: k} FROM %s"));
+
+        // a set, list or map with a null element, as a set element or a map key, is sorted with the null first
+        ByteBuffer setWithNull = CollectionSerializer.pack(Arrays.asList(null, ByteBufferUtil.bytes(7)), 2);
+        ByteBuffer set = CollectionSerializer.pack(Arrays.asList(ByteBufferUtil.bytes(7)), 1);
+        ByteBuffer listWithNull = CollectionSerializer.pack(Arrays.asList(ByteBufferUtil.bytes(7), null), 2);
+        ByteBuffer list = CollectionSerializer.pack(Arrays.asList(ByteBufferUtil.bytes(7), ByteBufferUtil.bytes(7)), 2);
+        ByteBuffer mapWithNullKey = CollectionSerializer.pack(Arrays.asList(null, ByteBufferUtil.bytes(7)), 1);
+        ByteBuffer mapWithNullValue = CollectionSerializer.pack(Arrays.asList(ByteBufferUtil.bytes(7), null), 1);
+        ByteBuffer map = CollectionSerializer.pack(Arrays.asList(ByteBufferUtil.bytes(7), ByteBufferUtil.bytes(7)), 1);
+        assertEquals(CollectionSerializer.pack(Arrays.asList(setWithNull), 1),
+                     selectedValue("SELECT {{i, i2}} FROM %s"));
+        assertEquals(CollectionSerializer.pack(Arrays.asList(setWithNull, set), 2),
+                     selectedValue("SELECT {{i}, {i, i2}} FROM %s"));
+        assertEquals(CollectionSerializer.pack(Arrays.asList(listWithNull, list), 2),
+                     selectedValue("SELECT {[i, i], [i, i2]} FROM %s"));
+        assertEquals(CollectionSerializer.pack(Arrays.asList(mapWithNullKey, map), 2),
+                     selectedValue("SELECT {(map<int, int>){i: i}, (map<int, int>){i2: i}} FROM %s"));
+        assertEquals(CollectionSerializer.pack(Arrays.asList(mapWithNullValue, map), 2),
+                     selectedValue("SELECT {(map<int, int>){i: i}, (map<int, int>){i: i2}} FROM %s"));
+        assertEquals(CollectionSerializer.pack(Arrays.asList(setWithNull, ByteBufferUtil.bytes(1), set, ByteBufferUtil.bytes(2)), 2),
+                     selectedValue("SELECT (map<frozen<set<int>>, int>){{i}: 2, {i, i2}: 1} FROM %s"));
+
+        assertEquals(new HashSet<>(Arrays.asList(null, "x")), executeNet("SELECT {t, t2} FROM %s").one().getSet(0, String.class));
+        assertEquals(2, executeNet("SELECT {u, u2} FROM %s").one().getSet(0, UDTValue.class).size());
+        assertEquals(Collections.singletonMap(null, 7), executeNet("SELECT (map<text, int>){t2: i} FROM %s").one().getMap(0, String.class, Integer.class));
+    }
+
+    @Test
+    public void testSetAndMapLiteralsWithNullElementsAsFunctionArguments() throws Throwable
+    {
+        String fSet = createFunction(KEYSPACE,
+                                     "set<int>",
+                                     "CREATE FUNCTION %s (s set<int>) " +
+                                     "CALLED ON NULL INPUT " +
+                                     "RETURNS int " +
+                                     "LANGUAGE java\n" +
+                                     "AS 'return s.size();';");
+        String fMap = createFunction(KEYSPACE,
+                                     "map<int, int>",
+                                     "CREATE FUNCTION %s (m map<int, int>) " +
+                                     "CALLED ON NULL INPUT " +
+                                     "RETURNS int " +
+                                     "LANGUAGE java\n" +
+                                     "AS 'return m.size();';");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i int, i2 int)");
+        execute("INSERT INTO %s (k, i) VALUES (0, 7)");
+
+        assertEquals(2, executeNet("SELECT " + fSet + "({i, i2}) FROM %s").one().getInt(0));
+        assertEquals(1, executeNet("SELECT " + fMap + "({i2: i}) FROM %s").one().getInt(0));
+        assertEquals(2, executeNet("SELECT collection_count({i, i2}) FROM %s").one().getInt(0));
+        assertEquals(2, executeNet("SELECT collection_count((set<int>){i, i2}) FROM %s").one().getInt(0));
+        assertEquals(1, executeNet("SELECT collection_count((map<int, int>){i2: i}) FROM %s").one().getInt(0));
+    }
+
+    private ByteBuffer selectedValue(String query) throws Throwable
+    {
+        UntypedResultSet result = execute(query);
+        return result.one().getBytes(result.metadata().get(0).name.toString());
+    }
+
+    @Test
+    public void testSelectLiteralWithReversedTypeHint() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s(a int, b text)");
+        createTable("CREATE TABLE %s (pk int, s frozen<set<int>>, l frozen<list<int>>, m frozen<map<int, text>>, t frozen<tuple<int, text>>, u frozen<" + type + ">, v vector<float, 2>, " +
+                    "PRIMARY KEY (pk, s, l, m, t, u, v)) WITH CLUSTERING ORDER BY (s DESC, l DESC, m DESC, t DESC, u DESC, v DESC)");
+        execute("INSERT INTO %s (pk, s, l, m, t, u, v) VALUES (0, {0}, [0], {0: ''}, (0, ''), {a: 0}, [0, 0])");
+
+        assertRows(execute("SELECT (" + typeHintOf("s") + "){1, 2} FROM %s"), row(set(1, 2)));
+        assertRows(execute("SELECT (" + typeHintOf("s") + "){} FROM %s"), row(set()));
+        assertRows(execute("SELECT (" + typeHintOf("l") + ")[1, 2] FROM %s"), row(list(1, 2)));
+        assertRows(execute("SELECT (" + typeHintOf("m") + "){1: 'foo'} FROM %s"), row(map(1, "foo")));
+        assertRows(execute("SELECT (" + typeHintOf("m") + "){} FROM %s"), row(map()));
+        assertRows(execute("SELECT (" + typeHintOf("t") + ")(1, 'foo') FROM %s"), row(tuple(1, "foo")));
+        assertRows(execute("SELECT (" + typeHintOf("u") + "){a: 1, b: 'foo'} FROM %s"), row(userType("a", 1, "b", "foo")));
+        assertRows(execute("SELECT (" + typeHintOf("v") + ")[1, 2] FROM %s"), row(vector(1f, 2f)));
+
+        assertInvalidMessage("Cannot assign value", "SELECT (" + typeHintOf("m") + "){1, 2} FROM %s");
+    }
+
+    private String typeHintOf(String column)
+    {
+        return "'" + currentTableMetadata().getColumn(ColumnIdentifier.getInterned(column, false)).type + "'";
+    }
+
+    @Test
     public void testInvalidSelect() throws Throwable
     {
         // Creates a table just so we can reference it in the (invalid) SELECT below
@@ -561,6 +683,35 @@ public class TermSelectionTest extends CQLTester
         assertInvalidMessage("Cannot infer type for term", "SELECT k, ? FROM %s");
 
         assertInvalidMessage("Cannot infer type for term", "SELECT k, null FROM %s");
+    }
+
+    @Test
+    public void testCollectionLiteralArgumentOfAnotherType() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i int, j int)");
+        execute("INSERT INTO %s (k, i, j) VALUES (0, 1, 2)");
+
+        // The client gets an InvalidQueryException, not a server error.
+        assertInvalidNet("Type error: [i, j] cannot be passed as argument 0 of function system.count of type blob",
+                         "SELECT count([i, j]) FROM %s");
+        assertInvalidNet("Type error: [1, 2] cannot be passed as argument 0 of function system.count of type blob",
+                         "SELECT count([1, 2]) FROM %s");
+        assertInvalidNet("Type error: {i: j} cannot be passed as argument 0 of function system.count of type blob",
+                         "SELECT count({i: j}) FROM %s");
+        assertInvalidNet("Type error: {i, j} cannot be passed as argument 0 of function system.count of type blob",
+                         "SELECT count({i, j}) FROM %s");
+        assertInvalidNet("Type error: (i, j) cannot be passed as argument 0 of function system.count of type blob",
+                         "SELECT count((i, j)) FROM %s");
+        assertInvalidThrow(InvalidRequestException.class, "SELECT k FROM %s WHERE k = blob_as_int({1: 2})");
+        assertInvalidNet("Type error: [i, []] cannot be passed as argument 0 of function system.max of type frozen<list<int>>",
+                         "SELECT max([i, []]) FROM %s");
+
+        assertRowsNet(executeNet("SELECT max([i, j]), max((map<int, int>){i: j}) FROM %s"), row(list(1, 2), map(1, 2)));
+    }
+
+    private void assertInvalidNet(String errorMessage, String query) throws Throwable
+    {
+        assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT), errorMessage, InvalidQueryException.class, query);
     }
 
     private void assertColumnSpec(ColumnSpecification spec, String expectedName, AbstractType<?> expectedType)
@@ -766,6 +917,31 @@ public class TermSelectionTest extends CQLTester
         assertRows(execute("SELECT pk, ck, " + fIntMax + "(i, (int)?) FROM %s WHERE pk = " + fIntMax + "((int)?,(int)1)", 0, 2));
 
         assertInvalidMessage("Invalid unset value for argument", "SELECT pk, ck, " + fIntMax + "(i, (int)?) FROM %s WHERE pk = " + fIntMax + "((int)1,(int)1)", unset());
+    }
+
+    @Test
+    public void testFunctionArgsFromDescendingColumns() throws Throwable
+    {
+        String innerType = createType("CREATE TYPE %s (y int)");
+        String type = createType("CREATE TYPE %s (x int, sub frozen<" + innerType + ">)");
+        for (String order : new String[]{ "ASC", "DESC" })
+        {
+            createTable(String.format("CREATE TABLE %%s (pk int, ck int, t text, u frozen<%1$s>, m frozen<map<int, int>>, l frozen<list<int>>, v vector<float, 2>, " +
+                                      "PRIMARY KEY (pk, ck, t, u, m, l, v)) " +
+                                      "WITH CLUSTERING ORDER BY (ck %2$s, t %2$s, u %2$s, m %2$s, l %2$s, v %2$s)", type, order));
+            execute("INSERT INTO %s (pk, ck, t, u, m, l, v) VALUES (1, 2, 'a', {x: 3, sub: {y: 4}}, {1: 5}, [6, 7], [1.0, 0.0])");
+
+            assertRows(execute("SELECT sum(u.x), max(u.x), sum(m[1]), max(m[1]) FROM %s"),
+                       row(3, 3, 5, 5));
+            assertRows(execute("SELECT u.x + 1, CAST(u.x AS bigint), toJson(u.x), [u.x], (u.sub).y, m[1] + 1, toJson(m[1..2]), CAST(t AS text) FROM %s"),
+                       row(4, 3L, "3", list(3), 4, 6, "{\"1\": 5}", "a"));
+            assertRows(execute("SELECT map_keys(m), collection_sum(l), similarity_cosine(v, [2.0, 0.0]), toJson({ck, pk}) FROM %s"),
+                       row(set(1), 13, 1.0f, "[1, 2]"));
+
+            execute("INSERT INTO %s (pk, ck, t, u, m, l, v) VALUES (1, 1, 'b', {x: 3, sub: {y: 4}}, {1: 5}, [6, 7], [1.0, 0.0])");
+            assertRows(execute("SELECT max((ck, pk)), min((ck, pk)) FROM %s"),
+                       row(tuple(2, 1), tuple(1, 1)));
+        }
     }
 
     @Test

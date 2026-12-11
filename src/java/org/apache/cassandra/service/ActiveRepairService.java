@@ -763,7 +763,7 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
                 if (failureReason == RequestFailureReason.TIMEOUT)
                 {
                     pending.set(-1);
-                    promise.setFailure(failRepairException(parentRepairSession, "Did not get replies from all endpoints."));
+                    fail("Did not get replies from all endpoints.");
                 }
                 else
                 {
@@ -777,13 +777,20 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
                 {
                     if (failedNodes.isEmpty())
                     {
-                        promise.setSuccess(null);
+                        promise.trySuccess(null);
                     }
                     else
                     {
-                        promise.setFailure(failRepairException(parentRepairSession, "Got negative replies from endpoints " + failedNodes));
+                        fail("Got negative replies from endpoints " + failedNodes);
                     }
                 }
+            }
+
+            // the timeout task or another participant's timeout may have failed the promise already
+            private void fail(String errorMsg)
+            {
+                if (!promise.isDone())
+                    promise.tryFailure(failRepairException(parentRepairSession, errorMsg));
             }
         });
 
@@ -1165,14 +1172,13 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
                 Set<InetAddressAndPort> endpoints = replication.getNaturalReplicas(range.right).filter(FailureDetector.isReplicaAlive).endpoints();
                 if (!PaxosRepair.hasSufficientLiveNodesForTopologyChange(keyspace, range, endpoints))
                 {
-                    Set<InetAddressAndPort> downEndpoints = replication.getNaturalReplicas(range.right).filter(e -> !endpoints.contains(e)).endpoints();
-                    downEndpoints.removeAll(endpoints);
+                    Set<InetAddressAndPort> downEndpoints = replication.getNaturalReplicas(range.right).filter(r -> !endpoints.contains(r.endpoint())).endpoints();
 
                     throw new RuntimeException(String.format("Insufficient live nodes to repair paxos for %s in %s for %s.\n" +
                                                              "There must be enough live nodes to satisfy EACH_QUORUM, but the following nodes are down: %s\n" +
                                                              "This check can be skipped by setting either the yaml property skip_paxos_repair_on_topology_change or " +
-                                                             "the system property %s to false. The jmx property " +
-                                                             "StorageService.SkipPaxosRepairOnTopologyChange can also be set to false to temporarily disable without " +
+                                                             "the system property %s to true. The jmx property " +
+                                                             "StorageService.SkipPaxosRepairOnTopologyChange can also be set to true to temporarily disable without " +
                                                              "restarting the node\n" +
                                                              "Individual keyspaces can be skipped with the yaml property skip_paxos_repair_on_topology_change_keyspaces, the" +
                                                              "system property %s, or temporarily with the jmx" +

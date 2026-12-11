@@ -123,6 +123,8 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
     @Override
     public long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup)
     {
+        if (!hasExpiringData && update.stats().minTTL != EncodingStats.NO_STATS.minTTL)
+            hasExpiringData = true;
         DecoratedKey key = update.partitionKey();
         MemtableShard shard = shards[boundaries.getShardForKey(key)];
         return shard.put(key, update, indexer, opGroup);
@@ -402,9 +404,12 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
                 }
             }
 
+            // EncodingStats uses a synthetic epoch for no local deletion time. The minimum goes down before the update
+            // is visible, for the reads that purge the tombstones older than it
+            if (update.stats().minLocalDeletionTime != EncodingStats.NO_STATS.minLocalDeletionTime)
+                updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
             BTreePartitionUpdater updater = previous.addAll(BTreePartitionUpdate.asBTreeUpdate(update), cloner, opGroup, indexer);
             updateMin(minTimestamp, update.stats().minTimestamp);
-            updateMin(minLocalDeletionTime, update.stats().minLocalDeletionTime);
             liveDataSize.addAndGet(initialSize + updater.dataSize);
             columnsCollector.update(update.columns());
             statsCollector.update(update.stats());
@@ -536,6 +541,8 @@ public class ShardedSkipListMemtable extends AbstractShardedMemtable
         @Override
         public long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup)
         {
+            if (!hasExpiringData && update.stats().minTTL != EncodingStats.NO_STATS.minTTL)
+                hasExpiringData = true;
             DecoratedKey key = update.partitionKey();
             MemtableShard shard = shards[boundaries.getShardForKey(key)];
             synchronized (shard)

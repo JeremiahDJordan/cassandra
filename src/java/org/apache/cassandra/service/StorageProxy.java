@@ -38,6 +38,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
@@ -1192,7 +1193,7 @@ public class StorageProxy implements StorageProxyMBean
         if (shouldBlock)
         {
             AbstractReplicationStrategy rs = replicaPlan.replicationStrategy();
-            responseHandler = rs.getWriteResponseHandler(replicaPlan, null, WriteType.SIMPLE, proposal::makeMutation, requestTime);
+            responseHandler = rs.getWriteResponseHandler(replicaPlan, null, WriteType.SIMPLE, proposal, requestTime);
         }
 
         Message<Commit> message = Message.outWithFlag(PAXOS_COMMIT_REQ, proposal, MessageFlag.CALL_BACK_ON_FAILURE);
@@ -1223,7 +1224,7 @@ public class StorageProxy implements StorageProxyMBean
                 }
                 if (allowHints && shouldHint(replica))
                 {
-                    submitHint(proposal.makeMutation(), replica, null);
+                    submitHint(proposal, replica);
                 }
             }
         }
@@ -1477,7 +1478,7 @@ public class StorageProxy implements StorageProxyMBean
                 BatchlogCleanup cleanup = new BatchlogCleanup(mutations.size(),
                                                               () -> asyncRemoveFromBatchlog(replicaPlan, batchUUID, requestTime));
 
-                // add a handler for each mutation - includes checking availability, but doesn't initiate any writes, yet
+                // add a handler for each mutation, but don't initiate any writes yet
                 for (Mutation mutation : mutations)
                 {
                     String keyspaceName = mutation.getKeyspaceName();
@@ -1804,7 +1805,7 @@ public class StorageProxy implements StorageProxyMBean
     }
 
     /**
-     * Same as performWrites except does not initiate writes (but does perform availability checks).
+     * Same as performWrites except does not initiate writes.
      * Keeps track of ViewWriteMetrics
      */
     private static WriteResponseHandlerWrapper wrapViewBatchResponseHandler(Mutation mutation,
@@ -1818,13 +1819,13 @@ public class StorageProxy implements StorageProxyMBean
                                                                             ClientRequestsMetrics metrics)
     {
         Keyspace keyspace = Keyspace.open(mutation.getKeyspaceName());
-        ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forWrite(keyspace, consistencyLevel, liveAndDown, ReplicaPlans.writeAll);
+        ReplicaPlan.ForWrite replicaPlan = ReplicaPlans.forViewWrite(keyspace, consistencyLevel, liveAndDown);
         AbstractReplicationStrategy replicationStrategy = replicaPlan.replicationStrategy();
         AbstractWriteResponseHandler<IMutation> writeHandler = replicationStrategy.getWriteResponseHandler(replicaPlan, () -> {
             long delay = Math.max(0, currentTimeMillis() - baseComplete.get());
             metrics.viewWriteMetrics.viewWriteLatency.update(delay, MILLISECONDS);
         }, writeType, mutation, requestTime);
-        BatchlogResponseHandler<IMutation> batchHandler = new ViewWriteMetricsWrapped(writeHandler, batchConsistencyLevel.blockFor(replicationStrategy), cleanup, requestTime, metrics);
+        BatchlogResponseHandler<IMutation> batchHandler = new ViewWriteMetricsWrapped(writeHandler, batchConsistencyLevel.blockForWrite(replicationStrategy, replicaPlan.pending()), cleanup, requestTime, metrics);
         return new WriteResponseHandlerWrapper(batchHandler, mutation);
     }
 
@@ -2783,6 +2784,7 @@ public class StorageProxy implements StorageProxyMBean
         private final ReadCommand command;
         private final ReadCallback handler;
         private final boolean trackRepairedStatus;
+        private final long createdAtNanos;
 
         public LocalReadRunnable(ReadCommand command, ReadCallback handler, Dispatcher.RequestTime requestTime)
         {
@@ -2795,10 +2797,12 @@ public class StorageProxy implements StorageProxyMBean
             this.command = command;
             this.handler = handler;
             this.trackRepairedStatus = trackRepairedStatus;
+            this.createdAtNanos = MonotonicClock.Global.preciseTime.now();
         }
 
         protected void runMayThrow()
         {
+            boolean cancelled = false;
             try
             {
                 MessageParams.reset();
@@ -2826,6 +2830,7 @@ public class StorageProxy implements StorageProxyMBean
                 {
                     logger.debug("Query cancelled (timeout)", e);
                     response = null;
+                    cancelled = true;
                     Preconditions.checkState(!command.isCompleted(), "Local read marked as completed despite being aborted by timeout to table %s", command.metadata());
                 }
                 long readElapsedNanos = nanoTime() - readStartNanos;
@@ -2842,12 +2847,12 @@ public class StorageProxy implements StorageProxyMBean
                 {
                     // We track latency based on request processing time
                     MessagingService.instance().metrics.recordSelfDroppedMessage(verb, MonotonicClock.Global.preciseTime.now() - requestTime.startedAtNanos(), NANOSECONDS);
-                    handler.onFailure(FBUtilities.getBroadcastAddressAndPort(), RequestFailureReason.UNKNOWN);
+                    handler.onFailure(FBUtilities.getBroadcastAddressAndPort(), cancelled ? RequestFailureReason.TIMEOUT : RequestFailureReason.UNKNOWN);
                 }
 
                 if (!readRejected)
-                    // We track latency based on request processing time
-                    MessagingService.instance().latencySubscribers.add(FBUtilities.getBroadcastAddressAndPort(), MonotonicClock.Global.preciseTime.now() - requestTime.startedAtNanos(), NANOSECONDS);
+                    // like a remote replica, timed from when its read was issued
+                    MessagingService.instance().latencySubscribers.add(FBUtilities.getBroadcastAddressAndPort(), MonotonicClock.Global.preciseTime.now() - createdAtNanos, NANOSECONDS);
             }
             catch (Throwable t)
             {
@@ -3440,9 +3445,37 @@ public class StorageProxy implements StorageProxyMBean
         submitHint(mutation, EndpointsForToken.of(target.range().right, target), responseHandler);
     }
 
+    /**
+     * Hints a Paxos commit as created in its ballot's millisecond, so that hint replay drops it if the table was
+     * truncated in or after that millisecond, as it drops every hint created in the millisecond of a truncation.
+     */
+    public static void submitHint(Commit commit, Replica target)
+    {
+        submitHint(commit.makeMutation(), EndpointsForToken.of(target.range().right, target), null, () -> commit.ballot.unix(MILLISECONDS));
+    }
+
     private static void submitHint(Mutation mutation,
                                    EndpointsForToken targets,
                                    AbstractWriteResponseHandler<IMutation> responseHandler)
+    {
+        submitHint(mutation, targets, responseHandler, () -> hintCreationTime(mutation, responseHandler));
+    }
+
+    private static long hintCreationTime(Mutation mutation, AbstractWriteResponseHandler<IMutation> responseHandler)
+    {
+        long creationTime = currentTimeMillis();
+        if (DatabaseDescriptor.isUseCreationTimeForHintTtl())
+        {
+            long mutationCreationTimeNanos = responseHandler != null ? responseHandler.getRequestTime().startedAtNanos() : mutation.getApproxCreatedAtNanos();
+            creationTime -= TimeUnit.MILLISECONDS.convert(Math.max(0, approxTime.now() - mutationCreationTimeNanos), NANOSECONDS);
+        }
+        return creationTime;
+    }
+
+    private static void submitHint(Mutation mutation,
+                                   EndpointsForToken targets,
+                                   AbstractWriteResponseHandler<IMutation> responseHandler,
+                                   LongSupplier creationTimeSupplier)
     {
         Replicas.assertFull(targets); // hints should not be written for transient replicas
         HintRunnable runnable = new HintRunnable(targets)
@@ -3463,12 +3496,7 @@ public class StorageProxy implements StorageProxyMBean
                         logger.debug("Discarding hint for endpoint not part of ring: {}", target);
                 }
 
-                long creationTime = currentTimeMillis();
-                if (DatabaseDescriptor.isUseCreationTimeForHintTtl())
-                {
-                    long mutationCreationTimeNanos = responseHandler != null ? responseHandler.getRequestTime().startedAtNanos() : mutation.getApproxCreatedAtNanos();
-                    creationTime -= TimeUnit.MILLISECONDS.convert(Math.max(0, approxTime.now() - mutationCreationTimeNanos), NANOSECONDS);
-                }
+                long creationTime = creationTimeSupplier.getAsLong();
                 logger.trace("Adding hints for {} with creation time {} ms", validTargets, creationTime);
                 HintsService.instance.write(hostIds, Hint.create(mutation,  creationTime));
                 validTargets.forEach(HintsService.instance.metrics::incrCreatedHints);

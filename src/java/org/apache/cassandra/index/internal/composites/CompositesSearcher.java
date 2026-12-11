@@ -32,6 +32,7 @@ import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.index.internal.CassandraIndexSearcher;
 import org.apache.cassandra.index.internal.IndexEntry;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.btree.BTreeSet;
 
 
@@ -107,11 +108,18 @@ public class CompositesSearcher extends CassandraIndexSearcher
                     List<IndexEntry> entries = new ArrayList<>();
                     if (isStaticColumn())
                     {
-                        // The index hit may not match the commad key constraint
-                        if (!isMatchingEntry(partitionKey, nextEntry, command)) {
+                        // An index on the values of a static list or map has an entry per element holding the value.
+                        while (nextEntry != null && partitionKey.getKey().equals(nextEntry.indexedKey))
+                        {
+                            // The index hit may not match the command key constraint
+                            if (isMatchingEntry(partitionKey, nextEntry, command))
+                                entries.add(nextEntry);
+
                             nextEntry = indexHits.hasNext() ? index.decodeEntry(indexKey, indexHits.next()) : null;
-                            continue;
                         }
+
+                        if (entries.isEmpty())
+                            continue;
 
                         // If the index is on a static column, we just need to do a full read on the partition.
                         // Note that we want to re-use the command.columnFilter() in case of future change.
@@ -122,8 +130,6 @@ public class CompositesSearcher extends CassandraIndexSearcher
                                                                     DataLimits.NONE,
                                                                     partitionKey,
                                                                     command.clusteringIndexFilter(partitionKey));
-                        entries.add(nextEntry);
-                        nextEntry = indexHits.hasNext() ? index.decodeEntry(indexKey, indexHits.next()) : null;
                     }
                     else
                     {
@@ -170,7 +176,18 @@ public class CompositesSearcher extends CassandraIndexSearcher
                                            executionController.getWriteContext(),
                                            command.nowInSec());
 
-                    if (dataIter.isEmpty())
+                    boolean isEmpty;
+                    try
+                    {
+                        isEmpty = dataIter.isEmpty();
+                    }
+                    catch (RuntimeException | Error e)
+                    {
+                        Throwables.perform(e, dataIter::close);
+                        throw e;
+                    }
+
+                    if (isEmpty)
                     {
                         dataIter.close();
                         continue;
@@ -188,9 +205,11 @@ public class CompositesSearcher extends CassandraIndexSearcher
 
             public void close()
             {
-                indexHits.close();
-                if (next != null)
-                    next.close();
+                try (UnfilteredRowIterator toClose = next)
+                {
+                    next = null;
+                    indexHits.close();
+                }
             }
         };
     }
@@ -228,21 +247,28 @@ public class CompositesSearcher extends CassandraIndexSearcher
         UnfilteredRowIterator iteratorToReturn = null;
         if (isStaticColumn())
         {
-            if (entries.size() != 1)
-                throw new AssertionError("A partition should have at most one index within a static column index");
-
             iteratorToReturn = dataIter;
-            if (index.isStale(dataIter.staticRow(), indexValue, nowInSec))
+            try
             {
-                // The entry is staled, we return no rows in this partition.
-                staleEntries.addAll(entries);
-                iteratorToReturn = UnfilteredRowIterators.noRowsIterator(dataIter.metadata(),
-                                                                         dataIter.partitionKey(),
-                                                                         Rows.EMPTY_STATIC_ROW,
-                                                                         dataIter.partitionLevelDeletion(),
-                                                                         dataIter.isReverseOrder());
+                if (index.isStale(dataIter.staticRow(), indexValue, nowInSec))
+                {
+                    // The entry is staled, we return no rows in this partition.
+                    staleEntries.addAll(entries);
+                    iteratorToReturn = UnfilteredRowIterators.noRowsIterator(dataIter.metadata(),
+                                                                             dataIter.partitionKey(),
+                                                                             Rows.EMPTY_STATIC_ROW,
+                                                                             dataIter.partitionLevelDeletion(),
+                                                                             dataIter.isReverseOrder());
+                    dataIter.close();
+                }
+                deleteAllEntries(staleEntries, ctx, nowInSec);
             }
-            deleteAllEntries(staleEntries, ctx, nowInSec);
+            catch (RuntimeException | Error e)
+            {
+                // dataIter, or its replacement if dataIter is already closed
+                Throwables.perform(e, iteratorToReturn::close);
+                throw e;
+            }
         }
         else
         {
@@ -255,15 +281,20 @@ public class CompositesSearcher extends CassandraIndexSearcher
                 @Override
                 public Row applyToRow(Row row)
                 {
-                    IndexEntry entry = findEntry(row.clustering());
+                    int first = findEntries(row.clustering());
                     if (!index.isStale(row, indexValue, nowInSec))
                         return row;
 
-                    staleEntries.add(entry);
+                    staleEntries.addAll(entries.subList(first, entriesIdx));
                     return null;
                 }
 
-                private IndexEntry findEntry(Clustering<?> clustering)
+                /**
+                 * Returns the position of the first entry of the row with {@code clustering} and moves past the
+                 * entries of that row. A row has several entries in a collection value index when several elements
+                 * hold the value, or when the entries of shadowed elements haven't been deleted yet.
+                 */
+                private int findEntries(Clustering<?> clustering)
                 {
                     assert entriesIdx < entries.size();
                     while (entriesIdx < entries.size())
@@ -279,7 +310,13 @@ public class CompositesSearcher extends CassandraIndexSearcher
                         int cmp = comparator.compare(indexedEntryClustering, clustering);
                         assert cmp <= 0; // this would means entries are not in clustering order, which shouldn't happen
                         if (cmp == 0)
-                            return entry;
+                        {
+                            int first = entriesIdx - 1;
+                            while (entriesIdx < entries.size()
+                                   && comparator.compare(entries.get(entriesIdx).indexedEntryClustering, clustering) == 0)
+                                entriesIdx++;
+                            return first;
+                        }
 
                         // COMPACT COMPOSITE tables support null values in there clustering key but
                         // those tables do not support static columns. By consequence if a table
@@ -305,7 +342,16 @@ public class CompositesSearcher extends CassandraIndexSearcher
                     deleteAllEntries(staleEntries, ctx, nowInSec);
                 }
             }
-            iteratorToReturn = Transformation.apply(dataIter, new Transform());
+            try
+            {
+                // applies Transform to the first row if the base read has already read it
+                iteratorToReturn = Transformation.apply(dataIter, new Transform());
+            }
+            catch (RuntimeException | Error e)
+            {
+                Throwables.perform(e, dataIter::close);
+                throw e;
+            }
         }
 
         return iteratorToReturn;

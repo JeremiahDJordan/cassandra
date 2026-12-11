@@ -37,12 +37,14 @@ import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.sensors.SensorsCustomParams;
 import org.apache.cassandra.sensors.SensorsFactory;
 import org.apache.cassandra.sensors.Type;
+import org.apache.cassandra.service.paxos.PaxosState;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.MonotonicClock;
 
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.db.commitlog.CommitLogSegment.ENTRY_OVERHEAD_SIZE;
+import static org.apache.cassandra.net.Verb.PAXOS2_COMMIT_REMOTE_REQ;
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
 
 public class MutationVerbHandler extends AbstractMutationVerbHandler<Mutation>
@@ -62,6 +64,14 @@ public class MutationVerbHandler extends AbstractMutationVerbHandler<Mutation>
     private void failed()
     {
         Tracing.trace("Payload application resulted in WriteTimeout, not replying");
+    }
+
+    private void failed(Message<Mutation> message, Throwable t)
+    {
+        if (t instanceof WriteTimeoutException)
+            failed();
+        else
+            MessagingService.instance().inboundSink.fail(message.header, t);
     }
 
     @Override
@@ -133,6 +143,14 @@ public class MutationVerbHandler extends AbstractMutationVerbHandler<Mutation>
             requestSensors.incrementSensor(context, Type.INTERNODE_BYTES, (double) message.payloadSize(MessagingService.current_version) / tables.size());
         }
 
+        if (message.verb() == PAXOS2_COMMIT_REMOTE_REQ && PaxosState.predatesTruncation(message.payload))
+        {
+            Tracing.trace("Not applying Paxos commit as its timestamp predates last truncation time");
+            requestSensors.syncAllSensors();
+            respond(requestSensors, message, respondToAddress);
+            return;
+        }
+
         long writeStartNanos = Clock.Global.nanoTime();
         // The origin was stamped in doVerb, before the payload could be handed to the forwarding path.
         message.payload.applyFuture(WriteOptions.DEFAULT)
@@ -145,7 +163,7 @@ public class MutationVerbHandler extends AbstractMutationVerbHandler<Mutation>
                                         requestSensors.syncAllSensors();
                                         respond(requestSensors, message, respondToAddress);
                                     },
-                                    wto -> failed());
+                                    t -> failed(message, t));
     }
 
     private static void forwardToLocalNodes(Message<Mutation> originalMessage, ForwardingInfo forwardTo)

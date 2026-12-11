@@ -353,6 +353,7 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
             // transform the exception to a fatal one so the exception handler closes the channel
             if (!exception.isFatal())
                 exception = ProtocolException.toFatalException(exception);
+            decoder.discard();
             handleError(exception, streamId);
             return false;
         }
@@ -419,6 +420,7 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
                     e = new ProtocolException("Error encountered decoding CQL message: " + e.getMessage());
                 }
                 e = ProtocolException.toFatalException((ProtocolException) e);
+                decoder.discard();
                 continueProcessing = false;
             }
             handleErrorAndRelease(e, request.header);
@@ -531,6 +533,7 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
                 // Hard fail on any decoding error as we can't trust the subsequent frames of
                 // the large message. The stream id is a best-effort value read before extraction
                 // failed, so route it back where possible rather than defaulting.
+                decoder.discard();
                 handleError(ProtocolException.toFatalException(extracted.error()), extracted.streamId());
                 return false;
             }
@@ -737,6 +740,7 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
                 processSubsequentFrameOfLargeMessage(frame);
         }
 
+        decoder.discard();
         handleError(ProtocolException.toFatalException(new ProtocolException(error)));
     }
 
@@ -837,7 +841,17 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
                 else
                     handleErrorAndRelease(buildOverloadedException(endpointReserveCapacity, globalReserveCapacity, requestRateLimiter, overload), header);
             else if (!isCorrupt)
-                processRequest(assembleFrame(), backpressure);
+            {
+                try
+                {
+                    processRequest(assembleFrame(), backpressure);
+                }
+                finally
+                {
+                    // the request is decoded by now, and its body is a view of the buffers
+                    releaseBuffers();
+                }
+            }
         }
 
         @Override

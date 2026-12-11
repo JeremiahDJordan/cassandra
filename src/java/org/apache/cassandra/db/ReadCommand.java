@@ -63,11 +63,15 @@ import org.apache.cassandra.db.filter.LocalReadSizeTooLargeException;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.db.marshal.Redaction;
+import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PurgeFunction;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
 import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.ColumnData;
+import org.apache.cassandra.db.rows.ComplexColumnData;
+import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Rows;
@@ -89,6 +93,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.net.Message;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -449,6 +454,12 @@ public abstract class ReadCommand extends AbstractReadQuery
     public abstract UnfilteredPartitionIterator queryStorage(ColumnFamilyStore cfs, ReadExecutionController executionController);
 
     /**
+     * Lowers the oldest unrepaired tombstone of the controller to the min local deletion time of the memtables and
+     * unrepaired sstables that may hold the data this command reads.
+     */
+    protected abstract void updateMinOldestUnrepairedTombstone(ColumnFamilyStore cfs, ReadExecutionController executionController);
+
+    /**
      * Whether the underlying {@code ClusteringIndexFilter} is reversed or not.
      *
      * @return whether the underlying {@code ClusteringIndexFilter} is reversed or not.
@@ -561,6 +572,11 @@ public abstract class ReadCommand extends AbstractReadQuery
 
             // Prepare the monitorable execution info, which will be null if it's deferred to the index
             ReadCommandExecutionInfo executionInfo = setupExecutionInfo(searcher);
+
+            // Searchers lower the controller's value as they read the base table through it. It starts from the sources
+            // of the queried partition or range, for searchers that read the base table another way
+            if (null != searcher && cfs.onlyPurgeRepairedTombstones())
+                updateMinOldestUnrepairedTombstone(cfs, executionController);
 
             var storageTarget = (null == searcher) ? queryStorage(cfs, executionController)
                                                    : searchStorage(searcher, executionController);
@@ -1070,6 +1086,146 @@ public abstract class ReadCommand extends AbstractReadQuery
 
     public abstract Verb verb();
 
+    /**
+     * The part of a response's data that its digest covers. With digests of {@link MessagingService#VERSION_DS_21} or
+     * later, and for reads that query no non-frozen collection, it leaves out of each row with a live liveness info
+     * without TTL and a value for each queried column the cells of the not queried columns older than that liveness
+     * info, which a source can drop when it holds that liveness info and keeps otherwise (see
+     * {@link DeserializationHelper#dropsOlderNotQueriedCells}): that liveness info is enough to tell that the row
+     * exists. The coordinator asks for the digests of the earliest version of the replicas it first reads from, so all
+     * of them leave those cells out or none does; a replica of an earlier version added later, for speculative retry,
+     * returns a digest that doesn't.
+     */
+    UnfilteredPartitionIterator digestedData(UnfilteredPartitionIterator data)
+    {
+        // the cells of different collections can't be told apart by their digests, so the not queried cells of a queried
+        // collection keep its digest apart from that of another queried collection with the same queried cells
+        if (!MessagingService.isDataStax21OrLater(digestVersion())
+            || columnFilter().allFetchedColumnsAreQueried()
+            || queriesMulticellType()
+            || hasTransientReplicas())
+            return data;
+
+        return withDigestedRows(data, this::withoutNotQueriedCellsOlderThanLiveness);
+    }
+
+    /**
+     * Once the digests of the full replicas match, the coordinator reconciles the transient replicas' data with that of
+     * only one of them, so their digests cover all their data.
+     */
+    boolean hasTransientReplicas()
+    {
+        return Keyspace.open(metadata().keyspace).getReplicationStrategy().hasTransientReplicas();
+    }
+
+    static UnfilteredPartitionIterator withDigestedRows(UnfilteredPartitionIterator data, Function<Row, Row> digestedRow)
+    {
+        return Transformation.apply(data, new Transformation<UnfilteredRowIterator>()
+        {
+            @Override
+            protected UnfilteredRowIterator applyToPartition(UnfilteredRowIterator partition)
+            {
+                return Transformation.apply(partition, this);
+            }
+
+            @Override
+            protected Row applyToRow(Row row)
+            {
+                return digestedRow.apply(row);
+            }
+        });
+    }
+
+    boolean queriesMulticellType()
+    {
+        for (ColumnMetadata column : columnFilter().queriedColumns())
+        {
+            if (column.type.isMultiCell())
+                return true;
+        }
+        return false;
+    }
+
+    Row withoutNotQueriedCellsOlderThanLiveness(Row row)
+    {
+        LivenessInfo liveness = row.primaryKeyLivenessInfo();
+        if (columnFilter().allFetchedColumnsAreQueried() || liveness.isEmpty() || liveness.isExpiring())
+            return row;
+
+        for (ColumnMetadata column : columnFilter().queriedColumns().regulars)
+        {
+            if (column.isSynthetic())
+                continue;
+
+            // a queried cell without a value digests like a not queried one, whose value the sources skip, so those
+            // that tell them apart stay in the digest
+            ColumnData data = row.getColumnData(column);
+            if (data == null || (column.isSimple() && ((Cell<?>) data).valueSize() == 0))
+                return row;
+        }
+        return hasNotQueriedCellOlderThan(row, liveness.timestamp()) ? row.filter(columnFilter(), metadata()) : row;
+    }
+
+    private boolean hasNotQueriedCellOlderThan(Row row, long timestamp)
+    {
+        for (ColumnData data : row)
+        {
+            if (columnFilter().fetchedColumnIsQueried(data.column()))
+                continue;
+            if (data.column().isSimple())
+            {
+                if (((Cell<?>) data).timestamp() < timestamp)
+                    return true;
+            }
+            else
+            {
+                for (Cell<?> cell : (ComplexColumnData) data)
+                {
+                    if (cell.timestamp() < timestamp)
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The column filter for the sources of this read. A source drops the cells of the fetched but not queried columns
+     * that are older than its row's liveness info when that info can't expire (see
+     * {@link DeserializationHelper#dropsOlderNotQueriedCells}). When a newer liveness info of another source supersedes
+     * it and isn't live, whether the row exists depends on those cells, so the sources keep them when one of them may
+     * hold a liveness info that isn't live at this read's time: one that holds data with a TTL and expired or deleted
+     * data, as seen before the read opens them: a concurrent write of a liveness info that has already expired when it
+     * arrives can be missed. A read that tracks repaired data always keeps them, so that its repaired data digest
+     * doesn't depend on its unrepaired sources. That doesn't apply to a table that enforces strict liveness, whose rows
+     * are dead without a live liveness info.
+     * <p>
+     * A replica only knows its own data: when its liveness info without TTL, superseded or not by a live one with a
+     * TTL, made a source drop cells, or a read by name stopped at its live liveness info without reading older sources,
+     * and another replica has a newer liveness info with a TTL that has expired, the coordinator reconciles the row
+     * without those cells, as in Apache Cassandra.
+     */
+    ColumnFilter sourceColumnFilter(ColumnFamilyStore.ViewFragment view, ReadExecutionController controller)
+    {
+        ColumnFilter filter = columnFilter();
+        if (filter.allFetchedColumnsAreQueried() || metadata().enforceStrictLiveness())
+            return filter;
+        if (controller.isTrackingRepairedStatus())
+            return filter.withOlderNotQueriedCellsKept();
+
+        for (Memtable memtable : view.memtables)
+        {
+            if (memtable.hasExpiringData() && memtable.getMinLocalDeletionTime() <= nowInSec())
+                return filter.withOlderNotQueriedCellsKept();
+        }
+        for (SSTableReader sstable : view.sstables)
+        {
+            if (sstable.getMaxTTL() > LivenessInfo.NO_TTL && sstable.getMinLocalDeletionTime() <= nowInSec())
+                return filter.withOlderNotQueriedCellsKept();
+        }
+        return filter;
+    }
+
     // Skip purgeable tombstones. We do this because it's safe to do (post-merge of the memtable and sstable at least), it
     // can save us some bandwith, and avoid making us throw a TombstoneOverwhelmingException for purgeable tombstones (which
     // are to some extend an artefact of compaction lagging behind and hence counting them is somewhat unintuitive).
@@ -1084,6 +1240,13 @@ public abstract class ReadCommand extends AbstractReadQuery
                 super(nowInSec(), cfs.gcBefore(nowInSec()), controller.oldestUnrepairedTombstone(),
                       cfs.onlyPurgeRepairedTombstones(),
                       iterator.metadata().enforceStrictLiveness());
+            }
+
+            // Index searches, and writes to the memtables the read opened, lower the controller's value after this is created
+            @Override
+            protected long oldestUnrepairedTombstone()
+            {
+                return controller.oldestUnrepairedTombstone();
             }
 
             protected LongPredicate getPurgeEvaluator()

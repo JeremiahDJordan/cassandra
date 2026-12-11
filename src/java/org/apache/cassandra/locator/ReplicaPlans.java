@@ -256,20 +256,20 @@ public class ReplicaPlans
         Predicate<InetAddressAndPort> endpointPredicate = snitch.filterByAffinityForWrites(keyspaceName);
         chosenEndpoints = chosenEndpoints.stream().filter(endpointPredicate).collect(Collectors.toSet());;
 
-        // Batchlog is hosted by either one node or two nodes from different racks.
-        ConsistencyLevel consistencyLevel = chosenEndpoints.size() == 1 ? ConsistencyLevel.ONE : ConsistencyLevel.TWO;
-
         if (chosenEndpoints.isEmpty())
         {
             if (isAny)
                 chosenEndpoints = Collections.singleton(FBUtilities.getBroadcastAddressAndPort());
             else
                 // UnavailableException instead of letting the batchlog write unnecessarily timeout
-                throw new UnavailableException("Cannot achieve consistency level " + consistencyLevel
+                throw new UnavailableException("Cannot achieve consistency level " + ConsistencyLevel.TWO
                         + " for batchlog in local DC, required:" + REQUIRED_BATCHLOG_REPLICA_COUNT
                         + ", available:" + 0,
-                        consistencyLevel, REQUIRED_BATCHLOG_REPLICA_COUNT, 0);
+                        ConsistencyLevel.TWO, REQUIRED_BATCHLOG_REPLICA_COUNT, 0);
         }
+
+        // Batchlog is hosted by either one node or two nodes from different racks.
+        ConsistencyLevel consistencyLevel = chosenEndpoints.size() == 1 ? ConsistencyLevel.ONE : ConsistencyLevel.TWO;
 
         Keyspace systemKeypsace = Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME);
         ReplicaLayout.ForTokenWrite liveAndDown = ReplicaLayout.forTokenWrite(
@@ -488,6 +488,23 @@ public class ReplicaPlans
         return new ReplicaPlan.ForWrite(keyspace, replicationStrategy, consistencyLevel, liveAndDown.pending(), liveAndDown.all(), live.all(), contacts);
     }
 
+    /**
+     * A write plan for a view update, without an availability check, so a down view replica is hinted instead of
+     * failing the base write.
+     */
+    public static ReplicaPlan.ForWrite forViewWrite(Keyspace keyspace, ConsistencyLevel consistencyLevel, ReplicaLayout.ForTokenWrite liveAndDown)
+    {
+        ReplicaLayout.ForTokenWrite live = liveAndDown.filter(IFailureDetector.isReplicaAlive);
+
+        // used by CNDB to filter out write replicas
+        IEndpointSnitch endpointSnitch = DatabaseDescriptor.getEndpointSnitch();
+        Predicate<InetAddressAndPort> writeEndpointFilter = endpointSnitch.filterByAffinityForWrites(keyspace.getName());
+        live = live.filter(r -> writeEndpointFilter.test(r.endpoint()));
+
+        EndpointsForToken contacts = writeAll.select(consistencyLevel, liveAndDown, live);
+        return new ReplicaPlan.ForWrite(keyspace, liveAndDown.replicationStrategy(), consistencyLevel, liveAndDown.pending(), liveAndDown.all(), live.all(), contacts);
+    }
+
     public interface Selector
     {
         /**
@@ -658,14 +675,29 @@ public class ReplicaPlans
         return new ReplicaPlan.ForPaxosWrite(keyspace, consistencyForPaxos, liveAndDown.pending(), liveAndDown.all(), live.all(), contacts, requiredParticipants);
     }
 
-    private static <E extends Endpoints<E>> E candidatesForRead(Keyspace keyspace,
-                                                                @Nullable Index.QueryPlan indexQueryPlan,
-                                                                ConsistencyLevel consistencyLevel,
-                                                                E liveNaturalReplicas)
+    // UNKNOWN states are transient/rare; only a few replicas should have this state at any time. See CASSANDRA-19400
+    private static @Nullable Set<Replica> queryableNonSucceeded(@Nullable Index.QueryPlan indexQueryPlan)
+    {
+        return indexQueryPlan != null ? new HashSet<>(4) : null;
+    }
+
+    // the live replicas a read can use, filtered before the snitch sorts them
+    private static <E extends Endpoints<E>> E readableReplicas(Keyspace keyspace,
+                                                               @Nullable Index.QueryPlan indexQueryPlan,
+                                                               ConsistencyLevel consistencyLevel,
+                                                               @Nullable Set<Replica> queryableNonSucceeded,
+                                                               E liveNaturalReplicas)
     {
         E replicas = consistencyLevel.isDatacenterLocal() ? liveNaturalReplicas.filter(InOurDc.replicas()) : liveNaturalReplicas;
 
-        return indexQueryPlan != null ? IndexStatusManager.instance.filterForQuery(replicas, keyspace, indexQueryPlan, consistencyLevel) : replicas;
+        return indexQueryPlan != null ? IndexStatusManager.instance.filterForQuery(replicas, keyspace, indexQueryPlan, consistencyLevel, queryableNonSucceeded) : replicas;
+    }
+
+    private static <E extends Endpoints<E>> E candidatesForRead(@Nullable Index.QueryPlan indexQueryPlan,
+                                                                @Nullable Set<Replica> queryableNonSucceeded,
+                                                                E sortedReplicas)
+    {
+        return indexQueryPlan != null ? IndexStatusManager.prioritizeForQuery(sortedReplicas, queryableNonSucceeded) : sortedReplicas;
     }
 
     private static <E extends Endpoints<E>> E contactForEachQuorumRead(NetworkTopologyStrategy replicationStrategy, E candidates)
@@ -732,11 +764,9 @@ public class ReplicaPlans
                                                    SpeculativeRetryPolicy retry)
     {
         AbstractReplicationStrategy replicationStrategy = keyspace.getReplicationStrategy();
-        IEndpointSnitch endpointSnitch = DatabaseDescriptor.getEndpointSnitch();
-        EndpointsForToken candidates = candidatesForRead(keyspace, indexQueryPlan, consistencyLevel, ReplicaLayout.forTokenReadLiveSorted(replicationStrategy, token).natural())
-                                       .filter(endpointSnitch.filterByAffinityForReads(keyspace.getName()));
-        EndpointsForToken contacts = contactForRead(replicationStrategy, consistencyLevel, retry.equals(AlwaysSpeculativeRetryPolicy.INSTANCE), candidates)
-                                     .filter(endpointSnitch.filterByAffinityForReads(keyspace.getName()));
+        Set<Replica> queryableNonSucceeded = queryableNonSucceeded(indexQueryPlan);
+        EndpointsForToken candidates = candidatesForRead(indexQueryPlan, queryableNonSucceeded, ReplicaLayout.forTokenReadLiveSorted(replicationStrategy, token, replicas -> readableReplicas(keyspace, indexQueryPlan, consistencyLevel, queryableNonSucceeded, replicas)).natural());
+        EndpointsForToken contacts = contactForRead(replicationStrategy, consistencyLevel, retry.equals(AlwaysSpeculativeRetryPolicy.INSTANCE), candidates);
 
         assureSufficientLiveReplicasForRead(replicationStrategy, consistencyLevel, contacts);
         return new ReplicaPlan.ForTokenRead(keyspace, replicationStrategy, consistencyLevel, candidates, contacts);
@@ -756,11 +786,9 @@ public class ReplicaPlans
                                                         int vnodeCount)
     {
         AbstractReplicationStrategy replicationStrategy = keyspace.getReplicationStrategy();
-        IEndpointSnitch endpointSnitch = DatabaseDescriptor.getEndpointSnitch();
-        EndpointsForRange candidates = candidatesForRead(keyspace, indexQueryPlan, consistencyLevel, ReplicaLayout.forRangeReadLiveSorted(replicationStrategy, range).natural())
-                                       .filter(endpointSnitch.filterByAffinityForReads(keyspace.getName()));
-        EndpointsForRange contacts = contactForRead(replicationStrategy, consistencyLevel, false, candidates)
-                                     .filter(endpointSnitch.filterByAffinityForReads(keyspace.getName()));
+        Set<Replica> queryableNonSucceeded = queryableNonSucceeded(indexQueryPlan);
+        EndpointsForRange candidates = candidatesForRead(indexQueryPlan, queryableNonSucceeded, ReplicaLayout.forRangeReadLiveSorted(replicationStrategy, range, replicas -> readableReplicas(keyspace, indexQueryPlan, consistencyLevel, queryableNonSucceeded, replicas)).natural());
+        EndpointsForRange contacts = contactForRead(replicationStrategy, consistencyLevel, false, candidates);
 
         assureSufficientLiveReplicasForRead(replicationStrategy, consistencyLevel, contacts);
         return new ReplicaPlan.ForRangeRead(keyspace, replicationStrategy, consistencyLevel, range, candidates, contacts, vnodeCount);

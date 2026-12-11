@@ -307,7 +307,13 @@ public abstract class AbstractCommitLogSegmentManager
 
     private boolean atSegmentBufferLimit()
     {
-        return bufferPool != null && bufferPool.atLimit();
+        SimpleCachedBufferPool pool = bufferPool;
+        if (pool == null)
+            return false;
+
+        long maxBuffers = Math.max(DatabaseDescriptor.getCommitLogMaxCompressionBuffersInPool(),
+                                   DatabaseDescriptor.getCommitLogBufferSpace() / DatabaseDescriptor.getCommitLogSegmentSize());
+        return pool.usedBuffers() >= maxBuffers;
     }
 
     private void maybeFlushToReclaim()
@@ -494,12 +500,19 @@ public abstract class AbstractCommitLogSegmentManager
      */
     void handleReplayedSegment(final File file)
     {
-        handleReplayedSegment(file, false, false);
+        handleReplayedSegment(file, false, false, false);
     }
 
-    void handleReplayedSegment(final File file, boolean hasInvalidMutations, boolean hasFailedMutations)
+    /**
+     * Hand a segment file to the {@link CommitLogSegmentHandler} after replay
+     *
+     * @param file segment file that is no longer in use.
+     * @param flushFailed whether a flush of replayed data failed during the replay
+     * @return the file the segment was moved to, or null if it wasn't moved
+     */
+    File handleReplayedSegment(final File file, boolean hasInvalidMutations, boolean hasFailedMutations, boolean flushFailed)
     {
-        commitLogSegmentHandler.handleReplayedSegment(file, hasInvalidMutations, hasFailedMutations);
+        return commitLogSegmentHandler.handleReplayedSegment(file, hasInvalidMutations, hasFailedMutations, flushFailed);
     }
 
     /**
@@ -591,8 +604,10 @@ public abstract class AbstractCommitLogSegmentManager
         shutdown();
         try
         {
-            // On heavily loaded test envs we need a longer wait
-            assert awaitTermination(5L, TimeUnit.MINUTES) : "Assert waiting for termination failed on " + FBUtilities.now().toString();
+            // On heavily loaded test envs we need a longer wait.
+            // Not inside the assert: it is not evaluated with assertions disabled.
+            boolean terminated = awaitTermination(5L, TimeUnit.MINUTES);
+            assert terminated : "Assert waiting for termination failed on " + FBUtilities.now().toString();
         }
         catch (InterruptedException e)
         {

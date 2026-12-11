@@ -204,6 +204,28 @@ Behaviour that differs from HCD 1.2:
       The limits are the system properties `cassandra.startup_client_option.max_count`,
       `cassandra.startup_client_option.key_max_length` and `cassandra.startup_client_option.value_max_length`; a
       negative value means no limit.
+    - When a memtable flush of a table in a keyspace being replayed, of one of its indexes or of the batchlog, fails
+      during commit log replay at startup and startup continues (under disk_failure_policy best_effort or ignore, or
+      under any policy when the failure isn't a disk error), the replayed commit log segments are moved into the
+      unflushed_replay subdirectory of the commit log directory instead of being deleted, and a warning names them. HCD
+      1.2 deleted them, and the data of the failed flush was lost at the next restart. Segments with failed mutations
+      stay in the commit log directory for the next replay, as before; segments with invalid mutations are moved too.
+      Data in them that was not flushed is lost at the node's next restart unless it is recovered. Once the data
+      directories are healthy, replay them as soon as possible: with the node stopped, copy them into the commit log
+      directory under their original names, without replacing an existing file, keeping the saved copies in
+      unflushed_replay, and start the node. Replaying them after a deletion of the same data may have been purged,
+      gc_grace_seconds after that deletion, can bring deleted rows back; if that may be the case, repair the affected
+      tables instead, which can't recover data that only this node holds. If a replay of them stops on a partially
+      written section at the end of one of them, start the node once with -Dcassandra.commitlog.ignorereplayerrors=true.
+      A segment whose name was already taken in unflushed_replay gets a numeric suffix. That means either that two
+      segments had the same id, or that an interrupted move (a crash or a failed delete between linking and deleting)
+      left the same segment under two names, which then have the same size and contents (or the same inode). Restore
+      different segments of the same name one at a time, restarting in between, and also repair the affected tables, as
+      replay can skip rows of one that a flush recorded as persisted for the other. Remove the saved segments only once
+      their data is verified recovered. Nothing else reads or removes the unflushed_replay directory, and each startup
+      logs a warning while it holds files. With CDC, the unindexed cdc_raw links of moved segments are deleted and the
+      indexed ones kept, as for deleted segments, and replaying the moved segments links them again if a consumer has
+      already removed them.
 
 5.0.10
 ======
@@ -343,6 +365,20 @@ Upgrading
       -Dcassandra.trie_index_format_version must be a released bti version (aa, ac, ad, ba, bb, ca, cb, cc or da);
       other values fail startup.
       Snapshots and backups taken outside of the mode aren't rewritten.
+    - Legacy secondary indexes on the values of a static list or map keep an index entry per element holding the value
+      in storage_compatibility_mode NONE, as for a list or map that isn't static. The other modes keep one entry per
+      partition and value, as earlier releases write and read it: removing any of the elements holding the value can
+      delete the entry, and the partition is then missing from index queries for the value. Once every node runs in
+      NONE, rebuild such indexes on each node (nodetool rebuild_index), also when queries still look right: an entry
+      written before NONE stays shared, and can expire while another element still holds the value. An element whose key
+      is an empty int, uuid, timestamp or similar value (blobAsInt(0x)) keeps sharing the entry written before NONE,
+      with its limitation.
+    - Commit logs written with direct or standard I/O, compression or encryption can use up to the new
+      `commitlog_buffer_space` (the smaller of 1GiB and 1/8 of the heap by default) for the buffers of segments that
+      are not yet synced, instead of `commitlog_max_compression_buffers_in_pool` (3) segments, so writes no longer wait
+      for a new segment whenever one sync takes longer than filling two segments. The buffers are on-heap with
+      encryption or a compressor that uses on-heap buffers, such as Deflate, and off-heap otherwise. Set
+      `commitlog_buffer_space: 0MiB` to keep the previous limit.
 
 5.0.9
 =====

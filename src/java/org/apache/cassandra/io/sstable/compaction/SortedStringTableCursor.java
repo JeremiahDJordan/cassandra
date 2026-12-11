@@ -216,7 +216,7 @@ public class SortedStringTableCursor implements SSTableCursor
 
         if (bound.kind().isEnd())
         {
-            DeletionTime endDeletion = header.readDeletionTime(dataFile);
+            DeletionTime endDeletion = header.readDeletionTime(dataFile, helper.version);
             if (!endDeletion.equals(activeRangeDeletion))
                 throw new IOException(String.format("Invalid tombstone end boundary in partition %s, expected %s was %s",
                                                     partitionKey.toString(),
@@ -225,7 +225,7 @@ public class SortedStringTableCursor implements SSTableCursor
         }
 
         if (bound.kind().isStart())
-            rowLevelDeletion = header.readDeletionTime(dataFile);
+            rowLevelDeletion = header.readDeletionTime(dataFile, helper.version);
         else
             rowLevelDeletion = DeletionTime.LIVE;
 
@@ -272,7 +272,7 @@ public class SortedStringTableCursor implements SSTableCursor
         {
             long timestamp = header.readTimestamp(dataFile);
             int ttl = hasTTL ? header.readTTL(dataFile) : LivenessInfo.NO_TTL;
-            long localDeletionTime = hasTTL ? header.readLocalDeletionTime(dataFile) : LivenessInfo.NO_EXPIRATION_TIME;
+            long localDeletionTime = hasTTL ? header.readLocalDeletionTime(dataFile, helper.version) : LivenessInfo.NO_EXPIRATION_TIME;
             localDeletionTime = Cell.decodeLocalDeletionTime(localDeletionTime, ttl, helper);
             rowLivenessInfo = LivenessInfo.withExpirationTime(timestamp, ttl, localDeletionTime);
             if (rowLivenessInfo.isExpiring() && (rowLivenessInfo.ttl() < 0 || rowLivenessInfo.localExpirationTime() < 0))
@@ -283,7 +283,7 @@ public class SortedStringTableCursor implements SSTableCursor
 
         if (hasDeletion)
         {
-            rowLevelDeletion = header.readDeletionTime(dataFile);
+            rowLevelDeletion = header.readDeletionTime(dataFile, helper.version);
             if (!rowLevelDeletion.validate())
                 UnfilteredValidation.handleInvalid(sstable.metadata(), partitionKey, sstable, "rowLevelDeletion="+rowLevelDeletion.toString());
         }
@@ -326,7 +326,7 @@ public class SortedStringTableCursor implements SSTableCursor
                     DeletionTime complexDeletion = DeletionTime.LIVE;
                     if ((rowFlags & UnfilteredSerializer.HAS_COMPLEX_DELETION) != 0)
                     {
-                        complexDeletion = header.readDeletionTime(dataFile);
+                        complexDeletion = header.readDeletionTime(dataFile, helper.version);
                         if (!complexDeletion.validate())
                             UnfilteredValidation.handleInvalid(sstable.metadata(), partitionKey, sstable,
                                                                "complexColumnDeletion="+complexDeletion.toString()+" column="+columnMetadata.name);

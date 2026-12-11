@@ -38,6 +38,7 @@ import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.exceptions.InvalidColumnTypeException;
 import org.apache.cassandra.exceptions.UnknownColumnException;
@@ -49,6 +50,7 @@ import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -71,6 +73,8 @@ public class SerializationHeader
     private final EncodingStats stats;
 
     private final Map<ByteBuffer, AbstractType<?>> typeMap;
+
+    private volatile DropTimes dropTimes;
 
     private SerializationHeader(boolean isForSSTable,
                                 AbstractType<?> keyType,
@@ -174,6 +178,74 @@ public class SerializationHeader
         return columns;
     }
 
+    /**
+     * Whether a column of this header that {@code filter} does not fetch, although it fetches all columns, has a drop
+     * record in {@code metadata} with a drop time before {@code timestamp}, so that data at or before
+     * {@code timestamp} can have cells of it that are newer than the drop.
+     */
+    public boolean hasDroppedColumnNotFetched(TableMetadata metadata, long timestamp, ColumnFilter filter)
+    {
+        DropTimes times = dropTimes(metadata);
+        if (times == null || times.earliest >= timestamp)
+            return false;
+
+        for (int i = 0; i < times.columns.length; i++)
+        {
+            ColumnMetadata column = times.columns[i];
+            if (times.droppedTimes[i] < timestamp
+                && filter.fetchesAllColumns(column.isStatic())
+                && !filter.fetchedColumns().contains(column))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * The drop times of the columns of this header that have a drop record in {@code metadata}, or null if there are
+     * none. Computed once for each table metadata instance.
+     */
+    private DropTimes dropTimes(TableMetadata metadata)
+    {
+        if (metadata.droppedColumns.isEmpty())
+            return null;
+
+        DropTimes times = dropTimes;
+        if (times == null || times.metadata != metadata)
+            dropTimes = times = new DropTimes(metadata, columns);
+        return times.any ? times : null;
+    }
+
+    private static final class DropTimes
+    {
+        final TableMetadata metadata;
+        final boolean any;
+        final ColumnMetadata[] columns;
+        final long[] droppedTimes;
+        final long earliest;
+
+        DropTimes(TableMetadata metadata, RegularAndStaticColumns columns)
+        {
+            List<ColumnMetadata> withDrop = new ArrayList<>();
+            for (ColumnMetadata column : columns)
+            {
+                if (metadata.droppedColumns.containsKey(column.name.bytes))
+                    withDrop.add(column);
+            }
+
+            this.metadata = metadata;
+            this.any = !withDrop.isEmpty();
+            this.columns = withDrop.toArray(new ColumnMetadata[0]);
+            this.droppedTimes = new long[this.columns.length];
+            long earliest = Long.MAX_VALUE;
+            for (int i = 0; i < this.columns.length; i++)
+            {
+                droppedTimes[i] = metadata.droppedColumns.get(this.columns[i].name.bytes).droppedTime;
+                earliest = Math.min(earliest, droppedTimes[i]);
+            }
+            this.earliest = earliest;
+        }
+    }
+
     public boolean hasStatic()
     {
         return !columns.statics.isEmpty();
@@ -250,9 +322,12 @@ public class SerializationHeader
         return in.readUnsignedVInt() + stats.minTimestamp;
     }
 
-    public long readLocalDeletionTime(DataInputPlus in) throws IOException
+    public long readLocalDeletionTime(DataInputPlus in, int version) throws IOException
     {
-        return in.readUnsignedVInt32() + stats.minLocalDeletionTime;
+        // The minimum and the deltas from it are 32-bit and may wrap. Local deletion times are signed ints before 5.0,
+        // unsigned since.
+        int localDeletionTime = (int) (in.readUnsignedVInt32() + stats.minLocalDeletionTime);
+        return MessagingService.isVersion50OrLater(version) ? CellData.deletionTimeUnsignedIntegerToLong(localDeletionTime) : localDeletionTime;
     }
 
     public int readTTL(DataInputPlus in) throws IOException
@@ -260,10 +335,10 @@ public class SerializationHeader
         return in.readUnsignedVInt32() + stats.minTTL;
     }
 
-    public DeletionTime readDeletionTime(DataInputPlus in) throws IOException
+    public DeletionTime readDeletionTime(DataInputPlus in, int version) throws IOException
     {
         long markedAt = readTimestamp(in);
-        long localDeletionTime = readLocalDeletionTime(in);
+        long localDeletionTime = readLocalDeletionTime(in, version);
         // markedForDeleteAt == Long.MIN_VALUE means LIVE (no deletion). The localDeletionTime may be corrupt
         // due to a 32-bit overflow bug in the delta encoding of Long.MAX_VALUE (CASSANDRA-14227), so we
         // ignore it and return LIVE directly. This handles both old (broken) and new (fixed) sstables.
@@ -552,7 +627,7 @@ public class SerializationHeader
                         throw new IllegalStateException("Column " + name + " occurs as both regular and static with types " + other + "and " + e.getValue());
 
                     ColumnMetadata column = metadata.getColumn(name);
-                    if (column == null || column.isStatic() != isStatic)
+                    if (column == null || column.isPrimaryKeyColumn() || column.isStatic() != isStatic)
                     {
                         // TODO: this imply we don't read data for a column we don't yet know about, which imply this is theoretically
                         // racy with column addition. Currently, it is up to the user to not write data before the schema has propagated
