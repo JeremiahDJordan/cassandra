@@ -36,6 +36,7 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -48,6 +49,7 @@ import java.util.stream.Stream;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Sets;
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.apache.cassandra.io.sstable.format.*;
 import org.apache.cassandra.utils.*;
 import org.junit.After;
@@ -61,6 +63,7 @@ import org.junit.rules.ExpectedException;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.Util;
+import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -1918,6 +1921,7 @@ public class SSTableReaderTest
         final ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_STANDARD);
 
         SSTableReader sstable;
+        Runnable resumeTidying = pauseSSTableTidying();
         long bfSpace = BloomFilter.memoryLimiter.maxMemory - BloomFilter.memoryLimiter.memoryAllocated() - 100;
         try
         {
@@ -1937,6 +1941,7 @@ public class SSTableReaderTest
         }
         finally
         {
+            resumeTidying.run();
             // reset
             BloomFilter.memoryLimiter.decrement(bfSpace);
         }
@@ -1950,6 +1955,7 @@ public class SSTableReaderTest
         final ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_STANDARD);
 
         SSTableReader sstable;
+        Runnable resumeTidying = pauseSSTableTidying();
         long bfSpace = BloomFilter.memoryLimiter.maxMemory - BloomFilter.memoryLimiter.memoryAllocated() - 100;
         try
         {
@@ -1961,9 +1967,34 @@ public class SSTableReaderTest
         }
         finally
         {
+            resumeTidying.run();
             // reset
             BloomFilter.memoryLimiter.decrement(bfSpace);
         }
+    }
+
+    /**
+     * Holds back the tidying of released sstable readers, which frees their bloom filters. Readers leaked by other
+     * tests are released whenever they are garbage collected.
+     */
+    private static Runnable pauseSSTableTidying() throws InterruptedException
+    {
+        CountDownLatch paused = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        ScheduledExecutors.nonPeriodicTasks.execute(() -> {
+            paused.countDown();
+            Uninterruptibles.awaitUninterruptibly(resume);
+        });
+        try
+        {
+            paused.await();
+        }
+        catch (InterruptedException e)
+        {
+            resume.countDown();
+            throw e;
+        }
+        return resume::countDown;
     }
 
     private void checkSSTableOpenedWithGivenFPChance(ColumnFamilyStore cfs, SSTableReader sstable, double fpChance, boolean bfShouldExist, int numKeys, boolean expectRecreated) throws IOException
