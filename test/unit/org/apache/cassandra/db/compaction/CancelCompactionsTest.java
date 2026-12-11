@@ -43,6 +43,7 @@ import org.assertj.core.api.Assertions;
 import org.junit.Assume;
 import org.junit.Test;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -366,7 +367,7 @@ public class CancelCompactionsTest extends CQLTester
      * Make sure index rebuilds get cancelled
      */
     @Test
-    public void testIndexRebuild() throws ExecutionException, InterruptedException
+    public void testIndexRebuild() throws ExecutionException, InterruptedException, TimeoutException
     {
         ColumnFamilyStore cfs = MockSchema.newCFS();
         List<SSTableReader> sstables = createSSTables(cfs, 5, 0);
@@ -405,24 +406,26 @@ public class CancelCompactionsTest extends CQLTester
             }
         }
         assertTrue(foundCompaction);
-        cfs.runWithCompactionsDisabled(() -> { compactionsStopped.countDown(); return null; },
-                                       (sstable) -> true, OperationType.P0, false, false, true, UNIT_TESTS);
-        // wait for the runWithCompactionsDisabled callable
-        compactionsStopped.await();
-        assertEquals(1, getActiveCompactionsForTable(cfs).size());
-        foundCompaction = false;
-        for (TableOperation compaction : getActiveCompactionsForTable(cfs))
+        TableOperation build = Iterables.getOnlyElement(getActiveCompactionsForTable(cfs));
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try
         {
-            if (compaction.getProgress().sstables().equals(new HashSet<>(sstables)))
-            {
-                assertTrue(compaction.isStopRequested());
-                foundCompaction = true;
-            }
+            Future<?> disabled = executor.submit(() -> cfs.runWithCompactionsDisabled(() -> { compactionsStopped.countDown(); return null; },
+                                                                                         (sstable) -> true, OperationType.P0, false, false, true, UNIT_TESTS));
+            Util.spinAssertEquals(true, build::isStopRequested, 10);
+            // the callable waits for the stopped build to end
+            assertFalse(compactionsStopped.await(1, TimeUnit.SECONDS));
+            // signal that the index build should be finished
+            indexBuildRunning.countDown();
+            f.get();
+            disabled.get(1, TimeUnit.MINUTES);
         }
-        assertTrue(foundCompaction);
-        // signal that the index build should be finished
-        indexBuildRunning.countDown();
-        f.get();
+        finally
+        {
+            indexBuildRunning.countDown();
+            executor.shutdownNow();
+        }
+        assertEquals(0, compactionsStopped.getCount());
         assertTrue(getActiveCompactionsForTable(cfs).isEmpty());
     }
 
