@@ -3584,8 +3584,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     {
         ClusterMetadata metadata = ClusterMetadata.current();
 
+        // a node that has left can stay alive in the failure detector until it is convicted
         Set<InetAddressAndPort> endpoints = metadata.directory.states.entrySet().stream()
-                                                                            .filter(e -> e.getValue() != NodeState.LEAVING)
+                                                                            .filter(e -> e.getValue() != NodeState.LEAVING && e.getValue() != NodeState.LEFT)
                                                                             .map(e -> metadata.directory.endpoint(e.getKey()))
                                                                             .collect(toSet());
 
