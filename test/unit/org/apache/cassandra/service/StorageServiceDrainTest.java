@@ -24,11 +24,9 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
@@ -51,11 +49,18 @@ import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.inject.Expression;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.slf4j.LoggerFactory;
 
+import static org.apache.cassandra.inject.ActionBuilder.newActionBuilder;
+import static org.apache.cassandra.inject.Expression.expr;
+import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -72,6 +77,7 @@ public class StorageServiceDrainTest
     static EmbeddedCassandraService service;
     private static ListAppender<ILoggingEvent> logAppender;
     private static ColumnFamilyStore cfs;
+    private static volatile Runnable readMeterSync;
 
     @BeforeClass
     public static void startup() throws IOException
@@ -89,6 +95,7 @@ public class StorageServiceDrainTest
         logAppender = new ListAppender<>();
         logAppender.start();
         ((Logger) LoggerFactory.getLogger(StorageService.class)).addAppender(logAppender);
+        ((Logger) LoggerFactory.getLogger(Keyspace.class)).addAppender(logAppender);
     }
 
     @AfterClass
@@ -97,14 +104,33 @@ public class StorageServiceDrainTest
         if (logAppender != null)
         {
             ((Logger) LoggerFactory.getLogger(StorageService.class)).detachAppender(logAppender);
+            ((Logger) LoggerFactory.getLogger(Keyspace.class)).detachAppender(logAppender);
             logAppender.stop();
         }
+        Injections.deleteAll();
         if (service != null)
             service.stop();
     }
 
+    public static void captureReadMeterSync(Runnable sync)
+    {
+        readMeterSync = sync;
+    }
+
+    public static void runReadMeterSync()
+    {
+        try
+        {
+            readMeterSync.run();
+        }
+        catch (RuntimeException e)
+        {
+            // a failed scheduled sync only logs the write error
+        }
+    }
+
     @Test
-    public void testDrain() throws IOException, InterruptedException, ExecutionException, TimeoutException
+    public void testDrain() throws Throwable
     {
         // Verify initial state - service should be in NORMAL mode
         assertEquals("NORMAL", StorageService.instance.getOperationMode());
@@ -112,6 +138,23 @@ public class StorageServiceDrainTest
         assertFalse("Service should not be draining initially", StorageService.instance.isDraining());
         assertTrue("Gossiper should be enabled initially", Gossiper.instance.isEnabled());
         assertFalse("Mutation executors should not be terminated initially", Stage.areMutationExecutorsTerminated());
+
+        // the read meter sync of a flushed sstable comes due after drain's final write barrier
+        Injections.inject(Injections.newCustom("capture_read_meter_sync")
+                                    .add(newInvokePoint().onClass(SSTableReader.GlobalTidy.class, "1").onMethod("<init>").atExit())
+                                    .add(newActionBuilder().actions().doAction(expr(StorageServiceDrainTest.class.getName()).method("captureReadMeterSync").args(Expression.THIS)))
+                                    .build(),
+                          Injections.newCustom("run_read_meter_sync_after_write_barrier")
+                                    .add(newInvokePoint().onClass(StorageService.class).onMethod("drain").atInvoke(Stage.class.getName() + ".shutdownAndAwaitMutatingExecutors"))
+                                    .add(newActionBuilder().actions().doAction(expr(StorageServiceDrainTest.class.getName()).method("runReadMeterSync").args()))
+                                    .build());
+        new RowUpdateBuilder(cfs.metadata.get(), 0, "flushedkey")
+                .clustering("testcol")
+                .add("val", ByteBuffer.wrap("testvalue".getBytes()))
+                .build()
+                .apply();
+        cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+        assertNotNull(readMeterSync);
 
         // Write some data to ensure there's something to flush
         Mutation mutation = new RowUpdateBuilder(cfs.metadata.get(), 0, "testkey")
@@ -192,5 +235,11 @@ public class StorageServiceDrainTest
 
         assertTrue("Should log 'DRAINED'",
                   infoMessages.stream().anyMatch(msg -> msg.contains("DRAINED")));
+
+        List<String> errorMessages = logAppender.list.stream()
+                .filter(event -> Level.ERROR == event.getLevel())
+                .map(ILoggingEvent::getFormattedMessage)
+                .collect(Collectors.toList());
+        assertTrue("Should log no errors: " + errorMessages, errorMessages.isEmpty());
     }
 }

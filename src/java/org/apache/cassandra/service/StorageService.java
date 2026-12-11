@@ -151,6 +151,7 @@ import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.io.sstable.SSTableLoader;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.VersionAndType;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
@@ -5468,6 +5469,15 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
             // Interrupt ongoing compactions and shutdown CM to prevent further compactions.
             CompactionManager.instance.forceShutdown();
+            // the read meter syncs write to the system keyspace, which is flushed and then closed to mutations below
+            try
+            {
+                SSTableReader.stopReadMeterSync(1L, MINUTES);
+            }
+            catch (TimeoutException t)
+            {
+                logger.warn("Timed out waiting for the sstable read meter sync to finish", t);
+            }
             // Apache Cassandra 4.0's node tables are written with the node files: wait for the saves submitted by the gossip
             // handlers that ran before messaging stopped
             if (ApacheNodeTables.areKept())
