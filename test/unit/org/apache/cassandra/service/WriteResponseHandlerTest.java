@@ -24,6 +24,7 @@ import java.net.UnknownHostException;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import javax.annotation.Nullable;
@@ -61,6 +62,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.NodeProximity;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaCollection;
+import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.locator.ReplicaUtils;
 import org.apache.cassandra.metrics.ReplicaResponseSizeMetrics;
@@ -69,6 +71,7 @@ import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.service.paxos.Commit;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -373,6 +376,31 @@ public class WriteResponseHandlerTest
         awr.onFailure(targets.get(5).endpoint(), RequestFailure.TIMEOUT);
 
         assertEquals(startingFailures + 1, remoteKs.metric.writeFailedIdealCL.getCount());
+    }
+
+    /**
+     * EACH_QUORUM waits for a pending replica's datacenter even if the replica leaves the cluster metadata before the
+     * handler is made.
+     */
+    @Test
+    public void eachQuorumWithPendingReplicaRemovedAfterPlanning() throws Throwable
+    {
+        Replica removed = full("127.1.0.252");
+        ClusterMetadataTestHelper.register(removed.endpoint(), "datacenter1", "rack1");
+        EndpointsForToken withRemoved = EndpointsForToken.of(targets.token(), removed);
+        Function<ClusterMetadata, EndpointsForToken> pendingIn = (cm) -> cm.directory.peerId(removed.endpoint()) == null ? pending : withRemoved;
+        ReplicaPlan.ForWrite plan = ReplicaPlans.forWrite(ks, ConsistencyLevel.EACH_QUORUM, (cm) -> targets, pendingIn, Epoch.FIRST, Predicates.alwaysTrue(), ReplicaPlans.writeAll);
+        ClusterMetadataTestHelper.unregister(removed.endpoint());
+
+        AbstractWriteResponseHandler<?> awr = ks.getReplicationStrategy().getWriteResponseHandler(plan, null, WriteType.SIMPLE, null, Dispatcher.RequestTime.forImmediateExecution());
+        awr.onResponse(createDummyMessage(0));
+        awr.onResponse(createDummyMessage(1));
+        awr.onResponse(createDummyMessage(3));
+        awr.onResponse(createDummyMessage(4));
+        // datacenter1 needs a third response for the pending replica
+        assertThat(awr.isCompleted()).isFalse();
+        respond(awr, Message.builder(Verb.ECHO_REQ, noPayload).from(removed.endpoint()).build());
+        awr.get();
     }
 
     @Test

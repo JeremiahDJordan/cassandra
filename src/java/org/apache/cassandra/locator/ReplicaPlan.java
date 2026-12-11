@@ -123,6 +123,11 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
             return epoch;
         }
 
+        public ClusterMetadata metadata()
+        {
+            return metadata;
+        }
+
         public boolean isMadeFrom(ClusterMetadata newMetadata)
         {
             return ReplicaPlan.isMadeFrom(metadata, newMetadata);

@@ -52,6 +52,7 @@ import static org.apache.cassandra.locator.ReplicaUtils.EP3;
 import static org.apache.cassandra.locator.ReplicaUtils.EP4;
 import static org.apache.cassandra.locator.ReplicaUtils.EP5;
 import static org.apache.cassandra.locator.ReplicaUtils.EP6;
+import static org.apache.cassandra.locator.ReplicaUtils.EP7;
 import static org.apache.cassandra.locator.ReplicaUtils.R1;
 import static org.apache.cassandra.locator.ReplicaUtils.assertEquals;
 import static org.apache.cassandra.locator.ReplicaUtils.tk;
@@ -116,6 +117,23 @@ public class ReplicaPlansTest
             EndpointsForToken expectContacts = EndpointsForToken.of(token, full(EP1), full(EP2), full(EP4), full(EP5));
             assertEquals(expectContacts, plan.contacts());
         }
+    }
+
+    @Test
+    public void testWriteEachQuorumPendingReplicaRemovedAfterPlanning()
+    {
+        final Token token = tk(1L);
+        // one transient in each DC and a down pending replica in DC1 that newer metadata no longer has
+        Keyspace ks = ks(ImmutableSet.of(EP1, EP2, EP3), ImmutableMap.of("DC1", "3", "DC2", "3"));
+        ClusterMetadataTestHelper.register(EP7, "DC1", "R1");
+        ClusterMetadata metadata = ClusterMetadata.current();
+        ClusterMetadataTestHelper.unregister(EP7);
+        EndpointsForToken natural = EndpointsForToken.of(token, full(EP1), full(EP2), trans(EP3), full(EP4), full(EP5), trans(EP6));
+        EndpointsForToken pending = EndpointsForToken.of(token, full(EP7));
+        ReplicaPlan.ForWrite plan = ReplicaPlans.forWrite(metadata, ks, ConsistencyLevel.EACH_QUORUM, (cm) -> ReplicaLayout.forTokenWrite(ks.getReplicationStrategy(), natural, pending), r -> !r.endpoint().equals(EP7), ReplicaPlans.writeNormal);
+        // DC1 needs a third live replica for the pending one
+        EndpointsForToken expectContacts = EndpointsForToken.of(token, full(EP1), full(EP2), full(EP4), full(EP5), full(EP7), trans(EP3));
+        assertEquals(expectContacts, plan.contacts());
     }
 
     @Test

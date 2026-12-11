@@ -378,7 +378,7 @@ public class ReplicaPlans
         ConsistencyLevel consistencyLevel = liveAndDown.all().size() == 1 ? ConsistencyLevel.ONE : ConsistencyLevel.TWO;
 
         AbstractReplicationStrategy replicationStrategy = liveAndDown.replicationStrategy();
-        EndpointsForToken contacts = writeAll.select(consistencyLevel, liveAndDown, liveAndDown);
+        EndpointsForToken contacts = writeAll.select(metadata.locator, consistencyLevel, liveAndDown, liveAndDown);
         assureSufficientLiveReplicasForWrite(metadata.locator, replicationStrategy, consistencyLevel, liveAndDown.all(), liveAndDown.pending());
         return new ReplicaPlan.ForWrite(systemKeyspace,
                                         replicationStrategy,
@@ -574,7 +574,7 @@ public class ReplicaPlans
         ReplicaLayout.ForTokenWrite liveAndDown = ReplicaLayout.forTokenWriteLiveAndDown(metadata, keyspace, token);
         ReplicaLayout.ForTokenWrite live = liveAndDown.filter(isAlive);
 
-        EndpointsForToken contacts = selector.select(consistencyLevel, liveAndDown, live);
+        EndpointsForToken contacts = selector.select(metadata.locator, consistencyLevel, liveAndDown, live);
         assureSufficientLiveReplicasForWrite(metadata.locator, replicationStrategy, consistencyLevel, live.all(), liveAndDown.pending());
         return new ReplicaPlan.ForWrite(keyspace,
                                         replicationStrategy,
@@ -627,7 +627,7 @@ public class ReplicaPlans
         Predicate<InetAddressAndPort> writeEndpointFilter = DatabaseDescriptor.getNodeProximity().filterByAffinityForWrites(keyspace.getName());
         live = live.filter(r -> writeEndpointFilter.test(r.endpoint()));
         AbstractReplicationStrategy replicationStrategy = liveAndDown.replicationStrategy();
-        EndpointsForToken contacts = selector.select(consistencyLevel, liveAndDown, live);
+        EndpointsForToken contacts = selector.select(metadata.locator, consistencyLevel, liveAndDown, live);
         assureSufficientLiveReplicasForWrite(metadata.locator, replicationStrategy, consistencyLevel, live.all(), liveAndDown.pending());
 
         return new ReplicaPlan.ForWrite(keyspace,
@@ -657,7 +657,7 @@ public class ReplicaPlans
         Predicate<InetAddressAndPort> writeEndpointFilter = DatabaseDescriptor.getNodeProximity().filterByAffinityForWrites(keyspace.getName());
         live = live.filter(r -> writeEndpointFilter.test(r.endpoint()));
 
-        EndpointsForToken contacts = writeAll.select(consistencyLevel, liveAndDown, live);
+        EndpointsForToken contacts = writeAll.select(metadata.locator, consistencyLevel, liveAndDown, live);
         return new ReplicaPlan.ForWrite(keyspace,
                                         liveAndDown.replicationStrategy(),
                                         consistencyLevel,
@@ -672,10 +672,11 @@ public class ReplicaPlans
     public interface Selector
     {
         /**
-         * Select the {@code Endpoints} from {@param liveAndDown} and {@param live} to contact according to the consistency level.
+         * Select the {@code Endpoints} from {@param liveAndDown} and {@param live} to contact according to the consistency level,
+         * locating replicas with {@param locator}.
          */
         <E extends Endpoints<E>, L extends ReplicaLayout.ForWrite<E>>
-        E select(ConsistencyLevel consistencyLevel, L liveAndDown, L live);
+        E select(Locator locator, ConsistencyLevel consistencyLevel, L liveAndDown, L live);
     }
 
     /**
@@ -688,7 +689,7 @@ public class ReplicaPlans
     {
         @Override
         public <E extends Endpoints<E>, L extends ReplicaLayout.ForWrite<E>>
-        E select(ConsistencyLevel consistencyLevel, L liveAndDown, L live)
+        E select(Locator locator, ConsistencyLevel consistencyLevel, L liveAndDown, L live)
         {
             return liveAndDown.all();
         }
@@ -707,7 +708,7 @@ public class ReplicaPlans
     {
         @Override
         public <E extends Endpoints<E>, L extends ReplicaLayout.ForWrite<E>>
-        E select(ConsistencyLevel consistencyLevel, L liveAndDown, L live)
+        E select(Locator locator, ConsistencyLevel consistencyLevel, L liveAndDown, L live)
         {
             if (!any(liveAndDown.all(), Replica::isTransient))
                 return liveAndDown.all();
@@ -723,7 +724,6 @@ public class ReplicaPlans
              * soft-ensure that we reach QUORUM in all DCs we are able to, by writing to every node;
              * even if we don't wait for ACK, we have in both cases sent sufficient messages.
               */
-            Locator locator = ClusterMetadata.current().locator;
             ObjectIntHashMap<String> requiredPerDc = eachQuorumForWrite(locator, liveAndDown.replicationStrategy(), liveAndDown.pending());
             addToCountPerDc(locator, requiredPerDc, live.natural().filter(Replica::isFull), -1);
             addToCountPerDc(locator, requiredPerDc, live.pending(), -1);
@@ -757,7 +757,7 @@ public class ReplicaPlans
 
             @Override
             public <E extends Endpoints<E>, L extends ReplicaLayout.ForWrite<E>>
-            E select(ConsistencyLevel consistencyLevel, L liveAndDown, L live)
+            E select(Locator locator, ConsistencyLevel consistencyLevel, L liveAndDown, L live)
             {
                 assert !any(liveAndDown.all(), Replica::isTransient);
 
@@ -782,7 +782,6 @@ public class ReplicaPlans
                 }
                 else
                 {
-                    Locator locator = ClusterMetadata.current().locator;
                     ObjectIntHashMap<String> requiredPerDc = eachQuorumForWrite(locator, liveAndDown.replicationStrategy(), liveAndDown.pending());
                     addToCountPerDc(locator, requiredPerDc, contacts.snapshot(), -1);
                     for (Replica replica : filter(live.all(), r -> !contacts.contains(r)))
