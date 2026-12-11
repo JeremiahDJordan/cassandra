@@ -253,6 +253,21 @@ public class EndpointStateTest
     }
 
     @Test
+    public void testFilterOutgoingPaddingStates_3014()
+    {
+        VersionedValue dc = valueFactory.datacenter("datacenter1");
+        VersionedValue rpcReady = valueFactory.rpcReady(true);
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.DC, dc);
+        states.put(ApplicationState.RPC_READY, rpcReady);
+        states.put(ApplicationState.X1, VersionedValue.unsafeMakeVersionedValue("x1", 1));
+        states.put(ApplicationState.X10, VersionedValue.unsafeMakeVersionedValue("x10", 1));
+
+        assertEquals(Set.of(Map.entry(ApplicationState.DC, dc), Map.entry(ApplicationState.RPC_READY, rpcReady)),
+                     EndpointStateSerializer.filterOutgoingStates(states.entrySet(), MessagingService.VERSION_3014));
+    }
+
+    @Test
     public void testFilterOutgoingStates_40() throws UnknownHostException
     {
         Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
