@@ -101,6 +101,7 @@ import org.apache.cassandra.audit.AuditLogOptions;
 import org.apache.cassandra.auth.AuthKeyspace;
 import org.apache.cassandra.auth.AuthSchemaChangeListener;
 import org.apache.cassandra.batchlog.BatchlogManager;
+import org.apache.cassandra.concurrent.DebuggableScheduledThreadPoolExecutor;
 import org.apache.cassandra.concurrent.ExecutorLocals;
 import org.apache.cassandra.concurrent.NamedThreadFactory;
 import org.apache.cassandra.concurrent.ScheduledExecutors;
@@ -202,6 +203,7 @@ import org.apache.cassandra.tracing.TraceKeyspace;
 import org.apache.cassandra.transport.ClientResourceLimits;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MBeanWrapper;
@@ -5403,7 +5405,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
             if (daemon != null)
                 shutdownClientServers();
-            ScheduledExecutors.optionalTasks.shutdown();
+            // a delayed optional task, like the default role setup, would run after the services it uses are stopped
+            shutdownDroppingDelayedTasks(ScheduledExecutors.optionalTasks);
             Gossiper.instance.stop();
             ActiveRepairService.instance.stop();
 
@@ -5517,12 +5520,12 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
             CommitLog.instance.shutdownBlocking();
 
-            // wait for miscellaneous tasks like sstable and commitlog segment deletion
-            ScheduledExecutors.nonPeriodicTasks.shutdown();
-            if (!ScheduledExecutors.nonPeriodicTasks.awaitTermination(1, MINUTES))
-                logger.warn("Unable to terminate non-periodic tasks within 1 minute.");
+            // wait for running and due tasks, like sstable deletion, but drop delayed ones;
+            // ScheduledExecutors#scheduledFastTasks keeps running to keep the approximate clocks advancing
+            shutdownDroppingDelayedTasks(ScheduledExecutors.nonPeriodicTasks, ScheduledExecutors.scheduledTasks);
 
             ColumnFamilyStore.shutdownPostFlushExecutor();
+
             logger.info("DRAINED");
             setMode(Mode.DRAINED, false);
         }
@@ -5535,6 +5538,26 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             Throwable postShutdownHookThrowable = Throwables.perform(null, postShutdownHooks.stream().map(h -> h::run));
             if (postShutdownHookThrowable != null)
                 logger.error("Post-shutdown hooks returned exception", postShutdownHookThrowable);
+        }
+    }
+
+    private static void shutdownDroppingDelayedTasks(DebuggableScheduledThreadPoolExecutor... executors) throws InterruptedException
+    {
+        for (DebuggableScheduledThreadPoolExecutor executor : executors)
+            executor.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        try
+        {
+            ExecutorUtils.shutdownAndWait(1, MINUTES, Arrays.asList(executors));
+        }
+        catch (TimeoutException e)
+        {
+            logger.warn("Unable to terminate {} within 1 minute",
+                        Arrays.stream(executors)
+                              .filter(executor -> !executor.isTerminated())
+                              .map(executor -> executor.getThreadFactory() instanceof NamedThreadFactory
+                                               ? ((NamedThreadFactory) executor.getThreadFactory()).id
+                                               : executor.toString())
+                              .collect(Collectors.joining(", ")));
         }
     }
 
