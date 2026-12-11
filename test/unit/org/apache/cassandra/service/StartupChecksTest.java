@@ -165,13 +165,15 @@ public class StartupChecksTest
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
         try
         {
-            for (String version : new String[]{ "na", "oa", "da" })
+            for (String version : new String[]{ "me", "na", "oa", "da" })
             {
                 new File(sstableDir).deleteRecursive();
                 Files.createDirectories(sstableDir);
                 copyLegacySSTables(version, sstableDir);
 
-                boolean newer = !version.equals("na");
+                // newer than HCD_1's releases read: big oa, bti da; than DSE's: big na and later, bti c and later
+                boolean newer = !version.equals("na") && !version.equals("me");
+                boolean newerThanDse = !version.equals("me");
                 DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
                 // as in Apache Cassandra, CASSANDRA_4 refuses big oa but reads bti da
                 testAppender.list.clear();
@@ -181,13 +183,13 @@ public class StartupChecksTest
                     startupChecks.verify(options);
                 assertTrue(testAppender.list.stream().noneMatch(event -> event.getFormattedMessage().contains("sstables of versions newer than a release of storage_compatibility_mode")));
 
-                for (StorageCompatibilityMode compatibilityMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.HCD_1, StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE })
+                for (StorageCompatibilityMode compatibilityMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.HCD_1, StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE })
                 {
                     DatabaseDescriptor.setStorageCompatibilityMode(compatibilityMode);
                     testAppender.list.clear();
                     startupChecks.verify(options);
                     assertEquals(version + " in " + compatibilityMode,
-                                 newer && compatibilityMode == StorageCompatibilityMode.HCD_1,
+                                 compatibilityMode == StorageCompatibilityMode.HCD_1 ? newer : compatibilityMode == StorageCompatibilityMode.DSE_6_8 && newerThanDse,
                                  testAppender.list.stream().anyMatch(event -> event.getFormattedMessage().contains("sstables of versions newer than a release of storage_compatibility_mode")));
                 }
             }
@@ -205,6 +207,10 @@ public class StartupChecksTest
                                                                     event.getFormattedMessage().contains("Found 1 sstables of versions newer than a release of storage_compatibility_mode HCD_1 " +
                                                                                                          "reads (big nb, bti cc), in Keyspace1.Standard1. A downgrade to such a release " +
                                                                                                          "isn't possible while they exist; see NEWS.txt for how to rewrite them")));
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_9);
+            testAppender.list.clear();
+            startupChecks.verify(options);
+            assertTrue(testAppender.list.stream().anyMatch(event -> event.getFormattedMessage().contains("storage_compatibility_mode DSE_6_9 reads (big me, bti bb)")));
         }
         finally
         {

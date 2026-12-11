@@ -66,6 +66,13 @@ public final class SchemaConstants
     public static final Set<String> REPLICATED_SYSTEM_KEYSPACE_NAMES = ImmutableSet.of(TRACE_KEYSPACE_NAME, AUTH_KEYSPACE_NAME, DISTRIBUTED_KEYSPACE_NAME);
 
     /**
+     * The keyspaces DSE 6 creates with {@code LocalStrategy} replication for its own use, as rows of
+     * {@code system_schema}: they load with the distributed schema of a node upgraded from DSE 6, and are left out of
+     * ring operations.
+     */
+    public static final Set<String> DSE_LOCAL_STRATEGY_KEYSPACE_NAMES = ImmutableSet.of("dse_system_local", "dse_insights_local");
+
+    /**
      * Longest acceptable file name. Longer names lead to file write or read errors.
      */
     public static final int FILENAME_LENGTH = 255;
@@ -128,6 +135,14 @@ public final class SchemaConstants
     public static boolean isLocalSystemKeyspace(String keyspaceName)
     {
         return LOCAL_SYSTEM_KEYSPACE_NAMES.contains(keyspaceName.toLowerCase()) || isVirtualSystemKeyspace(keyspaceName);
+    }
+
+    /**
+     * @return whether the keyspace is one of the {@link #DSE_LOCAL_STRATEGY_KEYSPACE_NAMES}
+     */
+    public static boolean isDseLocalStrategyKeyspace(String keyspaceName)
+    {
+        return DSE_LOCAL_STRATEGY_KEYSPACE_NAMES.contains(keyspaceName);
     }
 
     /**

@@ -343,6 +343,12 @@ Upgrading
       -Dcassandra.trie_index_format_version must be a released bti version (aa, ac, ad, ba, bb, ca, cb, cc or da);
       other values fail startup.
       Snapshots and backups taken outside of the mode aren't rewritten.
+    - On a node with several data directories, a flush of a table with a storage-attached index (SAI) on a vector
+      writes a single sstable, in one of the directories, rather than one sstable per directory, which failed (Apache
+      Cassandra rejects such indexes on such nodes, CASSANDRA-18715). Until compaction moves its data to the
+      directories that own their token ranges, data and the tombstones that shadow it can be on different disks, so
+      with disk_failure_policy: best_effort, losing the disk that holds such an sstable can bring back data it
+      deleted.
 
 5.0.9
 =====

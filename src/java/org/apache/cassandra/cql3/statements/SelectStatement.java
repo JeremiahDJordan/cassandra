@@ -75,6 +75,7 @@ import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.db.guardrails.GuardrailsConfigProvider;
 import org.apache.cassandra.cql3.selection.SortedRowsBuilder;
 import org.apache.cassandra.metrics.TableMetrics;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.sensors.SensorsCustomParams;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -1941,6 +1942,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                 if (selectable instanceof WithFunction)
                 {
                     WithFunction withFunction = (WithFunction) selectable;
+                    checkFalse(MessagingService.featureVersion() < MessagingService.VERSION_40,
+                               "GROUP BY functions are not supported in storage_compatibility_mode %s",
+                               DatabaseDescriptor.getStorageCompatibilityMode());
                     validateGroupByFunction(withFunction);
                     columns = new ArrayList<ColumnMetadata>();
                     selectorFactory = selectable.newSelectorFactory(metadata, null, columns, boundNames);

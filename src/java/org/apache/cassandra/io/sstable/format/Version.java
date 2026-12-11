@@ -142,8 +142,8 @@ public abstract class Version
     }
 
     /**
-     * @return true if the code reads this version in storage compatibility mode HCD_1, but the releases of that mode
-     * don't, so that a downgrade to them isn't possible while it exists
+     * @return true if the code reads this version in storage compatibility mode HCD_1, DSE_6_8 or DSE_6_9, but the
+     * releases of that mode don't, so that a downgrade to them isn't possible while it exists
      */
     public boolean isNewerThanStorageCompatibilityMode()
     {

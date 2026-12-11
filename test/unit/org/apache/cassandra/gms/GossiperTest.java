@@ -64,6 +64,7 @@ import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.CassandraGenerators;
 import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.utils.FBUtilities;
 import org.assertj.core.api.Assertions;
 import org.quicktheories.core.Gen;
 import org.quicktheories.impl.Constraint;
@@ -72,6 +73,7 @@ import org.mockito.Mockito;
 
 import static org.apache.cassandra.db.SystemKeyspace.CURRENT_VERSION;
 import static org.apache.cassandra.gms.ApplicationState.RELEASE_VERSION;
+import static org.apache.cassandra.net.MessagingService.VERSION_3014;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -984,5 +986,58 @@ public class GossiperTest
                 MessagingService.instance().callbacks.remove(echo.id(), remote);
             Gossiper.instance.markDead(remote, Gossiper.instance.getEndpointStateForEndpoint(remote));
         }
+    }
+
+    /**
+     * A peer asking about this node with a digest gets all of this node's states, or, at a messaging version below 4.0
+     * (DSE 6), only those newer than the digest, both in the reply to its syn and in the reply to its ack.
+     */
+    @Test
+    public void testLocalStatesForDigestAboutThisNode() throws Exception
+    {
+        Gossiper.instance.start(1);
+        InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
+        EndpointState localState = Gossiper.instance.getEndpointStateForEndpoint(local);
+        VersionedValue schema = factory.schema(UUID.randomUUID());
+        localState.addApplicationState(ApplicationState.SCHEMA, schema);
+        localState.addApplicationState(ApplicationState.LOAD, factory.load(1));
+        List<GossipDigest> digests = Collections.singletonList(new GossipDigest(local, 1, schema.version));
+
+        List<Message<?>> sent = new CopyOnWriteArrayList<>();
+        MessagingService.instance().outboundSink.add((message, to) -> {
+            if (to.equals(peer) && (message.verb() == Verb.GOSSIP_DIGEST_ACK || message.verb() == Verb.GOSSIP_DIGEST_ACK2))
+                sent.add(message);
+            return false;
+        });
+        try
+        {
+            MessagingService.instance().versions.set(peer, VERSION_3014);
+            assertSentLocalStates(peer, digests, sent, ApplicationState.LOAD);
+
+            MessagingService.instance().versions.set(peer, MessagingService.current_version);
+            assertSentLocalStates(peer, digests, sent, ApplicationState.SCHEMA, ApplicationState.LOAD);
+        }
+        finally
+        {
+            MessagingService.instance().outboundSink.clear();
+            MessagingService.instance().versions.reset(peer);
+            Gossiper.instance.stop();
+        }
+    }
+
+    private static void assertSentLocalStates(InetAddressAndPort peer, List<GossipDigest> digests, List<Message<?>> sent, ApplicationState... states)
+    {
+        InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
+        sent.clear();
+        GossipDigestSynVerbHandler.instance.doVerb(Message.builder(Verb.GOSSIP_DIGEST_SYN, new GossipDigestSyn(DatabaseDescriptor.getClusterName(), DatabaseDescriptor.getPartitionerName(), digests))
+                                                         .from(peer)
+                                                         .build());
+        GossipDigestAckVerbHandler.instance.doVerb(Message.builder(Verb.GOSSIP_DIGEST_ACK, new GossipDigestAck(digests, Collections.emptyMap()))
+                                                         .from(peer)
+                                                         .build());
+        assertEquals(2, sent.size());
+        assertThat(((GossipDigestAck) sent.get(0).payload).getEndpointStateMap().get(local).states()).extracting(Map.Entry::getKey).containsExactlyInAnyOrder(states);
+        assertThat(((GossipDigestAck2) sent.get(1).payload).epStateMap.get(local).states()).extracting(Map.Entry::getKey).containsExactlyInAnyOrder(states);
     }
 }

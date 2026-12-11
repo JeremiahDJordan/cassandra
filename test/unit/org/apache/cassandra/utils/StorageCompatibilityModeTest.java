@@ -48,6 +48,13 @@ public class StorageCompatibilityModeTest
                     mode.validateSstableFormat(big);
                     mode.validateSstableFormat(trie);
                     break;
+                case DSE_6_8:
+                case DSE_6_9:
+                    Assertions.assertThatThrownBy(() -> mode.validateSstableFormat(big))
+                              .isInstanceOf(ConfigurationException.class)
+                              .hasMessageContaining("is not available when in storage compatibility mode");
+                    mode.validateSstableFormat(trie);
+                    break;
                 case CASSANDRA_4:
                     mode.validateSstableFormat(big);
                     Assertions.assertThatThrownBy(() -> mode.validateSstableFormat(trie))
@@ -63,9 +70,11 @@ public class StorageCompatibilityModeTest
     @Test
     public void testStorageMessagingVersion()
     {
-        // CASSANDRA_4 and HCD_1 should use VERSION_40 for storage compatibility
+        // CASSANDRA_4, HCD_1 and the DSE modes should use VERSION_40 for storage compatibility
         assertEquals(MessagingService.VERSION_40, StorageCompatibilityMode.CASSANDRA_4.storageMessagingVersion());
         assertEquals(MessagingService.VERSION_40, StorageCompatibilityMode.HCD_1.storageMessagingVersion());
+        assertEquals(MessagingService.VERSION_40, StorageCompatibilityMode.DSE_6_8.storageMessagingVersion());
+        assertEquals(MessagingService.VERSION_40, StorageCompatibilityMode.DSE_6_9.storageMessagingVersion());
 
         // UPGRADING and NONE should use the serialization version of the current messaging version
         int current = MessagingService.serializationVersion(MessagingService.current_version);
@@ -87,6 +96,8 @@ public class StorageCompatibilityModeTest
             {
                 case CASSANDRA_4:
                 case HCD_1:
+                case DSE_6_8:
+                case DSE_6_9:
                     assertEquals("Mode " + mode + " should use VERSION_40 for storage",
                                  MessagingService.VERSION_40, version);
                     break;

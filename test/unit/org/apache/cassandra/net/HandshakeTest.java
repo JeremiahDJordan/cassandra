@@ -40,6 +40,8 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.OutboundConnectionInitiator.Result.MessagingSuccess;
 import org.apache.cassandra.net.OutboundConnectionInitiator.Result.StreamingSuccess;
 import org.apache.cassandra.security.DefaultSslContextFactory;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 
 import org.junit.AfterClass;
@@ -47,6 +49,7 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.EventLoop;
 import io.netty.channel.embedded.EmbeddedChannel;
@@ -58,6 +61,7 @@ import static org.apache.cassandra.net.MessagingService.minimum_version;
 import static org.apache.cassandra.net.ConnectionType.SMALL_MESSAGES;
 import static org.apache.cassandra.net.OutboundConnectionInitiator.*;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.assertNull;
@@ -102,6 +106,64 @@ public class HandshakeTest
         assertFalse(channel.isOpen());
     }
 
+    @Test
+    public void testTimeoutCancelledWhenHandlerRemoved()
+    {
+        InboundConnectionInitiator.Handler handler = new InboundConnectionInitiator.Handler(new InboundConnectionSettings());
+        EmbeddedChannel channel = new EmbeddedChannel(handler);
+        // as the pipeline does when the channel closes; EmbeddedChannel#close cancels every scheduled task itself
+        channel.pipeline().remove(handler);
+        Assert.assertEquals(-1, channel.runScheduledPendingTasks());
+    }
+
+    @Test
+    public void testPre40InitiateMessageInDseMode()
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_9);
+        try
+        {
+            InboundConnectionSettings settings = new InboundConnectionSettings().withBindAddress(FBUtilities.getLocalAddressAndPort()).withDefaults();
+            EmbeddedChannel channel = new EmbeddedChannel(new InboundConnectionInitiator.Handler(settings));
+            ByteBuf buf = Unpooled.buffer();
+            buf.writeInt(Message.PROTOCOL_MAGIC);
+            buf.writeInt(MessagingService.VERSION_3014 << 8);
+            channel.writeInbound(buf);
+
+            ByteBuf response = channel.readOutbound();
+            assertEquals(4, response.readableBytes());
+            // 12, at which DSE 6 also carries repair (see MessagingService#pre40HandshakeVersion)
+            assertEquals(MessagingService.VERSION_40, response.readInt());
+            response.release();
+            assertTrue(channel.isOpen());
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
+    @Test
+    public void testPre40StreamingInitiateMessageInDseMode()
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_9);
+        try
+        {
+            EmbeddedChannel channel = new EmbeddedChannel(new InboundConnectionInitiator.Handler(new InboundConnectionSettings().withBindAddress(FBUtilities.getLocalAddressAndPort()).withDefaults()));
+            ByteBuf buf = Unpooled.buffer();
+            buf.writeInt(Message.PROTOCOL_MAGIC);
+            buf.writeInt(MessagingService.VERSION_3014 << 8 | 1 << 3);
+            channel.writeInbound(buf);
+            assertNull(channel.readOutbound());
+            assertFalse(channel.isOpen());
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
     private Result handshake(int outMin, int outMax) throws ExecutionException, InterruptedException
     {
         return handshake(new AcceptVersions(outMin, outMax), null);
@@ -125,6 +187,7 @@ public class HandshakeTest
                               new OutboundConnectionSettings(endpoint)
                                                     .withAcceptVersions(acceptOutbound)
                                                     .withDefaults(ConnectionCategory.MESSAGING),
+                              current_version,
                               AsyncPromise.withExecutor(eventLoop));
             return future.get();
         }

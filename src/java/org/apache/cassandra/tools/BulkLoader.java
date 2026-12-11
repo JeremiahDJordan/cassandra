@@ -86,7 +86,8 @@ public class BulkLoader
         DatabaseDescriptor.setEntireSSTableStreamThroughputOutboundMebibytesPerSec(options.entireSSTableThrottleMebibytes);
         DatabaseDescriptor.setEntireSSTableInterDCStreamThroughputOutboundMebibytesPerSec(options.entireSSTableInterDcThrottleMebibytes);
         // as in Apache Cassandra, a --conf-path file in one of its modes doesn't set the loader's stream_entire_sstables
-        if (DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.HCD_1)
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityModeForWrites();
+        if (mode == StorageCompatibilityMode.HCD_1 || mode.isDse())
             DatabaseDescriptor.setStreamEntireSSTables(options.streamEntireSSTables);
         StreamResultFuture future;
 

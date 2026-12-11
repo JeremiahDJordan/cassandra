@@ -22,18 +22,23 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Objects;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBufferFixed;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.utils.memory.BufferPools;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.cassandra.locator.InetAddressAndPort.Serializer.inetAddressAndPortSerializer;
+import static org.apache.cassandra.net.MessagingService.VERSION_30;
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
+import static org.apache.cassandra.net.MessagingService.VERSION_50;
 import static org.apache.cassandra.net.Message.validateLegacyProtocolMagic;
 import static org.apache.cassandra.net.Crc.*;
 import static org.apache.cassandra.net.OutboundConnectionSettings.*;
@@ -51,6 +56,9 @@ import static org.apache.cassandra.net.OutboundConnectionSettings.*;
 class HandshakeProtocol
 {
     static final long TIMEOUT_MILLIS = 3 * DatabaseDescriptor.getRpcTimeout(MILLISECONDS);
+
+    /** What a DSE 6 node puts where a pre-4.0 node puts its version in its first message. */
+    static final int DSE_VERSION_BYTE = 0xFF;
 
     /**
      * The initial message sent when a node creates a new connection to a remote peer. This message contains:
@@ -89,6 +97,10 @@ class HandshakeProtocol
         private static final int MIN_LENGTH = 8;
         private static final int MAX_LENGTH = 12 + InetAddressAndPort.Serializer.MAXIMUM_SIZE;
 
+        @Deprecated(since = "4.0") // this is ignored by post40 nodes, i.e. if maxMessagingVersion is set
+        final int requestMessagingVersion;
+        // a DSE 6 node's first message: 0xFF where a pre-4.0 node puts its version, DSE's own version in the top byte
+        final boolean fromDse;
         // the messagingVersion bounds the sender will accept to initiate a connection;
         // if the remote peer supports any, the newest supported version will be selected; otherwise the nearest supported version
         final AcceptVersions acceptVersions;
@@ -96,15 +108,23 @@ class HandshakeProtocol
         final Framing framing;
         final InetAddressAndPort from;
 
-        Initiate(AcceptVersions acceptVersions, ConnectionType type, Framing framing, InetAddressAndPort from)
+        Initiate(int requestMessagingVersion, AcceptVersions acceptVersions, ConnectionType type, Framing framing, InetAddressAndPort from)
         {
+            this(requestMessagingVersion, false, acceptVersions, type, framing, from);
+        }
+
+        private Initiate(int requestMessagingVersion, boolean fromDse, AcceptVersions acceptVersions, ConnectionType type, Framing framing, InetAddressAndPort from)
+        {
+            this.requestMessagingVersion = requestMessagingVersion;
+            this.fromDse = fromDse;
             this.acceptVersions = acceptVersions;
             this.type = type;
             this.framing = framing;
             this.from = from;
         }
 
-        private int encodeFlags()
+        @VisibleForTesting
+        int encodeFlags()
         {
             int flags = 0;
             if (type.isMessaging())
@@ -114,7 +134,12 @@ class HandshakeProtocol
 
             // framing id is split over 2nd and 4th bits, for backwards compatibility
             flags |= ((framing.id & 1) << 2) | ((framing.id & 2) << 3);
-            flags |= (acceptVersions.min << 8); // legacy (pre40)
+            if (requestMessagingVersion < VERSION_40)
+                return flags | (MessagingService.pre40HandshakeVersion(requestMessagingVersion) << 8);
+
+            // legacy (pre40); in the DSE modes a version DSE 6 does not know, which DSE 6.9 answers with its own version, as
+            // DSE 6.8 always does, instead of continuing in the dialect of the version it read
+            flags |= (DatabaseDescriptor.getStorageCompatibilityMode().isDse() ? VERSION_50 : acceptVersions.min) << 8;
             flags |= (acceptVersions.min << 16);
             flags |= (acceptVersions.max << 24);
             return flags;
@@ -127,8 +152,12 @@ class HandshakeProtocol
             {
                 out.writeInt(Message.PROTOCOL_MAGIC);
                 out.writeInt(encodeFlags());
-                inetAddressAndPortSerializer.serialize(from, out, acceptVersions.min);
-                out.writeInt(computeCrc32(buffer, 0, buffer.position()));
+
+                if (requestMessagingVersion >= VERSION_40)
+                {
+                    inetAddressAndPortSerializer.serialize(from, out, acceptVersions.min);
+                    out.writeInt(computeCrc32(buffer, 0, buffer.position()));
+                }
                 buffer.flip();
                 return GlobalBufferPoolAllocator.wrap(buffer);
             }
@@ -138,7 +167,11 @@ class HandshakeProtocol
             }
         }
 
-        static Initiate maybeDecode(ByteBuf buf) throws IOException
+        /**
+         * @param acceptPre40 whether a pre-4.0 first message is decoded: one without the 4.0 version range; otherwise,
+         *                    as for an incomplete message, null is returned
+         */
+        static Initiate maybeDecode(ByteBuf buf, boolean acceptPre40) throws IOException
         {
             if (buf.readableBytes() < MIN_LENGTH)
                 return null;
@@ -150,15 +183,11 @@ class HandshakeProtocol
                 validateLegacyProtocolMagic(in.readInt());
                 int flags = in.readInt();
 
-                // legacy pre40 messagingVersion flag
-                if (getBits(flags, 8, 8) < VERSION_40)
-                    return null;
-
+                int requestedMessagingVersion = getBits(flags, 8, 8);
                 int minMessagingVersion = getBits(flags, 16, 8);
                 int maxMessagingVersion = getBits(flags, 24, 8);
-
-                // 5.0+ does not support pre40
-                if (maxMessagingVersion < MessagingService.VERSION_40)
+                boolean fromDse = requestedMessagingVersion == DSE_VERSION_BYTE && minMessagingVersion == 0 && maxMessagingVersion > 0;
+                if (!acceptPre40 && (fromDse || requestedMessagingVersion < VERSION_40 || maxMessagingVersion < VERSION_40))
                     return null;
 
                 int framingBits = getBits(flags, 2, 1) | (getBits(flags, 4, 1) << 1);
@@ -170,15 +199,24 @@ class HandshakeProtocol
                                     ? ConnectionType.STREAMING
                                     : ConnectionType.fromId(getBits(flags, 0, 2));
 
-                InetAddressAndPort from = inetAddressAndPortSerializer.deserialize(in, minMessagingVersion);
+                InetAddressAndPort from = null;
 
-                int computed = computeCrc32(nio, start, nio.position());
-                int read = in.readInt();
-                if (read != computed)
-                    throw new InvalidCrc(read, computed);
+                if (requestedMessagingVersion >= VERSION_40 && maxMessagingVersion >= MessagingService.VERSION_40)
+                {
+                    from = inetAddressAndPortSerializer.deserialize(in, requestedMessagingVersion);
+
+                    int computed = computeCrc32(nio, start, nio.position());
+                    int read = in.readInt();
+                    if (read != computed)
+                        throw new InvalidCrc(read, computed);
+                }
 
                 buf.skipBytes(nio.position() - start);
-                return new Initiate(new AcceptVersions(minMessagingVersion, maxMessagingVersion), type, framing, from);
+                return new Initiate(requestedMessagingVersion,
+                                    fromDse,
+                                    minMessagingVersion == 0 && maxMessagingVersion == 0 || fromDse
+                                        ? null : new AcceptVersions(minMessagingVersion, maxMessagingVersion),
+                                    type, framing, from);
 
             }
             catch (EOFException e)
@@ -196,15 +234,17 @@ class HandshakeProtocol
             Initiate that = (Initiate)other;
             return    this.type == that.type
                    && this.framing == that.framing
+                   && this.requestMessagingVersion == that.requestMessagingVersion
                    && Objects.equals(this.acceptVersions, that.acceptVersions);
         }
 
         @Override
         public String toString()
         {
-            return String.format("Initiate(min: %d, max: %d, type: %s, framing: %b, from: %s)",
-                                 acceptVersions.min,
-                                 acceptVersions.max,
+            return String.format("Initiate(request: %d, min: %d, max: %d, type: %s, framing: %b, from: %s)",
+                                 requestMessagingVersion,
+                                 acceptVersions == null ? requestMessagingVersion : acceptVersions.min,
+                                 acceptVersions == null ? requestMessagingVersion : acceptVersions.max,
                                  type, framing, from);
         }
     }
@@ -220,6 +260,7 @@ class HandshakeProtocol
      *      or if not the closest version that this peer could support to the ones requested
      *   3) a CRC protecting the integrity of the message
      *
+     * Note that the pre40 equivalent of this message contains ONLY the messaging version of the peer.
      */
     static class Accept
     {
@@ -245,13 +286,29 @@ class HandshakeProtocol
             return buffer;
         }
 
-        static Accept maybeDecode(ByteBuf in) throws InvalidCrc
+        /**
+         * Respond to pre40 nodes only with a messagingVersion
+         */
+        static ByteBuf respondPre40(int messagingVersion, ByteBufAllocator allocator)
+        {
+            ByteBuf buffer = allocator.directBuffer(4);
+            buffer.clear();
+            buffer.writeInt(messagingVersion);
+            return buffer;
+        }
+
+        static Accept maybeDecode(ByteBuf in, int handshakeMessagingVersion) throws InvalidCrc
         {
             int readerIndex = in.readerIndex();
             if (in.readableBytes() < 4)
                 return null;
             int maxMessagingVersion = in.readInt();
             int useMessagingVersion = 0;
+
+            // a pre-4.0 node responds only with its maxMessagingVersion, and so does a DSE 6 node to the 4.0 first message
+            if (handshakeMessagingVersion < VERSION_40
+                || maxMessagingVersion >= MessagingService.MIN_DSE_VERSION && DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+                return new Accept(useMessagingVersion, maxMessagingVersion);
 
             // pre-4.0 not supported, close the connection
             if (maxMessagingVersion < VERSION_40)
@@ -285,6 +342,86 @@ class HandshakeProtocol
         public String toString()
         {
             return String.format("Accept(use: %d, max: %d)", useMessagingVersion, maxMessagingVersion);
+        }
+    }
+
+    /**
+     * The third message of the handshake, sent by pre40 nodes on reception of {@link Accept}, which concludes the legacy
+     * handshake protocol: the messaging version of the connection (4 bytes), then the initiator's broadcast address
+     * without port as encoded by {@link InetAddressAndPort.Serializer} before 4.0, 5 bytes for an IPv4 address or 17
+     * bytes for an IPv6 one.
+     */
+    static class ConfirmOutboundPre40
+    {
+        private static final int MAX_LENGTH = 4 + InetAddressAndPort.Serializer.MAXIMUM_SIZE;
+
+        final int maxMessagingVersion;
+        final InetAddressAndPort from;
+
+        ConfirmOutboundPre40(int maxMessagingVersion, InetAddressAndPort from)
+        {
+            this.maxMessagingVersion = maxMessagingVersion;
+            this.from = from;
+        }
+
+        ByteBuf encode()
+        {
+            ByteBuffer buffer = BufferPools.forNetworking().get(MAX_LENGTH, BufferType.OFF_HEAP);
+            try (DataOutputBufferFixed out = new DataOutputBufferFixed(buffer))
+            {
+                out.writeInt(MessagingService.pre40HandshakeVersion(maxMessagingVersion));
+                // pre-4.0 nodes should only receive the address, never port, and it's ok to hardcode VERSION_30
+                inetAddressAndPortSerializer.serialize(from, out, VERSION_30);
+                buffer.flip();
+                return GlobalBufferPoolAllocator.wrap(buffer);
+            }
+            catch (IOException e)
+            {
+                throw new IllegalStateException(e);
+            }
+        }
+
+        @SuppressWarnings("resource")
+        static ConfirmOutboundPre40 maybeDecode(ByteBuf in)
+        {
+            ByteBuffer nio = in.nioBuffer();
+            int start = nio.position();
+            DataInputPlus input = new DataInputBuffer(nio, false);
+            try
+            {
+                int version = input.readInt();
+                // a pre-4.0 node sends the address without port, also at 12
+                InetAddressAndPort address = inetAddressAndPortSerializer.deserialize(input, VERSION_30);
+                in.skipBytes(nio.position() - start);
+                return new ConfirmOutboundPre40(version, address);
+            }
+            catch (EOFException e)
+            {
+                // makes the assumption we didn't have enough bytes to deserialize an IPv6 address,
+                // as we only check the MIN_LENGTH of the buf.
+                return null;
+            }
+            catch (IOException e)
+            {
+                throw new IllegalStateException(e);
+            }
+        }
+
+        @Override
+        public boolean equals(Object other)
+        {
+            if (!(other instanceof ConfirmOutboundPre40))
+                return false;
+
+            ConfirmOutboundPre40 that = (ConfirmOutboundPre40) other;
+            return this.maxMessagingVersion == that.maxMessagingVersion
+                   && Objects.equals(this.from, that.from);
+        }
+
+        @Override
+        public String toString()
+        {
+            return String.format("ConfirmOutboundPre40(maxMessagingVersion: %d; address: %s)", maxMessagingVersion, from);
         }
     }
 

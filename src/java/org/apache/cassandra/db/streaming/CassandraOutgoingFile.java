@@ -39,6 +39,7 @@ import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.io.sstable.ApacheReadability;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
@@ -240,11 +241,16 @@ public class CassandraOutgoingFile implements OutgoingStream
             return false;
 
         // an sstable of a version newer than the one written is streamed by partitions, so the receiver writes the
-        // data in its own version; only HCD_1 and an explicit bti version write a version older than one they read
+        // data in its own version; only HCD_1, the DSE modes and an explicit bti version write a version older than one
+        // they read
         Version version = ref.get().descriptor.version;
-        if ((DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.HCD_1
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityModeForWrites();
+        if ((mode == StorageCompatibilityMode.HCD_1 || mode.isDse()
              || BtiFormat.is(version.format) && CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent())
             && version.version.compareTo(version.format.getLatestVersion().version) > 0)
+            return false;
+        // DSE reads big only up to m, which isn't streamed entire
+        if (mode.isDse() && (BigFormat.is(version.format) || version.isNewerThanStorageCompatibilityMode()))
             return false;
 
         if (!receiver.entire && isBtiD(version))

@@ -25,10 +25,15 @@ import java.util.Collections;
 import java.util.Optional;
 import java.util.UUID;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.io.ByteStreams;
 import org.apache.cassandra.io.util.File;
 import org.junit.Test;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.io.compress.LZ4Compressor;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -173,8 +178,20 @@ public class HintsDescriptorTest
         assertThat(actual.statistics().totalCount()).isEqualTo(1234567L);
 
         new File(directory, HintsDescriptor.statisticsFileName(actual.hostId, actual.timestamp, actual.version)).tryDelete();
-        actual.loadStatsComponent(directory.toPath());
+        Logger logger = (Logger) LoggerFactory.getLogger(HintsDescriptor.class);
+        ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        logger.addAppender(logs);
+        try
+        {
+            actual.loadStatsComponent(directory.toPath());
+        }
+        finally
+        {
+            logger.detachAppender(logs);
+        }
         assertThat(actual.statistics()).isEqualTo(HintsDescriptor.EMPTY_STATS);
+        assertThat(logs.list).extracting(ILoggingEvent::getLevel).containsExactly(Level.WARN);
     }
 
     private static void testSerializeDeserializeLoop(HintsDescriptor descriptor) throws IOException
@@ -225,6 +242,8 @@ public class HintsDescriptorTest
             {
                 case CASSANDRA_4:
                 case HCD_1:
+                case DSE_6_8:
+                case DSE_6_9:
                     // These modes should use VERSION_40 for storage
                     assertEquals("Mode " + mode + " should use VERSION_40 for hints storage",
                                  MessagingService.VERSION_40, expectedVersion);

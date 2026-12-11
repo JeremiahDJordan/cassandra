@@ -1337,11 +1337,13 @@ public abstract class ReadCommand extends AbstractReadQuery
             command.checkSerializable(version);
 
             out.writeByte(command.kind.ordinal());
+            // before 4.0 the flags are digest, thrift and index only: DSE 6 replicas filter strictly and are never transient
+            boolean pre40 = version < MessagingService.VERSION_40;
             out.writeByte(
                     digestFlag(command.isDigestQuery())
                     | indexFlag(null != command.indexQueryPlan())
-                    | acceptsTransientFlag(command.acceptsTransient())
-                    | needsReconciliationFlag(command.rowFilter().needsReconciliation())
+                    | acceptsTransientFlag(!pre40 && command.acceptsTransient())
+                    | needsReconciliationFlag(!pre40 && command.rowFilter().needsReconciliation())
             );
             if (command.isDigestQuery())
                 out.writeUnsignedVInt32(command.digestVersion());

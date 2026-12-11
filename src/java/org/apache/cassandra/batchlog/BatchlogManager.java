@@ -402,10 +402,12 @@ public class BatchlogManager implements BatchlogManagerMBean
                          id, version, RECOVERY.replace("<id>", id.toString()));
     }
 
-    /** Whether the serializers of this node decode a mutation at {@code version}. */
+    /** Whether the serializers of this node decode a mutation at {@code version}, or at the one DSE 6 stored. */
     @VisibleForTesting
     static boolean isSupportedVersion(int version)
     {
+        if (version >= 256)
+            return MessagingService.isDseStoredVersion(version);
         if (version < MessagingService.minimum_version)
             return false;
         for (MessagingService.Version v : MessagingService.Version.values())
@@ -773,13 +775,14 @@ public class BatchlogManager implements BatchlogManagerMBean
 
         private int addMutations(int version, List<ByteBuffer> serializedMutations) throws IOException
         {
+            int decodingVersion = MessagingService.storedDecodingVersion(version);
             int ret = 0;
             for (ByteBuffer serializedMutation : serializedMutations)
             {
                 ret += serializedMutation.remaining();
                 try (DataInputBuffer in = new DataInputBuffer(serializedMutation, true))
                 {
-                    addMutation(Mutation.serializer.deserialize(in, version));
+                    addMutation(Mutation.serializer.deserialize(in, decodingVersion));
                 }
             }
 

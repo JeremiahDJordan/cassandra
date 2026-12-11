@@ -28,10 +28,12 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.EncryptionOptions;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.locator.AbstractEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.DatabaseDescriptor.getEndpointSnitch;
 import static org.apache.cassandra.net.OutboundConnectionsTest.LOCAL_ADDR;
@@ -74,6 +76,27 @@ public class OutboundConnectionSettingsTest
     public void build_TcpUserTimeoutEqualsZero()
     {
         test(settings -> settings.withTcpUserTimeoutInMS(0));
+    }
+
+    @Test
+    public void testSslStoragePortInDseMode()
+    {
+        OutboundConnectionSettings encrypted = new OutboundConnectionSettings(REMOTE_ADDR, REMOTE_ADDR)
+                                               .withEncryption(new EncryptionOptions.ServerEncryptionOptions().withInternodeEncryption(EncryptionOptions.ServerEncryptionOptions.InternodeEncryption.all));
+        OutboundConnectionSettings plain = new OutboundConnectionSettings(REMOTE_ADDR, REMOTE_ADDR);
+        Assert.assertEquals(REMOTE_ADDR, encrypted.withLegacyPortIfNecessary().connectTo());
+
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_9);
+        try
+        {
+            Assert.assertEquals(REMOTE_ADDR.withPort(DatabaseDescriptor.getSSLStoragePort()), encrypted.withLegacyPortIfNecessary().connectTo());
+            Assert.assertEquals(REMOTE_ADDR, plain.withLegacyPortIfNecessary().connectTo());
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 
     private static void test(Function<OutboundConnectionSettings, OutboundConnectionSettings> f)

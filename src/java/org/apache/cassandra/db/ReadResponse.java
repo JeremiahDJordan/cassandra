@@ -314,7 +314,6 @@ public abstract class ReadResponse
     {
         public void serialize(ReadResponse response, DataOutputPlus out, int version) throws IOException
         {
-            assert version >= MessagingService.VERSION_40;
             boolean isDigest = response instanceof DigestResponse;
             ByteBuffer digest = isDigest ? ((DigestResponse)response).digest : ByteBufferUtil.EMPTY_BYTE_BUFFER;
             ByteBufferUtil.writeWithVIntLength(digest, out);
@@ -329,8 +328,12 @@ public abstract class ReadResponse
                 // repaired sstables were read (but they might be on other replicas).
                 // If the coordinator did not request this info, the response contains an empty digest
                 // and a true for the isConclusive flag.
-                ByteBufferUtil.writeWithVIntLength(response.repairedDataDigest(), out);
-                out.writeBoolean(response.isRepairedDigestConclusive());
+                // If the messaging version is < 4.0, these are omitted altogether.
+                if (version >= MessagingService.VERSION_40)
+                {
+                    ByteBufferUtil.writeWithVIntLength(response.repairedDataDigest(), out);
+                    out.writeBoolean(response.isRepairedDigestConclusive());
+                }
 
                 ByteBuffer data = ((DataResponse)response).data;
                 ByteBufferUtil.writeWithVIntLength(data, out);
@@ -339,7 +342,6 @@ public abstract class ReadResponse
 
         public ReadResponse deserialize(DataInputPlus in, int version) throws IOException
         {
-            assert version >= MessagingService.VERSION_40;
             ByteBuffer digest = ByteBufferUtil.readWithVIntLength(in);
             if (digest.hasRemaining())
                 return new DigestResponse(digest);
@@ -348,8 +350,17 @@ public abstract class ReadResponse
             // that comes from the replica's repaired set, along with a flag indicating
             // whether or not the digest may be influenced by unrepaired/pending
             // repaired data
-            digest = ByteBufferUtil.readWithVIntLength(in);
-            boolean repairedDigestConclusive = in.readBoolean();
+            boolean repairedDigestConclusive;
+            if (version >= MessagingService.VERSION_40)
+            {
+                digest = ByteBufferUtil.readWithVIntLength(in);
+                repairedDigestConclusive = in.readBoolean();
+            }
+            else
+            {
+                digest = ByteBufferUtil.EMPTY_BYTE_BUFFER;
+                repairedDigestConclusive = true;
+            }
 
             ByteBuffer data = ByteBufferUtil.readWithVIntLength(in);
             return new RemoteDataResponse(data, digest, repairedDigestConclusive, version);
@@ -357,7 +368,6 @@ public abstract class ReadResponse
 
         public long serializedSize(ReadResponse response, int version)
         {
-            assert version >= MessagingService.VERSION_40;
             boolean isDigest = response instanceof DigestResponse;
             ByteBuffer digest = isDigest ? ((DigestResponse)response).digest : ByteBufferUtil.EMPTY_BYTE_BUFFER;
             long size = ByteBufferUtil.serializedSizeWithVIntLength(digest);
@@ -366,9 +376,13 @@ public abstract class ReadResponse
             {
                 // From 4.0, a coordinator may request an additional info about the repaired data
                 // that makes up the response.
-                size += ByteBufferUtil.serializedSizeWithVIntLength(response.repairedDataDigest());
-                size += 1;
+                if (version >= MessagingService.VERSION_40)
+                {
+                    size += ByteBufferUtil.serializedSizeWithVIntLength(response.repairedDataDigest());
+                    size += 1;
+                }
 
+                assert version >= MessagingService.VERSION_30;
                 // Sent as serialized at the current version: the only difference at older versions is the form of a
                 // LIVE complex deletion, which their row builders drop either way.
                 ByteBuffer data = ((DataResponse)response).data;

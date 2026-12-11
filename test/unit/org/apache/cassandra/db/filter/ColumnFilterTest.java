@@ -46,6 +46,8 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.utils.Hex;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.Throwables;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -545,9 +547,72 @@ public class ColumnFilterTest
         assertEquals("<all regulars>+[s1]/[s1]", ColumnFilter.selection(metadata, RegularAndStaticColumns.builder().add(s1).build(), false).toString());
     }
 
+    /**
+     * DSE 6 nodes gossip a 4.0.0 release, so a selection of some static columns fetches all the columns (CNDB-19930),
+     * which DSE reads in the Cassandra 3.0.14 layout: the header, the fetched columns, the queried columns, each group
+     * the statics then the regulars as a count and the names.
+     */
+    @Test
+    public void testStaticSelectionWithDsePeersAtVersion11() throws IOException
+    {
+        setMinVersion("4.0.0.6865");
+        RegularAndStaticColumns queried = RegularAndStaticColumns.builder().add(s1).build();
+        byte[] expected = Hex.hexToBytes("03" +                                 // FETCH_ALL_REGULARS | HAS_QUERIED
+                                         "02" + "027331" + "027332" +           // fetched statics: s1, s2
+                                         "03" + "0c45736361706564204e616d65" +  // fetched regulars: "Escaped Name",
+                                         "027631" + "027632" +                  // v1, then v2 (complex, after the simple)
+                                         "01" + "027331" +                      // queried statics: s1
+                                         "00");                                 // queried regulars: none
+        for (ColumnFilter filter : new ColumnFilter[]{ ColumnFilter.selection(metadata, queried, false),
+                                                       ColumnFilter.allRegularColumnsBuilder(metadata, false).add(s1).build() })
+        {
+            assertEquals("*/[s1]", filter.toString());
+            DataOutputBuffer output = new DataOutputBuffer();
+            serializer.serialize(filter, output, MessagingService.VERSION_3014);
+            assertThat(output.toByteArray()).isEqualTo(expected);
+            ColumnFilter received = serializer.deserialize(new DataInputBuffer(expected), MessagingService.VERSION_3014, metadata);
+            assertThat(received).isEqualTo(filter);
+            assertThat(received.queriedColumns()).isEqualTo(queried);
+        }
+    }
+
     private void testRoundTrips(ColumnFilter cf)
     {
         testRoundTrip(cf, MessagingService.VERSION_40);
+        testPre40RoundTrip(cf);
+    }
+
+    /**
+     * Before 4.0 fetching all regular columns meant fetching all static columns too: a filter that fetches only the
+     * queried static columns is read back as one that fetches all columns.
+     */
+    private void testPre40RoundTrip(ColumnFilter columnFilter)
+    {
+        try
+        {
+            int version = MessagingService.VERSION_3014;
+            DataOutputBuffer output = new DataOutputBuffer();
+            serializer.serialize(columnFilter, output, version);
+            Assert.assertEquals(serializer.serializedSize(columnFilter, version), output.position());
+            Assert.assertEquals(0, output.buffer().get(0) & 0x08);
+            DataInputPlus input = new DataInputBuffer(output.buffer(), false);
+            ColumnFilter deserialized = serializer.deserialize(input, version, metadata);
+
+            if (columnFilter.fetchesAllColumns(false) && !columnFilter.fetchesAllColumns(true))
+            {
+                Assert.assertTrue(deserialized.fetchesAllColumns(true));
+                Assert.assertEquals(columnFilter.queriedColumns(), deserialized.queriedColumns());
+                Assert.assertEquals(columnFilter.fetchedColumns(), deserialized.fetchedColumns());
+            }
+            else
+            {
+                Assert.assertEquals(columnFilter, deserialized);
+            }
+        }
+        catch (IOException e)
+        {
+            throw Throwables.cleaned(e);
+        }
     }
 
     private void testRoundTrip(ColumnFilter columnFilter, int version)
@@ -607,6 +672,34 @@ public class ColumnFilterTest
                     assertEquals(String.format("Expected tester.fetchedCellIsQueried(%s:%s) to be %s", column, p, expectedQueried),
                                  expectedQueried, tester.fetchedCellIsQueried(path));
             }
+        }
+    }
+
+    /**
+     * At messaging version 12, DSE 6 sends a filter fetching all its regular columns and the queried static columns as
+     * is, without converting it to the 3.0.14 form: in the DSE modes it fetches no other static column.
+     */
+    @Test
+    public void testDseFilterAtVersion12() throws IOException
+    {
+        byte[] dse = Hex.hexToBytes("03" +                                 // FETCH_ALL_REGULARS | HAS_QUERIED
+                                    "02" + "027331" + "027332" +           // fetched statics: s1, s2
+                                    "03" + "0c45736361706564204e616d65" +  // fetched regulars: "Escaped Name",
+                                    "027631" + "027632" +                  // v1, v2
+                                    "00" +                                 // queried statics: none
+                                    "01" + "027631");                      // queried regulars: v1
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+            ColumnFilter received = serializer.deserialize(new DataInputBuffer(dse), MessagingService.VERSION_3014, metadata);
+            assertFetchedQueried(true, true, received, v1);
+            assertFetchedQueried(true, false, received, v2);
+            assertFetchedQueried(false, false, received, s1, s2);
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
         }
     }
 }

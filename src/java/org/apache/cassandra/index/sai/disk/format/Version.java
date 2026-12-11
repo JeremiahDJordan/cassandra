@@ -430,9 +430,14 @@ public class Version implements Comparable<Version>
         Version DEFAULT_VERSION = Version.parse(CassandraRelevantProperties.SAI_CURRENT_VERSION.getString());
 
         /**
-         * Default version selector that uses the same version for all keyspaces.
+         * Default version selector that uses the same version for all keyspaces: in storage_compatibility_mode
+         * DSE_6_8 and DSE_6_9 the version that DSE release reads, {@link #AA} or {@link #CA}, otherwise
+         * {@link #DEFAULT_VERSION}.
          */
-        Selector DEFAULT = keyspace -> DEFAULT_VERSION;
+        Selector DEFAULT = keyspace -> {
+            String dseVersion = DatabaseDescriptor.getStorageCompatibilityModeForWrites().saiVersion;
+            return dseVersion == null ? DEFAULT_VERSION : parse(dseVersion);
+        };
 
         /**
          * @param keyspace the keyspace for which to select a version, assumed to belong to an existing keyspace.

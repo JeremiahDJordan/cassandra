@@ -359,6 +359,23 @@ public final class SystemKeyspace
                 .recordDeprecatedSystemColumn("compaction_properties", MapType.getInstance(UTF8Type.instance, UTF8Type.instance, false))
                 .build();
 
+    // DSE 6's definition, with an id of type uuid: DSE refuses sstables of the table with another partition key type
+    private static final TableMetadata CompactionHistoryDse =
+        parse(COMPACTION_HISTORY,
+                "week-long compaction history",
+                "CREATE TABLE %s ("
+                + "id uuid,"
+                + "bytes_in bigint,"
+                + "bytes_out bigint,"
+                + "columnfamily_name text,"
+                + "compacted_at timestamp,"
+                + "keyspace_name text,"
+                + "rows_merged map<int, bigint>,"
+                + "PRIMARY KEY ((id)))")
+                .defaultTimeToLive((int) TimeUnit.DAYS.toSeconds(7))
+                .recordDeprecatedSystemColumn("compaction_properties", MapType.getInstance(UTF8Type.instance, UTF8Type.instance, false))
+                .build();
+
     private static final TableMetadata LegacySSTableActivity =
         parse(LEGACY_SSTABLE_ACTIVITY,
                 "historic sstable read rates",
@@ -527,6 +544,16 @@ public final class SystemKeyspace
             + "PRIMARY KEY ((peer)))")
             .build();
 
+    // DSE 6's definition, with hints_dropped keyed by uuid
+    private static final TableMetadata LegacyPeerEventsDse =
+        parse(LEGACY_PEER_EVENTS,
+            "events related to peers",
+            "CREATE TABLE %s ("
+            + "peer inet,"
+            + "hints_dropped map<uuid, int>,"
+            + "PRIMARY KEY ((peer)))")
+            .build();
+
     /** @deprecated See CASSANDRA-7544 */
     @Deprecated(since = "4.0")
     private static final TableMetadata LegacyTransferredRanges =
@@ -567,6 +594,9 @@ public final class SystemKeyspace
 
     private static Tables tables()
     {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        TableMetadata compactionHistory = mode.isDse() ? CompactionHistoryDse
+                                                       : mode.isBefore(CassandraVersion.CASSANDRA_5_0.major) ? CompactionHistoryLegacy : CompactionHistory;
         return Tables.of(BuiltIndexes,
                          Batches,
                          Paxos,
@@ -575,8 +605,8 @@ public final class SystemKeyspace
                          PeersV2,
                          LegacyPeers,
                          PeerEventsV2,
-                         LegacyPeerEvents,
-                         DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major) ? CompactionHistoryLegacy : CompactionHistory,
+                         mode.isDse() ? LegacyPeerEventsDse : LegacyPeerEvents,
+                         compactionHistory,
                          LegacySSTableActivity,
                          SSTableActivity,
                          LegacySizeEstimates,
@@ -646,9 +676,10 @@ public final class SystemKeyspace
         // For historical reasons (pre 3.0 refactor) we call the final field rows_merged but we actually store partitions!
         if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major))
         {
+            // as bytes, which the DSE definition's id of type uuid takes too
             String req = "INSERT INTO system.%s (id, keyspace_name, columnfamily_name, compacted_at, bytes_in, bytes_out, rows_merged) VALUES (?, ?, ?, ?, ?, ?, ?)";
             executeInternal(format(req, COMPACTION_HISTORY),
-                            taskId,
+                            taskId.toBytes(),
                             ksname,
                             cfname,
                             ByteBufferUtil.bytes(compactedAt),
@@ -827,7 +858,8 @@ public final class SystemKeyspace
     {
         // with 30 day TTL
         String req = "UPDATE system.%s USING TTL 2592000 SET hints_dropped[ ? ] = ? WHERE peer = ?";
-        executeInternal(String.format(req, LEGACY_PEER_EVENTS), timePeriod, value, ep.getAddress());
+        // as bytes, which the DSE definition's keys of type uuid take too
+        executeInternal(String.format(req, LEGACY_PEER_EVENTS), timePeriod.toBytes(), value, ep.getAddress());
         req = "UPDATE system.%s USING TTL 2592000 SET hints_dropped[ ? ] = ? WHERE peer = ? AND peer_port = ?";
         executeInternal(String.format(req, PEER_EVENTS_V2), timePeriod, value, ep.getAddress(), ep.getPort());
     }
@@ -982,12 +1014,10 @@ public final class SystemKeyspace
 
     public static int incrementAndGetGeneration()
     {
-        // gossip generation is specific to Gossip thus it is not handled by Nodes.Local
-        String req = "SELECT gossip_generation FROM system.%s WHERE key='%s'";
-        UntypedResultSet result = executeInternal(format(req, LOCAL, LOCAL));
+        Integer previousGeneration = Nodes.local().get().getGossipGeneration();
 
         int generation;
-        if (result.isEmpty() || !result.one().has("gossip_generation"))
+        if (previousGeneration == null)
         {
             // seconds-since-epoch isn't a foolproof new generation
             // (where foolproof is "guaranteed to be larger than the last one seen at this ip address"),
@@ -997,7 +1027,7 @@ public final class SystemKeyspace
         else
         {
             // Other nodes will ignore gossip messages about a node that have a lower generation than previously seen.
-            final int storedGeneration = result.one().getInt("gossip_generation") + 1;
+            final int storedGeneration = previousGeneration + 1;
             final int now = (int) (currentTimeMillis() / 1000);
             if (storedGeneration >= now)
             {
@@ -1011,9 +1041,8 @@ public final class SystemKeyspace
             }
         }
 
-        req = "INSERT INTO system.%s (key, gossip_generation) VALUES ('%s', ?)";
-        executeInternal(format(req, LOCAL, LOCAL), generation);
-        forceBlockingFlush(LOCAL);
+        // persist and sync it before gossip starts with it
+        Nodes.local().update(info -> info.setGossipGeneration(generation), true);
 
         return generation;
     }

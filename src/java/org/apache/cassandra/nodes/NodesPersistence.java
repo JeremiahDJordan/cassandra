@@ -36,6 +36,7 @@ import java.util.stream.StreamSupport;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
@@ -77,24 +78,33 @@ public class NodesPersistence implements INodesPersistence
                                                                         "schema_version",
                                                                         "tokens");
 
-    private static final String INSERT_LOCAL_STMT = format("INSERT INTO system.%s (" +
-                                                           "     key, " +
-                                                           "     bootstrapped, " +
-                                                           "     broadcast_address, " +
-                                                           "     broadcast_port, " +
-                                                           "     cluster_name, " +
-                                                           "     cql_version, " +
-                                                           "     listen_address, " +
-                                                           "     listen_port, " +
-                                                           "     native_protocol_version, " +
-                                                           "     partitioner, " +
-                                                           "     rpc_address, " +
-                                                           "     rpc_port, " +
-                                                           "     truncated_at, " +
-                                                           "     %s) " +
-                                                           "VALUES (%s)", LOCAL,
-                                                           StringUtils.join(COMMON_COLUMNS, ", "),
-                                                           StringUtils.repeat("?", ", ", 13 + COMMON_COLUMNS.size()));
+    private static final List<String> LOCAL_COLUMNS = ImmutableList.<String>builder()
+                                                                   .add("key",
+                                                                        "bootstrapped",
+                                                                        "broadcast_address",
+                                                                        "broadcast_port",
+                                                                        "cluster_name",
+                                                                        "cql_version",
+                                                                        "gossip_generation",
+                                                                        "listen_address",
+                                                                        "listen_port",
+                                                                        "native_protocol_version",
+                                                                        "partitioner",
+                                                                        "rpc_address",
+                                                                        "rpc_port",
+                                                                        "truncated_at")
+                                                                   .addAll(COMMON_COLUMNS)
+                                                                   .build();
+
+    // the columns DSE's system.local doesn't have, which the DSE storage compatibility modes don't write: DSE fails
+    // to compact sstables that have them
+    private static final Set<String> NON_DSE_LOCAL_COLUMNS = ImmutableSet.of("broadcast_port", "listen_port", "rpc_port");
+
+    private static final String INSERT_LOCAL_STMT = insertLocal(LOCAL_COLUMNS);
+
+    private static final String INSERT_LOCAL_DSE_STMT = insertLocal(LOCAL_COLUMNS.stream()
+                                                                                 .filter(column -> !NON_DSE_LOCAL_COLUMNS.contains(column))
+                                                                                 .collect(Collectors.toList()));
 
     private static final String INSERT_PEER_STMT = format("INSERT INTO system.%s (" +
                                                           "     peer, " +
@@ -138,6 +148,7 @@ public class NodesPersistence implements INodesPersistence
             .setBootstrapState(readBootstrapState(row, "bootstrapped"))
             .setClusterName(row.has("cluster_name") ? row.getString("cluster_name") : null)
             .setCqlVersion(readCassandraVersion(row, "cql_version"))
+            .setGossipGeneration(row.has("gossip_generation") ? row.getInt("gossip_generation") : null)
             .setNativeProtocolVersion(readNativeProtocol(row, "native_protocol_version"))
             .setPartitionerClass(readPartitionerClass(row, "partitioner"))
             .setTruncationRecords(readTruncationRecords(row, "truncated_at"));
@@ -153,6 +164,7 @@ public class NodesPersistence implements INodesPersistence
                                                           serializePort(info.getBroadcastAddressAndPort()),
                                                           info.getClusterName(),
                                                           serializeCassandraVersion(info.getCqlVersion()),
+                                                          info.getGossipGeneration(),
                                                           serializeAddress(info.getListenAddressAndPort()),
                                                           serializePort(info.getListenAddressAndPort()),
                                                           serializeProtocolVersion(info.getNativeProtocolVersion()),
@@ -161,7 +173,24 @@ public class NodesPersistence implements INodesPersistence
                                                           serializePort(info.getNativeTransportAddressAndPort()),
                                                           serializeTruncationRecords(info.getTruncationRecords()) }, serializeCommonInfo(info));
 
-        QueryProcessor.executeInternal(INSERT_LOCAL_STMT, values);
+        if (!DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+        {
+            QueryProcessor.executeInternal(INSERT_LOCAL_STMT, values);
+            return;
+        }
+
+        List<Object> dseValues = new ArrayList<>(values.length);
+        for (int i = 0; i < values.length; i++)
+        {
+            if (!NON_DSE_LOCAL_COLUMNS.contains(LOCAL_COLUMNS.get(i)))
+                dseValues.add(values[i]);
+        }
+        QueryProcessor.executeInternal(INSERT_LOCAL_DSE_STMT, dseValues.toArray());
+    }
+
+    private static String insertLocal(List<String> columns)
+    {
+        return format("INSERT INTO system.%s (%s) VALUES (%s)", LOCAL, StringUtils.join(columns, ", "), StringUtils.repeat("?", ", ", columns.size()));
     }
 
     private String serializeProtocolVersion(ProtocolVersion protocolVersion)

@@ -194,6 +194,7 @@ public final class LocalInfo extends NodeInfo<LocalInfo> implements ILocalInfo
                && getBootstrapState() == localInfo.getBootstrapState()
                && Objects.equals(getClusterName(), localInfo.getClusterName())
                && Objects.equals(getCqlVersion(), localInfo.getCqlVersion())
+               && Objects.equals(getGossipGeneration(), localInfo.getGossipGeneration())
                && Objects.equals(getListenAddressAndPort(), localInfo.getListenAddressAndPort())
                && Objects.equals(getNativeProtocolVersion(), localInfo.getNativeProtocolVersion())
                && Objects.equals(getPartitionerClass(), localInfo.getPartitionerClass())
@@ -208,6 +209,7 @@ public final class LocalInfo extends NodeInfo<LocalInfo> implements ILocalInfo
                             getBootstrapState(),
                             getClusterName(),
                             getCqlVersion(),
+                            getGossipGeneration(),
                             getListenAddressAndPort(),
                             getNativeProtocolVersion(),
                             getPartitionerClass(),
@@ -223,6 +225,7 @@ public final class LocalInfo extends NodeInfo<LocalInfo> implements ILocalInfo
         .append("bootstrapState", getBootstrapState())
         .append("clusterName", getClusterName())
         .append("cqlVersion", getCqlVersion())
+        .append("gossipGeneration", getGossipGeneration())
         .append("listenAddress", getListenAddressAndPort())
         .append("nativeProtocolVersion", getNativeProtocolVersion())
         .append("partitioner", getPartitionerClass())

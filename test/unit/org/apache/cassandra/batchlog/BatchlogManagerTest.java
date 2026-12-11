@@ -714,6 +714,47 @@ public class BatchlogManagerTest
         assertEquals(10, executeInternal(count).one().getLong("count"));
     }
 
+    @Test
+    public void testReplayDseVersions() throws Exception
+    {
+        // DSE 6.8 and 6.9 store their mutations with the update's maximum timestamp after the table id, DSE 6.0 without
+        List<ByteBuffer> dse68Mutations = dse68Mutations();
+        List<ByteBuffer> dse60Mutations = new ArrayList<>();
+        for (ByteBuffer mutation : dse68Mutations)
+        {
+            // the update count, one byte, then the table id
+            ByteBuffer withoutMaxTimestamp = ByteBuffer.allocate(mutation.remaining() - 8);
+            withoutMaxTimestamp.put(mutation.duplicate().limit(17)).put(mutation.duplicate().position(25)).flip();
+            dse60Mutations.add(withoutMaxTimestamp);
+        }
+
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_DSE68);
+        long timestamp = currentTimeMillis() - BatchlogManager.getBatchlogTimeout();
+        long initialAllBatches = BatchlogManager.instance.countAllBatches();
+        for (int version : new int[]{ 256, 512, 768, 1024, 1280, 1536 })
+        {
+            // the batch ids are older than the truncation, whose record would drop their mutations
+            cfs.truncateBlocking();
+            SystemKeyspace.removeTruncationRecord(cfs.metadata.id);
+            TimeUUID id = atUnixMillis(timestamp, version);
+            PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(SystemKeyspace.Batches, id);
+            builder.row()
+                   .timestamp(timestamp * 1000)
+                   .add("version", version)
+                   .appendAll("mutations", version < 768 ? dse60Mutations : dse68Mutations);
+            builder.buildAsMutation().apply();
+
+            BatchlogManager.instance.resetLastReplayedUuid();
+            BatchlogManager.instance.startBatchlogReplay().get();
+
+            assertEquals(initialAllBatches, BatchlogManager.instance.countAllBatches());
+            UntypedResultSet result = executeInternal(String.format("SELECT * FROM \"%s\".\"%s\"", KEYSPACE1, CF_DSE68));
+            assertEquals("version " + version, 10, result.size());
+        }
+        // a version of 256 or more that isn't one of DSE 6 is kept
+        assertFalse(BatchlogManager.isSupportedVersion(2304));
+    }
+
     /** The mutations of the batch in test/data/serialization/DSE_68/batch.bin, as DSE 6.8 stores them. */
     private static List<ByteBuffer> dse68Mutations() throws IOException
     {

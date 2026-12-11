@@ -52,6 +52,9 @@ import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.db.TypeSizes.sizeof;
 import static org.apache.cassandra.db.TypeSizes.sizeofUnsignedVInt;
+import static org.apache.cassandra.locator.InetAddressAndPort.Serializer.inetAddressAndPortSerializer;
+import static org.apache.cassandra.net.MessagingService.VERSION_3014;
+import static org.apache.cassandra.net.MessagingService.VERSION_30;
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.MessagingService.VERSION_50;
 import static org.apache.cassandra.net.MessagingService.VERSION_DSE_68;
@@ -60,6 +63,7 @@ import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
+import static org.apache.cassandra.net.MessagingService.instance;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
 import static org.apache.cassandra.utils.vint.VIntCoding.computeUnsignedVIntSize;
@@ -572,6 +576,21 @@ public class Message<T>
         }
     }
 
+    /**
+     * The header of a failure response at a messaging version before 4.0, which has no {@link Verb#FAILURE_RSP}: a
+     * response whose params carry the failure and its reason.
+     */
+    private static final class FailureHeaderPre40 extends Header
+    {
+        private final RequestFailureReason reason;
+
+        private FailureHeaderPre40(long id, Verb verb, InetAddressAndPort from, long createdAtNanos, long expiresAtNanos, int flags, Map<ParamType, Object> params, RequestFailureReason reason)
+        {
+            super(id, verb, from, createdAtNanos, expiresAtNanos, flags, params);
+            this.reason = reason;
+        }
+    }
+
     @SuppressWarnings("WeakerAccess")
     public static class Builder<T>
     {
@@ -803,17 +822,15 @@ public class Message<T>
 
         public <T> void serialize(Message<T> message, DataOutputPlus out, int version) throws IOException
         {
-            serializeHeader(message.header, out, version);
-            out.writeUnsignedVInt32(message.payloadSize(version));
-            message.verb().serializer().serialize(message.payload, out, version);
+            if (version >= VERSION_40)
+                serializePost40(message, out, version);
+            else
+                serializePre40(message, out, version);
         }
 
         public <T> Message<T> deserialize(DataInputPlus in, InetAddressAndPort peer, int version) throws IOException
         {
-            Header header = deserializeHeader(in, peer, version);
-            skipUnsignedVInt(in); // payload size, not needed by payload deserializer
-            T payload = (T) header.verb.serializer().deserialize(in, version);
-            return new Message<>(header, payload);
+            return version >= VERSION_40 ? deserializePost40(in, peer, version) : deserializePre40(in, peer, version);
         }
 
         /**
@@ -823,64 +840,20 @@ public class Message<T>
          */
         public <T> Message<T> deserialize(DataInputPlus in, Header header, int version) throws IOException
         {
-            skipHeader(in);
-            skipUnsignedVInt(in); // payload size, not needed by payload deserializer
-            T payload = (T) header.verb.serializer().deserialize(in, version);
-            return new Message<>(header, payload);
+            return version >= VERSION_40 ? deserializePost40(in, header, version) : deserializePre40(in, header, version);
         }
 
         private <T> int serializedSize(Message<T> message, int version)
         {
-            long size = 0;
-            size += serializedHeader(message.header, version);
-            int payloadSize = message.payloadSize(version);
-            size += sizeofUnsignedVInt(payloadSize) + payloadSize;
-            return Ints.checkedCast(size);
+            return version >= VERSION_40 ? serializedSizePost40(message, version) : serializedSizePre40(message, version);
         }
 
         /**
          * Size of the next message in the stream. Returns -1 if there aren't sufficient bytes read yet to determine size.
          */
-        int inferMessageSize(ByteBuffer buf, int readerIndex, int readerLimit)
+        int inferMessageSize(ByteBuffer buf, int index, int limit, int version) throws InvalidLegacyProtocolMagic
         {
-            int index = readerIndex;
-
-            int idSize = computeUnsignedVIntSize(buf, index, readerLimit);
-            if (idSize < 0)
-                return -1; // not enough bytes to read id
-            index += idSize;
-
-            index += CREATION_TIME_SIZE;
-            if (index > readerLimit)
-                return -1;
-
-            int expirationSize = computeUnsignedVIntSize(buf, index, readerLimit);
-            if (expirationSize < 0)
-                return -1;
-            index += expirationSize;
-
-            int verbIdSize = computeUnsignedVIntSize(buf, index, readerLimit);
-            if (verbIdSize < 0)
-                return -1;
-            index += verbIdSize;
-
-            int flagsSize = computeUnsignedVIntSize(buf, index, readerLimit);
-            if (flagsSize < 0)
-                return -1;
-            index += flagsSize;
-
-            int paramsSize = extractParamsSize(buf, index, readerLimit);
-            if (paramsSize < 0)
-                return -1;
-            index += paramsSize;
-
-            long payloadSize = getUnsignedVInt(buf, index, readerLimit);
-            if (payloadSize < 0)
-                return -1;
-            index += computeUnsignedVIntSize(payloadSize) + payloadSize;
-
-            int size = index - readerIndex;
-
+            int size = version >= VERSION_40 ? inferMessageSizePost40(buf, index, limit) : inferMessageSizePre40(buf, index, limit);
             if (size > DatabaseDescriptor.getInternodeMaxMessageSizeInBytes())
                 throw new OversizedMessageException(size);
             return size;
@@ -895,6 +868,69 @@ public class Message<T>
          * It's assumed that the provided buffer contains all the bytes necessary to deserialize the header fully.
          */
         Header extractHeader(ByteBuffer buf, InetAddressAndPort from, long currentTimeNanos, int version) throws IOException
+        {
+            return version >= VERSION_40
+                 ? extractHeaderPost40(buf, from, currentTimeNanos, version)
+                 : extractHeaderPre40(buf, from, currentTimeNanos, version);
+        }
+
+        private static long getExpiresAtNanos(long createdAtNanos, long expirationPeriodNanos)
+        {
+            return createdAtNanos + expirationPeriodNanos;
+        }
+
+        /*
+         * 4.0 ser/deser
+         */
+
+        private void serializeHeaderPost40(Header header, DataOutputPlus out, int version) throws IOException
+        {
+            out.writeUnsignedVInt(header.id);
+            // int cast cuts off the high-order half of the timestamp, which we can assume remains
+            // the same between now and when the recipient reconstructs it.
+            out.writeInt((int) approxTime.translate().toMillisSinceEpoch(header.createdAtNanos));
+            out.writeUnsignedVInt(NANOSECONDS.toMillis(header.expiresAtNanos - header.createdAtNanos));
+            out.writeUnsignedVInt32(header.verb.id);
+            out.writeUnsignedVInt32(header.flags);
+            serializeParams(header.params, out, version);
+        }
+
+        private Header deserializeHeaderPost40(DataInputPlus in, InetAddressAndPort peer, int version) throws IOException
+        {
+            long id = in.readUnsignedVInt();
+            long currentTimeNanos = approxTime.now();
+            MonotonicClockTranslation timeSnapshot = approxTime.translate();
+            long creationTimeNanos = calculateCreationTimeNanos(in.readInt(), timeSnapshot, currentTimeNanos);
+            long expiresAtNanos = getExpiresAtNanos(creationTimeNanos, TimeUnit.MILLISECONDS.toNanos(in.readUnsignedVInt()));
+            Verb verb = Verb.fromId(in.readUnsignedVInt32());
+            int flags = in.readUnsignedVInt32();
+            Map<ParamType, Object> params = deserializeParams(in, version);
+            return new Header(id, verb, peer, creationTimeNanos, expiresAtNanos, flags, params);
+        }
+
+        private void skipHeaderPost40(DataInputPlus in) throws IOException
+        {
+            skipUnsignedVInt(in); // id
+            in.skipBytesFully(4); // createdAt
+            skipUnsignedVInt(in); // expiresIn
+            skipUnsignedVInt(in); // verb
+            skipUnsignedVInt(in); // flags
+            skipParamsPost40(in); // params
+        }
+
+        private int serializedHeaderSizePost40(Header header, int version)
+        {
+            long size = 0;
+            size += sizeofUnsignedVInt(header.id);
+            size += CREATION_TIME_SIZE;
+            size += sizeofUnsignedVInt(NANOSECONDS.toMillis(header.expiresAtNanos - header.createdAtNanos));
+            size += sizeofUnsignedVInt(header.verb.id);
+            size += sizeofUnsignedVInt(header.flags);
+            size += serializedParamsSize(header.params, version);
+            return Ints.checkedCast(size);
+        }
+
+        private Header extractHeaderPost40(ByteBuffer buf, InetAddressAndPort from, long currentTimeNanos, int version) throws IOException
         {
             MonotonicClockTranslation timeSnapshot = approxTime.translate();
 
@@ -923,56 +959,302 @@ public class Message<T>
             return new Header(id, verb, from, createdAtNanos, expiresAtNanos, flags, params);
         }
 
-        private static long getExpiresAtNanos(long createdAtNanos, long expirationPeriodNanos)
+        private <T> void serializePost40(Message<T> message, DataOutputPlus out, int version) throws IOException
         {
-            return createdAtNanos + expirationPeriodNanos;
+            serializeHeaderPost40(message.header, out, version);
+            out.writeUnsignedVInt32(message.payloadSize(version));
+            message.verb().serializer().serialize(message.payload, out, version);
         }
 
-        private void serializeHeader(Header header, DataOutputPlus out, int version) throws IOException
+        private <T> Message<T> deserializePost40(DataInputPlus in, InetAddressAndPort peer, int version) throws IOException
         {
-            out.writeUnsignedVInt(header.id);
+            Header header = deserializeHeaderPost40(in, peer, version);
+            skipUnsignedVInt(in); // payload size, not needed by payload deserializer
+            T payload = (T) header.verb.serializer().deserialize(in, version);
+            return new Message<>(header, payload);
+        }
+
+        private <T> Message<T> deserializePost40(DataInputPlus in, Header header, int version) throws IOException
+        {
+            skipHeaderPost40(in);
+            skipUnsignedVInt(in); // payload size, not needed by payload deserializer
+            T payload = (T) header.verb.serializer().deserialize(in, version);
+            return new Message<>(header, payload);
+        }
+
+        private <T> int serializedSizePost40(Message<T> message, int version)
+        {
+            long size = 0;
+            size += serializedHeaderSizePost40(message.header, version);
+            int payloadSize = message.payloadSize(version);
+            size += sizeofUnsignedVInt(payloadSize) + payloadSize;
+            return Ints.checkedCast(size);
+        }
+
+        private int inferMessageSizePost40(ByteBuffer buf, int readerIndex, int readerLimit)
+        {
+            int index = readerIndex;
+
+            int idSize = computeUnsignedVIntSize(buf, index, readerLimit);
+            if (idSize < 0)
+                return -1; // not enough bytes to read id
+            index += idSize;
+
+            index += CREATION_TIME_SIZE;
+            if (index > readerLimit)
+                return -1;
+
+            int expirationSize = computeUnsignedVIntSize(buf, index, readerLimit);
+            if (expirationSize < 0)
+                return -1;
+            index += expirationSize;
+
+            int verbIdSize = computeUnsignedVIntSize(buf, index, readerLimit);
+            if (verbIdSize < 0)
+                return -1;
+            index += verbIdSize;
+
+            int flagsSize = computeUnsignedVIntSize(buf, index, readerLimit);
+            if (flagsSize < 0)
+                return -1;
+            index += flagsSize;
+
+            int paramsSize = extractParamsSizePost40(buf, index, readerLimit);
+            if (paramsSize < 0)
+                return -1;
+            index += paramsSize;
+
+            long payloadSize = getUnsignedVInt(buf, index, readerLimit);
+            if (payloadSize < 0)
+                return -1;
+            index += computeUnsignedVIntSize(payloadSize) + payloadSize;
+
+            return index - readerIndex;
+        }
+
+        /*
+         * legacy ser/deser
+         */
+
+        // the params before 4.0 of what 4.0 carries in the flags and in FAILURE_RSP
+        private static final String FAILURE_RESPONSE_PRE40 = "FAIL";
+        private static final String FAILURE_REASON_PRE40 = "FAIL_REASON";
+        private static final String CALL_BACK_ON_FAILURE_PRE40 = "CAL_BAC";
+        private static final String TRACK_REPAIRED_DATA_PRE40 = "TrackRepaired";
+
+        private void serializeHeaderPre40(Header header, DataOutputPlus out, int version) throws IOException
+        {
+            out.writeInt(PROTOCOL_MAGIC);
+            out.writeInt(Ints.checkedCast(header.id));
             // int cast cuts off the high-order half of the timestamp, which we can assume remains
             // the same between now and when the recipient reconstructs it.
             out.writeInt((int) approxTime.translate().toMillisSinceEpoch(header.createdAtNanos));
-            out.writeUnsignedVInt(NANOSECONDS.toMillis(header.expiresAtNanos - header.createdAtNanos));
-            out.writeUnsignedVInt32(header.verb.id);
-            out.writeUnsignedVInt32(header.flags);
-            serializeParams(header.params, out, version);
+            inetAddressAndPortSerializer.serialize(header.from, out, version);
+            out.writeInt(header.verb.toPre40Verb().id);
+            serializeParamsPre40(header, out, version);
         }
 
-        private Header deserializeHeader(DataInputPlus in, InetAddressAndPort peer, int version) throws IOException
+        private Header deserializeHeaderPre40(DataInputPlus in, InetAddressAndPort peer, int version) throws IOException
         {
-            long id = in.readUnsignedVInt();
+            validateLegacyProtocolMagic(in.readInt());
+            int id = in.readInt();
             long currentTimeNanos = approxTime.now();
             MonotonicClockTranslation timeSnapshot = approxTime.translate();
             long creationTimeNanos = calculateCreationTimeNanos(in.readInt(), timeSnapshot, currentTimeNanos);
-            long expiresAtNanos = getExpiresAtNanos(creationTimeNanos, TimeUnit.MILLISECONDS.toNanos(in.readUnsignedVInt()));
-            Verb verb = Verb.fromId(in.readUnsignedVInt32());
-            int flags = in.readUnsignedVInt32();
-            Map<ParamType, Object> params = deserializeParams(in, version);
-            return new Header(id, verb, peer, creationTimeNanos, expiresAtNanos, flags, params);
+            // the sender's address has no port: the connection's peer is used instead
+            inetAddressAndPortSerializer.deserialize(in, version);
+            Verb verb = Verb.fromId(in.readInt());
+            return deserializeParamsPre40(in, id, verb, peer, creationTimeNanos, version);
         }
 
-        private void skipHeader(DataInputPlus in) throws IOException
+        private static final int PRE_40_MESSAGE_PREFIX_SIZE = 12; // protocol magic + id + createdAt
+
+        private void skipHeaderPre40(DataInputPlus in) throws IOException
         {
-            skipUnsignedVInt(in); // id
-            in.skipBytesFully(4); // createdAt
-            skipUnsignedVInt(in); // expiresIn
-            skipUnsignedVInt(in); // verb
-            skipUnsignedVInt(in); // flags
-            skipParams(in); // params
+            in.skipBytesFully(PRE_40_MESSAGE_PREFIX_SIZE); // magic, id, createdAt
+            in.skipBytesFully(in.readByte());              // from
+            in.skipBytesFully(4);                          // verb
+            skipParamsPre40(in);                           // params
         }
 
-        private int serializedHeader(Header header, int version)
+        private int serializedHeaderSizePre40(Header header, int version)
         {
             long size = 0;
-            size += sizeofUnsignedVInt(header.id);
-            size += CREATION_TIME_SIZE;
-            size += sizeofUnsignedVInt(NANOSECONDS.toMillis(header.expiresAtNanos - header.createdAtNanos));
-            size += sizeofUnsignedVInt(header.verb.id);
-            size += sizeofUnsignedVInt(header.flags);
-            size += serializedParamsSize(header.params, version);
+            size += PRE_40_MESSAGE_PREFIX_SIZE;
+            size += inetAddressAndPortSerializer.serializedSize(header.from, version);
+            size += sizeof(header.verb.id);
+            size += serializedParamsSizePre40(header, version);
             return Ints.checkedCast(size);
+        }
+
+        private Header extractHeaderPre40(ByteBuffer buf, InetAddressAndPort from, long currentTimeNanos, int version) throws IOException
+        {
+            MonotonicClockTranslation timeSnapshot = approxTime.translate();
+
+            int index = buf.position();
+
+            index += 4; // protocol magic
+
+            long id = buf.getInt(index);
+            index += 4;
+
+            int createdAtMillis = buf.getInt(index);
+            index += 4;
+
+            // the sender's address has no port: the connection's peer is used instead
+            index += 1 + buf.get(index);
+
+            Verb verb = Verb.fromId(buf.getInt(index));
+            index += 4;
+
+            long createdAtNanos = calculateCreationTimeNanos(createdAtMillis, timeSnapshot, currentTimeNanos);
+
+            final int position = buf.position();
+            buf.position(index);
+
+            try (DataInputBuffer in = new DataInputBuffer(buf, false))
+            {
+                return deserializeParamsPre40(in, id, verb, from, createdAtNanos, version);
+            }
+            finally
+            {
+                buf.position(position);
+            }
+        }
+
+        /**
+         * A pre-4.0 message carries no expiration: a request expires with its verb's timeout, a response, which has a
+         * generic verb, with the request it answers.
+         */
+        private static long expiresAtNanosPre40(Verb verb, long id, InetAddressAndPort peer, long createdAtNanos)
+        {
+            if (verb == Verb.REQUEST_RSP || verb == Verb.INTERNAL_RSP)
+            {
+                RequestCallbacks.CallbackInfo callback = instance().callbacks.get(id, peer);
+                if (callback != null)
+                    return callback.expiresAtNanos;
+            }
+            return verb.expiresAtNanos(createdAtNanos);
+        }
+
+        private <T> void serializePre40(Message<T> message, DataOutputPlus out, int version) throws IOException
+        {
+            if (message.isFailureResponse())
+                message = toPre40FailureResponse(message);
+
+            serializeHeaderPre40(message.header, out, version);
+
+            if (message.payload != null && message.payload != NoPayload.noPayload)
+            {
+                int payloadSize = message.payloadSize(version);
+                out.writeInt(payloadSize);
+                message.getPayloadSerializer().serialize(message.payload, out, version);
+            }
+            else
+            {
+                out.writeInt(0);
+            }
+        }
+
+        private <T> Message<T> deserializePre40(DataInputPlus in, InetAddressAndPort peer, int version) throws IOException
+        {
+            Header header = deserializeHeaderPre40(in, peer, version);
+            return deserializePre40(in, header, false, version);
+        }
+
+        private <T> Message<T> deserializePre40(DataInputPlus in, Header header, int version) throws IOException
+        {
+            return deserializePre40(in, header, true, version);
+        }
+
+        private <T> Message<T> deserializePre40(DataInputPlus in, Header header, boolean skipHeader, int version) throws IOException
+        {
+            if (skipHeader)
+                skipHeaderPre40(in);
+
+            int payloadSize = in.readInt();
+            T payload = deserializePayloadPre40(in, version, getPayloadSerializer(header.verb, header.id, header.from), payloadSize);
+
+            Message<T> message = new Message<>(header, payload);
+
+            return header instanceof FailureHeaderPre40
+                 ? (Message<T>) toPost40FailureResponse(message)
+                 : message;
+        }
+
+        private <T> T deserializePayloadPre40(DataInputPlus in, int version, IVersionedAsymmetricSerializer<?, T> serializer, int payloadSize) throws IOException
+        {
+            if (payloadSize == 0 || serializer == null)
+            {
+                // if there's no deserializer for the verb, skip the payload bytes to leave
+                // the stream in a clean state (for the next message)
+                in.skipBytesFully(payloadSize);
+                return null;
+            }
+
+            return serializer.deserialize(in, version);
+        }
+
+        private <T> int serializedSizePre40(Message<T> message, int version)
+        {
+            if (message.isFailureResponse())
+                message = toPre40FailureResponse(message);
+
+            long size = 0;
+            size += serializedHeaderSizePre40(message.header, version);
+            int payloadSize = message.payloadSize(version);
+            size += sizeof(payloadSize);
+            size += payloadSize;
+            return Ints.checkedCast(size);
+        }
+
+        private int inferMessageSizePre40(ByteBuffer buf, int readerIndex, int readerLimit) throws InvalidLegacyProtocolMagic
+        {
+            int index = readerIndex;
+            // protocol magic
+            index += 4;
+            if (index > readerLimit)
+                return -1;
+            validateLegacyProtocolMagic(buf.getInt(index - 4));
+
+            // rest of prefix
+            index += PRE_40_MESSAGE_PREFIX_SIZE - 4;
+            // ip address
+            index += 1;
+            if (index > readerLimit)
+                return -1;
+            index += buf.get(index - 1);
+            // verb
+            index += 4;
+            if (index > readerLimit)
+                return -1;
+
+            int paramsSize = extractParamsSizePre40(buf, index, readerLimit);
+            if (paramsSize < 0)
+                return -1;
+            index += paramsSize;
+
+            // payload
+            index += 4;
+
+            if (index > readerLimit)
+                return -1;
+            index += buf.getInt(index - 4);
+
+            return index - readerIndex;
+        }
+
+        private Message toPre40FailureResponse(Message post40)
+        {
+            Header header = new FailureHeaderPre40(post40.id(), post40.verb().toPre40Verb(), post40.from(), post40.createdAtNanos(), post40.expiresAtNanos(), 0,
+                                                   post40.header.params, (RequestFailureReason) post40.payload);
+            return new Message<>(header, NoPayload.noPayload);
+        }
+
+        private Message<RequestFailureReason> toPost40FailureResponse(Message<?> pre40)
+        {
+            Header header = new Header(pre40.id(), Verb.FAILURE_RSP, pre40.from(), pre40.createdAtNanos(), pre40.expiresAtNanos(), pre40.header.flags, pre40.header.params);
+            return new Message<>(header, ((FailureHeaderPre40) pre40.header).reason);
         }
 
         /*
@@ -1094,7 +1376,119 @@ public class Message<T>
             }
         }
 
-        private void skipParams(DataInputPlus in) throws IOException
+        private void serializeParamsPre40(Header header, DataOutputPlus out, int version) throws IOException
+        {
+            RequestFailureReason failureReason = header instanceof FailureHeaderPre40 ? ((FailureHeaderPre40) header).reason : null;
+            out.writeInt(header.params.size() + legacyParamsCountPre40(header.flags, failureReason));
+
+            for (Map.Entry<ParamType, Object> kv : header.params.entrySet())
+            {
+                ParamType type = kv.getKey();
+                out.writeUTF(type.legacyAlias);
+
+                IVersionedSerializer serializer = type.serializer;
+                Object value = kv.getValue();
+
+                out.writeInt(Ints.checkedCast(serializer.serializedSize(value, version)));
+                serializer.serialize(value, out, version);
+            }
+
+            if (failureReason != null)
+            {
+                serializeLegacyFlagPre40(FAILURE_RESPONSE_PRE40, out);
+                out.writeUTF(FAILURE_REASON_PRE40);
+                out.writeInt(Ints.checkedCast(RequestFailureReason.serializer.serializedSize(failureReason, version)));
+                RequestFailureReason.serializer.serialize(failureReason, out, version);
+            }
+            if (MessageFlag.CALL_BACK_ON_FAILURE.isIn(header.flags))
+                serializeLegacyFlagPre40(CALL_BACK_ON_FAILURE_PRE40, out);
+            if (MessageFlag.TRACK_REPAIRED_DATA.isIn(header.flags))
+                serializeLegacyFlagPre40(TRACK_REPAIRED_DATA_PRE40, out);
+        }
+
+        // a flag before 4.0: a param whose value is a single byte set to 0
+        private void serializeLegacyFlagPre40(String name, DataOutputPlus out) throws IOException
+        {
+            out.writeUTF(name);
+            out.writeInt(1);
+            out.write(0);
+        }
+
+        private int legacyParamsCountPre40(int flags, @Nullable RequestFailureReason failureReason)
+        {
+            int count = failureReason != null ? 2 : 0;
+            if (MessageFlag.CALL_BACK_ON_FAILURE.isIn(flags))
+                count++;
+            if (MessageFlag.TRACK_REPAIRED_DATA.isIn(flags))
+                count++;
+            return count;
+        }
+
+        private Header deserializeParamsPre40(DataInputPlus in, long id, Verb verb, InetAddressAndPort peer, long createdAtNanos, int version) throws IOException
+        {
+            int count = in.readInt();
+            Map<ParamType, Object> params = NO_PARAMS;
+            int flags = 0;
+            boolean failure = false;
+            RequestFailureReason failureReason = RequestFailureReason.UNKNOWN;
+
+            for (int i = 0; i < count; i++)
+            {
+                String name = in.readUTF();
+                int length = in.readInt();
+
+                switch (name)
+                {
+                    case FAILURE_RESPONSE_PRE40:
+                        failure = true;
+                        in.skipBytesFully(length);
+                        break;
+                    case FAILURE_REASON_PRE40:
+                        failureReason = deserializeParamValuePre40(RequestFailureReason.serializer, in, length, version);
+                        break;
+                    case CALL_BACK_ON_FAILURE_PRE40:
+                        flags = MessageFlag.CALL_BACK_ON_FAILURE.addTo(flags);
+                        in.skipBytesFully(length);
+                        break;
+                    case TRACK_REPAIRED_DATA_PRE40:
+                        flags = MessageFlag.TRACK_REPAIRED_DATA.addTo(flags);
+                        in.skipBytesFully(length);
+                        break;
+                    default:
+                        ParamType type = ParamType.lookUpByAlias(name);
+                        if (null == type)
+                        {
+                            in.skipBytesFully(length); // forward compatibility with minor version changes
+                            break;
+                        }
+                        if (params == NO_PARAMS)
+                            params = new EnumMap<>(ParamType.class);
+                        // Have to special case deserializer as pre-4.0 needs length to decode correctly
+                        if (type == ParamType.RESPOND_TO)
+                            params.put(type, InetAddressAndPort.FwdFrmSerializer.fwdFrmSerializer.pre40DeserializeWithLength(in, version, length));
+                        else
+                            params.put(type, deserializeParamValuePre40(type.serializer, in, length, version));
+                }
+            }
+
+            long expiresAtNanos = expiresAtNanosPre40(verb, id, peer, createdAtNanos);
+            return failure
+                 ? new FailureHeaderPre40(id, verb, peer, createdAtNanos, expiresAtNanos, flags, params, failureReason)
+                 : new Header(id, verb, peer, createdAtNanos, expiresAtNanos, flags, params);
+        }
+
+        // DSE 6 pads some values (FWD_TO to 128 bytes): read each value within its declared length
+        private <V> V deserializeParamValuePre40(IVersionedSerializer<V> serializer, DataInputPlus in, int length, int version) throws IOException
+        {
+            byte[] value = new byte[length];
+            in.readFully(value);
+            try (DataInputBuffer valueIn = new DataInputBuffer(value))
+            {
+                return serializer.deserialize(valueIn, version);
+            }
+        }
+
+        private void skipParamsPost40(DataInputPlus in) throws IOException
         {
             int count = in.readUnsignedVInt32();
 
@@ -1102,6 +1496,17 @@ public class Message<T>
             {
                 skipUnsignedVInt(in);
                 in.skipBytesFully(in.readUnsignedVInt32());
+            }
+        }
+
+        private void skipParamsPre40(DataInputPlus in) throws IOException
+        {
+            int count = in.readInt();
+
+            for (int i = 0; i < count; i++)
+            {
+                in.skipBytesFully(in.readUnsignedShort());
+                in.skipBytesFully(in.readInt());
             }
         }
 
@@ -1124,7 +1529,31 @@ public class Message<T>
             return size;
         }
 
-        private int extractParamsSize(ByteBuffer buf, int readerIndex, int readerLimit)
+        private long serializedParamsSizePre40(Header header, int version)
+        {
+            RequestFailureReason failureReason = header instanceof FailureHeaderPre40 ? ((FailureHeaderPre40) header).reason : null;
+            long size = sizeof(header.params.size() + legacyParamsCountPre40(header.flags, failureReason));
+
+            for (Map.Entry<ParamType, Object> kv : header.params.entrySet())
+            {
+                ParamType type = kv.getKey();
+                size += sizeof(type.legacyAlias) + 4 + type.serializer.serializedSize(kv.getValue(), version);
+            }
+
+            if (failureReason != null)
+            {
+                size += sizeof(FAILURE_RESPONSE_PRE40) + 4 + 1;
+                size += sizeof(FAILURE_REASON_PRE40) + 4 + RequestFailureReason.serializer.serializedSize(failureReason, version);
+            }
+            if (MessageFlag.CALL_BACK_ON_FAILURE.isIn(header.flags))
+                size += sizeof(CALL_BACK_ON_FAILURE_PRE40) + 4 + 1;
+            if (MessageFlag.TRACK_REPAIRED_DATA.isIn(header.flags))
+                size += sizeof(TRACK_REPAIRED_DATA_PRE40) + 4 + 1;
+
+            return size;
+        }
+
+        private int extractParamsSizePost40(ByteBuffer buf, int readerIndex, int readerLimit)
         {
             int index = readerIndex;
 
@@ -1149,6 +1578,33 @@ public class Message<T>
             return index - readerIndex;
         }
 
+        private int extractParamsSizePre40(ByteBuffer buf, int readerIndex, int readerLimit)
+        {
+            int index = readerIndex;
+
+            index += 4;
+            if (index > readerLimit)
+                return -1;
+            int paramsCount = buf.getInt(index - 4);
+
+            for (int i = 0; i < paramsCount; i++)
+            {
+                // try to read length and skip to the end of the param name
+                index += 2;
+
+                if (index > readerLimit)
+                    return -1;
+                index += buf.getShort(index - 2) & 0xFFFF;
+                // try to read length and skip to the end of the param value
+                index += 4;
+                if (index > readerLimit)
+                    return -1;
+                index += buf.getInt(index - 4);
+            }
+
+            return index - readerIndex;
+        }
+
         private <T> int payloadSize(Message<T> message, int version)
         {
             long payloadSize = message.payload != null && message.payload != NoPayload.noPayload
@@ -1160,7 +1616,16 @@ public class Message<T>
 
     private IVersionedAsymmetricSerializer<T, ?> getPayloadSerializer()
     {
-        return verb().serializer();
+        return getPayloadSerializer(verb(), id(), from());
+    }
+
+    // Verb#serializer() is null for the generic response verbs of messaging versions before 4.0, which take the
+    // serializer of the response verb of the request they answer
+    private static <In,Out> IVersionedAsymmetricSerializer<In, Out> getPayloadSerializer(Verb verb, long id, InetAddressAndPort from)
+    {
+        return null != verb.serializer()
+             ? verb.serializer()
+             : instance().callbacks.responseSerializer(id, from);
     }
 
     private int serializedSize40;
@@ -1178,6 +1643,10 @@ public class Message<T>
     {
         switch (version)
         {
+            case VERSION_30:
+            case VERSION_3014:
+                // not cached, to keep messages small; DSE 6 speaks VERSION_3014, whose payload size is cached
+                return serializer.serializedSize(this, version);
             case VERSION_40:
                 if (serializedSize40 == 0)
                     serializedSize40 = serializer.serializedSize(this, VERSION_40);
@@ -1212,6 +1681,7 @@ public class Message<T>
         }
     }
 
+    private int payloadSize3014  = -1;
     private int payloadSize40    = -1;
     private int payloadSize50    = -1;
     private int payloadSizeDS10 = -1;
@@ -1224,6 +1694,12 @@ public class Message<T>
     {
         switch (version)
         {
+            case VERSION_30:
+                return serializer.payloadSize(this, VERSION_30);
+            case VERSION_3014:
+                if (payloadSize3014 < 0)
+                    payloadSize3014 = serializer.payloadSize(this, VERSION_3014);
+                return payloadSize3014;
             case VERSION_40:
                 if (payloadSize40 < 0)
                     payloadSize40 = serializer.payloadSize(this, VERSION_40);
@@ -1262,6 +1738,8 @@ public class Message<T>
     {
         if (payload == other.payload)
         {
+            if (other.payloadSize3014 > 0)
+                payloadSize3014 = other.payloadSize3014;
             if (other.payloadSize40 > 0)
                 payloadSize40 = other.payloadSize40;
             if (other.payloadSize50 > 0)

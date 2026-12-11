@@ -1,0 +1,116 @@
+# Files written by real DataStax Enterprise nodes
+
+The tests of `storage_compatibility_mode` `DSE_6_8` and `DSE_6_9` read these files through
+`org.apache.cassandra.dsecompat.DseFixtures`. Each was written by a DSE node and copied unchanged.
+
+| Directory suffix | DSE build | `RELEASE_VERSION` |
+|---|---|---|
+| `dse-6.8.65` | 6.8.65, the public release | `4.0.0.6865` |
+| `dse-6.9.26` | 6.9.26 (commit `0c77b67`) | `4.0.0.6926` |
+
+The 6.8.65 files come from a three-node test cluster `dse-lab` (192.168.57.11-13, DC `dc1`). The 6.9.26
+files come from three clusters: `nodes/dse-6.9.26/` from a two-node cluster on the loopback interface
+(127.0.0.1 and 127.0.0.2, DC `Cassandra`, cluster `Test Cluster`), `sstables/` and `paxos/` from the
+three-node cluster `dse-lab` at 192.168.57.11-13 running 6.9.26.
+
+## `nodes/<version>/`
+
+DSE keeps node identity in msgpack files under `<metadata_directory>/nodes/`.
+
+* `local`: a map with 29 keys (host id, tokens, DC, rack, release and DSE versions, addresses and
+  ports, cluster name, bootstrap state, truncation records, ...). 6.8.65: `dc1`/`rack1`, cluster
+  `dse-lab`, 8 tokens. 6.9.26: `Cassandra`/`rack1`, cluster `Test Cluster`, 8 tokens.
+* `peers`: an array of 20-key maps, one per peer (6.8.65: two peers; 6.9.26: one peer). Host ids are
+  msgpack arrays `[int64 msb, int64 lsb]`.
+* `dse-6.9.26/peers-empty`: what a single node writes before it has any peer: an empty map (`80`).
+  It does not depend on the version.
+* `dse-6.9.26/local-after-truncate`: `local` after `TRUNCATE test_ks.c`; the `truncated_at` map holds
+  one record keyed by the table id string `467ee541-b828-11f1-9f9f-754297a7ef99`, value
+  `[timestamp ms, commit log segment id, position]` = `[1790262194516, 1790256233261, 253237]`
+  (the plain `local` has an empty `truncated_at` map).
+
+`dse-6.8.65` are the files of the first node (192.168.57.11, host id
+`0c646ff5-7983-460a-9aad-b0cdd24df296`), taken while all three nodes ran DSE.
+
+## `sstables/<version>-t/`
+
+One flush of the collection table, written by the first node of each `dse-lab` cluster. Schema and
+data, as run with `cqlsh` (keyspace `test_ks`, `SimpleStrategy` with replication factor 3):
+
+```
+CREATE KEYSPACE IF NOT EXISTS test_ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3};
+CREATE TYPE IF NOT EXISTS test_ks.addr (street text, zip int);
+CREATE TABLE IF NOT EXISTS test_ks.t (id int, ck text, fu frozen<addr>, l list<int>, m map<text, int>, n bigint,
+    s int static, tp frozen<tuple<int, text>>, u addr, v text, PRIMARY KEY (id, ck)) WITH CLUSTERING ORDER BY (ck ASC);
+CREATE CUSTOM INDEX IF NOT EXISTS t_v_sai ON test_ks.t (v) USING 'StorageAttachedIndex';
+-- for i in 1..100, for (j, ck) in (1, 'ck1'), (2, 'ck2'), with k = 2 * (i - 1) + j:
+INSERT INTO test_ks.t (id, ck, fu, l, m, n, s, tp, u, v) VALUES (<i>, '<ck>', {street: 'Street<i>', zip: <100000 + i>},
+    [<i>, <i + 1>, <i + 2>], {'m': <i>}, <100 * k>, <10 * i>, (<i>, 'tuple<i>'), {street: 'Avenue<i>', zip: <200000 + i>}, 'val<k>');
+DELETE FROM test_ks.t WHERE id = 1;
+DELETE v FROM test_ks.t WHERE id = 2 AND ck = 'ck1';
+DELETE FROM test_ks.t WHERE id = 3 AND ck >= 'ck1' AND ck <= 'ck2';
+```
+
+followed by `nodetool flush test_ks`. The 200 inserted rows lose the two of partition 1 (partition
+deletion) and the two of partition 3 (range deletion, inclusive at both ends); the cell deletion
+removes no row. That leaves 196 live regular rows. The static row of partition 3 (`s = 30`) survives the
+range deletion, so `SELECT count(*) FROM t` answers 197. In the 6.9.26 sstable, v is `'val<2 * i + j>'`
+in every partition but 2, so `WHERE v = 'val50'` returns (25, ck2) from the 6.8.65 sstable and (24, ck2)
+from the 6.9.26 one. Trie format `bb`, numeric generation 1, with the SAI components in the `aa` naming
+(6.8.65, `SAI_...`) and the `ca` naming (6.9.26, `SAI+ca+...`).
+
+## `schema/dse-6.8.65/sstables/`
+
+A data directory of the second node of the 6.8.65 cluster (192.168.57.12) holding only
+`system_auth/role_permissions-3afbe79f219431a7add7f5ab90d8ec9c`, as DSE 6.8.65 left it: trie `bb`
+sstables with numeric generations, no snapshot or backup. Taken on 2026-10-02 from the running node with
+`tar -C /var/lib/cassandra/data -cf - --exclude=snapshots --exclude=backups system_schema
+system_auth/role_permissions-3afbe79f219431a7add7f5ab90d8ec9c`; the `system_schema` it also copied is left
+out, as no test reads it. The grants are those DSE and the test setup made, among them the `PROXY.LOGIN`
+and `PROXY.EXECUTE` grants DSE gives the creator of a role (`cassandra` on `roles/dseadmin`).
+
+## `paxos/dse-6.8.65/system-paxos.tsv`
+
+Paxos state DSE 6.8.65 left in `system.paxos`: one row of each kind among the 118 rows tagged with
+DSE's messaging version 1024 in `proposal_version` or `most_recent_commit_version` on the first node
+of the 6.8.65 cluster, read with `cqlsh` after the node was upgraded to a DataStax 5.0 build. The rows
+of a kind differ only in their keys, ballots and values. One line per row, tab separated, blobs in hex
+without `0x`, `null` for a column DSE left null; `in_progress_read_ballot`, which DSE does not have, is
+left out.
+
+* A row of `lab.lwt` (`id int PRIMARY KEY, v int`, id `a77c0571-b80b-11f1-acb3-9d12a1a4d70a`), one of
+  100 ids loaded with `INSERT ... VALUES (<id>, 1) IF NOT EXISTS` then
+  `UPDATE ... SET v = 2 WHERE id = <id> IF v = 1`: it holds the commit of the second, `v = 2`, and no
+  proposal (DSE nulls the proposal at commit but leaves `proposal_version`).
+* Two rows of `bbtest.t` (the collection table above, id `9f201230-b811-11f1-acb3-9d12a1a4d70a`),
+  written while the third node already ran the DataStax 5.0 build and stored by the two DSE nodes with
+  DSE's version: a committed conditional batch (`UPDATE ... IF` of row `u1` and `INSERT` of row `u3`,
+  both with `v = 'cas-<coordinator>'`), and a round that changed nothing: an empty commit of a DSE
+  coordinator, then the empty proposal a serial read of the third node leaves (CASSANDRA-12126).
+
+DSE wrote every column with the TTL of the table's `gc_grace_seconds` (864000) and with the timestamp
+of its ballot; the file keeps neither, the tests write the rows back that way.
+
+The update bytes carry the maximum timestamp of the update after the table id: the layout of DSE's
+WRITES version DSE_68, which this software reads as `MessagingService.VERSION_DSE_68`, as in DSE's
+commit log.
+
+## `paxos/dse-6.9.26/`
+
+A `system.paxos` sstable as DSE 6.9.26 left it on disk (`bb-4-bti-*`, the eight components of one trie
+`bb` sstable, generation 4) on the first node of the 6.9.26 `dse-lab` cluster (192.168.57.11, host id
+`1e7863b1-6b66-4b70-949a-dd3dd4c8ebba`), copied after `nodetool flush system paxos` while every node ran
+DSE. 103 rows, all of `lab.lwt` (`id int PRIMARY KEY, v int`, id `1fab9c81-bb0f-11f1-91d0-b3b5fc586fca`
+on that cluster):
+
+* ids 0 to 99: the commits of `UPDATE lab.lwt SET v = 2 WHERE id = <id> IF v = 1`, 2026-09-28
+  07:35:22-23 UTC;
+* ids 9001, 9002 and 9003: the commits of `INSERT INTO lab.lwt (id, v) VALUES (...) IF NOT EXISTS` at
+  `QUORUM` through the same node, 2026-10-03 11:32:03 UTC, with `v` = 1, 2 and 3.
+
+Every row has `proposal_version` and `most_recent_commit_version` 1536, the messaging version of DSE
+6.9.7 and later; no `proposal` and no `proposal_ballot`; `in_progress_ballot` equal to
+`most_recent_commit_at`. The commits are in the layout of DSE's WRITES version DSE_68, as the 6.8.65
+rows above. Every cell has the timestamp of its ballot and a TTL of 864000 seconds, so the cells expire
+between 2026-10-08 07:35:22 UTC and 2026-10-13 11:32:03 UTC (the local deletion times in `Statistics.db`). `Statistics.db` holds DSE's
+incremental NodeSync metadata, which this software skips; `Rows.db` is empty.
