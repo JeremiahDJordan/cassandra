@@ -64,7 +64,7 @@ public class MetadataCollector implements PartitionStatisticsCollector
     static EstimatedHistogram defaultCellPerPartitionCountHistogram()
     {
         // EH of 114 can track a max value of 1996099046
-        if (DatabaseDescriptor.getStorageCompatibilityModeForWrites().isDse())
+        if (DatabaseDescriptor.getStorageCompatibilityModeForWrites().isAnyDse())
             return new EstimatedHistogram(DSE_CELL_COUNT_BUCKETS);
         // EH of 118 can track a max value of 4139110981, i.e., > 4B cells
         return new EstimatedHistogram(118);

@@ -45,6 +45,7 @@ import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.SettableFuture;
 
 import org.apache.cassandra.locator.RangesAtEndpoint;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.repair.messages.FailSession;
 import org.apache.cassandra.repair.messages.RepairMessage;
@@ -250,7 +251,11 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
         {
             FailSession msg = new FailSession(state.id);
             for (InetAddressAndPort participate : neighborsAndRanges.participants)
-                RepairMessage.sendMessageWithRetries(ctx, msg, Verb.FAILED_SESSION_MSG, participate);
+            {
+                // DSE 5.1 has no such message, and a repair with its nodes is refused before any participant is prepared
+                if (!MessagingService.instance().isDse51Node(participate))
+                    RepairMessage.sendMessageWithRetries(ctx, msg, Verb.FAILED_SESSION_MSG, participate);
+            }
         }
         String completionMessage = String.format("Repair command #%d finished with error", state.cmd);
 

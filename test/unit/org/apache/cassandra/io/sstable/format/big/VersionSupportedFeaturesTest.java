@@ -47,12 +47,13 @@ public class VersionSupportedFeaturesTest extends AbstractTestVersionSupportedFe
             {
                 DatabaseDescriptor.setStorageCompatibilityMode(compatibilityMode);
                 BigFormat format = new BigFormat(null);
-                String expected = compatibilityMode.isBefore(5) ? BigFormat.STORAGE_COMPATIBILITY_4_VERSION : "oa";
+                String expected = compatibilityMode == StorageCompatibilityMode.DSE_5_1 ? "me"
+                                  : compatibilityMode.isBefore(5) ? BigFormat.STORAGE_COMPATIBILITY_4_VERSION : "oa";
                 assertThat(format.getLatestVersion().version).describedAs(compatibilityMode.toString()).isEqualTo(expected);
                 assertThat(format.getVersion(expected).isLatestVersion()).describedAs(compatibilityMode.toString()).isTrue();
                 assertThat(format.getVersion("oa").isCompatible()).describedAs(compatibilityMode.toString()).isEqualTo(compatibilityMode != StorageCompatibilityMode.CASSANDRA_4);
                 // DSE reads big up to m*
-                assertThat(format.getVersion("nb").isNewerThanStorageCompatibilityMode()).describedAs(compatibilityMode.toString()).isEqualTo(compatibilityMode.isDse());
+                assertThat(format.getVersion("nb").isNewerThanStorageCompatibilityMode()).describedAs(compatibilityMode.toString()).isEqualTo(compatibilityMode.isAnyDse());
                 assertThat(format.getVersion("me").isNewerThanStorageCompatibilityMode()).describedAs(compatibilityMode.toString()).isFalse();
             }
         }

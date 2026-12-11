@@ -32,6 +32,7 @@ import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBufferFixed;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.memory.BufferPools;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -151,7 +152,7 @@ class HandshakeProtocol
 
             // legacy (pre40); in the DSE modes a version DSE 6 does not know, which DSE 6.9 answers with its own version, as
             // DSE 6.8 always does, instead of continuing in the dialect of the version it read
-            flags |= (DatabaseDescriptor.getStorageCompatibilityMode().isDse() ? VERSION_50 : acceptVersions.min) << 8;
+            flags |= (DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse() ? VERSION_50 : acceptVersions.min) << 8;
             flags |= (acceptVersions.min << 16);
             flags |= (acceptVersions.max << 24);
             return flags;
@@ -317,9 +318,12 @@ class HandshakeProtocol
             int maxMessagingVersion = in.readInt();
             int useMessagingVersion = 0;
 
-            // a pre-4.0 node responds only with its maxMessagingVersion, and so does a DSE 6 node to the 4.0 first message
+            // a pre-4.0 node responds only with its maxMessagingVersion, and so do a DSE 6 node, and in DSE_5_1 a DSE 5.1
+            // node, to the 4.0 first message
+            StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
             if (handshakeMessagingVersion < VERSION_40
-                || maxMessagingVersion >= MessagingService.MIN_DSE_VERSION && DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+                || maxMessagingVersion >= MessagingService.MIN_DSE_VERSION && mode.isDse()
+                || maxMessagingVersion == MessagingService.VERSION_3014 && mode == StorageCompatibilityMode.DSE_5_1)
                 return new Accept(useMessagingVersion, maxMessagingVersion);
 
             // pre-4.0 not supported, close the connection

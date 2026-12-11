@@ -46,6 +46,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_5;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_5_1;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
 
@@ -60,8 +61,8 @@ import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
  * DataStax-only ones, so that every node agrees on it.
  * <p>
  * Each node records in {@link #FILE} of its metadata directory the last mode other than UPGRADING and NONE it
- * started in, keeps it in UPGRADING and removes it in NONE. A node in DSE_6_8 or DSE_6_9, or in UPGRADING after one of
- * them, is on the DSE upgrade path (see {@link #isOnDsePath()}). It advertises its mode and that record in
+ * started in, keeps it in UPGRADING and removes it in NONE. A node in DSE_5_1, DSE_6_8 or DSE_6_9, or in UPGRADING after
+ * one of them, is on the DSE upgrade path (see {@link #isOnDsePath()}). It advertises its mode and that record in
  * {@link #GOSSIP_STATE} as {@code mode=<mode>;compat=<mode or none>}. In DSE_6_8 and DSE_6_9 it also advertises DSE's
  * schema compatibility version in {@link #DSE_SCHEMA_COMPATIBILITY_STATE}, without which DSE nodes neither take its
  * schema pushes nor push theirs to it.
@@ -146,7 +147,7 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     // whether a ring member runs Apache Cassandra 5.0 or CASSANDRA_5 at 13, or has an unknown version
     private volatile boolean apacheOrUnknownPeer;
 
-    // whether a ring member runs in DSE_6_8 or DSE_6_9, or doesn't advertise its mode
+    // whether a ring member runs in a DSE mode, or doesn't advertise its mode
     private volatile boolean dseOrUnknownPeer;
 
     private ApacheUpgradePath()
@@ -181,14 +182,14 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     }
 
     /**
-     * Whether this node runs in DSE_6_8 or DSE_6_9, or in UPGRADING after one of them: until it runs in NONE, it keeps
-     * DSE's definitions of the replicated system keyspaces.
+     * Whether this node runs in DSE_5_1, DSE_6_8 or DSE_6_9, or in UPGRADING after one of them: until it runs in NONE,
+     * it keeps DSE's definitions of the replicated system keyspaces.
      */
     public static boolean isOnDsePath()
     {
         StorageCompatibilityMode mode = mode();
         StorageCompatibilityMode last = instance.lastCompatibilityMode;
-        return mode.isDse() || (mode == UPGRADING && last != null && last.isDse());
+        return mode.isAnyDse() || (mode == UPGRADING && last != null && last.isAnyDse());
     }
 
     /**
@@ -209,10 +210,10 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     {
         StorageCompatibilityMode mode = mode();
         if (mode != UPGRADING)
-            return mode.isDse();
+            return mode.isAnyDse();
         File file = file();
         StorageCompatibilityMode recorded = file.exists() ? read(file) : null;
-        return recorded != null && recorded.isDse();
+        return recorded != null && recorded.isAnyDse();
     }
 
     /**
@@ -250,32 +251,34 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     public static String dsePathDescription()
     {
         StorageCompatibilityMode mode = mode();
-        return "storage_compatibility_mode " + mode + (mode.isDse() ? "" : " after " + instance.lastCompatibilityMode);
+        return "storage_compatibility_mode " + mode + (mode.isAnyDse() ? "" : " after " + instance.lastCompatibilityMode);
     }
 
     /**
-     * Whether a node in DSE_6_8 or DSE_6_9 may be in the ring: this node runs in one of them, or in UPGRADING after one
-     * of them beside a ring member that runs in one of them or doesn't advertise its mode. While one may, this node
-     * agrees with it as DSE 6.8 and 6.9 do: it computes its schema version over the schema tables and columns they
-     * hash, digests frozen UDT values (see {@link org.apache.cassandra.db.marshal.UserType#padWithNullFields}) as
-     * they do, and its memtable reads keep the cells of a not queried complex column that are older than their row's
-     * liveness info, as sstable reads do. It also writes no column masks, which DSE's schema tables don't have, and
-     * checks schema changes against the DSE release that nodes in that mode can go back to (see
-     * {@link #dseSchemaTarget()}).
+     * The DSE mode this node runs in, or ran in before UPGRADING; NONE if it isn't on the DSE upgrade path.
      */
-    public static boolean mayHaveDseModeNodes()
+    public static StorageCompatibilityMode dseMode()
     {
-        return mode().isDse() || (isOnDsePath() && instance.dseOrUnknownPeer);
+        StorageCompatibilityMode mode = mode();
+        return mode.isAnyDse() ? mode : isOnDsePath() ? instance.lastCompatibilityMode : NONE;
     }
 
     /**
-     * The DSE release schema changes are checked against while {@link #mayHaveDseModeNodes()}: that of this node's
-     * DSE mode, or of the one it ran in before UPGRADING.
+     * {@link #dseMode()} while a node in that mode may be in the ring: this node runs in it, or a ring member runs in a
+     * DSE mode or doesn't advertise its mode; NONE otherwise.
+     */
+    public static StorageCompatibilityMode dseModeInRing()
+    {
+        return mode().isAnyDse() || instance.dseOrUnknownPeer ? dseMode() : NONE;
+    }
+
+    /**
+     * The DSE release schema changes are checked against while a DSE-mode node may be in the ring (see
+     * {@link #dseModeInRing()}).
      */
     public static SchemaCompatibility.Target dseSchemaTarget()
     {
-        StorageCompatibilityMode mode = mode();
-        return SchemaCompatibility.Target.dse(mode.isDse() ? mode : instance.lastCompatibilityMode);
+        return SchemaCompatibility.Target.dse(dseMode());
     }
 
     /**
@@ -336,13 +339,24 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     }
 
     /**
-     * Why this node, on the path, doesn't repair with {@code endpoint}: the peer's messaging version isn't known, or
-     * differs from this node's and isn't bridged (see {@link #bridges}); null if it does, and always off the path.
+     * Why this node doesn't repair with {@code endpoint}: in DSE_5_1, the peer is a DSE 5.1 node, whose repair messages
+     * this release doesn't have, or its messaging version isn't known; on the Apache path, the peer's messaging version isn't known, or differs from this
+     * node's and isn't bridged (see {@link #bridges}); null if it does.
      */
     @Nullable
     public static String repairRefusal(InetAddressAndPort endpoint)
     {
-        if (!isActive() || endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
+        if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
+            return null;
+        if (mode() == DSE_5_1)
+        {
+            if (!MessagingService.instance().versions.knows(endpoint))
+                return String.format("%s has an unknown messaging version, and may be a DSE 5.1 node", endpoint);
+            return MessagingService.instance().isDse51Node(endpoint)
+                   ? String.format("%s is a DSE 5.1 node, with which this release doesn't repair; repair once every node runs this release", endpoint)
+                   : null;
+        }
+        if (!isActive())
             return null;
         Integer version = MessagingService.instance().versions.getRawIfKnown(endpoint);
         if (version == null)
@@ -412,12 +426,12 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
         File file = file();
         StorageCompatibilityMode recorded = file.exists() ? read(file) : null;
         // read in NONE too, whose first start deletes the record
-        dseModeRecorded = mode.isDse() ? mode : recorded != null && recorded.isDse() ? recorded : null;
+        dseModeRecorded = mode.isAnyDse() ? mode : recorded != null && recorded.isAnyDse() ? recorded : null;
         StorageCompatibilityMode previous = mode == NONE ? null : recorded;
         lastCompatibilityMode = recordAfterStart(mode, previous);
         recordChanged = lastCompatibilityMode != previous || (lastCompatibilityMode == null && file.exists());
         // the versions of the ring members are unknown until gossip starts, so a node in UPGRADING after CASSANDRA_5
-        // loads its schema with Apache's schema columns, and one after DSE_6_8 or DSE_6_9 with DSE's
+        // loads its schema with Apache's schema columns, and one after a DSE mode with DSE's
         apacheOrUnknownPeer = true;
         dseOrUnknownPeer = true;
     }
@@ -553,18 +567,18 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     {
         boolean wasActive = isActive();
         boolean usedApacheSchemaColumns = usesApacheSchemaColumns();
-        boolean hadDseModeNodes = mayHaveDseModeNodes();
+        StorageCompatibilityMode previousDseModeInRing = dseModeInRing();
         decide(removed);
         if (wasActive != isActive())
             PeerCheckCache.peersChanged();
-        if (usedApacheSchemaColumns != usesApacheSchemaColumns() || hadDseModeNodes != mayHaveDseModeNodes())
+        if (usedApacheSchemaColumns != usesApacheSchemaColumns() || previousDseModeInRing != dseModeInRing())
             Stage.MIGRATION.execute(Schema.instance::reloadSchemaAndAnnounceVersion);
     }
 
     /**
      * Decides, from the versions of the ring members other than {@code removed}, whether a member runs Apache
      * Cassandra 5.0 or CASSANDRA_5 at messaging version 13, and whether one does or has an unknown version; and, from
-     * their modes, whether one runs in DSE_6_8 or DSE_6_9 or doesn't advertise its mode.
+     * their modes, whether one runs in a DSE mode or doesn't advertise its mode.
      */
     private void decide(@Nullable InetAddressAndPort removed)
     {
@@ -599,7 +613,8 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
 
     private static boolean isDseMode(String mode)
     {
-        return StorageCompatibilityMode.DSE_6_8.name().equals(mode) || StorageCompatibilityMode.DSE_6_9.name().equals(mode);
+        return StorageCompatibilityMode.DSE_5_1.name().equals(mode) || StorageCompatibilityMode.DSE_6_8.name().equals(mode)
+               || StorageCompatibilityMode.DSE_6_9.name().equals(mode);
     }
 
     /**

@@ -1615,7 +1615,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public void rebuild(String sourceDc, String keyspace, String tokens, String specificSources, boolean excludeLocalDatacenterNodes)
     {
-        DseModeChecks.refuseInDseMode("Rebuild", DseModeChecks.STREAMS_ONLY_FOR_REPAIR);
+        DseModeChecks.refuseInDseMode("Rebuild", DseModeChecks.streamingRefusal());
         // fail if source DC is local and --exclude-local-dc is set
         if (sourceDc != null && sourceDc.equals(DatabaseDescriptor.getLocalDataCenter()) && excludeLocalDatacenterNodes)
         {
@@ -5411,7 +5411,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public void decommission(boolean force) throws InterruptedException
     {
-        DseModeChecks.refuseInDseMode("Decommission", DseModeChecks.STREAMS_ONLY_FOR_REPAIR);
+        DseModeChecks.refuseInDseMode("Decommission", DseModeChecks.streamingRefusal());
         if (operationMode == DECOMMISSIONED)
         {
             logger.info("This node was already decommissioned. There is no point in decommissioning it again.");
@@ -5877,7 +5877,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
      */
     private void move(Token newToken) throws IOException
     {
-        DseModeChecks.refuseInDseMode("Move", DseModeChecks.STREAMS_ONLY_FOR_REPAIR);
+        DseModeChecks.refuseInDseMode("Move", DseModeChecks.streamingRefusal());
         if (newToken == null)
             throw new IOException("Can't move to the undefined (null) token.");
 
@@ -6015,7 +6015,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
      */
     public void removeNode(String hostIdString)
     {
-        DseModeChecks.refuseInDseMode("Removing a node", DseModeChecks.STREAMS_ONLY_FOR_REPAIR);
+        DseModeChecks.refuseInDseMode("Removing a node", DseModeChecks.streamingRefusal());
         InetAddressAndPort myAddress = FBUtilities.getBroadcastAddressAndPort();
         UUID localHostId = getTokenMetadata().getHostId(myAddress);
         UUID hostId = UUID.fromString(hostIdString);
@@ -6273,7 +6273,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             CompactionManager.instance.forceShutdown();
             // DSE doesn't complete this software's transaction logs, so a node going back to DSE must leave none:
             // delete the sstables compactions made obsolete before the system tables their deletion writes to are flushed
-            if (DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+            if (DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse())
                 waitForSSTableDeletions();
             // Flush the system tables after all other tables are flushed, just in case flushing modifies any system state
             // like CASSANDRA-5151. Don't bother with progress tracking since system data is tiny.
@@ -6988,7 +6988,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public void resetLocalSchema() throws IOException
     {
-        DseModeChecks.refuseInDseMode("Resetting the local schema", "DSE nodes don't answer the schema pulls of this release");
+        // DSE 5.1 nodes answer the schema pulls of this release
+        if (DatabaseDescriptor.getStorageCompatibilityMode() != StorageCompatibilityMode.DSE_5_1)
+            DseModeChecks.refuseInDseMode("Resetting the local schema", "DSE 6.8 and 6.9 nodes don't answer the schema pulls of this release");
         Schema.instance.resetLocalSchema();
     }
 

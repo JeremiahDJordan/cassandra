@@ -1,17 +1,19 @@
 = Upgrading from DSE
 :navtitle: Upgrading from DSE
-:description: Upgrade a DSE 6.8 or 6.9 cluster in place with storage_compatibility_mode DSE_6_8 or DSE_6_9, and go back to DSE.
+:description: Upgrade a DSE 6.8, 6.9 or 5.1 cluster in place with storage_compatibility_mode DSE_6_8, DSE_6_9 or DSE_5_1, and go back to DSE.
 
 A cluster of DSE 6.8.65 or a later 6.8 release, or DSE 6.9.26 or a later 6.9 release, upgrades in place one node at a
 time. Each node starts in `storage_compatibility_mode` `DSE_6_8` (from DSE 6.8) or `DSE_6_9` (from DSE 6.9). When every
-node runs in a DSE mode, the cluster moves to `UPGRADING`, then to `NONE`. Other DSE releases are untested. A node doesn't
-start in the DSE mode of another release than the DSE release its `nodes/local` file in the metadata directory records,
-and names that release. Other mode switches aren't guarded.
+node runs in a DSE mode, the cluster moves to `UPGRADING`, then to `NONE`. Other DSE releases are untested. A node
+doesn't start in the DSE mode of another release than the DSE release its `nodes/local` file in the metadata directory
+records, and names that release and its mode. Other mode switches aren't guarded. A DSE 5.1.51 cluster upgrades the same
+way in `DSE_5_1`, with the differences in <<from-dse-51>>.
 
-In the DSE modes a node writes sstables (BTI `bb`), SAI indexes (`aa` in `DSE_6_8`, `ca` in `DSE_6_9`), batches, Paxos
-state, system tables, commit log segments and hints that DSE reads, computes its schema version as DSE does, and talks
-to DSE nodes. So DSE nodes and upgraded nodes can run in the cluster together, and a node in a DSE mode can go back to
-the DSE release it came from. There is no going back to DSE once any node has run in `UPGRADING`.
+In the DSE modes a node writes sstables (BTI `bb`, big `me` in `DSE_5_1`), SAI indexes (`aa` in `DSE_6_8`, `ca` in
+`DSE_6_9`), batches, Paxos state, system tables, commit log segments and hints that DSE reads, computes its schema
+version as DSE does, and talks to DSE nodes. So DSE nodes and upgraded nodes can run in the cluster together, and a node
+in a DSE mode can go back to the DSE release it came from. There is no going back to DSE once any node has run in
+`UPGRADING`.
 
 The upgrade has these stages:
 
@@ -51,7 +53,9 @@ replica. After going back to DSE 6.8, DSE builds the SASI index of the sstables 
 (`enabled: false` under `dsefs_options` and `alwayson_sql_options` in dse.yaml), and the summary statistics of the
 performance service (`enabled: false` under `cluster_summary_stats_options` and `db_summary_stats_options`). The Spark
 master and the summary statistics run under DSE leases, which upgraded nodes don't serve: the Spark master stops when a
-node with a replica of its lease upgrades.
+node with a replica of its lease upgrades. CFS keyspaces left from DSE 5.1 stay with Analytics turned off: their
+`sblocks` tables, on DSE's CFSCompactionStrategy, compact as size-tiered, as in DSE, with `dse_table_features_enabled:
+true`, kept while the CFS keyspaces exist.
 * NodeSync and the backup service, in the rolling restart described in <<dse-settings>>.
 * Transparent data encryption. Turn `system_info_encryption` off with a restart of each DSE node, with DSE's
 `system_key_directory` left in place. The restart puts `system.batches`, `system.paxos` and the `system_backups`
@@ -89,7 +93,8 @@ SELECT keyspace_name, table_name, extensions FROM system_schema.tables;
 SELECT keyspace_name, view_name, extensions FROM system_schema.views;
 ----
 
-A node in a DSE mode doesn't start while its replica of `system_auth` or its schema has any.
+On DSE 5.1, which has no restricted permissions, leave `restricted` out of the first query. A node in a DSE mode doesn't
+start while its replica of `system_auth` or its schema has any.
 
 Give `system_auth` replicas in every data center, with NetworkTopologyStrategy, and repair it. Upgraded nodes read roles
 and passwords at `auth_read_consistency_level`, LOCAL_QUORUM by default, so in a data center without replicas a login
@@ -110,7 +115,7 @@ node keeps its DC and replicas.
 * NodeSync: `enabled: false` under `nodesync` in cassandra.yaml. DSE's NodeSync validations read from upgraded nodes
 with messages they don't take, and each such read fails and closes the connection. `nodetool nodesyncservice disable`
 isn't kept across a restart. Don't turn NodeSync on while any node runs this release.
-* Backup service: `enabled: false` under `backup_service` in cassandra.yaml, and run no backup or restore statements,
+* Backup service (DSE 6): `enabled: false` under `backup_service` in cassandra.yaml, and run no backup or restore statements,
 such as RUN BACKUP, RESTORE and CLEAN BACKUPS: they send messages to every live token owner, and upgraded nodes don't
 take them.
 * With internode encryption, on DSE 6.9: `enable_legacy_ssl_storage_port: true` under `server_encryption_options` in
@@ -192,11 +197,11 @@ without `legacy_ssl_storage_port_enabled`. A node in a DSE mode doesn't retry a 
 change can take that long to show on them, also after the upgrade. DSE nodes cache passwords for `roles_validity_in_ms`,
 upgraded nodes for `credentials_validity` (2000 ms by default).
 * Copy `tiered_storage_options` from dse.yaml.
-* Set `dse_table_features_enabled: true` if the cluster has tables on TieredCompactionStrategy or MemoryOnlyStrategy, or
-SASI indexes, and keep it after the upgrade. Without it a node doesn't load SASI indexes, and CREATE and ALTER TABLE
-replace these strategies with the default compaction. A node in a DSE mode, in `UPGRADING` after one, or at its first
-start in `NONE` doesn't start without it while such a table or index exists, and names them. Without it, don't create
-such a table or index on DSE nodes during the upgrade.
+* Set `dse_table_features_enabled: true` if the cluster has tables on TieredCompactionStrategy, MemoryOnlyStrategy or
+CFSCompactionStrategy, or SASI indexes, and keep it after the upgrade. Without it a node doesn't load SASI indexes, and
+CREATE and ALTER TABLE replace these strategies with the default compaction. A node in a DSE mode, in `UPGRADING` after
+one, or at its first start in `NONE` doesn't start without it while such a table or index exists, and names them.
+Without it, don't create such a table or index on DSE nodes during the upgrade.
 * Until every node runs in `NONE`, leave off `partition_denylist_enabled` and `-Dcassandra.autorepair.enable`, whose
 tables are added in `NONE`.
 * DSE audits only the requests its nodes coordinate. If audit logging is required, configure it on the upgraded nodes
@@ -225,13 +230,13 @@ ignore them, so a restriction made there doesn't apply on them.
 
 While any node runs in a DSE mode, also don't bootstrap, decommission, move, remove, replace or rebuild a node, load
 sstables with sstableloader or run `nodetool resetlocalschema`: of the repair, streaming and bootstrap messages, DSE and
-this release exchange only those of full repair, and DSE nodes don't answer the schema pulls of this release. A node in
-a DSE mode refuses these, also as a new node bootstrapping or replacing one, and names the mode; on DSE nodes, don't run
-them. Don't point this release's `sstableloader` at DSE nodes either: they don't take its streaming version and close
-the connection, logging a NullPointerException. To remove a dead node meanwhile, run `nodetool assassinate` on a node in
-a DSE mode, which logs a warning, then a full repair: nothing is streamed, so the node's ranges keep fewer replicas
-until the repair. `nodetool removenode force` stays available too, but only completes a removal already started, which a
-node in a DSE mode doesn't start.
+this release exchange only those of full repair, and DSE 6.8 and 6.9 nodes don't answer the schema pulls of this
+release. A node in a DSE mode refuses these, also as a new node bootstrapping or replacing one, and names the mode; on
+DSE nodes, don't run them. Don't point this release's `sstableloader` at DSE 6.8 and 6.9 nodes either: they don't take
+its streaming version and close the connection, logging a NullPointerException. To remove a dead node meanwhile, run
+`nodetool assassinate` on a node in a DSE mode, which logs a warning, then a full repair: nothing is streamed, so the
+node's ranges keep fewer replicas until the repair. `nodetool removenode force` stays available too, but only completes
+a removal already started, which a node in a DSE mode doesn't start.
 
 `nodetool import` and `refresh` on a node in a DSE mode load only sstables the DSE release of the mode reads after going
 back: bti up to `bb` or big up to `me`, with CRC32 checksums and DSE's compressors, and SAI files of version `aa`, or on
@@ -280,7 +285,7 @@ they write on a node in a DSE mode stays readable by DSE after going back.
 * In a DSE mode, GRANT ALL and REVOKE ALL leave out UNMASK and SELECT_MASKED, and granting them is refused: DSE doesn't
 let a role granted one log in.
 * A change made on an upgraded node applies on DSE nodes once their cache entries expire (`roles_validity_in_ms` and
-`permissions_validity_in_ms`, 2 minutes by default), and a change made anywhere applies on upgraded nodes after
+`permissions_validity_in_ms`, 2 minutes by default on DSE 6, 2 seconds on DSE 5.1), and a change made anywhere applies on upgraded nodes after
 `roles_validity`, `permissions_validity` and `credentials_validity` (<<configuration>>). After an urgent change, such as
 a revoked password, invalidate the caches on each DSE node over JMX (the `invalidate` operation of its AuthCacheMBeans)
 and on each upgraded node with `nodetool invalidaterolescache`, `invalidatepermissionscache` and
@@ -298,8 +303,8 @@ grant an upgraded node made before it.
 
 === TRUNCATE
 
-TRUNCATE works on DSE nodes and upgraded nodes alike, with every node up. A node in a DSE mode also writes its
-truncation records into DSE's `nodes/local` file in the metadata directory, so that once back on DSE it skips the
+TRUNCATE works on DSE nodes and upgraded nodes alike, with every node up. A node in `DSE_6_8` or `DSE_6_9` also writes
+its truncation records into DSE's `nodes/local` file in the metadata directory, so that once back on DSE it skips the
 commit log writes, hints, stored batches and Paxos commits from before a truncation.
 
 [#schema-changes]
@@ -314,9 +319,10 @@ release the DSE release lacks. A table created without a compaction gets SizeTie
 unless `default_compaction` is set. Once no node runs in a DSE mode, schema changes aren't checked.
 
 A CREATE INDEX without USING gets the class `default_secondary_index` names. DSE has no `sai` alias, so with `sai`, as
-in `cassandra_latest.yaml`, it is refused: set `StorageAttachedIndex` instead, or give that class with USING.
+in `cassandra_latest.yaml`, it is refused: set `StorageAttachedIndex` instead, or give that class with USING (from DSE
+5.1, keep `legacy_local_table`).
 
-A node in a DSE mode also refuses a schema change while a ring member is down or of unknown version: DSE nodes never
+A node in `DSE_6_8` or `DSE_6_9` also refuses a schema change while a ring member is down or of unknown version: DSE nodes never
 answer this release's schema pulls, so a node of this release that missed a change gets it only from another node of
 this release; DSE nodes pull a missed change from any node. Wait for one schema version in `nodetool describecluster`
 before the next schema change or restart.
@@ -338,7 +344,7 @@ both releases.
 [#repair-while-mixed]
 === Repair
 
-Full repair works while DSE nodes and upgraded nodes are mixed, started on either. DSE nodes stream entire sstables and
+From DSE 6.8 and 6.9, full repair works while DSE nodes and upgraded nodes are mixed, started on either. DSE nodes stream entire sstables and
 parts of sstables with zero copy, as by default, and upgraded nodes stream to them partition by partition. With
 `internode_encryption` `dc` or `rack`, upgraded nodes take an unencrypted stream from a DSE node only from an address
 their snitch knows, its broadcast address: where DSE nodes listen on another address, use `internode_encryption: all`
@@ -357,10 +363,10 @@ a node can be down during the upgrade: DSE nodes and upgraded nodes deliver hint
 
 Materialized views keep working through the upgrade and after it, with no rebuild, also after going back. Views DSE 6.7
 and later created (`system_schema.views.version` 1, with hidden columns in `system_schema.hidden_columns`) keep DSE's
-format and rules in every mode; views of DSE's legacy format follow Apache Cassandra's, but in the DSE modes and in
-`UPGRADING` the deletions of their old entries, and the view updates of base writes from read repair, hints, the
-batchlog, the commit log and streaming, go to every replica of the view, as DSE sends them. <<schema-changes>> says
-which changes of views wait for the end of the upgrade.
+format and rules in every mode; views of DSE's legacy format follow Apache Cassandra's, but in `DSE_6_8` and `DSE_6_9`
+and in `UPGRADING` after them the deletions of their old entries, and the view updates of base writes from read repair,
+hints, the batchlog, the commit log and streaming, go to every replica of the view, as DSE sends them.
+<<schema-changes>> says which changes of views wait for the end of the upgrade.
 
 In every mode, as on DSE, a view with a regular base column in its key, or a view of DSE's format with a filter on a
 non-key column, can bring back on a node an older value of a row deleted and written again, after a compaction once
@@ -519,6 +525,110 @@ keeps those hints and delivers them after its restart.
 Then check, in the debug.log of each node, that the last "Starting handshake with peer" line for each other node shows
 `handshake version: dse(`, not 11 or 12, and that `nodetool repair` passes. If not, stop every node, then start them.
 
+[#from-dse-51]
+== Upgrading from DSE 5.1
+
+A cluster of DSE 5.1.51 upgrades in place as above, each node into `storage_compatibility_mode` `DSE_5_1`, then the
+cluster moves to `UPGRADING` and `NONE`. In `DSE_5_1` a node writes big `me` sstables, stores batches and Paxos state at
+messaging version 11, writes the system tables, commit log segments and hints DSE 5.1 reads, computes its schema version
+as DSE 5.1 does, and talks to DSE 5.1 nodes as Apache Cassandra 3.11 does. A node in `DSE_5_1` goes back to DSE 5.1 on
+the files it wrote, as <<going-back>> describes. A node doesn't start in `DSE_5_1` while DSE's records of it, DSE 5.1's
+`system.local` or DSE 6's node files, show another DSE release than 5.1.51: upgrade a node of another DSE 5.1 release to
+DSE 5.1.51 first. It doesn't start either in `DSE_6_8` or `DSE_6_9` while its `system.local` shows DSE 5.1 and it has no
+DSE 6 node files: the refusal names `DSE_5_1` for DSE 5.1.51, and says to upgrade DSE to 5.1.51 first for another DSE
+5.1 release. DSE 5.1 and DSE 6 nodes in one cluster aren't guarded.
+
+The rest of this page applies, with these differences. The steps for DSE 6 features (NodeSync, SAI, the DSE 6.9 restart)
+don't apply.
+
+=== Before you start
+
+* Run `nodetool upgradesstables` on any node that has sstables older than `ma`.
+* Move Thrift clients to CQL and set `start_rpc: false`, in the rolling restart of <<dse-settings>>. Leave DSE 5.1's
+settings this release doesn't have out of its cassandra.yaml, where they stop it from starting: the Thrift keys,
+`request_scheduler`, `request_scheduler_id`, `request_scheduler_options`, `batch_size_with_pk_warn_threshold_in_kb` and
+`batch_size_with_pk_fail_threshold_in_kb`.
+* Remove `-Dcassandra.force_3_0_protocol_version` and `-Denable-old-dse-state` from DSE's JVM options.
+* Turn Graph, Analytics and DSEFS off. A node in `DSE_5_1` doesn't start while `system.local` and `system.peers`, as DSE
+5.1 flushed them at its drain, show Graph or Analytics running on it or on a peer, and names the node. Their keyspaces
+stay: a classic graph's `<graph>`, `<graph>_system` and `<graph>_pvt`, `dsefs`, `HiveMetaStore` and `spark_system` load
+as tables, and the features work with them again after going back to DSE 5.1. CFS keyspaces stay with Analytics turned
+off, with `dse_table_features_enabled: true`, kept while they exist: the `sblocks` tables of `cfs` and `cfs_archive`
+stay on DSE's CFSCompactionStrategy, compact as size-tiered, as in DSE, and CFS reads its files again after going back.
+* SASI indexes: drop them before the first node upgrades (recommended), or keep them, with
+`dse_table_features_enabled: true` (<<configuration>>), and run `nodetool rebuild_index` after going back before
+querying with them. Upgraded nodes don't maintain them and refuse the queries that need them.
+* Remove DSE 5.1's access restrictions, which this release doesn't enforce: row-level grants (resources `+rows/...+` in
+`SELECT role, resource, permissions FROM system_auth.role_permissions`; REVOKE ... ROWS) and tables and views restricted
+to rows (the `DSE_RLACA` key of `extensions` in `system_schema.tables` and `system_schema.views`; UNRESTRICT ROWS). A
+node in `DSE_5_1` doesn't start while one exists. An UNRESTRICT ROWS on a view that failed can leave a row of
+`system_schema.tables` named as the view, with which neither DSE 5.1 nor this release starts.
+* Set `sstable: selected_format: big` in this release's cassandra.yaml: DSE 5.1 reads big sstables only, and a node in
+`DSE_5_1` refuses `bti`.
+* With internode encryption, the same ports on every node.
+* Pin the drivers to native protocol V4: DSE 5.1's V5 is a beta.
+* DSE 5.1 runs on Java 8, this release on Java 11 or 17: keep both installed on each node until the upgrade is
+finished.
+* With DSE 5.1's authorization on, run this release with `CassandraAuthorizer` from the first start in `DSE_5_1`: that
+start records that the grants DSE 5.1 made are missing from `system_auth.resource_role_permissons_index`.
+* Repair is refused while DSE 5.1 nodes and upgraded nodes are mixed: repair just before the first node upgrades, and
+finish the upgrade, up to the repair in `NONE`, within the smallest `gc_grace_seconds`, or raise it for the upgrade.
+* Drain DSE 5.1 before upgrading a node, also after it was killed: a node takes its peers from `system.peers` before it
+replays the commit log, so peers changed since DSE 5.1's last flush reach it only through gossip.
+
+=== During the upgrade
+
+Upgraded nodes and DSE 5.1 nodes exchange schema both ways, pushes and pulls. A node in `DSE_5_1`, or in `UPGRADING`
+after it while a node runs in it, writes its schema rows with DSE 5.1's columns and values, and takes a schema change
+only if DSE 5.1.51 loads the result and takes the element's next change: it refuses views, new COMPACT STORAGE tables,
+indexes other than legacy secondary indexes, keyspace and table names longer than 48 characters, vector columns,
+UnifiedCompactionStrategy, the Zstd and Noop compressors, `min_compress_ratio`, compaction options DSE 5.1 doesn't
+have, thresholds of LeveledCompactionStrategy other than the defaults, `read_repair`, `additional_write_policy` and
+`auto_repair` other than the defaults, the `memtable`, `allow_auto_snapshot` and `incremental_backups` options, the
+speculative retry policies MIN and MAX, column masks, transient replication, and DETERMINISTIC and MONOTONIC functions
+and DETERMINISTIC aggregates.
+A node in `DSE_5_1` doesn't refuse schema changes while a member is down: a node that missed one pulls it, whichever
+release it runs. Still wait for one schema version in `nodetool describecluster` before the next change or restart.
+
+* On DSE 5.1 nodes, don't change materialized views, create SASI or DSE Search indexes, compress with DSE's encryption,
+restrict rows, create COMPACT STORAGE tables or create JavaScript functions.
+* Write function bodies that compile at Java 8's source level, and aggregates on functions DSE 5.1 has.
+* Don't raise a replication factor or add a data center until every node runs in `NONE`: repair and streaming between
+DSE 5.1 nodes and upgraded nodes are refused.
+* A table created or altered on an upgraded node gets `read_repair_chance` and `dclocal_read_repair_chance` 0.
+* Don't add back, under the same name, a static column dropped while DSE 5.1 nodes remain: its drop is recorded without
+its kind, as in DSE 5.1, so upgraded nodes take it for a regular column.
+* TRUNCATE, GRANT, REVOKE and changes of roles work as for DSE 6; DSE 5.1 reads the truncation records from
+`system.local`, where upgraded nodes write them too. A role created on an upgraded node gives its creator no
+PROXY.LOGIN or PROXY.EXECUTE on it, which DSE 5.1 grants.
+* Repair with DSE 5.1 nodes is refused both ways: a repair an upgraded node coordinates with a DSE 5.1 participant, and
+one a DSE 5.1 node coordinates with an upgraded participant, fail at once. Don't bootstrap, decommission, move, remove,
+replace or rebuild a node or load sstables with sstableloader while any node runs in `DSE_5_1`: a node in `DSE_5_1`
+refuses these as in a DSE 6 mode, and `nodetool import` and `refresh` load only sstables DSE 5.1 reads, big up to `me`
+without SAI files. `nodetool resetlocalschema` works: DSE 5.1 nodes answer the schema pulls of upgraded nodes. This
+release's `sstableloader` doesn't connect to DSE 5.1 nodes, which don't take its native protocol version, and sends
+them nothing.
+* DSE 5.1's legacy views keep working as <<materialized-views>> says, also those that filter on a column outside their
+primary key, which DSE 5.1 creates with `-Dcassandra.mv.allow_filtering_nonkey_columns_unsafe=true`: upgraded nodes
+maintain them with the rules DSE 5.1 has for them, which are DSE 6's. On the upgrade path from DSE 5.1, in `DSE_5_1` and
+in `UPGRADING` after it, the view updates of a base write go to the paired view replica in the local data center, as DSE
+5.1 sends them, not to every view replica. To create such a view again in `NONE`, set
+`-Dcassandra.mv.allow_filtering_nonkey_columns_unsafe=true` on the coordinator and restrict every column of the view's
+primary key, also a single-column partition key (`k IS NOT NULL`), which DSE 5.1 let a view leave out.
+* DSE 5.1 shows the workload of an upgraded node as its `system.peers` holds it, or Unknown.
+
+=== Going back to DSE 5.1
+
+As in <<going-back>>, without the DSE 6.9 restart. The data, commit log and hints files stay. Use DSE 5.1's own
+`nodetool`, on Java 8. DSE 5.1 logs once that it couldn't read its last known DSE version from `system.local`, and
+writes it again. Run `nodetool rebuild_index` for each kept SASI index before querying with it. At each start in
+`DSE_5_1` a node takes its peers from `system.peers` again, as DSE 5.1 left them.
+
+=== Finishing the upgrade
+
+As in <<finishing>>. Then set `sstable: selected_format` back to `bti` if wanted, run `nodetool upgradesstables` on
+each node before any incremental repair, and run `nodetool repair --full`.
+
 [#reference]
 == Reference
 
@@ -528,8 +638,9 @@ Then check, in the debug.log of each node, that the last "Starting handshake wit
 A node in a DSE mode refuses, naming each, settings with which it would write sstables, SAI indexes, commit log segments
 or hints DSE doesn't read:
 
-* an `sstable.selected_format` other than `bti` (the default), and sstable formats other than `big` and `bti`
-* `-Dcassandra.trie_index_format_version` other than `bb`
+* an `sstable.selected_format` other than `bti` (the default) in `DSE_6_8` and `DSE_6_9`, or other than `big` in
+`DSE_5_1`, and sstable formats other than `big` and `bti`
+* `-Dcassandra.trie_index_format_version` other than `bb` in `DSE_6_8` and `DSE_6_9`
 * `-Dcassandra.sstable.checksums.type` other than CRC32
 * `flush_compression` `adaptive` or `none`
 * `-Dcassandra.sstable.compression.selector.class`
@@ -548,14 +659,16 @@ authenticator or `-Dcassandra.index.unknown_custom_class.ignore=true`.
 
 A node in a DSE mode doesn't start while a keyspace, table or view has a replication strategy, compaction or compression
 this release doesn't have, such as OldNetworkTopologyStrategy, NoopCompactionStrategy or DSE's encryption, and names the
-first. It doesn't start either, naming each, while DSE's node files in the metadata directory show that it ran another
-DSE release than the mode's, or that it or a node it knew as a DSE node runs DSE Graph or Analytics.
+first. It doesn't start either, naming each, while DSE's node files in the metadata directory, or DSE 5.1's
+`system.local` and `system.peers`, show that it ran another DSE release than the mode's (DSE 5.1.51 for `DSE_5_1`), or
+that it or a node it knew as a DSE node runs DSE Graph or Analytics.
 
 A node in a DSE mode, in `UPGRADING` after one, or at its first start in `NONE` doesn't start without
-`dse_table_features_enabled: true` while a table is on TieredCompactionStrategy or MemoryOnlyStrategy or a SASI index
-exists, and names them.
+`dse_table_features_enabled: true` while a table is on TieredCompactionStrategy, MemoryOnlyStrategy or
+CFSCompactionStrategy or a SASI index exists, and names them.
 
 === storage_compatibility_mode values
 
 `DSE_6_8`:: For nodes upgraded from DSE 6.8.65 or a later 6.8 release. Writes SAI indexes in version `aa`.
 `DSE_6_9`:: For nodes upgraded from DSE 6.9.26 or a later 6.9 release. Writes SAI indexes in version `ca`.
+`DSE_5_1`:: For nodes upgraded from DSE 5.1.51. Writes big `me` sstables (<<from-dse-51>>).

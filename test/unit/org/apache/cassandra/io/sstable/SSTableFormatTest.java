@@ -286,6 +286,13 @@ public class SSTableFormatTest
             for (StorageCompatibilityMode m : StorageCompatibilityMode.values())
             {
                 DatabaseDescriptor.setStorageCompatibilityMode(m);
+                // DSE_5_1 needs big selected
+                if (m == StorageCompatibilityMode.DSE_5_1)
+                {
+                    assertThatExceptionOfType(ConfigurationException.class).isThrownBy(() -> configure(expected0, factory(BigFormat.NAME, Format1.class), factory(BtiFormat.NAME, Format2.class)))
+                                                                           .withMessageContainingAll("Selected sstable format 'bti' is not available when in storage compatibility mode 'DSE_5_1'");
+                    continue;
+                }
                 configure(expected0, factory(BigFormat.NAME, Format1.class), factory(BtiFormat.NAME, Format2.class));
                 verifySelectedFormat(m == StorageCompatibilityMode.CASSANDRA_4 ? BigFormat.NAME : BtiFormat.NAME);
             }

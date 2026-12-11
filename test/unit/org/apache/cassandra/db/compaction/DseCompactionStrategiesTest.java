@@ -16,14 +16,24 @@
 
 package org.apache.cassandra.db.compaction;
 
+import java.util.Map;
+import java.util.stream.Collectors;
+
+import com.google.common.collect.ImmutableMap;
+
 import com.datastax.driver.core.ResultSet;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import com.datastax.bdp.hadoop.cfs.compaction.CFSCompactionStrategy;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.schema.CompactionParams;
+import org.apache.cassandra.schema.SchemaKeyspace;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -62,6 +72,47 @@ public class DseCompactionStrategiesTest extends CQLTester
         String options = ", 'tiering_strategy': 'TimeWindowStorageStrategy', 'config': 'missing', 'max_tier_ages': '3600'}";
         assertReplacedAndRefused("TieredCompactionStrategy", "{'class': 'TieredCompactionStrategy'" + options,
                                  "{'class': '" + TieredCompactionStrategy.class.getName() + "'" + options);
+    }
+
+    @Test
+    public void testCFSCompactionStrategy() throws Throwable
+    {
+        String strategy = CFSCompactionStrategy.class.getName();
+        assertReplacedAndRefused(strategy, "{'class': '" + strategy + "'}", "{'class': '" + strategy + "'}");
+    }
+
+    /**
+     * The sblocks tables of DSE's CFS keyspaces load from the schema tables and compact as size-tiered in every DSE mode,
+     * with DSE's class and options kept.
+     */
+    @Test
+    public void testCFSCompactionStrategyTables() throws Throwable
+    {
+        DatabaseDescriptor.setDseTableFeaturesEnabled(true);
+        Map<String, String> compaction = ImmutableMap.of("class", CFSCompactionStrategy.class.getName(),
+                                                         "max_threshold", "64",
+                                                         "min_threshold", "2",
+                                                         "max_sstable_fragmentation", "10",
+                                                         "max_multirow_sstable_count", "10");
+        for (StorageCompatibilityMode dseMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_5_1, StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9 })
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(dseMode);
+            String table = createTable("CREATE TABLE %s (key blob, column1 blob, value blob, PRIMARY KEY (key, column1)) WITH compaction = " +
+                                       compaction.entrySet().stream().map(e -> "'" + e.getKey() + "': '" + e.getValue() + "'").collect(Collectors.joining(", ", "{", "}")));
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            for (int i = 0; i < 2; i++)
+            {
+                execute("INSERT INTO %s (key, column1, value) VALUES (?, 0x00, 0x00)", ByteBufferUtil.bytes(i));
+                flush();
+            }
+            cfs.forceMajorCompaction();
+            assertThat(cfs.getLiveSSTables()).hasSize(1);
+            assertThat(cfs.getCompactionStrategyContainer().getStrategies()).allMatch(s -> s instanceof CFSCompactionStrategy);
+
+            assertThat(cfs.metadata().params.compaction.asMap()).isEqualTo(compaction);
+            TableMetadata loaded = SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(KEYSPACE).getTableOrViewNullable(table);
+            assertThat(loaded.params.compaction.asMap()).isEqualTo(compaction);
+        }
     }
 
     /**

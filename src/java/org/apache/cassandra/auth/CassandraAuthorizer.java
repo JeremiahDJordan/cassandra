@@ -67,6 +67,7 @@ import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
@@ -78,6 +79,7 @@ import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 /**
  * CassandraAuthorizer is an IAuthorizer implementation that keeps
@@ -99,6 +101,11 @@ public class CassandraAuthorizer implements IAuthorizer
     // MODIFY does
     private static final String DSE_UPDATE = "UPDATE";
     private static final String DSE_TRUNCATE = "TRUNCATE";
+    // the file of the metadata directory that records that a node runs, or ran, in DSE_5_1 and hasn't filled
+    // resource_role_permissons_index yet: DSE 5.1's role_permissions has no column of its own that tells its rows
+    @VisibleForTesting
+    public static final String DSE_51_INDEX_FILL_OWED = "dse51_resource_role_index_fill_owed";
+
     // the names of DSE's permissions and resource types already logged as ignored
     private static final Set<String> loggedDseNames = ConcurrentHashMap.newKeySet();
 
@@ -227,7 +234,7 @@ public class CassandraAuthorizer implements IAuthorizer
         try
         {
             // the index has none of the grants DSE made until this node filled it
-            String query = hasDseRows() && !dseResourceIndexFilled
+            String query = owesDseResourceIndexFill() && !dseResourceIndexFilled
                            ? String.format("SELECT role FROM %s.%s WHERE resource = '%s' ALLOW FILTERING",
                                            SchemaConstants.AUTH_KEYSPACE_NAME,
                                            AuthKeyspace.ROLE_PERMISSIONS,
@@ -465,6 +472,8 @@ public class CassandraAuthorizer implements IAuthorizer
     public void setup()
     {
         authorizeRoleStatement = prepare(ROLE, AuthKeyspace.ROLE_PERMISSIONS);
+        if (StorageCompatibilityMode.current() == StorageCompatibilityMode.DSE_5_1)
+            dse51IndexFillOwed().createFileIfNotExists();
         if (fillsDseResourceIndex())
         {
             dseResourceIndexFilled = SystemKeyspace.isIndexBuilt(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.RESOURCE_ROLE_INDEX);
@@ -475,12 +484,27 @@ public class CassandraAuthorizer implements IAuthorizer
 
     /**
      * Whether this node fills resource_role_permissons_index with the grants of a system_auth that came from DSE (see
-     * {@link #hasDseRows()}), once it runs in NONE: DSE doesn't maintain the index, which this release adds in NONE.
+     * {@link #owesDseResourceIndexFill()}), once it runs in NONE: DSE doesn't maintain the index, which this release adds
+     * in NONE.
      */
     @VisibleForTesting
     static boolean fillsDseResourceIndex()
     {
-        return hasDseRows() && !ApacheUpgradePath.isOnDsePath();
+        return owesDseResourceIndexFill() && !ApacheUpgradePath.isOnDsePath();
+    }
+
+    /**
+     * Whether system_auth came from DSE and this node may not have filled resource_role_permissons_index with its
+     * grants: role_permissions has DSE 6's grantables column, or this node ran in DSE_5_1 and hasn't filled it since.
+     */
+    private static boolean owesDseResourceIndexFill()
+    {
+        return hasDseRows() || dse51IndexFillOwed().exists();
+    }
+
+    private static File dse51IndexFillOwed()
+    {
+        return new File(DatabaseDescriptor.getMetadataDirectory(), DSE_51_INDEX_FILL_OWED);
     }
 
     private void scheduleDseResourceIndexFill()
@@ -529,6 +553,7 @@ public class CassandraAuthorizer implements IAuthorizer
                     authWriteConsistencyLevel());
         }
         SystemKeyspace.setIndexBuilt(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.RESOURCE_ROLE_INDEX);
+        dse51IndexFillOwed().deleteIfExists();
         dseResourceIndexFilled = true;
         logger.info("Filled {}.{} with the {} rows of {}.{}", SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.RESOURCE_ROLE_INDEX,
                     rows.size(), SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
@@ -649,30 +674,27 @@ public class CassandraAuthorizer implements IAuthorizer
     }
 
     /**
-     * The permissions of a role_permissions row. In a system_auth that came from DSE (see {@link #hasDseRows()}), the
-     * names this release doesn't have are ignored, and logged once each, except DSE's {@code UPDATE} and
-     * {@code TRUNCATE} on a data resource: together they are read as {@code MODIFY}, which grants what they grant, and
-     * one alone, which grants less than {@code MODIFY}, is ignored.
+     * The permissions of a role_permissions row. The names this release doesn't have, which only DSE writes, such as
+     * those it grants every role's creator, are ignored and logged once each. In a system_auth that came from DSE 6
+     * (see {@link #hasDseRows()}), DSE's {@code UPDATE} and {@code TRUNCATE} on a data resource together are read as
+     * {@code MODIFY}, which grants what they grant, and one alone, which grants less than {@code MODIFY}, is ignored.
      */
     private static Set<Permission> permissions(String role, String resource, Set<String> permissionNames)
     {
-        if (!hasDseRows())
-            return permissionNames.stream().map(Permission::valueOf).collect(Collectors.toSet());
-
         Set<Permission> permissions = EnumSet.noneOf(Permission.class);
-        boolean dataResource = resource.startsWith(DataResource.root().getName());
+        boolean dsePair = resource.startsWith(DataResource.root().getName()) && hasDseRows();
         for (String name : permissionNames)
         {
             Permission permission = Enums.getIfPresent(Permission.class, name).orNull();
             if (permission != null)
                 permissions.add(permission);
-            else if (!(dataResource && (DSE_UPDATE.equals(name) || DSE_TRUNCATE.equals(name))) && loggedDseNames.add(name))
-                logger.warn("Ignoring the permission {} of role {} on {} in {}.{}, which DSE granted and this release doesn't have (logged once per permission)",
+            else if (!(dsePair && (DSE_UPDATE.equals(name) || DSE_TRUNCATE.equals(name))) && loggedDseNames.add(name))
+                logger.warn("Ignoring the permission {} of role {} on {} in {}.{}, which this release doesn't have (logged once per permission)",
                             name, role, resource, SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
         }
-        if (dataResource && permissionNames.contains(DSE_UPDATE) && permissionNames.contains(DSE_TRUNCATE))
+        if (dsePair && permissionNames.contains(DSE_UPDATE) && permissionNames.contains(DSE_TRUNCATE))
             permissions.add(Permission.MODIFY);
-        else if (dataResource && (permissionNames.contains(DSE_UPDATE) || permissionNames.contains(DSE_TRUNCATE)) && !permissions.contains(Permission.MODIFY)
+        else if (dsePair && (permissionNames.contains(DSE_UPDATE) || permissionNames.contains(DSE_TRUNCATE)) && !permissions.contains(Permission.MODIFY)
                  && loggedDseNames.add(DSE_UPDATE + '|' + DSE_TRUNCATE))
             logger.warn("Ignoring DSE's permission {} of role {} on {} in {}.{}, granted without {}: grant MODIFY instead (logged once)",
                         permissionNames.contains(DSE_UPDATE) ? DSE_UPDATE : DSE_TRUNCATE, role, resource, SchemaConstants.AUTH_KEYSPACE_NAME,
@@ -681,8 +703,8 @@ public class CassandraAuthorizer implements IAuthorizer
     }
 
     /**
-     * The resource of a role_permissions row; null, logged once per resource type, for a resource of a system_auth
-     * that came from DSE that this release doesn't have or can't parse, such as a function of a type it doesn't have.
+     * The resource of a role_permissions row; null, logged once per resource type, for a resource this release doesn't
+     * have or can't parse, which only DSE writes, such as a function of a type this release doesn't have.
      */
     @Nullable
     private static IResource resource(String role, String name)
@@ -693,18 +715,16 @@ public class CassandraAuthorizer implements IAuthorizer
         }
         catch (RuntimeException e)
         {
-            if (!hasDseRows())
-                throw e;
             String type = name.contains("/") ? name.substring(0, name.indexOf('/')) : name;
             if (loggedDseNames.add(type + '/'))
-                logger.warn("Ignoring the permissions of role {} on {} in {}.{}, which DSE granted on a resource this release doesn't have " +
+                logger.warn("Ignoring the permissions of role {} on {} in {}.{}, on a resource this release doesn't have " +
                             "(logged once per resource type)", role, name, SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
             return null;
         }
     }
 
     /**
-     * Whether role_permissions has DSE's grantables column: system_auth came from DSE.
+     * Whether role_permissions has DSE's grantables column: system_auth came from DSE 6.
      */
     private static boolean hasDseRows()
     {
@@ -713,13 +733,13 @@ public class CassandraAuthorizer implements IAuthorizer
     }
 
     /**
-     * Whether resource_role_permissons_index exists, which a system_auth that came from DSE (see {@link #hasDseRows()})
-     * has only once a node runs in NONE. The grants made without it are found by filtering role_permissions until
-     * the node fills the index (see {@link #fillDseResourceIndex()}).
+     * Whether resource_role_permissons_index exists, which a system_auth that came from DSE has only once a node runs in
+     * NONE. The grants made without it are found by filtering role_permissions until the node fills the index (see
+     * {@link #fillDseResourceIndex()}).
      */
     private static boolean hasResourceRoleIndex()
     {
-        return !hasDseRows() || Schema.instance.getTableMetadata(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.RESOURCE_ROLE_INDEX) != null;
+        return Schema.instance.getTableMetadata(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.RESOURCE_ROLE_INDEX) != null;
     }
 
     private static Pair<AuthenticatedUser, IResource> cacheKey(RoleResource role, IResource resource)

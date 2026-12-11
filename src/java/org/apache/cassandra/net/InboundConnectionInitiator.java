@@ -331,7 +331,7 @@ public class InboundConnectionInitiator
 
         void initiate(ChannelHandlerContext ctx, ByteBuf in) throws IOException
         {
-            initiate = HandshakeProtocol.Initiate.maybeDecode(in, DatabaseDescriptor.getStorageCompatibilityMode().isDse());
+            initiate = HandshakeProtocol.Initiate.maybeDecode(in, DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse());
             if (initiate == null)
                 return;
 

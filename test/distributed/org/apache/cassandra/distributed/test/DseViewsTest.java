@@ -188,8 +188,14 @@ public class DseViewsTest extends TestBaseImpl
         testFilteredLegacyViews(DseViewsNode.FILTERED_DSE_6_9_26, "DSE_6_9");
     }
 
+    @Test
+    public void testFilteredLegacyViews51() throws Throwable
+    {
+        testFilteredLegacyViews(DseViewsNode.FILTERED_DSE_5_1_51, "DSE_5_1");
+    }
+
     /**
-     * A node in DSE_6_8 or DSE_6_9 starts on the files of a DSE node with legacy views that filter on columns outside
+     * A node in a DSE mode starts on the files of a DSE node with legacy views that filter on columns outside
      * their primary key and reads them as DSE did, and the writes DSE made give the view cells DSE wrote on twin
      * tables. The writes that move rows out of a view's filter and into it give the rows DSE gave, also in UPGRADING
      * and NONE.
@@ -608,6 +614,7 @@ public class DseViewsTest extends TestBaseImpl
                                                    .set("cluster_name", "dse_fixture")
                                                    .set("storage_compatibility_mode", mode)
                                                    .set("materialized_views_enabled", true)
+                                                   .set("sstable", ImmutableMap.of("selected_format", mode.equals("DSE_5_1") ? "big" : "bti"))
                                                    .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false))
                                  .createWithoutStarting();
         install(cluster.get(1), dse);
@@ -620,6 +627,8 @@ public class DseViewsTest extends TestBaseImpl
         Path data = Paths.get(((String[]) node.config().get("data_file_directories"))[0]);
         for (String keyspace : new String[]{ SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaConstants.SYSTEM_KEYSPACE_NAME, "v" })
             FileUtils.copyDirectory(fixture.resolve(keyspace).toFile(), data.resolve(keyspace).toFile());
-        FileUtils.copyDirectory(fixture.resolve("nodes").toFile(), new File((String) node.config().get("metadata_directory"), "nodes"));
+        // DSE 5.1 keeps its node metadata in system.local and system.peers
+        if (Files.exists(fixture.resolve("nodes")))
+            FileUtils.copyDirectory(fixture.resolve("nodes").toFile(), new File((String) node.config().get("metadata_directory"), "nodes"));
     }
 }

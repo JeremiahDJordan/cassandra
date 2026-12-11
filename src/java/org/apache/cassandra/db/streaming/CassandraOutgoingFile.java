@@ -254,12 +254,12 @@ public class CassandraOutgoingFile implements OutgoingStream
         // they read
         Version version = ref.get().descriptor.version;
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityModeForWrites();
-        if ((mode == StorageCompatibilityMode.HCD_1 || mode.isDse()
+        if ((mode == StorageCompatibilityMode.HCD_1 || mode.isAnyDse()
              || BtiFormat.is(version.format) && CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent())
             && version.version.compareTo(version.format.getLatestVersion().version) > 0)
             return false;
         // DSE reads big only up to m, which isn't streamed entire
-        if (mode.isDse() && (BigFormat.is(version.format) || version.isNewerThanStorageCompatibilityMode()))
+        if (mode.isAnyDse() && (BigFormat.is(version.format) || version.isNewerThanStorageCompatibilityMode()))
             return false;
 
         if (!receiver.entire && isBtiD(version))

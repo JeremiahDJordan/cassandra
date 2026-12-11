@@ -86,6 +86,17 @@ public class SchemaCompatibilityTest extends CQLTester
 
         assertRefused("compaction option 'log' of SizeTieredCompactionStrategy",
                       "CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'SizeTieredCompactionStrategy', 'log': 'all'}");
+        // DSE's, which this release has with dse_table_features_enabled
+        DatabaseDescriptor.setDseTableFeaturesEnabled(true);
+        try
+        {
+            assertRefused("compaction strategy com.datastax.bdp.hadoop.cfs.compaction.CFSCompactionStrategy",
+                          "CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'com.datastax.bdp.hadoop.cfs.compaction.CFSCompactionStrategy'}");
+        }
+        finally
+        {
+            DatabaseDescriptor.setDseTableFeaturesEnabled(false);
+        }
         assertRefused("compaction option 'adaptive' of UnifiedCompactionStrategy",
                       "CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'UnifiedCompactionStrategy', 'adaptive': 'false'}");
         assertRefused("compaction option 'max_sstables_per_shard_factor' of UnifiedCompactionStrategy",

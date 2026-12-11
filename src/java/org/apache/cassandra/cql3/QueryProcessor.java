@@ -799,13 +799,13 @@ public class QueryProcessor implements QueryHandler
      *   clients, but they will be able to continue using the old prepared statement id after that exception since we
      *   store the query both with and without keyspace.
      * <p>
-     * In storage_compatibility_mode DSE_6_8 and DSE_6_9 we return hash 1/3 (2 without a keyspace) whatever the versions
-     * of the other nodes, as DSE 6.8 and 6.9 compute only these; with pre-4.0.2 instances we would return hash 4 for a
+     * In storage_compatibility_mode DSE_6_8, DSE_6_9 and DSE_5_1 we return hash 1/3 (2 without a keyspace) whatever the
+     * versions of the other nodes, as DSE 6.8, 6.9 and 5.1 compute only these; with pre-4.0.2 instances we would return hash 4 for a
      * new unqualified statement.
      */
     public ResultMessage.Prepared prepare(String queryString, ClientState clientState)
     {
-        boolean dseIds = DatabaseDescriptor.getStorageCompatibilityMode().isDse();
+        boolean dseIds = DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse();
         boolean useNewPreparedStatementBehaviour = !dseIds && useNewPreparedStatementBehaviour();
         MD5Digest hashWithoutKeyspace = computeId(queryString, null);
         MD5Digest hashWithKeyspace = computeId(queryString, clientState.getRawKeyspace());

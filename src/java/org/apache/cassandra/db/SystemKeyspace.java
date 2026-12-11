@@ -63,10 +63,12 @@ import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.compaction.CompactionHistoryTabularData;
+import org.apache.cassandra.db.marshal.BooleanType;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.MapType;
+import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.db.marshal.UTF8Type;
@@ -271,7 +273,7 @@ public final class SystemKeyspace
 
     // Used by CNDB
     public static final TableMetadata Local =
-        parse(LOCAL,
+        withDse51Columns(parse(LOCAL,
                 "information about the local node",
                 "CREATE TABLE %s ("
                 + "key text,"
@@ -295,7 +297,7 @@ public final class SystemKeyspace
                 + "tokens set<varchar>,"
                 + "truncated_at map<uuid, blob>,"
                 + "PRIMARY KEY ((key)))"
-                ).recordDeprecatedSystemColumn("thrift_version", UTF8Type.instance)
+                ).recordDeprecatedSystemColumn("thrift_version", UTF8Type.instance))
                 .build();
 
     // Used by CNDB
@@ -360,7 +362,7 @@ public final class SystemKeyspace
                 .recordDeprecatedSystemColumn("compaction_properties", MapType.getInstance(UTF8Type.instance, UTF8Type.instance, false))
                 .build();
 
-    // DSE 6's definition, with an id of type uuid: DSE refuses sstables of the table with another partition key type
+    // DSE's definition, with an id of type uuid: DSE refuses sstables of the table with another partition key type
     private static final TableMetadata CompactionHistoryDse =
         parse(COMPACTION_HISTORY,
                 "week-long compaction history",
@@ -519,7 +521,7 @@ public final class SystemKeyspace
     @Deprecated(since = "4.0")
     // Used by CNDB
     public static final TableMetadata LegacyPeers =
-        parse(LEGACY_PEERS,
+        withDse51Columns(parse(LEGACY_PEERS,
             "information about known peers in the cluster",
             "CREATE TABLE %s ("
             + "peer inet,"
@@ -531,7 +533,7 @@ public final class SystemKeyspace
             + "rpc_address inet,"
             + "schema_version uuid,"
             + "tokens set<varchar>,"
-            + "PRIMARY KEY ((peer)))")
+            + "PRIMARY KEY ((peer)))"))
             .build();
 
     /** @deprecated See CASSANDRA-7544 */
@@ -545,7 +547,7 @@ public final class SystemKeyspace
             + "PRIMARY KEY ((peer)))")
             .build();
 
-    // DSE 6's definition, with hints_dropped keyed by uuid
+    // DSE's definition, with hints_dropped keyed by uuid
     private static final TableMetadata LegacyPeerEventsDse =
         parse(LEGACY_PEER_EVENTS,
             "events related to peers",
@@ -579,6 +581,19 @@ public final class SystemKeyspace
               + "PRIMARY KEY ((keyspace_name)))")
         .build();
 
+    /**
+     * Records the columns DSE 5.1 adds to {@code system.local} and {@code system.peers} as dropped, so that the sstables
+     * and commit log segments of a node upgraded from DSE 5.1, which name them, are read without them.
+     */
+    private static TableMetadata.Builder withDse51Columns(TableMetadata.Builder builder)
+    {
+        return builder.recordDeprecatedSystemColumn("workload", UTF8Type.instance)
+                      .recordDeprecatedSystemColumn("workloads", SetType.getInstance(UTF8Type.instance, false))
+                      .recordDeprecatedSystemColumn("graph", BooleanType.instance)
+                      .recordDeprecatedSystemColumn("dse_version", UTF8Type.instance)
+                      .recordDeprecatedSystemColumn("server_id", UTF8Type.instance);
+    }
+
     private static TableMetadata.Builder parse(String table, String description, String cql)
     {
         return CreateTableStatement.parse(format(cql, table), SchemaConstants.SYSTEM_KEYSPACE_NAME)
@@ -596,7 +611,7 @@ public final class SystemKeyspace
     private static Tables tables()
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        TableMetadata compactionHistory = mode.isDse() ? CompactionHistoryDse
+        TableMetadata compactionHistory = mode.isAnyDse() ? CompactionHistoryDse
                                                        : mode.isBefore(CassandraVersion.CASSANDRA_5_0.major) ? CompactionHistoryLegacy : CompactionHistory;
         return Tables.of(BuiltIndexes,
                          Batches,
@@ -606,7 +621,7 @@ public final class SystemKeyspace
                          PeersV2,
                          LegacyPeers,
                          PeerEventsV2,
-                         mode.isDse() ? LegacyPeerEventsDse : LegacyPeerEvents,
+                         mode.isAnyDse() ? LegacyPeerEventsDse : LegacyPeerEvents,
                          compactionHistory,
                          LegacySSTableActivity,
                          SSTableActivity,

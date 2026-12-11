@@ -42,9 +42,10 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A base replica sends the deletions of old entries of views in DSE's format, and on the DSE upgrade path of other
- * views too, and every update of these views from base writes that don't use paired view replication, such as read
- * repair, to every replica of the view, as DSE does; it sends the other updates to its paired view replica only.
+ * A base replica sends the deletions of old entries of views in DSE's format, and on the upgrade path from DSE 6 of
+ * other views too, and every update of these views from base writes that don't use paired view replication, such as
+ * read repair, to every replica of the view, as DSE 6 does; it sends the other updates to its paired view replica only,
+ * as it does every update of other views on the upgrade path from DSE 5.1, as DSE 5.1 does.
  */
 public class DseFormatViewRoutingTest extends TestBaseImpl
 {
@@ -108,6 +109,24 @@ public class DseFormatViewRoutingTest extends TestBaseImpl
                 cluster.coordinator(base.get(0)).execute(withKeyspace("UPDATE %s.t SET v = ? WHERE k = ? AND c = ?"), ConsistencyLevel.ONE, newKey, k, moved);
                 assertViewRows(cluster, views, "mainline_v", viewKey, moved, 0);
                 assertViewRows(cluster, newViews, "mainline_v", newKey, moved, 1);
+                missed.off();
+            }
+            finally
+            {
+                setMode(cluster.get(base.get(0)), previous);
+            }
+
+            // in DSE_5_1 the deletion of the old entry goes to the paired view replica only
+            int moved51 = 5;
+            cluster.coordinator(base.get(0)).execute(withKeyspace("INSERT INTO %s.t (k, c, v, a, b) VALUES (?, ?, ?, ?, 1)"), ConsistencyLevel.ALL, k, moved51, viewKey, viewKey);
+            assertViewRows(cluster, views, "mainline_v", viewKey, moved51, 2);
+            previous = setMode(cluster.get(base.get(0)), StorageCompatibilityMode.DSE_5_1);
+            try
+            {
+                missed = cluster.filters().verbs(Verb.MUTATION_REQ.id).from(base.get(0)).to(base.get(1)).drop();
+                cluster.coordinator(base.get(0)).execute(withKeyspace("UPDATE %s.t SET v = ? WHERE k = ? AND c = ?"), ConsistencyLevel.ONE, newKey, k, moved51);
+                assertViewRows(cluster, views, "mainline_v", viewKey, moved51, 1);
+                assertViewRows(cluster, newViews, "mainline_v", newKey, moved51, 1);
                 missed.off();
             }
             finally

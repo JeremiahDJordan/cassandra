@@ -27,6 +27,7 @@ import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.marshal.ValueAccessor;
 import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.FastByteOperations;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 public class Digest
 {
@@ -35,7 +36,7 @@ public class Digest
     private final Hasher hasher;
     // whether frozen UDT values are digested as DSE 6.8 and 6.9 do (see UserType#padWithNullFields)
     private final boolean padsUdtValues;
-    // whether partitions are digested as DSE 6.8 and 6.9 do (see UnfilteredRowIterators#digestBeforeRows)
+    // whether partitions are digested as DSE does (see UnfilteredRowIterators#digestBeforeRows)
     private final boolean digestsAsDse;
     private long inputBytes = 0;
 
@@ -47,8 +48,8 @@ public class Digest
 
     public static Digest forReadResponse()
     {
-        boolean dse = ApacheUpgradePath.mayHaveDseModeNodes();
-        return new Digest(md5(), dse, dse);
+        StorageCompatibilityMode dseMode = ApacheUpgradePath.dseModeInRing();
+        return new Digest(md5(), dseMode.isDse(), dseMode.isAnyDse());
     }
 
     /**
@@ -56,7 +57,7 @@ public class Digest
      */
     public static Digest forReadResponseWithoutUdtPadding()
     {
-        return new Digest(md5(), false, ApacheUpgradePath.mayHaveDseModeNodes());
+        return new Digest(md5(), false, ApacheUpgradePath.dseModeInRing().isAnyDse());
     }
 
     public static Digest forSchema()
@@ -66,7 +67,7 @@ public class Digest
 
     public static Digest forValidator()
     {
-        return forValidator(ApacheUpgradePath.mayHaveDseModeNodes());
+        return forValidator(ApacheUpgradePath.dseModeInRing().isDse());
     }
 
     /**

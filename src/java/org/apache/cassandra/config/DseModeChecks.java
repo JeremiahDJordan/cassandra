@@ -68,24 +68,24 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_CH
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_COMPRESSION_SELECTOR_CLASS;
 
 /**
- * Checks of a node in {@link StorageCompatibilityMode#DSE_6_8} or {@link StorageCompatibilityMode#DSE_6_9}: settings
- * with which it would write sstables, commit log segments or hints DSE doesn't read, run a Paxos variant other than the
- * one DSE runs or encrypt internode connections as DSE 6 nodes don't accept, and, at start, what it can't keep beside
+ * Checks of a node in a DSE mode ({@link StorageCompatibilityMode#isAnyDse()}): settings with which it would write
+ * sstables, commit log segments or hints DSE doesn't read, run a Paxos variant other than the one DSE runs or encrypt
+ * internode connections as DSE nodes don't accept, and, at start, what it can't keep beside
  * DSE's schema and system_auth.
  */
 public final class DseModeChecks
 {
     private static final Logger logger = LoggerFactory.getLogger(DseModeChecks.class);
 
-    /** Why the operations that stream with other nodes, other than repair, aren't available in the DSE modes. */
-    public static final String STREAMS_ONLY_FOR_REPAIR = "DSE 6.8 and 6.9 nodes stream with this release only for repair";
+    // why a stream session other than repair isn't available in the DSE modes, whatever the peer
+    public static final String STREAMS_ONLY_FOR_REPAIR = "nodes in a DSE mode stream only for repair";
 
     // what DSE's RESTRICT, row-level grants and RESTRICT ROWS leave in system_auth and the schema
     private static final String DSE_RESTRICTED = "restricted";
     private static final String DSE_ROWS_RESOURCE = "rows/";
     private static final String DSE_ROW_LEVEL_ACCESS_CONTROL = "DSE_RLACA";
     // the compaction strategies of DSE that dse_table_features_enabled keeps
-    private static final Set<String> DSE_TABLE_FEATURE_STRATEGIES = ImmutableSet.of("TieredCompactionStrategy", "MemoryOnlyStrategy");
+    private static final Set<String> DSE_TABLE_FEATURE_STRATEGIES = ImmutableSet.of("TieredCompactionStrategy", "MemoryOnlyStrategy", "CFSCompactionStrategy");
     // the compressors DSE has
     private static final Set<String> DSE_COMPRESSORS = ImmutableSet.of(LZ4Compressor.class.getName(),
                                                                        SnappyCompressor.class.getName(),
@@ -96,7 +96,7 @@ public final class DseModeChecks
     }
 
     /**
-     * Throws if the configuration encrypts internode connections as DSE 6 nodes don't accept or, naming each setting,
+     * Throws if the configuration encrypts internode connections as DSE nodes don't accept or, naming each setting,
      * if it makes the node write sstables, commit log segments or hints DSE doesn't read or run another Paxos variant
      * than v1.
      */
@@ -151,8 +151,8 @@ public final class DseModeChecks
 
     /**
      * Throws, naming them, if a node from DSE (see {@link ApacheUpgradePath#dseModeRecorded()}), starting after its
-     * schema has loaded, has tables on DSE's TieredCompactionStrategy or MemoryOnlyStrategy or DSE's SASI indexes
-     * without dse_table_features_enabled, which keeps them as they are once the node runs in NONE.
+     * schema has loaded, has tables on DSE's TieredCompactionStrategy, MemoryOnlyStrategy or CFSCompactionStrategy or
+     * DSE's SASI indexes without dse_table_features_enabled, which keeps them as they are once the node runs in NONE.
      */
     public static void validateDseTableFeatures()
     {
@@ -281,19 +281,21 @@ public final class DseModeChecks
     public static void validateAccessControls()
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (!mode.isDse())
+        if (!mode.isAnyDse())
             return;
 
         List<String> found = new ArrayList<>();
         TableMetadata permissions = Schema.instance.getTableMetadata(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
-        if (permissions != null && permissions.getColumn(ColumnIdentifier.getInterned(DSE_RESTRICTED, true)) != null)
+        if (permissions != null)
         {
-            String query = String.format("SELECT role, resource, permissions, %s FROM %s.%s",
-                                         DSE_RESTRICTED, SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
+            // DSE 5.1 has row-level grants but no RESTRICT
+            boolean restricts = permissions.getColumn(ColumnIdentifier.getInterned(DSE_RESTRICTED, true)) != null;
+            String query = String.format("SELECT role, resource, permissions%s FROM %s.%s",
+                                         restricts ? ", " + DSE_RESTRICTED : "", SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
             for (UntypedResultSet.Row row : QueryProcessor.executeInternalWithPaging(query, PageSize.inRows(1000)))
             {
                 String grant = " on " + row.getString("resource") + " of role " + row.getString("role");
-                if (row.has(DSE_RESTRICTED) && !row.getSet(DSE_RESTRICTED, UTF8Type.instance).isEmpty())
+                if (restricts && row.has(DSE_RESTRICTED) && !row.getSet(DSE_RESTRICTED, UTF8Type.instance).isEmpty())
                     found.add("RESTRICT " + String.join(", ", row.getSet(DSE_RESTRICTED, UTF8Type.instance)) + grant);
                 if (row.getString("resource").startsWith(DSE_ROWS_RESOURCE) && row.has("permissions") && !row.getSet("permissions", UTF8Type.instance).isEmpty())
                     found.add("row-level grant of " + String.join(", ", row.getSet("permissions", UTF8Type.instance)) + grant);
@@ -317,8 +319,8 @@ public final class DseModeChecks
     }
 
     /**
-     * Every encrypted outbound connection dials ssl_storage_port, where DSE 6.8 accepts TLS and DSE 6.9 connects, and
-     * never falls back to plain text, which DSE 6 nodes refuse there.
+     * Every encrypted outbound connection dials ssl_storage_port, where DSE 6.8 and 5.1 accept TLS and DSE 6.9 connects,
+     * and never falls back to plain text, which DSE nodes refuse there.
      */
     private static void validateInternodeEncryption(EncryptionOptions.ServerEncryptionOptions encryption)
     {
@@ -326,7 +328,7 @@ public final class DseModeChecks
             return;
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
         if (encryption.isExplicitlyOptional())
-            throw new ConfigurationException(String.format("server_encryption_options.optional isn't allowed in storage_compatibility_mode %s: DSE 6 nodes accept no plain text on ssl_storage_port",
+            throw new ConfigurationException(String.format("server_encryption_options.optional isn't allowed in storage_compatibility_mode %s: DSE nodes accept no plain text on ssl_storage_port",
                                                            mode),
                                              false);
     }
@@ -341,6 +343,16 @@ public final class DseModeChecks
         return ApacheUpgradePath.isOnDsePathByRecord()
                && encryption.internode_encryption != EncryptionOptions.ServerEncryptionOptions.InternodeEncryption.none
                && DatabaseDescriptor.getSSLStoragePort() != DatabaseDescriptor.getStoragePort();
+    }
+
+    /**
+     * Why the operations that stream with other nodes, other than repair, aren't available in the DSE modes.
+     */
+    public static String streamingRefusal()
+    {
+        return DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.DSE_5_1
+               ? "DSE 5.1 nodes don't stream with this release"
+               : "DSE 6.8 and 6.9 nodes stream with this release only for repair";
     }
 
     /**
@@ -359,16 +371,19 @@ public final class DseModeChecks
      */
     public static void refuseStartInDseMode(String operation)
     {
-        String refusal = refusalInDseMode(operation, STREAMS_ONLY_FOR_REPAIR);
+        String refusal = refusalInDseMode(operation, streamingRefusal());
         if (refusal != null)
             throw new ConfigurationException(refusal, false);
     }
 
+    /**
+     * Why {@code operation} isn't available, as {@code reason} says, if this node runs in a DSE mode; null otherwise.
+     */
     @Nullable
-    private static String refusalInDseMode(String operation, String reason)
+    public static String refusalInDseMode(String operation, String reason)
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (!mode.isDse())
+        if (!mode.isAnyDse())
             return null;
         return String.format("%s isn't available in storage_compatibility_mode %s, as %s: run it once every node runs in " +
                              "storage_compatibility_mode %s", operation, mode, reason, StorageCompatibilityMode.NONE);
@@ -380,7 +395,7 @@ public final class DseModeChecks
     public static void warnInDseMode(String operation, Object nodes)
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (mode.isDse())
+        if (mode.isAnyDse())
             logger.warn("{} of {} in storage_compatibility_mode {}: nothing is streamed, so the ranges of the removed nodes " +
                         "keep fewer replicas until a full repair", operation, nodes, mode);
     }
@@ -392,7 +407,7 @@ public final class DseModeChecks
     public static void validatePaxosVariant(Config.PaxosVariant variant)
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (mode.isDse() && variant != Config.PaxosVariant.v1)
+        if (mode.isAnyDse() && variant != Config.PaxosVariant.v1)
             throw new IllegalArgumentException(String.format("storage_compatibility_mode %s allows only paxos_variant v1, which DSE runs, not %s",
                                                              mode, variant));
     }
