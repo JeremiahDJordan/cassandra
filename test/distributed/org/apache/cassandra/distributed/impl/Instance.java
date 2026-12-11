@@ -893,6 +893,10 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 JVMStabilityInspector.removeShutdownHooks();
             }
 
+            // Optional tasks can write (the default role setup, the size estimates), and a write that comes after the
+            // stages and the commit log are down never completes: stop them first. Drain shuts them down first too.
+            error = parallelRun(error, executor, () -> ExecutorUtils.shutdownNowAndWait(1L, MINUTES, ScheduledExecutors.optionalTasks));
+
             error = parallelRun(error, executor, StorageService.instance::disableAutoCompaction);
             while (CompactionManager.instance.hasOngoingOrPendingTasks() && !Thread.currentThread().isInterrupted())
             {
