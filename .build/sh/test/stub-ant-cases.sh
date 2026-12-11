@@ -176,6 +176,26 @@ expect_rc "run-tests.sh allows a split on test" 0
 
 ################################
 #
+# Cases: repeated runs
+#
+################################
+
+reset_stub
+run_case "${CASSANDRA_DIR}/.build/run-tests.sh" -a test-repeat -t StorageServiceServerTest -e REPEATED_TESTS_COUNT=2
+expect_rc "run-tests.sh allows a repeated run without a split" 0
+if [ "$(grep -c 'testclasslist ' "${STUB_INVOCATIONS}")" -eq 2 ]; then
+  pass "run-tests.sh runs the repeated test REPEATED_TESTS_COUNT times"
+else
+  fail "run-tests.sh runs the repeated test REPEATED_TESTS_COUNT times"
+fi
+
+reset_stub
+run_case "${CASSANDRA_DIR}/.build/run-tests.sh" -a test-repeat -c 2/4 -t StorageServiceServerTest -e REPEATED_TESTS_COUNT=2
+expect_rc "run-tests.sh rejects a split on a repeated run" 1
+expect_out "run-tests.sh explains the rejected split on a repeated run" "Repeated tests not valid with splits"
+
+################################
+#
 # Cases: run-tests.sh --summary
 #
 ################################
