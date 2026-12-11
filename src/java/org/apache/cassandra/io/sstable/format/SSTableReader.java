@@ -1852,13 +1852,23 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     }
 
     /**
-     * Stops the syncs of the read meters to the system.sstable_activity tables, waiting for a running sync to finish.
+     * Stops the writes of the read meters to the system.sstable_activity tables: no sync or removal of an obsolete
+     * sstable's row starts afterwards. Waits for a sync already running on the sync executor.
      */
     public static void stopReadMeterSync(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
     {
         meterSyncStopped = true;
         if (syncExecutor != null && !syncExecutor.submit(Runnables.doNothing()).await(timeout, unit))
             throw new TimeoutException();
+    }
+
+    /**
+     * Whether the read meters are no longer written to the system.sstable_activity tables, see
+     * {@link #stopReadMeterSync}.
+     */
+    public static boolean isReadMeterSyncStopped()
+    {
+        return meterSyncStopped;
     }
 
     public static void shutdownBlocking(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
