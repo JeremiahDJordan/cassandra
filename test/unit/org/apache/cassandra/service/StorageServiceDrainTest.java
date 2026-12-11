@@ -20,8 +20,16 @@ package org.apache.cassandra.service;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import org.junit.AfterClass;
@@ -34,6 +42,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.ServerTestUtils;
+import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
@@ -95,7 +104,7 @@ public class StorageServiceDrainTest
     }
 
     @Test
-    public void testDrain() throws IOException, InterruptedException, ExecutionException
+    public void testDrain() throws IOException, InterruptedException, ExecutionException, TimeoutException
     {
         // Verify initial state - service should be in NORMAL mode
         assertEquals("NORMAL", StorageService.instance.getOperationMode());
@@ -115,9 +124,52 @@ public class StorageServiceDrainTest
         long memtableSizeBefore = cfs.metric.memtableLiveDataSize.getValue();
         assertTrue("Memtable should have data before drain", memtableSizeBefore > 0);
 
+        // delayed and periodic tasks, like a postponed schema pull or the default role setup, are dropped and don't
+        // hold drain up until they are due
+        ScheduledFuture<?> delayedOptionalTask = ScheduledExecutors.optionalTasks.schedule(() -> {}, 5, TimeUnit.MINUTES);
+        List<ScheduledFuture<?>> delayedTasks = Arrays.asList(ScheduledExecutors.nonPeriodicTasks.schedule(() -> {}, 5, TimeUnit.MINUTES),
+                                                              ScheduledExecutors.scheduledTasks.schedule(() -> {}, 5, TimeUnit.MINUTES),
+                                                              ScheduledExecutors.scheduledTasks.scheduleAtFixedRate(() -> {}, 5, 5, TimeUnit.MINUTES),
+                                                              delayedOptionalTask);
+
+        // a task running when drain starts completes without being interrupted, and its writes are applied
+        CountDownLatch started = new CountDownLatch(1);
+        AtomicBoolean interrupted = new AtomicBoolean();
+        Future<?> running = ScheduledExecutors.optionalTasks.submit(() -> {
+            started.countDown();
+            try
+            {
+                delayedOptionalTask.get(30, TimeUnit.SECONDS);
+            }
+            catch (CancellationException e)
+            {
+                // dropped by drain, which then waits for this task
+            }
+            catch (InterruptedException e)
+            {
+                interrupted.set(true);
+            }
+            new RowUpdateBuilder(cfs.metadata.get(), 0, "runningtaskkey")
+                    .clustering("testcol")
+                    .add("val", ByteBuffer.wrap("testvalue".getBytes()))
+                    .build()
+                    .apply();
+            return null;
+        });
+        assertTrue(started.await(10, TimeUnit.SECONDS));
+
         logAppender.list.clear();
 
+        long start = System.nanoTime();
         StorageService.instance.drain();
+        assertTrue("Drain should not wait for delayed tasks",
+                   System.nanoTime() - start < TimeUnit.SECONDS.toNanos(30));
+        for (ScheduledFuture<?> task : delayedTasks)
+            assertTrue("Drain should drop delayed tasks", task.isCancelled());
+        assertTrue("Drain should wait for running tasks", running.isDone());
+        running.get();
+        assertFalse("Drain should not interrupt running tasks", interrupted.get());
+        ScheduledExecutors.scheduledFastTasks.submit(() -> {}).get(10, TimeUnit.SECONDS);
 
         // Verify final state - service should be DRAINED
         assertEquals("DRAINED", StorageService.instance.getOperationMode());
