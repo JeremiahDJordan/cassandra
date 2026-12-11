@@ -198,6 +198,7 @@ public class InboundConnectionInitiator
         private final InboundConnectionSettings settings;
 
         private HandshakeProtocol.Initiate initiate;
+        private int pre40ResponseVersion;
         private HandshakeProtocol.ConfirmOutboundPre40 confirmOutboundPre40;
 
         /**
@@ -368,11 +369,10 @@ public class InboundConnectionInitiator
                 }
                 else
                 {
-                    // if this version is < the MS version the other node is trying to connect with, the other node will disconnect
-                    ByteBuf response;
                     if (version >= settings.acceptMessaging.min && settings.acceptMessaging.acceptsDse())
                     {
-                        // `initiate.acceptVersions == null` from a dse legacy peer is the second/retry `(10,0,0)` connection (after we intentionally failed the first `(255,0,4)` attempt)
+                        // `initiate.acceptVersions == null` from a cndb-6.8 peer is the second/retry `(10,0,0)` connection (after we intentionally failed the first `(255,0,4)` attempt);
+                        // a DSE 6.x peer asks for 12 here and goes on with the lower of that and our response
                         //  background info: https://github.com/datastax/cassandra/pull/1801#discussion_r2173173862
                         assert !MessagingService.current_version_override || version == settings.acceptMessaging.min
                                 : String.format("cndb-6.8 peer with bad requestMessagingVersion: %s == %s", version, settings.acceptMessaging.min);
@@ -383,12 +383,13 @@ public class InboundConnectionInitiator
                                 ? settings.acceptMessaging.min
                                 : Math.min(Math.max(settings.acceptMessaging.min, VERSION_3014), settings.acceptMessaging.max);
 
-                        response = HandshakeProtocol.Accept.respondPre40(minProtocolVersion, ctx.alloc());
+                        pre40ResponseVersion = minProtocolVersion;
                     }
                     else
                     {
-                        response = HandshakeProtocol.Accept.respondPre40(settings.acceptMessaging.max, ctx.alloc());
+                        pre40ResponseVersion = settings.acceptMessaging.max;
                     }
+                    ByteBuf response = HandshakeProtocol.Accept.respondPre40(pre40ResponseVersion, ctx.alloc());
 
                     AsyncChannelPromise.writeAndFlush(ctx, response,
                           (ChannelFutureListener) future -> {
@@ -426,7 +427,11 @@ public class InboundConnectionInitiator
                 return;
 
             logger.trace("Received third handshake message from peer {}, message = {}", ctx.channel().remoteAddress(), confirmOutboundPre40);
-            setupMessagingPipeline(confirmOutboundPre40.from, initiate.requestMessagingVersion, confirmOutboundPre40.maxMessagingVersion, ctx.pipeline());
+            int version = initiate.requestMessagingVersion;
+            // a DSE 6.x peer that asked for a later version than the one we responded with goes on with ours
+            if (initiate.acceptVersions == null)
+                version = min(version, pre40ResponseVersion);
+            setupMessagingPipeline(confirmOutboundPre40.from, version, confirmOutboundPre40.maxMessagingVersion, ctx.pipeline());
         }
 
         @Override
