@@ -845,7 +845,7 @@ public class Schema implements SchemaProvider
      * {@link SchemaConstants#DSE_LOCAL_STRATEGY_KEYSPACE_NAMES} and the keyspace {@code <g>_pvt}, without tables, that
      * DSE creates for a classic graph {@code <g>}, also once the graph's other keyspaces are dropped.
      */
-    private static boolean isRefusedLocalStrategyKeyspace(KeyspaceMetadata ksm)
+    public static boolean isRefusedLocalStrategyKeyspace(KeyspaceMetadata ksm)
     {
         return ksm.params.replication.klass == LocalStrategy.class
                && !SchemaConstants.isDseLocalStrategyKeyspace(ksm.name)

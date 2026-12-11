@@ -23,6 +23,7 @@ import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.cql3.statements.RawKeyspaceAwareStatement;
+import org.apache.cassandra.schema.DseClasses;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
@@ -36,9 +37,6 @@ import org.apache.cassandra.triggers.TriggerExecutor;
 
 public final class CreateTriggerStatement extends AlterSchemaStatement
 {
-    // the trigger of src/dse/java, which exists only for the tables DSE created with it
-    private static final String DSE_STAND_IN_TRIGGER = "com.datastax.bdp.search.solr.triggers.SolrAugmentationTrigger";
-
     private final String tableName;
     private final String triggerName;
     private final String triggerClass;
@@ -76,8 +74,8 @@ public final class CreateTriggerStatement extends AlterSchemaStatement
             throw ire("Trigger '%s' already exists", triggerName);
         }
 
-        if (DSE_STAND_IN_TRIGGER.equals(triggerClass))
-            throw ire("%s is only for the tables DSE created with it, and does nothing", triggerClass);
+        if (DseClasses.SOLR_AUGMENTATION_TRIGGER.equals(triggerClass))
+            throw ire(DseClasses.onlyForDseTables(triggerClass));
 
         try
         {

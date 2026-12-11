@@ -17,8 +17,10 @@
 package org.apache.cassandra.config;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 
 import com.google.common.base.Strings;
@@ -43,7 +45,6 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.view.ViewColumns;
 import org.apache.cassandra.exceptions.ConfigurationException;
-import org.apache.cassandra.index.NoopIndex;
 import org.apache.cassandra.io.compress.DeflateCompressor;
 import org.apache.cassandra.io.compress.LZ4Compressor;
 import org.apache.cassandra.io.compress.SnappyCompressor;
@@ -51,6 +52,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.schema.DseClasses;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -84,8 +86,6 @@ public final class DseModeChecks
     private static final String DSE_RESTRICTED = "restricted";
     private static final String DSE_ROWS_RESOURCE = "rows/";
     private static final String DSE_ROW_LEVEL_ACCESS_CONTROL = "DSE_RLACA";
-    // the compaction strategies of DSE that dse_table_features_enabled keeps
-    private static final Set<String> DSE_TABLE_FEATURE_STRATEGIES = ImmutableSet.of("TieredCompactionStrategy", "MemoryOnlyStrategy", "CFSCompactionStrategy");
     // the compressors DSE has
     private static final Set<String> DSE_COMPRESSORS = ImmutableSet.of(LZ4Compressor.class.getName(),
                                                                        SnappyCompressor.class.getName(),
@@ -150,39 +150,27 @@ public final class DseModeChecks
     }
 
     /**
-     * Throws, naming them, if a node from DSE (see {@link ApacheUpgradePath#dseModeRecorded()}), starting after its
-     * schema has loaded, has tables on DSE's TieredCompactionStrategy, MemoryOnlyStrategy or CFSCompactionStrategy or
-     * DSE's SASI indexes without dse_table_features_enabled, which keeps them as they are once the node runs in NONE.
+     * The tables and views of {@code keyspaces} on DSE's TieredCompactionStrategy, MemoryOnlyStrategy or
+     * CFSCompactionStrategy, and DSE's SASI indexes, each named: what dse_table_features_enabled keeps.
      */
-    public static void validateDseTableFeatures()
+    public static List<String> dseTableFeatures(Iterable<KeyspaceMetadata> keyspaces)
     {
-        StorageCompatibilityMode recorded = ApacheUpgradePath.dseModeRecorded();
-        if (recorded == null || DatabaseDescriptor.isDseTableFeaturesEnabled())
-            return;
-
         List<String> found = new ArrayList<>();
-        for (KeyspaceMetadata keyspace : Schema.instance.distributedKeyspaces())
+        for (KeyspaceMetadata keyspace : keyspaces)
         {
             for (TableMetadata table : keyspace.tablesAndViews())
             {
-                String strategy = table.params.compaction.klass().getSimpleName();
-                if (DSE_TABLE_FEATURE_STRATEGIES.contains(strategy))
-                    found.add(strategy + (table.isView() ? " view " : " table ") + table);
+                Class<?> strategy = table.params.compaction.klass();
+                if (DseClasses.isTableFeatureStrategy(strategy.getName()))
+                    found.add(strategy.getSimpleName() + (table.isView() ? " view " : " table ") + table);
                 for (IndexMetadata index : table.indexes)
                 {
-                    if (index.isCustom() && NoopIndex.DSE_SASI_INDEX.equals(index.getIndexClassName()))
+                    if (index.isCustom() && DseClasses.SASI_INDEX.equals(index.getIndexClassName()))
                         found.add("SASI index " + keyspace.name + '.' + index.name);
                 }
             }
         }
-
-        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (!found.isEmpty())
-            throw new ConfigurationException(String.format("storage_compatibility_mode %s doesn't start with %s without " +
-                                                           "dse_table_features_enabled: true, which keeps them as they are; keep it once the node " +
-                                                           "runs in storage_compatibility_mode NONE",
-                                                           mode == recorded ? mode : mode + " after " + recorded, String.join("; ", found)),
-                                             false);
+        return found;
     }
 
     private static boolean isDseCompressor(ParameterizedClass compression)
@@ -191,46 +179,64 @@ public final class DseModeChecks
     }
 
     /**
-     * Throws, naming each, if a node on the DSE upgrade path (see {@link ApacheUpgradePath#isOnDsePath()}) starting
-     * after its schema has loaded, before it opens its tables and replays its commit log, has a materialized view it
-     * can't maintain as DSE does or that this node hasn't finished building, a network or CIDR authorizer or a mutual
-     * TLS authenticator (their tables are added in NONE), or ignores index classes it doesn't have (the indexes DSE
-     * maintains would stop being maintained).
-     * It also refuses auto-repair scheduling, as schema changes would write its table option, which DSE doesn't have.
+     * Throws, naming each, if a node starting after its schema has loaded, before it opens its tables and replays its
+     * commit log, has what it can't keep on the DSE upgrade path (see {@link ApacheUpgradePath#isOnDsePath()}): a
+     * materialized view it can't maintain as DSE does or that it hasn't finished building, a network or CIDR authorizer
+     * or a mutual TLS authenticator (their tables are added in NONE), ignored index classes it doesn't have (the indexes
+     * DSE maintains would stop being maintained) or auto-repair scheduling (schema changes would write its table option,
+     * which DSE doesn't have); or if a node from DSE (see {@link ApacheUpgradePath#dseModeRecorded()}) has DSE's table
+     * features without dse_table_features_enabled, which keeps them as they are once the node runs in NONE.
      */
     public static void validateStart()
     {
-        if (!ApacheUpgradePath.isOnDsePath())
-            return;
-
         List<String> refused = new ArrayList<>();
-        for (KeyspaceMetadata keyspace : Schema.instance.distributedKeyspaces())
+        if (ApacheUpgradePath.isOnDsePath())
         {
-            for (ViewMetadata view : keyspace.views)
-            {
-                String problem = viewProblem(keyspace, view);
-                if (problem != null)
-                    refused.add("materialized view " + keyspace.name + '.' + view.name() + ' ' + problem);
-            }
+            refused.addAll(viewProblems(Schema.instance.distributedKeyspaces(),
+                                        SystemKeyspace::isViewBuilt,
+                                        (keyspace, view) -> !SystemKeyspace.getViewBuildStatus(keyspace, view).isEmpty()));
+            if (!(DatabaseDescriptor.getNetworkAuthorizer() instanceof AllowAllNetworkAuthorizer))
+                refused.add("network_authorizer " + DatabaseDescriptor.getNetworkAuthorizer().getClass().getName());
+            if (!(DatabaseDescriptor.getCIDRAuthorizer() instanceof AllowAllCIDRAuthorizer))
+                refused.add("cidr_authorizer " + DatabaseDescriptor.getCIDRAuthorizer().getClass().getName());
+            if (DatabaseDescriptor.getAuthenticator() instanceof MutualTlsAuthenticator || DatabaseDescriptor.getAuthenticator() instanceof MutualTlsWithPasswordFallbackAuthenticator)
+                refused.add("authenticator " + DatabaseDescriptor.getAuthenticator().getClass().getName());
+            if (INDEX_UNKNOWN_IGNORE.getBoolean())
+                refused.add(String.format("-D%s=true", INDEX_UNKNOWN_IGNORE.getKey()));
+            if (DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
+                refused.add("auto_repair.enabled: true");
         }
-        if (!(DatabaseDescriptor.getNetworkAuthorizer() instanceof AllowAllNetworkAuthorizer))
-            refused.add("network_authorizer " + DatabaseDescriptor.getNetworkAuthorizer().getClass().getName());
-        if (!(DatabaseDescriptor.getCIDRAuthorizer() instanceof AllowAllCIDRAuthorizer))
-            refused.add("cidr_authorizer " + DatabaseDescriptor.getCIDRAuthorizer().getClass().getName());
-        if (DatabaseDescriptor.getAuthenticator() instanceof MutualTlsAuthenticator || DatabaseDescriptor.getAuthenticator() instanceof MutualTlsWithPasswordFallbackAuthenticator)
-            refused.add("authenticator " + DatabaseDescriptor.getAuthenticator().getClass().getName());
-        if (INDEX_UNKNOWN_IGNORE.getBoolean())
-            refused.add(String.format("-D%s=true", INDEX_UNKNOWN_IGNORE.getKey()));
-        if (DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
-            refused.add("auto_repair.enabled: true");
+        if (ApacheUpgradePath.dseModeRecorded() != null && !DatabaseDescriptor.isDseTableFeaturesEnabled())
+            dseTableFeatures(Schema.instance.distributedKeyspaces()).forEach(feature -> refused.add(feature + " without dse_table_features_enabled: true"));
 
         if (!refused.isEmpty())
             throw new ConfigurationException(String.format("%s doesn't start with %s: let views finish building before the upgrade and drop " +
-                                                           "those this release can't maintain, set these authorizers and authenticators, " +
+                                                           "those this release can't maintain; set these authorizers and authenticators, " +
                                                            "ignore unknown index classes and schedule auto-repair only once every node runs in " +
-                                                           "storage_compatibility_mode NONE",
+                                                           "storage_compatibility_mode NONE; keep DSE's table features with " +
+                                                           "dse_table_features_enabled: true, also in NONE",
                                                            ApacheUpgradePath.dsePathDescription(), String.join("; ", refused)),
                                              false);
+    }
+
+    /**
+     * The materialized views of {@code keyspaces} a node on the DSE upgrade path doesn't start with, each named with
+     * why; {@code built} and {@code building} tell, by keyspace and view name, whether the node has built the view and
+     * whether it is building it.
+     */
+    public static List<String> viewProblems(Iterable<KeyspaceMetadata> keyspaces, BiPredicate<String, String> built, BiPredicate<String, String> building)
+    {
+        List<String> problems = new ArrayList<>();
+        for (KeyspaceMetadata keyspace : keyspaces)
+        {
+            for (ViewMetadata view : keyspace.views)
+            {
+                String problem = viewProblem(keyspace, view, built, building);
+                if (problem != null)
+                    problems.add("materialized view " + keyspace.name + '.' + view.name() + ' ' + problem);
+            }
+        }
+        return problems;
     }
 
     /**
@@ -241,11 +247,11 @@ public final class DseModeChecks
      * or OR. It doesn't start building a view either.
      */
     @Nullable
-    private static String viewProblem(KeyspaceMetadata keyspace, ViewMetadata view)
+    private static String viewProblem(KeyspaceMetadata keyspace, ViewMetadata view, BiPredicate<String, String> built, BiPredicate<String, String> building)
     {
-        if (!SystemKeyspace.isViewBuilt(keyspace.name, view.name()))
+        if (!built.test(keyspace.name, view.name()))
             return "isn't built on this node";
-        if (!SystemKeyspace.getViewBuildStatus(keyspace.name, view.name()).isEmpty())
+        if (building.test(keyspace.name, view.name()))
             return "is being built on this node";
 
         TableMetadata base = keyspace.tables.getNullable(view.baseTableId);
@@ -284,31 +290,12 @@ public final class DseModeChecks
         if (!mode.isAnyDse())
             return;
 
-        List<String> found = new ArrayList<>();
         TableMetadata permissions = Schema.instance.getTableMetadata(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
-        if (permissions != null)
-        {
-            // DSE 5.1 has row-level grants but no RESTRICT
-            boolean restricts = permissions.getColumn(ColumnIdentifier.getInterned(DSE_RESTRICTED, true)) != null;
-            String query = String.format("SELECT role, resource, permissions%s FROM %s.%s",
-                                         restricts ? ", " + DSE_RESTRICTED : "", SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
-            for (UntypedResultSet.Row row : QueryProcessor.executeInternalWithPaging(query, PageSize.inRows(1000)))
-            {
-                String grant = " on " + row.getString("resource") + " of role " + row.getString("role");
-                if (restricts && row.has(DSE_RESTRICTED) && !row.getSet(DSE_RESTRICTED, UTF8Type.instance).isEmpty())
-                    found.add("RESTRICT " + String.join(", ", row.getSet(DSE_RESTRICTED, UTF8Type.instance)) + grant);
-                if (row.getString("resource").startsWith(DSE_ROWS_RESOURCE) && row.has("permissions") && !row.getSet("permissions", UTF8Type.instance).isEmpty())
-                    found.add("row-level grant of " + String.join(", ", row.getSet("permissions", UTF8Type.instance)) + grant);
-            }
-        }
-        for (KeyspaceMetadata keyspace : Schema.instance.distributedKeyspaces())
-        {
-            for (TableMetadata table : keyspace.tablesAndViews())
-            {
-                if (table.params.extensions.containsKey(DSE_ROW_LEVEL_ACCESS_CONTROL))
-                    found.add("RESTRICT ROWS on " + table);
-            }
-        }
+        Iterable<UntypedResultSet.Row> rows = permissions == null
+                                              ? Collections.emptyList()
+                                              : QueryProcessor.executeInternalWithPaging(permissionsQuery(permissions.getColumn(ColumnIdentifier.getInterned(DSE_RESTRICTED, true)) != null),
+                                                                                         PageSize.inRows(1000));
+        List<String> found = accessRestrictions(rows, Schema.instance.distributedKeyspaces());
 
         if (!found.isEmpty())
             throw new ConfigurationException(String.format("storage_compatibility_mode %s doesn't start while DSE access restrictions, which this release " +
@@ -316,6 +303,42 @@ public final class DseModeChecks
                                                            "REVOKE ... ROWS and UNRESTRICT ROWS before the upgrade: %s",
                                                            mode, String.join("; ", found)),
                                              false);
+    }
+
+    /**
+     * The query of the grants {@link #accessRestrictions} reads, with DSE's {@code restricted} column if the table has
+     * it: DSE 5.1 has row-level grants but no RESTRICT.
+     */
+    public static String permissionsQuery(boolean restricts)
+    {
+        return String.format("SELECT role, resource, permissions%s FROM %s.%s",
+                             restricts ? ", " + DSE_RESTRICTED : "", SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
+    }
+
+    /**
+     * The DSE access restrictions in the rows of {@link #permissionsQuery} and the tables and views of
+     * {@code keyspaces}, each named: a RESTRICT, a row-level grant or a table or view restricted to rows.
+     */
+    public static List<String> accessRestrictions(Iterable<UntypedResultSet.Row> permissions, Iterable<KeyspaceMetadata> keyspaces)
+    {
+        List<String> found = new ArrayList<>();
+        for (UntypedResultSet.Row row : permissions)
+        {
+            String grant = " on " + row.getString("resource") + " of role " + row.getString("role");
+            if (row.has(DSE_RESTRICTED) && !row.getSet(DSE_RESTRICTED, UTF8Type.instance).isEmpty())
+                found.add("RESTRICT " + String.join(", ", row.getSet(DSE_RESTRICTED, UTF8Type.instance)) + grant);
+            if (row.getString("resource").startsWith(DSE_ROWS_RESOURCE) && row.has("permissions") && !row.getSet("permissions", UTF8Type.instance).isEmpty())
+                found.add("row-level grant of " + String.join(", ", row.getSet("permissions", UTF8Type.instance)) + grant);
+        }
+        for (KeyspaceMetadata keyspace : keyspaces)
+        {
+            for (TableMetadata table : keyspace.tablesAndViews())
+            {
+                if (table.params.extensions.containsKey(DSE_ROW_LEVEL_ACCESS_CONTROL))
+                    found.add("RESTRICT ROWS on " + table);
+            }
+        }
+        return found;
     }
 
     /**
@@ -382,11 +405,7 @@ public final class DseModeChecks
     @Nullable
     public static String refusalInDseMode(String operation, String reason)
     {
-        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        if (!mode.isAnyDse())
-            return null;
-        return String.format("%s isn't available in storage_compatibility_mode %s, as %s: run it once every node runs in " +
-                             "storage_compatibility_mode %s", operation, mode, reason, StorageCompatibilityMode.NONE);
+        return DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse() ? ApacheUpgradePath.refusalOnDsePath(operation, reason) : null;
     }
 
     /**

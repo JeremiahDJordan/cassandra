@@ -37,7 +37,6 @@ import org.apache.cassandra.db.compaction.TieredCompactionStrategy;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.gms.Gossiper;
-import org.apache.cassandra.index.NoopIndex;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.ApacheUpgradePath;
@@ -268,13 +267,13 @@ public class DseSchemaCompatibilityTest extends CQLTester
         for (TableMetadata.Builder table : Arrays.asList(table().compaction(CompactionParams.create(DateTieredCompactionStrategy.class, ImmutableMap.of("max_window_size_seconds", "3600"))),
                                                          tiered("TimeWindowStorageStrategy", "compaction_window_unit", "HOURS"),
                                                          tiered("DateTieredStorageStrategy", "base_time_seconds", "60"),
-                                                         table().indexes(Indexes.of(customIndex("sasi", ImmutableMap.of("class_name", NoopIndex.DSE_SASI_INDEX, "target", "v")),
+                                                         table().indexes(Indexes.of(customIndex("sasi", ImmutableMap.of("class_name", DseClasses.SASI_INDEX, "target", "v")),
                                                                                     customIndex("search", ImmutableMap.of("class_name", "com.datastax.bdp.search.solr.Cql3SolrSecondaryIndex", "target", "v"))))))
             assertIncompatibilities(DSE, table);
         assertIncompatibilities(DSE_6, table().compaction(CompactionParams.create(MemoryOnlyStrategy.class, ImmutableMap.of("mos_min_threshold", "4"))));
         assertIncompatibilities(DSE_6, cfs("max_sstable_fragmentation", "10"));
         assertIncompatibilities(DSE_6, table().compaction(CompactionParams.twcs(ImmutableMap.of("split_during_flush", "true"))));
-        assertIncompatibilities(DSE_6, table().indexes(Indexes.of(customIndex("config", ImmutableMap.of("class_name", NoopIndex.DSE_CONFIG_ONLY_INDEX)))));
+        assertIncompatibilities(DSE_6, table().indexes(Indexes.of(customIndex("config", ImmutableMap.of("class_name", DseClasses.CONFIG_ONLY_INDEX)))));
         // as DSE 5.1 stores them, and LCS's thresholds at their defaults, which this release gives every LCS table
         for (TableMetadata.Builder table : Arrays.asList(cfs("max_multirow_sstable_count", "10"),
                                                          table().compaction(CompactionParams.lcs(ImmutableMap.of())),
