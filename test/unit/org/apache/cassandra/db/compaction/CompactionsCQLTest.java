@@ -35,6 +35,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -1228,6 +1229,12 @@ public class CompactionsCQLTest extends CQLTester
             }
 
             public boolean isGlobal()
+            {
+                return false;
+            }
+
+            // an operation the major compaction doesn't stop, whose disk space it counts
+            public boolean shouldStop(Predicate<SSTableReader> predicate)
             {
                 return false;
             }
