@@ -836,6 +836,10 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 JVMStabilityInspector.removeShutdownHooks();
             }
 
+            // Optional tasks can write (the default role setup, the size estimates), and a write that comes after the
+            // stages and the commit log are down never completes: stop them first. Drain shuts them down first too.
+            error = parallelRun(error, executor, () -> ExecutorUtils.shutdownNowAndWait(1L, MINUTES, ScheduledExecutors.optionalTasks));
+
             // only the keyspaces opened so far: a start refused before the keyspaces were initialized can't open others
             error = parallelRun(error, executor, () -> Keyspace.allExisting().forEach(keyspace -> keyspace.getColumnFamilyStores().forEach(ColumnFamilyStore::disableAutoCompaction)));
             while (CompactionManager.instance.hasOngoingOrPendingTasks() && !Thread.currentThread().isInterrupted())
