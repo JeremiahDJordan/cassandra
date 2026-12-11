@@ -65,6 +65,7 @@ import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DseModeChecks;
 import org.apache.cassandra.config.YamlConfigurationLoader;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.QueryHandler;
@@ -119,6 +120,7 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.nodes.DseTruncationRecords;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.MigrationCoordinator;
 import org.apache.cassandra.schema.Schema;
@@ -685,6 +687,8 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                     throw e;
                 }
 
+                DseModeChecks.validateStart();
+
                 // Start up virtual table support
                 CassandraDaemon.getInstanceForTesting().setupVirtualKeyspaces();
 
@@ -703,10 +707,12 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                     throw new RuntimeException(e);
                 }
 
+                DseModeChecks.validateAccessControls();
                 SchemaCompatibility.reportStoredSchemaInCassandra5Mode();
                 RollbackEligibility.warnInCassandra5Mode();
 
                 Nodes.getInstance().reload();
+                DseTruncationRecords.mirror();
 
                 // Re-populate token metadata after commit log recover (new peers might be loaded onto system keyspace #10293)
                 StorageService.instance.populateTokenMetadata();
@@ -892,7 +898,11 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 JVMStabilityInspector.removeShutdownHooks();
             }
 
-            error = parallelRun(error, executor, StorageService.instance::disableAutoCompaction);
+            error = parallelRun(error, executor, () -> {
+                // a start refused after loading the schema but before initializing the keyspaces can't open the distributed ones
+                if (Keyspace.isInitialized() || Schema.instance.distributedKeyspaces().isEmpty())
+                    StorageService.instance.disableAutoCompaction();
+            });
             while (CompactionManager.instance.hasOngoingOrPendingTasks() && !Thread.currentThread().isInterrupted())
             {
                 inInstancelogger.info("Waiting for compactions to finish");

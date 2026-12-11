@@ -24,6 +24,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.PasswordObfuscator;
 import org.apache.cassandra.cql3.RoleName;
 import org.apache.cassandra.exceptions.*;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.commons.lang3.builder.ToStringBuilder;
@@ -72,11 +73,15 @@ public class CreateRoleStatement extends AuthenticationStatement
 
         if (dcPermissions != null)
         {
+            if (dcPermissions.restrictsAccess())
+                ApacheUpgradePath.refuseOnDsePath("ACCESS TO DATACENTERS is");
             dcPermissions.validate();
         }
 
         if (cidrPermissions != null)
         {
+            if (cidrPermissions.restrictsAccess())
+                ApacheUpgradePath.refuseOnDsePath("ACCESS FROM CIDRS is");
             cidrPermissions.validate();
         }
 
@@ -99,7 +104,7 @@ public class CreateRoleStatement extends AuthenticationStatement
             DatabaseDescriptor.getNetworkAuthorizer().setRoleDatacenters(role, dcPermissions);
         }
 
-        if (cidrPermissions != null && !DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5))
+        if (cidrPermissions != null && AuthKeyspace.hasCassandra5Tables())
             DatabaseDescriptor.getCIDRAuthorizer().setCidrGroupsForRole(role, cidrPermissions);
 
         grantPermissionsToCreator(state);

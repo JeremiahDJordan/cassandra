@@ -78,7 +78,7 @@ public class DseModeReadTest extends CQLTester
         assertInvalidMessage(String.format(RowFilter.DATASTAX_ONLY_FEATURE_ERROR, "The OR operator"), or);
         assertInvalidMessage(String.format(RowFilter.DATASTAX_ONLY_FEATURE_ERROR, "The > operator on a map entry"), mapRange);
         // a statement prepared before the mode changed would be reused
-        createTable("CREATE TABLE %s (k int, c timestamp, a int, PRIMARY KEY (k, c))");
+        createTable("CREATE TABLE %s (k int, c timestamp, a int, PRIMARY KEY (k, c)) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
         assertInvalidMessage("GROUP BY functions are not supported in storage_compatibility_mode DSE_6_8", groupByFunction);
     }
 

@@ -80,6 +80,8 @@ final class HintsDescriptor
     static final int VERSION_DS_11 = MessagingService.VERSION_DS_11;
     static final int VERSION_DS_12 = MessagingService.VERSION_DS_12;
     static final int VERSION_DS_20 = MessagingService.VERSION_DS_20;
+    // the hints files of DSE 6.8 and 6.9, named <host id>-<timestamp>-v1.hints
+    static final int VERSION_DSE_68 = -1;
     static final int CURRENT_VERSION = hintsVersionFromMessagingVersion(MessagingService.current_version);
 
     static final String COMPRESSION = "compression";
@@ -87,6 +89,8 @@ final class HintsDescriptor
 
     static final Pattern pattern =
         Pattern.compile("^[a-fA-F0-9]{8}\\-[a-fA-F0-9]{4}\\-[a-fA-F0-9]{4}\\-[a-fA-F0-9]{4}\\-[a-fA-F0-9]{12}\\-(\\d+)\\-(\\d+)\\.hints$");
+    private static final Pattern DSE_PATTERN =
+        Pattern.compile("^[a-fA-F0-9]{8}\\-[a-fA-F0-9]{4}\\-[a-fA-F0-9]{4}\\-[a-fA-F0-9]{4}\\-[a-fA-F0-9]{12}\\-(\\d+)\\-v1\\.hints$");
 
     final UUID hostId;
     final int version;
@@ -111,8 +115,8 @@ final class HintsDescriptor
         this.hostId = hostId;
         this.version = version;
         this.timestamp = timestamp;
-        hintsFileName = hostId + "-" + timestamp + '-' + version + ".hints";
-        crc32FileName = hostId + "-" + timestamp + '-' + version + ".crc32";
+        hintsFileName = hostId + "-" + timestamp + '-' + fileNameVersion(version) + ".hints";
+        crc32FileName = hostId + "-" + timestamp + '-' + fileNameVersion(version) + ".crc32";
         compressionConfig = createCompressionConfig(parameters);
 
         EncryptionData encryption = createEncryption(parameters);
@@ -152,7 +156,7 @@ final class HintsDescriptor
      */
     static int currentStorageVersion()
     {
-        return hintsVersionFromMessagingVersion(StorageCompatibilityMode.current().storageMessagingVersion());
+        return hintsVersionFromMessagingVersion(StorageCompatibilityMode.current().commitLogAndHintsMessagingVersion());
     }
 
     /**
@@ -282,7 +286,12 @@ final class HintsDescriptor
 
     static String statisticsFileName(UUID hostId, long timestamp, int version)
     {
-        return String.format("%s-%s-%s-Statistics.hints", hostId, timestamp, version);
+        return String.format("%s-%s-%s-Statistics.hints", hostId, timestamp, fileNameVersion(version));
+    }
+
+    private static String fileNameVersion(int version)
+    {
+        return version == VERSION_DSE_68 ? "v1" : String.valueOf(version);
     }
 
     private static final class EncryptionData
@@ -358,14 +367,20 @@ final class HintsDescriptor
                 return MessagingService.VERSION_DS_12;
             case VERSION_DS_20:
                 return MessagingService.Version.VERSION_DS_20.value;
+            case VERSION_DSE_68:
+                return MessagingService.VERSION_DSE_68;
             default:
                 throw new AssertionError();
         }
     }
 
+    /**
+     * Whether {@code path} names a hints file this node reads, of this release or of DSE 6.8 or 6.9.
+     */
     static boolean isHintFileName(Path path)
     {
-        return pattern.matcher(path.getFileName().toString()).matches();
+        String name = path.getFileName().toString();
+        return pattern.matcher(name).matches() || DSE_PATTERN.matcher(name).matches();
     }
 
     static Optional<HintsDescriptor> readFromFileQuietly(Path path)

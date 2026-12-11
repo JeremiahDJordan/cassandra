@@ -26,6 +26,7 @@ import java.util.regex.Pattern;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 
 import org.slf4j.Logger;
@@ -43,6 +44,7 @@ import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.marshal.AbstractGeometricType;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.AsciiType;
+import org.apache.cassandra.db.marshal.BooleanType;
 import org.apache.cassandra.db.marshal.DateRangeType;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.TupleType;
@@ -55,6 +57,7 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.KeyspaceMetadata.KeyspaceDiff;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
+import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -68,12 +71,55 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
  * Classes under {@code org.apache.cassandra.} must be ones the release has; other classes pass, since they load here
  * and come from the schema being upgraded. The checks read this node's settings where Apache reads its own: memtable
  * configurations, auto-repair, custom vector index options and data directories.
+ * <p>
+ * DSE 6.8 and 6.9 write a pushed schema change to their schema tables before they load it, so a change they can't load
+ * stops their next start. Their checks take the columns of DSE's schema tables, legacy secondary and storage-attached
+ * indexes only, and no views, as DSE 6.8.66 and 6.9.26 load them with their default settings.
  */
 public final class SchemaCompatibility
 {
     private static final Logger logger = LoggerFactory.getLogger(SchemaCompatibility.class);
 
-    private static final String APACHE_5_0 = "Apache Cassandra 5.0";
+    public enum Target
+    {
+        APACHE_5_0("Apache Cassandra 5.0"),
+        DSE_6_8("DSE 6.8"),
+        DSE_6_9("DSE 6.9");
+
+        private final String description;
+
+        Target(String description)
+        {
+            this.description = description;
+        }
+
+        /**
+         * The DSE release of {@code mode}, {@link StorageCompatibilityMode#DSE_6_8} or {@link StorageCompatibilityMode#DSE_6_9}.
+         */
+        public static Target dse(StorageCompatibilityMode mode)
+        {
+            switch (mode)
+            {
+                case DSE_6_8:
+                    return DSE_6_8;
+                case DSE_6_9:
+                    return DSE_6_9;
+                default:
+                    throw new IllegalArgumentException("Not a DSE storage_compatibility_mode: " + mode);
+            }
+        }
+
+        private boolean isDse()
+        {
+            return this != APACHE_5_0;
+        }
+
+        @Override
+        public String toString()
+        {
+            return description;
+        }
+    }
 
     private static final String APACHE_PACKAGE = "org.apache.cassandra.";
 
@@ -181,83 +227,118 @@ public final class SchemaCompatibility
 
     private static final Set<String> NATIVE_FUNCTIONS_NOT_IN_APACHE = ImmutableSet.of("sai_analyze", "normalize_l2", "random_float_vector");
 
+    // locator (DSE 6.8.66 and 6.9.26)
+    private static final Set<String> DSE_REPLICATION_CLASSES = ImmutableSet.<String>builder().addAll(REPLICATION_CLASSES)
+                                                                                         .add("org.apache.cassandra.locator.EverywhereStrategy")
+                                                                                         .build();
+
+    // the options of DSE's strategies are Apache's; DSE loads UnifiedCompactionStrategy only with -Ddse.ucs.enabled=true
+    // (DSE 6.8.66 and 6.9.26 CompactionParams#classFromName)
+    private static final Map<String, Set<String>> DSE_COMPACTION_STRATEGY_OPTIONS =
+        ImmutableMap.copyOf(Maps.filterKeys(COMPACTION_STRATEGY_OPTIONS, strategy -> !strategy.equals(UNIFIED_COMPACTION_STRATEGY)));
+
+    // io/compress (DSE 6.8.66 and 6.9.26), apart from DSE's encrypting compressors
+    private static final Map<String, Set<String>> DSE_COMPRESSOR_OPTIONS =
+        ImmutableMap.copyOf(Maps.filterKeys(COMPRESSOR_OPTIONS, compressor -> !compressor.endsWith(".ZstdCompressor") && !compressor.endsWith(".NoopCompressor")));
+
+    // the class names DSE takes for SAI as they are stored; 'sai' isn't one
+    private static final Set<String> DSE_STORAGE_ATTACHED_INDEX_CLASSES = ImmutableSet.of("StorageAttachedIndex", StorageAttachedIndex.class.getName());
+
+    // StorageAttachedIndex#validateOptions (DSE 6.8.66)
+    private static final Set<String> DSE_6_8_SAI_OPTIONS = ImmutableSet.<String>builder().add(IndexTarget.TARGET_OPTION_NAME,
+                                                                                              IndexTarget.CUSTOM_INDEX_OPTION_NAME,
+                                                                                              "bkd_postings_min_leaves",
+                                                                                              "bkd_postings_skip")
+                                                                                         .addAll(ANALYSIS_OPTIONS)
+                                                                                         .build();
+
+    // StorageAttachedIndex#validateOptions (DSE 6.9.26), without maximum_node_connections and construction_beam_width,
+    // which DSE takes only with its own system property
+    private static final Set<String> DSE_6_9_SAI_OPTIONS = ImmutableSet.<String>builder().addAll(DSE_6_8_SAI_OPTIONS)
+                                                                                         .add("enable_segment_compaction",
+                                                                                              "similarity_function",
+                                                                                              "source_model",
+                                                                                              OPTIMIZE_FOR,
+                                                                                              "index_analyzer",
+                                                                                              "query_analyzer")
+                                                                                         .build();
+
     private SchemaCompatibility()
     {
     }
 
     /**
-     * The elements created or changed from {@code before} to {@code after} that Apache Cassandra 5.0 doesn't read or
-     * accept, each described with the reason; empty if there are none.
+     * The elements created or changed from {@code before} to {@code after} that {@code target} doesn't read or accept,
+     * each described with the reason; empty if there are none.
      */
-    public static List<String> incompatibilities(Keyspaces before, Keyspaces after)
+    public static List<String> incompatibilities(Target target, Keyspaces before, Keyspaces after)
     {
         List<String> incompatibilities = new ArrayList<>();
         KeyspacesDiff diff = Keyspaces.diff(before, after);
 
         for (KeyspaceMetadata keyspace : diff.created)
         {
-            checkKeyspace(keyspace, incompatibilities);
-            keyspace.types.forEach(type -> checkType(type, incompatibilities));
-            keyspace.tables.forEach(table -> checkTable(table, incompatibilities));
-            keyspace.views.forEach(view -> checkTable(view.metadata, incompatibilities));
-            keyspace.userFunctions.udfs().forEach(function -> checkFunction(function, incompatibilities));
-            keyspace.userFunctions.udas().forEach(aggregate -> checkAggregate(aggregate, incompatibilities));
+            checkKeyspace(target, keyspace, incompatibilities);
+            keyspace.types.forEach(type -> checkType(target, type, incompatibilities));
+            keyspace.tables.forEach(table -> checkTable(target, table, incompatibilities));
+            keyspace.views.forEach(view -> checkTable(target, view.metadata, incompatibilities));
+            keyspace.userFunctions.udfs().forEach(function -> checkFunction(target, function, incompatibilities));
+            keyspace.userFunctions.udas().forEach(aggregate -> checkAggregate(target, aggregate, incompatibilities));
         }
 
         for (KeyspaceDiff keyspaceDiff : diff.altered)
         {
             if (!keyspaceDiff.before.params.equals(keyspaceDiff.after.params))
-                checkKeyspace(keyspaceDiff.after, incompatibilities);
-            keyspaceDiff.types.created.forEach(type -> checkType(type, incompatibilities));
-            keyspaceDiff.types.altered.forEach(altered -> checkType(altered.after, incompatibilities));
-            keyspaceDiff.tables.created.forEach(table -> checkTable(table, incompatibilities));
-            keyspaceDiff.tables.altered.forEach(altered -> checkTable(altered.after, incompatibilities));
-            keyspaceDiff.views.created.forEach(view -> checkTable(view.metadata, incompatibilities));
-            keyspaceDiff.views.altered.forEach(altered -> checkTable(altered.after.metadata, incompatibilities));
-            keyspaceDiff.udfs.created.udfs().forEach(function -> checkFunction(function, incompatibilities));
-            keyspaceDiff.udfs.altered.forEach(altered -> checkFunction(altered.after, incompatibilities));
-            keyspaceDiff.udas.created.udas().forEach(aggregate -> checkAggregate(aggregate, incompatibilities));
-            keyspaceDiff.udas.altered.forEach(altered -> checkAggregate(altered.after, incompatibilities));
+                checkKeyspace(target, keyspaceDiff.after, incompatibilities);
+            keyspaceDiff.types.created.forEach(type -> checkType(target, type, incompatibilities));
+            keyspaceDiff.types.altered.forEach(altered -> checkType(target, altered.after, incompatibilities));
+            keyspaceDiff.tables.created.forEach(table -> checkTable(target, table, incompatibilities));
+            keyspaceDiff.tables.altered.forEach(altered -> checkTable(target, altered.after, incompatibilities));
+            keyspaceDiff.views.created.forEach(view -> checkTable(target, view.metadata, incompatibilities));
+            keyspaceDiff.views.altered.forEach(altered -> checkTable(target, altered.after.metadata, incompatibilities));
+            keyspaceDiff.udfs.created.udfs().forEach(function -> checkFunction(target, function, incompatibilities));
+            keyspaceDiff.udfs.altered.forEach(altered -> checkFunction(target, altered.after, incompatibilities));
+            keyspaceDiff.udas.created.udas().forEach(aggregate -> checkAggregate(target, aggregate, incompatibilities));
+            keyspaceDiff.udas.altered.forEach(altered -> checkAggregate(target, altered.after, incompatibilities));
         }
 
         return incompatibilities;
     }
 
     /**
-     * The reasons Apache Cassandra 5.0 doesn't accept {@code compaction} as the compaction of {@code element}; empty if
-     * none.
+     * The reasons {@code target} doesn't accept {@code compaction} as the compaction of {@code element}; empty if none.
      */
-    public static List<String> compactionIncompatibilities(String element, CompactionParams compaction)
+    public static List<String> compactionIncompatibilities(Target target, String element, CompactionParams compaction)
     {
         List<String> incompatibilities = new ArrayList<>();
-        checkCompaction(element, compaction, incompatibilities);
+        checkCompaction(target, element, compaction, incompatibilities);
         return incompatibilities;
     }
 
     /**
-     * The reasons Apache Cassandra 5.0 doesn't accept {@code compression} as the compression of {@code element}; empty
-     * if none.
+     * The reasons {@code target} doesn't accept {@code compression} as the compression of {@code element}; empty if none.
      */
-    public static List<String> compressionIncompatibilities(String element, CompressionParams compression)
+    public static List<String> compressionIncompatibilities(Target target, String element, CompressionParams compression)
     {
         List<String> incompatibilities = new ArrayList<>();
-        checkCompression(element, compression, incompatibilities);
+        checkCompression(target, element, compression, incompatibilities);
         return incompatibilities;
     }
 
     /**
-     * The reasons Apache Cassandra 5.0 doesn't accept {@code compressor}, a compressor class and its options, as the
+     * The reasons {@code target} doesn't accept {@code compressor}, a compressor class and its options, as the
      * compressor of {@code element}, a commit log or hints setting, whose files name their compressor: only its own
      * compressors; empty if none, or if the class is empty, which disables compression.
      */
-    public static List<String> compressorIncompatibilities(String element, ParameterizedClass compressor)
+    public static List<String> compressorIncompatibilities(Target target, String element, ParameterizedClass compressor)
     {
         List<String> incompatibilities = new ArrayList<>();
         if (compressor.class_name == null || compressor.class_name.isEmpty())
             return incompatibilities;
 
         String className = compressor.class_name.contains(".") ? compressor.class_name : "org.apache.cassandra.io.compress." + compressor.class_name;
-        if (!COMPRESSOR_OPTIONS.containsKey(className))
+        Map<String, Set<String>> compressorOptions = compressorOptions(target);
+        if (!compressorOptions.containsKey(className))
         {
             incompatibilities.add(String.format("%s: compressor %s", element, className));
             return incompatibilities;
@@ -267,7 +348,7 @@ public final class SchemaCompatibility
         {
             for (String option : compressor.parameters.keySet())
             {
-                if (!COMPRESSOR_OPTIONS.get(className).contains(option))
+                if (!compressorOptions.get(className).contains(option))
                     incompatibilities.add(String.format("%s: compressor option '%s'", element, option));
             }
         }
@@ -295,51 +376,67 @@ public final class SchemaCompatibility
         if (DatabaseDescriptor.getStorageCompatibilityMode() != StorageCompatibilityMode.CASSANDRA_5)
             return Collections.emptyList();
 
-        List<String> incompatibilities = incompatibilities(before, after);
+        List<String> incompatibilities = incompatibilities(Target.APACHE_5_0, before, after);
         for (String incompatibility : incompatibilities)
             logger.error("Schema not supported by {}: {}. Alter or drop the element with a statement {} accepts.",
-                         APACHE_5_0, incompatibility, APACHE_5_0);
+                         Target.APACHE_5_0, incompatibility, Target.APACHE_5_0);
         return incompatibilities;
     }
 
-    private static void checkKeyspace(KeyspaceMetadata keyspace, List<String> incompatibilities)
+    private static void checkKeyspace(Target target, KeyspaceMetadata keyspace, List<String> incompatibilities)
     {
         String element = "keyspace " + keyspace.name;
-        if (keyspace.name.length() > NAME_LENGTH)
+        if (keyspace.name.length() > NAME_LENGTH && !target.isDse())
             incompatibilities.add(String.format("%s: name longer than %d characters", element, NAME_LENGTH));
-        checkClass(element, "replication strategy", keyspace.params.replication.klass.getName(), REPLICATION_CLASSES, incompatibilities);
+        checkClass(element, "replication strategy", keyspace.params.replication.klass.getName(),
+                   target.isDse() ? DSE_REPLICATION_CLASSES : REPLICATION_CLASSES, incompatibilities);
+        // DSE reads each replication factor as an integer
+        if (target.isDse() && keyspace.params.replication.options.values().stream().anyMatch(value -> value.contains("/")))
+            incompatibilities.add(element + ": transient replication");
     }
 
-    private static void checkType(UserType type, List<String> incompatibilities)
+    private static void checkType(Target target, UserType type, List<String> incompatibilities)
     {
         String element = "type " + type.keyspace + '.' + type.getNameAsString();
-        type.fieldTypes().forEach(fieldType -> checkDataType(element, fieldType, incompatibilities));
+        type.fieldTypes().forEach(fieldType -> checkDataType(target, element, fieldType, incompatibilities));
     }
 
-    private static void checkTable(TableMetadata table, List<String> incompatibilities)
+    private static void checkTable(Target target, TableMetadata table, List<String> incompatibilities)
     {
         String element = (table.isView() ? "view " : "table ") + table.keyspace + '.' + table.name;
+        if (table.isView() && target.isDse())
+        {
+            incompatibilities.add(element + ": materialized view");
+            return;
+        }
+        // DSE doesn't start with a compact table
+        if (table.isCompactTable() && target.isDse())
+            incompatibilities.add(element + ": COMPACT STORAGE");
 
         for (ColumnMetadata column : table.columns())
         {
-            checkDataType(element, column.type, incompatibilities);
+            checkDataType(target, element, column.type, incompatibilities);
             ColumnMask mask = column.getMask();
-            if (mask != null)
+            if (mask != null && target.isDse())
+                incompatibilities.add(String.format("%s: mask of column %s", element, column.name));
+            else if (mask != null)
                 checkNativeFunction(element, mask.function, incompatibilities);
         }
 
         // a dropped non-frozen user type column is recorded with a non-frozen tuple type, which Apache doesn't have
         for (DroppedColumn dropped : table.droppedColumns.values())
         {
-            checkDataType(element, dropped.column.type, incompatibilities);
-            if (dropped.column.type instanceof TupleType && dropped.column.type.isMultiCell())
+            checkDataType(target, element, dropped.column.type, incompatibilities);
+            if (dropped.column.type instanceof TupleType && dropped.column.type.isMultiCell() && !target.isDse())
                 incompatibilities.add(String.format("%s: dropped non-frozen column %s of a user type", element, dropped.column.name));
         }
 
-        checkCompaction(element, table.params.compaction, incompatibilities);
-        checkCompression(element, table.params.compression, incompatibilities);
+        checkCompaction(target, element, table.params.compaction, incompatibilities);
+        checkCompression(target, element, table.params.compression, incompatibilities);
 
-        if (table.params.memtable != MemtableParams.DEFAULT)
+        if (target.isDse())
+            checkDseTableParams(element, table.params, incompatibilities);
+        else if (table.params.memtable != MemtableParams.DEFAULT)
         {
             String key = table.params.memtable.configurationKey();
             String memtableClass = MemtableParams.configurationClassName(key);
@@ -349,33 +446,57 @@ public final class SchemaCompatibility
                 checkClass(element, "memtable configuration '" + key + "' of", memtableClass, MEMTABLE_CLASSES, incompatibilities);
         }
 
-        if (!table.params.autoRepair.equals(AutoRepairParams.DEFAULT) && !CassandraRelevantProperties.AUTOREPAIR_ENABLE.getBoolean())
+        if (!target.isDse() && !table.params.autoRepair.equals(AutoRepairParams.DEFAULT) && !CassandraRelevantProperties.AUTOREPAIR_ENABLE.getBoolean())
             incompatibilities.add(String.format("%s: auto_repair needs %s", element, CassandraRelevantProperties.AUTOREPAIR_ENABLE.getKey()));
 
         Set<Pair<ColumnMetadata, IndexTarget.Type>> storageAttachedTargets = new HashSet<>();
         for (IndexMetadata index : table.indexes)
         {
-            checkIndex(element, table, index, incompatibilities);
+            checkIndex(target, element, table, index, incompatibilities);
 
             // cassandra-5.0.9 StorageAttachedIndex#validateOptions allows one storage-attached index per target
-            Pair<ColumnMetadata, IndexTarget.Type> target = target(table, index);
-            if (target != null && StorageAttachedIndex.class.getName().equals(index.getIndexClassName()) && !storageAttachedTargets.add(target))
-                incompatibilities.add(String.format("%s: more than one storage-attached index on column %s", element, target.left.name));
+            Pair<ColumnMetadata, IndexTarget.Type> indexTarget = target(table, index);
+            if (indexTarget != null && StorageAttachedIndex.class.getName().equals(index.getIndexClassName()) && !storageAttachedTargets.add(indexTarget))
+                incompatibilities.add(String.format("%s: more than one storage-attached index on column %s", element, indexTarget.left.name));
         }
 
         for (TriggerMetadata trigger : table.triggers)
             checkClass(element, "trigger", trigger.classOption, ImmutableSet.of(), incompatibilities);
     }
 
-    private static void checkCompaction(String element, CompactionParams compaction, List<String> incompatibilities)
+    /**
+     * The table options DSE doesn't have, as its tables schema table has no column for them, and the speculative retry
+     * policies it doesn't parse.
+     */
+    private static void checkDseTableParams(String element, TableParams params, List<String> incompatibilities)
+    {
+        if (params.memtable != MemtableParams.DEFAULT)
+            incompatibilities.add(element + ": memtable");
+        if (!params.allowAutoSnapshot)
+            incompatibilities.add(element + ": allow_auto_snapshot");
+        if (!params.incrementalBackups)
+            incompatibilities.add(element + ": incremental_backups");
+        checkDseSpeculativeRetry(element, "speculative_retry", params.speculativeRetry, incompatibilities);
+        checkDseSpeculativeRetry(element, "additional_write_policy", params.additionalWritePolicy, incompatibilities);
+    }
+
+    // DSE 6.8.66 and 6.9.26 SpeculativeRetryParam has no MIN and MAX
+    private static void checkDseSpeculativeRetry(String element, String option, SpeculativeRetryPolicy policy, List<String> incompatibilities)
+    {
+        if (policy.kind() == SpeculativeRetryPolicy.Kind.HYBRID)
+            incompatibilities.add(String.format("%s: %s '%s'", element, option, policy));
+    }
+
+    private static void checkCompaction(Target target, String element, CompactionParams compaction, List<String> incompatibilities)
     {
         Map<String, String> options = compaction.asMap();
         String strategy = compaction.klass().getName();
-        if (!checkClass(element, "compaction strategy", strategy, COMPACTION_STRATEGY_OPTIONS.keySet(), incompatibilities)
+        Map<String, Set<String>> strategies = target.isDse() ? DSE_COMPACTION_STRATEGY_OPTIONS : COMPACTION_STRATEGY_OPTIONS;
+        if (!checkClass(element, "compaction strategy", strategy, strategies.keySet(), incompatibilities)
             || !strategy.startsWith(APACHE_PACKAGE))
             return;
 
-        Set<String> strategyOptions = COMPACTION_STRATEGY_OPTIONS.get(strategy);
+        Set<String> strategyOptions = strategies.get(strategy);
         for (String option : options.keySet())
         {
             if (!COMPACTION_OPTIONS.contains(option) && !strategyOptions.contains(option))
@@ -462,17 +583,22 @@ public final class SchemaCompatibility
         }
     }
 
-    private static void checkCompression(String element, CompressionParams compression, List<String> incompatibilities)
+    private static Map<String, Set<String>> compressorOptions(Target target)
+    {
+        return target.isDse() ? DSE_COMPRESSOR_OPTIONS : COMPRESSOR_OPTIONS;
+    }
+
+    private static void checkCompression(Target target, String element, CompressionParams compression, List<String> incompatibilities)
     {
         if (!compression.isEnabled())
             return;
 
         String compressor = compression.klass().getName();
-        if (!checkClass(element, "compressor", compressor, COMPRESSOR_OPTIONS.keySet(), incompatibilities)
+        if (!checkClass(element, "compressor", compressor, compressorOptions(target).keySet(), incompatibilities)
             || !compressor.startsWith(APACHE_PACKAGE))
             return;
 
-        Set<String> compressorOptions = COMPRESSOR_OPTIONS.get(compressor);
+        Set<String> compressorOptions = compressorOptions(target).get(compressor);
         for (String option : compression.asMap().keySet())
         {
             if (!COMPRESSION_OPTIONS.contains(option) && !compressorOptions.contains(option))
@@ -480,21 +606,27 @@ public final class SchemaCompatibility
         }
     }
 
-    private static void checkIndex(String tableElement, TableMetadata table, IndexMetadata index, List<String> incompatibilities)
+    private static void checkIndex(Target target, String tableElement, TableMetadata table, IndexMetadata index, List<String> incompatibilities)
     {
         String element = tableElement + " index " + index.name;
         if (!index.isCustom())
             return;
 
+        if (target.isDse())
+        {
+            checkDseIndex(target, element, table, index, incompatibilities);
+            return;
+        }
+
         String indexClass = index.getIndexClassName();
         checkClass(element, "index", indexClass, INDEX_CLASSES, incompatibilities);
 
-        Pair<ColumnMetadata, IndexTarget.Type> target = target(table, index);
-        if (target == null)
+        Pair<ColumnMetadata, IndexTarget.Type> indexTarget = target(table, index);
+        if (indexTarget == null)
             return;
 
         // cassandra-5.0.9 CreateIndexStatement#validateCustomIndexColumnName
-        String targetName = target.left.name.toString();
+        String targetName = indexTarget.left.name.toString();
         if (!SchemaConstants.isValidCharsName(targetName) || targetName.length() > NAME_LENGTH)
             incompatibilities.add(String.format("%s: target column name '%s' isn't a word of at most %d characters", element, targetName, NAME_LENGTH));
 
@@ -520,18 +652,55 @@ public final class SchemaCompatibility
         if (optimizeFor != null && !OPTIMIZE_FOR_VALUES.contains(optimizeFor.toUpperCase()))
             incompatibilities.add(String.format("%s: %s '%s'", element, OPTIMIZE_FOR, optimizeFor));
 
-        AbstractType<?> indexedType = TypeUtil.cellValueType(target.left, target.right).unwrap();
+        AbstractType<?> indexedType = TypeUtil.cellValueType(indexTarget.left, indexTarget.right).unwrap();
         boolean analyzed = index.options.keySet().stream().anyMatch(ANALYSIS_OPTIONS::contains);
-        if (analyzed && (target.left.isPrimaryKeyColumn() || !(indexedType instanceof UTF8Type || indexedType instanceof AsciiType)))
-            incompatibilities.add(String.format("%s: analysis options on column %s", element, target.left.name));
+        if (analyzed && (indexTarget.left.isPrimaryKeyColumn() || !(indexedType instanceof UTF8Type || indexedType instanceof AsciiType)))
+            incompatibilities.add(String.format("%s: analysis options on column %s", element, indexTarget.left.name));
 
         if (indexedType instanceof VectorType)
         {
             if (!(((VectorType<?>) indexedType).elementType instanceof FloatType))
-                incompatibilities.add(String.format("%s: vector index on non-float vector column %s", element, target.left.name));
+                incompatibilities.add(String.format("%s: vector index on non-float vector column %s", element, indexTarget.left.name));
             if (DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations().length > 1)
                 incompatibilities.add(String.format("%s: vector index with more than one data directory", element));
         }
+    }
+
+    /**
+     * Takes storage-attached indexes stored under a class name DSE reads, with the options and on the types of the DSE
+     * release; DSE 6.8 doesn't index booleans, tuples and user types, nor analyze other types than text.
+     */
+    private static void checkDseIndex(Target target, String element, TableMetadata table, IndexMetadata index, List<String> incompatibilities)
+    {
+        String indexClass = index.options.get(IndexTarget.CUSTOM_INDEX_OPTION_NAME);
+        if (!DSE_STORAGE_ATTACHED_INDEX_CLASSES.contains(indexClass))
+        {
+            incompatibilities.add(String.format("%s: index class '%s'", element, indexClass));
+            return;
+        }
+
+        Set<String> validOptions = target == Target.DSE_6_8 ? DSE_6_8_SAI_OPTIONS : DSE_6_9_SAI_OPTIONS;
+        for (String option : index.options.keySet())
+        {
+            if (!validOptions.contains(option))
+                incompatibilities.add(String.format("%s: option '%s'", element, option));
+        }
+
+        Pair<ColumnMetadata, IndexTarget.Type> indexTarget = target(table, index);
+        if (indexTarget == null)
+            return;
+        AbstractType<?> indexedType = TypeUtil.cellValueType(indexTarget.left, indexTarget.right).unwrap();
+        if (target != Target.DSE_6_8)
+            return;
+
+        // the key and value of map entries
+        List<AbstractType<?>> types = TypeUtil.isComposite(indexedType) ? indexedType.subTypes() : Collections.singletonList(indexedType);
+        if (types.stream().anyMatch(type -> type instanceof BooleanType || type instanceof TupleType))
+            incompatibilities.add(String.format("%s: index on %s values of column %s", element, indexedType.asCQL3Type(), indexTarget.left.name));
+        // DSE 6.8 refuses them on other types even with their default values
+        boolean analyzed = index.options.keySet().stream().anyMatch(ANALYSIS_OPTIONS::contains);
+        if (analyzed && !(indexedType instanceof UTF8Type || indexedType instanceof AsciiType))
+            incompatibilities.add(String.format("%s: analysis options on column %s", element, indexTarget.left.name));
     }
 
     /**
@@ -543,26 +712,29 @@ public final class SchemaCompatibility
         return target == null ? null : TargetParser.parse(table, target);
     }
 
-    private static void checkFunction(UDFunction function, List<String> incompatibilities)
+    private static void checkFunction(Target target, UDFunction function, List<String> incompatibilities)
     {
         String element = "function " + function.name();
-        if (function.isDeterministic() || function.isMonotonic() || !function.monotonicOn().isEmpty())
+        if (!target.isDse() && (function.isDeterministic() || function.isMonotonic() || !function.monotonicOn().isEmpty()))
             incompatibilities.add(String.format("%s: DETERMINISTIC or MONOTONIC", element));
-        function.argTypes().forEach(type -> checkDataType(element, type, incompatibilities));
-        checkDataType(element, function.returnType(), incompatibilities);
+        function.argTypes().forEach(type -> checkDataType(target, element, type, incompatibilities));
+        checkDataType(target, element, function.returnType(), incompatibilities);
     }
 
-    private static void checkAggregate(UDAggregate aggregate, List<String> incompatibilities)
+    private static void checkAggregate(Target target, UDAggregate aggregate, List<String> incompatibilities)
     {
         String element = "aggregate " + aggregate.name();
-        if (aggregate.isDeterministic())
-            incompatibilities.add(String.format("%s: DETERMINISTIC", element));
-        checkNativeFunction(element, aggregate.stateFunction(), incompatibilities);
-        if (aggregate.finalFunction() != null)
-            checkNativeFunction(element, aggregate.finalFunction(), incompatibilities);
-        aggregate.argTypes().forEach(type -> checkDataType(element, type, incompatibilities));
-        checkDataType(element, aggregate.stateType(), incompatibilities);
-        checkDataType(element, aggregate.returnType(), incompatibilities);
+        if (!target.isDse())
+        {
+            if (aggregate.isDeterministic())
+                incompatibilities.add(String.format("%s: DETERMINISTIC", element));
+            checkNativeFunction(element, aggregate.stateFunction(), incompatibilities);
+            if (aggregate.finalFunction() != null)
+                checkNativeFunction(element, aggregate.finalFunction(), incompatibilities);
+        }
+        aggregate.argTypes().forEach(type -> checkDataType(target, element, type, incompatibilities));
+        checkDataType(target, element, aggregate.stateType(), incompatibilities);
+        checkDataType(target, element, aggregate.returnType(), incompatibilities);
     }
 
     private static void checkNativeFunction(String element, Function function, List<String> incompatibilities)
@@ -572,16 +744,18 @@ public final class SchemaCompatibility
             incompatibilities.add(String.format("%s: function %s", element, name));
     }
 
-    private static void checkDataType(String element, AbstractType<?> type, List<String> incompatibilities)
+    private static void checkDataType(Target target, String element, AbstractType<?> type, List<String> incompatibilities)
     {
         AbstractType<?> unwrapped = type.unwrap();
-        if (unwrapped instanceof AbstractGeometricType || unwrapped instanceof DateRangeType)
+        if ((target == Target.APACHE_5_0 && (unwrapped instanceof AbstractGeometricType || unwrapped instanceof DateRangeType))
+            || (target == Target.DSE_6_8 && unwrapped instanceof VectorType)
+            || (target == Target.DSE_6_9 && unwrapped instanceof VectorType && !(((VectorType<?>) unwrapped).elementType instanceof FloatType)))
         {
             incompatibilities.add(String.format("%s: type %s", element, unwrapped.asCQL3Type()));
             return;
         }
         for (AbstractType<?> subType : unwrapped.subTypes())
-            checkDataType(element, subType, incompatibilities);
+            checkDataType(target, element, subType, incompatibilities);
     }
 
     /**

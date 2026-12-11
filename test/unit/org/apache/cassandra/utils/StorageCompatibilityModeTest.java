@@ -114,4 +114,14 @@ public class StorageCompatibilityModeTest
             }
         }
     }
+
+    @Test
+    public void testCommitLogAndHintsMessagingVersion()
+    {
+        for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
+        {
+            int expected = mode.isDse() ? MessagingService.VERSION_3014 : mode.storageMessagingVersion();
+            assertEquals("Mode " + mode, expected, mode.commitLogAndHintsMessagingVersion());
+        }
+    }
 }

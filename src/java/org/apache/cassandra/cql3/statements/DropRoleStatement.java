@@ -76,7 +76,7 @@ public class DropRoleStatement extends AuthenticationStatement
         DatabaseDescriptor.getAuthorizer().revokeAllFrom(role);
         DatabaseDescriptor.getAuthorizer().revokeAllOn(role);
         DatabaseDescriptor.getNetworkAuthorizer().drop(role);
-        if (!DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5))
+        if (AuthKeyspace.hasCassandra5Tables())
             DatabaseDescriptor.getCIDRAuthorizer().dropCidrPermissionsForRole(role);
         return null;
     }

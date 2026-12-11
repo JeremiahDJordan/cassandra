@@ -51,6 +51,7 @@ import org.apache.cassandra.cql3.functions.UserFunction;
 import org.apache.cassandra.cql3.functions.masking.ColumnMask;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.*;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
@@ -59,6 +60,7 @@ import org.apache.cassandra.db.marshal.*;
 import org.apache.cassandra.db.partitions.*;
 import org.apache.cassandra.db.rows.*;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
@@ -110,6 +112,9 @@ public final class SchemaKeyspace
     private static final Logger logger = LoggerFactory.getLogger(SchemaKeyspace.class);
 
     private static final boolean IGNORE_CORRUPTED_SCHEMA_TABLES_PROPERTY_VALUE = IGNORE_CORRUPTED_SCHEMA_TABLES.getBoolean();
+
+    @VisibleForTesting
+    static final String DSE_STORAGE_ATTACHED_INDEX = "com.datastax.bdp.index.StorageAttachedIndex";
 
     /**
      * The tables to which we added the cdc column. This is used in {@link #makeUpdateForSchema} below to make sure we skip that
@@ -523,6 +528,123 @@ public final class SchemaKeyspace
                                                                                          AggregatesCassandra4,
                                                                                          Indexes);
 
+    // DSE 6.8 and 6.9's schema of the tables that have columns DSE doesn't have above (dse-db-all SchemaKeyspace); the
+    // other tables DSE hashes have the same columns as here
+    private static final TableMetadata TablesDse =
+        parse(TABLES,
+              "table definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "table_name text,"
+              + "bloom_filter_fp_chance double,"
+              + "caching frozen<map<text, text>>,"
+              + "cdc boolean,"
+              + "comment text,"
+              + "compaction frozen<map<text, text>>,"
+              + "compression frozen<map<text, text>>,"
+              + "crc_check_chance double,"
+              + "dclocal_read_repair_chance double,"
+              + "default_time_to_live int,"
+              + "extensions frozen<map<text, blob>>,"
+              + "flags frozen<set<text>>,"
+              + "gc_grace_seconds int,"
+              + "id uuid,"
+              + "max_index_interval int,"
+              + "memtable_flush_period_in_ms int,"
+              + "min_index_interval int,"
+              + "nodesync frozen<map<text, text>>,"
+              + "read_repair_chance double,"
+              + "additional_write_policy text,"
+              + "speculative_retry text,"
+              + "read_repair text,"
+              + "PRIMARY KEY ((keyspace_name), table_name))");
+
+    private static final TableMetadata ViewsDse =
+        parse(VIEWS,
+              "view definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "view_name text,"
+              + "base_table_id uuid,"
+              + "base_table_name text,"
+              + "where_clause text,"
+              + "bloom_filter_fp_chance double,"
+              + "caching frozen<map<text, text>>,"
+              + "cdc boolean,"
+              + "comment text,"
+              + "compaction frozen<map<text, text>>,"
+              + "compression frozen<map<text, text>>,"
+              + "crc_check_chance double,"
+              + "dclocal_read_repair_chance double,"
+              + "default_time_to_live int,"
+              + "extensions frozen<map<text, blob>>,"
+              + "gc_grace_seconds int,"
+              + "id uuid,"
+              + "include_all_columns boolean,"
+              + "max_index_interval int,"
+              + "memtable_flush_period_in_ms int,"
+              + "min_index_interval int,"
+              + "nodesync frozen<map<text, text>>,"
+              + "read_repair_chance double,"
+              + "additional_write_policy text,"
+              + "speculative_retry text,"
+              + "version int,"
+              + "read_repair text,"
+              + "PRIMARY KEY ((keyspace_name), view_name))");
+
+    // DSE's schema tables of the hidden columns of views and of DSE Graph's vertex and edge labels (DSE 6.8.66 and
+    // 6.9.26), whose updates DSE nodes also send in their schema changes, as when they drop a keyspace
+    private static final List<TableMetadata> DSE_ONLY_TABLE_METADATA =
+        ImmutableList.of(parse("hidden_columns",
+                               "hidden column definitions",
+                               "CREATE TABLE %s ("
+                               + "keyspace_name text,"
+                               + "table_name text,"
+                               + "column_name text,"
+                               + "clustering_order text,"
+                               + "column_name_bytes blob,"
+                               + "kind text,"
+                               + "position int,"
+                               + "type text,"
+                               + "required_for_liveness boolean,"
+                               + "PRIMARY KEY ((keyspace_name), table_name, column_name))"),
+                         parse("vertices",
+                               "vertex label definitions",
+                               "CREATE TABLE %s ("
+                               + "keyspace_name text,"
+                               + "table_name text,"
+                               + "label_name text,"
+                               + "PRIMARY KEY ((keyspace_name), table_name, label_name))"),
+                         parse("edges",
+                               "edge label definitions",
+                               "CREATE TABLE %s ("
+                               + "keyspace_name text,"
+                               + "table_name text,"
+                               + "label_name text,"
+                               + "from_table text,"
+                               + "from_partition_key_columns frozen<list<text>>,"
+                               + "from_clustering_columns frozen<list<text>>,"
+                               + "to_table text,"
+                               + "to_partition_key_columns frozen<list<text>>,"
+                               + "to_clustering_columns frozen<list<text>>,"
+                               + "PRIMARY KEY ((keyspace_name), table_name, label_name))"));
+
+    /** DSE's schema tables this release doesn't have by id, to read the updates of them that DSE nodes send. */
+    static final Map<TableId, TableMetadata> DSE_ONLY_TABLES = Maps.uniqueIndex(DSE_ONLY_TABLE_METADATA, table -> table.id);
+
+    // the tables DSE 6.8 and 6.9 hash for the schema version, in its order: without column_masks, which DSE doesn't
+    // have, and dropped_columns, which DSE skips; DSE's hidden_columns, vertices and edges are left out, as views and
+    // DSE Graph are removed before the upgrade
+    private static final List<TableMetadata> DSE_DIGEST_TABLE_METADATA = ImmutableList.of(Columns,
+                                                                                        Triggers,
+                                                                                        Types,
+                                                                                        Functions,
+                                                                                        Aggregates,
+                                                                                        Indexes,
+                                                                                        TablesDse,
+                                                                                        ViewsDse,
+                                                                                        Keyspaces);
+
     /**
      * Returns the list of schema table metadata based on current storage compatibility mode.
      */
@@ -740,30 +862,43 @@ public final class SchemaKeyspace
      * will be converted into UUID which would act as content-based version of the schema.
      * While this node uses Apache's schema columns (see {@link ApacheUpgradePath#usesApacheSchemaColumns()}), only the
      * columns of Apache Cassandra 5.0's schema tables are read, so that the digest equals the one Apache Cassandra 5.0
-     * nodes compute.
+     * nodes compute. While it uses DSE's (see {@link ApacheUpgradePath#mayHaveDseModeNodes()}), the tables DSE 6.8 and
+     * 6.9 hash are read in DSE's order over DSE's columns, so that the digest equals the one DSE nodes compute.
      */
     public static UUID calculateSchemaDigest()
     {
         Digest digest = Digest.forSchema();
+        if (ApacheUpgradePath.mayHaveDseModeNodes())
+        {
+            for (TableMetadata dseTable : DSE_DIGEST_TABLE_METADATA)
+                digest(getReadCommandForTableSchema(dseTable), digest);
+            return UUID.nameUUIDFromBytes(digest.digest());
+        }
+
         boolean cassandra5Columns = ApacheUpgradePath.usesApacheSchemaColumns();
         for (String table : ALL)
         {
             ReadCommand cmd = cassandra5Columns ? getCassandra5ColumnsReadCommandForTableSchema(table)
                                                 : getReadCommandForTableSchema(table);
-            try (ReadExecutionController executionController = cmd.executionController();
-                 PartitionIterator schema = cmd.executeInternal(executionController))
+            digest(cmd, digest);
+        }
+        return UUID.nameUUIDFromBytes(digest.digest());
+    }
+
+    private static void digest(ReadCommand cmd, Digest digest)
+    {
+        try (ReadExecutionController executionController = cmd.executionController();
+             PartitionIterator schema = cmd.executeInternal(executionController))
+        {
+            while (schema.hasNext())
             {
-                while (schema.hasNext())
+                try (RowIterator partition = schema.next())
                 {
-                    try (RowIterator partition = schema.next())
-                    {
-                        if (!isSystemKeyspaceSchemaPartition(partition.partitionKey()))
-                            RowIterators.digest(partition, digest);
-                    }
+                    if (!isSystemKeyspaceSchemaPartition(partition.partitionKey()))
+                        RowIterators.digest(partition, digest);
                 }
             }
         }
-        return UUID.nameUUIDFromBytes(digest.digest());
     }
 
     /**
@@ -787,13 +922,22 @@ public final class SchemaKeyspace
 
     private static ReadCommand getCassandra5ColumnsReadCommandForTableSchema(String schemaTableName)
     {
-        TableMetadata metadata = getSchemaCFS(schemaTableName).metadata();
         TableMetadata cassandra5Table = CASSANDRA_5_TABLE_METADATA.stream()
                                                                   .filter(table -> table.name.equals(schemaTableName))
                                                                   .findFirst()
                                                                   .orElseThrow(() -> new IllegalStateException("No Apache Cassandra 5.0 layout for " + schemaTableName));
+        return getReadCommandForTableSchema(cassandra5Table);
+    }
+
+    /**
+     * @param layout another release's layout of a schema table
+     * @return a read of the schema table over the columns of that layout
+     */
+    private static ReadCommand getReadCommandForTableSchema(TableMetadata layout)
+    {
+        TableMetadata metadata = getSchemaCFS(layout.name).metadata();
         RegularAndStaticColumns.Builder columns = RegularAndStaticColumns.builder();
-        for (ColumnMetadata column : cassandra5Table.regularAndStaticColumns())
+        for (ColumnMetadata column : layout.regularAndStaticColumns())
             columns.add(metadata.getColumn(column.name));
         return PartitionRangeReadCommand.create(metadata,
                                                 FBUtilities.nowInSeconds(),
@@ -808,7 +952,10 @@ public final class SchemaKeyspace
         Map<DecoratedKey, Mutation.PartitionUpdateCollector> mutationMap = new HashMap<>();
 
         for (String table : ALL)
-            convertSchemaToMutations(mutationMap, table);
+        {
+            if (!table.equals(COLUMN_MASKS) || !ApacheUpgradePath.mayHaveDseModeNodes())
+                convertSchemaToMutations(mutationMap, table);
+        }
 
         return mutationMap.values().stream().map(Mutation.PartitionUpdateCollector::build).collect(Collectors.toList());
     }
@@ -908,7 +1055,10 @@ public final class SchemaKeyspace
                                                  .timestamp(timestamp);
 
         for (TableMetadata schemaTable : allTableMetadata())
-            builder.update(schemaTable).delete();
+        {
+            if (schemaTable != ColumnMasks || !ApacheUpgradePath.mayHaveDseModeNodes())
+                builder.update(schemaTable).delete();
+        }
 
         return builder;
     }
@@ -977,8 +1127,8 @@ public final class SchemaKeyspace
                .add("memtable_flush_period_in_ms", params.memtableFlushPeriodInMs)
                .add("min_index_interval", params.minIndexInterval)
                .add("read_repair_chance", 0.0) // no longer used, left for drivers' sake
-               .add("speculative_retry", params.speculativeRetry.toString())
-               .add("additional_write_policy", params.additionalWritePolicy.toString())
+               .add("speculative_retry", speculativeRetryText(params.speculativeRetry))
+               .add("additional_write_policy", speculativeRetryText(params.additionalWritePolicy))
                .add("crc_check_chance", params.crcCheckChance)
                .add("caching", params.caching.asMap())
                .add("compaction", params.compaction.asMap())
@@ -1022,6 +1172,15 @@ public final class SchemaKeyspace
         {
             builder.add("auto_repair", params.autoRepair.asMap());
         }
+    }
+
+    /**
+     * A speculative retry policy as it is written to the schema tables: NEVER as NONE while this node uses DSE's schema
+     * columns (see {@link ApacheUpgradePath#mayHaveDseModeNodes()}), as DSE reads only that name of it.
+     */
+    private static String speculativeRetryText(SpeculativeRetryPolicy policy)
+    {
+        return policy.kind() == SpeculativeRetryPolicy.Kind.NEVER && ApacheUpgradePath.mayHaveDseModeNodes() ? "NONE" : policy.toString();
     }
 
     private static void addAlterTableToSchemaMutation(TableMetadata oldTable, TableMetadata newTable, Mutation.SimpleBuilder builder)
@@ -1148,7 +1307,7 @@ public final class SchemaKeyspace
             // since those won't know what to do with the mask mutations. Thus, we don't support DDM on those keyspaces.
             assert mask == null : "Dynamic data masking shouldn't be used on system distributed keyspaces";
         }
-        else
+        else if (!ApacheUpgradePath.mayHaveDseModeNodes())
         {
             Row.SimpleBuilder maskBuilder = builder.update(ColumnMasks).row(table.name, column.name.toString());
 
@@ -1704,6 +1863,12 @@ public final class SchemaKeyspace
         String name = row.getString("index_name");
         IndexMetadata.Kind type = IndexMetadata.Kind.valueOf(row.getString("kind"));
         Map<String, String> options = row.getFrozenTextMap("options");
+        // DSE takes this other name of SAI in CREATE INDEX and may have stored it as typed
+        if (DSE_STORAGE_ATTACHED_INDEX.equalsIgnoreCase(options.get(IndexTarget.CUSTOM_INDEX_OPTION_NAME)))
+        {
+            options = new HashMap<>(options);
+            options.put(IndexTarget.CUSTOM_INDEX_OPTION_NAME, StorageAttachedIndex.class.getCanonicalName());
+        }
         return IndexMetadata.fromSchemaMetadata(name, type, options);
     }
 
@@ -1988,6 +2153,36 @@ public final class SchemaKeyspace
         {
             mergedRows.remove();
         }
+    }
+
+    /**
+     * The tables of {@code keyspace} that writing its definition at {@code timestamp} doesn't create whole, as a newer
+     * drop of the table shadows its row or the rows of some of its columns.
+     */
+    public static Tables tablesDroppedAfter(KeyspaceMetadata keyspace, long timestamp)
+    {
+        mergedRows.set(new MergedRows(Collections.singleton(makeCreateKeyspaceMutation(keyspace, timestamp).build()), false));
+        try
+        {
+            return keyspace.tables.filter(table -> !isWhole(table));
+        }
+        finally
+        {
+            mergedRows.remove();
+        }
+    }
+
+    private static boolean isWhole(TableMetadata table)
+    {
+        String tableQuery = format("SELECT table_name FROM %s.%s WHERE keyspace_name = ? AND table_name = ?", SchemaConstants.SCHEMA_KEYSPACE_NAME, TABLES);
+        if (query(tableQuery, table.keyspace, table.name).isEmpty())
+            return false;
+
+        String columnsQuery = format("SELECT column_name FROM %s.%s WHERE keyspace_name = ? AND table_name = ?", SchemaConstants.SCHEMA_KEYSPACE_NAME, COLUMNS);
+        Set<String> columns = new HashSet<>();
+        for (UntypedResultSet.Row row : query(columnsQuery, table.keyspace, table.name))
+            columns.add(row.getString("column_name"));
+        return Iterables.all(table.columns(), column -> columns.contains(column.name.toString()));
     }
 
     static Keyspaces fetchKeyspaces(Set<String> toFetch)

@@ -235,6 +235,14 @@ public class V1OnDiskFormat implements OnDiskFormat
         if (isVectorDataComponent(context, component.componentType()))
             return;
 
+        // DSE 6.8 writes the terms of an index on long values with a footer checksum that doesn't match them, and leaves
+        // the completion marker empty
+        IndexComponents.ForRead group = component.parent();
+        IndexComponentType marker = group.completionMarkerComponent();
+        if (component.componentType() == IndexComponentType.TERMS_DATA && group.version() == Version.AA
+            && group.has(marker) && group.get(marker).file().length() == 0)
+            checksum = false;
+
         Version earliest = getExpectedEarliestVersion(context, component.componentType());
         try (IndexInput input = component.openInput())
         {

@@ -213,6 +213,25 @@ public abstract class UnfilteredRowIterators
      */
     public static void digest(UnfilteredRowIterator iterator, Digest digest, int version)
     {
+        digestBeforeRows(iterator, digest);
+
+        while (iterator.hasNext())
+        {
+            Unfiltered unfiltered = iterator.next();
+            unfiltered.digest(digest);
+        }
+    }
+
+    /**
+     * Digests what {@link #digest} digests of the partition before its rows. DSE 6.8 and 6.9 digest nothing of a
+     * partition without a deletion, static row or rows, which their reads return, and the static columns only with a
+     * static row that isn't empty (see {@link Digest#digestsAsDse()}).
+     */
+    public static void digestBeforeRows(UnfilteredRowIterator iterator, Digest digest)
+    {
+        if (digest.digestsAsDse() && iterator.isEmpty())
+            return;
+
         digest.update(iterator.partitionKey().getKey());
         iterator.partitionLevelDeletion().digest(digest);
         iterator.columns().regulars.digest(digest);
@@ -226,16 +245,10 @@ public abstract class UnfilteredRowIterators
         // (since again, the columns could be different without the information represented by the iterator being
         // different), but removing them entirely is stricly speaking a breaking change (it would create mismatches on
         // upgrade) so we can only do on the next protocol version bump.
-        if (iterator.staticRow() != Rows.EMPTY_STATIC_ROW)
+        if (digest.digestsAsDse() ? !iterator.staticRow().isEmpty() : iterator.staticRow() != Rows.EMPTY_STATIC_ROW)
             iterator.columns().statics.digest(digest);
         digest.updateWithBoolean(iterator.isReverseOrder());
         iterator.staticRow().digest(digest);
-
-        while (iterator.hasNext())
-        {
-            Unfiltered unfiltered = iterator.next();
-            unfiltered.digest(digest);
-        }
     }
 
     /**

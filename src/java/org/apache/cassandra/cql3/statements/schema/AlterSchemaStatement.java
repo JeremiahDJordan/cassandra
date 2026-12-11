@@ -23,12 +23,15 @@ import java.util.Set;
 import java.util.function.Function;
 
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 
 import org.apache.cassandra.auth.AuthenticatedUser;
 import org.apache.cassandra.auth.IResource;
+import org.apache.cassandra.auth.Permission;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.statements.PermissionsManagementStatement;
 import org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -135,6 +138,12 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
 
         validateKeyspaceName(keyspaceName, AlterSchemaStatement::ire);
 
+        List<InetAddressAndPort> missing = ApacheUpgradePath.membersMissingSchemaChanges();
+        if (!locally && !missing.isEmpty())
+            throw ire("Refused in %s while the members %s are down or of unknown version: DSE nodes don't answer the schema " +
+                      "pulls of the nodes of this release, which get a change they missed only from each other. Retry once " +
+                      "every node is up.", ApacheUpgradePath.dsePathDescription(), missing);
+
         List<InetAddressAndPort> withoutModes = ApacheUpgradePath.membersWithoutModes();
         if (!withoutModes.isEmpty())
             throw ire("Refused while the Apache upgrade path is active, as the members %s don't advertise their " +
@@ -143,7 +152,11 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
                       "Cassandra node, or retry once these nodes advertise their mode.",
                       withoutModes, MessagingService.VERSION_50, StorageCompatibilityMode.CASSANDRA_5);
 
-        SchemaTransformation transformation = ApacheUpgradePath.checksSchemaChanges() ? compatibleWithApache() : this;
+        SchemaTransformation transformation = this;
+        if (ApacheUpgradePath.checksSchemaChanges())
+            transformation = compatibleWith(SchemaCompatibility.Target.APACHE_5_0, "while the Apache upgrade path is active");
+        else if (ApacheUpgradePath.mayHaveDseModeNodes())
+            transformation = compatibleWith(ApacheUpgradePath.dseSchemaTarget(), "in " + ApacheUpgradePath.dsePathDescription());
         SchemaTransformationResult result = Schema.instance.transform(transformation, locally);
 
         clientWarnings(result.diff).forEach(ClientWarn.instance::warn);
@@ -166,17 +179,17 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
     }
 
     /**
-     * This statement's transformation, refused when its result has elements Apache Cassandra 5.0 doesn't read or
-     * accept.
+     * This statement's transformation, refused when its result has elements {@code target} doesn't read or accept.
+     *
+     * @param when when the refusal applies, such as "while the Apache upgrade path is active"
      */
-    private SchemaTransformation compatibleWithApache()
+    private SchemaTransformation compatibleWith(SchemaCompatibility.Target target, String when)
     {
         return schema -> {
             Keyspaces after = apply(schema);
-            List<String> incompatibilities = SchemaCompatibility.incompatibilities(schema, after);
+            List<String> incompatibilities = SchemaCompatibility.incompatibilities(target, schema, after);
             if (!incompatibilities.isEmpty())
-                throw ire("Refused while the Apache upgrade path is active, as Apache Cassandra 5.0 doesn't support: %s",
-                          String.join("; ", incompatibilities));
+                throw ire("Refused %s, as %s doesn't support: %s", when, target, String.join("; ", incompatibilities));
             return after;
         };
     }
@@ -191,11 +204,13 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
 
     private void grantPermissionsOnResource(IResource resource, AuthenticatedUser user)
     {
+        // as GRANT ALL
+        Set<Permission> permissions = Sets.difference(resource.applicablePermissions(), PermissionsManagementStatement.notInAll());
         try
         {
             DatabaseDescriptor.getAuthorizer()
                               .grant(AuthenticatedUser.SYSTEM_USER,
-                                     resource.applicablePermissions(),
+                                     permissions,
                                      resource,
                                      user.getPrimaryRole());
         }

@@ -120,6 +120,8 @@ public class DseGossipTest
         states.put(ApplicationState.INDEX_STATUS, value("{}", 8));
         states.put(ApplicationState.X10, value("mode=DSE_6_9;compat=DSE_6_9", 9));
         states.put(ApplicationState.HOST_ID, value("55771b40-b5c1-4123-94e5-8af8ce644812", 10));
+        // DSE's schema compatibility version, which a node in a DSE mode advertises
+        states.put(ApplicationState.X6, value("2", 11));
         state.addApplicationStates(states);
 
         Map<Integer, VersionedValue> expected = new HashMap<>();
@@ -132,6 +134,7 @@ public class DseGossipTest
         expected.put(11, value(Integer.toString(current_version), 5));
         expected.put(21, value("0.5", 7));
         expected.put(12, value("55771b40-b5c1-4123-94e5-8af8ce644812", 10));
+        expected.put(20, value("2", 11));
         // our states that DSE doesn't define, in DSE's padding states
         expected.put(22, value("NORMAL,-660323125693613959", 30));
         expected.put(23, value("127.0.0.2:7000", 2));

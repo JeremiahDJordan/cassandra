@@ -141,6 +141,8 @@ options {
             return Collections.emptySet();
         Set<Permission> filtered = new HashSet<>(permissions);
         filtered.retainAll(resource.applicablePermissions());
+        if (permissions == Permission.ALL)
+            filtered.removeAll(PermissionsManagementStatement.notInAll());
         if (filtered.isEmpty())
             addRecognitionError("Resource type " + resource.getClass().getSimpleName() +
                                     " does not support any of the requested permissions");

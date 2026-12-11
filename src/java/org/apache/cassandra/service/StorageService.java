@@ -186,6 +186,7 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.repair.RepairCoordinator;
 import org.apache.cassandra.repair.SharedContext;
+import org.apache.cassandra.nodes.DseTruncationRecords;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.repair.autorepair.AutoRepairUtils;
 import org.apache.cassandra.repair.messages.RepairOption;
@@ -195,11 +196,13 @@ import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.ReplicationParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.schema.SchemaTransformations;
 import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
+import org.apache.cassandra.schema.Tables;
 import org.apache.cassandra.schema.ViewMetadata;
 import org.apache.cassandra.service.disk.usage.DiskUsageBroadcaster;
 import org.apache.cassandra.service.paxos.Paxos;
@@ -1516,14 +1519,14 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         {
             if (setUpSchema)
             {
-                Schema.instance.transform(SchemaTransformations.updateSystemKeyspace(AuthKeyspace.metadata(), AuthKeyspace.GENERATION));
+                setUpSystemKeyspace(AuthKeyspace.metadata(), AuthKeyspace.GENERATION);
             }
 
             DatabaseDescriptor.getRoleManager().setup();
             DatabaseDescriptor.getAuthenticator().setup();
             DatabaseDescriptor.getAuthorizer().setup();
             DatabaseDescriptor.getNetworkAuthorizer().setup();
-            if (!DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5))
+            if (AuthKeyspace.hasCassandra5Tables())
                 DatabaseDescriptor.getCIDRAuthorizer().setup();
             AuthCacheService.initializeAndRegisterCaches();
             Schema.instance.registerListener(new AuthSchemaChangeListener());
@@ -1564,9 +1567,27 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     @VisibleForTesting
     public void setUpDistributedSystemKeyspaces()
     {
-        Schema.instance.transform(SchemaTransformations.updateSystemKeyspace(TraceKeyspace.metadata(), TraceKeyspace.GENERATION));
-        Schema.instance.transform(SchemaTransformations.updateSystemKeyspace(SystemDistributedKeyspace.metadata(), SystemDistributedKeyspace.GENERATION));
-        Schema.instance.transform(SchemaTransformations.updateSystemKeyspace(AuthKeyspace.metadata(), AuthKeyspace.GENERATION));
+        setUpSystemKeyspace(TraceKeyspace.metadata(), TraceKeyspace.GENERATION);
+        setUpSystemKeyspace(SystemDistributedKeyspace.metadata(), SystemDistributedKeyspace.GENERATION);
+        setUpSystemKeyspace(AuthKeyspace.metadata(), AuthKeyspace.GENERATION);
+    }
+
+    /**
+     * Brings a replicated system keyspace to this release's definition at its generation, except that a node on the DSE
+     * upgrade path (see {@link ApacheUpgradePath#isOnDsePath()}) keeps the definition DSE wrote until it runs in NONE:
+     * the additions would change the schema version DSE nodes compute and reach their schema. A table that a drop newer
+     * than the generation shadows, as DSE lets clients drop some of these tables, is added at the current time.
+     */
+    @VisibleForTesting
+    static void setUpSystemKeyspace(KeyspaceMetadata keyspace, long generation)
+    {
+        if (ApacheUpgradePath.isOnDsePath() && Schema.instance.getKeyspaceMetadata(keyspace.name) != null)
+            return;
+        Tables dropped = SchemaKeyspace.tablesDroppedAfter(keyspace, generation);
+        KeyspaceMetadata kept = keyspace.withSwapped(keyspace.tables.filter(table -> dropped.getNullable(table.name) == null));
+        Schema.instance.transform(SchemaTransformations.updateSystemKeyspace(kept, generation));
+        for (TableMetadata table : dropped)
+            Schema.instance.transform(SchemaTransformations.addTable(table, true));
     }
 
     public boolean isJoined()
@@ -6250,6 +6271,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
             // wait for miscellaneous tasks like sstable and commitlog segment deletion
             ColumnFamilyStore.shutdownPostFlushExecutor();
+
+            // last, so that the drain isn't reported complete if it fails
+            DseTruncationRecords.mirror();
 
             try
             {

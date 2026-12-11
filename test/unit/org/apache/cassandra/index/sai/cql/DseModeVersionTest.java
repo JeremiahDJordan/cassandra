@@ -81,7 +81,7 @@ public class DseModeVersionTest extends SAITester
     private void testBuildAndFlush(StorageCompatibilityMode mode, Version expected)
     {
         DatabaseDescriptor.setStorageCompatibilityMode(mode);
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
         execute("INSERT INTO %s (k, v) VALUES (0, 0)");
         flush();
         createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");

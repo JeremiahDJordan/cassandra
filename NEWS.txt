@@ -161,6 +161,22 @@ It is tested against Apache Cassandra 5.0.9 and the latest 5.0.x at release time
     - Commit log replay follows commit_failure_policy as on Apache; skipped mutations are lost. Index status values over
       65535 bytes aren't gossiped at messaging version 13.
 
+UPGRADING FROM DSE 6.8 AND 6.9: STORAGE COMPATIBILITY MODES DSE_6_8 AND DSE_6_9
+===============================================================================
+
+A cluster of DSE 6.8.65 or a later 6.8 release, or 6.9.26 or a later 6.9 release, upgrades in place one node at a time:
+each node starts in the new storage_compatibility_mode DSE_6_8 (from 6.8) or DSE_6_9 (from 6.9), then the cluster moves
+to UPGRADING, then to NONE. In the DSE modes a node writes sstables, SAI indexes, batches, Paxos state, system tables,
+commit log segments and hints that DSE reads, computes its schema version as DSE does, and talks to DSE nodes, so DSE
+and upgraded nodes can run in the cluster together and a node in a DSE mode can go back to the DSE release it came from.
+There is no going back to DSE once any node has run in UPGRADING. Other DSE releases are untested. The procedure is in
+the "Upgrading from DSE" page, doc/modules/cassandra/pages/managing/operating/upgrading_from_dse.adoc: what to remove or
+turn off on DSE before the first node (among them DSE Search, DSE Graph, Analytics, NodeSync, the backup service, SASI
+indexes, transparent data encryption, materialized views and access restrictions), the settings DSE nodes need
+(-Ddse.disable_endpoint_group_range_reads=true with SAI indexes), the cassandra.yaml of this release, each node's
+upgrade, which schema changes the cluster takes while DSE nodes remain, what it can't do until every node runs in NONE
+with one schema version, such as repair, and going back.
+
 UPGRADING FROM HCD 1.2 (HCD-632)
 ================================
 
