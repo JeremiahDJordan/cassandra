@@ -20,6 +20,7 @@ package org.apache.cassandra.service;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CancellationException;
@@ -46,13 +47,16 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.inject.Expression;
 import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.utils.concurrent.Refs;
 import org.slf4j.LoggerFactory;
 
 import static org.apache.cassandra.inject.ActionBuilder.newActionBuilder;
@@ -78,6 +82,7 @@ public class StorageServiceDrainTest
     private static ListAppender<ILoggingEvent> logAppender;
     private static ColumnFamilyStore cfs;
     private static volatile Runnable readMeterSync;
+    private static volatile Refs<SSTableReader> obsoleteSSTableRefs;
 
     @BeforeClass
     public static void startup() throws IOException
@@ -129,6 +134,12 @@ public class StorageServiceDrainTest
         }
     }
 
+    public static void releaseObsoleteSSTables()
+    {
+        obsoleteSSTableRefs.release();
+        LifecycleTransaction.waitForDeletions();
+    }
+
     @Test
     public void testDrain() throws Throwable
     {
@@ -138,6 +149,25 @@ public class StorageServiceDrainTest
         assertFalse("Service should not be draining initially", StorageService.instance.isDraining());
         assertTrue("Gossiper should be enabled initially", Gossiper.instance.isEnabled());
         assertFalse("Mutation executors should not be terminated initially", Stage.areMutationExecutorsTerminated());
+
+        // the last references to sstables obsoleted by a compaction are released after drain's final write barrier
+        for (String key : new String[]{ "compactedkey1", "compactedkey2" })
+        {
+            new RowUpdateBuilder(cfs.metadata.get(), 0, key)
+                    .clustering("testcol")
+                    .add("val", ByteBuffer.wrap("testvalue".getBytes()))
+                    .build()
+                    .apply();
+            cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+        }
+        List<SSTableReader> obsoleteSSTables = new ArrayList<>(cfs.getLiveSSTables());
+        assertEquals(2, obsoleteSSTables.size());
+        obsoleteSSTableRefs = Refs.ref(obsoleteSSTables);
+        cfs.forceMajorCompaction();
+        Injections.inject(Injections.newCustom("release_obsolete_sstables_after_write_barrier")
+                                    .add(newInvokePoint().onClass(StorageService.class).onMethod("drain").atInvoke(Stage.class.getName() + ".shutdownAndAwaitMutatingExecutors"))
+                                    .add(newActionBuilder().actions().doAction(expr(StorageServiceDrainTest.class.getName()).method("releaseObsoleteSSTables").args()))
+                                    .build());
 
         // the read meter sync of a flushed sstable comes due after drain's final write barrier
         Injections.inject(Injections.newCustom("capture_read_meter_sync")
@@ -241,5 +271,8 @@ public class StorageServiceDrainTest
                 .map(ILoggingEvent::getFormattedMessage)
                 .collect(Collectors.toList());
         assertTrue("Should log no errors: " + errorMessages, errorMessages.isEmpty());
+
+        for (SSTableReader sstable : obsoleteSSTables)
+            assertFalse("Obsolete sstable should be deleted: " + sstable, sstable.descriptor.fileFor(Component.DATA).exists());
     }
 }
