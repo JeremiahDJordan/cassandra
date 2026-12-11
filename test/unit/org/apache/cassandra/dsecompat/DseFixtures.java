@@ -187,6 +187,55 @@ public final class DseFixtures
     }
 
     /**
+     * Single DSE nodes with materialized views in keyspace {@code v}, of cluster {@code dse_fixture}, DC {@code dc1},
+     * rack {@code rack1} and one token, whose files {@link #viewsNodeDirectory} holds, with the schema version each
+     * gossiped when it was drained.
+     */
+    public enum DseViewsNode
+    {
+        DSE_6_8_66("dse-6.8.66", "b2461fb3-d724-3d98-a7c8-15c87e4d7687", "1340326297122284446"),
+        DSE_6_9_26("dse-6.9.26", "72d6cd33-3d0a-3de8-987c-bd8abaf8ec84", "1054942250772450058");
+
+        public final String dir;
+        public final UUID schemaVersion;
+        public final String token;
+
+        DseViewsNode(String dir, String schemaVersion, String token)
+        {
+            this.dir = dir;
+            this.schemaVersion = UUID.fromString(schemaVersion);
+            this.token = token;
+        }
+    }
+
+    /**
+     * What a single DSE node with views left after a drain: the data directories of its {@code system_schema} and of
+     * keyspace {@code v}, those of {@code system.built_views} and {@code system.view_builds_in_progress}, and
+     * {@code nodes/local} of its metadata directory.
+     */
+    public static Path viewsNodeDirectory(DseViewsNode node)
+    {
+        return existing(ROOT.resolve("views").resolve(node.dir));
+    }
+
+    /**
+     * The writes the DSE nodes with views made to {@code v.t1} and {@code v.lt}, as statements on {@code table}:
+     * a {@code -- flush} line flushes keyspace {@code v}, a {@code -- sleep <seconds>} line waits.
+     */
+    public static List<String> viewsWrites(String table) throws IOException
+    {
+        List<String> lines = new ArrayList<>();
+        for (String line : Files.readAllLines(existing(ROOT.resolve("views").resolve("writes.cql"))))
+        {
+            if (line.equals("-- flush") || line.startsWith("-- sleep "))
+                lines.add(line);
+            else if (!line.isEmpty() && !line.startsWith("--"))
+                lines.add(line.replace("v.t1 ", "v." + table + ' '));
+        }
+        return lines;
+    }
+
+    /**
      * Gives {@code system_auth.role_permissions} the columns DSE's has, {@code restricted} and {@code grantables}, as
      * on a node that loaded DSE's schema.
      */

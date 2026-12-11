@@ -24,6 +24,7 @@ import java.util.stream.Collectors;
 import com.google.common.collect.Iterators;
 import com.google.common.collect.PeekingIterator;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -33,6 +34,8 @@ import org.apache.cassandra.db.rows.*;
 import org.apache.cassandra.db.partitions.*;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CompositeType;
+import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 /**
  * Creates the updates to apply to a view given the existing rows in the base
@@ -53,9 +56,21 @@ public class ViewUpdateGenerator
     private final ByteBuffer[] basePartitionKey;
 
     private final TableMetadata viewMetadata;
-    private final boolean baseEnforceStrictLiveness;
+    private final RowPurger baseRowPurger;
+    // whether the view is in DSE's format, which gets its updates as DSE 6.7 and later generate them
+    private final boolean dseFormat;
+    // in NONE, a dead cell of a view key column counts as missing, as for views of this release's format; DSE compares
+    // its value, and a new empty value over it can then update the view row with only the changed cells
+    private final boolean deadKeyCellsMissing;
+    // for a view in DSE's format, the view column of each base column, null when none, and the view's filter on it
+    private final Map<ColumnMetadata, ColumnMetadata> physicalColumns;
+    private final Map<ColumnMetadata, List<RowFilter.Expression>> filteredExpressions;
 
     private final Map<DecoratedKey, PartitionUpdate.Builder> updates = new HashMap<>();
+    // the updates that go to every replica of the view, as DSE sends them: the deletions of old entries, and the other
+    // updates too when updatesToAllReplicas; null when none do
+    private final Map<DecoratedKey, PartitionUpdate.Builder> allReplicaUpdates;
+    private final boolean updatesToAllReplicas;
 
     // Reused internally to build a new entry
     private final ByteBuffer[] currentViewEntryPartitionKey;
@@ -83,21 +98,32 @@ public class ViewUpdateGenerator
      * we'll handle updates for.
      * @param nowInSec the current time in seconds. Used to decide if data are live or not
      * and as base reference for new deletions.
+     * @param oldEntryDeletionsToAllReplicas whether the deletions of old entries go to every replica of the view (see
+     * {@link #generateAllReplicaUpdates()}).
+     * @param updatesToAllReplicas whether the other updates do too, which needs oldEntryDeletionsToAllReplicas.
      */
-    public ViewUpdateGenerator(View view, DecoratedKey basePartitionKey, long nowInSec)
+    public ViewUpdateGenerator(View view, DecoratedKey basePartitionKey, long nowInSec, boolean oldEntryDeletionsToAllReplicas, boolean updatesToAllReplicas)
     {
+        assert oldEntryDeletionsToAllReplicas || !updatesToAllReplicas;
         this.view = view;
         this.nowInSec = nowInSec;
 
         this.baseMetadata = view.getDefinition().baseTableMetadata();
-        this.baseEnforceStrictLiveness = baseMetadata.enforceStrictLiveness();
+        this.baseRowPurger = baseMetadata.rowPurger();
         this.baseDecoratedKey = basePartitionKey;
         this.basePartitionKey = extractKeyComponents(basePartitionKey, baseMetadata.partitionKeyType);
 
         this.viewMetadata = Schema.instance.getTableMetadata(view.getDefinition().metadata.id);
+        this.dseFormat = view.getDefinition().isDseFormat();
+        this.deadKeyCellsMissing = dseFormat && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.NONE;
+        this.physicalColumns = dseFormat ? new HashMap<>() : null;
+        this.filteredExpressions = dseFormat ? new HashMap<>() : null;
+        this.allReplicaUpdates = oldEntryDeletionsToAllReplicas ? new HashMap<>() : null;
+        this.updatesToAllReplicas = updatesToAllReplicas;
 
         this.currentViewEntryPartitionKey = new ByteBuffer[viewMetadata.partitionKeyColumns().size()];
-        this.currentViewEntryBuilder = PartitionUpdate.rowBuilder(viewMetadata, false, true);
+        // the hidden columns sort before the others, unlike the base columns they come from
+        this.currentViewEntryBuilder = PartitionUpdate.rowBuilder(viewMetadata, false, !dseFormat);
     }
 
     private static ByteBuffer[] extractKeyComponents(DecoratedKey partitionKey, AbstractType<?> type)
@@ -149,11 +175,23 @@ public class ViewUpdateGenerator
     }
 
     /**
+     * Returns the updates that go to every replica of the view, which aren't in {@link #generateViewUpdates()}.
+     */
+    public Collection<PartitionUpdate> generateAllReplicaUpdates()
+    {
+        if (allReplicaUpdates == null)
+            return Collections.emptyList();
+        return allReplicaUpdates.values().stream().map(PartitionUpdate.Builder::build).collect(Collectors.toList());
+    }
+
+    /**
      * Clears the current state so that the generator may be reused.
      */
     public void clear()
     {
         updates.clear();
+        if (allReplicaUpdates != null)
+            allReplicaUpdates.clear();
     }
 
     /**
@@ -181,19 +219,22 @@ public class ViewUpdateGenerator
             }
         }
 
-        assert view.baseNonPKColumnsInViewPK.size() <= 1 : "We currently only support one base non-PK column in the view PK";
-
         if (view.baseNonPKColumnsInViewPK.isEmpty())
         {
             // The view entry is necessarily the same pre and post update.
 
             // Note that we allow existingBaseRow to be null and treat it as empty (see MultiViewUpdateBuilder.generateViewsMutations).
-            boolean existingHasLiveData = existingBaseRow != null && existingBaseRow.hasLiveData(nowInSec, baseEnforceStrictLiveness);
-            boolean mergedHasLiveData = mergedBaseRow.hasLiveData(nowInSec, baseEnforceStrictLiveness);
+            boolean existingHasLiveData = existingBaseRow != null && existingBaseRow.hasLiveData(nowInSec, baseRowPurger);
+            boolean mergedHasLiveData = mergedBaseRow.hasLiveData(nowInSec, baseRowPurger);
             return existingHasLiveData
                  ? (mergedHasLiveData ? UpdateAction.UPDATE_EXISTING : UpdateAction.DELETE_OLD)
                  : (mergedHasLiveData ? UpdateAction.NEW_ENTRY : UpdateAction.NONE);
         }
+
+        if (dseFormat)
+            return dseFormatUpdateAction(existingBaseRow, mergedBaseRow);
+
+        assert view.baseNonPKColumnsInViewPK.size() <= 1 : "We currently only support one base non-PK column in the view PK";
 
         ColumnMetadata baseColumn = view.baseNonPKColumnsInViewPK.get(0);
         assert !baseColumn.isComplex() : "A complex column couldn't be part of the view PK";
@@ -216,6 +257,32 @@ public class ViewUpdateGenerator
              : UpdateAction.SWITCH_ENTRY;
     }
 
+    /**
+     * The update action of a view in DSE's format with regular base columns in its primary key, as DSE decides it: from
+     * these columns, in the view's order, the first that changes deciding; in NONE, a dead cell of such a column counts
+     * as missing.
+     */
+    private UpdateAction dseFormatUpdateAction(Row existingBaseRow, Row mergedBaseRow)
+    {
+        boolean existed = true;
+        for (ColumnMetadata baseColumn : view.columns().regularBaseColumnsInViewPrimaryKey())
+        {
+            assert !baseColumn.isComplex() : "A complex column couldn't be part of the view PK";
+            Cell<?> before = existingBaseRow == null ? null : existingBaseRow.getCell(baseColumn);
+            Cell<?> after = mergedBaseRow.getCell(baseColumn);
+            if (!isLive(after))
+                return isLive(before) ? UpdateAction.DELETE_OLD : UpdateAction.NONE;
+            if (before == null || (deadKeyCellsMissing && !isLive(before)))
+            {
+                existed = false;
+                continue;
+            }
+            if (baseColumn.cellValueType().compare(before.buffer(), after.buffer()) != 0)
+                return UpdateAction.SWITCH_ENTRY;
+        }
+        return existed ? UpdateAction.UPDATE_EXISTING : UpdateAction.NEW_ENTRY;
+    }
+
     private boolean matchesViewFilter(Row baseRow)
     {
         return view.matchesViewFilter(baseDecoratedKey, baseRow, nowInSec);
@@ -236,6 +303,23 @@ public class ViewUpdateGenerator
         // Before create a new entry, make sure it matches the view filter
         if (!matchesViewFilter(baseRow))
             return;
+
+        if (dseFormat)
+        {
+            if (!hasViewKeyCells(baseRow))
+                return;
+            startNewUpdate(baseRow);
+            currentViewEntryBuilder.addPrimaryKeyLivenessInfo(baseRow.primaryKeyLivenessInfo());
+            currentViewEntryBuilder.addRowDeletion(baseRow.deletion());
+            for (ColumnData data : baseRow)
+            {
+                ColumnMetadata viewColumn = physicalColumn(data.column());
+                if (viewColumn != null)
+                    addColumnData(viewColumn, data);
+            }
+            submitUpdate();
+            return;
+        }
 
         startNewUpdate(baseRow);
         currentViewEntryBuilder.addPrimaryKeyLivenessInfo(computeLivenessInfoForEntry(baseRow));
@@ -283,7 +367,8 @@ public class ViewUpdateGenerator
         // In theory, it may be the PK liveness and row deletion hasn't been change by the update
         // and we could condition the 2 additions below. In practice though, it's as fast (if not
         // faster) to compute those info than to check if they have changed so we keep it simple.
-        currentViewEntryBuilder.addPrimaryKeyLivenessInfo(computeLivenessInfoForEntry(mergedBaseRow));
+        LivenessInfo liveness = dseFormat ? mergedBaseRow.primaryKeyLivenessInfo() : computeLivenessInfoForEntry(mergedBaseRow);
+        currentViewEntryBuilder.addPrimaryKeyLivenessInfo(liveness);
         currentViewEntryBuilder.addRowDeletion(mergedBaseRow.deletion());
 
         addDifferentCells(existingBaseRow, mergedBaseRow);
@@ -306,7 +391,7 @@ public class ViewUpdateGenerator
         for (ColumnData mergedData : mergedBaseRow)
         {
             ColumnMetadata baseColumn = mergedData.column();
-            ColumnMetadata viewColumn = view.getViewColumn(baseColumn);
+            ColumnMetadata viewColumn = dseFormat ? physicalColumn(baseColumn) : view.getViewColumn(baseColumn);
             // If that base table column is not denormalized in the view, we had nothing to do.
             // Alose, if it's part of the view PK it's already been taken into account in the clustering.
             if (viewColumn == null || viewColumn.isPrimaryKeyColumn())
@@ -334,7 +419,8 @@ public class ViewUpdateGenerator
                 continue;
             }
 
-            if (mergedData == existingData)
+            // the cells a view in DSE's format needs for the liveness of its rows go with every update
+            if (mergedData == existingData && !viewColumn.isRequiredForLiveness())
                 continue;
 
             if (baseColumn.isComplex())
@@ -367,12 +453,62 @@ public class ViewUpdateGenerator
                         addCell(viewColumn, mergedCell);
                 }
             }
+            else if (dseFormat)
+            {
+                addCell(viewColumn, maybeAsTombstone(baseColumn, (Cell<?>) existingData, (Cell<?>) mergedData));
+            }
             else
             {
                 // Note that we've already eliminated the case where merged == existing
                 addCell(viewColumn, (Cell<?>)mergedData);
             }
         }
+    }
+
+    /**
+     * The cell of a view in DSE's format for a base column whose cell changed: a tombstone at the timestamp of the
+     * existing cell when the value of a regular base column in the view's primary key changed, or when a filtered
+     * column no longer satisfies the view's filter, which kills the view row; the merged cell otherwise.
+     */
+    private Cell<?> maybeAsTombstone(ColumnMetadata baseColumn, Cell<?> existing, Cell<?> merged)
+    {
+        ViewColumns columns = view.columns();
+        if ((columns.isRegularBaseColumnInViewPrimaryKey(baseColumn) && !existing.buffer().equals(merged.buffer()))
+            || (columns.isFilteredNonPrimaryKey(baseColumn) && !satisfiesViewFilter(merged)))
+            return BufferCell.tombstone(existing.column(), existing.timestamp(), nowInSec, existing.path());
+        return merged;
+    }
+
+    /**
+     * Whether the base row has a cell for every regular base column in the primary key of the view, without which it
+     * has no entry in a view in DSE's format. DSE, taking the columns in the same order, fails the updates that would
+     * create or delete the entry of such a row.
+     */
+    private boolean hasViewKeyCells(Row baseRow)
+    {
+        for (ColumnMetadata baseColumn : view.columns().regularBaseColumnsInViewPrimaryKey())
+        {
+            if (baseRow.getCell(baseColumn) == null)
+                return false;
+        }
+        return true;
+    }
+
+    private ColumnMetadata physicalColumn(ColumnMetadata baseColumn)
+    {
+        if (!physicalColumns.containsKey(baseColumn))
+            physicalColumns.put(baseColumn, View.getPhysicalColumn(viewMetadata, baseColumn));
+        return physicalColumns.get(baseColumn);
+    }
+
+    private boolean satisfiesViewFilter(Cell<?> cell)
+    {
+        for (RowFilter.Expression expression : filteredExpressions.computeIfAbsent(cell.column(), view::getFilteredExpressions))
+        {
+            if (!expression.operator().isSatisfiedBy(expression.column().type, cell.buffer(), expression.getIndexValue()))
+                return false;
+        }
+        return true;
     }
 
     /**
@@ -391,6 +527,20 @@ public class ViewUpdateGenerator
 
     private void deleteOldEntryInternal(Row existingBaseRow, Row mergedBaseRow)
     {
+        if (dseFormat)
+        {
+            if (!hasViewKeyCells(existingBaseRow))
+                return;
+            // the view row at the existing key gets the merged base row's liveness and deletion, and the cells, as
+            // tombstones where they kill the row, that differ
+            startNewUpdate(existingBaseRow);
+            currentViewEntryBuilder.addPrimaryKeyLivenessInfo(mergedBaseRow.primaryKeyLivenessInfo());
+            currentViewEntryBuilder.addRowDeletion(mergedBaseRow.deletion());
+            addDifferentCells(existingBaseRow, mergedBaseRow);
+            submitUpdate(allReplicaUpdates != null ? allReplicaUpdates : updates);
+            return;
+        }
+
         startNewUpdate(existingBaseRow);
         long timestamp = computeTimestampForEntryDeletion(existingBaseRow, mergedBaseRow);
         long rowDeletion = mergedBaseRow.deletion().time().markedForDeleteAt();
@@ -416,7 +566,7 @@ public class ViewUpdateGenerator
         currentViewEntryBuilder.addRowDeletion(mergedBaseRow.deletion());
 
         addDifferentCells(existingBaseRow, mergedBaseRow);
-        submitUpdate();
+        submitUpdate(allReplicaUpdates != null ? allReplicaUpdates : updates);
     }
 
     /**
@@ -550,7 +700,9 @@ public class ViewUpdateGenerator
     private void addCell(ColumnMetadata viewColumn, Cell<?> baseTableCell)
     {
         assert !viewColumn.isPrimaryKeyColumn();
-        currentViewEntryBuilder.addCell(baseTableCell.withUpdatedColumn(viewColumn));
+        // a cell of a hidden column has the base cell's timestamp, TTL, deletion and path but no value
+        Cell<?> viewCell = viewColumn.isHidden() ? baseTableCell.withSkippedValue() : baseTableCell;
+        currentViewEntryBuilder.addCell(viewCell.withUpdatedColumn(viewColumn));
     }
 
     /**
@@ -558,6 +710,11 @@ public class ViewUpdateGenerator
      * updates.
      */
     private void submitUpdate()
+    {
+        submitUpdate(updatesToAllReplicas ? allReplicaUpdates : updates);
+    }
+
+    private void submitUpdate(Map<DecoratedKey, PartitionUpdate.Builder> updates)
     {
         Row row = currentViewEntryBuilder.build();
         // I'm not sure we can reach there is there is nothing is updated, but adding an empty row breaks things

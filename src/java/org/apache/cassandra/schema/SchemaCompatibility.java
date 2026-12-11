@@ -74,7 +74,7 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
  * <p>
  * DSE 6.8 and 6.9 write a pushed schema change to their schema tables before they load it, so a change they can't load
  * stops their next start. Their checks take the columns of DSE's schema tables, legacy secondary and storage-attached
- * indexes only, and no views, as DSE 6.8.66 and 6.9.26 load them with their default settings.
+ * indexes only, as DSE 6.8.66 and 6.9.26 load them with their default settings.
  */
 public final class SchemaCompatibility
 {
@@ -404,11 +404,6 @@ public final class SchemaCompatibility
     private static void checkTable(Target target, TableMetadata table, List<String> incompatibilities)
     {
         String element = (table.isView() ? "view " : "table ") + table.keyspace + '.' + table.name;
-        if (table.isView() && target.isDse())
-        {
-            incompatibilities.add(element + ": materialized view");
-            return;
-        }
         // DSE doesn't start with a compact table
         if (table.isCompactTable() && target.isDse())
             incompatibilities.add(element + ": COMPACT STORAGE");

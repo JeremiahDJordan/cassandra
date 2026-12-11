@@ -17,12 +17,14 @@
  */
 package org.apache.cassandra.cql3.statements.schema;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
 
 import org.apache.cassandra.auth.AuthenticatedUser;
@@ -48,6 +50,7 @@ import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static com.google.common.collect.Iterables.isEmpty;
 import static org.apache.cassandra.schema.KeyspaceMetadata.validateKeyspaceName;
 
 public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspaceCqlStatement, SchemaTransformation
@@ -157,6 +160,8 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
             transformation = compatibleWith(SchemaCompatibility.Target.APACHE_5_0, "while the Apache upgrade path is active");
         else if (ApacheUpgradePath.mayHaveDseModeNodes())
             transformation = compatibleWith(ApacheUpgradePath.dseSchemaTarget(), "in " + ApacheUpgradePath.dsePathDescription());
+        if (ApacheUpgradePath.isOnDsePath())
+            transformation = withoutViewChanges(transformation);
         SchemaTransformationResult result = Schema.instance.transform(transformation, locally);
 
         clientWarnings(result.diff).forEach(ClientWarn.instance::warn);
@@ -190,6 +195,42 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
             List<String> incompatibilities = SchemaCompatibility.incompatibilities(target, schema, after);
             if (!incompatibilities.isEmpty())
                 throw ire("Refused %s, as %s doesn't support: %s", when, target, String.join("; ", incompatibilities));
+            return after;
+        };
+    }
+
+    /**
+     * The transformation, refused when it creates, alters or drops a materialized view, drops a keyspace with views,
+     * or alters or drops a table with views, as a change of a type the view uses does: DSE nodes apply their own rules
+     * to such changes.
+     */
+    private static SchemaTransformation withoutViewChanges(SchemaTransformation transformation)
+    {
+        return schema -> {
+            Keyspaces after = transformation.apply(schema);
+            KeyspacesDiff diff = Keyspaces.diff(schema, after);
+            List<String> refused = new ArrayList<>();
+            for (KeyspaceMetadata keyspace : diff.dropped)
+            {
+                if (!keyspace.views.isEmpty())
+                    refused.add("keyspace " + keyspace.name + ", which has materialized views");
+            }
+            for (KeyspaceMetadata.KeyspaceDiff keyspace : diff.altered)
+            {
+                Iterable<ViewMetadata> alteredViews = Iterables.transform(keyspace.views.altered, view -> view.before);
+                for (ViewMetadata view : Iterables.concat(keyspace.views.created, keyspace.views.dropped, alteredViews))
+                    refused.add("materialized view " + view.metadata);
+                Iterable<TableMetadata> alteredTables = Iterables.transform(keyspace.tables.altered, table -> table.before);
+                for (TableMetadata table : Iterables.concat(keyspace.tables.dropped, alteredTables))
+                {
+                    if (!isEmpty(keyspace.before.views.forTable(table.id)))
+                        refused.add("table " + table + ", which has materialized views");
+                }
+            }
+            if (!refused.isEmpty())
+                throw ire("Refused in %s, as DSE nodes apply their own rules to changes of materialized views and of their base " +
+                          "tables: %s. Make it once every node runs in storage_compatibility_mode NONE.",
+                          ApacheUpgradePath.dsePathDescription(), String.join("; ", refused));
             return after;
         };
     }

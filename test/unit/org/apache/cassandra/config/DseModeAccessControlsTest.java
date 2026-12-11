@@ -30,6 +30,7 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.ViewMetadata;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -37,7 +38,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A node in storage_compatibility_mode DSE_6_8 or DSE_6_9 doesn't start while its system_auth or schema has a DSE
- * RESTRICT, a row-level grant or a table restricted to rows.
+ * RESTRICT, a row-level grant or a table or view restricted to rows.
  */
 public class DseModeAccessControlsTest extends CQLTester
 {
@@ -48,6 +49,7 @@ public class DseModeAccessControlsTest extends CQLTester
     {
         CQLTester.setUpClass();
         requireAuthentication();
+        requireNetworkWithoutDriver();
         DseFixtures.addDseRolePermissionsColumns();
     }
 
@@ -89,6 +91,20 @@ public class DseModeAccessControlsTest extends CQLTester
             return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.tables.withSwapped(restricted)));
         });
         assertRefused("RESTRICT ROWS on " + table);
+    }
+
+    @Test
+    public void testRestrictRowsOnView()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, region text)");
+        String name = createView("CREATE MATERIALIZED VIEW %s AS SELECT pk, region FROM %s WHERE pk IS NOT NULL AND region IS NOT NULL PRIMARY KEY (region, pk)");
+        Schema.instance.transform(schema -> {
+            KeyspaceMetadata keyspace = schema.getNullable(KEYSPACE);
+            ViewMetadata view = keyspace.views.getNullable(name);
+            TableMetadata restricted = view.metadata.unbuild().extensions(ImmutableMap.of("DSE_RLACA", ByteBuffer.wrap(new byte[]{ 1 }))).build();
+            return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.views.withSwapped(view.copy(restricted))));
+        });
+        assertRefused("RESTRICT ROWS on " + KEYSPACE + '.' + name);
     }
 
     private static void assertRefused(String found)

@@ -172,10 +172,10 @@ and upgraded nodes can run in the cluster together and a node in a DSE mode can 
 There is no going back to DSE once any node has run in UPGRADING. Other DSE releases are untested. The procedure is in
 the "Upgrading from DSE" page, doc/modules/cassandra/pages/managing/operating/upgrading_from_dse.adoc: what to remove or
 turn off on DSE before the first node (among them DSE Search, DSE Graph, Analytics, NodeSync, the backup service, SASI
-indexes, transparent data encryption, materialized views and access restrictions), the settings DSE nodes need
-(-Ddse.disable_endpoint_group_range_reads=true with SAI indexes), the cassandra.yaml of this release, each node's
+indexes, transparent data encryption, some legacy materialized views and access restrictions), the settings DSE nodes
+need (-Ddse.disable_endpoint_group_range_reads=true with SAI indexes), the cassandra.yaml of this release, each node's
 upgrade, which schema changes the cluster takes while DSE nodes remain, what it can't do until every node runs in NONE
-with one schema version, such as repair, and going back.
+with one schema version, such as repair, how materialized views behave through the upgrade and after it, and going back.
 
 UPGRADING FROM HCD 1.2 (HCD-632)
 ================================
