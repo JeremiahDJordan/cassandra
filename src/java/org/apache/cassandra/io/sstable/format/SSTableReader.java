@@ -32,6 +32,7 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.Ordering;
 import com.google.common.primitives.Longs;
 import com.google.common.util.concurrent.RateLimiter;
+import com.google.common.util.concurrent.Runnables;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.rows.UnfilteredSource;
@@ -161,6 +162,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         return syncExecutor;
     }
     private static final RateLimiter meterSyncThrottle = RateLimiter.create(100.0);
+    private static volatile boolean meterSyncStopped;
 
     public static final Comparator<SSTableReader> maxTimestampDescending = (o1, o2) -> Long.compare(o2.getMaxTimestamp(), o1.getMaxTimestamp());
     public static final Comparator<SSTableReader> maxTimestampAscending = (o1, o2) -> Long.compare(o1.getMaxTimestamp(), o2.getMaxTimestamp());
@@ -2164,7 +2166,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
             {
                 public void run()
                 {
-                    if (obsoletion == null)
+                    if (obsoletion == null && !meterSyncStopped)
                     {
                         meterSyncThrottle.acquire();
                         SystemKeyspace.persistSSTableReadMeter(desc.ksname, desc.cfname, desc.id, readMeter);
@@ -2352,6 +2354,16 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
             throw new RuntimeException(newDescriptor + " is corrupt, can't import", t);
         }
         return reader;
+    }
+
+    /**
+     * Stops the syncs of the read meters to the system.sstable_activity tables, waiting for a running sync to finish.
+     */
+    public static void stopReadMeterSync(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
+    {
+        meterSyncStopped = true;
+        if (syncExecutor != null && !syncExecutor.submit(Runnables.doNothing()).await(timeout, unit))
+            throw new TimeoutException();
     }
 
     public static void shutdownBlocking(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
