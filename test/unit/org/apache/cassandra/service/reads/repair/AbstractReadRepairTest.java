@@ -77,7 +77,6 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.Tables;
 import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
@@ -342,7 +341,7 @@ public abstract  class AbstractReadRepairTest
                                         live,
                                         readPlan.contacts().forToken(token),
                                         (cm) -> null,
-                                        Epoch.EMPTY);
+                                        ClusterMetadata.current());
     }
     static ReplicaPlan.ForRangeRead replicaPlan(EndpointsForRange replicas, EndpointsForRange targets)
     {
@@ -364,7 +363,7 @@ public abstract  class AbstractReadRepairTest
                                             1,
                                             null,
                                             (self, token) -> forReadRepair(self, ClusterMetadata.current(), keyspace, null, consistencyLevel, token, (r) -> true, ReadCoordinator.DEFAULT),
-                                            Epoch.EMPTY);
+                                            ClusterMetadata.current());
     }
 
     public abstract InstrumentedReadRepair createInstrumentedReadRepair(ReadCommand command, ReplicaPlan.Shared<?, ?> replicaPlan, Dispatcher.RequestTime requestTime);

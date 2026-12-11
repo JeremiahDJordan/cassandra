@@ -22,7 +22,6 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.Mutation;
@@ -42,7 +41,8 @@ import org.apache.cassandra.utils.FBUtilities;
  */
 public class DatacenterSyncWriteResponseHandler<T> extends AbstractWriteResponseHandler<T>
 {
-    private static final Locator locator = DatabaseDescriptor.getLocator();
+    // locates the plan's replicas in the metadata the plan was made from, as newer metadata may no longer have them
+    private final Locator locator;
 
     private final Map<String, AtomicInteger> responses = new HashMap<String, AtomicInteger>();
     private final AtomicInteger acks = new AtomicInteger(0);
@@ -56,6 +56,7 @@ public class DatacenterSyncWriteResponseHandler<T> extends AbstractWriteResponse
         // Response is been managed by the map so make it 1 for the superclass.
         super(replicaPlan, callback, writeType, hintOnFailure, requestTime);
         assert replicaPlan.consistencyLevel() == ConsistencyLevel.EACH_QUORUM;
+        locator = replicaPlan.metadata().locator;
 
         if (replicaPlan.replicationStrategy() instanceof NetworkTopologyStrategy)
         {
