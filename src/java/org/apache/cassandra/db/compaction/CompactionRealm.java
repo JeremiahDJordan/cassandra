@@ -126,6 +126,24 @@ public interface CompactionRealm extends SSTableReader.Owner
     DiskBoundaries getDiskBoundaries();
 
     /**
+     * Whether the table's compaction strategy puts its sstables in locations of its own, see
+     * {@link CompactionStrategy#choosesSSTableLocations}: a rewrite of sstables in such a location stays there.
+     */
+    default boolean choosesSSTableLocations()
+    {
+        return false;
+    }
+
+    /**
+     * Whether a rewrite of an sstable in {@code location} keeps its output there: a read-only location keeps only the
+     * output of a strategy that places its sstables itself.
+     */
+    default boolean keepsRewriteIn(Directories.DataDirectory location)
+    {
+        return !location.readOnly || choosesSSTableLocations();
+    }
+
+    /**
      * @return metrics object for the realm. This can be null during the initial construction of a compaction strategy,
      * but should be set when the strategy is asked to select or run compactions.
      */

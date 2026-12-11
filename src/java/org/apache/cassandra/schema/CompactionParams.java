@@ -23,8 +23,12 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+
+import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.ParameterizedClass;
@@ -33,6 +37,7 @@ import org.apache.cassandra.db.compaction.CompactionStrategy;
 import org.apache.cassandra.db.compaction.CompactionStrategyOptions;
 import org.apache.cassandra.db.compaction.LeveledCompactionStrategy;
 import org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy;
+import org.apache.cassandra.db.compaction.TieredCompactionStrategy;
 import org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy;
 import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy;
 import org.apache.cassandra.exceptions.ConfigurationException;
@@ -81,6 +86,9 @@ public final class CompactionParams
     public static final Map<String, String> DEFAULT_THRESHOLDS =
         ImmutableMap.of(Option.MIN_THRESHOLD.toString(), Integer.toString(CompactionStrategyOptions.DEFAULT_MIN_THRESHOLD),
                         Option.MAX_THRESHOLD.toString(), Integer.toString(CompactionStrategyOptions.DEFAULT_MAX_THRESHOLD));
+
+    // the strategies of src/dse/java, which exist only for the tables DSE 6.8 and 6.9 created with them
+    private static final Set<String> DSE_TABLE_STRATEGIES = ImmutableSet.of("org.apache.cassandra.db.compaction.DateTieredCompactionStrategy");
 
     public static final CompactionParams DEFAULT;
     private static final boolean DEFAULT_CONFIGURED;
@@ -232,10 +240,36 @@ public final class CompactionParams
 
     public static Class<? extends CompactionStrategy> classFromName(String name)
     {
-        String className = name.contains(".")
-                         ? name
-                         : "org.apache.cassandra.db.compaction." + name;
-        return FBUtilities.classForNameWithoutInitialization(className, "compaction strategy", CompactionStrategy.class);
+        return FBUtilities.classForNameWithoutInitialization(fullClassName(name), "compaction strategy", CompactionStrategy.class);
+    }
+
+    private static String fullClassName(String name)
+    {
+        return name.contains(".") ? name : "org.apache.cassandra.db.compaction." + name;
+    }
+
+    /**
+     * Throws if {@code name} names a strategy that only the tables DSE created with it use, unless {@code current}, the
+     * table's compaction or null for a new table, is that strategy.
+     */
+    public static void checkNoNewDseStrategy(@Nullable String name, @Nullable CompactionParams current)
+    {
+        if (name == null)
+            return;
+        String className = fullClassName(name);
+        if (DSE_TABLE_STRATEGIES.contains(className) && (current == null || !current.klass().getName().equals(className)))
+            throw new ConfigurationException(format("%s is only for the tables DSE 6.8 and 6.9 created with it", name));
+    }
+
+    /**
+     * Throws if the compaction a schema change or the JMX setter gives a table can't be set on this node: a tier set of
+     * TieredCompactionStrategy it doesn't have, which a node loading the schema doesn't check.
+     */
+    public static void validateOptionsForChange(Map<String, String> options)
+    {
+        String name = options.get(Option.CLASS.toString());
+        if (name != null && fullClassName(name).equals(TieredCompactionStrategy.class.getName()))
+            TieredCompactionStrategy.validateOptionsForChange(options);
     }
 
     public Map<String, String> asMap()

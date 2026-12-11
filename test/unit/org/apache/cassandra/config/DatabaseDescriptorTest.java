@@ -1096,6 +1096,42 @@ public class DatabaseDescriptorTest
     }
 
     @Test
+    public void testExtraDataFileLocations() throws IOException
+    {
+        File dataLocation = DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations()[0];
+        File extra = new File(temporaryFolder.newFolder("extra").toPath());
+        File localSystemData = DatabaseDescriptor.useSpecificLocationForLocalSystemData() ? DatabaseDescriptor.getLocalSystemKeyspacesDataFileLocations()[0] : null;
+        try
+        {
+            DatabaseDescriptor.setExtraDataFileLocations(new File[]{ extra, new File(extra.toPath().resolve(".")), dataLocation });
+            assertThat(DatabaseDescriptor.getExtraDataFileLocations()).containsExactly(extra.toCanonical());
+            assertThat(DatabaseDescriptor.getAllDataFileLocations()).contains(extra.toCanonical());
+
+            for (File refused : new File[]{ new File(dataLocation, "extra"), dataLocation.parent(), DatabaseDescriptor.getCommitLogLocation() })
+            {
+                assertThatThrownBy(() -> DatabaseDescriptor.setExtraDataFileLocations(new File[]{ refused }))
+                .isInstanceOf(ConfigurationException.class)
+                .hasMessageContaining("can't be, contain or be in");
+            }
+            assertThatThrownBy(() -> DatabaseDescriptor.setExtraDataFileLocations(new File[]{ extra, new File(extra, "nested") }))
+            .isInstanceOf(ConfigurationException.class)
+            .hasMessageContaining("can't be, contain or be in " + extra.toCanonical());
+
+            // a directory only the local system keyspaces use
+            File localSystem = new File(temporaryFolder.newFolder("local_system").toPath());
+            DatabaseDescriptor.setSpecificLocationForLocalSystemData(localSystem);
+            assertThatThrownBy(() -> DatabaseDescriptor.setExtraDataFileLocations(new File[]{ localSystem }))
+            .isInstanceOf(ConfigurationException.class)
+            .hasMessageContaining("can't be, contain or be in " + localSystem.toCanonical());
+        }
+        finally
+        {
+            DatabaseDescriptor.setSpecificLocationForLocalSystemData(localSystemData);
+            DatabaseDescriptor.setExtraDataFileLocations(new File[0]);
+        }
+    }
+
+    @Test
     public void testSetCompressedReadAheadBufferSizeInKb()
     {
         int original = DatabaseDescriptor.getCompressedReadAheadBufferSizeInKB();

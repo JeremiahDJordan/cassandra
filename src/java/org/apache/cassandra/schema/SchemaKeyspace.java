@@ -1649,7 +1649,24 @@ public final class SchemaKeyspace
         UntypedResultSet.Row row = query(query, keyspaceName).one();
         boolean durableWrites = row.getBoolean(KeyspaceParams.Option.DURABLE_WRITES.toString());
         Map<String, String> replication = row.getFrozenTextMap(KeyspaceParams.Option.REPLICATION.toString());
-        return KeyspaceParams.create(durableWrites, replication);
+        try
+        {
+            return KeyspaceParams.create(durableWrites, replication);
+        }
+        catch (ConfigurationException e)
+        {
+            throw unloadable("keyspace " + keyspaceName, e);
+        }
+    }
+
+    /**
+     * The error of a schema element this release can't load, naming it, and in a DSE mode, with the ALTER to run on
+     * DSE before the upgrade.
+     */
+    private static ConfigurationException unloadable(String element, ConfigurationException e)
+    {
+        String alter = DatabaseDescriptor.getStorageCompatibilityMode().isDse() ? ". ALTER it on DSE before the upgrade" : "";
+        return new ConfigurationException(element + ": " + e.getMessage() + alter, e);
     }
 
     private static Types fetchTypes(String keyspaceName)
@@ -1729,12 +1746,24 @@ public final class SchemaKeyspace
     @VisibleForTesting
     static TableParams createTableParamsFromRow(UntypedResultSet.Row row, String keyspaceName, String tableName)
     {
+        CompactionParams compaction;
+        CompressionParams compression;
+        try
+        {
+            compaction = CompactionParams.fromMap(row.getFrozenTextMap("compaction"));
+            compression = CompressionParams.fromStoredMap(row.getFrozenTextMap("compression"), keyspaceName, tableName);
+        }
+        catch (ConfigurationException e)
+        {
+            throw unloadable(keyspaceName + '.' + tableName, e);
+        }
+
         TableParams.Builder builder = TableParams.builder(SchemaConstants.SCHEMA_KEYSPACE_NAME)
                                                  .bloomFilterFpChance(row.getDouble("bloom_filter_fp_chance"))
                                                  .caching(CachingParams.fromMap(row.getFrozenTextMap("caching")))
                                                  .comment(row.getString("comment"))
-                                                 .compaction(CompactionParams.fromMap(row.getFrozenTextMap("compaction")))
-                                                 .compression(CompressionParams.fromStoredMap(row.getFrozenTextMap("compression"), keyspaceName, tableName))
+                                                 .compaction(compaction)
+                                                 .compression(compression)
                                                  // Handles CC4 upgrade compatibility
                                                  .memtable(MemtableParams.getWithCC4Fallback(row, "memtable"))
                                                  .defaultTimeToLive(row.getInt("default_time_to_live"))

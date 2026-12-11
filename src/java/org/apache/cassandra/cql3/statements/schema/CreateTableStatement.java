@@ -62,7 +62,6 @@ import org.apache.cassandra.db.marshal.EmptyType;
 import org.apache.cassandra.db.marshal.ReversedType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.AlreadyExistsException;
-import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
@@ -241,6 +240,7 @@ public final class CreateTableStatement extends AlterSchemaStatement
     public TableMetadata.Builder builder(Types types)
     {
         attrs.validate(keyspaceName);
+        attrs.checkNoNewDseStrategy(null);
         TableParams params = attrs.asNewTableParams(keyspaceName);
 
         // use a TreeMap to preserve ordering across JDK versions (see CASSANDRA-9492) - important for stable unit tests
@@ -449,14 +449,7 @@ public final class CreateTableStatement extends AlterSchemaStatement
         ImmutableSet.Builder<String> warnings = ImmutableSet.builder();
 
         if (attrs.hasUnsupportedDseCompaction())
-        {
-            Map<String, String> compactionOptions = attrs.getMap(TableParams.Option.COMPACTION.toString());
-            String strategy = compactionOptions.get(CompactionParams.Option.CLASS.toString());
-            warnings.add(String.format("The given compaction strategy (%s) is not supported. ", strategy) +
-                         "The compaction strategy parameter was overridden with the default " +
-                         String.format("(%s). ", CompactionParams.defaultCompaction().klass().getCanonicalName()) +
-                         "Inspect your schema and adjust other table properties if needed.");
-        }
+            warnings.add(attrs.unsupportedDseCompactionWarning());
 
         if (attrs.hasProperty("nodesync"))
         {

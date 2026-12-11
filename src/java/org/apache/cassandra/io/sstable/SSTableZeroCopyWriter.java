@@ -63,9 +63,6 @@ public class SSTableZeroCopyWriter extends SSTable implements SSTableMultiWriter
 
         lifecycleNewTracker.trackNew(this);
         this.componentWriters = new HashMap<>();
-
-        for (Component c : components())
-            componentWriters.put(c, makeWriter(descriptor, c));
     }
 
     @Override
@@ -204,7 +201,7 @@ public class SSTableZeroCopyWriter extends SSTable implements SSTableMultiWriter
 
     public void writeComponent(Component component, DataInputPlus in, long size) throws ClosedChannelException
     {
-        ZeroCopySequentialWriter writer = componentWriters.get(component);
+        ZeroCopySequentialWriter writer = componentWriters.computeIfAbsent(component, c -> makeWriter(descriptor, c));
         logger.info("Writing component {} to {} length {}", component, writer.getFile(), prettyPrintMemory(size));
 
         if (in instanceof AsyncStreamingInputPlus)

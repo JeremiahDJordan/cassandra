@@ -20,9 +20,12 @@ package org.apache.cassandra.streaming.messages;
 
 import java.io.IOException;
 
+import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.streaming.StreamingDataOutputPlus;
 import org.apache.cassandra.streaming.StreamSession;
+import org.apache.cassandra.streaming.StreamSummary;
 
 public class PrepareAckMessage extends StreamMessage
 {
@@ -30,17 +33,21 @@ public class PrepareAckMessage extends StreamMessage
     {
         public void serialize(PrepareAckMessage message, StreamingDataOutputPlus out, int version, StreamSession session) throws IOException
         {
-            //nop
+            // no acknowledgements for DSE 6 (see StreamSummary#skipPre40Acks)
+            if (version < MessagingService.VERSION_40)
+                out.writeInt(0);
         }
 
         public PrepareAckMessage deserialize(DataInputPlus in, int version) throws IOException
         {
+            if (version < MessagingService.VERSION_40)
+                StreamSummary.skipPre40Acks(in);
             return new PrepareAckMessage();
         }
 
         public long serializedSize(PrepareAckMessage message, int version)
         {
-            return 0;
+            return version < MessagingService.VERSION_40 ? TypeSizes.sizeof(0) : 0;
         }
     };
 

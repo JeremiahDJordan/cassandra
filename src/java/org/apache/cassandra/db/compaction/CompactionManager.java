@@ -19,6 +19,7 @@ package org.apache.cassandra.db.compaction;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.nio.file.FileStore;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -776,10 +777,15 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             public void execute(LifecycleTransaction txn)
             {
                 logger.debug("Garbage collecting {}", txn.originals());
-                AbstractCompactionTask task = CompactionTask.forGarbageCollection(cfStore,
-                                                                                  txn,
-                                                                                  getDefaultGcBefore(cfStore, FBUtilities.nowInSeconds()),
-                                                                                  tombstoneOption);
+                long gcBefore = getDefaultGcBefore(cfStore, FBUtilities.nowInSeconds());
+                AbstractCompactionTask task = cfStore.getCompactionStrategy().createCompactionTask(txn, gcBefore, Long.MAX_VALUE);
+                if (task instanceof CompactionTask)
+                    ((CompactionTask) task).setGarbageCollection(tombstoneOption);
+                else
+                {
+                    active.removeTaskFromScheduled(task);
+                    task = CompactionTask.forGarbageCollection(cfStore, txn, gcBefore, tombstoneOption);
+                }
                 task.execute(active);
             }
         }, jobs, OperationType.GARBAGE_COLLECT, TableOperation.StopTrigger.GARBAGE_COLLECT);
@@ -807,7 +813,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             public Iterable<SSTableReader> filterSSTables(LifecycleTransaction transaction)
             {
                 Set<SSTableReader> originals = Sets.newHashSet(transaction.originals());
-                Set<SSTableReader> needsRelocation = originals.stream().filter(s -> !inCorrectLocation(s)).collect(Collectors.toSet());
+                Set<SSTableReader> needsRelocation = originals.stream().filter(s -> needsRelocation(cfs, diskBoundaries, s)).collect(Collectors.toSet());
                 transaction.cancel(Sets.difference(originals, needsRelocation));
 
                 Map<Integer, List<SSTableReader>> groupedByDisk = groupByDiskIndex(needsRelocation);
@@ -831,16 +837,6 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                 return needsRelocation.stream().collect(Collectors.groupingBy((s) -> diskBoundaries.getDiskIndexFromKey(s)));
             }
 
-            private boolean inCorrectLocation(SSTableReader sstable)
-            {
-                if (!cfs.getPartitioner().splitter().isPresent())
-                    return true;
-
-                // Compare the expected data directory for the sstable with its current data directory
-                Directories.DataDirectory currentDirectory = cfs.getDirectories().getDataDirectoryForFile(sstable.descriptor);
-                return diskBoundaries.isInCorrectLocation(sstable, currentDirectory);
-            }
-
             @Override
             public void execute(LifecycleTransaction txn)
             {
@@ -851,6 +847,81 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                 task.execute(active);
             }
         }, jobs, OperationType.RELOCATE, TableOperation.StopTrigger.RELOCATE);
+    }
+
+    private static boolean needsRelocation(ColumnFamilyStore cfs, DiskBoundaries diskBoundaries, SSTableReader sstable)
+    {
+        if (!cfs.getPartitioner().splitter().isPresent() || cfs.getCompactionStrategyContainer().choosesSSTableLocations())
+            return false;
+
+        // Compare the expected data directory for the sstable with its current data directory
+        Directories.DataDirectory currentDirectory = cfs.getDirectories().getDataDirectoryForFile(sstable.descriptor);
+        return !diskBoundaries.isInCorrectLocation(sstable, currentDirectory);
+    }
+
+    /**
+     * The bytes relocateSSTables writes to each table directory of {@code cfs}: those of the sstables it would move,
+     * each disk getting the share of an sstable's bytes that the data of its token range has, and at least the even
+     * split of its data over the disks in its bounds that the space check of its relocation charges.
+     */
+    public static Map<File, Long> relocationWriteSizes(ColumnFamilyStore cfs)
+    {
+        Map<File, Long> sizes = new HashMap<>();
+        DiskBoundaries diskBoundaries = cfs.getDiskBoundaries();
+        List<Token> positions = diskBoundaries.getPositions();
+        try (ColumnFamilyStore.RefViewFragment view = cfs.selectAndReference(View.selectFunction(SSTableSet.CANONICAL)))
+        {
+            for (SSTableReader sstable : view.sstables)
+            {
+                if (!needsRelocation(cfs, diskBoundaries, sstable))
+                    continue;
+                Map<File, Long> sstableSizes = new HashMap<>();
+                List<File> directories = cfs.getDirectoriesForFiles(Collections.singleton(sstable));
+                long evenSplit = cfs.getExpectedCompactedFileSize(Collections.singleton(sstable), OperationType.RELOCATE) / Math.max(directories.size(), 1);
+                for (File directory : directories)
+                    sstableSizes.put(directory, evenSplit);
+                Token start = sstable.getPartitioner().getMinimumToken();
+                for (int i = 0; i < positions.size(); i++)
+                {
+                    List<Range<Token>> range = Collections.singletonList(new Range<>(start, positions.get(i)));
+                    start = positions.get(i);
+                    long dataSize = sstable.onDiskSizeForPartitionPositions(sstable.getPositionsForRanges(range));
+                    if (dataSize > 0)
+                        sstableSizes.merge(cfs.getDirectories().getLocationForDisk(diskBoundaries.directories.get(i)),
+                                           (long) ((double) sstable.bytesOnDisk() * dataSize / sstable.onDiskLength()),
+                                           Math::max);
+                }
+                sstableSizes.forEach((directory, size) -> sizes.merge(directory, size, Long::sum));
+            }
+        }
+        return sizes;
+    }
+
+    /**
+     * For each file system of the given directories, a line with what is to be written to them and the space
+     * compactions can use there, net of what the running compactions are still to write; {@code shortfalls} also gets
+     * the lines of those that are short.
+     */
+    public static List<String> relocationSpace(Map<File, Long> writeSizes, List<String> shortfalls)
+    {
+        Map<FileStore, List<File>> directories = new HashMap<>();
+        for (File directory : writeSizes.keySet())
+            directories.computeIfAbsent(Directories.getFileStore(directory), fileStore -> new ArrayList<>()).add(directory);
+        Map<FileStore, Long> pending = Directories.perFileStore(instance.active.estimatedRemainingWriteToDiskBytes(), Directories::getFileStore);
+
+        List<String> lines = new ArrayList<>();
+        for (Map.Entry<FileStore, List<File>> entry : directories.entrySet())
+        {
+            long toWrite = entry.getValue().stream().mapToLong(writeSizes::get).sum();
+            long available = Math.max(0, Directories.getAvailableSpaceForCompactions(entry.getKey()) - pending.getOrDefault(entry.getKey(), 0L));
+            String line = String.format("%s: %s to write, %s available%s", entry.getValue(), FileUtils.stringifyFileSize(toWrite),
+                                        FileUtils.stringifyFileSize(available),
+                                        toWrite > available ? ", " + FileUtils.stringifyFileSize(toWrite - available) + " short" : "");
+            lines.add(line);
+            if (toWrite > available)
+                shortfalls.add(line);
+        }
+        return lines;
     }
 
     /**
@@ -1505,6 +1576,9 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         logger.info("Cleaning up {}", sstable);
 
         File compactionFileLocation = sstable.descriptor.directory;
+        Directories.DataDirectory location = cfs.getDirectories().getDataDirectoryForFile(sstable.descriptor);
+        if (location != null && !cfs.keepsRewriteIn(location))
+            compactionFileLocation = cfs.getDirectories().getLocationForDisk(cfs.getDiskBoundaries().getCorrectDiskForSSTable(sstable));
         RateLimiter limiter = getRateLimiter();
         double compressionRatio = sstable.getCompressionRatio();
         if (compressionRatio == MetadataCollector.NO_COMPRESSION_RATIO)
@@ -1827,7 +1901,9 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         logger.info("Anticompacting {} in {}.{} for {}", txn.originals(), cfs.getKeyspaceName(), cfs.getTableName(), pendingRepair);
         Set<SSTableReader> sstableAsSet = txn.originals();
 
-        File destination = cfs.getDirectories().getWriteableLocationAsFile(cfs.getExpectedCompactedFileSize(sstableAsSet, OperationType.ANTICOMPACTION));
+        // a strategy that places its sstables itself keeps the output in the inputs' location, which it groups them by
+        Directories directories = cfs.getCompactionStrategyContainer().getDirectoriesForRewrite(sstableAsSet.iterator().next());
+        File destination = (directories != null ? directories : cfs.getDirectories()).getWriteableLocationAsFile(cfs.getExpectedCompactedFileSize(sstableAsSet, OperationType.ANTICOMPACTION));
         long nowInSec = FBUtilities.nowInSeconds();
         RateLimiter limiter = getRateLimiter();
 

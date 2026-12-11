@@ -32,6 +32,8 @@ import javax.annotation.Nullable;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
+
+import com.datastax.bdp.cassandra.db.tiered.TieredStorageYamlConfig;
 import org.apache.cassandra.utils.JsonUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -387,6 +389,12 @@ public class Config
     public volatile DataRateSpec.LongBytesPerSecondBound entire_sstable_inter_dc_stream_throughput_outbound = new DataRateSpec.LongBytesPerSecondBound("24MiB/s");
 
     public String[] data_file_directories = new String[0];
+
+    /**
+     * The tier sets of DSE's TieredCompactionStrategy, by name, as in DSE's dse.yaml. Their paths are read like data
+     * directories, but only the tables on that strategy write to them.
+     */
+    public Map<String, TieredStorageYamlConfig> tiered_storage_options = new HashMap<>();
 
     public static class SSTableConfig
     {
@@ -1472,6 +1480,13 @@ public class Config
     public double severity_during_decommission = 0;
 
     public StorageCompatibilityMode storage_compatibility_mode;
+
+    /**
+     * Whether DSE's table features load: its SASI indexes as indexes that maintain nothing, and its MemoryOnlyStrategy
+     * and TieredCompactionStrategy in CREATE and ALTER TABLE, which otherwise get the default compaction. A cluster
+     * upgraded from DSE keeps it on.
+     */
+    public boolean dse_table_features_enabled = false;
 
     /**
      * Which timestamp should be used to represent a base for replica-side timeouts.

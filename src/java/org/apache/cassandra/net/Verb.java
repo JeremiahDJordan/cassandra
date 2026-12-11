@@ -27,8 +27,10 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableBiMap;
 import com.google.common.collect.ImmutableList;
 
 import org.apache.cassandra.batchlog.Batch;
@@ -262,6 +264,21 @@ public class Verb
     public final Kind kind;
 
     private static final int[] PRE40_REQUEST_IDS = { 0, 1, 2, 3, 5, 6, 9, 14, 15, 16, 18, 19, 20, 22, 24, 27, 28, 29, 31, 33, 34, 35 };
+    // Cassandra 3.0's REPAIR_MESSAGE, with which DSE 6 carries repair at messaging version 12: the payload starts with a
+    // byte that names the repair verb (see #pre40RepairType)
+    static final int PRE40_REPAIR_MESSAGE_ID = 32;
+    // the verbs of full repair, which DSE 6 shares with this release, by the byte that names them; the other bytes are
+    // DSE 6's incremental repair, which this release doesn't take from it
+    private static final ImmutableBiMap<Integer, Verb> PRE40_REPAIR_TYPES = ImmutableBiMap.<Integer, Verb>builder()
+                                                                                       .put(0, VALIDATION_REQ)
+                                                                                       .put(1, VALIDATION_RSP)
+                                                                                       .put(2, SYNC_REQ)
+                                                                                       .put(3, SYNC_RSP)
+                                                                                       .put(5, PREPARE_MSG)
+                                                                                       .put(6, SNAPSHOT_MSG)
+                                                                                       .put(7, CLEANUP_MSG)
+                                                                                       .put(11, FAILED_SESSION_MSG)
+                                                                                       .build();
 
     /**
      * Messages we receive from peers have a Verb that tells us what kind of message it is.
@@ -357,12 +374,41 @@ public class Verb
     }
 
     /**
-     * Whether a node at a version before 4.0, a DSE 6 node, accepts this verb: every response, and the requests whose
-     * Cassandra 3.0 id DSE 6 maps to one of its own verbs (it closes the connection on the others).
+     * Whether a node at a version before 4.0, a DSE 6 node, accepts this verb: every response, the requests whose
+     * Cassandra 3.0 id DSE 6 maps to one of its own verbs (it closes the connection on the others), and the verbs of
+     * full repair.
      */
     public boolean existsInPre40Dialect()
     {
-        return isResponse() || kind != CUSTOM && Arrays.binarySearch(PRE40_REQUEST_IDS, id) >= 0;
+        return isResponse() || kind != CUSTOM && Arrays.binarySearch(PRE40_REQUEST_IDS, id) >= 0 || pre40RepairType() >= 0;
+    }
+
+    /**
+     * The byte with which DSE 6 names this verb in a {@link #PRE40_REPAIR_MESSAGE_ID} message, for the verbs of full
+     * repair; -1 for the others.
+     */
+    int pre40RepairType()
+    {
+        return PRE40_REPAIR_TYPES.inverse().getOrDefault(this, -1);
+    }
+
+    /**
+     * The verb {@code type} names in a {@link #PRE40_REPAIR_MESSAGE_ID} message, or null for the types of DSE 6's
+     * incremental repair.
+     */
+    @Nullable
+    static Verb fromPre40RepairType(int type)
+    {
+        return PRE40_REPAIR_TYPES.get(type);
+    }
+
+    /**
+     * Whether a node at a version before 4.0, a DSE 6 node, sends this repair verb without expecting a response, and
+     * doesn't answer it: all but PREPARE, SNAPSHOT and CLEANUP.
+     */
+    public boolean isOneWayInPre40Dialect()
+    {
+        return pre40RepairType() >= 0 && this != PREPARE_MSG && this != SNAPSHOT_MSG && this != CLEANUP_MSG;
     }
 
     Verb toPre40Verb()

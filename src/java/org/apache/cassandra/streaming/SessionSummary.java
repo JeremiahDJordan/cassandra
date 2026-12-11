@@ -20,6 +20,7 @@ package org.apache.cassandra.streaming;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -29,6 +30,8 @@ import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.apache.cassandra.locator.InetAddressAndPort.Serializer.inetAddressAndPortSerializer;
 
@@ -78,12 +81,33 @@ public class SessionSummary
         return result;
     }
 
+    // DSE 6, the only peer before messaging version 4.0, writes these addresses with an int length
+    private static void serializeAddress(InetSocketAddress address, DataOutputPlus out, int version) throws IOException
+    {
+        if (version >= MessagingService.VERSION_40)
+            inetAddressAndPortSerializer.serialize(address, out, version);
+        else
+            ByteBufferUtil.writeWithLength(ByteBuffer.wrap(address.getAddress().getAddress()), out);
+    }
+
+    private static InetAddressAndPort deserializeAddress(DataInputPlus in, int version) throws IOException
+    {
+        return version >= MessagingService.VERSION_40 ? inetAddressAndPortSerializer.deserialize(in, version)
+                                                      : InetAddressAndPort.getByAddress(ByteBufferUtil.readBytesWithLength(in));
+    }
+
+    private static long addressSerializedSize(InetSocketAddress address, int version)
+    {
+        return version >= MessagingService.VERSION_40 ? inetAddressAndPortSerializer.serializedSize(address, version)
+                                                      : ByteBufferUtil.serializedSizeWithLength(ByteBuffer.wrap(address.getAddress().getAddress()));
+    }
+
     public static IVersionedSerializer<SessionSummary> serializer = new IVersionedSerializer<SessionSummary>()
     {
         public void serialize(SessionSummary summary, DataOutputPlus out, int version) throws IOException
         {
-            inetAddressAndPortSerializer.serialize(summary.coordinator, out, version);
-            inetAddressAndPortSerializer.serialize(summary.peer, out, version);
+            serializeAddress(summary.coordinator, out, version);
+            serializeAddress(summary.peer, out, version);
 
             out.writeInt(summary.receivingSummaries.size());
             for (StreamSummary streamSummary: summary.receivingSummaries)
@@ -100,8 +124,8 @@ public class SessionSummary
 
         public SessionSummary deserialize(DataInputPlus in, int version) throws IOException
         {
-            InetAddressAndPort coordinator = inetAddressAndPortSerializer.deserialize(in, version);
-            InetAddressAndPort peer = inetAddressAndPortSerializer.deserialize(in, version);
+            InetAddressAndPort coordinator = deserializeAddress(in, version);
+            InetAddressAndPort peer = deserializeAddress(in, version);
 
             int numRcvd = in.readInt();
             List<StreamSummary> receivingSummaries = new ArrayList<>(numRcvd);
@@ -123,8 +147,8 @@ public class SessionSummary
         public long serializedSize(SessionSummary summary, int version)
         {
             long size = 0;
-            size += inetAddressAndPortSerializer.serializedSize(summary.coordinator, version);
-            size += inetAddressAndPortSerializer.serializedSize(summary.peer, version);
+            size += addressSerializedSize(summary.coordinator, version);
+            size += addressSerializedSize(summary.peer, version);
 
             size += TypeSizes.sizeof(summary.receivingSummaries.size());
             for (StreamSummary streamSummary: summary.receivingSummaries)

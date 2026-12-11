@@ -145,6 +145,8 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
                     return;
                 }
                 String refusal = CassandraRelevantProperties.ALLOW_MIXED_REPAIR.getBoolean() ? null : ApacheUpgradePath.repairRefusal(message.from());
+                if (refusal == null && prepareMessage.isIncremental && !prepareMessage.previewKind.isPreview())
+                    refusal = ApacheUpgradePath.incrementalRepairRefusal();
                 if (refusal != null)
                 {
                     logger.error("Rejecting repair {}: {}", prepareMessage.parentRepairSession, refusal);
@@ -305,14 +307,7 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
                               participate::sync))
                     return;
                 state.phase.accept();
-                StreamingRepairTask task = new StreamingRepairTask(ctx, state, desc,
-                                                                   request.initiator,
-                                                                   request.src,
-                                                                   request.dst,
-                                                                   request.ranges,
-                                                                   isIncremental(desc.parentSessionId) ? desc.parentSessionId : null,
-                                                                   request.previewKind,
-                                                                   request.asymmetric);
+                StreamingRepairTask task = new StreamingRepairTask(ctx, state, request, isIncremental(desc.parentSessionId) ? desc.parentSessionId : null);
                 Future<?> syncFuture = task.execute();
                 ParentRepairSessionListener.instance.onSync(desc, syncFuture);
                 sendAck(message);
@@ -382,6 +377,7 @@ public class RepairMessageVerbHandler implements IVerbHandler<RepairMessage>
             }
             else
                 logger.error("Got error processing {}, removing parent repair session", message.verb());
+            RepairMessage.sendFailedCompletion(ctx, message);
             throw new RuntimeException(e);
         }
     }

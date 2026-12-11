@@ -234,3 +234,33 @@ VIEW_BUILD` (it had rows in `system.view_builds_in_progress` and none in `system
 
 `dse-6.8.66-rows.txt`, `dse-6.9.26-rows.txt`: what `cqlsh` printed for `SELECT * FROM v.<view>` of the views the tests
 read, on the `dse-*` node after the last of these CQL files and before the drain.
+
+## `views-filtered/`
+
+Single DSE nodes with legacy materialized views that filter on columns outside their primary key, in keyspace `v`, for
+the tests of such views in `DSE_6_8` and `DSE_6_9`. Each node was the `docker.io/datastax/dse-server` image of its
+release, started with `-Dcassandra.mv.create_legacy_schema=true`, `CLUSTER_NAME=dse_fixture`, `NUM_TOKENS=1`, `DC=dc1`
+and `RACK=rack1` on 2026-12-07, given `schema.cql` and then `writes.cql` with `cqlsh -f` (a `-- flush` line was
+`nodetool flush v`, a `-- sleep <seconds>` line a pause), and drained. Every view has DSE's legacy format
+(`system_schema.views.version` 0). `rf` and its views, the twins of `f` and its views, were left empty. Copied as for
+`views/`.
+
+| Directory | `RELEASE_VERSION` | Schema version | Host id | Token |
+|---|---|---|---|---|
+| `dse-6.8.66` | `4.0.0.6866` | `c391bbdd-978a-3356-a3c4-e69d672d0f73` | `9f1a750a-2937-4854-a25d-c25c388b6703` | `1198511599491486965` |
+| `dse-6.9.26` | `4.0.0.6926` | `c167a0ab-4341-3d86-abf2-e69c4f9fde12` | `7dc38e3d-ea86-4fb4-b639-d65c968ac721` | `1521647563984483274` |
+
+`dse-6.8.66-rows.txt`, `dse-6.9.26-rows.txt`: what `cqlsh` printed for `SELECT * FROM v.<view>` of the views of `f`, on
+the `dse-*` node after `writes.cql` and before the drain.
+
+## `repair/<version>/`
+
+Merkle trees and the sstables they were built from, for `DseModeValidatorTest`: one node of the public
+`datastax/dse-server` image of 6.8.66 (127.0.0.1, Murmur3, `initial_token`
+-9000000000000000000), written with `repair/data.cql`. It has two flushes and leaves the last statements
+in the memtable for the validation to flush. Each table directory (`t`, `d`, `p`, `e`, `n`) holds the
+node's sstables of keyspace `g`. `trees/validation-<n>.hex` is the payload of a VALIDATION_COMPLETE message
+the node sent for one table, without the repair type byte: the `RepairJobDesc`, the success flag and the
+trees, in hex. The node sent it to a test peer that, at messaging version 12, prepared a full repair session
+and asked it to validate the whole ring, `(-9000000000000000000, -9000000000000000000]`, at `nowInSec`
+1796571787.

@@ -30,6 +30,7 @@ import com.google.common.base.Preconditions;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.ApplicationState;
@@ -214,7 +215,10 @@ public class CassandraOutgoingFile implements OutgoingStream
         else
         {
             // legacy streaming is not affected by stats metadata mutation and index sumary redistribution
-            CassandraStreamHeader.serializer.serialize(header, out, version);
+            if (version < MessagingService.VERSION_40)
+                CassandraStreamHeader.serializer.serializePre40(header, getRepairedAt(), getPendingRepair(), out);
+            else
+                CassandraStreamHeader.serializer.serialize(header, out, version);
             out.flush();
 
             if (header.isCompressed())
@@ -235,9 +239,14 @@ public class CassandraOutgoingFile implements OutgoingStream
     {
         // don't stream if full sstable transfers are disabled, legacy counter shards are present,
         // or sstable uses old bloom filter format (pre-4.0) which is incompatible with zero-copy streaming
-        if (!DatabaseDescriptor.streamEntireSSTables() ||
+        if (receiver == BtiDaReceiver.DSE || !DatabaseDescriptor.streamEntireSSTables() ||
             ref.get().getSSTableMetadata().hasLegacyCounterShards ||
             ref.get().descriptor.version.hasOldBfFormat())
+            return false;
+
+        // a table whose strategy places its sstables itself gets them by partition, through that strategy's writer
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(ref.get().metadata().id);
+        if (cfs != null && cfs.getCompactionStrategyContainer().choosesSSTableLocations())
             return false;
 
         // an sstable of a version newer than the one written is streamed by partitions, so the receiver writes the
@@ -355,6 +364,8 @@ public class CassandraOutgoingFile implements OutgoingStream
         public static final BtiDaReceiver ENTIRE = new BtiDaReceiver(true, null, null, false, null, false);
         // a peer that may not read them entire, as for sstableloader, which doesn't know the versions of its targets
         public static final BtiDaReceiver PARTITIONS = new BtiDaReceiver(false, null, null, false, null, false);
+        // a DSE 6 node, which takes partitions of every sstable: its entire sstables come with another manifest
+        static final BtiDaReceiver DSE = new BtiDaReceiver(false, null, null, false, null, false);
 
         private static final String REFUSAL = "Cannot stream %s to %s, %s: make the sending node write bti %s " +
                                               "(storage_compatibility_mode HCD_1 without a later -D%s, or -D%s=%s), " +

@@ -26,6 +26,9 @@ import com.google.common.collect.ImmutableSet;
 
 import javax.annotation.Nullable;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import org.apache.cassandra.auth.AllowAllCIDRAuthorizer;
 import org.apache.cassandra.auth.AllowAllNetworkAuthorizer;
 import org.apache.cassandra.auth.AuthKeyspace;
@@ -40,6 +43,7 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.view.ViewColumns;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.index.NoopIndex;
 import org.apache.cassandra.io.compress.DeflateCompressor;
 import org.apache.cassandra.io.compress.LZ4Compressor;
 import org.apache.cassandra.io.compress.SnappyCompressor;
@@ -47,6 +51,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -70,10 +75,17 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_CO
  */
 public final class DseModeChecks
 {
+    private static final Logger logger = LoggerFactory.getLogger(DseModeChecks.class);
+
+    /** Why the operations that stream with other nodes, other than repair, aren't available in the DSE modes. */
+    public static final String STREAMS_ONLY_FOR_REPAIR = "DSE 6.8 and 6.9 nodes stream with this release only for repair";
+
     // what DSE's RESTRICT, row-level grants and RESTRICT ROWS leave in system_auth and the schema
     private static final String DSE_RESTRICTED = "restricted";
     private static final String DSE_ROWS_RESOURCE = "rows/";
     private static final String DSE_ROW_LEVEL_ACCESS_CONTROL = "DSE_RLACA";
+    // the compaction strategies of DSE that dse_table_features_enabled keeps
+    private static final Set<String> DSE_TABLE_FEATURE_STRATEGIES = ImmutableSet.of("TieredCompactionStrategy", "MemoryOnlyStrategy");
     // the compressors DSE has
     private static final Set<String> DSE_COMPRESSORS = ImmutableSet.of(LZ4Compressor.class.getName(),
                                                                        SnappyCompressor.class.getName(),
@@ -134,6 +146,42 @@ public final class DseModeChecks
                                                            "write sstables, commit log segments or hints DSE can't read or run another " +
                                                            "Paxos variant than DSE's v1: %s",
                                                            DatabaseDescriptor.getStorageCompatibilityMode(), String.join("; ", refused)),
+                                             false);
+    }
+
+    /**
+     * Throws, naming them, if a node from DSE (see {@link ApacheUpgradePath#dseModeRecorded()}), starting after its
+     * schema has loaded, has tables on DSE's TieredCompactionStrategy or MemoryOnlyStrategy or DSE's SASI indexes
+     * without dse_table_features_enabled, which keeps them as they are once the node runs in NONE.
+     */
+    public static void validateDseTableFeatures()
+    {
+        StorageCompatibilityMode recorded = ApacheUpgradePath.dseModeRecorded();
+        if (recorded == null || DatabaseDescriptor.isDseTableFeaturesEnabled())
+            return;
+
+        List<String> found = new ArrayList<>();
+        for (KeyspaceMetadata keyspace : Schema.instance.distributedKeyspaces())
+        {
+            for (TableMetadata table : keyspace.tablesAndViews())
+            {
+                String strategy = table.params.compaction.klass().getSimpleName();
+                if (DSE_TABLE_FEATURE_STRATEGIES.contains(strategy))
+                    found.add(strategy + (table.isView() ? " view " : " table ") + table);
+                for (IndexMetadata index : table.indexes)
+                {
+                    if (index.isCustom() && NoopIndex.DSE_SASI_INDEX.equals(index.getIndexClassName()))
+                        found.add("SASI index " + keyspace.name + '.' + index.name);
+                }
+            }
+        }
+
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (!found.isEmpty())
+            throw new ConfigurationException(String.format("storage_compatibility_mode %s doesn't start with %s without " +
+                                                           "dse_table_features_enabled: true, which keeps them as they are; keep it once the node " +
+                                                           "runs in storage_compatibility_mode NONE",
+                                                           mode == recorded ? mode : mode + " after " + recorded, String.join("; ", found)),
                                              false);
     }
 
@@ -281,6 +329,60 @@ public final class DseModeChecks
             throw new ConfigurationException(String.format("server_encryption_options.optional isn't allowed in storage_compatibility_mode %s: DSE 6 nodes accept no plain text on ssl_storage_port",
                                                            mode),
                                              false);
+    }
+
+    /**
+     * Whether this node listens for TLS on ssl_storage_port, as with legacy_ssl_storage_port_enabled: nodes in a DSE
+     * mode dial it for every encrypted connection, so a node in a DSE mode, or in UPGRADING after one, listens there
+     * when it encrypts internode connections and the port isn't storage_port.
+     */
+    public static boolean listensOnSslStoragePort(EncryptionOptions.ServerEncryptionOptions encryption)
+    {
+        return ApacheUpgradePath.isOnDsePathByRecord()
+               && encryption.internode_encryption != EncryptionOptions.ServerEncryptionOptions.InternodeEncryption.none
+               && DatabaseDescriptor.getSSLStoragePort() != DatabaseDescriptor.getStoragePort();
+    }
+
+    /**
+     * Throws if this node runs in a DSE mode, in which {@code operation} isn't available, as {@code reason} says.
+     */
+    public static void refuseInDseMode(String operation, String reason)
+    {
+        String refusal = refusalInDseMode(operation, reason);
+        if (refusal != null)
+            throw new UnsupportedOperationException(refusal);
+    }
+
+    /**
+     * Throws if this node, starting in a DSE mode, would bootstrap or replace a node, for which DSE nodes don't stream
+     * with it.
+     */
+    public static void refuseStartInDseMode(String operation)
+    {
+        String refusal = refusalInDseMode(operation, STREAMS_ONLY_FOR_REPAIR);
+        if (refusal != null)
+            throw new ConfigurationException(refusal, false);
+    }
+
+    @Nullable
+    private static String refusalInDseMode(String operation, String reason)
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (!mode.isDse())
+            return null;
+        return String.format("%s isn't available in storage_compatibility_mode %s, as %s: run it once every node runs in " +
+                             "storage_compatibility_mode %s", operation, mode, reason, StorageCompatibilityMode.NONE);
+    }
+
+    /**
+     * Logs a warning if this node runs in a DSE mode, where {@code operation}, which streams nothing, stays available.
+     */
+    public static void warnInDseMode(String operation, Object nodes)
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (mode.isDse())
+            logger.warn("{} of {} in storage_compatibility_mode {}: nothing is streamed, so the ranges of the removed nodes " +
+                        "keep fewer replicas until a full repair", operation, nodes, mode);
     }
 
     /**

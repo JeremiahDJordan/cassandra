@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.commitlog.IntervalSet;
@@ -219,6 +220,25 @@ public interface CompactionStrategy extends CompactionObserver
      * @return true if the strategy supports early open
      */
     boolean supportsEarlyOpen();
+
+    /**
+     * Whether this strategy puts the table's sstables in locations of its own, rather than in the data directories by
+     * disk boundaries, so that the table only gets them through its writers: entire sstables aren't streamed to it.
+     */
+    default boolean choosesSSTableLocations()
+    {
+        return false;
+    }
+
+    /**
+     * For a strategy that {@link #choosesSSTableLocations chooses the locations of the sstables}, the directories of the
+     * location of {@code sstable}, where a rewrite of it outside the strategy, such as an anticompaction, stays; null
+     * otherwise.
+     */
+    default Directories getDirectoriesForRewrite(CompactionSSTable sstable)
+    {
+        return null;
+    }
 
     /**
      * Return whether this strategy can be used with cursor compaction.

@@ -74,7 +74,8 @@ public class RangeAwareSSTableWriter implements SSTableMultiWriter
         boundaries = db.getPositions();
         if (boundaries == null)
         {
-            Directories.DataDirectory localDir = cfs.getDirectories().getWriteableLocation(totalSize);
+            // a strategy that writes elsewhere checks the space there
+            Directories.DataDirectory localDir = cfs.getDirectories().getWriteableLocation(cfs.getCompactionStrategyContainer().choosesSSTableLocations() ? 0 : totalSize);
             if (localDir == null)
                 throw new IOException(String.format("Insufficient disk space to store %s",
                                                     FBUtilities.prettyPrintMemory(totalSize)));
