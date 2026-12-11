@@ -42,6 +42,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPOutputStream;
 
+import com.fasterxml.jackson.core.exc.StreamConstraintsException;
 import com.google.common.base.Charsets;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableMap;
@@ -101,6 +102,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.Generators;
+import org.apache.cassandra.utils.JsonUtils;
 import org.apache.cassandra.utils.asserts.SoftAssertionsWithLimit;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
@@ -421,10 +423,31 @@ public class AbstractTypeTest
                     }
                     catch (Exception e)
                     {
+                        // Jackson refuses object names over its name length limit (StreamReadConstraints, 50,000
+                        // chars), which a large map key can be
+                        if (isOverJsonNameLengthLimit(cqlJson))
+                            continue;
                         throw new AssertionError("Unable to parse JSON for " + json + "; type " + type.asCQL3Type(), e);
                     }
                 }
             });
+        }
+    }
+
+    private static boolean isOverJsonNameLengthLimit(String json)
+    {
+        try
+        {
+            JsonUtils.JSON_OBJECT_MAPPER.readTree(json);
+            return false;
+        }
+        catch (StreamConstraintsException e)
+        {
+            return e.getMessage().startsWith("Name length");
+        }
+        catch (IOException e)
+        {
+            return false;
         }
     }
 
