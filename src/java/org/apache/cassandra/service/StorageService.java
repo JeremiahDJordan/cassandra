@@ -6221,7 +6221,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
             // Interrupt ongoing compactions and shutdown CM to prevent further compactions.
             CompactionManager.instance.forceShutdown();
-            // the read meter syncs write to the system keyspace, which is flushed and then closed to mutations below
+            // the read meter syncs and the tidiers of obsolete sstables write to the system keyspace, which is flushed and
+            // then closed to mutations below
             try
             {
                 SSTableReader.stopReadMeterSync(1L, MINUTES);
