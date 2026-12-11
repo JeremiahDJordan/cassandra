@@ -216,7 +216,7 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
         }
     }
 
-    public final void expired()
+    public void expired()
     {
         logFailureOrTimeoutToIdealCLDelegate();
     }
@@ -271,6 +271,15 @@ public abstract class AbstractWriteResponseHandler<T> implements RequestCallback
      * null message means "response from local write"
      */
     public abstract void onResponse(Message<T> msg);
+
+    /**
+     * Counts a hint written for a CL.ANY write as a response. Handlers for CL.ANY don't pass it to the ideal CL
+     * delegate, which already counted the hinted replicas as expired.
+     */
+    public void onHintWritten()
+    {
+        onResponse(null);
+    }
 
     protected void signal()
     {
