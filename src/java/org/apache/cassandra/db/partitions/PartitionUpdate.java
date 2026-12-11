@@ -515,6 +515,8 @@ public interface PartitionUpdate extends Partition
             {
                 out.writeByte(1);
                 TriePartitionUpdateSerializer.serialize((TriePartitionUpdate) update, out, version);
+                if (TriePartitionUpdateSerializer.CHECKS_SERIALIZED_TRIES)
+                    TriePartitionUpdateSerializer.checkSerialized((TriePartitionUpdate) update);
             }
             else
             {
