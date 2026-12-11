@@ -1013,8 +1013,8 @@ public class IndexQuerySupport
 
         /**
          * Validates a LIKE query. LIKE needs an index even with ALLOW FILTERING, so the expected rows are not those
-         * of the same query on the table without indexes: they are the rows of that table, which come in the same
-         * order, filtered here with the equivalent regular expression.
+         * of the same query on the table without indexes: they are the rows of that table, read in one page, which come
+         * in the same order, filtered here with the equivalent regular expression.
          */
         void likeQuery(DataModel.Executor tester, DataModel model, String column, String pattern) throws Throwable
         {
@@ -1026,7 +1026,7 @@ public class IndexQuerySupport
                 assertThat("Expected calls to " + StorageAttachedIndexSearcher.class, tester.getCounter(), Matchers.greaterThanOrEqualTo(1L));
 
                 Pattern regex = likeRegex(pattern);
-                List<Object> expected = model.executeNonIndexed(tester, String.format("SELECT %s FROM %%s", column), fetchSize)
+                List<Object> expected = model.executeNonIndexed(tester, String.format("SELECT %s FROM %%s", column), Integer.MAX_VALUE)
                                              .stream()
                                              .filter(value -> value != null && regex.matcher((String) value).matches())
                                              .limit(limit)
