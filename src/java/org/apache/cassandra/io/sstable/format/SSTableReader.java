@@ -3195,7 +3195,8 @@ public abstract class SSTableReader extends SSTable implements SelfRefCounted<SS
     }
 
     /**
-     * Stops the syncs of the read meters to the system.sstable_activity tables, waiting for a running sync to finish.
+     * Stops the writes of the read meters to the system.sstable_activity tables: no sync or removal of an obsolete
+     * sstable's row starts afterwards. Waits for a sync already running on the sync executor.
      */
     public static void stopReadMeterSync(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
     {
@@ -3210,6 +3211,14 @@ public abstract class SSTableReader extends SSTable implements SelfRefCounted<SS
         {
             throw new AssertionError(e);
         }
+    }
+
+    /**
+     * Whether the read meters are no longer written to system.sstable_activity, see {@link #stopReadMeterSync}.
+     */
+    public static boolean isReadMeterSyncStopped()
+    {
+        return meterSyncStopped;
     }
 
     public static void shutdownBlocking(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
