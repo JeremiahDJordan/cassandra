@@ -18,30 +18,46 @@
 
 package org.apache.cassandra.service;
 
-import org.apache.cassandra.locator.EndpointsByReplica;
-import org.apache.cassandra.locator.ReplicaCollection;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.google.common.collect.ImmutableMultimap;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.dht.RandomPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.AbstractEndpointSnitch;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
+import org.apache.cassandra.locator.EndpointsByReplica;
 import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.locator.ReplicaCollection;
 import org.apache.cassandra.locator.ReplicaMultimap;
 import org.apache.cassandra.locator.SimpleSnitch;
 import org.apache.cassandra.locator.SimpleStrategy;
 import org.apache.cassandra.locator.TokenMetadata;
 import org.mockito.Mockito;
 
+import static java.util.concurrent.TimeUnit.MINUTES;
+import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 public class StorageServiceTest
@@ -98,6 +114,7 @@ public class StorageServiceTest
         };
 
         DatabaseDescriptor.setEndpointSnitch(snitch);
+        CommitLog.instance.start();
     }
 
     private AbstractReplicationStrategy simpleStrategy(TokenMetadata tmd)
@@ -213,5 +230,74 @@ public class StorageServiceTest
         Mockito.when(spiedMetadata.cloneOnlyTokenMap()).thenReturn(spiedMetadata);
 
         return spiedStorageService;
+    }
+
+    @Test
+    public void testScheduledExecutorsShutdownOnDrain() throws Throwable
+    {
+        QueryProcessor.executeInternal("DELETE FROM system.peers_v2 WHERE peer = ? AND peer_port = ?", eAddress.address, eAddress.port);
+        final AtomicInteger numberOfRuns = new AtomicInteger(0);
+
+        ScheduledExecutors.scheduledTasks.scheduleAtFixedRate(numberOfRuns::incrementAndGet, 0, 1, SECONDS);
+
+        // Prove the task was scheduled more than once before checking the executor terminated.
+        await("first run").atMost(1, MINUTES).until(() -> numberOfRuns.get() > 1);
+
+        // delayed tasks, such as a postponed schema pull or the default role setup, are dropped and don't hold drain
+        // up until they are due
+        ScheduledFuture<?> delayedOptionalTask = ScheduledExecutors.optionalTasks.schedule(() -> {}, 5, MINUTES);
+        List<ScheduledFuture<?>> droppedTasks = Arrays.asList(ScheduledExecutors.nonPeriodicTasks.schedule(() -> {}, 5, MINUTES),
+                                                              ScheduledExecutors.scheduledTasks.schedule(() -> {}, 5, MINUTES),
+                                                              ScheduledExecutors.scheduledTasks.scheduleAtFixedRate(() -> {}, 5, 5, MINUTES),
+                                                              delayedOptionalTask);
+
+        // a task running when drain starts completes without being interrupted, and its write is applied
+        CountDownLatch started = new CountDownLatch(1);
+        AtomicBoolean interrupted = new AtomicBoolean();
+        Future<?> running = ScheduledExecutors.optionalTasks.submit(() -> {
+            started.countDown();
+            try
+            {
+                delayedOptionalTask.get(30, SECONDS);
+            }
+            catch (CancellationException e)
+            {
+                // dropped by drain, which then waits for this task
+            }
+            catch (InterruptedException e)
+            {
+                interrupted.set(true);
+            }
+            QueryProcessor.executeInternal("INSERT INTO system.peers_v2 (peer, peer_port, data_center) VALUES (?, ?, ?)",
+                                           eAddress.address, eAddress.port, "DC1");
+            return null;
+        });
+        assertTrue(started.await(10, SECONDS));
+
+        // a due task queued behind it runs too
+        AtomicBoolean queuedRan = new AtomicBoolean();
+        Future<?> queued = ScheduledExecutors.optionalTasks.submit(() -> queuedRan.set(true));
+
+        long start = System.nanoTime();
+        StorageService.instance.drain();
+        assertTrue(System.nanoTime() - start < SECONDS.toNanos(30));
+
+        for (ScheduledFuture<?> task : droppedTasks)
+            assertTrue(task.isCancelled());
+        assertTrue(running.isDone());
+        running.get();
+        assertFalse(interrupted.get());
+        assertTrue(queued.isDone());
+        queued.get();
+        assertTrue(queuedRan.get());
+        assertEquals(1, QueryProcessor.executeInternal("SELECT data_center FROM system.peers_v2 WHERE peer = ? AND peer_port = ?",
+                                                       eAddress.address, eAddress.port).size());
+
+        assertTrue(ScheduledExecutors.scheduledTasks.isTerminated());
+        assertTrue(ScheduledExecutors.nonPeriodicTasks.isTerminated());
+        assertTrue(ScheduledExecutors.optionalTasks.isTerminated());
+
+        // fast tasks are shut down as part of the Runtime shutdown hook.
+        assertFalse(ScheduledExecutors.scheduledFastTasks.isTerminated());
     }
 }
