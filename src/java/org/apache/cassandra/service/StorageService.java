@@ -6221,6 +6221,15 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
             // Interrupt ongoing compactions and shutdown CM to prevent further compactions.
             CompactionManager.instance.forceShutdown();
+            // the read meter syncs write to the system keyspace, which is flushed and then closed to mutations below
+            try
+            {
+                SSTableReader.stopReadMeterSync(1L, MINUTES);
+            }
+            catch (TimeoutException t)
+            {
+                logger.warn("Timed out waiting for the sstable read meter sync to finish", t);
+            }
             // Flush the system tables after all other tables are flushed, just in case flushing modifies any system state
             // like CASSANDRA-5151. Don't bother with progress tracking since system data is tiny.
             // Flush system tables after stopping compactions since they modify
