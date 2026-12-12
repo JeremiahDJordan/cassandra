@@ -35,6 +35,8 @@ import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.gms.FakePeer;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.transport.Dispatcher;
@@ -42,6 +44,7 @@ import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -372,6 +375,37 @@ public class SelectStatementExecuteWithPagerTest extends CQLTester
         InvalidRequestException e = assertThrows(InvalidRequestException.class,
                                                  () -> ordered.executeWithReadQuery(QueryState.forInternalCalls(), opts, query, NOW));
         assertEquals(SelectStatement.ORDER_BY_WITH_INDEX_MESSAGE, e.getMessage());
+    }
+
+    @Test
+    public void groupByFunctionIsRefusedAtExecutionWithAnOlderPeer() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, time timestamp, v int, PRIMARY KEY (pk, time))");
+        execute("INSERT INTO %s (pk, time, v) VALUES (1, '2016-09-27 16:10:00 UTC', 1)");
+        SelectStatement select = parseSelect("SELECT pk, floor(time, 5m), count(v) FROM %s WHERE pk IN (1) GROUP BY pk, floor(time, 5m)");
+        SinglePartitionReadCommand.Group group =
+            (SinglePartitionReadCommand.Group) select.getQuery(options(PageSize.NONE, null), FBUtilities.nowInSeconds());
+
+        try (FakePeer peer = new FakePeer("127.0.0.31").messagingVersion(MessagingService.VERSION_DS_12))
+        {
+            assertThatThrownBy(() -> onePage(select, group, options(PageSize.inRows(10), null)))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("GROUP BY functions aren't supported")
+            .hasMessageContaining(peer.toString());
+        }
+    }
+
+    @Test
+    public void groupByFunctionReadingNothingIsAcceptedWithAnOlderPeer() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, time timestamp, v int, PRIMARY KEY (pk, time))");
+        SelectStatement select = parseSelect("SELECT pk, floor(time, 5m), count(v) FROM %s WHERE pk IN () GROUP BY pk, floor(time, 5m)");
+
+        try (FakePeer peer = new FakePeer("127.0.0.32").messagingVersion(MessagingService.VERSION_DS_12))
+        {
+            ResultMessage.Rows msg = select.execute(QueryState.forInternalCalls(), options(PageSize.inRows(10), null), NOW);
+            assertTrue(msg.result.rows.isEmpty());
+        }
     }
 
     // --- (pk, ck) pair helpers -------------------------------------------------
