@@ -300,6 +300,15 @@ public class CassandraDaemon
             throw e;
         }
 
+        try
+        {
+            SchemaCompatibility.validateLoadedViews();
+        }
+        catch (ConfigurationException e)
+        {
+            exitOrFail(StartupException.ERR_WRONG_CONFIG, e.getMessage());
+        }
+
         setupVirtualKeyspaces();
 
         LegacySystemKeyspaceToNodes.convertToNodesFilesIfNecessary();

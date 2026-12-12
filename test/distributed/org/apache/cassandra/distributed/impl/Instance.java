@@ -580,6 +580,8 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                     throw e;
                 }
 
+                SchemaCompatibility.validateLoadedViews();
+
                 // Start up virtual table support
                 CassandraDaemon.getInstanceForTesting().setupVirtualKeyspaces();
 
@@ -833,7 +835,8 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 JVMStabilityInspector.removeShutdownHooks();
             }
 
-            error = parallelRun(error, executor, StorageService.instance::disableAutoCompaction);
+            // only the keyspaces opened so far: a start refused before the keyspaces were initialized can't open others
+            error = parallelRun(error, executor, () -> Keyspace.allExisting().forEach(keyspace -> keyspace.getColumnFamilyStores().forEach(ColumnFamilyStore::disableAutoCompaction)));
             while (CompactionManager.instance.hasOngoingOrPendingTasks() && !Thread.currentThread().isInterrupted())
             {
                 inInstancelogger.info("Waiting for compactions to finish");
