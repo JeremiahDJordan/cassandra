@@ -203,16 +203,19 @@ public class DsePeerGossipTest
         // 10 as 11: every version below 4.0
         assertThat(byOrdinal(below40(ourState(), MessagingService.VERSION_30, true, false)))
         .isEqualTo(byOrdinal(atTheDialect(ourState(), true, false)));
+        // read back without the mode, DSE's native transport port is a bare port at INTERNAL_ADDRESS_AND_PORT's ordinal,
+        // which is dropped: read in the mode, it is in its padding slot
+        assertThat(byOrdinal(atTheDialect(ourState(), true, true)))
+        .containsEntry(DseGossipStates.NATIVE_TRANSPORT_PORT_SLOT.ordinal(), "9042");
         Map<Integer, String> sent = byOrdinal(atTheDialect(ourState(), true, false));
         assertThat(sent).containsEntry(ApplicationState.STATUS.ordinal(), "NORMAL," + TOKENS.get(0))
                         .containsEntry(ApplicationState.RPC_ADDRESS.ordinal(), "10.0.0.5")
-                        .containsEntry(DSE_NATIVE_TRANSPORT_PORT, "9042")
                         .containsEntry(ApplicationState.INTERNAL_IP.ordinal(), "10.0.0.5")
                         .containsEntry(DSE_STORAGE_PORT, "7000")
                         .containsEntry(ApplicationState.NET_VERSION.ordinal(), "12")
                         .containsEntry(ApplicationState.DC.ordinal(), "dc1")
                         .containsEntry(ApplicationState.RELEASE_VERSION.ordinal(), "5.0.7.0")
-                        .hasSize(8);
+                        .hasSize(7);
         // at 4.0 and later the states go as they are
         for (EndpointState received : exchanged(ourState(), MessagingService.current_version))
             assertThat(byOrdinal(received)).isEqualTo(byOrdinal(ourState()));
@@ -232,9 +235,11 @@ public class DsePeerGossipTest
         .containsEntry(ApplicationState.RPC_ADDRESS.ordinal(), "10.0.0.8")
         .doesNotContainKeys(ApplicationState.INTERNAL_ADDRESS_AND_PORT.ordinal(),
                             ApplicationState.STATUS_WITH_PORT.ordinal());
-        // at 4.0 and later nothing is translated
+        // at 4.0 and later nothing is translated, but a bare port at INTERNAL_ADDRESS_AND_PORT's ordinal is dropped
+        Map<Integer, String> asSent = new HashMap<>(byOrdinal(fromDse));
+        asSent.remove(ApplicationState.INTERNAL_ADDRESS_AND_PORT.ordinal());
         for (EndpointState received : exchanged(fromDse, MessagingService.current_version))
-            assertThat(byOrdinal(received)).isEqualTo(byOrdinal(fromDse));
+            assertThat(byOrdinal(received)).isEqualTo(asSent);
     }
 
     /**
