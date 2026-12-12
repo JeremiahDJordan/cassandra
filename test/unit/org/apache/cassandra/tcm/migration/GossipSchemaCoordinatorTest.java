@@ -542,13 +542,24 @@ public class GossipSchemaCoordinatorTest
     @Test
     public void testCdcWhereCdcIsDisabled()
     {
-        assertFalse(DatabaseDescriptor.isCDCEnabled());
-        execute("CREATE TABLE %s.with_cdc (k int PRIMARY KEY, v int) WITH cdc = true");
-        assertTrue(ClusterMetadata.current().schema.getTableMetadata(KEYSPACE, "with_cdc").params.cdc);
-        execute("CREATE MATERIALIZED VIEW %s.with_cdc_view AS SELECT * FROM %<s.with_cdc WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)");
-        execute("ALTER MATERIALIZED VIEW %s.with_cdc_view WITH cdc = true");
-        assertTrue(ClusterMetadata.current().schema.getKeyspaceMetadata(KEYSPACE).views.getNullable("with_cdc_view").metadata.params.cdc);
-        assertEquals(SchemaKeyspace.calculateSchemaDigest(), ClusterMetadata.current().schema.getVersion());
+        boolean cdcEnabled = DatabaseDescriptor.isCDCEnabled();
+        DatabaseDescriptor.setCDCEnabled(false);
+        try
+        {
+            execute("CREATE TABLE %s.with_cdc (k int PRIMARY KEY, v int) WITH cdc = true");
+            assertTrue(ClusterMetadata.current().schema.getTableMetadata(KEYSPACE, "with_cdc").params.cdc);
+            execute("CREATE MATERIALIZED VIEW %s.with_cdc_view AS SELECT * FROM %<s.with_cdc WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)");
+            execute("ALTER MATERIALIZED VIEW %s.with_cdc_view WITH cdc = true");
+            assertTrue(ClusterMetadata.current().schema.getKeyspaceMetadata(KEYSPACE).views.getNullable("with_cdc_view").metadata.params.cdc);
+            assertEquals(SchemaKeyspace.calculateSchemaDigest(), ClusterMetadata.current().schema.getVersion());
+        }
+        finally
+        {
+            // the other tests change the keyspace with CDC as configured, which refuses cdc = true
+            execute("DROP MATERIALIZED VIEW IF EXISTS %s.with_cdc_view");
+            execute("DROP TABLE IF EXISTS %s.with_cdc");
+            DatabaseDescriptor.setCDCEnabled(cdcEnabled);
+        }
     }
 
     private static void assertCheckRefused(StorageCompatibilityMode family, TableMetadata table, String name)
