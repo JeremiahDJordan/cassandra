@@ -253,6 +253,23 @@ public class EndpointStateTest
     }
 
     @Test
+    public void testFilterOutgoingIPv6States_30() throws UnknownHostException
+    {
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.INTERNAL_ADDRESS_AND_PORT, valueFactory.internalAddressAndPort(InetAddressAndPort.getByName("[2001:db8::1]:7000")));
+        states.put(ApplicationState.NATIVE_ADDRESS_AND_PORT, valueFactory.nativeaddressAndPort(InetAddressAndPort.getByName("[2001:db8::2]:9042")));
+
+        Map<ApplicationState, VersionedValue> filtered = new EnumMap<>(ApplicationState.class);
+        for (Map.Entry<ApplicationState, VersionedValue> entry : EndpointStateSerializer.filterOutgoingStates(states.entrySet(), MessagingService.VERSION_30))
+            filtered.put(entry.getKey(), entry.getValue());
+
+        assertEquals(InetAddress.getByName("2001:db8::1").getHostAddress(), filtered.get(DSE__INTERNAL_IP).value);
+        assertEquals("7000", filtered.get(DSE__STORAGE_PORT).value);
+        assertEquals("9042", filtered.get(DSE__NATIVE_TRANSPORT_PORT).value);
+        assertEquals(3, filtered.size());
+    }
+
+    @Test
     public void testFilterOutgoingPaddingStates_3014()
     {
         VersionedValue dc = valueFactory.datacenter("datacenter1");
