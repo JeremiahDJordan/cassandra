@@ -37,7 +37,7 @@ import static org.junit.Assert.assertTrue;
  */
 public class ExpiredOnArrivalTest extends SAITester
 {
-    private static final String[] MEMTABLES = { "", "skiplist", "trie_stage1", "trie_stage2", "trie_stage3" };
+    private static final List<String> MEMTABLES = writableMemtables("", "skiplist", "trie_stage1", "trie_stage2", "trie_stage3");
 
     @Test
     public void testExpiredOnArrival() throws Throwable

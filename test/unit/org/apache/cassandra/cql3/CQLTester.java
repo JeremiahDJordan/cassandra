@@ -1888,6 +1888,29 @@ public abstract class CQLTester
         assertSchemaOption("memtable", expectedSchemaValue);
     }
 
+    /**
+     * Whether the schema tables can hold the memtable configuration in the storage compatibility mode the test runs
+     * in: the map form of HCD_1 has no trie_stage2, trie_stage3 or sharded memtables, see
+     * MemtableParams.asSchemaValueMap.
+     */
+    public static boolean isMemtableWritable(String memtable)
+    {
+        return DatabaseDescriptor.getStorageCompatibilityMode() != StorageCompatibilityMode.HCD_1
+               || !(memtable.matches("trie_stage[23]") || memtable.contains("sharded"));
+    }
+
+    /**
+     * The given memtable configurations, or parameter arrays that start with one, that the schema tables can hold, see
+     * {@link #isMemtableWritable}.
+     */
+    @SafeVarargs
+    public static <T> List<T> writableMemtables(T... memtables)
+    {
+        return Stream.of(memtables)
+                     .filter(m -> isMemtableWritable(String.valueOf(m instanceof Object[] ? ((Object[]) m)[0] : m)))
+                     .collect(Collectors.toList());
+    }
+
     protected static void assertWarningsContain(Message.Response response, String message)
     {
         assertWarningsContain(response.getWarnings(), message);

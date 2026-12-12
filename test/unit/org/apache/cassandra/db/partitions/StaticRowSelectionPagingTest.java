@@ -50,7 +50,7 @@ public class StaticRowSelectionPagingTest extends CQLTester
     public static Collection<Object[]> data()
     {
         List<Object[]> data = new ArrayList<>();
-        for (String memtable : new String[]{ "skiplist", "trie", "trie_stage2", "trie_stage3" })
+        for (String memtable : writableMemtables("skiplist", "trie", "trie_stage2", "trie_stage3"))
             for (boolean indexed : new boolean[]{ false, true })
                 data.add(new Object[]{ memtable, indexed });
         return data;

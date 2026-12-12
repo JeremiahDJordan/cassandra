@@ -15,6 +15,8 @@
  */
 package org.apache.cassandra.db.memtable;
 
+import org.junit.Assume;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -37,6 +39,12 @@ public class TrieMemtableStage2AccountingTest extends CQLTester
     {
         MemtableSizeTestBase.setup(Config.MemtableAllocationType.offheap_objects, Murmur3Partitioner.instance);
         assertTrue(AbstractAllocatorMemtable.MEMORY_POOL instanceof NativePool);
+    }
+
+    @Before
+    public void skipUnlessWritable()
+    {
+        Assume.assumeTrue(isMemtableWritable("trie_stage2"));
     }
 
     /**

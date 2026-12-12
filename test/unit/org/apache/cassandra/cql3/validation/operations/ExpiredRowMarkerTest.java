@@ -69,7 +69,7 @@ public class ExpiredRowMarkerTest extends CQLTester
      * The memtable configurations of test/conf/cassandra.yaml with different read paths; the default TrieMemtable
      * copies the rows it returns to the heap as BTreeRows.
      */
-    private static final String[] MEMTABLES = { "default", "skiplist", "trie_stage1", "trie_stage2", "trie_stage3", "persistent_memory" };
+    private static final List<String> MEMTABLES = writableMemtables("default", "skiplist", "trie_stage1", "trie_stage2", "trie_stage3", "persistent_memory");
 
     /**
      * Restrictions selecting row (1, 1): range scans, a partition read, slices and reads by name.
@@ -366,11 +366,11 @@ public class ExpiredRowMarkerTest extends CQLTester
                                      "INSERT INTO %s (k, c, r, l, m) VALUES (1, 1, 7, {7}, {'a': 7}) USING TIMESTAMP 1"));
         }
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        // sharded memtables need storage compatibility with Cassandra 5.0
+        // sharded memtables, trie_stage2 and trie_stage3 need storage compatibility with Cassandra 5.0
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
         try
         {
-            for (String memtable : new String[]{ "skiplist_sharded", "skiplist_sharded_locking" })
+            for (String memtable : new String[]{ "skiplist_sharded", "skiplist_sharded_locking", "trie_stage2", "trie_stage3" })
                 supersededMarker.put(memtable, createSupersededMarkerTable(memtable));
         }
         finally

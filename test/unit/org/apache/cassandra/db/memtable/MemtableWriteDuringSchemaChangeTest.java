@@ -15,7 +15,6 @@
  */
 package org.apache.cassandra.db.memtable;
 
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
@@ -74,7 +73,7 @@ public class MemtableWriteDuringSchemaChangeTest extends CQLTester
     @Parameterized.Parameters(name = "{0}")
     public static Collection<Object> parameters()
     {
-        return Arrays.asList("skiplist", "trie", "trie_stage1", "trie_stage2", "trie_stage3");
+        return writableMemtables("skiplist", "trie", "trie_stage1", "trie_stage2", "trie_stage3");
     }
 
     private TableMetadata createTable()

@@ -491,6 +491,8 @@ public class GossipSchemaCoordinatorTest
         TableMetadata shards = withIndex(table.build(), Map.of("class_name", sai, "target", "v", "shards", "2"));
         TableMetadata frozenKeys = withIndex(table.build(), Map.of("class_name", sai, "target", "keys(fm)"));
         TableMetadata sharded = table.build().unbuild().memtable(MemtableParams.get("skiplist_sharded")).build();
+        TableMetadata stage2 = table.build().unbuild().memtable(MemtableParams.get("trie_stage2")).build();
+        TableMetadata stage1 = table.build().unbuild().memtable(MemtableParams.get("trie_stage1")).build();
 
         TableMetadata fastPath = table.build().unbuild().params(table.build().params.unbuild().fastPath(FastPathStrategy.simple()).build()).build();
 
@@ -505,10 +507,12 @@ public class GossipSchemaCoordinatorTest
             assertCheckRefused(family, shards, "shards");
         }
         assertCheckRefused(StorageCompatibilityMode.HCD_1, sharded, "skiplist_sharded");
-        for (TableMetadata accepted : new TableMetadata[]{ table.build(), withIndex(table.build(), Map.of("class_name", sai, "target", "v")) })
+        assertCheckRefused(StorageCompatibilityMode.HCD_1, stage2, "trie_stage2");
+        for (TableMetadata accepted : new TableMetadata[]{ table.build(), withIndex(table.build(), Map.of("class_name", sai, "target", "v")), stage1 })
             GossipSchemaGate.checkValues(StorageCompatibilityMode.HCD_1, created(accepted));
-        GossipSchemaGate.checkValues(StorageCompatibilityMode.HCD_2, created(sharded));
-        for (TableMetadata accepted : new TableMetadata[]{ dictionary, shards, sharded })
+        for (TableMetadata accepted : new TableMetadata[]{ sharded, stage2 })
+            GossipSchemaGate.checkValues(StorageCompatibilityMode.HCD_2, created(accepted));
+        for (TableMetadata accepted : new TableMetadata[]{ dictionary, shards, sharded, stage2 })
             GossipSchemaGate.checkValues(StorageCompatibilityMode.NONE, created(accepted));
     }
 

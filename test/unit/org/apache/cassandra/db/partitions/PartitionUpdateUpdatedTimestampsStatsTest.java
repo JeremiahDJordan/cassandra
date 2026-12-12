@@ -16,7 +16,6 @@
 
 package org.apache.cassandra.db.partitions;
 
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 
@@ -48,7 +47,7 @@ public class PartitionUpdateUpdatedTimestampsStatsTest extends CQLTester
     @Parameterized.Parameters(name = "{0}")
     public static Collection<Object> parameters()
     {
-        return Arrays.asList("skiplist", "trie", "trie_stage1", "trie_stage2", "trie_stage3");
+        return writableMemtables("skiplist", "trie", "trie_stage1", "trie_stage2", "trie_stage3");
     }
 
     private TableMetadata createTestTable()

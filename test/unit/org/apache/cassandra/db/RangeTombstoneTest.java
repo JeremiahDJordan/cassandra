@@ -30,6 +30,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterators;
 
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -38,6 +39,7 @@ import org.junit.runners.Parameterized;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.UpdateBuilder;
 import org.apache.cassandra.Util;
+import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.cql3.validation.miscellaneous.TombstonesTest;
 import org.apache.cassandra.db.compaction.CompactionManager;
@@ -104,6 +106,7 @@ public class RangeTombstoneTest
 
     public RangeTombstoneTest(CompactionParams compactionParams, String memtableDef)
     {
+        Assume.assumeTrue(CQLTester.isMemtableWritable(memtableDef));
         MemtableParams memtableParams = MemtableParams.get(memtableDef);
         Keyspace ks = Keyspace.open(KSNAME);
         ColumnFamilyStore cfs = ks.getColumnFamilyStore(CFNAME);

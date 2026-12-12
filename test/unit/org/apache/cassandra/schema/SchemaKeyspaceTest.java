@@ -408,12 +408,20 @@ public class SchemaKeyspaceTest
             else
                 assertEquals(mode.toString(), "skiplist", memtable);
 
-            // CC4 has no form for a sharded memtable
-            Mutation sharded = SchemaKeyspace.makeCreateTableMutation(keyspace, withMemtable(table, "skiplist_sharded"), FBUtilities.timestampMicros()).build();
+            // CC4's TrieMemtable takes no parameters, such as the shards of the trie configuration
+            Mutation trie = SchemaKeyspace.makeCreateTableMutation(keyspace, withMemtable(table, "trie"), FBUtilities.timestampMicros()).build();
             if (mode == StorageCompatibilityMode.HCD_1)
-                assertFalse(mode.toString(), writesColumn(sharded, SchemaKeyspaceTables.TABLES, "memtable"));
-            else
-                assertEquals(mode.toString(), "skiplist_sharded", writtenValue(sharded, SchemaKeyspaceTables.TABLES, "memtable"));
+                assertEquals(mode.toString(), ImmutableMap.of("class", "TrieMemtable"), writtenValue(trie, SchemaKeyspaceTables.TABLES, "memtable"));
+
+            // CC4 has no form for a sharded memtable, trie_stage2 or trie_stage3
+            for (String missing : new String[]{ "skiplist_sharded", "trie_stage2", "trie_stage3" })
+            {
+                Mutation unwritable = SchemaKeyspace.makeCreateTableMutation(keyspace, withMemtable(table, missing), FBUtilities.timestampMicros()).build();
+                if (mode == StorageCompatibilityMode.HCD_1)
+                    assertFalse(mode + " " + missing, writesColumn(unwritable, SchemaKeyspaceTables.TABLES, "memtable"));
+                else
+                    assertEquals(mode + " " + missing, missing, writtenValue(unwritable, SchemaKeyspaceTables.TABLES, "memtable"));
+            }
         }, true);
     }
 
@@ -425,7 +433,11 @@ public class SchemaKeyspaceTest
             TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD1).unbuild()
                                                  .memtable(MemtableParams.get(memtable))
                                                  .build();
-            runWithAllCompatibilityModes(mode -> checkInverses(table), true);
+            runWithAllCompatibilityModes(mode -> {
+                // the HCD_1 layout, in whatever mode the node runs, has no form for trie_stage2 and trie_stage3
+                if (mode != StorageCompatibilityMode.HCD_1 || !memtable.matches("trie_stage[23]"))
+                    checkInverses(table);
+            }, true);
         }
     }
 

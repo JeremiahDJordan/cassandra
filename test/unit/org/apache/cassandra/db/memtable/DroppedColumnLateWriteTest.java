@@ -90,7 +90,7 @@ public class DroppedColumnLateWriteTest extends CQLTester
     public static Collection<Object[]> parameters()
     {
         List<Object[]> parameters = new ArrayList<>();
-        for (String memtable : new String[]{ "skiplist", "trie", "trie_stage1", "trie_stage2", "trie_stage3" })
+        for (String memtable : writableMemtables("skiplist", "trie", "trie_stage1", "trie_stage2", "trie_stage3"))
             for (Kind kind : Kind.values())
                 parameters.add(new Object[]{ memtable, kind });
         return parameters;

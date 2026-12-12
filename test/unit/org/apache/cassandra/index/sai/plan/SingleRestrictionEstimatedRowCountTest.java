@@ -22,6 +22,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.AbstractMap;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import org.junit.Test;
@@ -55,9 +56,9 @@ public class SingleRestrictionEstimatedRowCountTest extends SAITester
     public String memtableDef;
 
     @Parameterized.Parameters(name = "{0}")
-    public static String[] memtableClasses()
+    public static List<String> memtableClasses()
     {
-        return new String[]{ "trie", "trie_stage2", "trie_stage1" };
+        return writableMemtables("trie", "trie_stage2", "trie_stage1");
     }
 
     static protected Map<Map.Entry<Version, CQL3Type.Native>, ColumnFamilyStore> tables = new HashMap<>();

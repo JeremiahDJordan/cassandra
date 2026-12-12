@@ -618,6 +618,15 @@ Upgrading
       allow_auto_snapshot = false and incremental_backups = false: Cassandra 4.1 and HCD 1 have neither column in
       system_schema.tables and system_schema.views and can't load a schema that has them. Set them once every node
       runs in UPGRADING or NONE after HCD_1, or once the cluster metadata service is initialized after CASSANDRA_4.
+    - Until the cluster metadata service is initialized, on a coordinator that first ran this release in HCD_1,
+      schema changes refuse a non-default memtable configuration whose class is in the org.apache.cassandra.db.memtable
+      package or a subpackage and isn't one HCD 1 has (SkipListMemtable, TrieMemtable, TrieMemtableStage1 and
+      PersistentMemoryMemtable), such as trie_stage2 and trie_stage3, as they refuse the sharded memtables: HCD 1 can't
+      load a schema that names such a class. A table or view that already uses such a configuration refuses schema
+      changes until its memtable option is changed to one HCD 1 has, which must be done before a node runs HCD 1 again.
+      The map form of the HCD_1 layout, and DESCRIBE in HCD_1, carry only the class of SkipListMemtable, TrieMemtable
+      and TrieMemtableStage1, without parameters HCD 1's memtables don't take, such as TrieMemtable's shards;
+      PersistentMemoryMemtable keeps its parameters.
     - ZstdDictionaryCompressor is refused in schema changes until the cluster metadata service is initialized, as
       described above, and in CASSANDRA_4, HCD_1, CASSANDRA_5 and HCD_2 as a local compression override through JMX.
       Cassandra 4.x and 5.0 and HCD 1 and 2 have no dictionary compression and can't load the schema of a table that

@@ -825,11 +825,11 @@ public final class CassandraGenerators
         {
             Set<String> known = MemtableParams.knownDefinitions();
             // for testing reason, some invalid types are added; filter out
-            // sharded memtables are not available before 5.0 storage compatibility
-            boolean pre50 = DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major);
+            // as CQLTester.isMemtableWritable does, without loading CQLTester in dtest and simulator JVMs
+            boolean hcd1 = DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1;
             List<String> valid = known.stream()
                                       .filter(name -> !name.startsWith("test_"))
-                                      .filter(name -> !pre50 || !name.toLowerCase().contains("sharded"))
+                                      .filter(name -> !hcd1 || !(name.matches("trie_stage[23]") || name.contains("sharded")))
                                       .collect(Collectors.toList());
             memtableKeyGen = SourceDSL.arbitrary().pick(valid);
             return this;
