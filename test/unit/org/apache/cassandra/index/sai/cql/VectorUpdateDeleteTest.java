@@ -304,7 +304,7 @@ public class VectorUpdateDeleteTest extends VectorTester.VersionedWithChecksums
     @Test
     public void rowDeletedByRangeOrPartitionDeletionAndWrittenAgainWithSameVectorTest() throws Throwable
     {
-        for (String memtable : new String[]{ "trie", "trie_stage3" })
+        for (String memtable : writableMemtables("trie", "trie_stage3"))
         {
             for (String deletion : new String[]{ "DELETE FROM %s WHERE pk = 0 AND ck >= 0 AND ck < 2", "DELETE FROM %s WHERE pk = 0" })
             {
