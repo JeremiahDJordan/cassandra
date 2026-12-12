@@ -26,6 +26,9 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.functions.UDAggregate;
 import org.apache.cassandra.cql3.functions.UDFunction;
 import org.apache.cassandra.db.marshal.AbstractGeometricType;
@@ -45,6 +48,8 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
  * cluster and every node can go back to Apache Cassandra 4.0. Apache validates schema only when a statement changes it,
  * never when it loads it, and re-validates a table as a whole on every change, so every new or changed element is
  * checked whole.
+ * <p>
+ * At start, it also refuses DSE's materialized views this release can't read.
  * <p>
  * Replication strategies, compaction strategies, compressors and indexes must be classes Apache Cassandra 4.0 has: the
  * interfaces of this version aren't Apache's, so a class built for one rarely loads on the other.
@@ -185,6 +190,34 @@ public final class SchemaCompatibility
             throw new ConfigurationException(String.format("storage_compatibility_mode %s doesn't support SASI indexes, as this node doesn't " +
                                                            "update them on writes; drop them on the Apache Cassandra 4.0 nodes first: %s",
                                                            StorageCompatibilityMode.CASSANDRA_4, String.join(", ", indexes)),
+                                             false);
+    }
+
+    /**
+     * Throws, naming each, if the schema has materialized views in the format of DSE 6.7 and later, with a version other
+     * than 0 in system_schema.views: this release doesn't have their hidden columns, kept in DSE's
+     * system_schema.hidden_columns, so it can't read their sstables.
+     */
+    public static void validateLoadedViews()
+    {
+        // not in the layout storage_compatibility_mode CASSANDRA_4 declares
+        TableMetadata viewsTable = Schema.instance.getTableMetadata(SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.VIEWS);
+        if (viewsTable.getColumn(ColumnIdentifier.getInterned("version", true)) == null)
+            return;
+
+        List<String> views = new ArrayList<>();
+        String query = String.format("SELECT keyspace_name, view_name, version FROM %s.%s", SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.VIEWS);
+        for (UntypedResultSet.Row row : QueryProcessor.executeInternal(query))
+        {
+            if (row.has("version") && row.getInt("version") != 0)
+                views.add(row.getString("keyspace_name") + '.' + row.getString("view_name"));
+        }
+
+        if (!views.isEmpty())
+            throw new ConfigurationException(String.format("This node doesn't start with materialized views created on DSE 6.7 or later, whose hidden " +
+                                                           "columns this release doesn't read; drop them before the upgrade, on DSE or the earlier " +
+                                                           "release, and create them again once every node runs this release: %s",
+                                                           String.join(", ", views)),
                                              false);
     }
 
