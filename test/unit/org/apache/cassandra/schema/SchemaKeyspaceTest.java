@@ -306,6 +306,18 @@ public class SchemaKeyspaceTest
         }, true);
     }
 
+    @Test
+    public void testMemtableClassConversionsInverses() throws Exception
+    {
+        for (String memtable : new String[]{ "trie_stage1", "trie_stage2", "trie_stage3", "persistent_memory" })
+        {
+            TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD1).unbuild()
+                                                 .memtable(MemtableParams.get(memtable))
+                                                 .build();
+            runWithAllCompatibilityModes(mode -> checkInverses(table), true);
+        }
+    }
+
     private static boolean writesColumn(Mutation mutation, String schemaTable, String column)
     {
         PartitionUpdate update = mutation.getPartitionUpdate(SchemaKeyspace.metadata().tables.getNullable(schemaTable));
