@@ -46,6 +46,7 @@ import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.schema.TableParams.Option;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.schema.TableParams.Option.*;
@@ -88,6 +89,15 @@ public final class TableAttributes extends PropertyDefinitions
                 throw new ConfigurationException("auto_repair option is not supported unless auto-repair is enabled with -Dcassandra.autorepair.enable=true");
             if (DatabaseDescriptor.getStorageCompatibilityMode().storesMemtableAsMap())
                 throw new ConfigurationException("auto_repair option is not supported while storage_compatibility_mode is "
+                                                 + DatabaseDescriptor.getStorageCompatibilityMode()
+                                                 + "; set storage_compatibility_mode to UPGRADING or NONE");
+        }
+
+        for (Option option : new Option[]{ ALLOW_AUTO_SNAPSHOT, INCREMENTAL_BACKUPS })
+        {
+            // only false is written to the schema, see SchemaKeyspace#addTableParamsToRowBuilder
+            if (!getBoolean(option.toString(), true) && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1)
+                throw new ConfigurationException(option + " = false is not supported while storage_compatibility_mode is "
                                                  + DatabaseDescriptor.getStorageCompatibilityMode()
                                                  + "; set storage_compatibility_mode to UPGRADING or NONE");
         }
