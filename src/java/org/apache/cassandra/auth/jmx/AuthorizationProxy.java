@@ -29,7 +29,6 @@ import java.util.stream.Collectors;
 import javax.management.InstanceNotFoundException;
 import javax.management.MBeanServer;
 import javax.management.MalformedObjectNameException;
-import javax.management.NotificationListener;
 import javax.management.ObjectName;
 import javax.security.auth.Subject;
 
@@ -206,11 +205,6 @@ public class AuthorizationProxy implements InvocationHandler
         if (subject == null)
             return true;
 
-        // Only the connector server can pass a NotificationListener instance. On Java 24 and later it registers its
-        // listeners as the client's Subject.
-        if (isConnectorListenerMethod(methodName, args))
-            return true;
-
         // Restrict access to certain methods by any remote user
         if (DENIED_METHODS.contains(methodName))
         {
@@ -238,12 +232,6 @@ public class AuthorizationProxy implements InvocationHandler
             return authorizeMBeanMethod(userResource, methodName, args);
         else
             return authorizeMBeanServerMethod(userResource, methodName);
-    }
-
-    private static boolean isConnectorListenerMethod(String methodName, Object[] args)
-    {
-        return ("addNotificationListener".equals(methodName) || "removeNotificationListener".equals(methodName))
-               && args != null && args.length >= 2 && args[1] instanceof NotificationListener;
     }
 
     /**
