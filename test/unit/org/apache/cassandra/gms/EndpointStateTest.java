@@ -37,6 +37,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.ApacheUpgradePath;
 
@@ -217,6 +218,28 @@ public class EndpointStateTest
 
         for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_21 })
             assertEquals(states.keySet(), receivedStates(state, version));
+    }
+
+    @Test
+    public void testPortOnlyAddressStatesDropped() throws IOException
+    {
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.HOST_ID, valueFactory.hostId(UUID.randomUUID()));
+        states.put(ApplicationState.NATIVE_ADDRESS_AND_PORT, VersionedValue.unsafeMakeVersionedValue("9042", 1));
+        states.put(ApplicationState.INTERNAL_ADDRESS_AND_PORT, VersionedValue.unsafeMakeVersionedValue("7000", 2));
+        EndpointState portsOnly = new EndpointState(new HeartBeatState(0), states);
+
+        states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.HOST_ID, valueFactory.hostId(UUID.randomUUID()));
+        states.put(ApplicationState.NATIVE_ADDRESS_AND_PORT, valueFactory.nativeaddressAndPort(InetAddressAndPort.getByName("[2001:db8::1]:9042")));
+        states.put(ApplicationState.INTERNAL_ADDRESS_AND_PORT, valueFactory.internalAddressAndPort(InetAddressAndPort.getByName("127.0.0.2:7000")));
+        EndpointState addresses = new EndpointState(new HeartBeatState(0), states);
+
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_20 })
+        {
+            assertEquals(Set.of(ApplicationState.HOST_ID), receivedStates(portsOnly, version));
+            assertEquals(states.keySet(), receivedStates(addresses, version));
+        }
     }
 
     private static Set<ApplicationState> receivedStates(EndpointState state, int version) throws IOException
