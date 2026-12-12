@@ -46,6 +46,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.WindowsFailedSnapshotTracker;
 import org.apache.cassandra.db.commitlog.CommitLog;
+import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner.LongToken;
 import org.apache.cassandra.dht.OrderPreservingPartitioner.StringToken;
@@ -53,13 +54,19 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.gms.ApplicationState;
+import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.gms.HeartBeatState;
 import org.apache.cassandra.gms.VersionedValue;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.PropertyFileSnitch;
 import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.ReplicationParams;
@@ -676,6 +683,52 @@ public class StorageServiceServerTest
         //If we have the address and port in gossip use that
         Gossiper.instance.getEndpointStateForEndpoint(internalAddress).addApplicationState(ApplicationState.NATIVE_ADDRESS_AND_PORT, valueFactory.nativeaddressAndPort(InetAddressAndPort.getByName("127.0.0.3:666")));
         assertEquals("127.0.0.3:666", StorageService.instance.getNativeAddress(internalAddress, true));
+    }
+
+    @Test
+    public void testGetNativeAddressOfLegacyPeer() throws Exception
+    {
+        // DSE 6.x NATIVE_TRANSPORT_PORT, ordinal 15
+        assertNativeAddressFromRpcAddress("127.0.0.10", ApplicationState.values()[15], MessagingService.VERSION_30);
+    }
+
+    @Test
+    public void testGetNativeAddressOfPeerWithPortOnlyNativeAddress() throws Exception
+    {
+        assertNativeAddressFromRpcAddress("127.0.0.11", ApplicationState.NATIVE_ADDRESS_AND_PORT, MessagingService.VERSION_DS_12);
+    }
+
+    private static void assertNativeAddressFromRpcAddress(String peerAddress, ApplicationState portState, int version) throws Exception
+    {
+        TokenMetadata metadata = StorageService.instance.getTokenMetadata();
+        metadata.clearUnsafe();
+        InetAddressAndPort peer = InetAddressAndPort.getByName(peerAddress);
+        IPartitioner partitioner = metadata.partitioner;
+        VersionedValue.VersionedValueFactory valueFactory = new VersionedValue.VersionedValueFactory(partitioner);
+        Collection<Token> tokens = Collections.singleton(partitioner.getRandomToken());
+        EndpointState state = new EndpointState(new HeartBeatState(1, 1));
+        state.addApplicationState(ApplicationState.STATUS, valueFactory.normal(tokens));
+        state.addApplicationState(ApplicationState.TOKENS, valueFactory.tokens(tokens));
+        state.addApplicationState(ApplicationState.HOST_ID, valueFactory.hostId(UUID.randomUUID()));
+        state.addApplicationState(ApplicationState.RPC_ADDRESS, valueFactory.rpcaddress(InetAddress.getByName("127.0.0.3")));
+        state.addApplicationState(portState, VersionedValue.unsafeMakeVersionedValue("9142", 1));
+
+        DataOutputBuffer buffer = new DataOutputBuffer();
+        EndpointState.serializer.serialize(state, buffer, MessagingService.VERSION_DS_12);
+        EndpointState received = EndpointState.serializer.deserialize(new DataInputBuffer(buffer.buffer(), false), version);
+
+        try
+        {
+            Gossiper.instance.applyStateLocally(Map.of(peer, received));
+
+            InetAddressAndPort expected = InetAddressAndPort.getByNameOverrideDefaults("127.0.0.3", DatabaseDescriptor.getNativeTransportPort());
+            assertEquals(expected, StorageService.instance.getNativeAddressAndPort(peer));
+            assertEquals(expected, Nodes.peers().get(peer).getNativeTransportAddressAndPort());
+        }
+        finally
+        {
+            StorageService.instance.removeEndpoint(peer);
+        }
     }
 
     @Test

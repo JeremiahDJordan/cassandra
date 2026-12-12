@@ -23,6 +23,7 @@ import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Inet4Address;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -1085,7 +1086,7 @@ public class Nodes
          */
         public boolean hasPreferred(InetAddressAndPort ep)
         {
-            return map(ep, PeerInfo::getPreferred, () -> null) != null;
+            return map(ep, this::usablePreferred, () -> null) != null;
         }
 
         /**
@@ -1096,12 +1097,24 @@ public class Nodes
          */
         public InetAddressAndPort getPreferred(InetAddressAndPort ep)
         {
-            return map(ep, PeerInfo::getPreferred, () -> ep);
+            return map(ep, this::usablePreferred, () -> ep);
+        }
+
+        /**
+         * A preferred IP in 0.0.0.0/16 was stored from the bare storage port of a peer before 4.0, parsed as an
+         * address.
+         */
+        private InetAddressAndPort usablePreferred(PeerInfo peerInfo)
+        {
+            InetAddressAndPort preferred = peerInfo.getPreferred();
+            if (preferred != null && preferred.address instanceof Inet4Address && preferred.address.getAddress()[0] == 0 && preferred.address.getAddress()[1] == 0)
+                return null;
+            return preferred;
         }
 
         public void updatePreferredIP(InetAddressAndPort ep, InetAddressAndPort preferred)
         {
-            InetAddressAndPort current = getPreferred(ep);
+            InetAddressAndPort current = map(ep, PeerInfo::getPreferred, () -> ep);
             if (Objects.equals(current, preferred))
                 return;
 

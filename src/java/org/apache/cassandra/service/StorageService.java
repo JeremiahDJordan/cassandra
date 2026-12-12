@@ -2665,14 +2665,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                         break;
                     case RPC_ADDRESS:
                     case NATIVE_ADDRESS_AND_PORT:
-                        try
-                        {
-                            Nodes.nodes().update(endpoint, InetAddressAndPort.getByName(value.value), NodeInfo::setNativeTransportAddressAndPort);
-                        }
-                        catch (UnknownHostException e)
-                        {
-                            throw new RuntimeException(e);
-                        }
+                        Nodes.nodes().update(endpoint, getNativeAddressAndPort(endpoint), NodeInfo::setNativeTransportAddressAndPort);
                         break;
                     case SCHEMA:
                         Nodes.nodes().update(endpoint, UUID.fromString(value.value), NodeInfo::setSchemaVersion);
