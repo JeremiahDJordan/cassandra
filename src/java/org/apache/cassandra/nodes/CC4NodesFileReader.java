@@ -467,7 +467,7 @@ public final class CC4NodesFileReader
             info.setSchemaVersion(cc4.schemaVersion);
         if (cc4.tokens != null && !cc4.tokens.isEmpty())
             info.setTokens(cc4.tokens);
-        if (cc4.nativeTransportAddressAndPort != null)
+        if (cc4.nativeTransportAddressAndPort != null && !PeerInfo.isBarePort(cc4.nativeTransportAddressAndPort))
             info.setNativeTransportAddressAndPort(cc4.nativeTransportAddressAndPort);
         else if (cc4.nativeTransportAddress != null || cc4.rpcAddress != null)
             info.setNativeTransportAddressAndPort(dseNativeAddress(cc4.nativeTransportAddress, cc4.rpcAddress, cc4.nativeTransportPort));
@@ -475,7 +475,7 @@ public final class CC4NodesFileReader
         // PeerInfo-specific fields
         if (cc4.peer != null)
             info.setPeerAddressAndPort(cc4.isDseLayout() ? withPort(cc4.peer.getAddress(), cc4.storagePort, DatabaseDescriptor.getStoragePort()) : cc4.peer);
-        if (cc4.preferred != null)
+        if (cc4.preferred != null && !PeerInfo.isBarePort(cc4.preferred))
             info.setPreferredAddressAndPort(cc4.isDseLayout() ? withPort(cc4.preferred.getAddress(), cc4.storagePort, DatabaseDescriptor.getStoragePort()) : cc4.preferred);
 
         return info;
