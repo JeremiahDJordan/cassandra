@@ -58,6 +58,7 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.IFailureDetector;
 import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.inject.ActionBuilder;
@@ -539,7 +540,9 @@ public class BatchlogManagerTest extends CassandraTestBase
         {
             ClusterMetadataTestHelper.addEndpoint(peer, mutation.key().getToken());
 
-            // The peer has no live gossip state, so batchlog replay considers it down.
+            // The listener applying the join creates the peer's gossip state, alive; mark it down for the replay.
+            ClusterMetadataTestHelper.awaitLegacyStateListener();
+            Gossiper.instance.getEndpointStateForEndpoint(peer).markDead();
             assertFalse(IFailureDetector.instance.isAlive(peer));
 
             long timestamp = currentTimeMillis() - BatchlogManager.getBatchlogTimeout();
