@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.disk.v1;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.List;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -34,6 +35,7 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
@@ -66,6 +68,7 @@ public class Segment implements Closeable
     public final SSTableContext sstableContext;
 
     private final IndexSearcher index;
+    private volatile long computedTermCount = SegmentMetadata.INVALID_TOTAL_TERM_COUNT;
 
     public Segment(IndexContext indexContext, SSTableContext sstableContext, PerIndexFiles indexFiles, SegmentMetadata metadata) throws IOException
     {
@@ -125,6 +128,36 @@ public class Segment implements Closeable
     public boolean intersects(AbstractBounds<PartitionPosition> keyRange)
     {
         return RangeUtil.intersects(minKeyBound, maxKeyBound, keyRange);
+    }
+
+    public boolean hasDocLengths()
+    {
+        return metadata.componentMetadatas.getOptional(IndexComponentType.DOC_LENGTHS) != null;
+    }
+
+    public long getTermCountFromDocLengths(QueryContext queryContext)
+    {
+        long termCount = computedTermCount;
+        if (termCount != SegmentMetadata.INVALID_TOTAL_TERM_COUNT)
+            return termCount;
+
+        queryContext.checkpoint();
+        synchronized (this)
+        {
+            if (computedTermCount == SegmentMetadata.INVALID_TOTAL_TERM_COUNT)
+            {
+                var component = metadata.componentMetadatas.get(IndexComponentType.DOC_LENGTHS);
+                try (var reader = new DocLengthsReader(indexFiles.getFile(IndexComponentType.DOC_LENGTHS), component, metadata.version))
+                {
+                    computedTermCount = reader.totalTermCount(queryContext);
+                }
+                catch (IOException e)
+                {
+                    throw new UncheckedIOException(e);
+                }
+            }
+            return computedTermCount;
+        }
     }
 
     public long indexFileCacheSize()
