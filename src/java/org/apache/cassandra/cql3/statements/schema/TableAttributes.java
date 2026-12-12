@@ -191,18 +191,9 @@ public final class TableAttributes extends PropertyDefinitions
                                 ? memtableClass.substring(memtableClass.lastIndexOf('.') + 1)
                                 : memtableClass;
 
-        if ("SkipListMemtable".equalsIgnoreCase(shortClassName))
-            return "skiplist";
-        if ("PersistentMemoryMemtable".equalsIgnoreCase(shortClassName))
-            return "persistent_memory";
-        if ("TrieMemtable".equalsIgnoreCase(shortClassName))
-            return "trie";
-        if (shortClassName.matches("TrieMemtableStage\\d"))
-            return shortClassName.replaceFirst("TrieMemtableStage", "trie_stage");
-        if ("ShardedSkipListMemtable".equalsIgnoreCase(shortClassName))
-            return "skiplist_sharded";
+        String configKey = MemtableParams.standardConfigurationKey(shortClassName);
         // Unknown short name or unknown class in standard package - use as configuration key
-        return shortClassName;
+        return configKey != null ? configKey : shortClassName;
     }
 
     /**

@@ -70,7 +70,8 @@ public enum ParamType
     WRITE_TOMBSTONE_WARN             (19, WriteThresholdMapSerializer.serializer),
     ACCORD_TRACING                   (20, AccordRemoteTracing.tracingSerializer),
 
-    // DataStax-only params use ids from 100; DataStax 5.0 nodes use 18 and 19 for the next two
+    // DataStax-only params use ids from 100; DataStax 5.0 nodes use 18 and 19 for the next two, DataStax 4.0 nodes 8
+    // and 9
     /**
      * Messages with tracing sessions are decorated with the traced keyspace.
      */
@@ -95,6 +96,9 @@ public enum ParamType
 
     private static final ParamType[] idToTypeMap;
 
+    /** The ids of {@link #TRACE_KEYSPACE} and {@link #REQUEST_VERB_NAME} on DataStax 4.0 nodes. */
+    private static final int DS_40_TRACE_KEYSPACE_ID = 8;
+    private static final int DS_40_REQUEST_VERB_NAME_ID = 9;
     /** The ids of {@link #TRACE_KEYSPACE} and {@link #REQUEST_VERB_NAME} on DataStax 5.0-based nodes. */
     private static final int DS_50_TRACE_KEYSPACE_ID = 18;
     private static final int DS_50_REQUEST_VERB_NAME_ID = 19;
@@ -123,9 +127,10 @@ public enum ParamType
     /**
      * The id of this param in messages to nodes on the given messaging version, or -1 if it can't be sent to them:
      * nodes on versions without the 6.0 serialization changes (see {@link MessagingService#isVersion60OrLater}) don't
-     * know the params of Apache Cassandra 6.0, and those that are DataStax nodes use the ids of
-     * {@link #WRITE_SIZE_WARN} and {@link #WRITE_TOMBSTONE_WARN} for {@link #TRACE_KEYSPACE} and
-     * {@link #REQUEST_VERB_NAME}. Nodes with the 6.0 changes don't know {@link #SNAPSHOT_RANGES}. {@link #sendableCount}
+     * know the params of Apache Cassandra 6.0, and those that are DataStax nodes use other ids for
+     * {@link #TRACE_KEYSPACE} and {@link #REQUEST_VERB_NAME}: DataStax 5.0 those of {@link #WRITE_SIZE_WARN} and
+     * {@link #WRITE_TOMBSTONE_WARN}, DataStax 4.0 those of {@link #TOMBSTONE_FAIL} and {@link #TOMBSTONE_WARNING},
+     * which it doesn't know. Nodes with the 6.0 changes don't know {@link #SNAPSHOT_RANGES}. {@link #sendableCount}
      * leaves out the same params from its count.
      */
     int idFor(int version)
@@ -133,12 +138,16 @@ public enum ParamType
         if (MessagingService.isVersion60OrLater(version))
             return this == SNAPSHOT_RANGES ? -1 : id;
 
+        boolean dataStax40 = isDataStax40(version);
         switch (this)
         {
             case TRACE_KEYSPACE:
-                return DS_50_TRACE_KEYSPACE_ID;
+                return dataStax40 ? DS_40_TRACE_KEYSPACE_ID : DS_50_TRACE_KEYSPACE_ID;
             case REQUEST_VERB_NAME:
-                return DS_50_REQUEST_VERB_NAME_ID;
+                return dataStax40 ? DS_40_REQUEST_VERB_NAME_ID : DS_50_REQUEST_VERB_NAME_ID;
+            case TOMBSTONE_FAIL:
+            case TOMBSTONE_WARNING:
+                return dataStax40 ? -1 : id;
             case WRITE_SIZE_WARN:
             case WRITE_TOMBSTONE_WARN:
                 return -1;
@@ -163,6 +172,13 @@ public enum ParamType
             count--;
         if (params.containsKey(WRITE_TOMBSTONE_WARN))
             count--;
+        if (isDataStax40(version))
+        {
+            if (params.containsKey(TOMBSTONE_FAIL))
+                count--;
+            if (params.containsKey(TOMBSTONE_WARNING))
+                count--;
+        }
         return count;
     }
 
@@ -175,9 +191,10 @@ public enum ParamType
     {
         if (!MessagingService.isVersion60OrLater(version))
         {
-            if (id == DS_50_TRACE_KEYSPACE_ID)
+            boolean dataStax40 = isDataStax40(version);
+            if (id == (dataStax40 ? DS_40_TRACE_KEYSPACE_ID : DS_50_TRACE_KEYSPACE_ID))
                 return TRACE_KEYSPACE;
-            if (id == DS_50_REQUEST_VERB_NAME_ID)
+            if (id == (dataStax40 ? DS_40_REQUEST_VERB_NAME_ID : DS_50_REQUEST_VERB_NAME_ID))
                 return REQUEST_VERB_NAME;
         }
         else if (id == SNAPSHOT_RANGES.id)
@@ -185,6 +202,15 @@ public enum ParamType
             return null;
         }
         return lookUpById(id);
+    }
+
+    /**
+     * Whether the given messaging version is DataStax 4.0's ({@link MessagingService#VERSION_DS_10} to
+     * {@link MessagingService#VERSION_DS_12}).
+     */
+    private static boolean isDataStax40(int version)
+    {
+        return version >= MessagingService.VERSION_DS_10 && version < MessagingService.VERSION_DS_20;
     }
 
     @Nullable

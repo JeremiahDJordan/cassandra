@@ -33,9 +33,11 @@ import org.assertj.core.api.Assertions;
 import org.junit.Assert;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SchemaCQLHelper;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -43,6 +45,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.serializers.SimpleDateSerializer;
 import org.apache.cassandra.serializers.TimeSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertTrue;
 
@@ -893,5 +896,30 @@ public class ViewSchemaTest extends ViewAbstractTest
                                                             keyspace(),
                                                             base,
                                                             mv.metadata().id.toLongString())));
+    }
+
+    @Test
+    public void testAutoSnapshotAndIncrementalBackupsRefusedInHCD1() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+        String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s WHERE k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (c, k)");
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_1);
+            for (String option : new String[]{ "allow_auto_snapshot", "incremental_backups" })
+            {
+                String message = option + " = false is not supported while storage_compatibility_mode is HCD_1";
+                assertInvalidThrowMessage(message, ConfigurationException.class,
+                                          "CREATE MATERIALIZED VIEW " + KEYSPACE + ".refused AS SELECT * FROM %s " +
+                                          "WHERE k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (c, k) WITH " + option + " = false");
+                assertInvalidThrowMessage(message, ConfigurationException.class,
+                                          "ALTER MATERIALIZED VIEW " + KEYSPACE + '.' + view + " WITH " + option + " = false");
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 }

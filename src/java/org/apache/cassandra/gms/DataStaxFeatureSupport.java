@@ -52,6 +52,8 @@ public final class DataStaxFeatureSupport
 {
     /** The results of {@link #checkRead} per keyspace and scope. */
     private static final PeerCheckCache<Set<InetAddressAndPort>> readChecks = new PeerCheckCache<>(DataStaxFeatureSupport::checkRead);
+    /** The results of {@link #checkRead50} per keyspace and scope. */
+    private static final PeerCheckCache<Set<InetAddressAndPort>> read50Checks = new PeerCheckCache<>(DataStaxFeatureSupport::checkRead50);
 
     /** The results of {@link #checkBytesLimits} per scope. */
     private static final PeerCheckCache<Boolean> bytesLimitChecks = new PeerCheckCache<>((keyspace, datacenter) -> checkBytesLimits(datacenter));
@@ -82,6 +84,20 @@ public final class DataStaxFeatureSupport
     private static Set<InetAddressAndPort> checkRead(String keyspace, @Nullable String datacenter)
     {
         return nodesNotSupporting(readEndpoints(keyspace, datacenter), MessagingService::isDataStax21OrLater, false);
+    }
+
+    /**
+     * As {@link #nodesNotSupportingRead}, for the nodes that aren't on a 5.0 messaging version (see
+     * {@link MessagingService#isVersion50OrLater}).
+     */
+    public static Set<InetAddressAndPort> nodesBefore50ForRead(String keyspace, ConsistencyLevel consistency)
+    {
+        return read50Checks.get(keyspace, consistency);
+    }
+
+    private static Set<InetAddressAndPort> checkRead50(String keyspace, @Nullable String datacenter)
+    {
+        return nodesNotSupporting(readEndpoints(keyspace, datacenter), MessagingService::isVersion50OrLater, false);
     }
 
     /**
