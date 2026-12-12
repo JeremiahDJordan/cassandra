@@ -15,6 +15,7 @@
  */
 package org.apache.cassandra.gms;
 
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.function.IntPredicate;
@@ -49,6 +50,8 @@ public final class DataStaxFeatureSupport
 {
     /** The results of {@link #checkRead} per keyspace and scope. */
     private static final PeerCheckCache<Set<InetAddressAndPort>> readChecks = new PeerCheckCache<>(DataStaxFeatureSupport::checkRead);
+    /** The results of {@link #checkRead50} per keyspace and scope. */
+    private static final PeerCheckCache<Set<InetAddressAndPort>> read50Checks = new PeerCheckCache<>(DataStaxFeatureSupport::checkRead50);
 
     private DataStaxFeatureSupport()
     {
@@ -76,6 +79,22 @@ public final class DataStaxFeatureSupport
     private static boolean supportsLike(int version)
     {
         return MessagingService.isDataStax22OrLater(version) || DseCompat.isPre40Layout(DseCompat.dialectFor(version));
+    }
+
+    /**
+     * As {@link #nodesNotSupportingRead}, for the nodes that aren't on a 5.0 messaging version (see
+     * {@link MessagingService#isVersion50OrLater}). At NODE_LOCAL only this node is checked.
+     */
+    public static Set<InetAddressAndPort> nodesBefore50ForRead(String keyspace, ConsistencyLevel consistency)
+    {
+        if (consistency == ConsistencyLevel.NODE_LOCAL)
+            return nodesNotSupporting(Collections.emptySet(), MessagingService::isVersion50OrLater, false);
+        return read50Checks.get(keyspace, consistency);
+    }
+
+    private static Set<InetAddressAndPort> checkRead50(String keyspace, @Nullable String datacenter)
+    {
+        return nodesNotSupporting(readEndpoints(keyspace, datacenter), MessagingService::isVersion50OrLater, false);
     }
 
     /**
