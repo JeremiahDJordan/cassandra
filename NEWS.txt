@@ -118,6 +118,10 @@ Upgrading
       every node ran 5.0, although the nodes still in HCD_1 or CASSANDRA_4 stored such expirations in formats that read
       them back as invalid, expiring on 2106-02-07. Clients such as CQLSSTableWriter and the offline tools run as in
       NONE in every mode and accept them.
+    - In storage_compatibility_mode HCD_1 and CASSANDRA_4, CREATE TABLE, ALTER TABLE, CREATE MATERIALIZED VIEW and
+      ALTER MATERIALIZED VIEW refuse the allow_auto_snapshot and incremental_backups options: HCD 1.2 and Cassandra 4.x
+      have neither column in system_schema.tables and system_schema.views and can't load a schema that has them. Set
+      the options once every node runs in UPGRADING or NONE.
 
 5.0.7
 ======
