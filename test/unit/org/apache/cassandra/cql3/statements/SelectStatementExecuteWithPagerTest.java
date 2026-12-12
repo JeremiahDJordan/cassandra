@@ -26,15 +26,20 @@ import java.util.Map;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.LongType;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.gms.FakePeer;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.transport.Dispatcher;
@@ -42,6 +47,7 @@ import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -372,6 +378,84 @@ public class SelectStatementExecuteWithPagerTest extends CQLTester
         InvalidRequestException e = assertThrows(InvalidRequestException.class,
                                                  () -> ordered.executeWithReadQuery(QueryState.forInternalCalls(), opts, query, NOW));
         assertEquals(SelectStatement.ORDER_BY_WITH_INDEX_MESSAGE, e.getMessage());
+    }
+
+    @Test
+    public void groupByFunctionIsRefusedAtExecutionWithAnOlderPeer() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, time timestamp, v int, PRIMARY KEY (pk, time))");
+        execute("INSERT INTO %s (pk, time, v) VALUES (1, '2016-09-27 16:10:00 UTC', 1)");
+        SelectStatement select = parseSelect("SELECT pk, floor(time, 5m), count(v) FROM %s WHERE pk IN (1) GROUP BY pk, floor(time, 5m)");
+        SinglePartitionReadCommand.Group group =
+            (SinglePartitionReadCommand.Group) select.getQuery(options(PageSize.NONE, null), FBUtilities.nowInSeconds());
+
+        try (FakePeer peer = new FakePeer("127.0.0.31").messagingVersion(MessagingService.VERSION_DS_12))
+        {
+            assertThatThrownBy(() -> onePage(select, group, options(PageSize.inRows(10), null)))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("GROUP BY functions aren't supported")
+            .hasMessageContaining(peer.toString());
+        }
+    }
+
+    @Test
+    public void groupByFunctionReadingNothingIsAcceptedWithAnOlderPeer() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, time timestamp, v int, PRIMARY KEY (pk, time))");
+        SelectStatement select = parseSelect("SELECT pk, floor(time, 5m), count(v) FROM %s WHERE pk IN () GROUP BY pk, floor(time, 5m)");
+
+        try (FakePeer peer = new FakePeer("127.0.0.32").messagingVersion(MessagingService.VERSION_DS_12))
+        {
+            ResultMessage.Rows msg = select.execute(QueryState.forInternalCalls(), options(PageSize.inRows(10), null), NOW);
+            assertTrue(msg.result.rows.isEmpty());
+        }
+    }
+
+    @Test
+    public void groupByFunctionFollowsThePeersAtExecution() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, time timestamp, v int, PRIMARY KEY (pk, time))");
+        SelectStatement select;
+        SinglePartitionReadCommand.Group group;
+        try (FakePeer peer = new FakePeer("127.0.0.33"))
+        {
+            int pk = localKey();
+            execute("INSERT INTO %s (pk, time, v) VALUES (?, '2016-09-27 16:10:00 UTC', 1)", pk);
+            select = parseSelect("SELECT pk, floor(time, 5m), count(v) FROM %s WHERE pk IN (" + pk + ") GROUP BY pk, floor(time, 5m)");
+            group = (SinglePartitionReadCommand.Group) select.getQuery(options(PageSize.NONE, null), FBUtilities.nowInSeconds());
+
+            // a peer of unknown version counts only while it's alive
+            assertEquals(1, onePage(select, group, options(PageSize.inRows(10), null)).result.rows.size());
+            peer.alive(true);
+            assertGroupByFunctionRefused(select, group, peer);
+            peer.alive(false);
+            assertEquals(1, onePage(select, group, options(PageSize.inRows(10), null)).result.rows.size());
+
+            // an older peer counts, alive or not, until it leaves the ring
+            peer.messagingVersion(MessagingService.VERSION_DS_12);
+            assertGroupByFunctionRefused(select, group, peer);
+        }
+        assertEquals(1, onePage(select, group, options(PageSize.inRows(10), null)).result.rows.size());
+    }
+
+    private void assertGroupByFunctionRefused(SelectStatement select, SinglePartitionReadCommand.Group group, FakePeer peer)
+    {
+        assertThatThrownBy(() -> onePage(select, group, options(PageSize.inRows(10), null)))
+        .isInstanceOf(InvalidRequestException.class)
+        .hasMessageContaining("GROUP BY functions aren't supported")
+        .hasMessageContaining(peer.toString());
+    }
+
+    /** Returns a partition key of the current keyspace whose only replica is this node. */
+    private int localKey()
+    {
+        for (int pk = 0; ; pk++)
+        {
+            Token token = DatabaseDescriptor.getPartitioner().getToken(Int32Type.instance.decompose(pk));
+            if (Keyspace.open(keyspace()).getReplicationStrategy().getNaturalReplicasForToken(token).endpoints()
+                        .contains(FBUtilities.getBroadcastAddressAndPort()))
+                return pk;
+        }
     }
 
     // --- (pk, ck) pair helpers -------------------------------------------------
