@@ -19,7 +19,11 @@
 package org.apache.cassandra.distributed.test;
 
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.time.Duration;
 import java.util.Collections;
+import java.util.function.BiConsumer;
+import java.util.regex.Pattern;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -28,6 +32,12 @@ import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.gms.ApplicationState;
+import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.gms.VersionedValue;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.service.StorageService;
 
 public class InternodeEncryptionOptionsTest extends AbstractEncryptionOptionsImpl
 {
@@ -215,6 +225,70 @@ public class InternodeEncryptionOptionsTest extends AbstractEncryptionOptionsImp
                 long successfulConnectionAttempts = (long) result[0][0];
                 Assert.assertTrue("At least one connection: " + successfulConnectionAttempts, successfulConnectionAttempts > 0);
             }
+        }
+    }
+
+    @Test
+    public void legacySslStoragePortConnectionMovesToStoragePortOnPeerVersionTest() throws Throwable
+    {
+        // the peer's version arrives in gossip
+        testLegacySslStoragePortConnectionMovesToStoragePort((cluster, peer) -> cluster.get(1).runOnInstance(() -> {
+            InetAddressAndPort endpoint = InetAddressAndPort.getByAddressOverrideDefaults(peer.getAddress(), peer.getPort());
+            VersionedValue netVersion = StorageService.instance.valueFactory.networkVersion();
+            Gossiper.instance.doOnChangeNotifications(endpoint, ApplicationState.NET_VERSION, netVersion);
+        }));
+    }
+
+    @Test
+    public void legacySslStoragePortConnectionMovesToStoragePortOnPeerHandshakeTest() throws Throwable
+    {
+        // the peer connects again with a first handshake message of 4.0, before its version arrives in gossip
+        testLegacySslStoragePortConnectionMovesToStoragePort((cluster, peer) -> {
+            cluster.filters().reset();
+            InetSocketAddress node1 = cluster.get(1).broadcastAddress();
+            cluster.get(2).runOnInstance(() -> {
+                InetAddressAndPort endpoint = InetAddressAndPort.getByAddressOverrideDefaults(node1.getAddress(), node1.getPort());
+                MessagingService.instance().interruptOutbound(endpoint);
+            });
+        });
+    }
+
+    /**
+     * Connects node1 to the peer's SSL storage port on the version held for a DSE 6.8 node, while dropping the peer's
+     * messages to node1, then expects it to connect to the peer's storage port on the current version once
+     * {@code learnPeerVersion} has run
+     */
+    private void testLegacySslStoragePortConnectionMovesToStoragePort(BiConsumer<Cluster, InetSocketAddress> learnPeerVersion) throws Throwable
+    {
+        try (Cluster cluster = builder().withNodes(2).withConfig(c -> {
+            c.with(Feature.NETWORK)
+             .with(Feature.GOSSIP);
+            c.set("ssl_storage_port", 7013);
+            c.set("server_encryption_options",
+                  ImmutableMap.builder().putAll(validKeystore)
+                              .put("internode_encryption", "all")
+                              .put("enable_legacy_ssl_storage_port", "true")
+                              .build());
+        }).start())
+        {
+            InetSocketAddress peer = cluster.get(2).broadcastAddress();
+            String toPeer = Pattern.quote("->/" + peer.getAddress().getHostAddress() + ':' + peer.getPort());
+
+            // node1 still holds the version a DSE 6.8 node announces for the peer, from before the peer was restarted;
+            // the peer's own connections to node1 would tell node1 its version
+            cluster.filters().allVerbs().outbound().from(2).to(1).drop();
+            long mark = cluster.get(1).logs().mark();
+            cluster.get(1).runOnInstance(() -> {
+                InetAddressAndPort endpoint = InetAddressAndPort.getByAddressOverrideDefaults(peer.getAddress(), peer.getPort());
+                MessagingService.instance().versions.set(endpoint, 4 << 8);
+                MessagingService.instance().interruptOutbound(endpoint);
+            });
+            cluster.get(1).logs().watchFor(mark, Duration.ofMinutes(1), toPeer + "\\([^)]*:7013\\)-URGENT_MESSAGES-\\w+ successfully connected, version = 11,");
+
+            mark = cluster.get(1).logs().mark();
+            learnPeerVersion.accept(cluster, peer);
+            int version = cluster.get(1).callOnInstance(() -> MessagingService.current_version);
+            cluster.get(1).logs().watchFor(mark, Duration.ofMinutes(1), toPeer + "-URGENT_MESSAGES-\\w+ successfully connected, version = " + version + ',');
         }
     }
 

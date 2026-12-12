@@ -509,6 +509,17 @@ public class MessagingService extends MessagingServiceMBeanImpl
     }
 
     /**
+     * Reconnects the connections to the peer that are on a version before 4.0 while the version learned for it is 4.0 or
+     * later, other than a DSE 6.x version, on that version
+     */
+    public void reconnectBelowLearnedVersion(InetAddressAndPort to)
+    {
+        OutboundConnections pool = channelManagers.get(to);
+        if (pool != null)
+            pool.reconnectBelowLearnedVersion();
+    }
+
+    /**
      * Reconnect to the peer using the given {@code addr}. Outstanding messages in each channel will be sent on the
      * current channel. Typically this function is used for something like EC2 public IP addresses which need to be used
      * for communication between EC2 regions.

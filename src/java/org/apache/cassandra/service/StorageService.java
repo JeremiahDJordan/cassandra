@@ -2711,6 +2711,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         try
         {
             MessagingService.instance().versions.set(endpoint, Integer.parseInt(value.value));
+            MessagingService.instance().reconnectBelowLearnedVersion(endpoint);
         }
         catch (NumberFormatException e)
         {

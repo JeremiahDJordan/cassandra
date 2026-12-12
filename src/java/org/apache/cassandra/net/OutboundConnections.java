@@ -176,6 +176,14 @@ public class OutboundConnections
     }
 
     /**
+     * Reconnect each connection on a version before 4.0 while the peer is learned to be on 4.0 or later
+     */
+    void reconnectBelowLearnedVersion()
+    {
+        apply(OutboundConnection::reconnectBelowLearnedVersion);
+    }
+
+    /**
      * Apply the given function to each of the connections we are pooling, returning the results as a list
      */
     private <V> List<V> apply(Function<OutboundConnection, V> f)

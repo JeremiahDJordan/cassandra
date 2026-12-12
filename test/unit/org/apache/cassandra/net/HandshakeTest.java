@@ -55,7 +55,7 @@ import static org.apache.cassandra.net.OutboundConnectionInitiator.*;
 // TODO: test failure due to exception, timeout, etc
 public class HandshakeTest
 {
-    private static final SocketFactory factory = new SocketFactory();
+    static final SocketFactory factory = new SocketFactory();
     private static final int SUPPORTED_DSE_VERSION = 4;
     @BeforeClass
     public static void startup()
@@ -78,7 +78,7 @@ public class HandshakeTest
     {
         return handshake(req, new AcceptVersions(outMin, outMax, SUPPORTED_DSE_VERSION), new AcceptVersions(inMin, inMax, SUPPORTED_DSE_VERSION));
     }
-    private Result handshake(int req, AcceptVersions acceptOutbound, AcceptVersions acceptInbound) throws ExecutionException, InterruptedException
+    static Result handshake(int req, AcceptVersions acceptOutbound, AcceptVersions acceptInbound) throws ExecutionException, InterruptedException
     {
         InboundSockets inbound = new InboundSockets(new InboundConnectionSettings().withAcceptMessaging(acceptInbound));
         try

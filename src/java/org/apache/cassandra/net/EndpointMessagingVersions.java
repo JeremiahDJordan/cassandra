@@ -20,6 +20,7 @@ package org.apache.cassandra.net;
 import java.net.UnknownHostException;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntPredicate;
 
 import javax.annotation.Nullable;
 
@@ -60,6 +61,16 @@ public class EndpointMessagingVersions
 
         Integer v = versions.put(endpoint, version);
         return v == null ? version : v;
+    }
+
+    /**
+     * Sets the version for the endpoint unless the version known for it matches {@code keep}
+     */
+    public void setUnless(InetAddressAndPort endpoint, int version, IntPredicate keep)
+    {
+        logger.trace("Setting version {} for {} unless kept", version, endpoint);
+
+        versions.compute(endpoint, (e, known) -> known != null && keep.test(known) ? known : version);
     }
 
     public void reset(InetAddressAndPort endpoint)
