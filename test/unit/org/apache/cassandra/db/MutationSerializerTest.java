@@ -18,7 +18,6 @@ package org.apache.cassandra.db;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.Arrays;
 import java.util.Collection;
 
 import com.google.common.base.Strings;
@@ -53,7 +52,7 @@ public class MutationSerializerTest extends CQLTester
     @Parameterized.Parameters(name = "{0}")
     public static Collection<Object> parameters()
     {
-        return Arrays.asList("trie", "trie_stage2", "skiplist");
+        return writableMemtables("trie", "trie_stage2", "skiplist");
     }
 
     private TableMetadata createTableWithMemtable(String createTable)

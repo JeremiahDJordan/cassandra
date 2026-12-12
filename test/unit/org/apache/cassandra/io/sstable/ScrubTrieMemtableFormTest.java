@@ -72,7 +72,7 @@ public class ScrubTrieMemtableFormTest extends CQLTester
     @Parameterized.Parameters(name = "memtable={0}")
     public static Collection<Object[]> parameters()
     {
-        return List.of(new Object[]{ "trie", true, true },
+        return writableMemtables(new Object[]{ "trie", true, true },
                        new Object[]{ "trie_stage3", true, false },
                        new Object[]{ "trie_stage2", false, false });
     }
