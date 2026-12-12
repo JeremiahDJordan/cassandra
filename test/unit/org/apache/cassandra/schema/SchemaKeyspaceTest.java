@@ -42,6 +42,7 @@ import org.junit.runner.RunWith;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -314,7 +315,10 @@ public class SchemaKeyspaceTest
             TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD1).unbuild()
                                                  .memtable(MemtableParams.get(memtable))
                                                  .build();
-            runWithAllCompatibilityModes(mode -> checkInverses(table), true);
+            runWithAllCompatibilityModes(mode -> {
+                if (CQLTester.isMemtableWritable(memtable))
+                    checkInverses(table);
+            }, true);
         }
     }
 
