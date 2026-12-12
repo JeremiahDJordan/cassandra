@@ -416,6 +416,15 @@ public enum CassandraRelevantProperties
     /** Controls the type of bufffer (heap/direct) used for shared scratch buffers */
     DATA_OUTPUT_BUFFER_ALLOCATE_TYPE("cassandra.dob.allocate_type"),
     DATA_OUTPUT_STREAM_PLUS_TEMP_BUFFER_SIZE("cassandra.data_output_stream_plus_temp_buffer_size", "8192"),
+    /**
+     * Limits for keeping a local single partition read response in memory instead of serializing it; the _CL_ONE ones
+     * apply to ONE and LOCAL_ONE reads. 0 (0B for the sizes) disables a limit. The limits are not enforced across a
+     * range tombstone span.
+     */
+    DATA_RESPONSE_IN_MEMORY_MAX_ROWS("cassandra.data_response_in_memory_max_rows", "128"),
+    DATA_RESPONSE_IN_MEMORY_MAX_ROWS_CL_ONE("cassandra.data_response_in_memory_max_rows_cl_one", "512"),
+    DATA_RESPONSE_IN_MEMORY_MAX_SIZE("cassandra.data_response_in_memory_max_size", "16KiB"),
+    DATA_RESPONSE_IN_MEMORY_MAX_SIZE_CL_ONE("cassandra.data_response_in_memory_max_size_cl_one", "64KiB"),
     DECAYING_ESTIMATED_HISTOGRAM_RESERVOIR_STRIPE_COUNT("cassandra.dehr_stripe_count", "2"),
     DEFAULT_COMPACTION_COSTS_READ_MULTIPLIER("default.compaction.costs_read_multiplier"),
     DEFAULT_COMPACTION_LOGS("default.compaction.logs"),
@@ -998,6 +1007,12 @@ public enum CassandraRelevantProperties
 
     /** Apache Cassandra 5.0's setting that allows custom vector index graph options, read by the schema compatibility checks. */
     SAI_VECTOR_ALLOW_CUSTOM_PARAMETERS("cassandra.sai.vector.allow_custom_parameters", "false"),
+
+    /**
+     * Whether a write leaves the graph inserts of the vectors it adds to an SAI vector memtable index until the memtable
+     * releases the partition's lock, instead of doing them under it.
+     */
+    SAI_VECTOR_DEFERRED_GRAPH_INSERT_ENABLED("cassandra.sai.vector.deferred_graph_insert.enabled", "false"),
 
     /**
      * Whether compaction should build vector indexes using a fused graph, i.e. a graph where the quantized vectors

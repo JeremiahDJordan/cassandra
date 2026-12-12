@@ -143,6 +143,7 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
          */
 
         SEPExecutor assigned = null;
+        SEPExecutor named = null;
         Runnable task = null;
         try
         {
@@ -179,8 +180,11 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
                 assigned = get().assigned;
                 if (assigned == null)
                     continue;
-                if (SET_THREAD_NAME)
+                if (SET_THREAD_NAME && assigned != named)
+                {
                     Thread.currentThread().setName(assigned.name + '-' + workerId);
+                    named = assigned;
+                }
 
                 task = assigned.tasks.poll();
                 currentTask.lazySet(task);

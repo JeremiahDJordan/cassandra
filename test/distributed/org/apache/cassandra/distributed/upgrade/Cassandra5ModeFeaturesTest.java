@@ -54,10 +54,12 @@ public class Cassandra5ModeFeaturesTest extends ApacheMixedClusterTestBase
     {
         return Arrays.asList(new Object[][]{
             { "OR", "SELECT k FROM %s.t WHERE a = 1 OR b = 2", "while the query can contact nodes on a messaging version below DS 10" },
+            { "LIKE", "SELECT k FROM %s.t WHERE s LIKE 'x%%'", "while the query can contact nodes on a messaging version" },
             { "ANN options", "SELECT k FROM %s.t ORDER BY v ANN OF [1, 1] LIMIT 10 WITH ann_options = {'rerank_k': 10}", "ANN options are not supported in clusters below DS 11" },
             { "index hints", "SELECT k FROM %s.t WHERE a = 1 WITH included_indexes = {t_a}", "Index hints are not supported in clusters below DS 12" },
             { "optimizer options", "SELECT k FROM %s.t WHERE a = 1 WITH optimizer_options = {'query_optimization_level': '0'}", "SAI optimizer options are not supported in clusters below DS 20" },
-            { "analyzed index", "CREATE CUSTOM INDEX ON %s.t(u) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}", "Apache Cassandra 5.0" }
+            { "analyzed index", "CREATE CUSTOM INDEX ON %s.t(u) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}", "Apache Cassandra 5.0" },
+            { "blob index", "CREATE CUSTOM INDEX ON %s.t(bl) USING 'StorageAttachedIndex'", "while there are nodes on a messaging version below DS 21" }
         });
     }
 
@@ -73,7 +75,7 @@ public class Cassandra5ModeFeaturesTest extends ApacheMixedClusterTestBase
                                },
                                apacheVersion(), CURRENT_VERSION, CURRENT_VERSION);
         cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}"), false, cluster.get(2));
-        cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, a int, b int, s text, u text, v vector<float, 2>)"), false, cluster.get(2));
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, a int, b int, s text, u text, bl blob, v vector<float, 2>)"), false, cluster.get(2));
         for (String column : new String[]{ "a", "b", "s", "v" })
             cluster.schemaChange(withKeyspace("CREATE INDEX t_" + column + " ON %s.t (" + column + ") USING 'sai'"), false, cluster.get(2));
     }

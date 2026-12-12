@@ -56,6 +56,7 @@ import org.slf4j.LoggerFactory;
 
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.Operator;
@@ -90,6 +91,7 @@ import org.apache.cassandra.dht.OrderPreservingPartitioner;
 import org.apache.cassandra.dht.RandomPartitioner;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexBuildDecider;
 import org.apache.cassandra.index.IndexRegistry;
@@ -109,6 +111,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexDefinitionDigest;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
+import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.index.sai.view.View;
 import org.apache.cassandra.index.transactions.IndexTransaction;
@@ -119,6 +122,10 @@ import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableStreamRebuildState;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.nodes.IPeerInfo;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -132,9 +139,11 @@ import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
+import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.Ref;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.RANGE_READ_ENDPOINT_GROUPING_ENABLED;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VECTOR_DEFERRED_GRAPH_INSERT_ENABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VALIDATE_TERMS_AT_COORDINATOR;
 import static org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig.MAX_TOP_K;
 
@@ -164,6 +173,9 @@ public class StorageAttachedIndex implements Index
     "Cannot index the row %s: its clustering has an empty value, such as blobAsInt(0x), in a tuple or UDT field of " +
     "a type that orders it like a null value, and storage-attached indexes cannot order it with the rows that have " +
     "a null value there";
+    public static final String BLOB_INDEX_UNSUPPORTED_BY_NODES_MESSAGE =
+    "Cannot create a storage-attached index on the blob values of column %s while there are nodes on a messaging " +
+    "version below DS 21 (5.0.10): nodes %s don't support it";
     public static final String NGRAM_WITHOUT_QUERY_ANALYZER_WARNING =
     "Using an ngram analyzer without defining a query_analyzer. " +
     "This means that the same ngram analyzer will be applied to both indexed and queried column values. " +
@@ -175,6 +187,7 @@ public class StorageAttachedIndex implements Index
 
     private static final boolean VALIDATE_TERMS_AT_COORDINATOR = SAI_VALIDATE_TERMS_AT_COORDINATOR.getBoolean();
     private static final boolean ENDPOINT_GROUPING_ENABLED = RANGE_READ_ENDPOINT_GROUPING_ENABLED.getBoolean();
+    private static final boolean DEFERRED_VECTOR_GRAPH_INSERTS = SAI_VECTOR_DEFERRED_GRAPH_INSERT_ENABLED.getBoolean();
 
     private static class StorageAttachedIndexBuildingSupport implements IndexBuildingSupport
     {
@@ -389,7 +402,8 @@ public class StorageAttachedIndex implements Index
                                                                         CQL3Type.Native.SMALLINT, CQL3Type.Native.TEXT, CQL3Type.Native.TIME,
                                                                         CQL3Type.Native.TIMESTAMP, CQL3Type.Native.TIMEUUID, CQL3Type.Native.TINYINT,
                                                                         CQL3Type.Native.UUID, CQL3Type.Native.VARCHAR, CQL3Type.Native.INET,
-                                                                        CQL3Type.Native.VARINT, CQL3Type.Native.DECIMAL, CQL3Type.Native.BOOLEAN);
+                                                                        CQL3Type.Native.VARINT, CQL3Type.Native.DECIMAL, CQL3Type.Native.BOOLEAN,
+                                                                        CQL3Type.Native.BLOB);
 
     private static final Set<Class<? extends IPartitioner>> ILLEGAL_PARTITIONERS =
             ImmutableSet.of(OrderPreservingPartitioner.class, LocalPartitioner.class, ByteOrderedPartitioner.class, RandomPartitioner.class);
@@ -454,6 +468,48 @@ public class StorageAttachedIndex implements Index
             throw new InvalidRequestException(String.format(VECTOR_ELEMENTS_ERROR, target, column, target));
         if (!(((VectorType<?>) type).elementType instanceof FloatType))
             throw new InvalidRequestException(VECTOR_NON_FLOAT_ERROR);
+    }
+
+    /**
+     * Rejects the creation of an index on blob values (CASSANDRA-20012), on a blob column or on the elements, keys,
+     * values or entries of a non-frozen collection of blobs, while some node of the cluster may not be able to build
+     * it: only DataStax nodes on messaging version DS 21 or later support them (see {@link DataStaxFeatureSupport}).
+     * Frozen ({@code FULL}) indexes of blobs aren't affected. Only checked when the index is created, so that an
+     * existing index doesn't block other schema changes.
+     */
+    public static void validateSupportedByAllNodes(TableMetadata table, IndexMetadata index)
+    {
+        Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(table, index);
+        if (target == null || !indexesBlobTerms(TypeUtil.cellValueType(target.left, target.right)))
+            return;
+
+        if (DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
+            return;
+
+        // The schema reaches every node: the endpoints with a host ID, which include the ring members, and the other
+        // peers known to Nodes, such as joining nodes. A node that is down gets it when it comes back, so a node whose
+        // version isn't known counts even when it's down.
+        Iterable<InetAddressAndPort> nodes = Iterables.concat(StorageService.instance.getTokenMetadataForKeyspace(table.keyspace).getAllEndpoints(),
+                                                              Nodes.peers().get()
+                                                                   .filter(peer -> !peer.isRemoved())
+                                                                   .map(IPeerInfo::getPeerAddressAndPort)
+                                                                   .collect(Collectors.toList()));
+        Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesNotSupporting(nodes, MessagingService::isDataStax21OrLater, true);
+        if (!unsupported.isEmpty())
+            throw new InvalidRequestException(String.format(BLOB_INDEX_UNSUPPORTED_BY_NODES_MESSAGE, target.left.name, unsupported));
+    }
+
+    /**
+     * Whether an index on values of the given type has blob terms, i.e. the type is blob or a composite (map entries)
+     * with a blob component.
+     */
+    public static boolean indexesBlobTerms(AbstractType<?> type)
+    {
+        if (TypeUtil.isBytes(type))
+            return true;
+        if (TypeUtil.isComposite(type))
+            return type.subTypes().stream().anyMatch(TypeUtil::isBytes);
+        return false;
     }
 
     /**
@@ -530,6 +586,12 @@ public class StorageAttachedIndex implements Index
         }
 
         AbstractType<?> type = TypeUtil.cellValueType(target.left, target.right);
+
+        // Blob values can't be analyzed, alone or in map entries. Unlike the other non-string types, whose
+        // index_analyzer is ignored with a warning, reject any analyzer option, query_analyzer included: blob indexes
+        // are new (CASSANDRA-20012), so no existing index has one.
+        if (indexesBlobTerms(type) && (AbstractAnalyzer.isAnalyzed(options) || options.containsKey(LuceneAnalyzer.QUERY_ANALYZER)))
+            throw new InvalidRequestException("CQL type " + CQL3Type.Native.BLOB + " cannot be analyzed.");
 
         // Validate analyzers by building them
         try (AbstractAnalyzer.AnalyzerFactory analyzerFactory = AbstractAnalyzer.fromOptions(targetColumn, type, options))
@@ -1528,6 +1590,15 @@ public class StorageAttachedIndex implements Index
     }
 
     @Override
+    public boolean notifyIndexerAboutRowsInFullyExpiredSSTables()
+    {
+        // The index components of a fully expired SSTable are deleted together with it, and the index doesn't need to
+        // hear about its rows (indexerFor doesn't even return an indexer for compaction), so don't make compaction
+        // read the whole SSTable just to drop it.
+        return false;
+    }
+
+    @Override
     public Optional<ColumnFamilyStore> getBackingTable()
     {
         return Optional.empty();
@@ -1739,26 +1810,32 @@ public class StorageAttachedIndex implements Index
         if (!VALIDATE_TERMS_AT_COORDINATOR)
             return;
 
+        ColumnMetadata column = indexContext.getDefinition();
+        // the rows of the update have no cells of the regular and static columns it doesn't have
+        if (!column.isPrimaryKeyColumn() && !update.columns().contains(column))
+            return;
+
         DecoratedKey key = update.partitionKey();
-        if (indexContext.getDefinition().isPartitionKey())
+        Boolean validateMaxTermSize = IndexContext.validateMaxTermSizeAtCoordinator();
+        if (column.isPartitionKey())
         {
             // the same term for every row, and indexed with the static row too, if it has live data
             Row row = Iterables.getFirst(update.rows(), null);
             if (row == null && update.staticRow().hasLiveData(FBUtilities.nowInSeconds(), false))
                 row = update.staticRow();
             if (row != null)
-                indexContext.validate(key, row, state);
+                indexContext.validate(key, row, state, validateMaxTermSize);
         }
-        else if (indexContext.getDefinition().isStatic())
+        else if (column.isStatic())
         {
             Row staticRow = update.staticRow();
             if (!staticRow.isEmpty())
-                indexContext.validate(key, staticRow, state);
+                indexContext.validate(key, staticRow, state, validateMaxTermSize);
         }
         else
         {
             for (Row row : update.rows())
-                indexContext.validate(key, row, state);
+                indexContext.validate(key, row, state, validateMaxTermSize);
         }
     }
 
@@ -1852,24 +1929,38 @@ public class StorageAttachedIndex implements Index
         private final DecoratedKey key;
         private final Memtable mt;
         private final WriteContext writeContext;
+        // the vector graph inserts of the update, done once the memtable no longer holds the partition's locks
+        @Nullable
+        private final CassandraOnHeapGraph.PendingInserts graphInserts;
 
         UpdateIndexer(DecoratedKey key, Memtable mt, WriteContext writeContext)
         {
             this.key = key;
             this.mt = mt;
             this.writeContext = writeContext;
+            this.graphInserts = indexContext.isVector() ? new CassandraOnHeapGraph.PendingInserts(DEFERRED_VECTOR_GRAPH_INSERTS) : null;
         }
 
         @Override
         public void insertRow(Row row)
         {
-            indexContext.index(key, row, mt, CassandraWriteContext.fromContext(writeContext).getGroup());
+            indexContext.index(key, row, mt, CassandraWriteContext.fromContext(writeContext).getGroup(), graphInserts);
         }
 
         @Override
         public void updateRow(Row oldRow, Row newRow)
         {
-            indexContext.update(key, oldRow, newRow, mt, CassandraWriteContext.fromContext(writeContext).getGroup());
+            indexContext.update(key, oldRow, newRow, mt, CassandraWriteContext.fromContext(writeContext).getGroup(), graphInserts);
+        }
+
+        @Override
+        public void afterPut()
+        {
+            if (graphInserts != null)
+            {
+                OpOrder.Group opGroup = CassandraWriteContext.fromContext(writeContext).getGroup();
+                graphInserts.complete(bytes -> mt.markExtraOnHeapUsed(bytes, opGroup));
+            }
         }
 
         @Override

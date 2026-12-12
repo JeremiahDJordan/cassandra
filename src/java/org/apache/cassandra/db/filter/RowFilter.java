@@ -26,9 +26,11 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -42,6 +44,7 @@ import com.google.common.base.Objects;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.LikePatterns;
@@ -90,7 +93,7 @@ import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.InvalidPatternException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
-import org.apache.cassandra.gms.IFailureDetector;
+import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.gms.PeerCheckCache;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
@@ -100,18 +103,12 @@ import org.apache.cassandra.index.sai.utils.GeoUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.locator.IEndpointSnitch;
-import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.nodes.IPeerInfo;
-import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
-import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
@@ -120,6 +117,7 @@ import org.apache.lucene.util.SloppyMath;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkBindValueSet;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkNotNull;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 /**
  * A filter on which rows a given query should include or exclude.
@@ -177,6 +175,12 @@ public class RowFilter
     /** The results of {@link #computeMayHavePeersBelowDS10} per keyspace and scope. */
     private static final PeerCheckCache<Boolean> peerChecks = new PeerCheckCache<>(RowFilter::computeMayHavePeersBelowDS10);
 
+    /** How long a node below DS 10 that refused a filter counts for its keyspace (see {@link #markPeersBelowDS10}). */
+    private static final long PEER_MARK_VALIDITY_NANOS = TimeUnit.SECONDS.toNanos(1);
+
+    /** When the last refusal mark of each keyspace expires (see {@link #markPeersBelowDS10}). */
+    private static final ConcurrentMap<String, Long> peerMarks = new ConcurrentHashMap<>();
+
     public static final String DATASTAX_ONLY_FEATURE_ERROR =
     "%s is not supported while the query can contact nodes on a messaging version below DS 10, such as Apache " +
     "Cassandra nodes";
@@ -194,10 +198,29 @@ public class RowFilter
     private Boolean hasStaticExpression;
     private final boolean needsReconciliation;
 
+    /**
+     * Whether replicas may relax this filter if it needs reconciliation and intersects mutable columns (see
+     * {@link #isStrict()}). Coordinators clear it unless non-strict replica filtering is enabled or the nodes the read
+     * can contact may include some below DS 10 (see {@link #withReplicaFilteringStrictness}). It isn't serialized:
+     * filters received from other nodes have it, and the replica decides whether their coordinator lets it relax them
+     * (see {@link org.apache.cassandra.db.ReadCommand#isStrictFilteringRequired()}).
+     */
+    private final boolean relaxable;
+
+    // computed on first use, as reads ask for it several times
+    private Boolean isMutableIntersection;
+
     protected RowFilter(FilterElement root, boolean needsReconciliation, IndexHints indexHints, OptimizerOptions optimizerOptions)
+    {
+        this(root, needsReconciliation, true, indexHints, optimizerOptions);
+    }
+
+    private RowFilter(FilterElement root, boolean needsReconciliation, boolean relaxable, IndexHints indexHints,
+                      OptimizerOptions optimizerOptions)
     {
         this.root = root;
         this.needsReconciliation = needsReconciliation;
+        this.relaxable = relaxable;
         this.indexHints = indexHints;
         this.optimizerOptions = optimizerOptions;
     }
@@ -225,14 +248,17 @@ public class RowFilter
      * #dataStaxOnlyFeature()}) while a node that the read can contact is, or may be, on a messaging version below
      * {@link MessagingService#VERSION_DS_10}: known to be below it, or alive with an unknown version. LIKE has its own
      * gate. This doesn't know whether the query is sent to other nodes, so queries that only run locally are rejected
-     * too. A filter that matches no row is accepted, as its query reads nothing.
+     * too. A filter that matches no row is accepted, as its query reads nothing. Nothing is checked with
+     * {@code new_feature_peer_version_check: none}.
      *
      * @param filteredBySAI whether the replicas filter the read with SAI (see {@link #dataStaxOnlyFeature(boolean)})
      * @throws InvalidRequestException if this filter uses a DataStax-only feature and such a node may be contacted
      */
     public void validateForPeers(String keyspace, ConsistencyLevel consistency, boolean filteredBySAI)
     {
-        if (root.isAlwaysSatisfied() || root.isUnsatisfiable())
+        if (root.isAlwaysSatisfied()
+            || root.isUnsatisfiable()
+            || DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
             return;
 
         // checking the peers is usually cheaper than going through the filter
@@ -254,49 +280,38 @@ public class RowFilter
         if (MessagingService.featureVersion() < MessagingService.VERSION_DS_10)
             return true;
 
-        return peerChecks.get(keyspace, consistency);
+        return peerChecks.get(keyspace, consistency) || isMarkedBelowDS10(keyspace);
     }
 
     /**
-     * Whether the given node is a known, non-removed peer (see {@link Nodes}) that the failure detector considers
-     * alive.
-     * The failure detector is only asked about known peers, as it reports an error for unknown endpoints.
+     * Counts a node below DS 10 for every scope of the given keyspace for a second, whatever its endpoints say: the
+     * node that refused a filter may be one they don't show, such as a pending replacement.
      */
-    private static boolean isAlive(InetAddressAndPort endpoint)
+    private static void markPeersBelowDS10(String keyspace)
     {
-        IPeerInfo peer = Nodes.peers().get(endpoint);
-        return peer != null && !peer.isRemoved() && IFailureDetector.instance.isAlive(endpoint);
+        peerMarks.put(keyspace, nanoTime() + PEER_MARK_VALIDITY_NANOS);
+    }
+
+    private static boolean isMarkedBelowDS10(String keyspace)
+    {
+        Long expiresAtNanos = peerMarks.get(keyspace);
+        if (expiresAtNanos == null)
+            return false;
+
+        if (nanoTime() - expiresAtNanos < 0)
+            return true;
+
+        peerMarks.remove(keyspace, expiresAtNanos);
+        return false;
     }
 
     private static boolean computeMayHavePeersBelowDS10(String keyspace, @Nullable String datacenter)
     {
-        MessagingService messaging = MessagingService.instance();
-        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
-        TokenMetadata tokenMetadata = StorageService.instance.getTokenMetadataForKeyspace(keyspace);
-        IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
-        for (InetAddressAndPort endpoint : tokenMetadata.getAllEndpoints())
-        {
-            if (endpoint.equals(self) || (datacenter != null && !datacenter.equals(snitch.getDatacenter(endpoint))))
-                continue;
-
-            if (messaging.hasConnectionWithVersionNotMatching(endpoint,
-                                                              version -> version >= MessagingService.VERSION_DS_10))
-                return true;
-
-            Integer version = messaging.versions.getRawIfKnown(endpoint);
-            if (version != null)
-            {
-                if (version < MessagingService.VERSION_DS_10)
-                    return true;
-            }
-            else if (isAlive(endpoint))
-            {
-                // A live node of unknown version may be an Apache node: count it as one, which is the safe side for
-                // this check (there's no opt-out); a down one can't be sent a read anyway.
-                return true;
-            }
-        }
-        return false;
+        // a live node of unknown version may be an Apache node: count it as one, which is the safe side for this check;
+        // a down one can't be sent a read anyway
+        return !DataStaxFeatureSupport.nodesNotSupporting(DataStaxFeatureSupport.readEndpoints(keyspace, datacenter),
+                                                          version -> version >= MessagingService.VERSION_DS_10,
+                                                          false).isEmpty();
     }
 
     /**
@@ -305,8 +320,12 @@ public class RowFilter
      */
     private static IncompatibleMessagingVersionException incompatibleVersion(int version, String feature)
     {
-        String error = String.format(DATASTAX_ONLY_FEATURE_ERROR, feature);
-        String message = String.format("Cannot serialize a row filter for messaging version %d: %s", version, error);
+        return serializationRefused(version, String.format(DATASTAX_ONLY_FEATURE_ERROR, feature));
+    }
+
+    private static IncompatibleMessagingVersionException serializationRefused(int version, String reason)
+    {
+        String message = String.format("Cannot serialize a row filter for messaging version %d: %s", version, reason);
         return new IncompatibleMessagingVersionException(message);
     }
 
@@ -534,18 +553,67 @@ public class RowFilter
     }
 
     /**
+     * @return this filter for a read that doesn't need reconciliation at the coordinator, such as a top-K read whose
+     * consistency level has been downgraded to ONE/LOCAL_ONE
+     */
+    public RowFilter withoutReconciliation()
+    {
+        return needsReconciliation ? new RowFilter(root, false, relaxable, indexHints, optimizerOptions) : this;
+    }
+
+    /**
      * If this filter belongs to a read that requires reconciliation at the coordinator, and it contains an intersection
      * on two or more non-key (and therefore mutable) columns, we cannot strictly apply it to local, unrepaired rows.
      * When this occurs, we must downgrade the intersection of expressions to a union and leave the coordinator to
-     * filter strictly before sending results to the client.
+     * filter strictly before sending results to the client. Replicas filter strictly anyway if the coordinator doesn't
+     * let them relax the filter (see {@link #withReplicaFilteringStrictness(String, ConsistencyLevel)}).
      *
-     * @return true if strict filtering is safe
+     * @return true if replicas apply this filter strictly
      *
      * @see <a href="https://issues.apache.org/jira/browse/CASSANDRA-19018">CASSANDRA-19018</a>
      */
     public boolean isStrict()
     {
-        return !needsReconciliation || !isMutableIntersection();
+        return !needsReconciliation || !relaxable || !isMutableIntersection();
+    }
+
+    /**
+     * Returns this filter for a coordinator, which lets replicas relax it (see {@link #isStrict()}) only if non-strict
+     * replica filtering is enabled (see {@link DatabaseDescriptor#getSAINonStrictReplicaFilteringEnabled()}), or while
+     * the read may contact nodes on a messaging version below DS 10, such as Apache Cassandra nodes, whose replicas
+     * relax it whatever the coordinator says. The decision is made once for the read, and its commands carry it. A
+     * filter made strict can't be sent to such a node (see {@link Serializer#serialize}).
+     *
+     * @param keyspace the keyspace of the queried table
+     * @param consistency the consistency level of the read
+     * @return this filter, or a copy of it that replicas apply strictly
+     */
+    public RowFilter withReplicaFilteringStrictness(String keyspace, ConsistencyLevel consistency)
+    {
+        if (isStrict()
+            || DatabaseDescriptor.getSAINonStrictReplicaFilteringEnabled()
+            || mayHavePeersBelowDS10(keyspace, consistency))
+            return this;
+
+        return new RowFilter(root, needsReconciliation, false, indexHints, optimizerOptions);
+    }
+
+    /**
+     * Returns a copy of this filter that replicas can relax, if the coordinator made it strict and the read can contact
+     * nodes below DS 10, which refuse it (see {@link Serializer#serialize}), or {@code null}.
+     *
+     * @param keyspace the keyspace of the queried table
+     * @param consistency the consistency level of the read
+     * @return a copy of this filter that replicas can relax, or {@code null}
+     */
+    @Nullable
+    public RowFilter relaxableForPeersBelowDS10(String keyspace, ConsistencyLevel consistency)
+    {
+        if (relaxable || !needsReconciliation || !isMutableIntersection()
+            || !mayHavePeersBelowDS10(keyspace, consistency))
+            return null;
+
+        return new RowFilter(root, needsReconciliation, true, indexHints, optimizerOptions);
     }
 
     /**
@@ -555,7 +623,10 @@ public class RowFilter
      */
     public boolean isMutableIntersection()
     {
-        return isMutableIntersection(root);
+        Boolean cached = isMutableIntersection;
+        if (cached == null)
+            isMutableIntersection = cached = isMutableIntersection(root);
+        return cached;
     }
 
     private static boolean isMutableIntersection(FilterElement element)
@@ -1054,7 +1125,7 @@ public class RowFilter
         if (root.size() == 1)
             return RowFilter.none();
 
-        return new RowFilter(root.filter(e -> !e.equals(expression)), needsReconciliation, indexHints, optimizerOptions);
+        return new RowFilter(root.filter(e -> !e.equals(expression)), needsReconciliation, relaxable, indexHints, optimizerOptions);
     }
 
     /**
@@ -1066,7 +1137,7 @@ public class RowFilter
         if (isEmpty())
             return this;
 
-        return new RowFilter(root.filter(e -> !e.column().equals(column) || e.operator() != op || !e.value.equals(value)), needsReconciliation, indexHints, optimizerOptions);
+        return new RowFilter(root.filter(e -> !e.column().equals(column) || e.operator() != op || !e.value.equals(value)), needsReconciliation, relaxable, indexHints, optimizerOptions);
     }
 
     public boolean hasNonKeyExpression()
@@ -1109,17 +1180,17 @@ public class RowFilter
      */
     public RowFilter withoutDisjunctions()
     {
-        return new RowFilter(root.withoutDisjunctions(), needsReconciliation, indexHints, optimizerOptions);
+        return new RowFilter(root.withoutDisjunctions(), needsReconciliation, relaxable, indexHints, optimizerOptions);
     }
 
     public RowFilter restrict(Predicate<Expression> filter)
     {
-        return new RowFilter(root.filter(filter), needsReconciliation, indexHints, optimizerOptions);
+        return new RowFilter(root.filter(filter), needsReconciliation, relaxable, indexHints, optimizerOptions);
     }
 
     public RowFilter restrictFirstLevel(Predicate<Expression> filter)
     {
-        return new RowFilter(root.filterFirstLevel(filter), needsReconciliation, indexHints, optimizerOptions);
+        return new RowFilter(root.filterFirstLevel(filter), needsReconciliation, relaxable, indexHints, optimizerOptions);
     }
 
     public boolean isEmpty()
@@ -1183,6 +1254,9 @@ public class RowFilter
         private final IndexRegistry indexRegistry;
         private final IndexHints indexHints;
         private final OptimizerOptions optimizerOptions;
+        // the column of the last != and the index whose analyzer it uses, as a NOT IN adds a != per value
+        private ColumnMetadata notEqualsColumn;
+        private Optional<Index> notEqualsIndex;
 
         public Builder(boolean needsReconciliation, IndexRegistry indexRegistry, IndexHints indexHints)
         {
@@ -1443,10 +1517,20 @@ public class RowFilter
         private Index.Analyzer analyzer(ColumnMetadata def, Operator op, ByteBuffer value)
         {
             // an IN on an analyzed index is sent as a disjunction of analyzer matches, so an IN compares raw values
-            if (op == Operator.IN)
+            if (op == Operator.IN || indexRegistry == null)
                 return null;
 
-            return indexRegistry == null ? null : indexRegistry.getAnalyzerFor(def, op, value, indexHints).orElse(null);
+            if (op == Operator.NEQ)
+            {
+                if (!def.equals(notEqualsColumn))
+                {
+                    notEqualsIndex = indexRegistry.getNotEqualsAnalyzerIndex(def, indexHints);
+                    notEqualsColumn = def;
+                }
+                return notEqualsIndex.flatMap(i -> i.getAnalyzer(value)).orElse(null);
+            }
+
+            return indexRegistry.getAnalyzerFor(def, op, value, indexHints).orElse(null);
         }
 
         public void addGeoDistanceExpression(ColumnMetadata def, ByteBuffer point, Operator op, ByteBuffer distance)
@@ -2530,21 +2614,32 @@ public class RowFilter
         {
             /**
              * Refuses to serialize the DataStax-only parts of a filter (see {@link #dataStaxOnlyFeature(Expression,
-             * boolean)}) for nodes below DS 10, which would fail to deserialize them or read something else. The
-             * coordinator normally rejects such queries first (see {@link RowFilter#validateForPeers}), but it may not
-             * know the version of a node yet. The read then fails for that replica, right away.
+             * boolean)}) for nodes below DS 10, which would fail to deserialize them or read something else, and LIKE
+             * for nodes below DS 21, which may evaluate it with other semantics. The coordinator normally rejects such
+             * queries first (see {@link RowFilter#validateForPeers}), but it may not know the version of a node yet.
+             * The read then fails for that replica, right away.
              * <p>
              * This is only checked by {@link #serialize}, never by {@link #serializedSize}: a messaging connection
              * handles a failed serialization by computing the size of the message again, which must not fail too.
              */
             private static void checkSerializable(Expression expression, int version)
             {
-                if (version >= MessagingService.VERSION_DS_10)
-                    return;
-
-                String feature = dataStaxOnlyFeature(expression, true);
-                if (feature != null)
-                    throw incompatibleVersion(version, feature);
+                if (version < MessagingService.VERSION_DS_10)
+                {
+                    String feature = dataStaxOnlyFeature(expression, true);
+                    if (feature != null)
+                        throw incompatibleVersion(version, feature);
+                }
+                else if (expression.operator.isLike()
+                         && !MessagingService.isDataStax21OrLater(version)
+                         && DatabaseDescriptor.getNewFeaturePeerVersionCheck()
+                            != Config.NewFeaturePeerVersionCheck.none)
+                {
+                    // the coordinator rejects LIKE while the query can contact such a node (see
+                    // DataStaxFeatureSupport#nodesNotSupportingRead), but it may not know the node's version yet, or
+                    // the read may reach another datacenter
+                    throw serializationRefused(version, "the LIKE operator needs DS 21");
+                }
             }
 
             /**
@@ -3482,6 +3577,14 @@ public class RowFilter
                 String feature = filter.dataStaxOnlyFeature(true);
                 if (feature != null)
                     throw incompatibleVersion(version, feature);
+            }
+
+            if (version < MessagingService.VERSION_DS_10
+                && filter.needsReconciliation && !filter.relaxable && filter.isMutableIntersection())
+            {
+                // nodes below DS 10 would relax a filter that the coordinator made strict, so it isn't sent to them
+                markPeersBelowDS10(filter.expressions().get(0).column.ksName);
+                throw serializationRefused(version, "nodes on that version don't apply it strictly");
             }
 
             out.writeBoolean(false); // Old "is for thrift" boolean

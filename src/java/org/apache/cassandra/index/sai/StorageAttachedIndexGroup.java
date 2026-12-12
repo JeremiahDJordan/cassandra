@@ -62,6 +62,7 @@ import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.SecondaryIndexManager;
@@ -92,6 +93,7 @@ import org.apache.cassandra.notifications.MemtableDiscardedNotification;
 import org.apache.cassandra.notifications.MemtableRenewedNotification;
 import org.apache.cassandra.notifications.SSTableAddedNotification;
 import org.apache.cassandra.notifications.SSTableListChangedNotification;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
@@ -247,6 +249,86 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
 
     @Override
     public Index.Indexer indexerFor(Predicate<Index> indexSelector,
+                                    PartitionUpdate update,
+                                    long nowInSec,
+                                    WriteContext ctx,
+                                    IndexTransaction.Type transactionType,
+                                    Memtable memtable)
+    {
+        // Spares the partition lock of a skip-list memtable (see requiresAtomicUpdates) to an update that can't change
+        // a memtable index. Not for a trie memtable: it has no such lock, and reading the deletions of a trie update
+        // costs more than the indexer.
+        if (transactionType == IndexTransaction.Type.UPDATE
+            && memtable != null
+            && !memtable.appliesUpdatesAtomically()
+            && changesNoIndexEntry(indexSelector, update)
+            && initializeMemtableIndexes(indexSelector, update.columns(), memtable))
+            return null;
+
+        return indexerFor(indexSelector, update.partitionKey(), update.columns(), nowInSec, ctx, transactionType, memtable);
+    }
+
+    /**
+     * Whether the update only writes or deletes cells of regular and static columns that none of the selected indexes
+     * is on, with no partition, range, row or complex deletion, so no index entry can change.
+     */
+    private boolean changesNoIndexEntry(Predicate<Index> indexSelector, PartitionUpdate update)
+    {
+        if (!update.deletionInfo().isLive())
+            return false;
+
+        RegularAndStaticColumns columns = update.columns();
+        boolean selected = false;
+        for (StorageAttachedIndex index : indices)
+        {
+            if (!indexSelector.test(index))
+                continue;
+            if (mayIndex(index, columns))
+                return false;
+            selected = true;
+        }
+        if (!selected)
+            return false;
+
+        if (hasRowOrComplexDeletion(update.staticRow()))
+            return false;
+        for (Row row : update.rows())
+            if (hasRowOrComplexDeletion(row))
+                return false;
+        return true;
+    }
+
+    private static boolean hasRowOrComplexDeletion(Row row)
+    {
+        return !row.deletion().isLive() || row.hasComplexDeletion();
+    }
+
+    /**
+     * Gives the selected indexes a memtable index for the memtable, as queries only read the memtables of the indexes
+     * (see QueryView) and this one gets data of indexed rows. Returns false if one of them, created since
+     * {@link #changesNoIndexEntry}, is on a column of the update.
+     */
+    private boolean initializeMemtableIndexes(Predicate<Index> indexSelector, RegularAndStaticColumns columns, Memtable memtable)
+    {
+        for (StorageAttachedIndex index : indices)
+        {
+            if (!indexSelector.test(index))
+                continue;
+            if (mayIndex(index, columns))
+                return false;
+            index.getIndexContext().initializeMemtableIndex(memtable);
+        }
+        return true;
+    }
+
+    private static boolean mayIndex(StorageAttachedIndex index, RegularAndStaticColumns columns)
+    {
+        ColumnMetadata column = index.getIndexContext().getDefinition();
+        return column.isPrimaryKeyColumn() || columns.contains(column);
+    }
+
+    @Override
+    public Index.Indexer indexerFor(Predicate<Index> indexSelector,
                                     DecoratedKey key,
                                     RegularAndStaticColumns columns,
                                     long nowInSec,
@@ -311,6 +393,13 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                 forEach(indexer -> indexer.rangeTombstone(tombstone));
             }
 
+            // every SAI index completes the work its events left, whatever happened to the update
+            @Override
+            public void afterPut()
+            {
+                forAll(Index.Indexer::afterPut);
+            }
+
             // On a memtable that applies updates atomically, delivers the event to every SAI index, then throws the
             // first failure; otherwise stops at the first failure, which fails the update before it is applied.
             private void forEach(Consumer<Index.Indexer> action)
@@ -320,7 +409,12 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                     indexers.forEach(action::accept);
                     return;
                 }
+                forAll(action);
+            }
 
+            // delivers the event to every SAI index, then throws the first failure
+            private void forAll(Consumer<Index.Indexer> action)
+            {
                 Throwable failures = null;
                 for (Index.Indexer indexer : indexers)
                 {

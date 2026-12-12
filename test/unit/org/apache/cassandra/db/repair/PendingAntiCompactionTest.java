@@ -536,13 +536,14 @@ public class PendingAntiCompactionTest extends AbstractPendingAntiCompactionTest
                  CompactionIterator ci = new CompactionIterator(OperationType.COMPACTION, scanners, controller, 0, nextTimeUUID()))
             {
                 TableOperation op = ci.getOperation();
+                ListenableFuture fut;
                 try (NonThrowingCloseable cls = CompactionManager.instance.active.onOperationStart(op))
                 {
                     // `ci` is our imaginary ongoing anticompaction which makes no progress until after 5s
                     // now we try to start a new AC, which will try to cancel all ongoing compactions
 
                     PendingAntiCompaction pac = new PendingAntiCompaction(prsid, Collections.singleton(cfs), atEndpoint(FULL_RANGE, NO_RANGES), es, () -> false);
-                    ListenableFuture fut = pac.run();
+                    fut = pac.run();
                     try
                     {
                         fut.get(5, TimeUnit.SECONDS);
@@ -563,20 +564,20 @@ public class PendingAntiCompactionTest extends AbstractPendingAntiCompactionTest
                         txn.abort();
                         // expected
                     }
-                    CountDownLatch cdl = new CountDownLatch(1);
-                    Futures.addCallback(fut, new FutureCallback<Object>()
-                    {
-                        public void onSuccess(@Nullable Object o)
-                        {
-                            cdl.countDown();
-                        }
-
-                        public void onFailure(Throwable throwable)
-                        {
-                        }
-                    }, MoreExecutors.directExecutor());
-                    assertTrue(cdl.await(1, TimeUnit.MINUTES));
                 }
+                CountDownLatch cdl = new CountDownLatch(1);
+                Futures.addCallback(fut, new FutureCallback<Object>()
+                {
+                    public void onSuccess(@Nullable Object o)
+                    {
+                        cdl.countDown();
+                    }
+
+                    public void onFailure(Throwable throwable)
+                    {
+                    }
+                }, MoreExecutors.directExecutor());
+                assertTrue(cdl.await(1, TimeUnit.MINUTES));
             }
         }
         finally

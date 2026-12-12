@@ -663,9 +663,11 @@ public class ViewSchemaTest extends ViewAbstractTest
 
         String createView = "CREATE MATERIALIZED VIEW " + keyspace() + ".mv AS SELECT * FROM %s " +
                             "WHERE k IS NOT NULL AND v IS NOT NULL AND ";
+        assertInvalidThrow(InvalidRequestException.class, createView + "v LIKE 'a%%' PRIMARY KEY (v, k)");
         assertInvalidThrow(InvalidRequestException.class, createView + "v : 'a' PRIMARY KEY (v, k)");
 
         createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        assertInvalidThrow(InvalidRequestException.class, createView + "v LIKE 'a%%' PRIMARY KEY (v, k)");
         assertInvalidThrow(InvalidRequestException.class, createView + "v : 'a' PRIMARY KEY (v, k)");
     }
 

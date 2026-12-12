@@ -16,6 +16,10 @@
 
 package org.apache.cassandra.distributed.upgrade;
 
+import java.util.function.Predicate;
+
+import org.apache.commons.lang3.ArrayUtils;
+
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 import org.apache.cassandra.distributed.impl.AbstractCluster;
@@ -36,11 +40,18 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 public abstract class DataStax40UpgradeTestBase extends UpgradeTestBase
 {
     /**
-     * The DataStax 4.0 version of the dtest jar in the configured directory.
+     * DataStax 4.0's NativeLibrary classes have other method signatures than this build's.
+     */
+    static final Predicate<String> SHARED_CLASSES = name -> !name.startsWith("org.apache.cassandra.utils.NativeLibrary") && AbstractCluster.SHARED_PREDICATE.test(name);
+
+    /**
+     * The DataStax 4.0 version of the dtest jar in the configured directory. Its nodes also load the classes that the
+     * jar doesn't have, such as {@link BytePagingReads}, from this build.
      */
     protected static Version dataStax40Version()
     {
-        return ApacheMixedClusterTestBase.dtestJarVersion(TEST_DATASTAX_40_DTEST_JAR_DIR);
+        Version version = ApacheMixedClusterTestBase.dtestJarVersion(TEST_DATASTAX_40_DTEST_JAR_DIR);
+        return new Version(version.version, ArrayUtils.addAll(version.classpath, AbstractCluster.CURRENT_VERSION.classpath));
     }
 
     /**
@@ -51,8 +62,7 @@ public abstract class DataStax40UpgradeTestBase extends UpgradeTestBase
         return UpgradeableCluster.build(nodes)
                                  .withVersion(version)
                                  .withConfig(config -> config.with(NETWORK, GOSSIP, NATIVE_PROTOCOL))
-                                 // DataStax 4.0's NativeLibrary classes have other method signatures than this build's
-                                 .withSharedClasses(name -> !name.startsWith("org.apache.cassandra.utils.NativeLibrary") && AbstractCluster.SHARED_PREDICATE.test(name));
+                                 .withSharedClasses(SHARED_CLASSES);
     }
 
     /**

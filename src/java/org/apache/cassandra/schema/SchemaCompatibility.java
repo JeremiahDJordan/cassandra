@@ -525,6 +525,9 @@ public final class SchemaCompatibility
         if (analyzed && (target.left.isPrimaryKeyColumn() || !(indexedType instanceof UTF8Type || indexedType instanceof AsciiType)))
             incompatibilities.add(String.format("%s: analysis options on column %s", element, target.left.name));
 
+        if (StorageAttachedIndex.indexesBlobTerms(indexedType))
+            incompatibilities.add(String.format("%s: index on blob values of column %s", element, target.left.name));
+
         if (indexedType instanceof VectorType)
         {
             if (!(((VectorType<?>) indexedType).elementType instanceof FloatType))

@@ -355,6 +355,7 @@ public class Config
     public volatile Integer concurrent_compactors;
     @Replaces(oldName = "compaction_throughput_mb_per_sec", converter = Converters.MEBIBYTES_PER_SECOND_DATA_RATE, deprecated = true)
     public volatile DataRateSpec.LongBytesPerSecondBound compaction_throughput = new DataRateSpec.LongBytesPerSecondBound("64MiB/s");
+    public volatile boolean compaction_low_thread_priority_enabled = true;
     @Replaces(oldName = "min_free_space_per_drive_in_mb", converter = Converters.MEBIBYTES_DATA_STORAGE_INT, deprecated = true)
     public DataStorageSpec.IntMebibytesBound min_free_space_per_drive = new DataStorageSpec.IntMebibytesBound("50MiB");
 
@@ -953,6 +954,9 @@ public class Config
      */
     public volatile boolean force_optimized_index_status_format = false;
 
+    /** @see NewFeaturePeerVersionCheck */
+    public volatile NewFeaturePeerVersionCheck new_feature_peer_version_check = NewFeaturePeerVersionCheck.messaging;
+
     public volatile String default_secondary_index = CassandraIndex.NAME;
     public volatile boolean default_secondary_index_enabled = true;
 
@@ -999,6 +1003,8 @@ public class Config
     public volatile int sai_sstable_indexes_per_query_fail_threshold = -1;
     public volatile DataStorageSpec.LongBytesBound sai_string_term_size_warn_threshold = new DataStorageSpec.LongBytesBound("1KiB");
     public volatile DataStorageSpec.LongBytesBound sai_string_term_size_fail_threshold = new DataStorageSpec.LongBytesBound("8KiB");
+    public volatile DataStorageSpec.LongBytesBound sai_blob_term_size_warn_threshold = new DataStorageSpec.LongBytesBound("1KiB");
+    public volatile DataStorageSpec.LongBytesBound sai_blob_term_size_fail_threshold = new DataStorageSpec.LongBytesBound("8KiB");
     public volatile DataStorageSpec.LongBytesBound sai_frozen_term_size_warn_threshold = new DataStorageSpec.LongBytesBound("1KiB");
     public volatile DataStorageSpec.LongBytesBound sai_frozen_term_size_fail_threshold = new DataStorageSpec.LongBytesBound("8KiB");
     public volatile DataStorageSpec.LongBytesBound sai_vector_term_size_warn_threshold = new DataStorageSpec.LongBytesBound("16KiB");
@@ -1255,6 +1261,26 @@ public class Config
     public enum InternodeCompression
     {
         all, none, dc
+    }
+
+    /**
+     * How the requests using a feature that older nodes don't support, or evaluate differently, check the messaging
+     * versions of the other nodes (see {@code org.apache.cassandra.gms.DataStaxFeatureSupport}): LIKE restrictions
+     * and the DataStax-only SELECT features, which every node that the query can contact must evaluate the same way,
+     * ANN options, index hints and SAI optimizer options, which they must read, and CREATE INDEX on blob values, which
+     * every node must support.
+     */
+    public enum NewFeaturePeerVersionCheck
+    {
+        /**
+         * Every node involved must speak a messaging version that supports the feature.
+         */
+        messaging,
+        /**
+         * Nothing is checked. Only for a deployment that guarantees that every node runs the same build and messaging
+         * version, such as one without gossip.
+         */
+        none
     }
 
     public enum DiskAccessMode

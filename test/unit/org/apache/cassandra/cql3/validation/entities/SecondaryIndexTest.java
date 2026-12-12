@@ -140,7 +140,7 @@ public class SecondaryIndexTest extends CQLTester
                              format("DROP INDEX %s.%s", KEYSPACE, indexName));
 
         createTable("CREATE TABLE %s (a int primary key, b int);");
-        createIndexAsync("CREATE INDEX " + indexName + " ON %s(b);");
+        createIndex("CREATE INDEX " + indexName + " ON %s(b);");
         createIndexAsync("CREATE INDEX IF NOT EXISTS " + indexName + " ON %s(b);");
 
         assertInvalidMessage(format("Index '%s' already exists",
@@ -438,10 +438,10 @@ public class SecondaryIndexTest extends CQLTester
     {
         createTable("CREATE TABLE %s (pk0 int, pk1 int, ck0 int, ck1 int, ck2 int, value int, PRIMARY KEY ((pk0, pk1), ck0, ck1, ck2))");
 
-        execute("CREATE INDEX ON %s (pk0)");
-        execute("CREATE INDEX ON %s (ck0)");
-        execute("CREATE INDEX ON %s (ck1)");
-        execute("CREATE INDEX ON %s (ck2)");
+        createIndex("CREATE INDEX ON %s (pk0)");
+        createIndex("CREATE INDEX ON %s (ck0)");
+        createIndex("CREATE INDEX ON %s (ck1)");
+        createIndex("CREATE INDEX ON %s (ck2)");
 
         execute("INSERT INTO %s (pk0, pk1, ck0, ck1, ck2, value) VALUES (0, 1, 2, 3, 4, 5)");
         execute("INSERT INTO %s (pk0, pk1, ck0, ck1, ck2, value) VALUES (1, 2, 3, 4, 5, 0)");
@@ -474,7 +474,7 @@ public class SecondaryIndexTest extends CQLTester
     {
         createTable("CREATE TABLE %s (interval text, seq int, id int, severity int, PRIMARY KEY ((interval, seq), id) ) WITH CLUSTERING ORDER BY (id DESC)");
 
-        execute("CREATE INDEX ON %s (severity)");
+        createIndex("CREATE INDEX ON %s (severity)");
 
         execute("insert into %s (interval, seq, id , severity) values('t',1, 1, 1)");
         execute("insert into %s (interval, seq, id , severity) values('t',1, 2, 1)");
@@ -967,9 +967,19 @@ public class SecondaryIndexTest extends CQLTester
         for (String column : new String[]{"k1", "k2", "c1", "c2", "s", "v1", "v2"})
         {
             createIndex(format("CREATE INDEX %s_idx ON %%s(%<s)", column));
-            assertInvalidMessage(format(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_LIKE_MESSAGE, column),
-                    format("SELECT * FROM %%s WHERE %s LIKE ?", column),
-                    "%abc");
+            String query = format("SELECT * FROM %%s WHERE %s LIKE ?", column);
+            if (column.equals("k1") || column.equals("k2") || column.equals("v2"))
+            {
+                // LIKE can't be filtered on non-string columns (CASSANDRA-17198)
+                assertInvalidMessage(format(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_LIKE_MESSAGE, column), query, "%abc");
+                assertInvalidMessage(format(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_LIKE_MESSAGE, column), query + " ALLOW FILTERING", "%abc");
+            }
+            else
+            {
+                // LIKE on string columns can be filtered (CASSANDRA-17198)
+                assertInvalidMessage(format(StatementRestrictions.HAS_UNSUPPORTED_INDEX_RESTRICTION_MESSAGE_SINGLE, column), query, "%abc");
+                assertEmpty(execute(query + " ALLOW FILTERING", "%abc"));
+            }
         }
     }
 
@@ -1001,7 +1011,7 @@ public class SecondaryIndexTest extends CQLTester
         createTable("CREATE TABLE %s ( id1 int, id2 int, author text, time bigint, v1 text, v2 text, PRIMARY KEY ((id1, id2), author, time))");
 
         createIndex("CREATE INDEX ON %s (time)");
-        execute("CREATE INDEX ON %s (id2)");
+        createIndex("CREATE INDEX ON %s (id2)");
 
         execute("INSERT INTO %s (id1, id2, author, time, v1, v2) VALUES(0, 0, 'bob', 0, 'A', 'A')");
         execute("INSERT INTO %s (id1, id2, author, time, v1, v2) VALUES(0, 0, 'bob', 1, 'B', 'B')");
@@ -1282,6 +1292,8 @@ public class SecondaryIndexTest extends CQLTester
         execute("INSERT INTO %s (pk, ck, value) VALUES (?, ?, ?)", 2, 1, 1);
         assertEquals(3, index.rowsInserted.size());
         dropIndex(format("DROP INDEX %s.%s", KEYSPACE, indexName));
+        // DROP INDEX switches the memtable without waiting for the flush; the rebuild below needs its sstable
+        flush();
 
         // On bad initial build writes are forwarded to the index
         WriteOnlyOnFailureIndex.failInit = true;

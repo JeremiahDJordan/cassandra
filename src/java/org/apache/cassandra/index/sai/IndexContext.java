@@ -74,6 +74,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
+import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.disk.vector.VectorValidation;
 import org.apache.cassandra.index.sai.iterators.KeyRangeAntiJoinIterator;
@@ -138,8 +139,15 @@ public class IndexContext
     "Term of column %s exceeds the byte limit for index. Term size %s. Max allowed size %s.";
 
     public static final String ANALYZED_VALUE_NOT_INDEXED_WARNING =
-    "The analyzed terms of the value of column %s add up to %s, which reaches the limit of %s " +
-    "(cassandra.sai.max_analyzed_size_kb): the value is written, but not indexed by %s.";
+    "The analyzed terms of the value of column %s reach the limit of cassandra.sai.max_analyzed_size_kb: the value " +
+    "is written, but not indexed by %s.%s.";
+
+    public static final String TERM_NOT_INDEXED_WARNING =
+    "A term of the value of column %s is over the max term size: the value is written, but that term is not indexed " +
+    "by %s.%s.";
+
+    public static final String VECTOR_NOT_INDEXED_WARNING =
+    "The vector of column %s is over the max term size: the value is written, but not indexed by %s.%s.";
 
     private static final String MAP_ENTRY_OVERSIZE_LOG_MESSAGE =
     "Can't add an entry of map column {} to its ENTRIES index: {}.";
@@ -266,6 +274,13 @@ public class IndexContext
             this.termSizeFailThreshold = GuardrailsConfig::getSaiFrozenTermSizeFailThreshold;
             maxTermSizeProperty = SAI_MAX_FROZEN_TERM_SIZE;
         }
+        else if (TypeUtil.isBytes(getValidator()))
+        {
+            // Blob terms have their own guardrail and share the legacy string property
+            this.termSizeGuardrail = Guardrails.saiBlobTermSize;
+            this.termSizeFailThreshold = GuardrailsConfig::getSaiBlobTermSizeFailThreshold;
+            maxTermSizeProperty = SAI_MAX_STRING_TERM_SIZE;
+        }
         else
         {
             this.termSizeGuardrail = Guardrails.saiStringTermSize;
@@ -338,7 +353,11 @@ public class IndexContext
         return liveMemtables.computeIfAbsent(memtable, mt -> MemtableIndex.createIndex(this, mt));
     }
 
-    public void index(DecoratedKey key, Row row, Memtable mt, OpOrder.Group opGroup)
+    /**
+     * @param graphInserts where a vector index leaves its graph inserts for the caller, see
+     *                     {@link CassandraOnHeapGraph#addAbsent(ByteBuffer, Object, CassandraOnHeapGraph.PendingInserts)}
+     */
+    public void index(DecoratedKey key, Row row, Memtable mt, OpOrder.Group opGroup, @Nullable CassandraOnHeapGraph.PendingInserts graphInserts)
     {
         MemtableIndex target = initializeMemtableIndex(mt);
 
@@ -356,7 +375,7 @@ public class IndexContext
         {
             Cell<?> cell = vectorCell(row);
             if (cell != null)
-                ((VectorMemtableIndex) target).updateRowVector(key, row.clustering(), vectorOf(key, cell), mt, opGroup);
+                ((VectorMemtableIndex) target).updateRowVector(key, row.clustering(), vectorOf(key, cell), mt, opGroup, graphInserts);
         }
         else if (isNonFrozenCollection())
         {
@@ -366,14 +385,17 @@ public class IndexContext
                 while (bufferIterator.hasNext())
                 {
                     ByteBuffer value = bufferIterator.next();
-                    target.index(key, row.clustering(), value, mt, opGroup);
+                    target.index(key, row.clustering(), value, mt, opGroup, row);
                 }
             }
         }
         else
         {
-            ByteBuffer value = withoutOversizedVector(key, getValueOf(key, row, 0));
-            target.index(key, row.clustering(), value, mt, opGroup);
+            ByteBuffer value = getValueOf(key, row, 0);
+            ByteBuffer indexedValue = withoutOversizedVector(key, value);
+            if (indexedValue == null && value != null && isLiveValue(row, value))
+                warnNotIndexed(VECTOR_NOT_INDEXED_WARNING);
+            target.index(key, row.clustering(), indexedValue, mt, opGroup, row);
         }
         indexMetrics.flatMap(metrics -> metrics.memtableIndexWriteLatency).ifPresent(timer ->
                 timer.update(nanoTime() - start, TimeUnit.NANOSECONDS));
@@ -381,8 +403,8 @@ public class IndexContext
 
     /**
      * The maximum size of a term of this index: the legacy cassandra.sai.max_*_size_kb system property of its kind if
-     * set, else the failure threshold of its term size guardrail if enabled, else the property's default. Except for
-     * vectors, it is at most {@link #MAX_ON_DISK_TERM_SIZE}.
+     * set (the string one for blobs), else the failure threshold of its term size guardrail if enabled, else the
+     * property's default. Except for vectors, it is at most {@link #MAX_ON_DISK_TERM_SIZE}.
      */
     public long maxTermSize()
     {
@@ -555,16 +577,54 @@ public class IndexContext
             // A value whose analyzed terms add up to the max analyzed size is accepted, but not indexed (see
             // ByteLimitedMaterializer): tell the client, since we've analyzed the value anyway.
             if (ByteLimitedMaterializer.exceedsMaxAnalyzedSize(termCount, termsSize))
-                ClientWarn.instance.warn(String.format(ANALYZED_VALUE_NOT_INDEXED_WARNING,
-                                                       getColumnName(),
-                                                       FBUtilities.prettyPrintMemory(termsSize),
-                                                       FBUtilities.prettyPrintMemory(MAX_ANALYZED_SIZE),
-                                                       getIndexName()));
+                warnNotIndexed(ANALYZED_VALUE_NOT_INDEXED_WARNING);
         }
         finally
         {
             analyzer.end();
         }
+    }
+
+    /**
+     * Whether the given value of the row, which the memtable index gets whether it's live or not (see
+     * {@link #index(DecoratedKey, Row, Memtable, OpOrder.Group, CassandraOnHeapGraph.PendingInserts)}), is live now:
+     * the value of a primary key column is in every row of the key, so it's live if the row has live data.
+     */
+    public boolean isLiveValue(Row row, ByteBuffer value)
+    {
+        long nowInSec = FBUtilities.nowInSeconds();
+        if (column.isPrimaryKeyColumn())
+            return row.hasLiveData(nowInSec, cfs.metadata().enforceStrictLiveness());
+
+        if (isNonFrozenCollection())
+        {
+            ComplexColumnData cells = row.getComplexColumnData(column);
+            if (cells == null)
+                return false;
+            for (Cell<?> cell : cells)
+            {
+                // as TypeUtil#collectionIterator, which leaves out the map entries that are too large for the index
+                if (cell.isLive(nowInSec)
+                    && (indexType != IndexTarget.Type.KEYS_AND_VALUES || TypeUtil.fitsMapEntryTerm(cell))
+                    && value.equals(TypeUtil.cellValue(column, indexType, cell)))
+                    return true;
+            }
+            return false;
+        }
+
+        Cell<?> cell = row.getCell(column);
+        return cell != null && cell.isLive(nowInSec);
+    }
+
+    /**
+     * Warns the client that a value isn't (fully) indexed, with the given format of the column, keyspace and index
+     * names. The warning is keyed by its text, which is the same on the coordinator and on the replicas, so that they
+     * warn once.
+     */
+    public void warnNotIndexed(String format)
+    {
+        String warning = String.format(format, getColumnName(), keyspace, getIndexName());
+        ClientWarn.instance.warn(warning, warning);
     }
 
     /**
@@ -652,12 +712,16 @@ public class IndexContext
         return true;
     }
 
-    public void update(DecoratedKey key, Row oldRow, Row newRow, Memtable memtable, OpOrder.Group opGroup)
+    /**
+     * @param graphInserts where a vector index leaves its graph inserts for the caller, see
+     *                     {@link CassandraOnHeapGraph#addAbsent(ByteBuffer, Object, CassandraOnHeapGraph.PendingInserts)}
+     */
+    public void update(DecoratedKey key, Row oldRow, Row newRow, Memtable memtable, OpOrder.Group opGroup, @Nullable CassandraOnHeapGraph.PendingInserts graphInserts)
     {
         if (version.equals(Version.AA))
         {
             // AA cannot handle updates because it indexes partition keys instead of fully qualified primary keys.
-            index(key, newRow, memtable, opGroup);
+            index(key, newRow, memtable, opGroup, graphInserts);
             return;
         }
 
@@ -673,7 +737,7 @@ public class IndexContext
             if (cell != null || vectorCell(oldRow) != null)
             {
                 ByteBuffer vector = cell == null ? null : vectorOf(key, cell);
-                ((VectorMemtableIndex) target).updateRowVector(key, newRow.clustering(), vector, memtable, opGroup);
+                ((VectorMemtableIndex) target).updateRowVector(key, newRow.clustering(), vector, memtable, opGroup, graphInserts);
             }
             return;
         }
@@ -686,13 +750,13 @@ public class IndexContext
         {
             Iterator<ByteBuffer> oldValues = getValuesOf(oldRow, 0);
             Iterator<ByteBuffer> newValues = getValuesOf(newRow, 0);
-            target.update(key, oldRow.clustering(), oldValues, newValues, memtable, opGroup);
+            target.update(key, oldRow.clustering(), oldValues, newValues, memtable, opGroup, newRow);
         }
         else
         {
             ByteBuffer oldValue = getValueOf(key, oldRow, 0);
             ByteBuffer newValue = withoutOversizedVector(key, getValueOf(key, newRow, 0));
-            target.update(key, oldRow.clustering(), oldValue, newValue, memtable, opGroup);
+            target.update(key, oldRow.clustering(), oldValue, newValue, memtable, opGroup, newRow);
         }
     }
 
@@ -709,12 +773,16 @@ public class IndexContext
         return column.isStatic() == row.isStatic() ? row.getCell(column) : null;
     }
 
-    // the vector the cell indexes its row under: none for a tombstone, an expired cell or an oversized vector
+    // the vector the cell indexes its row under: none for a tombstone, an expired cell or an oversized vector, of which
+    // the client is warned
     private ByteBuffer vectorOf(DecoratedKey key, Cell<?> cell)
     {
         if (!cell.isLive(FBUtilities.nowInSeconds()) || !cell.buffer().hasRemaining())
             return null;
-        return withoutOversizedVector(key, cell.buffer());
+        ByteBuffer vector = withoutOversizedVector(key, cell.buffer());
+        if (vector == null)
+            warnNotIndexed(VECTOR_NOT_INDEXED_WARNING);
+        return vector;
     }
 
     /**
@@ -741,7 +809,7 @@ public class IndexContext
         if (indexesVectorCells())
         {
             if (vectorCell(oldRow) != null)
-                ((VectorMemtableIndex) target).updateRowVector(key, oldRow.clustering(), null, memtable, opGroup);
+                ((VectorMemtableIndex) target).updateRowVector(key, oldRow.clustering(), null, memtable, opGroup, null);
             return;
         }
 
@@ -1193,9 +1261,9 @@ public class IndexContext
             return !TypeUtil.isLiteral(validator) || supportsLiteralRangeQueries();
         // NOT_EQ is the union of the two scans of the terms before and after the excluded one (see
         // QueryController#buildInequalityPlan), in any order of the terms: it only needs the terms to be the values,
-        // which the terms of an analyzer are not
+        // which the terms of an analyzer are not. Blob indexes only serve equality.
         if (operator == Expression.Op.NOT_EQ)
-            return !isAnalyzed;
+            return !isAnalyzed && !TypeUtil.isBytes(validator);
         return operator != null;
     }
 
@@ -1351,18 +1419,30 @@ public class IndexContext
     }
 
     /**
+     * The legacy {@code cassandra.sai.validate_max_term_size_at_coordinator} property, or null if it isn't set, for
+     * {@link #validate(DecoratedKey, Row, ClientState, Boolean)}.
+     */
+    @Nullable
+    public static Boolean validateMaxTermSizeAtCoordinator()
+    {
+        return SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR.isPresent() ? SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR.getBoolean() : null;
+    }
+
+    /**
      * Validates the given row of a mutation at the coordinator: its terms are checked with the term size guardrail,
      * unless the legacy {@code cassandra.sai.validate_max_term_size_at_coordinator} property is set: {@code true}
      * rejects any term over {@link #maxTermSize()} whoever writes it, {@code false} checks nothing.
+     *
+     * @param validateMaxTermSize the value of the legacy property, see {@link #validateMaxTermSizeAtCoordinator()}
      */
-    public void validate(DecoratedKey key, Row row, @Nullable ClientState state)
+    public void validate(DecoratedKey key, Row row, @Nullable ClientState state, @Nullable Boolean validateMaxTermSize)
     {
         validateIndexableMapEntries(row);
 
         // Validate the size of the inserted term.
-        if (!SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR.isPresent())
+        if (validateMaxTermSize == null)
             guardTermSizeForRow(key, row, state);
-        else if (SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR.getBoolean())
+        else if (validateMaxTermSize)
             validateMaxTermSizeForRow(key, row);
 
         // Verify vector is valid.

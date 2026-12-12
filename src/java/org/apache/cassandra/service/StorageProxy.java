@@ -119,6 +119,7 @@ import org.apache.cassandra.metrics.ClientRequestsMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.metrics.DenylistMetrics;
 import org.apache.cassandra.metrics.ReadRepairMetrics;
+import org.apache.cassandra.metrics.ReadResponseMetrics;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.net.ForwardingInfo;
 import org.apache.cassandra.net.Message;
@@ -133,6 +134,7 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.sensors.CostCalculator;
+import org.apache.cassandra.sensors.NoOpRequestSensors;
 import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.sensors.SensorsFactory;
@@ -427,6 +429,7 @@ public class StorageProxy implements StorageProxyMBean
         };
 
         ReadRepairMetrics.init();
+        ReadResponseMetrics.init();
 
         if (!Paxos.isLinearizable())
         {
@@ -888,7 +891,7 @@ public class StorageProxy implements StorageProxyMBean
         try
         {
             MutatorProvider.notifyCasCommit(proposal, consistencyForCommit, origin);
-            commitPaxos(proposal, consistencyForCommit, allowHints, requestTime, casMetrics);
+            commitPaxos(proposal, consistencyForCommit, allowHints, requestTime, casMetrics, origin);
         }
         catch (RuntimeException e)
         {
@@ -1162,11 +1165,14 @@ public class StorageProxy implements StorageProxyMBean
 
     @Nullable
     private static void commitPaxos(Commit proposal, ConsistencyLevel consistencyLevel, boolean allowHints, Dispatcher.RequestTime requestTime,
-                                    CASClientRequestMetrics casMetrics) throws WriteTimeoutException
+                                    CASClientRequestMetrics casMetrics, Mutator.CasCommitOrigin origin) throws WriteTimeoutException
     {
         long startTimeNanos = Clock.Global.nanoTime();
         boolean shouldBlock = consistencyLevel != ConsistencyLevel.ANY;
         AbstractWriteResponseHandler<Commit> responseHandler = mutator.mutatePaxos(proposal, consistencyLevel, allowHints, requestTime);
+        // the warnings of another proposer's commit aren't for this request's client
+        if (responseHandler != null && origin != Mutator.CasCommitOrigin.CLIENT_OPERATION)
+            responseHandler.discardReplicaWarnings();
         if (shouldBlock && responseHandler != null)
         {
             try
@@ -1247,7 +1253,18 @@ public class StorageProxy implements StorageProxyMBean
                 try
                 {
                     // WRITE_EXECUTION_TIME is tracked in PaxosState.applyCommit and SystemKeyspace.savePaxosCommit
-                    PaxosState.commitDirect(message.payload, p -> mutator.onAppliedProposal(p));
+                    Object previousWarnings = ReplicaWarnings.capture();
+                    try
+                    {
+                        PaxosState.commitDirect(message.payload, p -> mutator.onAppliedProposal(p));
+                    }
+                    finally
+                    {
+                        List<String> warnings = ReplicaWarnings.drain();
+                        ReplicaWarnings.restore(previousWarnings);
+                        if (warnings != null && responseHandler != null)
+                            responseHandler.addReplicaWarnings(warnings);
+                    }
                     if (responseHandler != null)
                         responseHandler.onResponse(null);
                 }
@@ -1296,7 +1313,7 @@ public class StorageProxy implements StorageProxyMBean
         QueryInfoTracker.WriteTracker writeTracker = queryTracker().onWrite(state, false, mutations, consistencyLevel);
 
         // Request sensors are utilized to track usages from replicas serving a write request
-        RequestSensors sensors = SensorsFactory.instance.createRequestSensors(mutations.stream().map(IMutation::getKeyspaceName).collect(Collectors.toSet()));
+        RequestSensors sensors = createRequestSensors(mutations);
         RequestTracker.instance.set(sensors);
 
         List<AbstractWriteResponseHandler<IMutation>> responseHandlers = new ArrayList<>(mutations.size());
@@ -1393,6 +1410,13 @@ public class StorageProxy implements StorageProxyMBean
             updateCoordinatorWriteLatencyTableMetric(mutations, latency);
             CostCalculator.populateCostSensors(sensors);
         }
+    }
+
+    private static RequestSensors createRequestSensors(Collection<? extends IMutation> mutations)
+    {
+        if (SensorsFactory.instance == SensorsFactory.NOOP_SENSORS_FACTORY)
+            return NoOpRequestSensors.instance;
+        return SensorsFactory.instance.createRequestSensors(mutations.stream().map(IMutation::getKeyspaceName).collect(Collectors.toSet()));
     }
 
     /**
@@ -1629,7 +1653,7 @@ public class StorageProxy implements StorageProxyMBean
         // can accumulate replica sensor values back into it.
         // This mirrors the same pattern used in mutate() and cas() for consistency across all
         // coordinator write paths.
-        RequestSensors sensors = SensorsFactory.instance.createRequestSensors(mutations.stream().map(IMutation::getKeyspaceName).collect(Collectors.toSet()));
+        RequestSensors sensors = createRequestSensors(mutations);
         RequestTracker.instance.set(sensors);
         // Register sensors for each mutation partition before the mutator constructs WriteResponseHandlers.
         // AbstractWriteResponseHandler captures the sensors reference at construction time, so both
@@ -2094,6 +2118,23 @@ public class StorageProxy implements StorageProxyMBean
         });
     }
 
+    // Applies the mutation and gives the handler the client warnings the write raised, also if it fails
+    private static void applyCapturingWarnings(IMutation mutation, RequestCallback<?> handler)
+    {
+        Object previousWarnings = ReplicaWarnings.capture();
+        try
+        {
+            mutation.apply();
+        }
+        finally
+        {
+            List<String> warnings = ReplicaWarnings.drain();
+            ReplicaWarnings.restore(previousWarnings);
+            if (warnings != null)
+                handler.addReplicaWarnings(warnings);
+        }
+    }
+
     private static void performMutationLocally(Stage stage, Replica localReplica, IMutation mutation, RequestCallback<?> handler, Dispatcher.RequestTime requestTime)
     {
         Collection<TableMetadata> tables =
@@ -2109,7 +2150,7 @@ public class StorageProxy implements StorageProxyMBean
                 try
                 {
                     long writeStartNanos = nanoTime();
-                    mutation.apply();
+                    applyCapturingWarnings(mutation, handler);
                     long writeElapsedNanos = nanoTime() - writeStartNanos;
 
                     if (!tables.isEmpty())
@@ -2817,7 +2858,16 @@ public class StorageProxy implements StorageProxyMBean
                 try (ReadExecutionController controller = command.executionController(trackRepairedStatus);
                      UnfilteredPartitionIterator iterator = command.executeLocally(controller))
                 {
-                    response = command.createResponse(iterator, controller.getRepairedDataInfo());
+                    if (command.isLimitedToOnePartition() && !command.isDigestQuery())
+                    {
+                        ConsistencyLevel cl = handler.consistencyLevel();
+                        boolean localReplicaOnly = cl == ConsistencyLevel.ONE || cl == ConsistencyLevel.LOCAL_ONE;
+                        response = command.createLocalObjectResponse(iterator, controller.getRepairedDataInfo(), localReplicaOnly);
+                    }
+                    else
+                    {
+                        response = command.createResponse(iterator, controller.getRepairedDataInfo());
+                    }
                 }
                 catch (RejectException e)
                 {
@@ -3505,7 +3555,7 @@ public class StorageProxy implements StorageProxyMBean
                 validTargets.forEach(HintsService.instance.metrics::incrCreatedHints);
                 // Notify the handler only for CL == ANY
                 if (responseHandler != null && responseHandler.replicaPlan.consistencyLevel() == ConsistencyLevel.ANY)
-                    responseHandler.onResponse(null);
+                    responseHandler.onHintWritten();
             }
         };
 

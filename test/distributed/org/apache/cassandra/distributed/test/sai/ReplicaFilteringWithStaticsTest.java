@@ -19,11 +19,15 @@
 package org.apache.cassandra.distributed.test.sai;
 
 import java.io.IOException;
+import java.util.Collection;
 import java.util.Set;
 
 import org.junit.AfterClass;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
@@ -34,10 +38,21 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.junit.Assume.assumeTrue;
 
+@RunWith(Parameterized.class)
 public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
 {
     private static Cluster CLUSTER;
+
+    @Parameterized.Parameter
+    public boolean nonStrict;
+
+    @Parameterized.Parameters(name = "nonStrict={0}")
+    public static Collection<Object[]> parameters()
+    {
+        return SAIUtil.nonStrictReplicaFilteringModes();
+    }
 
     @BeforeClass
     public static void setUpCluster() throws IOException
@@ -251,6 +266,25 @@ public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
     }
 
     @Test
+    public void testRangeTombstoneFromOtherReplicaWithIntersection()
+    {
+        // strict replicas don't return the row whatever its deletion, as neither holds both matching values
+        assumeTrue(nonStrict);
+        String table = "index_query_range_tombstone_intersection";
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s." + table + " (pk0 int, ck0 int, x int, y set<int>, PRIMARY KEY (pk0, ck0)) WITH read_repair = 'NONE'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(x) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(y) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnFirstNode(CLUSTER, KEYSPACE);
+
+        // both replicas have both columns; the range tombstone on node 1 deletes the element 1 of node 2
+        CLUSTER.get(2).executeInternal(withKeyspace("UPDATE %s." + table + " USING TIMESTAMP 1 SET x = 2, y = y + {1} WHERE pk0 = 0 AND ck0 = 1"));
+        CLUSTER.get(1).executeInternal(withKeyspace("DELETE FROM %s." + table + " USING TIMESTAMP 2 WHERE pk0 = 0 AND ck0 >= 0 AND ck0 <= 2"));
+        CLUSTER.get(1).executeInternal(withKeyspace("UPDATE %s." + table + " USING TIMESTAMP 3 SET x = 1, y = y + {2} WHERE pk0 = 0 AND ck0 = 1"));
+
+        assertRows(CLUSTER.coordinator(1).execute(withKeyspace("SELECT ck0 FROM %s." + table + " WHERE x = 1 AND y CONTAINS 1"), ALL));
+    }
+
+    @Test
     public void testRangeTombstoneWithinSinglePartition()
     {
         String table = "index_query_single_partition_range_tombstone";
@@ -381,6 +415,14 @@ public class ReplicaFilteringWithStaticsTest extends TestBaseImpl
         // node 2's element is newer than the first deletion (1) and older than the second (3)
         String select = withKeyspace("SELECT ck0, v1 FROM %s." + table + " WHERE pk0 = 1 AND pk1 = 2 AND x = 5 LIMIT 10");
         assertRows(CLUSTER.coordinator(1).execute(select, ALL), row(4, Set.of(2, 3, 4)));
+    }
+
+    @Before
+    public void setUp()
+    {
+        SAIUtil.setNonStrictReplicaFiltering(CLUSTER, nonStrict);
+        CLUSTER.schemaChange("DROP KEYSPACE IF EXISTS " + KEYSPACE);
+        init(CLUSTER, 3);
     }
 
     @AfterClass

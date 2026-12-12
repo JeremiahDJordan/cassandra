@@ -37,9 +37,12 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 @RunWith(BMUnitRunner.class)
+// counts the reclaim task's call on exit, after the overriding discard methods have released the memory
 @BMRule(name = "count discards",
-targetClass = "AbstractAllocatorMemtable",
+targetClass = "^AbstractAllocatorMemtable",
 targetMethod = "discard",
+targetLocation = "AT EXIT",
+condition = "callerEquals(\"runMayThrow\")",
 action = "org.apache.cassandra.cql3.MemtableReclaimTest.discards.getAndIncrement()")
 public class MemtableReclaimTest extends CQLTester
 {
@@ -73,6 +76,7 @@ public class MemtableReclaimTest extends CQLTester
         Memtable.MemoryUsage usage1 = Memtable.newMemoryUsage();
         Memtable.MemoryUsage usage2 = null;
         long usedOnHeap = 0, usedOffHeap = 0;
+        int discardsBeforeRelease;
 
         try (OpOrder.Group stopReclaim = memtable1.readOrdering().start())
         {
@@ -113,9 +117,9 @@ public class MemtableReclaimTest extends CQLTester
                 usedOnHeap = usedOnHeapAfter;
                 usedOffHeap = usedOffHeapAfter;
             }
+            discardsBeforeRelease = discards.get();
         }
-        int prevDiscards = discards.get();
-        assertTrue("Memtables should have been discarded after opOrder release", waitUntil(() -> discards.get() >= prevDiscards + REPS, 2000));
+        assertTrue("Memtables should have been discarded after opOrder release", waitUntil(() -> discards.get() >= discardsBeforeRelease + REPS, 2000));
         System.out.println("discards: " + discards.get());
 
         long usedOnHeapAfter = AbstractAllocatorMemtable.MEMORY_POOL.onHeap.used();

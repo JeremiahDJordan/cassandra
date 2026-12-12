@@ -706,8 +706,18 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
                         filteredStates.put(state.getKey(), vv);
                 }
             }
-            return filteredStates;
+            states = filteredStates;
         }
+        // a bare port relayed by a DataStax 4.0 node that stored a port state of a node before 4.0 as an address
+        if (isPortOnly(states.get(ApplicationState.NATIVE_ADDRESS_AND_PORT)))
+            states.remove(ApplicationState.NATIVE_ADDRESS_AND_PORT);
+        if (isPortOnly(states.get(ApplicationState.INTERNAL_ADDRESS_AND_PORT)))
+            states.remove(ApplicationState.INTERNAL_ADDRESS_AND_PORT);
         return states;
+    }
+
+    private static boolean isPortOnly(VersionedValue vv)
+    {
+        return vv != null && vv.value.indexOf(':') < 0;
     }
 }

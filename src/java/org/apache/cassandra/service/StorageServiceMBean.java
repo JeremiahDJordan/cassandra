@@ -433,6 +433,12 @@ public interface StorageServiceMBean extends NotificationEmitter
     public int scrub(boolean disableSnapshot, boolean skipCorrupted, boolean checkData, String overwriteTTLMode, boolean bumpTTLTimestamp, int jobs, String keyspaceName, String... columnFamilies) throws IOException, ExecutionException, InterruptedException;
 
     /**
+     * @param rewriteTrieForm on tables that use a trie memtable, rewrite the keys into the form that memtable reads
+     *                        them back in
+     */
+    public int scrub(boolean disableSnapshot, boolean skipCorrupted, boolean checkData, String overwriteTTLMode, boolean bumpTTLTimestamp, boolean rewriteTrieForm, int jobs, String keyspaceName, String... columnFamilies) throws IOException, ExecutionException, InterruptedException;
+
+    /**
      * Verify (checksums of) the given keyspace.
      * If tableNames array is empty, all CFs are verified.
      *
@@ -836,6 +842,19 @@ public interface StorageServiceMBean extends NotificationEmitter
 
     public int getConcurrentCompactors();
     public void setConcurrentCompactors(int value);
+
+    /**
+     * @return the priority of the compaction threads: "low", "normal", or how many running threads stay at low
+     * priority after it was raised
+     */
+    public String getCompactionThreadPriority();
+
+    /**
+     * Sets the priority of the compaction threads, "low" (below request threads) or "normal".
+     *
+     * @return the priority after the change, as {@link #getCompactionThreadPriority()} reports it
+     */
+    public String setCompactionThreadPriority(String priority);
 
     public void bypassConcurrentValidatorsLimit();
     public void enforceConcurrentValidatorsLimit();
@@ -1343,9 +1362,19 @@ public interface StorageServiceMBean extends NotificationEmitter
     boolean getPrioritizeSAIOverLegacyIndex();
     void setPrioritizeSAIOverLegacyIndex(boolean value);
 
+    /** @see org.apache.cassandra.config.StorageAttachedIndexOptions#non_strict_replica_filtering_enabled */
+    boolean getSAINonStrictReplicaFilteringEnabled();
+    /** Reads that have started keep the setting they started with. */
+    void setSAINonStrictReplicaFilteringEnabled(boolean value);
+
     /** Has no effect, see {@link org.apache.cassandra.config.Config#force_optimized_index_status_format}. */
     boolean getForceOptimizedIndexStatusFormat();
     void setForceOptimizedIndexStatusFormat(boolean value);
+
+    /** @see org.apache.cassandra.config.Config.NewFeaturePeerVersionCheck */
+    String getNewFeaturePeerVersionCheck();
+    /** @param value {@code messaging} or {@code none}, see {@link org.apache.cassandra.config.Config.NewFeaturePeerVersionCheck} */
+    void setNewFeaturePeerVersionCheck(String value);
 
     void setPaxosRepairRaceWait(boolean paxosRepairCoordinatorWait);
 
