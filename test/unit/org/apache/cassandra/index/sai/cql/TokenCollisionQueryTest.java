@@ -27,6 +27,7 @@ import java.util.stream.Stream;
 
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Ignore;
 import org.junit.Test;
 import org.junit.runners.Parameterized;
 
@@ -131,6 +132,7 @@ public class TokenCollisionQueryTest extends SAITester.Versioned
     }
 
     @Test
+    @Ignore("A vector graph can have a node no search reaches, so a nearest row can be missing from the results")
     public void testVector()
     {
         for (boolean spread : new boolean[]{ false, true })

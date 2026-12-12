@@ -179,6 +179,29 @@ public class CC4NodesFileReaderTest extends CQLTester
     }
 
     @Test
+    public void testTryReadPeersBarePortNativeAddress() throws Exception
+    {
+        InetAddressAndPort native1 = InetAddressAndPort.getByNameOverrideDefaults("10.0.0.1", 9042);
+        Map<String, Object> cc4Peer1 = new LinkedHashMap<>();
+        cc4Peer1.put("host_id", serializeUUID(UUID.randomUUID()));
+        cc4Peer1.put("peer", serializeAddress(InetAddressAndPort.getByNameOverrideDefaults("10.0.0.1", 7000)));
+        cc4Peer1.put("native_transport_address_and_port", serializeAddress(native1));
+
+        // the native transport and storage ports of a DSE 6 peer, parsed as addresses
+        Map<String, Object> cc4Peer2 = new LinkedHashMap<>();
+        cc4Peer2.put("host_id", serializeUUID(UUID.randomUUID()));
+        cc4Peer2.put("peer", serializeAddress(InetAddressAndPort.getByNameOverrideDefaults("10.0.0.2", 7000)));
+        cc4Peer2.put("native_transport_address_and_port", serializeAddress(InetAddressAndPort.getByName("9042")));
+        cc4Peer2.put("preferred_ip", serializeAddress(InetAddressAndPort.getByName("7000")));
+
+        writeMsgpack(nodesDir.resolve("peers"), Arrays.asList(cc4Peer1, cc4Peer2));
+
+        List<PeerInfo> peers = CC4NodesFileReader.tryReadPeers().collect(Collectors.toList());
+        assertThat(peers).extracting(PeerInfo::getNativeTransportAddressAndPort).containsExactlyInAnyOrder(native1, null);
+        assertThat(peers).extracting(PeerInfo::getPreferredAddressAndPort).containsOnlyNulls();
+    }
+
+    @Test
     public void testTryReadPeersMissingFile()
     {
         List<PeerInfo> peers = CC4NodesFileReader.tryReadPeers().collect(Collectors.toList());

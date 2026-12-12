@@ -211,9 +211,10 @@ public class NodesPersistence implements INodesPersistence
     private PeerInfo readPeer(Row row)
     {
         PeerInfo info = readCommonInfo(new PeerInfo(), row);
+        InetAddressAndPort nativeAddress = readInetAddressAndPort(row, "native_address", "native_port", DatabaseDescriptor.getNativeTransportPort());
         info.setPeerAddressAndPort(readInetAddressAndPort(row, "peer", "peer_port", DatabaseDescriptor.getStoragePort()))
             .setPreferredAddressAndPort(readInetAddressAndPort(row, "preferred_ip", "preferred_port", DatabaseDescriptor.getStoragePort()))
-            .setNativeTransportAddressAndPort(readInetAddressAndPort(row, "native_address", "native_port", DatabaseDescriptor.getNativeTransportPort()));
+            .setNativeTransportAddressAndPort(nativeAddress == null || PeerInfo.isBarePort(nativeAddress) ? null : nativeAddress);
         return info;
     }
 

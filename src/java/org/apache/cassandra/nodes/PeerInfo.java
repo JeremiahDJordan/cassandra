@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.nodes;
 
+import java.net.Inet4Address;
 import java.util.Objects;
 
 import org.apache.commons.lang3.builder.ToStringBuilder;
@@ -69,6 +70,16 @@ public final class PeerInfo extends NodeInfo<PeerInfo> implements IPeerInfo
     {
         this.removed = removed;
         return this;
+    }
+
+    /**
+     * An IPv4 address in 0.0.0.0/16 is a bare port that DataStax 4.0 parsed as an address from the gossip of nodes
+     * before 4.0.
+     */
+    public static boolean isBarePort(InetAddressAndPort address)
+    {
+        byte[] bytes = address.getAddress().getAddress();
+        return address.getAddress() instanceof Inet4Address && bytes[0] == 0 && bytes[1] == 0;
     }
 
     @Override

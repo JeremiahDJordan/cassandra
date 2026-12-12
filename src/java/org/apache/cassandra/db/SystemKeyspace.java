@@ -94,6 +94,7 @@ import org.apache.cassandra.metrics.TopPartitionTracker;
 import org.apache.cassandra.nodes.INodeInfo;
 import org.apache.cassandra.nodes.IPeerInfo;
 import org.apache.cassandra.nodes.Nodes;
+import org.apache.cassandra.nodes.PeerInfo;
 import org.apache.cassandra.nodes.TruncationRecord;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -902,7 +903,7 @@ public final class SystemKeyspace
 
     public static boolean updatePreferredIP(InetAddressAndPort ep, InetAddressAndPort preferredIP)
     {
-        if (preferredIP.equals(getPreferredIP(ep)))
+        if (preferredIP.equals(getStoredPreferredIP(ep)))
             return false;
 
         Nodes.peers().update(ep, info -> info.setPreferredAddressAndPort(preferredIP), true);
@@ -1024,12 +1025,19 @@ public final class SystemKeyspace
     }
 
     /**
-     * Get preferred IP for given endpoint if it is known. Otherwise this returns given endpoint itself.
+     * Get preferred IP for given endpoint if it is known. Otherwise this returns given endpoint itself. A stored IPv4
+     * address in 0.0.0.0/16, a bare storage port that DataStax 4.0 stored, is ignored.
      *
      * @param ep endpoint address to check
      * @return Preferred IP for given endpoint if present, otherwise returns given ep
      */
     public static InetAddressAndPort getPreferredIP(InetAddressAndPort ep)
+    {
+        InetAddressAndPort preferred = getStoredPreferredIP(ep);
+        return PeerInfo.isBarePort(preferred) ? ep : preferred;
+    }
+
+    private static InetAddressAndPort getStoredPreferredIP(InetAddressAndPort ep)
     {
         IPeerInfo info = Nodes.peers().get(ep);
         if (info != null && info.getPreferredAddressAndPort() != null && info.isExisting())

@@ -106,6 +106,18 @@ public class NodesPersistenceTest extends CQLTester
     }
 
     @Test
+    public void testPeerBarePortNativeAddress() throws Exception
+    {
+        PeerInfo info = new PeerInfo();
+        fillPeerInfoSampleData(info);
+        info.setNativeTransportAddressAndPort(InetAddressAndPort.getByName("9042"));
+        np.savePeer(info.duplicate());
+        List<PeerInfo> loaded = np.loadPeers().collect(Collectors.toList());
+        assertThat(loaded).containsExactlyInAnyOrder(info.setNativeTransportAddressAndPort(null));
+        np.deletePeer(info.getPeerAddressAndPort());
+    }
+
+    @Test
     public void testUpdateTokens() throws Exception
     {
         LocalInfo info = new LocalInfo();

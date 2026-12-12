@@ -109,6 +109,20 @@ public class SystemKeyspaceTest
         assert !SystemKeyspace.loadTokens().containsValue(token);
     }
 
+    @Test
+    public void testPreferredIPFromBarePortIgnored() throws UnknownHostException
+    {
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.5");
+        InetAddressAndPort storagePort = InetAddressAndPort.getByName("7000");
+        Nodes.peers().update(peer, info -> info.setPreferredAddressAndPort(storagePort), true);
+        assertEquals(peer, SystemKeyspace.getPreferredIP(peer));
+
+        // a reconnect replaces it, also with the peer's own address
+        assertTrue(SystemKeyspace.updatePreferredIP(peer, peer));
+        assertEquals(peer, Nodes.peers().get(peer).getPreferredAddressAndPort());
+        SystemKeyspace.removeEndpoint(peer);
+    }
+
     private void assertDeleted()
     {
         assertTrue(getSystemSnapshotFiles(SchemaConstants.SYSTEM_KEYSPACE_NAME).isEmpty());
