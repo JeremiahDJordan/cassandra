@@ -87,9 +87,9 @@ Upgrading
       that node. (CASSANDRA-21670)
     - Both UDF sandboxes reject Java UDFs that call Class.newInstance, Module.getClassLoader or a method of ClassLoader
       or ModuleLayer, use ProcessHandle, StackWalker, java.lang.classfile or java.lang.foreign, have an instance
-      initializer, or create a VirtualMachineError or UnrecoverableIllegalStateException. Existing functions that do so
-      cannot be used on upgraded nodes. TypeCodec.inet().parse() does not resolve host or interface names.
-      (CASSANDRA-21670)
+      initializer, or create a VirtualMachineError, UnrecoverableIllegalStateException or InterruptedException.
+      Existing functions that do so cannot be used on upgraded nodes. TypeCodec.inet().parse() does not resolve host or
+      interface names. (CASSANDRA-21670)
     - With JMX authorization on Java 24 and later, subscribing to the notifications of an MBean requires DESCRIBE on
       that MBean. For example, nodetool repair run by a role that is not a superuser needs DESCRIBE on
       org.apache.cassandra.db:type=StorageService. (CASSANDRA-21670)
