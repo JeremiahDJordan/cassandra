@@ -55,6 +55,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLStatement;
@@ -130,7 +131,9 @@ import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
+import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
@@ -188,6 +191,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                                 "/ LOCAL_ONE / NODE_LOCAL. Consistency level %s was requested. " +
                                                                 "Downgrading the consistency level to %s.";
     public static final String TOPK_OFFSET_ERROR = "Top-K queries cannot be run with an offset. Offset was set to %d.";
+    public static final String GROUP_BY_FUNCTION_PEER_VERSION_ERROR = "GROUP BY functions aren't supported while the query can contact nodes on a " +
+                                                                      "messaging version before 5.0: nodes %s may run DataStax 4.0, which can't read them";
 
     private static final int NO_OFFSET = -1; // sentinel value meaning no offset has been explicitly requested
 
@@ -718,7 +723,18 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         // tables are never sent to them. Other queries that only run locally (e.g. internal ones) are rejected too, as
         // where they run isn't known here.
         if (!table.isVirtual() && !SchemaConstants.isLocalSystemKeyspace(table.keyspace))
+        {
             rowFilter.validateForPeers(table.keyspace, options.getConsistency(), isFilteredBySAI(query));
+            // DataStax 4.0 nodes can't deserialize a GROUP BY function
+            if (aggregationSpec != null
+                && aggregationSpec.kind() == AggregationSpecification.Kind.AGGREGATE_BY_PK_PREFIX_WITH_SELECTOR
+                && DatabaseDescriptor.getNewFeaturePeerVersionCheck() != Config.NewFeaturePeerVersionCheck.none)
+            {
+                Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesBefore50ForRead(table.keyspace, options.getConsistency());
+                if (!unsupported.isEmpty())
+                    throw invalidRequest(GROUP_BY_FUNCTION_PEER_VERSION_ERROR, unsupported);
+            }
+        }
 
         guardIntersectFiltering(rowFilter, state);
 
