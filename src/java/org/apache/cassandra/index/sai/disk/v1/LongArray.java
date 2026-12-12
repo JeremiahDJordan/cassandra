@@ -38,13 +38,31 @@ public interface LongArray extends Closeable
      */
     long length();
 
+
     /**
-     * Using the given value returns the first index corresponding to the value.
-     *
-     * @param value Value to lookup, and it must not be smaller than previous value
-     * @return The index of the given value or negative value if target value is greater than all values
+     * @param targetValue Value to look up.  Must not be smaller than previous value queried
+     *                    (the method is stateful)
+     * @return The index of the first value equal to or greater than the target,
+     *         or negative value if target value is greater than all values
      */
-    long indexOf(long value);
+    long ceilingIndex(long targetValue);
+
+    /**
+     * @param targetValue Value to look up.
+     * @return The index of the largest value equal to or smaller than the target,
+     *         or negative value if the target value is smaller than all values
+     */
+    long floorIndex(long targetValue);
+
+    /**
+     * Using the target value returns the first index corresponding to the value.
+     *
+     * @param targetValue Value to lookup, and it must not be smaller than previous value
+     * @return The index of the target value,
+     *         or negative index for a bigger value closest to the target,
+     *         or Long.MIN_VALUE if target value is greater than all values
+     */
+    long indexOf(long targetValue);
 
     @Override
     default void close() throws IOException { }
@@ -76,10 +94,24 @@ public interface LongArray extends Closeable
         }
 
         @Override
-        public long indexOf(long value)
+        public long ceilingIndex(long targetValue)
         {
             open();
-            return longArray.indexOf(value);
+            return longArray.ceilingIndex(targetValue);
+        }
+
+        @Override
+        public long floorIndex(long targetValue)
+        {
+            open();
+            return longArray.floorIndex(targetValue);
+        }
+
+        @Override
+        public long indexOf(long targetValue)
+        {
+            open();
+            return longArray.indexOf(targetValue);
         }
 
         @Override

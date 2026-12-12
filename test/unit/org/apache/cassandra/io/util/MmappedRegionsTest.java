@@ -40,6 +40,7 @@ import org.apache.cassandra.io.compress.CompressionMetadata.Chunk;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.ChecksumType;
 
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -150,8 +151,8 @@ public class MmappedRegionsTest
     @Test
     public void testSmallSegmentSize() throws Exception
     {
-        MmappedRegions.MAX_SEGMENT_SIZE = 1024;
         int bufSize = 1024;
+        MmappedRegions.MAX_SEGMENT_SIZE = 1024;
 
         ByteBuffer buffer = allocateBuffer(4096);
         try (ChannelProxy channel = new ChannelProxy(writeFile("testSmallSegmentSize", buffer));
@@ -203,9 +204,9 @@ public class MmappedRegionsTest
     public void testAllocRegions() throws Exception
     {
         MmappedRegions.MAX_SEGMENT_SIZE = 1024;
+        int bufSize = 1024;
 
         ByteBuffer buffer = allocateBuffer(MmappedRegions.MAX_SEGMENT_SIZE * MmappedRegions.REGION_ALLOC_SIZE * 3);
-        int bufSize = 1024;
 
         try (ChannelProxy channel = new ChannelProxy(writeFile("testAllocRegions", buffer));
              MmappedRegions regions = MmappedRegions.empty(channel))
@@ -233,7 +234,7 @@ public class MmappedRegionsTest
         ChannelProxy channelCopy;
 
         try (ChannelProxy channel = new ChannelProxy(writeFile("testSnapshot", buffer));
-             MmappedRegions regions = MmappedRegions.map(channel, buffer.capacity() / 4, bufSize))
+            MmappedRegions regions = MmappedRegions.map(channel, buffer.capacity() / 4, bufSize, 0, false))
         {
             // create 3 more segments, one per quater capacity
             regions.extend(buffer.capacity() / 2, bufSize);
@@ -346,7 +347,7 @@ public class MmappedRegionsTest
 
         MetadataCollector sstableMetadataCollector = new MetadataCollector(new ClusteringComparator(BytesType.instance));
         try (SequentialWriter writer = new CompressedSequentialWriter(f, cf,
-                                                                      null, SequentialWriterOption.DEFAULT,
+                                                                      null, ChecksumType.CRC32, SequentialWriterOption.DEFAULT,
                                                                       CompressionParams.snappy(), sstableMetadataCollector))
         {
             writer.write(buffer);
@@ -355,7 +356,7 @@ public class MmappedRegionsTest
 
         CompressionMetadata metadata = CompressionMetadata.open(cf, f.length(), true);
         try (ChannelProxy channel = new ChannelProxy(f);
-             MmappedRegions regions = MmappedRegions.map(channel, metadata))
+             MmappedRegions regions = MmappedRegions.map(channel, metadata, 0, false))
         {
 
             assertFalse(regions.isEmpty());
@@ -378,7 +379,7 @@ public class MmappedRegionsTest
         ByteBuffer buffer = allocateBuffer(1024);
         int bufSize = 1024;
         try (ChannelProxy channel = new ChannelProxy(writeFile("testIllegalArgForMap1", buffer));
-             MmappedRegions regions = MmappedRegions.map(channel, 0, bufSize))
+            MmappedRegions regions = MmappedRegions.map(channel, 0, bufSize, 0, false))
         {
             assertTrue(regions.isEmpty());
         }
@@ -390,7 +391,7 @@ public class MmappedRegionsTest
         ByteBuffer buffer = allocateBuffer(1024);
         int bufSize = 1024;
         try (ChannelProxy channel = new ChannelProxy(writeFile("testIllegalArgForMap2", buffer));
-             MmappedRegions regions = MmappedRegions.map(channel, -1L, bufSize))
+            MmappedRegions regions = MmappedRegions.map(channel, -1L, bufSize, 0, false))
         {
             assertTrue(regions.isEmpty());
         }
@@ -401,7 +402,7 @@ public class MmappedRegionsTest
     {
         ByteBuffer buffer = allocateBuffer(1024);
         try (ChannelProxy channel = new ChannelProxy(writeFile("testIllegalArgForMap3", buffer));
-             MmappedRegions regions = MmappedRegions.map(channel, null))
+             MmappedRegions regions = MmappedRegions.map(channel, null, 0, false))
         {
             assertTrue(regions.isEmpty());
         }
@@ -429,7 +430,7 @@ public class MmappedRegionsTest
         cf.deleteOnExit();
 
         MetadataCollector sstableMetadataCollector = new MetadataCollector(new ClusteringComparator(BytesType.instance));
-        try (CompressedSequentialWriter writer = new CompressedSequentialWriter(f, cf, null,
+        try (CompressedSequentialWriter writer = new CompressedSequentialWriter(f, cf, null, ChecksumType.CRC32,
                                                                                 SequentialWriterOption.DEFAULT,
                                                                                 CompressionParams.deflate(chunkSize << 10),
                                                                                 sstableMetadataCollector))
@@ -441,7 +442,7 @@ public class MmappedRegionsTest
 
             try (ChannelProxy channel = new ChannelProxy(f);
                  CompressionMetadata metadata = writer.open(writer.getLastFlushOffset());
-                 MmappedRegions regions = MmappedRegions.map(channel, metadata))
+                 MmappedRegions regions = MmappedRegions.map(channel, metadata, 0, false))
             {
                 assertFalse(regions.isEmpty());
                 int dataOffset = 0;
@@ -461,7 +462,7 @@ public class MmappedRegionsTest
                     writer.sync();
 
                     // verify that calling extend for the same (first iteration) or some previous metadata (further iterations) has no effect
-                    assertFalse(regions.extend(metadata, bufSize));
+                    assertFalse(regions.extend(metadata, bufSize, 0));
 
                     logger.info("Checking extend on compressed chunk for range={} {}..{} / {}", idx, pos, pos + (writeSizes[idx] << 10), size);
                     checkExtendOnCompressedChunks(f, writer, regions, bufSize);
@@ -477,7 +478,7 @@ public class MmappedRegionsTest
         int dataOffset;
         try (CompressionMetadata metadata = writer.open(writer.getLastFlushOffset()))
         {
-            regions.extend(metadata, bufSize);
+            regions.extend(metadata, bufSize, 0);
             assertFalse(regions.isEmpty());
             dataOffset = 0;
             while (dataOffset < metadata.dataLength)

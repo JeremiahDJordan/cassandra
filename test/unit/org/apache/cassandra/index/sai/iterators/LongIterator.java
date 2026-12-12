@@ -17,9 +17,13 @@
  */
 package org.apache.cassandra.index.sai.iterators;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.apache.cassandra.db.BufferDecoratedKey;
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
@@ -29,24 +33,13 @@ public class LongIterator extends KeyRangeIterator
     private final List<PrimaryKey> keys;
     private int currentIdx = 0;
 
-    public static LongIterator newEmptyIterator()
-    {
-        return new LongIterator();
-    }
-
-    private LongIterator()
-    {
-        super(null, null, 0);
-        keys = null;
-    }
-
     public LongIterator(long[] tokens)
     {
-        super(tokens.length == 0 ? null : fromToken(tokens[0]), tokens.length == 0 ? null : fromToken(tokens[tokens.length - 1]), tokens.length);
+        super(tokens.length == 0 ? null : makeKey(tokens[0]), tokens.length == 0 ? null : makeKey(tokens[tokens.length - 1]), tokens.length);
 
         this.keys = new ArrayList<>(tokens.length);
         for (long token : tokens)
-            this.keys.add(fromToken(token));
+            this.keys.add(makeKey(token));
     }
 
     @Override
@@ -59,25 +52,26 @@ public class LongIterator extends KeyRangeIterator
     }
 
     @Override
-    protected void performSkipTo(PrimaryKey nextKey)
+    protected void performSkipTo(PrimaryKey nextToken)
     {
-        for ( ; currentIdx < keys.size(); currentIdx++)
-        {
-            PrimaryKey key = keys.get(currentIdx);
-            if (key.compareTo(nextKey, false) >= 0)
-                break;
-        }
+        while (currentIdx < keys.size() && keys.get(currentIdx).compareTo(nextToken) < 0)
+            currentIdx++;
     }
 
     @Override
     public void close()
     {}
 
-    public static PrimaryKey fromToken(long token)
+    /// Generates a row-aware primary key with given token assuming {@link Murmur3Partitioner} is used.
+    /// The partition key is filled with inverse murmur3 hash.
+    /// The clustering of the returned key is empty.
+    public static PrimaryKey makeKey(long token)
     {
-        return SAITester.TEST_FACTORY.create(new Murmur3Partitioner.LongToken(token));
+        Murmur3Partitioner.LongToken longToken =  new Murmur3Partitioner.LongToken(token);
+        ByteBuffer keyBytes = Murmur3Partitioner.LongToken.keyForToken(longToken);
+        DecoratedKey partitionKey = new BufferDecoratedKey(longToken, keyBytes);
+        return SAITester.TEST_FACTORY.create(partitionKey, Clustering.EMPTY);
     }
-
 
     public static List<Long> convert(KeyRangeIterator tokens)
     {

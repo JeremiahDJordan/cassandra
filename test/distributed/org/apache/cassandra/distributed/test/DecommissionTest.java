@@ -19,6 +19,8 @@
 package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -36,19 +38,25 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.action.GossipHelper;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.ownership.PlacementDeltas;
 import org.apache.cassandra.tcm.sequences.UnbootstrapStreams;
+import org.apache.cassandra.utils.TimeUUID;
 
+import static java.util.concurrent.TimeUnit.DAYS;
 import static net.bytebuddy.matcher.ElementMatchers.named;
+import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
 import static org.apache.cassandra.db.SystemKeyspace.BootstrapState.COMPLETED;
 import static org.apache.cassandra.db.SystemKeyspace.BootstrapState.DECOMMISSIONED;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.ClusterUtils.stopUnchecked;
 import static org.apache.cassandra.service.StorageService.Mode.DECOMMISSION_FAILED;
+import static org.apache.cassandra.service.StorageService.Mode.NORMAL;
+import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -137,6 +145,43 @@ public class DecommissionTest extends TestBaseImpl
                 assertFalse(StorageService.instance.isDecommissionFailed());
                 assertFalse(StorageService.instance.isDecommissioning());
             });
+        }
+    }
+
+    @Test
+    public void testDecommissionFailsWhileBatchesAreKept() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(2)
+                                           .withConfig(config -> config.with(GOSSIP)
+                                                                       .with(NETWORK))
+                                           .start()))
+        {
+            IInvokableInstance instance = cluster.get(2);
+            instance.runOnInstance(() -> {
+                // a batch at a messaging version above the highest this node knows is kept, not replayed
+                TimeUUID id = TimeUUID.Generator.atUnixMillis(currentTimeMillis() - DAYS.toMillis(1), 0);
+                executeInternal("INSERT INTO system.batches (id, mutations, version) VALUES (?, ?, ?)",
+                                id, List.of(ByteBuffer.wrap(new byte[]{ 1 })), MessagingService.maximum_version + 1);
+
+                // the decommission fails before the node starts leaving the ring
+                try
+                {
+                    StorageService.instance.decommission(true);
+                    fail("the decommission should fail while the batch is kept");
+                }
+                catch (Throwable t)
+                {
+                    assertTrue(t.getMessage(), t.getMessage().contains(id.toString()));
+                }
+                assertFalse(StorageService.instance.isDecommissioning());
+
+                // once the row is deleted, the decommission completes
+                executeInternal("DELETE FROM system.batches WHERE id = ?", id);
+            });
+            assertBootstrapState(instance, COMPLETED);
+            assertOperationMode(instance, NORMAL);
+            instance.nodetoolResult("decommission", "--force").asserts().success();
+            assertBootstrapState(instance, DECOMMISSIONED);
         }
     }
 

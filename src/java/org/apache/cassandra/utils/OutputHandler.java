@@ -59,7 +59,19 @@ public interface OutputHandler
 
     class LogOutput implements OutputHandler
     {
-        private static Logger logger = LoggerFactory.getLogger(LogOutput.class);
+        private static final Logger LOGGER_LOGOUTPUT = LoggerFactory.getLogger(LogOutput.class);
+
+        private final Logger logger;
+
+        public LogOutput(Logger logger)
+        {
+            this.logger = logger;
+        }
+
+        public LogOutput()
+        {
+            this(LOGGER_LOGOUTPUT);
+        }
 
         public void output(String msg)
         {
@@ -92,6 +104,15 @@ public interface OutputHandler
         public void warn(String msg) {}
         public void warn(Throwable th, String msg) {}
         public boolean isDebugEnabled() { return false;}
+    }
+
+    @DseLegacy
+    class CustomLogOutput extends LogOutput
+    {
+        public CustomLogOutput(Logger customLogger)
+        {
+            super(customLogger);
+        }
     }
 
     class SystemOutput implements OutputHandler

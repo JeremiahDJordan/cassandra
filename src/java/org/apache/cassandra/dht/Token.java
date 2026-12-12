@@ -56,6 +56,20 @@ public abstract class Token implements RingPosition<Token>, Serializable
         public abstract Token fromByteArray(ByteBuffer bytes);
 
         /**
+         * This method exists so that callers can create tokens from the primitive {@code long} value for this {@link Token}, if
+         * one exits. It is especially useful to skip ByteBuffer serde operations where performance is critical.
+         *
+         * @param token the primitive {@code long} value of this token
+         * @return the {@link Token} instance corresponding to the given primitive {@code long} value
+         *
+         * @throws UnsupportedOperationException if this {@link Token} is not backed by a primitive {@code long} value
+         */
+        public Token fromLongValue(long token)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        /**
          * Produce a byte-comparable representation of the token.
          * See {@link Token#asComparableBytes}
          */
@@ -422,7 +436,7 @@ public abstract class Token implements RingPosition<Token>, Serializable
         public ByteSource asComparableBytes(Version version)
         {
             int terminator = isMinimumBound ? ByteSource.LT_NEXT_COMPONENT : ByteSource.GT_NEXT_COMPONENT;
-            return ByteSource.withTerminator(terminator, token.asComparableBytes(version));
+            return ByteSource.withTerminator(version, terminator, token.asComparableBytes(version));
         }
 
         @Override

@@ -19,6 +19,7 @@
 package org.apache.cassandra.io.sstable.format.big;
 
 import java.io.IOException;
+import java.util.Optional;
 import java.util.OptionalInt;
 
 import org.slf4j.Logger;
@@ -36,6 +37,7 @@ import org.apache.cassandra.io.sstable.format.FilterComponent;
 import org.apache.cassandra.io.sstable.format.IndexComponent;
 import org.apache.cassandra.io.sstable.format.SortedTableReaderLoadingBuilder;
 import org.apache.cassandra.io.sstable.format.StatsComponent;
+import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.io.sstable.format.big.BigFormat.Components;
 import org.apache.cassandra.io.sstable.indexsummary.IndexSummary;
 import org.apache.cassandra.io.sstable.indexsummary.IndexSummaryBuilder;
@@ -76,11 +78,12 @@ public class BigSSTableReaderLoadingBuilder extends SortedTableReaderLoadingBuil
             if (online && builder.getTableMetadataRef().getLocal().params.caching.cacheKeys())
                 builder.setKeyCache(new KeyCache(CacheService.instance.keyCache));
 
-            StatsComponent statsComponent = StatsComponent.load(descriptor, MetadataType.STATS, MetadataType.HEADER, MetadataType.VALIDATION);
-            builder.setSerializationHeader(statsComponent.serializationHeader(builder.getTableMetadataRef().getLocal()));
+            StatsComponent statsComponent = StatsComponent.load(descriptor, MetadataType.STATS, MetadataType.HEADER, MetadataType.VALIDATION, MetadataType.COMPACTION);
+            builder.setSerializationHeader(statsComponent.serializationHeader(descriptor, builder.getTableMetadataRef().getLocal(), !online));
             checkArgument(!online || builder.getSerializationHeader() != null);
 
             builder.setStatsMetadata(statsComponent.statsMetadata());
+            builder.setCompactionMetadata(Optional.ofNullable(statsComponent.compactionMetadata()));
             if (descriptor.version.hasKeyRange() && statsComponent.statsMetadata() != null)
             {
                 builder.setFirst(tableMetadataRef.getLocal().partitioner.decorateKey(statsComponent.statsMetadata().firstKey));
@@ -140,7 +143,7 @@ public class BigSSTableReaderLoadingBuilder extends SortedTableReaderLoadingBuil
             }
 
             CompressionDictionaryManager compressionDictionaryManager = owner == null ? null : owner.compressionDictionaryManager();
-            try (CompressionMetadata compressionMetadata = CompressionInfoComponent.maybeLoad(descriptor, components, compressionDictionaryManager))
+            try (CompressionMetadata compressionMetadata = CompressionInfoComponent.maybeLoad(descriptor, components, statsComponent.statsMetadata().zeroCopyMetadata, compressionDictionaryManager))
             {
                 builder.setDataFile(dataFileBuilder(builder.getStatsMetadata())
                                     .withCompressionMetadata(compressionMetadata)
@@ -149,7 +152,27 @@ public class BigSSTableReaderLoadingBuilder extends SortedTableReaderLoadingBuil
             }
 
             if (builder.getFilter() == null)
+            {
                 builder.setFilter(FilterFactory.AlwaysPresent);
+                // offline opens (standalone tools) never load the filter, so a pass-through filter is expected there
+                if (filterNeeded)
+                    logger.warn("Could not recreate or deserialize existing bloom filter, continuing with a pass-through " +
+                                "bloom filter but this will significantly impact reads performance");
+            }
+            else if (rebuildFilter)
+            {
+                if (validationMetadata.bloomFilterFPChance != tableMetadataRef.getLocal().params.bloomFilterFpChance)
+                {
+                    StatsComponent.load(descriptor, MetadataType.values())
+                                  .with(validationMetadata.withBloomFilterFPChance(tableMetadataRef.getLocal().params.bloomFilterFpChance))
+                                  .save(descriptor);
+                }
+                if (descriptor.fileFor(Components.FILTER).exists())
+                    TOCComponent.maybeAdd(descriptor, Components.FILTER);
+            }
+
+            if (rebuildSummary && descriptor.fileFor(Components.SUMMARY).exists())
+                TOCComponent.maybeAdd(descriptor, Components.SUMMARY);
 
             if (builder.getComponents().contains(Components.PRIMARY_INDEX))
                 builder.setIndexFile(indexFileBuilder(builder.getIndexSummary()).complete());
@@ -165,7 +188,7 @@ public class BigSSTableReaderLoadingBuilder extends SortedTableReaderLoadingBuil
     public KeyReader buildKeyReader(TableMetrics tableMetrics) throws IOException
     {
         StatsComponent statsComponent = StatsComponent.load(descriptor, MetadataType.STATS, MetadataType.HEADER, MetadataType.VALIDATION);
-        SerializationHeader header = statsComponent.serializationHeader(tableMetadataRef.getLocal());
+        SerializationHeader header = statsComponent.serializationHeader(descriptor, tableMetadataRef.getLocal());
         try (FileHandle indexFile = indexFileBuilder(null).complete())
         {
             return createKeyReader(indexFile, header, tableMetrics);
@@ -178,7 +201,7 @@ public class BigSSTableReaderLoadingBuilder extends SortedTableReaderLoadingBuil
         checkNotNull(serializationHeader);
 
         RowIndexEntry.IndexSerializer serializer = new RowIndexEntry.Serializer(descriptor.version, serializationHeader, tableMetrics);
-        return BigTableKeyReader.create(indexFile, serializer, false);
+        return BigTableKeyReader.createForScan(indexFile, serializer);
     }
 
     /**
@@ -276,7 +299,7 @@ public class BigSSTableReaderLoadingBuilder extends SortedTableReaderLoadingBuil
     {
         checkNotNull(indexFile);
 
-        try (RandomAccessReader indexReader = indexFile.createReader())
+        try (RandomAccessReader indexReader = indexFile.createReaderForScan())
         {
             // collect sizes for the first 10000 keys, or first 10 mebibytes of data
             final int samplesCap = 10000;
@@ -304,7 +327,7 @@ public class BigSSTableReaderLoadingBuilder extends SortedTableReaderLoadingBuil
                                                            : OptionalInt.empty();
 
         if (indexFileBuilder == null)
-            indexFileBuilder = IndexComponent.fileBuilder(descriptor.fileFor(Components.PRIMARY_INDEX), ioOptions, chunkCache)
+            indexFileBuilder = IndexComponent.fileBuilder(descriptor, Components.PRIMARY_INDEX, ioOptions, chunkCache)
                                              .bufferSize(indexBufferSize.orElse(DiskOptimizationStrategy.MAX_BUFFER_SIZE));
 
         indexBufferSize.ifPresent(indexFileBuilder::bufferSize);

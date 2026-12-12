@@ -24,12 +24,12 @@ import java.util.HashSet;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Stream;
-
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Objects;
+import com.google.common.base.Preconditions;
 import com.google.common.collect.Iterables;
 
 import org.apache.cassandra.cql3.CqlBuilder;
@@ -48,11 +48,14 @@ import org.apache.cassandra.schema.Tables.TablesDiff;
 import org.apache.cassandra.schema.Types.TypesDiff;
 import org.apache.cassandra.schema.UserFunctions.FunctionsDiff;
 import org.apache.cassandra.schema.Views.ViewsDiff;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.serialization.MetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
 
 import static com.google.common.collect.Iterables.any;
+import static com.google.common.collect.Iterables.transform;
+import static com.google.common.collect.Maps.transformValues;
 import static java.lang.String.format;
 import static org.apache.cassandra.db.TypeSizes.sizeof;
 import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
@@ -133,6 +136,30 @@ public final class KeyspaceMetadata implements SchemaElement
         return new KeyspaceMetadata(name, Kind.VIRTUAL, KeyspaceParams.local(), tables, Views.none(), Types.none(), UserFunctions.none());
     }
 
+    public KeyspaceMetadata rename(String newName)
+    {
+        Types newTypes = types.withNewKeyspace(newName);
+        UserFunctions newFunctions = userFunctions.withNewKeyspace(newName, newTypes);
+        Tables newTables = tables.withNewKeyspace(newName, newTypes);
+
+        Views.Builder viewsBuilder = Views.builder();
+
+        for (ViewMetadata view : views)
+        {
+            TableMetadata newMetadata = newTables.getNullable(view.baseTableName);
+            TableMetadata.Builder tableBuilder = TableMetadata.builder(newName, view.metadata.name)
+                                                              .partitioner(view.metadata.partitioner)
+                                                              .kind(view.metadata.kind)
+                                                              .params(view.metadata.params)
+                                                              .flags(view.metadata.flags)
+                                                              .addColumns(transform(view.metadata.columns(), c -> c.withNewKeyspace(newName, newTypes)))
+                                                              .droppedColumns(transformValues(view.metadata.droppedColumns, c -> c.withNewKeyspace(newName, newTypes)));
+            viewsBuilder.put(new ViewMetadata(newMetadata.id, newMetadata.name, view.includeAllColumns, view.whereClause, tableBuilder.build()));
+        }
+
+        return new KeyspaceMetadata(newName, kind, params, newTables, viewsBuilder.build(), newTypes, newFunctions);
+    }
+
     public KeyspaceMetadata withSwapped(KeyspaceParams params)
     {
         return new KeyspaceMetadata(name, kind, params, tables, views, types, userFunctions);
@@ -156,6 +183,38 @@ public final class KeyspaceMetadata implements SchemaElement
     public KeyspaceMetadata withSwapped(UserFunctions functions)
     {
         return new KeyspaceMetadata(name, kind, params, tables, views, types, functions);
+    }
+
+    /**
+     * Returns a new instance of this {@link KeyspaceMetadata} which is obtained by applying the provided
+     * <code>transformFunction</code> to the {@link TableParams} of all the tables and views contained in
+     * this keyspace.
+     *
+     * @param transformFunction the function used to transform the table parameters
+     * @return a copy of this keyspace with table params transformed in all tables and views
+     */
+    public KeyspaceMetadata withTransformedTableParams(java.util.function.Function<TableParams, TableParams> transformFunction)
+    {
+        // Transform the params for all the tables
+        Tables newTables = tables.withTransformedParams(transformFunction);
+        Views.Builder newViews = Views.builder();
+
+        // Then transform the params for all the views
+        for (ViewMetadata view : views)
+        {
+            String baseTableName = view.baseTableName;
+            TableMetadata newBaseTable = newTables.getNullable(baseTableName);
+            Preconditions.checkNotNull(newBaseTable, "Table " + baseTableName + " is the base table of the view "
+                                        + view.name() + " but has not been found among the updated tables.");
+
+            newViews.put(new ViewMetadata(view.baseTableId,
+                                          view.baseTableName,
+                                          view.includeAllColumns,
+                                          view.whereClause,
+                                          newBaseTable));
+        }
+
+        return new KeyspaceMetadata(name, kind, params, newTables, newViews.build(), types, userFunctions);
     }
 
     public KeyspaceMetadata empty()
@@ -410,9 +469,29 @@ public final class KeyspaceMetadata implements SchemaElement
 
     public void validate(ClusterMetadata metadata)
     {
+        validate(metadata, null, null);
+    }
+
+    public void validate(ClientState clientState)
+    {
+        validate(clientState, null);
+    }
+
+    public void validate(ClientState clientState, @Nullable KeyspaceMetadata previous)
+    {
+        validate(ClusterMetadata.current(), clientState, previous);
+    }
+
+    /**
+     * @param previous the keyspace before the schema change, or {@code null} for a new keyspace; see
+     *                 {@link TableMetadata#validate(TableMetadata)}.
+     */
+    public void validate(ClusterMetadata metadata, @Nullable ClientState clientState, @Nullable KeyspaceMetadata previous)
+    {
         validateKeyspaceName(name, ConfigurationException::new);
-        params.validate(name, null, metadata);
-        tablesAndViews().forEach(TableMetadata::validate);
+        params.validate(name, clientState, metadata);
+        for (TableMetadata table : tablesAndViews())
+            table.validate(previous == null ? null : previous.getTableOrViewNullable(table.name));
 
         Set<String> indexNames = new HashSet<>();
         for (TableMetadata table : tables)

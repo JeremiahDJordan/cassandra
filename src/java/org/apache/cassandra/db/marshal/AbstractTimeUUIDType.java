@@ -98,7 +98,7 @@ public abstract class AbstractTimeUUIDType<T> extends TemporalType<T>
         swizzled.putLong(0, TimeUUIDType.reorderTimestampBytes(hiBits));
         swizzled.putLong(8, accessor.getLong(data, 8) ^ 0x8080808080808080L);
 
-        return ByteSource.fixedLength(swizzled);
+        return ByteSource.preencoded(swizzled);
     }
 
     @Override
@@ -218,8 +218,14 @@ public abstract class AbstractTimeUUIDType<T> extends TemporalType<T>
     }
 
     @Override
-    public boolean equals(Object obj)
+    public final boolean equals(Object obj)
     {
         return obj instanceof AbstractTimeUUIDType<?>;
+    }
+
+    @Override
+    public final int hashCode()
+    {
+        return AbstractTimeUUIDType.class.hashCode();
     }
 }

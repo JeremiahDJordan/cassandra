@@ -22,8 +22,9 @@ import java.util.List;
 import org.apache.commons.lang3.builder.ToStringBuilder;
 import org.apache.commons.lang3.builder.ToStringStyle;
 
-import org.apache.cassandra.cql3.FunctionContext;
+import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.functions.Function;
+import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.index.Index;
@@ -46,12 +47,14 @@ class RestrictionSetWrapper implements Restrictions
         this.restrictions = restrictions;
     }
 
-    public void addToRowFilter(RowFilter filter,
+    @Override
+    public void addToRowFilter(RowFilter.Builder filter,
                                IndexRegistry indexRegistry,
-                               FunctionContext context,
+                               QueryOptions options,
+                               ANNOptions annOptions,
                                IndexHints indexHints)
     {
-        restrictions.addToRowFilter(filter, indexRegistry, context, indexHints);
+        restrictions.addToRowFilter(filter, indexRegistry, options, annOptions, indexHints);
     }
 
     public List<ColumnMetadata> columns()
@@ -79,6 +82,11 @@ class RestrictionSetWrapper implements Restrictions
     public boolean isEmpty()
     {
         return restrictions.isEmpty();
+    }
+
+    public List<SingleRestriction> restrictions()
+    {
+        return restrictions.restrictions();
     }
 
     public int size()
@@ -119,6 +127,7 @@ class RestrictionSetWrapper implements Restrictions
         return restrictions.lastColumn();
     }
 
+    @Override
     public boolean hasSlice()
     {
         return restrictions.hasSlice();
@@ -128,6 +137,12 @@ class RestrictionSetWrapper implements Restrictions
     public boolean hasIN()
     {
         return restrictions.hasIN();
+    }
+
+    @Override
+    public boolean hasContains()
+    {
+        return restrictions.hasContains();
     }
 
     public boolean hasOnlyEqualityRestrictions()

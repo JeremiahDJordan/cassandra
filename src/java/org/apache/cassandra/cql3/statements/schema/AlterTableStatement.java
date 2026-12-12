@@ -27,6 +27,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.UnaryOperator;
 
 import javax.annotation.Nullable;
 
@@ -42,11 +43,12 @@ import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQL3Type;
-import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.cql3.constraints.ColumnConstraints;
 import org.apache.cassandra.cql3.functions.masking.ColumnMask;
+import org.apache.cassandra.cql3.statements.RawKeyspaceAwareStatement;
+import org.apache.cassandra.cql3.terms.Constants;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.UserType;
@@ -56,6 +58,7 @@ import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.index.TargetParser;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
@@ -69,6 +72,8 @@ import org.apache.cassandra.schema.UserFunctions;
 import org.apache.cassandra.schema.ViewMetadata;
 import org.apache.cassandra.schema.Views;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.consensus.migration.TransactionalMigrationFromMode;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
@@ -79,6 +84,7 @@ import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
 import org.apache.cassandra.transport.Event.SchemaChange.Target;
+import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Pair;
@@ -99,9 +105,9 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
     private final boolean ifExists;
     protected ClientState state;
 
-    public AlterTableStatement(String keyspaceName, String tableName, boolean ifExists)
+    public AlterTableStatement(String queryString, String keyspaceName, String tableName, boolean ifExists)
     {
-        super(keyspaceName);
+        super(queryString, keyspaceName);
         this.tableName = tableName;
         this.ifExists = ifExists;
     }
@@ -140,6 +146,18 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
         return schema.withAddedOrUpdated(apply(metadata.nextEpoch(), keyspace, table, metadata));
     }
 
+    // CNDB-14199: the method is needed for CNDB
+    public boolean containsDateRangeTypeColumn()
+    {
+        // Classes that need this method exposed have to override it
+        return false;
+    }
+
+    public ResultMessage execute(QueryState state, boolean locally)
+    {
+        return super.execute(state, locally);
+    }
+
     SchemaChange schemaChangeEvent(KeyspacesDiff diff)
     {
         return new SchemaChange(Change.UPDATED, Target.TABLE, keyspaceName, tableName);
@@ -170,9 +188,9 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
      */
     public static class AlterColumn extends AlterTableStatement
     {
-        AlterColumn(String keyspaceName, String tableName, boolean ifTableExists)
+        AlterColumn(String queryString, String keyspaceName, String tableName, boolean ifTableExists)
         {
-            super(keyspaceName, tableName, ifTableExists);
+            super(queryString, keyspaceName, tableName, ifTableExists);
         }
 
         public KeyspaceMetadata apply(Epoch epoch, KeyspaceMetadata keyspace, TableMetadata table, ClusterMetadata metadata)
@@ -197,14 +215,15 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
         private final ColumnMask.Raw rawMask;
         private final boolean ifColumnExists;
 
-        MaskColumn(String keyspaceName,
+        MaskColumn(String queryString,
+                   String keyspaceName,
                    String tableName,
                    ColumnIdentifier columnName,
                    @Nullable ColumnMask.Raw rawMask,
                    boolean ifTableExists,
                    boolean ifColumnExists)
         {
-            super(keyspaceName, tableName, ifTableExists);
+            super(queryString, keyspaceName, tableName, ifTableExists);
             this.columnName = columnName;
             this.rawMask = rawMask;
             this.ifColumnExists = ifColumnExists;
@@ -254,7 +273,7 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
             TableMetadata.Builder tableBuilder = table.unbuild().epoch(epoch);
             tableBuilder.alterColumnMask(columnName, newMask);
             TableMetadata newTable = tableBuilder.build();
-            newTable.validate();
+            newTable.validate(table);
 
             // Update any reference on materialized views, so the mask is consistent among the base table and its views.
             Views.Builder viewsBuilder = keyspace.views.unbuild();
@@ -297,14 +316,15 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
                     constraints.prepare(name);
                 this.constraints = constraints;
             }
+
         }
 
         private final Collection<Column> newColumns;
         private final boolean ifColumnNotExists;
 
-        private AddColumns(String keyspaceName, String tableName, Collection<Column> newColumns, boolean ifTableExists, boolean ifColumnNotExists)
+        private AddColumns(String queryString, String keyspaceName, String tableName, Collection<Column> newColumns, boolean ifTableExists, boolean ifColumnNotExists)
         {
-            super(keyspaceName, tableName, ifTableExists);
+            super(queryString, keyspaceName, tableName, ifTableExists);
             this.newColumns = newColumns;
             this.ifColumnNotExists = ifColumnNotExists;
         }
@@ -332,7 +352,7 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
             Guardrails.columnsPerTable.guard(tableBuilder.numColumns(), tableName, false, state);
 
             TableMetadata tableMetadata = tableBuilder.build();
-            tableMetadata.validate();
+            tableMetadata.validate(table);
 
             return keyspace.withSwapped(keyspace.tables.withSwapped(tableMetadata))
                            .withSwapped(viewsBuilder.build());
@@ -385,9 +405,9 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
                 {
                     throw ire("Cannot add a column '%s' of type %s, incompatible with previously dropped column '%s' of type %s",
                               name,
-                              type.asCQL3Type(),
+                              type.asCQL3Type().toSchemaString(),
                               name,
-                              droppedColumn.type.asCQL3Type());
+                              droppedColumn.type.asCQL3Type().toSchemaString());
                 }
 
                 if (droppedColumn.isStatic() != isStatic)
@@ -421,6 +441,18 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
                     }
                 }
             }
+        }
+
+        @Override
+        public boolean containsDateRangeTypeColumn()
+        {
+            for (AddColumns.Column column : newColumns)
+            {
+                if (column.type.isDateRange())
+                    return true;
+            }
+
+            return false;
         }
     }
 
@@ -467,9 +499,9 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
         private final boolean ifColumnExists;
         private final Long timestamp;
 
-        private DropColumns(String keyspaceName, String tableName, Set<ColumnIdentifier> removedColumns, boolean ifTableExists, boolean ifColumnExists, Long timestamp)
+        private DropColumns(String queryString, String keyspaceName, String tableName, Set<ColumnIdentifier> removedColumns, boolean ifTableExists, boolean ifColumnExists, Long timestamp)
         {
-            super(keyspaceName, tableName, ifTableExists);
+            super(queryString, keyspaceName, tableName, ifTableExists);
             this.removedColumns = removedColumns;
             this.ifColumnExists = ifColumnExists;
             this.timestamp = timestamp;
@@ -500,14 +532,6 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
 
             if (currentColumn.isPrimaryKeyColumn())
                 throw ire("Cannot drop PRIMARY KEY column %s", column);
-
-            /*
-             * Cannot allow dropping top-level columns of user defined types that aren't frozen because we cannot convert
-             * the type into an equivalent tuple: we only support frozen tuples currently. And as such we cannot persist
-             * the correct type in system_schema.dropped_columns.
-             */
-            if (currentColumn.type.isUDT() && currentColumn.type.isMultiCell())
-                throw ire("Cannot drop non-frozen column %s of user type %s", column, currentColumn.type.asCQL3Type());
 
             if (!table.indexes.isEmpty())
                 AlterTableStatement.validateIndexesForColumnModification(table, column, false);
@@ -543,9 +567,9 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
         private final Map<ColumnIdentifier, ColumnIdentifier> renamedColumns;
         private final boolean ifColumnsExists;
 
-        private RenameColumns(String keyspaceName, String tableName, Map<ColumnIdentifier, ColumnIdentifier> renamedColumns, boolean ifTableExists, boolean ifColumnsExists)
+        private RenameColumns(String queryString, String keyspaceName, String tableName, Map<ColumnIdentifier, ColumnIdentifier> renamedColumns, boolean ifTableExists, boolean ifColumnsExists)
         {
-            super(keyspaceName, tableName, ifTableExists);
+            super(queryString, keyspaceName, tableName, ifTableExists);
             this.renamedColumns = renamedColumns;
             this.ifColumnsExists = ifColumnsExists;
         }
@@ -594,6 +618,15 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
                           table);
             }
 
+            // sstables can still have data of the dropped column, which is read using the name of the column
+            if (null != table.getDroppedColumn(newName.bytes))
+            {
+                throw ire("Cannot rename column %s to %s in table '%s'; a dropped column with that name exists",
+                          oldName,
+                          newName,
+                          table);
+            }
+
             if (!table.indexes.isEmpty())
                 AlterTableStatement.validateIndexesForColumnModification(table, oldName, true);
 
@@ -616,9 +649,9 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
     {
         private final TableAttributes attrs;
 
-        private AlterOptions(String keyspaceName, String tableName, TableAttributes attrs, boolean ifTableExists)
+        private AlterOptions(String queryString, String keyspaceName, String tableName, TableAttributes attrs, boolean ifTableExists)
         {
-            super(keyspaceName, tableName, ifTableExists);
+            super(queryString, keyspaceName, tableName, ifTableExists);
             this.attrs = attrs;
         }
 
@@ -685,7 +718,7 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
 
         public KeyspaceMetadata apply(Epoch epoch, KeyspaceMetadata keyspace, TableMetadata table, ClusterMetadata metadata)
         {
-            attrs.validate();
+            attrs.validate(keyspaceName);
 
             TableParams params = attrs.asAlteredTableParams(table.params);
 
@@ -712,7 +745,11 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
 
             params = validateAndUpdateTransactionalMigration(table.isCounter(), table.params, params);
 
-            return keyspace.withSwapped(keyspace.tables.withSwapped(table.withSwapped(params)));
+            TableMetadata.Builder builder = table.unbuild().params(params);
+            for (DroppedColumn.Raw record : attrs.droppedColumnRecords())
+                builder.recordColumnDrop(record.prepare(keyspaceName, tableName, keyspace.types));
+
+            return keyspace.withSwapped(keyspace.tables.withSwapped(builder.build()));
         }
     }
 
@@ -724,9 +761,9 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
     {
         private static final Logger logger = LoggerFactory.getLogger(AlterTableStatement.class);
         private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 5L, TimeUnit.MINUTES);
-        private DropCompactStorage(String keyspaceName, String tableName, boolean ifTableExists)
+        private DropCompactStorage(String queryString, String keyspaceName, String tableName, boolean ifTableExists)
         {
-            super(keyspaceName, tableName, ifTableExists);
+            super(queryString, keyspaceName, tableName, ifTableExists);
         }
 
         @Override
@@ -829,9 +866,9 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
         final ColumnConstraints.Raw constraints;
         final boolean ifColumnExists;
 
-        AlterConstraints(String keyspaceName, String tableName, boolean ifTableExists, boolean ifColumnExists, ColumnIdentifier columnName, ColumnConstraints.Raw constraints)
+        AlterConstraints(String queryString, String keyspaceName, String tableName, boolean ifTableExists, boolean ifColumnExists, ColumnIdentifier columnName, ColumnConstraints.Raw constraints)
         {
-            super(keyspaceName, tableName, ifTableExists);
+            super(queryString, keyspaceName, tableName, ifTableExists);
             this.columnName = columnName;
             this.constraints = constraints;
             this.ifColumnExists = ifColumnExists;
@@ -872,7 +909,7 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
         }
     }
 
-    public static final class Raw extends CQLStatement.Raw
+    public static final class Raw extends RawKeyspaceAwareStatement<AlterTableStatement>
     {
         private enum Kind
         {
@@ -904,7 +941,7 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
 
         // DROP
         private final Set<ColumnIdentifier> droppedColumns = new HashSet<>();
-        private Long timestamp = null; // will use execution timestamp if not provided by query
+        private Long dropTimestamp = null; // will use execution timestamp if not provided by query
 
         // RENAME
         private final Map<ColumnIdentifier, ColumnIdentifier> renamedColumns = new HashMap<>();
@@ -924,21 +961,25 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
             this.constraintName = constraintName;
         }
 
-        public AlterTableStatement prepare(ClientState state)
+        @Override
+        public AlterTableStatement prepare(ClientState state, UnaryOperator<String> keyspaceMapper)
         {
-            String keyspaceName = name.hasKeyspace() ? name.getKeyspace() : state.getKeyspace();
+            String keyspaceName = keyspaceMapper.apply(name.hasKeyspace() ? name.getKeyspace() : state.getKeyspace());
             String tableName = name.getName();
 
             switch (kind)
             {
-                case          ALTER_COLUMN: return new AlterColumn(keyspaceName, tableName, ifTableExists);
-                case           MASK_COLUMN: return new MaskColumn(keyspaceName, tableName, maskedColumn, rawMask, ifTableExists, ifColumnExists);
-                case           ADD_COLUMNS: return new AddColumns(keyspaceName, tableName, addedColumns, ifTableExists, ifColumnNotExists);
-                case          DROP_COLUMNS: return new DropColumns(keyspaceName, tableName, droppedColumns, ifTableExists, ifColumnExists, timestamp);
-                case        RENAME_COLUMNS: return new RenameColumns(keyspaceName, tableName, renamedColumns, ifTableExists, ifColumnExists);
-                case         ALTER_OPTIONS: return new AlterOptions(keyspaceName, tableName, attrs, ifTableExists);
-                case  DROP_COMPACT_STORAGE: return new DropCompactStorage(keyspaceName, tableName, ifTableExists);
-                case     ALTER_CONSTRAINTS: return new AlterConstraints(keyspaceName, tableName, ifTableExists, ifColumnExists, constraintName, constraints);
+                case          ALTER_COLUMN: return new AlterColumn(rawCQLStatement, keyspaceName, tableName, ifTableExists);
+                case           MASK_COLUMN: return new MaskColumn(rawCQLStatement, keyspaceName, tableName, maskedColumn, rawMask, ifTableExists, ifColumnExists);
+                case           ADD_COLUMNS:
+                    if (keyspaceMapper != Constants.IDENTITY_STRING_MAPPER)
+                        addedColumns.forEach(c -> c.type.forEachUserType(utName -> utName.updateKeyspaceIfDefined(keyspaceMapper)));
+                    return new AddColumns(rawCQLStatement, keyspaceName, tableName, addedColumns, ifTableExists, ifColumnNotExists);
+                case          DROP_COLUMNS: return new DropColumns(rawCQLStatement, keyspaceName, tableName, droppedColumns, ifTableExists, ifColumnExists, dropTimestamp);
+                case        RENAME_COLUMNS: return new RenameColumns(rawCQLStatement, keyspaceName, tableName, renamedColumns, ifTableExists, ifColumnExists);
+                case         ALTER_OPTIONS: return new AlterOptions(rawCQLStatement, keyspaceName, tableName, attrs, ifTableExists);
+                case  DROP_COMPACT_STORAGE: return new DropCompactStorage(rawCQLStatement, keyspaceName, tableName, ifTableExists);
+                case     ALTER_CONSTRAINTS: return new AlterConstraints(rawCQLStatement, keyspaceName, tableName, ifTableExists, ifColumnExists, constraintName, constraints);
             }
 
             throw new AssertionError();
@@ -992,9 +1033,9 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
             this.constraints = rawConstraints;
         }
 
-        public void timestamp(long timestamp)
+        public void dropTimestamp(long timestamp)
         {
-            this.timestamp = timestamp;
+            this.dropTimestamp = timestamp;
         }
 
         public void rename(ColumnIdentifier from, ColumnIdentifier to)

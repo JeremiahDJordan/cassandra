@@ -50,6 +50,7 @@ import org.apache.cassandra.utils.ExpMovingAverage;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MovingAverage;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.UNSAFE_SYSTEM;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.psjava.util.AssertStatus.assertTrue;
@@ -62,6 +63,8 @@ public class DiskSpaceMetricsTest extends CQLTester
     @Test
     public void baseline() throws Throwable
     {
+        // CNDB-10289 sets this to true in build.xml, but that prevents SystemKeyspace.forceBlockingFlush
+        UNSAFE_SYSTEM.setBoolean(false);
         createTable("CREATE TABLE %s (pk bigint, PRIMARY KEY (pk)) WITH min_index_interval=1");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
 
@@ -71,6 +74,7 @@ public class DiskSpaceMetricsTest extends CQLTester
         // create 100 sstables
         for (int i = 0; i < 100; i++)
             insert(cfs, i);
+
         assertDiskSpaceEqual(cfs);
     }
 
@@ -105,7 +109,7 @@ public class DiskSpaceMetricsTest extends CQLTester
     {
         createTable(KEYSPACE_PER_TEST, "CREATE TABLE %s (pk bigint, PRIMARY KEY (pk))");
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore(KEYSPACE_PER_TEST);
-        assertTrue(Double.isNaN(cfs.metric.flushSizeOnDisk.get()));
+        assertTrue(Double.isNaN(cfs.metric.flushSizeOnDisk().get()));
 
         // disable compaction so nothing changes between calculations
         cfs.disableAutoCompaction();
@@ -119,7 +123,7 @@ public class DiskSpaceMetricsTest extends CQLTester
         MovingAverage expectedMetrics = ExpMovingAverage.decayBy1000();
         for (SSTableReader rdr : liveSSTables)
             expectedMetrics.update(rdr.onDiskLength());
-        assertThat(cfs.metric.flushSizeOnDisk.get()).isEqualTo(expectedMetrics.get());
+        assertThat(cfs.metric.flushSizeOnDisk().get()).isEqualTo(expectedMetrics.get());
     }
 
     private void insert(ColumnFamilyStore cfs, long value) throws Throwable

@@ -24,12 +24,11 @@ import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.RegularAndStaticColumns;
-import org.apache.cassandra.db.compaction.CompactionInfo;
-import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.SecondaryIndexBuilder;
 import org.apache.cassandra.io.sstable.ReducingKeyIterator;
+import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.TimeUUID;
@@ -56,29 +55,29 @@ public class CollatedViewIndexBuilder extends SecondaryIndexBuilder
         this.sstables = sstables;
     }
 
-    public CompactionInfo getCompactionInfo()
+    public OperationProgress getProgress()
     {
-        return new CompactionInfo(cfs.metadata(),
-                                  OperationType.INDEX_BUILD,
-                                  iter.getBytesRead(),
-                                  iter.getTotalBytes(),
-                                  iter.getTotalBytes(),
-                                  compactionId,
-                                  sstables
-        );
+        return new OperationProgress(cfs.metadata(),
+                                     OperationType.INDEX_BUILD,
+                                     iter.getBytesRead(),
+                                     iter.getTotalBytes(),
+                                     compactionId,
+                                     sstables);
     }
 
     public void build()
     {
         try
         {
+            for (SSTableReader sstable : sstables)
+                SSTableWatcher.instance.onIndexBuild(sstable, indexers);
+
             PageSize pageSize = cfs.indexManager.calculateIndexingPageSize();
             RegularAndStaticColumns targetPartitionColumns = extractIndexedColumns();
 
             while (iter.hasNext())
             {
-                if (isStopRequested())
-                    throw new CompactionInterruptedException(getCompactionInfo());
+                throwIfStopRequested();
                 DecoratedKey key = iter.next();
                 cfs.indexManager.indexPartition(key, indexers, pageSize, targetPartitionColumns);
             }

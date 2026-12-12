@@ -35,6 +35,7 @@ import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.TableMetadata;
 
 /**
@@ -69,12 +70,6 @@ public class StubIndexGroup implements Index.Group
     }
 
     @Override
-    public boolean isSingleton()
-    {
-        return false;
-    }
-
-    @Override
     public Index.Indexer indexerFor(Predicate<Index> indexSelector,
                                     DecoratedKey key,
                                     RegularAndStaticColumns columns,
@@ -94,12 +89,19 @@ public class StubIndexGroup implements Index.Group
     }
 
     @Override
-    public SSTableFlushObserver getFlushObserver(Descriptor descriptor, ILifecycleTransaction txn, TableMetadata tableMetadata)
+    public SSTableFlushObserver getFlushObserver(Descriptor descriptor, ILifecycleTransaction txn, TableMetadata tableMetadata, long keyCount)
     {
         return null;
     }
 
-    public Set<Component> getComponents()
+    @Override
+    public Set<Component> componentsForNewSSTable()
+    {
+        return Collections.emptySet();
+    }
+
+    @Override
+    public Set<Component> activeComponents(SSTableReader sstable)
     {
         return Collections.emptySet();
     }

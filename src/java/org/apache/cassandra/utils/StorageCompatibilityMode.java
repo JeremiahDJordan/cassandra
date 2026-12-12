@@ -22,6 +22,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.net.MessagingService;
 
 /**
  * The mode of compatibility with older Cassandra versions.
@@ -32,8 +33,22 @@ public enum StorageCompatibilityMode
      * Stay compatible with Cassandra 4.x, opting out from any new features that will prevent a rollback to 4.x.
      * At the moment, this means:
      *  - Deletion times will be limited to 2038, instead of the year 2106 limit introduced by 5.0.
+     *  - system_schema.functions and system_schema.aggregates have no deterministic and monotonic columns.
      */
     CASSANDRA_4(4),
+
+    /**
+     * Same major version as {@link #CASSANDRA_4}, but with additional CC_4-specific behaviors:
+     * <ul>
+     *   <li>Schema storage: The memtable column in system_schema.tables and system_schema.views is stored
+     *       as {@code frozen<map<text, text>>} (CC4 format) instead of {@code text} (CC5 format).
+     *       This ensures safe downgrades to CC4.</li>
+     *   <li>SSTable format: Allows BTI format in {@link #validateSstableFormat}.</li>
+     *   <li>SSTable versions: Reads the versions newer than those its releases read, such as those written in
+     *       {@link #UPGRADING} or {@link #NONE}, and warns that a downgrade isn't possible while they exist.</li>
+     * </ul>
+     */
+    HCD_1(4),
 
     /**
      * Similar to CASSANDRA_4.
@@ -84,5 +99,26 @@ public enum StorageCompatibilityMode
             throw new ConfigurationException(String.format("Selected sstable format '%s' is not available when in storage compatibility mode '%s'.",
                                                            selectedFormat.name(),
                                                            this));
+    }
+
+    /**
+     * Returns the messaging version to use for on-disk storage formats (commit log, hints, batch logs).
+     * When a compatibility mode is set (e.g., HCD_1), this ensures that on-disk formats are written
+     * in a way that older versions can read.
+     *
+     * @return the messaging version appropriate for storage serialization
+     */
+    public int storageMessagingVersion()
+    {
+        switch (this)
+        {
+            case CASSANDRA_4:
+            case HCD_1:
+                return MessagingService.VERSION_40;
+            case UPGRADING:
+            case NONE:
+            default:
+                return MessagingService.serializationVersion(MessagingService.current_version);
+        }
     }
 }

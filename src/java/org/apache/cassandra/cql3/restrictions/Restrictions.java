@@ -66,11 +66,31 @@ public interface Restrictions extends Restriction
     }
 
     /**
+     * Checks if any of the underlying restrictions is a CONTAINS / CONTAINS KEY restriction.
+     * @return <code>true</code> if any of the underlying restrictions is CONTAINS, <code>false</code> otherwise
+     */
+    default boolean hasContains()
+    {
+        return false;
+    }
+
+    /**
      * Checks if any of the underlying restrictions is a slice.
      * @return {@code true} if any of the underlying restrictions is a slice, {@code false} otherwise
      */
     default boolean hasSlice()
     {
         return false;
+    }
+
+    /**
+     * Checks if all of the underlying restrictions are EQ or IN restrictions.
+     *
+     * @return <code>true</code> if all of the underlying restrictions are EQ or IN restrictions,
+     * <code>false</code> otherwise
+     */
+    default boolean hasOnlyEqualityRestrictions()
+    {
+        return true;
     }
 }

@@ -17,47 +17,67 @@
  */
 package org.apache.cassandra.index.sai.metrics;
 
+import java.util.Optional;
+
 import com.codahale.metrics.Counter;
 import com.codahale.metrics.Gauge;
 import com.codahale.metrics.Histogram;
 import com.codahale.metrics.Timer;
 
-import org.apache.cassandra.index.sai.StorageAttachedIndex;
-import org.apache.cassandra.index.sai.memory.MemtableIndexManager;
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.index.sai.IndexContext;
 
 import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;
 
 public class IndexMetrics extends AbstractMetrics
 {
-    public final Timer memtableIndexWriteLatency;
-
+    @SuppressWarnings("OptionalUsedAsFieldOrParameterType")
+    public final Optional<Timer> memtableIndexWriteLatency;
+    
+    public final Gauge ssTableCellCount;
+    public final Gauge liveMemtableIndexWriteCount;
+    public final Gauge diskUsedBytes;
+    public final Gauge memtableOnHeapIndexBytes;
+    public final Gauge memtableOffHeapIndexBytes;
+    public final Gauge indexFileCacheBytes;
+    
     public final Counter memtableIndexFlushCount;
     public final Counter compactionCount;
+    public final Counter compactionTermsProcessedCount;
     public final Counter memtableIndexFlushErrors;
+    /** Row ids that more than one vector claimed when a vector memtable index was flushed (see CassandraOnHeapGraph#preFlush) */
+    public final Counter memtableIndexFlushVectorRowIdConflicts;
     public final Counter segmentFlushErrors;
-
+    public final Counter queriesCount;
+    
     public final Histogram memtableFlushCellsPerSecond;
     public final Histogram segmentsPerCompaction;
     public final Histogram compactionSegmentCellsPerSecond;
     public final Histogram compactionSegmentBytesPerSecond;
 
-    public IndexMetrics(StorageAttachedIndex index, MemtableIndexManager memtableIndexManager)
+    public IndexMetrics(IndexContext context)
     {
-        super(index.identifier(), "IndexMetrics");
+        super(context.getKeyspace(), context.getTable(), context.getIndexName(), "IndexMetrics");
 
-        memtableIndexWriteLatency = Metrics.timer(createMetricName("MemtableIndexWriteLatency"));
+        memtableIndexWriteLatency = CassandraRelevantProperties.SAI_HISTOGRAMS_ENABLED.getBoolean()
+                                    ? Optional.of(Metrics.timer(createMetricName("MemtableIndexWriteLatency")))
+                                    : Optional.empty();
         compactionSegmentCellsPerSecond = Metrics.histogram(createMetricName("CompactionSegmentCellsPerSecond"), false);
         compactionSegmentBytesPerSecond = Metrics.histogram(createMetricName("CompactionSegmentBytesPerSecond"), false);
         memtableFlushCellsPerSecond = Metrics.histogram(createMetricName("MemtableIndexFlushCellsPerSecond"), false);
         segmentsPerCompaction = Metrics.histogram(createMetricName("SegmentsPerCompaction"), false);
+        ssTableCellCount = Metrics.register(createMetricName("SSTableCellCount"), context::getCellCount);
         memtableIndexFlushCount = Metrics.counter(createMetricName("MemtableIndexFlushCount"));
         compactionCount = Metrics.counter(createMetricName("CompactionCount"));
+        compactionTermsProcessedCount = Metrics.counter(createMetricName("CompactionTermsProcessedCount"));
         memtableIndexFlushErrors = Metrics.counter(createMetricName("MemtableIndexFlushErrors"));
+        memtableIndexFlushVectorRowIdConflicts = Metrics.counter(createMetricName("MemtableIndexFlushVectorRowIdConflicts"));
         segmentFlushErrors = Metrics.counter(createMetricName("CompactionSegmentFlushErrors"));
-        Metrics.register(createMetricName("SSTableCellCount"), (Gauge<Long>) index::cellCount);
-        Metrics.register(createMetricName("LiveMemtableIndexWriteCount"), (Gauge<Long>) memtableIndexManager::liveMemtableWriteCount);
-        Metrics.register(createMetricName("MemtableIndexBytes"), (Gauge<Long>) memtableIndexManager::estimatedMemIndexMemoryUsed);
-        Metrics.register(createMetricName("DiskUsedBytes"), (Gauge<Long>) index::diskUsage);
-        Metrics.register(createMetricName("IndexFileCacheBytes"), (Gauge<Long>) index::indexFileCacheSize);
+        queriesCount = Metrics.counter(createMetricName("QueriesCount"));
+        liveMemtableIndexWriteCount = Metrics.register(createMetricName("LiveMemtableIndexWriteCount"), context::liveMemtableWriteCount);
+        memtableOnHeapIndexBytes = Metrics.register(createMetricName("MemtableOnHeapIndexBytes"), context::estimatedOnHeapMemIndexMemoryUsed);
+        memtableOffHeapIndexBytes = Metrics.register(createMetricName("MemtableOffHeapIndexBytes"), context::estimatedOffHeapMemIndexMemoryUsed);
+        diskUsedBytes = Metrics.register(createMetricName("DiskUsedBytes"), context::diskUsage);
+        indexFileCacheBytes = Metrics.register(createMetricName("IndexFileCacheBytes"), context::indexFileCacheSize);
     }
 }

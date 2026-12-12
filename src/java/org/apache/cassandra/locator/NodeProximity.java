@@ -19,7 +19,9 @@
 package org.apache.cassandra.locator;
 
 import java.util.Comparator;
+import java.util.function.Predicate;
 
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Sortable;
 
 public interface NodeProximity
@@ -48,5 +50,33 @@ public interface NodeProximity
     default <C extends Sortable<? extends Endpoint, ? extends C>> Comparator<Endpoint> endpointComparator(InetAddressAndPort address, C addresses)
     {
         throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Get this endpoint address to advertise for connections to provided remote endpoint.
+     */
+    default InetAddressAndPort getPreferredAddress(InetAddressAndPort remoteEndpoint)
+    {
+        return FBUtilities.getBroadcastAddressAndPort();
+    }
+
+    /**
+     * Filters the given {@code addresses} by affinity to the given keyspace for read requests.
+     * <br/><br/>
+     * Always returns true by default.
+     */
+    default Predicate<Replica> filterByAffinityForReads(String keyspace)
+    {
+        return replica -> true;
+    }
+
+    /**
+     * Filters the given {@code addresses} by affinity to the given keyspace for write requests.
+     * <br/><br/>
+     * Always returns true by default.
+     */
+    default Predicate<InetAddressAndPort> filterByAffinityForWrites(String keyspace)
+    {
+        return replica -> true;
     }
 }

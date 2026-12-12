@@ -60,8 +60,10 @@ import org.apache.cassandra.utils.FBUtilities;
 import static org.apache.cassandra.Util.throwAssert;
 import static org.apache.cassandra.cql3.CQLTester.assertRows;
 import static org.apache.cassandra.cql3.CQLTester.row;
+import static org.apache.cassandra.cql3.FieldIdentifier.forUnquoted;
 import static org.apache.cassandra.schema.SchemaConstants.NAME_LENGTH;
 import static org.apache.cassandra.utils.AssertionUtils.assertThatThrownBy;
+import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -73,6 +75,7 @@ import static org.junit.Assert.assertTrue;
 public class SchemaChangesTest
 {
     private static final String KEYSPACE1 = "keyspace1";
+    private static final String KEYSPACE2 = "keyspace2";
     private static final String KEYSPACE3 = "keyspace3";
     private static final String KEYSPACE6 = "keyspace6";
     private static final String EMPTY_KEYSPACE = "test_empty_keyspace";
@@ -92,6 +95,10 @@ public class SchemaChangesTest
                                     KeyspaceParams.simple(1),
                                     SchemaLoader.standardCFMD(KEYSPACE1, TABLE1),
                                     SchemaLoader.standardCFMD(KEYSPACE1, TABLE2));
+        SchemaLoader.createKeyspace(KEYSPACE2,
+                KeyspaceParams.simple(1),
+                SchemaLoader.standardCFMD(KEYSPACE2, TABLE1),
+                SchemaLoader.standardCFMD(KEYSPACE2, TABLE2));
         SchemaLoader.createKeyspace(KEYSPACE3,
                                     KeyspaceParams.simple(5),
                                     SchemaLoader.standardCFMD(KEYSPACE3, TABLE1),
@@ -272,6 +279,56 @@ public class SchemaChangesTest
 
         UntypedResultSet rows = QueryProcessor.executeInternal("SELECT * FROM newkeyspace1.newstandard1");
         assertRows(rows, row("key0", "col0", "val0"));
+    }
+
+    @Test
+    public void dropKS() throws ConfigurationException
+    {
+        // sanity
+        final KeyspaceMetadata ks = Schema.instance.getKeyspaceMetadata(KEYSPACE2);
+        assertNotNull(ks);
+        final TableMetadata cfm = ks.tables.getNullable(TABLE2);
+        assertNotNull(cfm);
+
+        // write some data, force a flush, then verify that files exist on disk.
+        for (int i = 0; i < 100; i++)
+            QueryProcessor.executeInternal(String.format("INSERT INTO %s.%s (key, name, val) VALUES (?, ?, ?)",
+                                                         KEYSPACE2, TABLE2),
+                                           "dropKs", "col" + i, "anyvalue");
+        ColumnFamilyStore cfs = Keyspace.open(cfm.keyspace).getColumnFamilyStore(cfm.name);
+        assertNotNull(cfs);
+        Util.flush(cfs);
+        assertTrue(!cfs.getDirectories().sstableLister(Directories.OnTxnErr.THROW).list().isEmpty());
+
+        SchemaTestUtil.announceKeyspaceDrop(ks.name);
+
+        assertNull(Schema.instance.getKeyspaceMetadata(ks.name));
+
+        // write should fail.
+        boolean success = true;
+        try
+        {
+            QueryProcessor.executeInternal(String.format("INSERT INTO %s.%s (key, name, val) VALUES (?, ?, ?)",
+                                                         KEYSPACE2, TABLE2),
+                                           "dropKs", "col0", "anyvalue");
+        }
+        catch (Throwable th)
+        {
+            success = false;
+        }
+        assertFalse("This mutation should have failed since the KS no longer exists.", success);
+
+        // reads should fail too.
+        boolean threw = false;
+        try
+        {
+            Keyspace.open(ks.name);
+        }
+        catch (Throwable th)
+        {
+            threw = true;
+        }
+        assertTrue(threw);
     }
 
     @Test
@@ -722,6 +779,40 @@ public class SchemaChangesTest
         Diff.Altered<TableMetadata> altered = diff.altered.iterator().next();
         assertEquals(altered.before, t1);
         assertEquals(altered.after, t2);
+    }
+
+    @Test
+    public void testInheritTypesFromPreviousKeyspace()
+    {
+        // given
+        UserType udt = new UserType("ks2",
+                                    bytes("PreviousType"),
+                                    List.of(forUnquoted("a"), forUnquoted("b")),
+                                    List.of(Int32Type.instance, Int32Type.instance),
+                                    true);
+        UserType unreferencedUdt = new UserType("ks2",
+                                                bytes("UnreferencedType"),
+                                                List.of(forUnquoted("a")),
+                                                List.of(Int32Type.instance),
+                                                true);
+        TableMetadata table0 = addTestTable("ks2", "t", "").unbuild()
+                                                        .addRegularColumn("udt", udt)
+                                                        .build();
+        KeyspaceMetadata previousKeyspace = KeyspaceMetadata.create("ks2", KeyspaceParams.simple(1), Tables.of(table0), Views.none(), Types.of(udt, unreferencedUdt), UserFunctions.none());
+        KeyspaceMetadata currentKeyspace = KeyspaceMetadata.create("ks2", KeyspaceParams.simple(1), Tables.of(table0));
+
+        // when
+        SchemaTransformation transformation = SchemaTransformations.updateSystemKeyspace(currentKeyspace, 1);
+        Keyspaces after = transformation.apply(Keyspaces.of(previousKeyspace));
+
+        // then
+        KeyspaceMetadata keyspaceAfterTransformation = after.getNullable("ks2");
+        assertNotNull(keyspaceAfterTransformation);
+        assertEquals(currentKeyspace.types.stream().count() + 1, keyspaceAfterTransformation.types.stream().count());
+        UserType inheritedUdt = keyspaceAfterTransformation.types.getNullable(udt.name);
+        assertNotNull(inheritedUdt);
+        assertEquals(udt, inheritedUdt);
+        assertNull(keyspaceAfterTransformation.types.getNullable(unreferencedUdt.name));
     }
 
     private TableMetadata addTestTable(String ks, String cf, String comment)

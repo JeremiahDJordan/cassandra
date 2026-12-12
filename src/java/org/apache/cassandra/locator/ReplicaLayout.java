@@ -20,8 +20,10 @@ package org.apache.cassandra.locator;
 
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Keyspace;
@@ -30,6 +32,7 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.LocalPartitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.gms.IFailureDetector;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.reads.ReadCoordinator;
@@ -364,31 +367,66 @@ public abstract class ReplicaLayout<E extends Endpoints<E>>
     }
 
     /**
-     * @return the read layout for a token - this includes natural replicas, i.e. those that are not pending.
-     * They are reverse sorted by the badness score of the configured snitch
+     * @return the read layout for a token - this includes natural replicas, i.e. those that are not pending, unsorted
      */
-    static ReplicaLayout.ForTokenRead forTokenReadSorted(ClusterMetadata metadata, Keyspace keyspace, AbstractReplicationStrategy replicationStrategy, TableId tableId, Token token, ReadCoordinator coordinator)
+    static ReplicaLayout.ForTokenRead forTokenRead(ClusterMetadata metadata, Keyspace keyspace, AbstractReplicationStrategy replicationStrategy, TableId tableId, Token token, ReadCoordinator coordinator)
     {
         EndpointsForToken replicas = keyspace.getMetadata().params.replication.isLocal()
                                      ? forLocalStrategyToken(metadata, replicationStrategy, token)
                                      : coordinator.forNonLocalStrategyTokenRead(metadata, keyspace.getMetadata(), tableId, token);
 
-        replicas = DatabaseDescriptor.getNodeProximity().sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
-
         return new ReplicaLayout.ForTokenRead(replicationStrategy, replicas);
     }
 
     /**
-     * TODO: we should really double check that the provided range does not overlap multiple token ring regions
-     * @return the read layout for a range - these are reverse sorted by the badness score of the configured snitch
+     * @return the replicas of {@code liveAndDown} that are not marked down by the failure detector and that the read
+     * can use. these are then sorted by the configured snitch, so that it only compares replicas the read can use
      */
-    static ReplicaLayout.ForRangeRead forRangeReadSorted(ClusterMetadata metadata, Keyspace keyspace, AbstractReplicationStrategy replicationStrategy, AbstractBounds<PartitionPosition> range)
+    static ReplicaLayout.ForTokenRead forTokenReadSorted(Keyspace keyspace, ReplicaLayout.ForTokenRead liveAndDown, Predicate<Replica> readable, UnaryOperator<EndpointsForToken> queryable)
+    {
+        return new ReplicaLayout.ForTokenRead(liveAndDown.replicationStrategy(), liveSorted(keyspace, liveAndDown.all(), readable, queryable));
+    }
+
+    /**
+     * TODO: we should really double check that the provided range does not overlap multiple token ring regions
+     * @return the read layout for a range - this includes natural replicas, unsorted
+     */
+    static ReplicaLayout.ForRangeRead forRangeRead(ClusterMetadata metadata, Keyspace keyspace, AbstractReplicationStrategy replicationStrategy, AbstractBounds<PartitionPosition> range)
     {
         EndpointsForRange replicas = keyspace.getMetadata().params.replication.isLocal()
                                      ? forLocalStrategyRange(metadata, replicationStrategy, range)
                                      : forNonLocalStategyRangeRead(metadata, keyspace.getMetadata(), range);
 
+        return new ReplicaLayout.ForRangeRead(replicationStrategy, range, replicas);
+    }
+
+    /**
+     * @return the replicas of {@code liveAndDown} that are not marked down by the failure detector and that the read
+     * can use. these are then sorted by the configured snitch, so that it only compares replicas the read can use
+     */
+    static ReplicaLayout.ForRangeRead forRangeReadSorted(Keyspace keyspace, ReplicaLayout.ForRangeRead liveAndDown, Predicate<Replica> readable, UnaryOperator<EndpointsForRange> queryable)
+    {
+        return new ReplicaLayout.ForRangeRead(liveAndDown.replicationStrategy(), liveAndDown.range(), liveSorted(keyspace, liveAndDown.all(), readable, queryable));
+    }
+
+    private static <E extends Endpoints<E>> E liveSorted(Keyspace keyspace, E replicas, Predicate<Replica> readable, UnaryOperator<E> queryable)
+    {
+        NodeProximity proximity = DatabaseDescriptor.getNodeProximity();
+        replicas = queryable.apply(replicas.filter(readable)
+                                           .filter(proximity.filterByAffinityForReads(keyspace.getName()))
+                                           .filter(IFailureDetector.isReplicaAlive));
+        return proximity.sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
+    }
+
+    // note that: range may span multiple vnodes
+    public static ReplicaLayout.ForRangeRead forFullRangeReadLiveSorted(AbstractReplicationStrategy replicationStrategy, AbstractBounds<PartitionPosition> range)
+    {
+        Preconditions.checkState(range.left.equals(DatabaseDescriptor.getPartitioner().getMinimumToken().minKeyBound()));
+        Preconditions.checkState(range.right.equals(DatabaseDescriptor.getPartitioner().getMinimumToken().minKeyBound()));
+
+        EndpointsForRange replicas = replicationStrategy.getEndpointsForFullRange();
         replicas = DatabaseDescriptor.getNodeProximity().sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
+        replicas = replicas.filter(IFailureDetector.isReplicaAlive);
         return new ReplicaLayout.ForRangeRead(replicationStrategy, range, replicas);
     }
 

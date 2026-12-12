@@ -20,7 +20,6 @@ package org.apache.cassandra.db;
 import java.io.IOError;
 import java.io.IOException;
 import java.net.InetAddress;
-import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -45,13 +44,14 @@ import javax.management.openmbean.TabularData;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.HashMultimap;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
-import com.google.common.collect.Lists;
 import com.google.common.collect.SetMultimap;
 import com.google.common.collect.Sets;
 
+import org.apache.commons.lang3.ObjectUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -68,7 +68,6 @@ import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.db.marshal.UTF8Type;
-import org.apache.cassandra.db.marshal.UUIDType;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Rows;
@@ -87,12 +86,14 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
-import org.apache.cassandra.io.util.RebufferingInputStream;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.MetaStrategy;
 import org.apache.cassandra.metrics.RestorableMeter;
 import org.apache.cassandra.metrics.TopPartitionTracker;
-import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.nodes.INodeInfo;
+import org.apache.cassandra.nodes.IPeerInfo;
+import org.apache.cassandra.nodes.Nodes;
+import org.apache.cassandra.nodes.TruncationRecord;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
@@ -104,6 +105,10 @@ import org.apache.cassandra.schema.Tables;
 import org.apache.cassandra.schema.Types;
 import org.apache.cassandra.schema.UserFunctions;
 import org.apache.cassandra.schema.Views;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigratedAt;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationTarget;
@@ -130,6 +135,7 @@ import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MD5Digest;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.TriFunction;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -138,6 +144,8 @@ import static java.lang.String.format;
 import static java.util.Collections.emptyMap;
 import static java.util.Collections.singletonMap;
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.PERSIST_PREPARED_STATEMENTS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.UNSAFE_SYSTEM;
 import static org.apache.cassandra.config.Config.PaxosStatePurging.legacy;
 import static org.apache.cassandra.config.DatabaseDescriptor.paxosStatePurging;
 import static org.apache.cassandra.cql3.QueryProcessor.PREPARED_STATEMENT_CACHE_SIZE_BYTES;
@@ -158,6 +166,8 @@ import static org.apache.cassandra.service.snapshot.SnapshotOptions.systemSnapsh
 import static org.apache.cassandra.utils.CassandraVersion.NULL_VERSION;
 import static org.apache.cassandra.utils.CassandraVersion.UNREADABLE_VERSION;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
+import static org.apache.cassandra.utils.FBUtilities.now;
 
 public final class SystemKeyspace
 {
@@ -179,7 +189,7 @@ public final class SystemKeyspace
     public static final String PEERS_V2 = "peers_v2";
     public static final String PEER_EVENTS_V2 = "peer_events_v2";
     public static final String COMPACTION_HISTORY = "compaction_history";
-    public static final String SSTABLE_ACTIVITY_V2 = "sstable_activity_v2"; // v2 has modified generation column type (v1 - int, v2 - blob), see CASSANDRA-17048
+    public static final String SSTABLE_ACTIVITY_V2 = "sstable_activity_v2"; // v2 has modified generation column type (v1 - int, v2 - text), see CASSANDRA-17048
     public static final String TABLE_ESTIMATES = "table_estimates";
     public static final String TABLE_ESTIMATES_TYPE_PRIMARY = "primary";
     public static final String TABLE_ESTIMATES_TYPE_LOCAL_PRIMARY = "local_primary";
@@ -265,6 +275,7 @@ public final class SystemKeyspace
                 .compaction(CompactionParams.lcs(emptyMap()))
                 .indexes(PaxosUncommittedIndex.indexes())
                 .build();
+    private static final Context PaxosContext = Context.from(Paxos);
 
     private static final TableMetadata ConsensusMigrationState =
         parse(CONSENSUS_MIGRATION_STATE,
@@ -307,7 +318,8 @@ public final class SystemKeyspace
                 + "WITH COMMENT='Last successful paxos repairs by range'")
         .build();
 
-    private static final TableMetadata Local =
+    // Used by CNDB
+    public static final TableMetadata Local =
         parse(LOCAL,
                 "information about the local node",
                 "CREATE TABLE %s ("
@@ -335,7 +347,8 @@ public final class SystemKeyspace
                 ).recordDeprecatedSystemColumn("thrift_version", UTF8Type.instance)
                 .build();
 
-    private static final TableMetadata PeersV2 =
+    // Used by CNDB
+    public static final TableMetadata PeersV2 =
         parse(PEERS_V2,
                 "information about known peers in the cluster",
                 "CREATE TABLE %s ("
@@ -374,8 +387,23 @@ public final class SystemKeyspace
                 + "columnfamily_name text,"
                 + "compacted_at timestamp,"
                 + "keyspace_name text,"
-                + "rows_merged map<int, bigint>,"
+                + "rows_merged map<int, bigint>," // Note that we currently store partitions, not rows!
                 + "compaction_properties frozen<map<text, text>>,"
+                + "PRIMARY KEY ((id)))")
+                .defaultTimeToLive((int) TimeUnit.DAYS.toSeconds(7))
+                .build();
+
+    private static final TableMetadata CompactionHistoryLegacy =
+        parse(COMPACTION_HISTORY,
+                "week-long compaction history",
+                "CREATE TABLE %s ("
+                + "id timeuuid,"
+                + "bytes_in bigint,"
+                + "bytes_out bigint,"
+                + "columnfamily_name text,"
+                + "compacted_at timestamp,"
+                + "keyspace_name text,"
+                + "rows_merged map<int, bigint>,"
                 + "PRIMARY KEY ((id)))")
                 .defaultTimeToLive((int) TimeUnit.DAYS.toSeconds(7))
                 .build();
@@ -542,7 +570,8 @@ public final class SystemKeyspace
                                                   .build();
 
     @Deprecated(since = "4.0")
-    private static final TableMetadata LegacyPeers =
+    // Used by CNDB
+    public static final TableMetadata LegacyPeers =
         parse(LEGACY_PEERS,
             "information about known peers in the cluster",
             "CREATE TABLE %s ("
@@ -618,7 +647,7 @@ public final class SystemKeyspace
                          LegacyPeers,
                          PeerEventsV2,
                          LegacyPeerEvents,
-                         CompactionHistory,
+                         DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major) ? CompactionHistoryLegacy : CompactionHistory,
                          LegacySSTableActivity,
                          SSTableActivity,
                          LegacySizeEstimates,
@@ -636,10 +665,6 @@ public final class SystemKeyspace
                          Snapshots,
                          ConsensusMigrationState);
     }
-
-    private static volatile Map<TableId, Pair<CommitLogPosition, Long>> truncationRecords;
-
-    private static final Object truncationRecordLock = new Object();
 
     public enum BootstrapState
     {
@@ -672,23 +697,6 @@ public final class SystemKeyspace
 
     public static void persistLocalMetadata()
     {
-        String req = "INSERT INTO system.%s (" +
-                     "key," +
-                     "cluster_name," +
-                     "release_version," +
-                     "cql_version," +
-                     "native_protocol_version," +
-                     "data_center," +
-                     "rack," +
-                     "partitioner," +
-                     "rpc_address," +
-                     "rpc_port," +
-                     "broadcast_address," +
-                     "broadcast_port," +
-                     "listen_address," +
-                     "listen_port" +
-                     ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-
         // If this node has not yet been registered in cluster metadata, record the initialization location provided
         // by the configured Locator, this will also be used when registering an new node in cluster metadata during its
         // intial startup.
@@ -697,21 +705,20 @@ public final class SystemKeyspace
         // We do this in case either the Locator config or location in metadata has been modified in any way, as cluster
         // metadata is the ultimate source of truth.
         Location location = DatabaseDescriptor.getLocator().local();
-        executeOnceInternal(format(req, LOCAL),
-                            LOCAL,
-                            DatabaseDescriptor.getClusterName(),
-                            FBUtilities.getReleaseVersionString(),
-                            QueryProcessor.CQL_VERSION.toString(),
-                            String.valueOf(ProtocolVersion.CURRENT.asInt()),
-                            location.datacenter,
-                            location.rack,
-                            DatabaseDescriptor.getPartitioner().getClass().getName(),
-                            FBUtilities.getJustBroadcastNativeAddress(),
-                            DatabaseDescriptor.getNativeTransportPort(),
-                            FBUtilities.getJustBroadcastAddress(),
-                            DatabaseDescriptor.getStoragePort(),
-                            FBUtilities.getJustLocalAddress(),
-                            DatabaseDescriptor.getStoragePort());
+        Nodes.local().update(info -> {
+            info.setClusterName(DatabaseDescriptor.getClusterName());
+            info.setReleaseVersion(SystemKeyspace.CURRENT_VERSION);
+            info.setCqlVersion(QueryProcessor.CQL_VERSION);
+            info.setNativeProtocolVersion(ProtocolVersion.CURRENT);
+            info.setBroadcastAddressAndPort(FBUtilities.getBroadcastAddressAndPort());
+            info.setDataCenter(location.datacenter);
+            info.setRack(location.rack);
+            info.setPartitionerClass(DatabaseDescriptor.getPartitioner().getClass());
+            info.setNativeTransportAddressAndPort(InetAddressAndPort.getByAddressOverrideDefaults(DatabaseDescriptor.getRpcAddress(), DatabaseDescriptor.getNativeTransportPort()));
+            info.setBroadcastAddressAndPort(FBUtilities.getBroadcastAddressAndPort());
+            info.setListenAddressAndPort(FBUtilities.getLocalAddressAndPort());
+            return info;
+        }, true, true);
     }
 
     public static void updateCompactionHistory(TimeUUID taskId,
@@ -720,22 +727,38 @@ public final class SystemKeyspace
                                                long compactedAt,
                                                long bytesIn,
                                                long bytesOut,
-                                               Map<Integer, Long> rowsMerged,
+                                               Map<Integer, Long> partitionsMerged,
                                                Map<String, String> compactionProperties)
     {
         // don't write anything when the history table itself is compacted, since that would in turn cause new compactions
         if (ksname.equals("system") && cfname.equals(COMPACTION_HISTORY))
             return;
-        String req = "INSERT INTO system.%s (id, keyspace_name, columnfamily_name, compacted_at, bytes_in, bytes_out, rows_merged, compaction_properties) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
-        executeInternal(format(req, COMPACTION_HISTORY),
-                        taskId,
-                        ksname,
-                        cfname,
-                        ByteBufferUtil.bytes(compactedAt),
-                        bytesIn,
-                        bytesOut,
-                        rowsMerged,
-                        compactionProperties);
+        // For historical reasons (pre 3.0 refactor) we call the final field rows_merged but we actually store partitions!
+        if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major))
+        {
+            String req = "INSERT INTO system.%s (id, keyspace_name, columnfamily_name, compacted_at, bytes_in, bytes_out, rows_merged) VALUES (?, ?, ?, ?, ?, ?, ?)";
+            executeInternal(format(req, COMPACTION_HISTORY),
+                            taskId,
+                            ksname,
+                            cfname,
+                            ByteBufferUtil.bytes(compactedAt),
+                            bytesIn,
+                            bytesOut,
+                            partitionsMerged);
+        }
+        else
+        {
+            String req = "INSERT INTO system.%s (id, keyspace_name, columnfamily_name, compacted_at, bytes_in, bytes_out, rows_merged, compaction_properties) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+            executeInternal(format(req, COMPACTION_HISTORY),
+                            taskId,
+                            ksname,
+                            cfname,
+                            ByteBufferUtil.bytes(compactedAt),
+                            bytesIn,
+                            bytesOut,
+                            partitionsMerged,
+                            compactionProperties);
+        }
     }
 
     public static TabularData getCompactionHistory() throws OpenDataException
@@ -836,15 +859,9 @@ public final class SystemKeyspace
         return status;
     }
 
-    public static void saveTruncationRecord(ColumnFamilyStore cfs, long truncatedAt, CommitLogPosition position)
+    public static void saveTruncationRecord(TableId tableId, long truncatedAt, CommitLogPosition position)
     {
-        synchronized (truncationRecordLock)
-        {
-            String req = "UPDATE system.%s SET truncated_at = truncated_at + ? WHERE key = '%s'";
-            executeInternal(format(req, LOCAL, LOCAL), truncationAsMapEntry(cfs, truncatedAt, position));
-            truncationRecords = null;
-            forceBlockingFlush(LOCAL);
-        }
+        Nodes.local().update(info -> info.addTruncationRecord(tableId.asUUID(), new TruncationRecord(position, truncatedAt)), true);
     }
 
     /**
@@ -852,87 +869,25 @@ public final class SystemKeyspace
      */
     public static void removeTruncationRecord(TableId id)
     {
-        synchronized (truncationRecordLock)
-        {
-            Pair<CommitLogPosition, Long> truncationRecord = getTruncationRecord(id);
-            if (truncationRecord == null)
-                return;
-
-            String req = "DELETE truncated_at[?] from system.%s WHERE key = '%s'";
-            executeInternal(format(req, LOCAL, LOCAL), id.asUUID());
-            truncationRecords = null;
-            forceBlockingFlush(LOCAL);
-        }
-    }
-
-    private static Map<UUID, ByteBuffer> truncationAsMapEntry(ColumnFamilyStore cfs, long truncatedAt, CommitLogPosition position)
-    {
-        try (DataOutputBuffer out = DataOutputBuffer.scratchBuffer.get())
-        {
-            CommitLogPosition.serializer.serialize(position, out);
-            out.writeLong(truncatedAt);
-            return singletonMap(cfs.metadata.id.asUUID(), out.asNewBuffer());
-        }
-        catch (IOException e)
-        {
-            throw new RuntimeException(e);
-        }
+        Nodes.local().update(info -> info.removeTruncationRecord(id.asUUID()), true);
     }
 
     public static CommitLogPosition getTruncatedPosition(TableId id)
     {
-        Pair<CommitLogPosition, Long> record = getTruncationRecord(id);
-        return record == null ? null : record.left;
+        TruncationRecord record = Nodes.local().get().getTruncationRecords().get(id.asUUID());
+        return record != null ? record.position : null;
     }
 
     public static long getTruncatedAt(TableId id)
     {
-        Pair<CommitLogPosition, Long> record = getTruncationRecord(id);
-        return record == null ? Long.MIN_VALUE : record.right;
-    }
-
-    private static Pair<CommitLogPosition, Long> getTruncationRecord(TableId id)
-    {
-        synchronized (truncationRecordLock)
-        {
-            if (truncationRecords == null)
-                truncationRecords = readTruncationRecords();
-            return truncationRecords.get(id);
-        }
-    }
-
-    private static Map<TableId, Pair<CommitLogPosition, Long>> readTruncationRecords()
-    {
-        UntypedResultSet rows = executeInternal(format("SELECT truncated_at FROM system.%s WHERE key = '%s'", LOCAL, LOCAL));
-
-        Map<TableId, Pair<CommitLogPosition, Long>> records = new HashMap<>();
-
-        if (!rows.isEmpty() && rows.one().has("truncated_at"))
-        {
-            Map<UUID, ByteBuffer> map = rows.one().getMap("truncated_at", UUIDType.instance, BytesType.instance);
-            for (Map.Entry<UUID, ByteBuffer> entry : map.entrySet())
-                records.put(TableId.fromUUID(entry.getKey()), truncationRecordFromBlob(entry.getValue()));
-        }
-
-        return records;
-    }
-
-    private static Pair<CommitLogPosition, Long> truncationRecordFromBlob(ByteBuffer bytes)
-    {
-        try (RebufferingInputStream in = new DataInputBuffer(bytes, true))
-        {
-            return Pair.create(CommitLogPosition.serializer.deserialize(in), in.available() > 0 ? in.readLong() : Long.MIN_VALUE);
-        }
-        catch (IOException e)
-        {
-            throw new RuntimeException(e);
-        }
+        TruncationRecord record = Nodes.local().get().getTruncationRecords().get(id.asUUID());
+        return record != null ? record.truncatedAt : Long.MIN_VALUE;
     }
 
     /**
      * Record tokens being used by another node
      */
-    public static synchronized void updateTokens(InetAddressAndPort ep, Collection<Token> tokens)
+    public static void updateTokens(InetAddressAndPort ep, Collection<Token> tokens)
     {
         if (ep.equals(FBUtilities.getBroadcastAddressAndPort()))
         {
@@ -940,50 +895,24 @@ public final class SystemKeyspace
             return;
         }
 
-        String req = "INSERT INTO system.%s (peer, tokens) VALUES (?, ?)";
-        executeInternal(String.format(req, LEGACY_PEERS), ep.getAddress(), tokensAsSet(tokens));
-        req = "INSERT INTO system.%s (peer, peer_port, tokens) VALUES (?, ?, ?)";
-        executeInternal(String.format(req, PEERS_V2), ep.getAddress(), ep.getPort(), tokensAsSet(tokens));
+        Nodes.peers().update(ep, peer -> peer.setTokens(tokens), false);
     }
 
-    public static synchronized boolean updatePreferredIP(InetAddressAndPort ep, InetAddressAndPort preferred_ip)
+    public static boolean updatePreferredIP(InetAddressAndPort ep, InetAddressAndPort preferredIP)
     {
-        if (preferred_ip.equals(getPreferredIP(ep)))
+        if (preferredIP.equals(getPreferredIP(ep)))
             return false;
 
-        String req = "INSERT INTO system.%s (peer, preferred_ip) VALUES (?, ?)";
-        executeInternal(String.format(req, LEGACY_PEERS), ep.getAddress(), preferred_ip.getAddress());
-        req = "INSERT INTO system.%s (peer, peer_port, preferred_ip, preferred_port) VALUES (?, ?, ?, ?)";
-        executeInternal(String.format(req, PEERS_V2), ep.getAddress(), ep.getPort(), preferred_ip.getAddress(), preferred_ip.getPort());
-        forceBlockingFlush(LEGACY_PEERS, PEERS_V2);
+        Nodes.peers().update(ep, info -> info.setPreferredAddressAndPort(preferredIP), true);
         return true;
     }
 
-    public static synchronized void updatePeerInfo(InetAddressAndPort ep, String columnName, Object value)
+    public static void updatePeerNativeAddress(InetAddressAndPort ep, InetAddressAndPort address)
     {
         if (ep.equals(FBUtilities.getBroadcastAddressAndPort()))
             return;
 
-        String req = "INSERT INTO system.%s (peer, %s) VALUES (?, ?)";
-        executeInternal(String.format(req, LEGACY_PEERS, columnName), ep.getAddress(), value);
-        //This column doesn't match across the two tables
-        if (columnName.equals("rpc_address"))
-        {
-            columnName = "native_address";
-        }
-        req = "INSERT INTO system.%s (peer, peer_port, %s) VALUES (?, ?, ?)";
-        executeInternal(String.format(req, PEERS_V2, columnName), ep.getAddress(), ep.getPort(), value);
-    }
-
-    public static synchronized void updatePeerNativeAddress(InetAddressAndPort ep, InetAddressAndPort address)
-    {
-        if (ep.equals(FBUtilities.getBroadcastAddressAndPort()))
-            return;
-
-        String req = "INSERT INTO system.%s (peer, rpc_address) VALUES (?, ?)";
-        executeInternal(String.format(req, LEGACY_PEERS), ep.getAddress(), address.getAddress());
-        req = "INSERT INTO system.%s (peer, peer_port, native_address, native_port) VALUES (?, ?, ?, ?)";
-        executeInternal(String.format(req, PEERS_V2), ep.getAddress(), ep.getPort(), address.getAddress(), address.getPort());
+        Nodes.peers().update(ep, info -> info.setNativeTransportAddressAndPort(address), false);
     }
 
 
@@ -996,10 +925,11 @@ public final class SystemKeyspace
         executeInternal(String.format(req, PEER_EVENTS_V2), timePeriod, value, ep.getAddress(), ep.getPort());
     }
 
-    public static synchronized void updateSchemaVersion(UUID version)
+    public static void updateSchemaVersion(UUID version)
     {
-        String req = "INSERT INTO system.%s (key, schema_version) VALUES ('%s', ?)";
-        executeInternal(format(req, LOCAL, LOCAL), version);
+        // Drivers compare schema_version in system.local and system.peers to decide a schema change has reached all
+        // nodes, so the new version must be readable from system.local before the change is acknowledged.
+        Nodes.local().updateAndAwaitPersistence(info -> info.setSchemaVersion(version));
     }
 
     public static synchronized void updateRack(String rack)
@@ -1038,13 +968,9 @@ public final class SystemKeyspace
     /**
      * Remove stored tokens being used by another node
      */
-    public static synchronized void removeEndpoint(InetSocketAddress ep)
+    public static void removeEndpoint(InetAddressAndPort ep)
     {
-        String req = "DELETE FROM system.%s WHERE peer = ?";
-        executeInternal(String.format(req, LEGACY_PEERS), ep.getAddress());
-        req = String.format("DELETE FROM system.%s WHERE peer = ? AND peer_port = ?", PEERS_V2);
-        executeInternal(req, ep.getAddress(), ep.getPort());
-        forceBlockingFlush(LEGACY_PEERS, PEERS_V2);
+        Nodes.peers().remove(ep, true, false);
     }
 
     /**
@@ -1054,19 +980,12 @@ public final class SystemKeyspace
     public static synchronized void updateLocalTokens(Collection<Token> tokens)
     {
         assert !tokens.isEmpty() : "removeEndpoint should be used instead";
-
-        Collection<Token> savedTokens = getSavedTokens();
-        if (tokens.containsAll(savedTokens) && tokens.size() == savedTokens.size())
-            return;
-
-        String req = "INSERT INTO system.%s (key, tokens) VALUES ('%s', ?)";
-        executeInternal(format(req, LOCAL, LOCAL), tokensAsSet(tokens));
-        forceBlockingFlush(LOCAL);
+        Nodes.getInstance().getLocal().update(info -> info.setTokens(tokens), true);
     }
 
     public static void forceBlockingFlush(String ...cfnames)
     {
-        if (!DatabaseDescriptor.isUnsafeSystem())
+        if (!UNSAFE_SYSTEM.getBoolean())
         {
             List<Future<CommitLogPosition>> futures = new ArrayList<>();
 
@@ -1087,15 +1006,7 @@ public final class SystemKeyspace
     public static SetMultimap<InetAddressAndPort, Token> loadTokens()
     {
         SetMultimap<InetAddressAndPort, Token> tokenMap = HashMultimap.create();
-        for (UntypedResultSet.Row row : executeInternal("SELECT peer, peer_port, tokens FROM system." + PEERS_V2))
-        {
-            InetAddress address = row.getInetAddress("peer");
-            Integer port = row.getInt("peer_port");
-            InetAddressAndPort peer = InetAddressAndPort.getByAddressOverrideDefaults(address, port);
-            if (row.has("tokens"))
-                tokenMap.putAll(peer, deserializeTokens(row.getSet("tokens", UTF8Type.instance)));
-        }
-
+        Nodes.peers().get().filter(IPeerInfo::isExisting).forEach(info -> tokenMap.putAll(info.getPeerAddressAndPort(), info.getTokens()));
         return tokenMap;
     }
 
@@ -1105,18 +1016,7 @@ public final class SystemKeyspace
      */
     public static Map<InetAddressAndPort, UUID> loadHostIds()
     {
-        Map<InetAddressAndPort, UUID> hostIdMap = new HashMap<>();
-        for (UntypedResultSet.Row row : executeInternal("SELECT peer, peer_port, host_id FROM system." + PEERS_V2))
-        {
-            InetAddress address = row.getInetAddress("peer");
-            Integer port = row.getInt("peer_port");
-            InetAddressAndPort peer = InetAddressAndPort.getByAddressOverrideDefaults(address, port);
-            if (row.has("host_id"))
-            {
-                hostIdMap.put(peer, row.getUUID("host_id"));
-            }
-        }
-        return hostIdMap;
+        return Nodes.peers().get().filter(IPeerInfo::isExisting).collect(Collectors.toMap(IPeerInfo::getPeerAddressAndPort, INodeInfo::getHostId));
     }
 
     /**
@@ -1127,38 +1027,27 @@ public final class SystemKeyspace
      */
     public static InetAddressAndPort getPreferredIP(InetAddressAndPort ep)
     {
-        Preconditions.checkState(DatabaseDescriptor.isDaemonInitialized()); // Make sure being used as a daemon, not a tool
-
-        String req = "SELECT preferred_ip, preferred_port FROM system.%s WHERE peer=? AND peer_port = ?";
-        UntypedResultSet result = executeInternal(String.format(req, PEERS_V2), ep.getAddress(), ep.getPort());
-        if (!result.isEmpty() && result.one().has("preferred_ip"))
-        {
-            UntypedResultSet.Row row = result.one();
-            return InetAddressAndPort.getByAddressOverrideDefaults(row.getInetAddress("preferred_ip"), row.getInt("preferred_port"));
-        }
-        return ep;
+        IPeerInfo info = Nodes.peers().get(ep);
+        if (info != null && info.getPreferredAddressAndPort() != null && info.isExisting())
+            return info.getPreferredAddressAndPort();
+        else
+            return ep;
     }
 
     /**
      * Return a map of IP addresses containing a map of dc and rack info
      */
-    public static Map<InetAddressAndPort, Map<String,String>> loadDcRackInfo()
+    public static Map<InetAddressAndPort, Map<String, String>> loadDcRackInfo()
     {
-        Map<InetAddressAndPort, Map<String, String>> result = new HashMap<>();
-        for (UntypedResultSet.Row row : executeInternal("SELECT peer, peer_port, data_center, rack from system." + PEERS_V2))
-        {
-            InetAddress address = row.getInetAddress("peer");
-            Integer port = row.getInt("peer_port");
-            InetAddressAndPort peer = InetAddressAndPort.getByAddressOverrideDefaults(address, port);
-            if (row.has("data_center") && row.has("rack"))
-            {
-                Map<String, String> dcRack = new HashMap<>();
-                dcRack.put("data_center", row.getString("data_center"));
-                dcRack.put("rack", row.getString("rack"));
-                result.put(peer, dcRack);
-            }
-        }
-        return result;
+        return Nodes.peers()
+                    .get()
+                    .filter(p -> p.getDataCenter() != null && p.getRack() != null && p.isExisting())
+                    .collect(Collectors.toMap(IPeerInfo::getPeerAddressAndPort, p -> {
+                        Map<String, String> dcRack = new HashMap<>();
+                        dcRack.put("data_center", p.getDataCenter());
+                        dcRack.put("rack", p.getRack());
+                        return dcRack;
+                    }));
     }
 
     /**
@@ -1170,25 +1059,12 @@ public final class SystemKeyspace
      */
     public static CassandraVersion getReleaseVersion(InetAddressAndPort ep)
     {
-        try
+        if (FBUtilities.getBroadcastAddressAndPort().equals(ep))
+            return CURRENT_VERSION;
+        else
         {
-            if (FBUtilities.getBroadcastAddressAndPort().equals(ep))
-            {
-                return CURRENT_VERSION;
-            }
-            String req = "SELECT release_version FROM system.%s WHERE peer=? AND peer_port=?";
-            UntypedResultSet result = executeInternal(String.format(req, PEERS_V2), ep.getAddress(), ep.getPort());
-            if (result != null && result.one().has("release_version"))
-            {
-                return new CassandraVersion(result.one().getString("release_version"));
-            }
-            // version is unknown
-            return null;
-        }
-        catch (IllegalArgumentException e)
-        {
-            // version string cannot be parsed
-            return null;
+            IPeerInfo peer = Nodes.peers().get(ep);
+            return peer != null && peer.isExisting() ? peer.getReleaseVersion() : null;
         }
     }
 
@@ -1201,10 +1077,9 @@ public final class SystemKeyspace
      */
     public static void checkHealth() throws ConfigurationException
     {
-        Keyspace keyspace;
         try
         {
-            keyspace = Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME);
+            Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME);
         }
         catch (AssertionError err)
         {
@@ -1213,42 +1088,28 @@ public final class SystemKeyspace
             ex.initCause(err);
             throw ex;
         }
-        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(LOCAL);
 
-        String req = "SELECT cluster_name FROM system.%s WHERE key='%s'";
-        UntypedResultSet result = executeInternal(format(req, LOCAL, LOCAL));
-
-        if (result.isEmpty() || !result.one().has("cluster_name"))
-        {
-            // this is a brand new node
-            if (!cfs.getLiveSSTables().isEmpty())
-                throw new ConfigurationException("Found system keyspace files, but they couldn't be loaded!");
-
-            // no system files.  this is a new node.
+        String savedClusterName = Nodes.local().get().getClusterName();
+        if (savedClusterName == null) {
+            // this is a brand new node, unless the persistence holds local information it couldn't load
+            Nodes.local().checkLoaded();
             return;
         }
-
-        String savedClusterName = result.one().getString("cluster_name");
         if (!DatabaseDescriptor.getClusterName().equals(savedClusterName))
             throw new ConfigurationException("Saved cluster name " + savedClusterName + " != configured name " + DatabaseDescriptor.getClusterName());
     }
 
     public static Collection<Token> getSavedTokens()
     {
-        String req = "SELECT tokens FROM system.%s WHERE key='%s'";
-        UntypedResultSet result = executeInternal(format(req, LOCAL, LOCAL));
-        return result.isEmpty() || !result.one().has("tokens")
-             ? Collections.<Token>emptyList()
-             : deserializeTokens(result.one().getSet("tokens", UTF8Type.instance));
+        return Nodes.local().get().getTokens();
     }
 
     public static int incrementAndGetGeneration()
     {
-        String req = "SELECT gossip_generation FROM system.%s WHERE key='%s'";
-        UntypedResultSet result = executeInternal(format(req, LOCAL, LOCAL));
+        Integer previousGeneration = Nodes.local().get().getGossipGeneration();
 
         int generation;
-        if (result.isEmpty() || !result.one().has("gossip_generation"))
+        if (previousGeneration == null)
         {
             // seconds-since-epoch isn't a foolproof new generation
             // (where foolproof is "guaranteed to be larger than the last one seen at this ip address"),
@@ -1258,7 +1119,7 @@ public final class SystemKeyspace
         else
         {
             // Other nodes will ignore gossip messages about a node that have a lower generation than previously seen.
-            final int storedGeneration = result.one().getInt("gossip_generation") + 1;
+            final int storedGeneration = previousGeneration + 1;
             final int now = (int) (currentTimeMillis() / 1000);
             if (storedGeneration >= now)
             {
@@ -1272,22 +1133,15 @@ public final class SystemKeyspace
             }
         }
 
-        req = "INSERT INTO system.%s (key, gossip_generation) VALUES ('%s', ?)";
-        executeInternal(format(req, LOCAL, LOCAL), generation);
-        forceBlockingFlush(LOCAL);
+        // persist and sync it before gossip starts with it
+        Nodes.local().update(info -> info.setGossipGeneration(generation), true);
 
         return generation;
     }
 
     public static BootstrapState getBootstrapState()
     {
-        String req = "SELECT bootstrapped FROM system.%s WHERE key='%s'";
-        UntypedResultSet result = executeInternal(format(req, LOCAL, LOCAL));
-
-        if (result.isEmpty() || !result.one().has("bootstrapped"))
-            return BootstrapState.NEEDS_BOOTSTRAP;
-
-        return BootstrapState.valueOf(result.one().getString("bootstrapped"));
+        return ObjectUtils.firstNonNull(Nodes.local().get().getBootstrapState(), BootstrapState.NEEDS_BOOTSTRAP);
     }
 
     public static boolean bootstrapComplete()
@@ -1307,12 +1161,7 @@ public final class SystemKeyspace
 
     public static void setBootstrapState(BootstrapState state)
     {
-        if (getBootstrapState() == state)
-            return;
-
-        String req = "INSERT INTO system.%s (key, bootstrapped) VALUES ('%s', ?)";
-        executeInternal(format(req, LOCAL, LOCAL), state.name());
-        forceBlockingFlush(LOCAL);
+        Nodes.local().update(info -> info.setBootstrapState(state), true);
     }
 
     public static boolean isIndexBuilt(String keyspaceName, String indexName)
@@ -1351,25 +1200,15 @@ public final class SystemKeyspace
      */
     public static UUID getLocalHostId()
     {
-        String req = "SELECT host_id FROM system.%s WHERE key='%s'";
-        UntypedResultSet result = executeInternal(format(req, LOCAL, LOCAL));
-
-        // Look up the Host UUID (return it if found)
-        if (result != null && !result.isEmpty() && result.one().has("host_id"))
-            return result.one().getUUID("host_id");
-
-        return null;
+        return Nodes.local().get().getHostId();
     }
 
     /**
      * Sets the local host ID explicitly.  Should only be called outside of SystemTable when replacing a node.
      */
-    public static synchronized UUID setLocalHostId(UUID hostId)
+    public static UUID setLocalHostId(UUID hostId)
     {
-        String req = "INSERT INTO system.%s (key, host_id) VALUES ('%s', ?)";
-        executeInternal(format(req, LOCAL, LOCAL), hostId);
-        forceBlockingFlush(LOCAL);
-        return hostId;
+        return Nodes.local().update(info -> info.setHostId(hostId), false).getHostId();
     }
 
     /**
@@ -1377,13 +1216,7 @@ public final class SystemKeyspace
      */
     public static UUID getSchemaVersion()
     {
-        String req = "SELECT schema_version FROM system.%s WHERE key='%s'";
-        UntypedResultSet result = executeInternal(format(req, LOCAL, LOCAL));
-
-        if (!result.isEmpty() && result.one().has("schema_version"))
-            return result.one().getUUID("schema_version");
-
-        return null;
+        return Nodes.local().get().getSchemaVersion();
     }
 
     /**
@@ -1391,14 +1224,7 @@ public final class SystemKeyspace
      */
     public static String getRack()
     {
-        String req = "SELECT rack FROM system.%s WHERE key='%s'";
-        UntypedResultSet result = executeInternal(format(req, LOCAL, LOCAL));
-
-        // Look up the Rack (return it if found)
-        if (!result.isEmpty() && result.one().has("rack"))
-            return result.one().getString("rack");
-
-        return null;
+        return Nodes.local().get().getRack();
     }
 
     /**
@@ -1406,14 +1232,7 @@ public final class SystemKeyspace
      */
     public static String getDatacenter()
     {
-        String req = "SELECT data_center FROM system.%s WHERE key='%s'";
-        UntypedResultSet result = executeInternal(format(req, LOCAL, LOCAL));
-
-        // Look up the Data center (return it if found)
-        if (!result.isEmpty() && result.one().has("data_center"))
-            return result.one().getString("data_center");
-
-        return null;
+        return Nodes.local().get().getDataCenter();
     }
 
     public static Set<String> allKnownDatacenters()
@@ -1437,8 +1256,22 @@ public final class SystemKeyspace
      */
     public static PaxosState.Snapshot loadPaxosState(DecoratedKey partitionKey, TableMetadata metadata, long nowInSec)
     {
+        // Track bytes and execution time for reading from system.paxos, staged under PaxosContext then
+        // transferred to the user-table context — consistent with how WRITE_BYTES is handled for paxos writes.
+        registerPaxosSensor(Type.READ_BYTES);
+        registerPaxosSensor(Type.READ_EXECUTION_TIME);
+
         String cql = "SELECT * FROM system." + PAXOS + " WHERE row_key = ? AND cf_id = ?";
+        long readStartNanos = nanoTime();
         List<Row> results = QueryProcessor.executeInternalRawWithNow(nowInSec, cql, partitionKey.getKey(), metadata.id.asUUID()).get(partitionKey);
+        RequestSensors sensors = RequestTracker.instance.get();
+        if (sensors != null)
+            sensors.incrementSensor(PaxosContext, Type.READ_EXECUTION_TIME, nanoTime() - readStartNanos);
+
+        // transfer read bytes and execution time from system.paxos to the user-table context
+        transferPaxosSensorBytes(metadata, Type.READ_BYTES);
+        transferPaxosSensorBytes(metadata, Type.READ_EXECUTION_TIME);
+
         if (results == null || results.isEmpty())
         {
             Committed noneCommitted = Committed.none(partitionKey, metadata);
@@ -1495,21 +1328,21 @@ public final class SystemKeyspace
         if (paxosStatePurging() == legacy)
         {
             String cql = "UPDATE system." + PAXOS + " USING TIMESTAMP ? AND TTL ? SET in_progress_ballot = ? WHERE row_key = ? AND cf_id = ?";
-            executeInternal(cql,
+            trackPaxosBytes(metadata, () -> executeInternal(cql,
                             ballot.unixMicros(),
                             legacyPaxosTtlSec(metadata),
                             ballot,
                             key.getKey(),
-                            metadata.id.asUUID());
+                            metadata.id.asUUID()));
         }
         else
         {
             String cql = "UPDATE system." + PAXOS + " USING TIMESTAMP ? SET in_progress_ballot = ? WHERE row_key = ? AND cf_id = ?";
-            executeInternal(cql,
+            trackPaxosBytes(metadata, () -> executeInternal(cql,
                             ballot.unixMicros(),
                             ballot,
                             key.getKey(),
-                            metadata.id.asUUID());
+                            metadata.id.asUUID()));
         }
     }
 
@@ -1518,57 +1351,59 @@ public final class SystemKeyspace
         if (paxosStatePurging() == legacy)
         {
             String cql = "UPDATE system." + PAXOS + " USING TIMESTAMP ? AND TTL ? SET in_progress_read_ballot = ? WHERE row_key = ? AND cf_id = ?";
-            executeInternal(cql,
+            trackPaxosBytes(metadata, () -> executeInternal(cql,
                             ballot.unixMicros(),
                             legacyPaxosTtlSec(metadata),
                             ballot,
                             key.getKey(),
-                            metadata.id.asUUID());
+                            metadata.id.asUUID()));
         }
         else
         {
             String cql = "UPDATE system." + PAXOS + " USING TIMESTAMP ? SET in_progress_read_ballot = ? WHERE row_key = ? AND cf_id = ?";
-            executeInternal(cql,
+            trackPaxosBytes(metadata, () -> executeInternal(cql,
                             ballot.unixMicros(),
                             ballot,
                             key.getKey(),
-                            metadata.id.asUUID());
+                            metadata.id.asUUID()));
         }
     }
 
     public static void savePaxosProposal(Commit proposal)
     {
+        int storageVersion = StorageCompatibilityMode.current().storageMessagingVersion();
         if (proposal instanceof AcceptedWithTTL)
         {
             long localDeletionTime = ((Commit.AcceptedWithTTL) proposal).localDeletionTime;
             int ttlInSec = legacyPaxosTtlSec(proposal.update.metadata());
             long nowInSec = localDeletionTime - ttlInSec;
             String cql = "UPDATE system." + PAXOS + " USING TIMESTAMP ? AND TTL ? SET proposal_ballot = ?, proposal = ?, proposal_version = ? WHERE row_key = ? AND cf_id = ?";
-            executeInternalWithNowInSec(cql,
+            trackPaxosBytes(proposal, () -> executeInternalWithNowInSec(cql,
                                         nowInSec,
                                         proposal.ballot.unixMicros(),
                                         ttlInSec,
                                         proposal.ballot,
-                                        PartitionUpdate.toBytes(proposal.update, MessagingService.current_version),
-                                        MessagingService.current_version,
+                                        PartitionUpdate.toBytes(proposal.update, storageVersion),
+                                        storageVersion,
                                         proposal.update.partitionKey().getKey(),
-                                        proposal.update.metadata().id.asUUID());
+                                        proposal.update.metadata().id.asUUID()));
         }
         else
         {
             String cql = "UPDATE system." + PAXOS + " USING TIMESTAMP ? SET proposal_ballot = ?, proposal = ?, proposal_version = ? WHERE row_key = ? AND cf_id = ?";
-            executeInternal(cql,
+            trackPaxosBytes(proposal, () -> executeInternal(cql,
                             proposal.ballot.unixMicros(),
                             proposal.ballot,
-                            PartitionUpdate.toBytes(proposal.update, MessagingService.current_version),
-                            MessagingService.current_version,
+                            PartitionUpdate.toBytes(proposal.update, storageVersion),
+                            storageVersion,
                             proposal.update.partitionKey().getKey(),
-                            proposal.update.metadata().id.asUUID());
+                            proposal.update.metadata().id.asUUID()));
         }
     }
 
     public static void savePaxosCommit(Commit commit)
     {
+        int storageVersion = StorageCompatibilityMode.current().storageMessagingVersion();
         // We always erase the last proposal (with the commit timestamp to no erase more recent proposal in case the commit is old)
         // even though that's really just an optimization  since SP.beginAndRepairPaxos will exclude accepted proposal older than the mrc.
         if (commit instanceof Commit.CommittedWithTTL)
@@ -1577,26 +1412,26 @@ public final class SystemKeyspace
             int ttlInSec = legacyPaxosTtlSec(commit.update.metadata());
             long nowInSec = localDeletionTime - ttlInSec;
             String cql = "UPDATE system." + PAXOS + " USING TIMESTAMP ? AND TTL ? SET proposal_ballot = null, proposal = null, proposal_version = null, most_recent_commit_at = ?, most_recent_commit = ?, most_recent_commit_version = ? WHERE row_key = ? AND cf_id = ?";
-            executeInternalWithNowInSec(cql,
+            trackPaxosBytes(commit, () -> executeInternalWithNowInSec(cql,
                             nowInSec,
                             commit.ballot.unixMicros(),
                             ttlInSec,
                             commit.ballot,
-                            PartitionUpdate.toBytes(commit.update, MessagingService.current_version),
-                            MessagingService.current_version,
+                            PartitionUpdate.toBytes(commit.update, storageVersion),
+                            storageVersion,
                             commit.update.partitionKey().getKey(),
-                            commit.update.metadata().id.asUUID());
+                            commit.update.metadata().id.asUUID()));
         }
         else
         {
             String cql = "UPDATE system." + PAXOS + " USING TIMESTAMP ? SET proposal_ballot = null, proposal = null, proposal_version = null, most_recent_commit_at = ?, most_recent_commit = ?, most_recent_commit_version = ? WHERE row_key = ? AND cf_id = ?";
-            executeInternal(cql,
+            trackPaxosBytes(commit, () -> executeInternal(cql,
                             commit.ballot.unixMicros(),
                             commit.ballot,
-                            PartitionUpdate.toBytes(commit.update, MessagingService.current_version),
-                            MessagingService.current_version,
+                            PartitionUpdate.toBytes(commit.update, storageVersion),
+                            storageVersion,
                             commit.update.partitionKey().getKey(),
-                            commit.update.metadata().id.asUUID());
+                            commit.update.metadata().id.asUUID()));
         }
     }
 
@@ -1653,6 +1488,71 @@ public final class SystemKeyspace
     }
 
     /**
+     * Track bytes written and execution time of the write to the Paxos system table under the context of the user table
+     * that initiated Paxos.
+     */
+    private static void trackPaxosBytes(Commit commit, Runnable paxosCommitConsumer)
+    {
+        trackPaxosBytes(commit.update.metadata(), paxosCommitConsumer);
+    }
+
+    /**
+     * Track bytes written and execution time of the write to the Paxos system table under the context of the user table
+     * that initiated Paxos.
+     */
+    private static void trackPaxosBytes(TableMetadata metadata, Runnable paxosCommitConsumer)
+    {
+        registerPaxosSensor(Type.WRITE_BYTES);
+        registerPaxosSensor(Type.INDEX_WRITE_BYTES);
+        registerPaxosSensor(Type.WRITE_EXECUTION_TIME);
+        long writeStartNanos = nanoTime();
+        paxosCommitConsumer.run();
+        RequestSensors sensors = RequestTracker.instance.get();
+        if (sensors != null)
+            sensors.incrementSensor(PaxosContext, Type.WRITE_EXECUTION_TIME, nanoTime() - writeStartNanos);
+        // transfer bytes and execution time written to the Paxos system table to the user table for the commit that initiated Paxos
+        transferPaxosSensorBytes(metadata, Type.WRITE_BYTES);
+        transferPaxosSensorBytes(metadata, Type.INDEX_WRITE_BYTES);
+        transferPaxosSensorBytes(metadata, Type.WRITE_EXECUTION_TIME);
+    }
+
+    /**
+     * Registers a sensor of the given {@code type} on {@link #PaxosContext} in the current request's
+     * {@link RequestSensors}.
+     *
+     * <p>This is the one legitimate downstream registration site in the sensors subsystem.
+     * {@link #PaxosContext} is an internal staging context used exclusively by {@link #trackPaxosBytes}:
+     * bytes written to {@code system.paxos} accumulate there during the Paxos write, and are then
+     * transferred to the user-table context and zeroed out via {@link #transferPaxosSensorBytes}. The
+     * context cannot be pre-registered upstream (in {@link org.apache.cassandra.service.StorageProxy})
+     * because it is private to this class and its lifecycle is tightly coupled to the Paxos write
+     * sequence.
+     */
+    private static void registerPaxosSensor(Type type)
+    {
+        RequestSensors sensors = RequestTracker.instance.get();
+        if (sensors != null)
+            sensors.registerSensor(PaxosContext, type);
+    }
+
+    /**
+     * Transfers the staged {@link #PaxosContext} bytes of the given {@code type} to the user-table
+     * context, then zeros out the staging sensor so it does not contribute to any request-wide
+     * aggregation (e.g. cost calculation).
+     */
+    private static void transferPaxosSensorBytes(TableMetadata targetSensorMetadata, Type type)
+    {
+        RequestSensors sensors = RequestTracker.instance.get();
+        if (sensors != null)
+            sensors.getSensor(PaxosContext, type).ifPresent(paxosSensor -> {
+                double staged = paxosSensor.getValue();
+                sensors.incrementSensor(Context.from(targetSensorMetadata), type, staged);
+                sensors.incrementSensor(PaxosContext, type, -staged);
+                sensors.syncAllSensors();
+            });
+    }
+
+    /**
      * Returns a RestorableMeter tracking the average read rate of a particular SSTable, restoring the last-seen rate
      * from values in system.sstable_activity if present.
      * @param keyspace the keyspace the sstable belongs to
@@ -1664,12 +1564,12 @@ public final class SystemKeyspace
         UntypedResultSet results = readSSTableActivity(keyspace, table, id);
 
         if (results.isEmpty())
-            return new RestorableMeter();
+            return RestorableMeter.createWithDefaultRates();
 
         UntypedResultSet.Row row = results.one();
         double m15rate = row.getDouble("rate_15m");
         double m120rate = row.getDouble("rate_120m");
-        return new RestorableMeter(m15rate, m120rate);
+        return RestorableMeter.builder().withM15Rate(m15rate).withM120Rate(m120rate).build();
     }
 
     @VisibleForTesting
@@ -1730,7 +1630,7 @@ public final class SystemKeyspace
     {
         long timestamp = FBUtilities.timestampMicros();
         long nowInSec = FBUtilities.nowInSeconds();
-        PartitionUpdate.Builder update = new PartitionUpdate.Builder(LegacySizeEstimates, UTF8Type.instance.decompose(keyspace), LegacySizeEstimates.regularAndStaticColumns(), estimates.size());
+        PartitionUpdate.Builder update = PartitionUpdate.builder(LegacySizeEstimates, UTF8Type.instance.decompose(keyspace), LegacySizeEstimates.regularAndStaticColumns(), estimates.size());
         // delete all previous values with a single range tombstone.
         update.add(new RangeTombstone(Slice.make(LegacySizeEstimates.comparator, table), DeletionTime.build(timestamp - 1, nowInSec)));
 
@@ -1755,7 +1655,7 @@ public final class SystemKeyspace
     {
         long timestamp = FBUtilities.timestampMicros();
         long nowInSec = FBUtilities.nowInSeconds();
-        PartitionUpdate.Builder update = new PartitionUpdate.Builder(TableEstimates, UTF8Type.instance.decompose(keyspace), TableEstimates.regularAndStaticColumns(), estimates.size());
+        PartitionUpdate.Builder update = PartitionUpdate.builder(TableEstimates, UTF8Type.instance.decompose(keyspace), TableEstimates.regularAndStaticColumns(), estimates.size());
 
         // delete all previous values with a single range tombstone.
         update.add(new RangeTombstone(Slice.make(TableEstimates.comparator, table, type), DeletionTime.build(timestamp - 1, nowInSec)));
@@ -1865,6 +1765,9 @@ public final class SystemKeyspace
      */
     public static synchronized void resetTransferredRanges()
     {
+        // Deliberately outside the try/catch below: this is the table the decommission consults, so a failure
+        // to truncate it must fail the decommission. Carrying on with stale entries would skip streaming the
+        // ranges they name, and lose whatever was written to them since the previous attempt.
         Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(TRANSFERRED_RANGES_V2).truncateBlockingWithoutSnapshot();
         try
         {
@@ -1902,6 +1805,7 @@ public final class SystemKeyspace
     // and it would still miss the ranges moving the other way.
     public static synchronized Map<InetAddressAndPort, Set<Range<Token>>> getTransferredRanges(StreamOperation streamOperation, String keyspace, IPartitioner partitioner)
     {
+        assert streamOperation == StreamOperation.DECOMMISSION : "transferred ranges are only recorded for decommission, got " + streamOperation;
         Map<InetAddressAndPort, Set<Range<Token>>> result = new HashMap<>();
         String query = "SELECT * FROM system.%s WHERE operation = ? AND keyspace_name = ?";
         UntypedResultSet rs = executeInternal(String.format(query, TRANSFERRED_RANGES_V2), streamOperation.getDescription(), keyspace);
@@ -1955,7 +1859,7 @@ public final class SystemKeyspace
      * Primary source of truth is the release version in system.local. If the previous
      * version cannot be determined by looking there then either:
      * * the node never had a C* install before
-     * * the was a very old version (pre 1.2) installed, which did not include system.local
+     * * the node was at very old version (pre 1.2), which did not include system.local
      *
      * @return either a version read from the system.local table or one of two special values
      * indicating either no previous version (SystemUpgrade.NULL_VERSION) or an unreadable,
@@ -1963,9 +1867,8 @@ public final class SystemKeyspace
      */
     private static String getPreviousVersionString()
     {
-        String req = "SELECT release_version FROM system.%s WHERE key='%s'";
-        UntypedResultSet result = executeInternal(format(req, SystemKeyspace.LOCAL, SystemKeyspace.LOCAL));
-        if (result.isEmpty() || !result.one().has("release_version"))
+        CassandraVersion version = Nodes.local().get().getReleaseVersion();
+        if (version == null)
         {
             // it isn't inconceivable that one might try to upgrade a node straight from <= 1.1 to whatever
             // the current version is. If we couldn't read a previous version from system.local we check for
@@ -1984,7 +1887,7 @@ public final class SystemKeyspace
             return NULL_VERSION.toString();
         }
         // report back whatever we found in the system table
-        return result.one().getString("release_version");
+        return version.toString();
     }
 
     @VisibleForTesting
@@ -2029,10 +1932,15 @@ public final class SystemKeyspace
 
     public static void writePreparedStatement(String loggedKeyspace, MD5Digest key, String cql, long timestamp)
     {
-        executeInternal(format("INSERT INTO %s (logged_keyspace, prepared_id, query_string) VALUES (?, ?, ?) USING TIMESTAMP ?",
-                               PreparedStatements.toString()),
-                        loggedKeyspace, key.byteBuffer(), cql, timestamp);
-        logger.debug("stored prepared statement for logged keyspace '{}': '{}'", loggedKeyspace, cql);
+        if (PERSIST_PREPARED_STATEMENTS.getBoolean())
+        {
+            executeInternal(format("INSERT INTO %s (logged_keyspace, prepared_id, query_string) VALUES (?, ?, ?) USING TIMESTAMP ?",
+                                   PreparedStatements.toString()),
+                            loggedKeyspace, key.byteBuffer(), cql, timestamp);
+            logger.debug("stored prepared statement for logged keyspace '{}': '{}'", loggedKeyspace, cql);
+        }
+        else
+            logger.debug("not persisting prepared statement for logged keyspace '{}': '{}'", loggedKeyspace, cql);
     }
 
     public static void removePreparedStatement(MD5Digest key)
@@ -2136,7 +2044,7 @@ public final class SystemKeyspace
                 return TopPartitionTracker.StoredTopPartitions.EMPTY;
 
             List<TopPartitionTracker.TopPartition> topPartitions = new ArrayList<>(top.size());
-            TupleType tupleType = new TupleType(Lists.newArrayList(UTF8Type.instance, LongType.instance));
+            TupleType tupleType = new TupleType(ImmutableList.of(UTF8Type.instance, LongType.instance));
             for (ByteBuffer bb : top)
             {
                 List<ByteBuffer> components = tupleType.unpack(bb);

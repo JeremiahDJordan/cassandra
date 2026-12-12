@@ -23,6 +23,7 @@ package org.apache.cassandra.service.paxos;
 
 import java.io.IOException;
 import java.util.function.BiFunction;
+import java.util.function.Supplier;
 
 import javax.annotation.Nullable;
 
@@ -31,6 +32,7 @@ import com.google.common.base.Objects;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.ReadCommand.PotentialTxnConflicts;
+import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.io.IVersionedSerializer;
@@ -46,7 +48,7 @@ import static org.apache.cassandra.service.paxos.Commit.CompareResult.SAME;
 import static org.apache.cassandra.service.paxos.Commit.CompareResult.WAS_REPROPOSED_BY;
 import static org.apache.cassandra.utils.FBUtilities.nowInSeconds;
 
-public class Commit
+public class Commit implements Supplier<Mutation>
 {
     enum CompareResult { SAME, BEFORE, AFTER, IS_REPROPOSAL, WAS_REPROPOSED_BY}
 
@@ -320,6 +322,12 @@ public class Commit
     }
 
     @Override
+    public Mutation get()
+    {
+        return makeMutation();
+    }
+
+    @Override
     public boolean equals(Object o)
     {
         if (this == o) return true;
@@ -344,7 +352,7 @@ public class Commit
 
     public String toString(String kind)
     {
-        return String.format("%s(%d:%s, %d:%s)", kind, ballot.uuidTimestamp(), ballot, update.stats().minTimestamp, update.toString(false));
+        return String.format("%s(%d:%s, %d:%s)", kind, ballot.uuidTimestamp(), ballot, update.stats().minTimestamp, Partition.toString(update, false));
     }
 
     /**
@@ -474,7 +482,7 @@ public class Commit
 
     private static PartitionUpdate withTimestamp(PartitionUpdate update, long timestamp)
     {
-        return new PartitionUpdate.Builder(update, 0).updateAllTimestamp(timestamp).build();
+        return update.withUpdatedTimestamps(timestamp);
     }
 
     public static class CommitSerializer<T extends Commit> implements IVersionedSerializer<T>

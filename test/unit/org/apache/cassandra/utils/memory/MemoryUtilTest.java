@@ -21,11 +21,15 @@ package org.apache.cassandra.utils.memory;
 import java.lang.management.BufferPoolMXBean;
 import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.List;
 
 import org.assertj.core.api.Assertions;
 import org.junit.Assert;
 import org.junit.Test;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 
 public class MemoryUtilTest
 {
@@ -135,5 +139,24 @@ public class MemoryUtilTest
             }
         }
         throw new IllegalArgumentException("Direct buffer pool not found");
+    }
+
+    @Test
+    public void allocateByteBuffer()
+    {
+        long address = 0;
+        int length = 10;
+        int capacity = 10;
+        ByteBuffer byteBuffer = MemoryUtil.allocateByteBuffer(address, length, capacity, ByteOrder.nativeOrder(), null);
+        assertNotNull(byteBuffer);
+        assertEquals(address, MemoryUtil.getAddress(byteBuffer));
+        assertEquals(length, byteBuffer.limit());
+        assertEquals(capacity, byteBuffer.capacity());
+
+        byteBuffer = MemoryUtil.allocateByteBuffer(address, length, capacity, ByteOrder.nativeOrder(), new Object());
+        assertNotNull(byteBuffer);
+        assertEquals(address, MemoryUtil.getAddress(byteBuffer));
+        assertEquals(length, byteBuffer.limit());
+        assertEquals(capacity, byteBuffer.capacity());
     }
 }

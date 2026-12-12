@@ -47,8 +47,8 @@ import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
-import static org.apache.cassandra.index.sai.plan.Expression.IndexOperator.EQ;
-import static org.apache.cassandra.index.sai.plan.Expression.IndexOperator.RANGE;
+import static org.apache.cassandra.index.sai.plan.Expression.Op.EQ;
+import static org.apache.cassandra.index.sai.plan.Expression.Op.RANGE;
 import static org.junit.Assert.assertEquals;
 
 /**
@@ -88,7 +88,9 @@ public class PartialUpdateHandlingTest extends TestBaseImpl
     @BeforeClass
     public static void setUpCluster() throws IOException
     {
-        CLUSTER = init(Cluster.build(NODES).withConfig(config -> config.set("hinted_handoff_enabled", false).with(GOSSIP).with(NETWORK)).start());
+        CLUSTER = init(Cluster.build(NODES).withConfig(config -> SAIUtil.withNonStrictReplicaFiltering(config, true)
+                                                                        .set("hinted_handoff_enabled", false)
+                                                                        .with(GOSSIP).with(NETWORK)).start());
 
         // All parameterized test scenarios share the same table and attached indexes, but write to different partitions
         // that are deleted after each scenario completes.
@@ -103,7 +105,7 @@ public class PartialUpdateHandlingTest extends TestBaseImpl
         CLUSTER.schemaChange(String.format("CREATE INDEX a_idx ON %s.%s(a) USING 'sai'", KEYSPACE, TEST_TABLE_NAME));
         CLUSTER.schemaChange(String.format("CREATE INDEX b_idx ON %s.%s(b) USING 'sai'", KEYSPACE, TEST_TABLE_NAME));
 
-        SAIUtil.waitForIndexQueryable(CLUSTER, KEYSPACE);
+        SAIUtil.waitForIndexQueryableOnFirstNode(CLUSTER, KEYSPACE);
     }
 
     static class Specification
@@ -114,7 +116,7 @@ public class PartialUpdateHandlingTest extends TestBaseImpl
         final StatementType partialUpdateType;
         final int partitionKey;
         final boolean flushPartials;
-        final Expression.IndexOperator validationMode;
+        final Expression.Op validationMode;
 
         Specification(boolean restrictPartitionKey,
                       String[] columns,
@@ -122,7 +124,7 @@ public class PartialUpdateHandlingTest extends TestBaseImpl
                       StatementType partialUpdateType,
                       int partitionKey,
                       boolean flushPartials,
-                      Expression.IndexOperator validationMode)
+                      Expression.Op validationMode)
         {
             this.restrictPartitionKey = restrictPartitionKey;
             this.columns = columns;
@@ -221,6 +223,7 @@ public class PartialUpdateHandlingTest extends TestBaseImpl
             }
 
             CLUSTER.get(1).nodetoolResult("repair", KEYSPACE).asserts().success();
+            SAIUtil.waitForRepairedSSTables(CLUSTER, KEYSPACE, specification.tableName());
         }
 
         public void writeUnrepairedRows()

@@ -22,6 +22,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Executors;
@@ -31,49 +32,30 @@ import java.util.stream.Collectors;
 import javax.management.openmbean.CompositeData;
 
 import com.google.common.collect.Lists;
-
-import org.junit.BeforeClass;
 import org.junit.Test;
 
-import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.Util;
+import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.SystemKeyspace;
-import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.metrics.Sampler;
 import org.apache.cassandra.service.StorageService;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
-import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
-/**
- * Includes test cases for both the 'toppartitions' command and its successor 'profileload'
- */
-public class TopPartitionsTest
+public class TopPartitionsTest extends CQLTester
 {
-    public static String KEYSPACE = toLowerCaseLocalized(TopPartitionsTest.class.getSimpleName());
-    public static String TABLE = "test";
-
-    @BeforeClass
-    public static void loadSchema() throws ConfigurationException
-    {
-        ServerTestUtils.prepareServerNoRegister();
-        executeInternal(format("CREATE KEYSPACE %s WITH replication = {'class':'SimpleStrategy', 'replication_factor':1}", KEYSPACE));
-        executeInternal(format("CREATE TABLE %s.%s (k text, c text, v text, PRIMARY KEY (k, c))", KEYSPACE, TABLE));
-    }
-
     @Test
     public void testServiceTopPartitionsNoArg() throws Exception
     {
         BlockingQueue<Map<String, List<CompositeData>>> q = new ArrayBlockingQueue<>(1);
         ColumnFamilyStore.all();
-        Executors.newCachedThreadPool().execute(() ->
-        {
+        Executors.newCachedThreadPool().execute(() -> {
             try
             {
                 q.put(StorageService.instance.samplePartitions(null, 1000, 100, 10, Lists.newArrayList("READS", "WRITES")));
@@ -86,8 +68,8 @@ public class TopPartitionsTest
         Thread.sleep(100);
         SystemKeyspace.persistLocalMetadata();
         Map<String, List<CompositeData>> result = q.poll(5, TimeUnit.SECONDS);
-        List<CompositeData> cd = result.get("WRITES");
-        assertEquals(1, cd.size());
+        List<CompositeData> cds = result.get("WRITES").stream().filter(cd -> Objects.equals(cd.get("table"), "system." + SystemKeyspace.LOCAL)).collect(Collectors.toList());
+        assertEquals(1, cds.size());
     }
 
     @Test
@@ -109,20 +91,21 @@ public class TopPartitionsTest
     @Test
     public void testTopPartitionsRowTombstoneAndSSTableCount() throws Exception
     {
+        createTable("CREATE TABLE %s (k text, c text, v text, PRIMARY KEY (k, c))");
         int count = 10;
-        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(KEYSPACE, TABLE);
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(KEYSPACE, currentTable());
         cfs.disableAutoCompaction();
 
-        executeInternal(format("INSERT INTO %s.%s(k,c,v) VALUES ('a', 'a', 'a')", KEYSPACE, TABLE));
-        executeInternal(format("INSERT INTO %s.%s(k,c,v) VALUES ('a', 'b', 'a')", KEYSPACE, TABLE));
+        executeInternal(format("INSERT INTO %s.%s(k,c,v) VALUES ('a', 'a', 'a')", KEYSPACE, currentTable()));
+        executeInternal(format("INSERT INTO %s.%s(k,c,v) VALUES ('a', 'b', 'a')", KEYSPACE, currentTable()));
         cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
 
-        executeInternal(format("INSERT INTO %s.%s(k,c,v) VALUES ('a', 'c', 'a')", KEYSPACE, TABLE));
-        executeInternal(format("INSERT INTO %s.%s(k,c,v) VALUES ('b', 'b', 'b')", KEYSPACE, TABLE));
-        executeInternal(format("INSERT INTO %s.%s(k,c,v) VALUES ('c', 'c', 'c')", KEYSPACE, TABLE));
-        executeInternal(format("INSERT INTO %s.%s(k,c,v) VALUES ('c', 'd', 'a')", KEYSPACE, TABLE));
-        executeInternal(format("INSERT INTO %s.%s(k,c,v) VALUES ('c', 'e', 'a')", KEYSPACE, TABLE));
-        executeInternal(format("DELETE FROM %s.%s WHERE k='a' AND c='a'", KEYSPACE, TABLE));
+        executeInternal(format("INSERT INTO %s.%s(k,c,v) VALUES ('a', 'c', 'a')", KEYSPACE, currentTable()));
+        executeInternal(format("INSERT INTO %s.%s(k,c,v) VALUES ('b', 'b', 'b')", KEYSPACE, currentTable()));
+        executeInternal(format("INSERT INTO %s.%s(k,c,v) VALUES ('c', 'c', 'c')", KEYSPACE, currentTable()));
+        executeInternal(format("INSERT INTO %s.%s(k,c,v) VALUES ('c', 'd', 'a')", KEYSPACE, currentTable()));
+        executeInternal(format("INSERT INTO %s.%s(k,c,v) VALUES ('c', 'e', 'a')", KEYSPACE, currentTable()));
+        executeInternal(format("DELETE FROM %s.%s WHERE k='a' AND c='a'", KEYSPACE, currentTable()));
         cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
 
         long executedBefore = Sampler.samplerExecutor.getCompletedTaskCount();
@@ -131,7 +114,7 @@ public class TopPartitionsTest
         cfs.beginLocalSampling("READ_TOMBSTONE_COUNT", count, 240000);
         cfs.beginLocalSampling("READ_SSTABLE_COUNT", count, 240000);
 
-        executeInternal(format("SELECT * FROM %s.%s", KEYSPACE, TABLE));
+        executeInternal(format("SELECT * FROM %s.%s", KEYSPACE, currentTable()));
         ensureThatSamplerExecutorProcessedAllSamples(executedBefore);
 
         List<CompositeData> rowCounts = cfs.finishLocalSampling("READ_ROW_COUNT", count);
@@ -165,9 +148,9 @@ public class TopPartitionsTest
         cfs.beginLocalSampling("READ_TOMBSTONE_COUNT", count, 240000);
         cfs.beginLocalSampling("READ_SSTABLE_COUNT", count, 240000);
 
-        executeInternal(format("SELECT * FROM %s.%s WHERE k='a'", KEYSPACE, TABLE));
-        executeInternal(format("SELECT * FROM %s.%s WHERE k='b'", KEYSPACE, TABLE));
-        executeInternal(format("SELECT * FROM %s.%s WHERE k='c'", KEYSPACE, TABLE));
+        executeInternal(format("SELECT * FROM %s.%s WHERE k='a'", KEYSPACE, currentTable()));
+        executeInternal(format("SELECT * FROM %s.%s WHERE k='b'", KEYSPACE, currentTable()));
+        executeInternal(format("SELECT * FROM %s.%s WHERE k='c'", KEYSPACE, currentTable()));
         ensureThatSamplerExecutorProcessedAllSamples(executedBefore);
 
         rowCounts = cfs.finishLocalSampling("READ_ROW_COUNT", count);
@@ -208,6 +191,35 @@ public class TopPartitionsTest
 
         assertEquals("a", tsCounts.get(0).get("value"));
         assertEquals(1, (long) tsCounts.get(0).get("count"));
+    }
+
+    @Test
+    public void testNamesQueryRecordedOncePerRead() throws Exception
+    {
+        createTable("CREATE TABLE %s (k text, c text, v text, PRIMARY KEY (k, c))");
+        ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(KEYSPACE, currentTable());
+        executeInternal(format("INSERT INTO %s.%s(k,c,v) VALUES ('a', 'a', 'a')", KEYSPACE, currentTable()));
+        cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+
+        long reads = cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount();
+        cfs.beginLocalSampling("READS", 5, 240000);
+        cfs.beginLocalSampling("READ_SSTABLE_COUNT", 5, 240000);
+
+        executeInternal(format("SELECT v FROM %s.%s WHERE k='a' AND c='a'", KEYSPACE, currentTable()));
+        assertEquals(reads + 1, cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount());
+        executeInternal(format("SELECT v FROM %s.%s WHERE k='a' AND c='b'", KEYSPACE, currentTable()));
+        assertEquals(reads + 2, cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount());
+        Sampler.samplerExecutor.submit(() -> {}).get(60, TimeUnit.SECONDS);
+
+        List<CompositeData> samples = cfs.finishLocalSampling("READS", 5);
+        assertEquals(1, samples.size());
+        assertEquals("a", samples.get(0).get("value"));
+        assertEquals(1L, samples.get(0).get("count"));
+
+        samples = cfs.finishLocalSampling("READ_SSTABLE_COUNT", 5);
+        assertEquals(1, samples.size());
+        assertEquals("a", samples.get(0).get("value"));
+        assertEquals(1L, samples.get(0).get("count"));
     }
 
     @Test

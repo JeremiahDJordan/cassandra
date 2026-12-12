@@ -115,25 +115,25 @@ public class KeyCacheCqlTest extends CQLTester
      * that we can assert on the key cache size and metrics.
      */
     @Override
-    protected String createTable(String query)
+    public String createTable(String query)
     {
         return super.createTable(KEYSPACE_PER_TEST, query + " WITH caching = { 'keys' : 'ALL', 'rows_per_partition' : '0' }");
     }
 
     @Override
-    protected UntypedResultSet execute(String query, Object... values)
+    public UntypedResultSet execute(String query, Object... values)
     {
         return executeFormattedQuery(formatQuery(KEYSPACE_PER_TEST, query), values);
     }
 
     @Override
-    protected String createIndex(String query)
+    public String createIndex(String query)
     {
         return createIndex(KEYSPACE_PER_TEST, query);
     }
 
     @Override
-    protected void dropTable(String query)
+    public void dropTable(String query)
     {
         dropTable(KEYSPACE_PER_TEST, query);
     }
@@ -141,14 +141,14 @@ public class KeyCacheCqlTest extends CQLTester
     @Test
     public void testSliceQueriesShallowIndexEntry() throws Throwable
     {
-        DatabaseDescriptor.setColumnIndexCacheSize(0);
+        DatabaseDescriptor.setColumnIndexCacheSizeInKiB(0);
         testSliceQueries();
     }
 
     @Test
     public void testSliceQueriesIndexInfoOnHeap() throws Throwable
     {
-        DatabaseDescriptor.setColumnIndexCacheSize(8);
+        DatabaseDescriptor.setColumnIndexCacheSizeInKiB(8);
         testSliceQueries();
     }
 
@@ -238,14 +238,14 @@ public class KeyCacheCqlTest extends CQLTester
     @Test
     public void test2iKeyCachePathsShallowIndexEntry() throws Throwable
     {
-        DatabaseDescriptor.setColumnIndexCacheSize(0);
+        DatabaseDescriptor.setColumnIndexCacheSizeInKiB(0);
         test2iKeyCachePaths();
     }
 
     @Test
     public void test2iKeyCachePathsIndexInfoOnHeap() throws Throwable
     {
-        DatabaseDescriptor.setColumnIndexCacheSize(8);
+        DatabaseDescriptor.setColumnIndexCacheSizeInKiB(8);
         test2iKeyCachePaths();
     }
 
@@ -271,8 +271,8 @@ public class KeyCacheCqlTest extends CQLTester
             expectedRequests += recentBloomFilterFalsePositives() + 20;
         }
 
-        long hits = metrics.hits.getCount();
-        long requests = metrics.requests.getCount();
+        long hits = metrics.hits();
+        long requests = metrics.requests();
         assertEquals(0, hits);
         assertEquals(sstableImplCachesKeys ? expectedRequests : 0, requests);
 
@@ -289,8 +289,8 @@ public class KeyCacheCqlTest extends CQLTester
         }
 
         metrics = CacheService.instance.keyCache.getMetrics();
-        hits = metrics.hits.getCount();
-        requests = metrics.requests.getCount();
+        hits = metrics.hits();
+        requests = metrics.requests();
         assertEquals(sstableImplCachesKeys ? 200 : 0, hits);
         assertEquals(sstableImplCachesKeys ? expectedRequests : 0, requests);
 
@@ -335,14 +335,14 @@ public class KeyCacheCqlTest extends CQLTester
     @Test
     public void test2iKeyCachePathsSaveKeysForDroppedTableShallowIndexEntry() throws Throwable
     {
-        DatabaseDescriptor.setColumnIndexCacheSize(0);
+        DatabaseDescriptor.setColumnIndexCacheSizeInKiB(0);
         test2iKeyCachePathsSaveKeysForDroppedTable();
     }
 
     @Test
     public void test2iKeyCachePathsSaveKeysForDroppedTableIndexInfoOnHeap() throws Throwable
     {
-        DatabaseDescriptor.setColumnIndexCacheSize(8);
+        DatabaseDescriptor.setColumnIndexCacheSizeInKiB(8);
         test2iKeyCachePathsSaveKeysForDroppedTable();
     }
 
@@ -369,8 +369,8 @@ public class KeyCacheCqlTest extends CQLTester
             expectedNumberOfRequests += recentBloomFilterFalsePositives() + 20;
         }
 
-        long hits = metrics.hits.getCount();
-        long requests = metrics.requests.getCount();
+        long hits = metrics.hits();
+        long requests = metrics.requests();
         assertEquals(0, hits);
         assertEquals(sstableImplCachesKeys ? expectedNumberOfRequests : 0, requests);
 
@@ -388,8 +388,8 @@ public class KeyCacheCqlTest extends CQLTester
         }
 
         metrics = CacheService.instance.keyCache.getMetrics();
-        hits = metrics.hits.getCount();
-        requests = metrics.requests.getCount();
+        hits = metrics.hits();
+        requests = metrics.requests();
         assertEquals(sstableImplCachesKeys ? 200 : 0, hits);
         assertEquals(sstableImplCachesKeys ? expectedNumberOfRequests : 0, requests);
 
@@ -417,14 +417,14 @@ public class KeyCacheCqlTest extends CQLTester
     @Test
     public void testKeyCacheNonClusteredShallowIndexEntry() throws Throwable
     {
-        DatabaseDescriptor.setColumnIndexCacheSize(0);
+        DatabaseDescriptor.setColumnIndexCacheSizeInKiB(0);
         testKeyCacheNonClustered();
     }
 
     @Test
     public void testKeyCacheNonClusteredIndexInfoOnHeap() throws Throwable
     {
-        DatabaseDescriptor.setColumnIndexCacheSize(8);
+        DatabaseDescriptor.setColumnIndexCacheSizeInKiB(8);
         testKeyCacheNonClustered();
     }
 
@@ -448,8 +448,8 @@ public class KeyCacheCqlTest extends CQLTester
             expectedNumberOfRequests += recentBloomFilterFalsePositives() + 1;
         }
 
-        long hits = metrics.hits.getCount();
-        long requests = metrics.requests.getCount();
+        long hits = metrics.hits();
+        long requests = metrics.requests();
         assertEquals(0, hits);
         assertEquals(sstableImplCachesKeys ? 10 : 0, requests);
 
@@ -462,8 +462,8 @@ public class KeyCacheCqlTest extends CQLTester
             expectedNumberOfRequests += recentBloomFilterFalsePositives() + 1;
         }
 
-        hits = metrics.hits.getCount();
-        requests = metrics.requests.getCount();
+        hits = metrics.hits();
+        requests = metrics.requests();
         assertEquals(sstableImplCachesKeys ? 10 : 0, hits);
         assertEquals(sstableImplCachesKeys ? expectedNumberOfRequests : 0, requests);
     }
@@ -471,14 +471,14 @@ public class KeyCacheCqlTest extends CQLTester
     @Test
     public void testKeyCacheClusteredShallowIndexEntry() throws Throwable
     {
-        DatabaseDescriptor.setColumnIndexCacheSize(0);
+        DatabaseDescriptor.setColumnIndexCacheSizeInKiB(0);
         testKeyCacheClustered();
     }
 
     @Test
     public void testKeyCacheClusteredIndexInfoOnHeap() throws Throwable
     {
-        DatabaseDescriptor.setColumnIndexCacheSize(8);
+        DatabaseDescriptor.setColumnIndexCacheSizeInKiB(8);
         testKeyCacheClustered();
     }
 
@@ -499,8 +499,8 @@ public class KeyCacheCqlTest extends CQLTester
         }
 
         CacheMetrics metrics = CacheService.instance.keyCache.getMetrics();
-        long hits = metrics.hits.getCount();
-        long requests = metrics.requests.getCount();
+        long hits = metrics.hits();
+        long requests = metrics.requests();
         assertEquals(0, hits);
         assertEquals(sstableImplCachesKeys ? 10 : 0, requests);
 
@@ -511,8 +511,8 @@ public class KeyCacheCqlTest extends CQLTester
         }
 
         metrics = CacheService.instance.keyCache.getMetrics();
-        hits = metrics.hits.getCount();
-        requests = metrics.requests.getCount();
+        hits = metrics.hits();
+        requests = metrics.requests();
         assertEquals(sstableImplCachesKeys ? 10 : 0, hits);
         assertEquals(sstableImplCachesKeys ? 20 : 0, requests);
 
@@ -527,8 +527,8 @@ public class KeyCacheCqlTest extends CQLTester
         }
 
         metrics = CacheService.instance.keyCache.getMetrics();
-        hits = metrics.hits.getCount();
-        requests = metrics.requests.getCount();
+        hits = metrics.hits();
+        requests = metrics.requests();
         assertEquals(sstableImplCachesKeys ? 10 + 100 : 0, hits);
         assertEquals(sstableImplCachesKeys ? 20 + 100 : 0, requests);
 
@@ -542,8 +542,8 @@ public class KeyCacheCqlTest extends CQLTester
             }
         }
 
-        hits = metrics.hits.getCount();
-        requests = metrics.requests.getCount();
+        hits = metrics.hits();
+        requests = metrics.requests();
         assertEquals(sstableImplCachesKeys ? 110 + 4910 : 0, hits);
         assertEquals(sstableImplCachesKeys ? 120 + 5500 : 0, requests);
     }
@@ -608,10 +608,10 @@ public class KeyCacheCqlTest extends CQLTester
         CassandraMetricsRegistry.Metrics.getNames().forEach(CassandraMetricsRegistry.Metrics::remove);
         CacheService.instance.keyCache.clear();
         CacheMetrics metrics = CacheService.instance.keyCache.getMetrics();
-        Assert.assertEquals(0, metrics.entries.getValue().intValue());
-        Assert.assertEquals(0L, metrics.hits.getCount());
-        Assert.assertEquals(0L, metrics.requests.getCount());
-        Assert.assertEquals(0L, metrics.size.getValue().longValue());
+        Assert.assertEquals(0, metrics.entries());
+        Assert.assertEquals(0L, metrics.hits());
+        Assert.assertEquals(0L, metrics.requests());
+        Assert.assertEquals(0L, metrics.size());
     }
 
     private static void triggerBlockingFlush(Index index) throws Exception

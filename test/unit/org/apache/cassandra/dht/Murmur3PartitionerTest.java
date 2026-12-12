@@ -80,6 +80,17 @@ public class Murmur3PartitionerTest extends PartitionerTestCase
     }
 
     @Test
+    public void testFromLongValue()
+    {
+        qt().forAll(longs().between(Long.MIN_VALUE + 1, Long.MAX_VALUE))
+            .check(token -> {
+                Token fromLongValue = Murmur3Partitioner.instance.getTokenFactory().fromLongValue(token);
+                Token constructed = new Murmur3Partitioner.LongToken(token);
+                return constructed.equals(fromLongValue);
+            });
+    }
+
+    @Test
     public void testNextValidToken()
     {
         Token token = new Murmur3Partitioner.LongToken(1);

@@ -17,67 +17,276 @@
  */
 package org.apache.cassandra.io.sstable.filter;
 
+import com.codahale.metrics.Meter;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.utils.BloomFilter;
+import org.apache.cassandra.utils.FilterFactory;
+
 import java.util.concurrent.atomic.AtomicLong;
 
-import org.apache.cassandra.metrics.ThreadLocalCounter;
-
-public class BloomFilterTracker
+public abstract class BloomFilterTracker
 {
-    private final ThreadLocalCounter falsePositiveCount = new ThreadLocalCounter();
-    private final ThreadLocalCounter truePositiveCount = new ThreadLocalCounter();
-    private final ThreadLocalCounter trueNegativeCount = new ThreadLocalCounter();
-    private final AtomicLong lastFalsePositiveCount = new AtomicLong();
-    private final AtomicLong lastTruePositiveCount = new AtomicLong();
-    private final AtomicLong lastTrueNegativeCount = new AtomicLong();
+    public abstract void addFalsePositive();
+    public abstract void addTruePositive();
+    public abstract void addTrueNegative();
+    /**
+     * Count a lookup that uses {@link FilterFactory#AlwaysPresentForLazyLoading}.
+     */
+    public abstract void addLazyBloomFilterHit();
+    /**
+     * Count a lookup that uses a loaded {@link BloomFilter}.
+     */
+    public abstract void addLoadedBloomFilterHit();
+    /**
+     * Count a lookup that uses {@link FilterFactory#AlwaysPresent} due to lazy bloom filter
+     * loading failure or due to reaching bloom filter memory limit.
+     */
+    public abstract void addPassThroughBloomFilterHit();
+    public abstract long getFalsePositiveCount();
+    public abstract long getRecentFalsePositiveCount();
+    public abstract double getRecentFalsePositiveRate();
+    public abstract long getTruePositiveCount();
+    public abstract long getRecentTruePositiveCount();
+    public abstract double getRecentTruePositiveRate();
+    public abstract long getTrueNegativeCount();
+    public abstract long getRecentTrueNegativeCount();
+    public abstract double getRecentTrueNegativeRate();
+    public abstract long getLazyBloomFilterHitCount();
+    public abstract long getLoadedBloomFilterHitCount();
+    public abstract long getPassThroughBloomFilterHitCount();
 
-    public void addFalsePositive()
+    public static BloomFilterTracker createNoopTracker()
     {
-        falsePositiveCount.inc();
+        return NoopBloomFilterTracker.instance;
     }
 
-    public void addTruePositive()
+    public static BloomFilterTracker createMeterTracker()
     {
-        truePositiveCount.inc();
+        return new MeterBloomFilterTracker();
     }
 
-    public void addTrueNegative()
+    private static class MeterBloomFilterTracker extends BloomFilterTracker
     {
-        trueNegativeCount.inc();
+        private final Meter falsePositiveCount = new Meter();
+        private final Meter truePositiveCount = new Meter();
+        private final Meter trueNegativeCount = new Meter();
+        private final Meter lazyBloomFilterHitCount = new Meter();
+        private final Meter loadedBloomFilterHitCount = new Meter();
+        private final Meter passThroughBloomFilterHitCount = new Meter();
+        private final AtomicLong lastFalsePositiveCount = new AtomicLong();
+        private final AtomicLong lastTruePositiveCount = new AtomicLong();
+        private final AtomicLong lastTrueNegativeCount = new AtomicLong();
+
+        @Override
+        public void addFalsePositive()
+        {
+            falsePositiveCount.mark();
+        }
+
+        @Override
+        public void addTruePositive()
+        {
+            truePositiveCount.mark();
+        }
+
+        @Override
+        public void addTrueNegative()
+        {
+            trueNegativeCount.mark();
+        }
+
+        @Override
+        public void addLazyBloomFilterHit()
+        {
+            lazyBloomFilterHitCount.mark();
+        }
+
+        @Override
+        public void addLoadedBloomFilterHit()
+        {
+            loadedBloomFilterHitCount.mark();
+        }
+
+        @Override
+        public void addPassThroughBloomFilterHit()
+        {
+            passThroughBloomFilterHitCount.mark();
+        }
+
+        @Override
+        public long getFalsePositiveCount()
+        {
+            return falsePositiveCount.getCount();
+        }
+
+        public long getRecentFalsePositiveCount()
+        {
+            long fpc = getFalsePositiveCount();
+            long last = lastFalsePositiveCount.getAndSet(fpc);
+            return fpc - last;
+        }
+
+        @Override
+        public double getRecentFalsePositiveRate()
+        {
+            return falsePositiveCount.getFifteenMinuteRate();
+        }
+
+        @Override
+        public long getTruePositiveCount()
+        {
+            return truePositiveCount.getCount();
+        }
+
+        public long getRecentTruePositiveCount()
+        {
+            long tpc = getTruePositiveCount();
+            long last = lastTruePositiveCount.getAndSet(tpc);
+            return tpc - last;
+        }
+
+        @Override
+        public double getRecentTruePositiveRate()
+        {
+            return truePositiveCount.getFifteenMinuteRate();
+        }
+
+        @Override
+        public long getTrueNegativeCount()
+        {
+            return trueNegativeCount.getCount();
+        }
+
+        public long getRecentTrueNegativeCount()
+        {
+            long tnc = getTrueNegativeCount();
+            long last = lastTrueNegativeCount.getAndSet(tnc);
+            return tnc - last;
+        }
+        @Override
+        public double getRecentTrueNegativeRate()
+        {
+            return trueNegativeCount.getFifteenMinuteRate();
+        }
+
+        @Override
+        public long getLazyBloomFilterHitCount()
+        {
+            return lazyBloomFilterHitCount.getCount();
+        }
+
+        @Override
+        public long getLoadedBloomFilterHitCount()
+        {
+            return loadedBloomFilterHitCount.getCount();
+        }
+
+        @Override
+        public long getPassThroughBloomFilterHitCount()
+        {
+            return passThroughBloomFilterHitCount.getCount();
+        }
     }
 
-    public long getFalsePositiveCount()
+    /**
+     * Bloom filter tracker that does nothing and always returns 0 for all counters.
+     *
+     * Bloom Filter tracking is managed on the CFS level, so there is no reason to count anything if an SSTable does not
+     * belong (yet) to a CFS. This tracker is used initially on SSTableReaders and is overwritten during setup
+     * in {@link SSTableReader#setupOnline()} or {@link SSTableReader#setupOnline(ColumnFamilyStore)}}.
+     */
+    private static class NoopBloomFilterTracker extends BloomFilterTracker
     {
-        return falsePositiveCount.getCount();
-    }
+        static final NoopBloomFilterTracker instance = new NoopBloomFilterTracker();
 
-    public long getRecentFalsePositiveCount()
-    {
-        long fpc = getFalsePositiveCount();
-        long last = lastFalsePositiveCount.getAndSet(fpc);
-        return fpc - last;
-    }
+        @Override
+        public void addFalsePositive() {}
 
-    public long getTruePositiveCount()
-    {
-        return truePositiveCount.getCount();
-    }
+        @Override
+        public void addTruePositive() {}
 
-    public long getRecentTruePositiveCount()
-    {
-        long tpc = getTruePositiveCount();
-        long last = lastTruePositiveCount.getAndSet(tpc);
-        return tpc - last;
-    }
+        @Override
+        public void addTrueNegative() {}
 
-    public long getTrueNegativeCount()
-    {
-        return trueNegativeCount.getCount();
-    }
+        @Override
+        public void addLazyBloomFilterHit() {}
 
-    public long getRecentTrueNegativeCount()
-    {
-        long tnc = getTrueNegativeCount();
-        long last = lastTrueNegativeCount.getAndSet(tnc);
-        return tnc - last;
+        @Override
+        public void addLoadedBloomFilterHit() {}
+
+        @Override
+        public void addPassThroughBloomFilterHit() {}
+
+        @Override
+        public long getFalsePositiveCount()
+        {
+            return 0;
+        }
+
+        @Override
+        public long getRecentFalsePositiveCount()
+        {
+            return 0;
+        }
+        
+        @Override
+        public double getRecentFalsePositiveRate()
+        {
+            return 0;
+        }
+
+        @Override
+        public long getTruePositiveCount()
+        {
+            return 0;
+        }
+
+        @Override
+        public long getRecentTruePositiveCount()
+        {
+            return 0;
+        }
+        @Override
+        public double getRecentTruePositiveRate()
+        {
+            return 0;
+        }
+
+        @Override
+        public long getTrueNegativeCount()
+        {
+            return 0;
+        }
+
+        @Override
+        public long getRecentTrueNegativeCount()
+        {
+            return 0;
+        }
+
+        @Override
+        public double getRecentTrueNegativeRate()
+        {
+            return 0;
+        }
+
+        @Override
+        public long getLazyBloomFilterHitCount()
+        {
+            return 0;
+        }
+
+        @Override
+        public long getLoadedBloomFilterHitCount()
+        {
+            return 0;
+        }
+
+        @Override
+        public long getPassThroughBloomFilterHitCount()
+        {
+            return 0;
+        }
     }
 }

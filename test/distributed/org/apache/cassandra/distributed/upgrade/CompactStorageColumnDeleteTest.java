@@ -34,8 +34,8 @@ public class CompactStorageColumnDeleteTest extends UpgradeTestBase
         new TestCase()
         .nodes(2)
         .nodesToUpgrade(2)
-        .withConfig(c -> c.with(Feature.GOSSIP))
         .upgradesToCurrentFrom(v40)
+        .withConfig(c -> c.with(Feature.GOSSIP))
         .setup((cluster) -> {
             cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH COMPACT STORAGE");
         })

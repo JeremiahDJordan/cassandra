@@ -70,6 +70,7 @@ public interface SingleNodeSequences
 
         ClusterMetadata metadata = ClusterMetadata.current();
         checkCanDecommission(metadata);
+        StorageService.instance.checkNoKeptBatches();
         logger.debug("DECOMMISSIONING");
 
         metadata = ReconfigureCMS.maybeReconfigureCMS(metadata, getBroadcastAddressAndPort());

@@ -26,13 +26,14 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 
 import org.apache.cassandra.cql3.CQLTester;
-import org.apache.cassandra.db.compaction.CompactionInfo;
+import org.apache.cassandra.db.compaction.AbstractTableOperation;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.exceptions.TruncateException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.NonThrowingCloseable;
 
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 import static org.junit.Assert.assertFalse;
@@ -55,17 +56,16 @@ public class TruncateBlockingTest extends CQLTester
 
         // Register a P0-priority compaction holder for this table to force
         // runWithCompactionsDisabled to return null immediately.
-        CompactionInfo.Holder holder = new CompactionInfo.Holder()
+        AbstractTableOperation holder = new AbstractTableOperation()
         {
-            public CompactionInfo getCompactionInfo()
+            public OperationProgress getProgress()
             {
-                return new CompactionInfo(cfs.metadata(),
-                                          OperationType.P0,
-                                          0,
-                                          100,
-                                          100,
-                                          nextTimeUUID(),
-                                          Collections.emptySet());
+                return new OperationProgress(cfs.metadata(),
+                        OperationType.P0,
+                        0,
+                        100,
+                        nextTimeUUID(),
+                        Collections.emptySet());
             }
 
             public boolean isGlobal()
@@ -74,7 +74,7 @@ public class TruncateBlockingTest extends CQLTester
             }
         };
 
-        CompactionManager.instance.active.beginCompaction(holder);
+        NonThrowingCloseable holderCloseable = CompactionManager.instance.active.onOperationStart(holder);
         try
         {
             Assertions.assertThatThrownBy(cfs::truncateBlocking)
@@ -90,7 +90,7 @@ public class TruncateBlockingTest extends CQLTester
         }
         finally
         {
-            CompactionManager.instance.active.finishCompaction(holder);
+            holderCloseable.close();
         }
     }
 
@@ -112,7 +112,7 @@ public class TruncateBlockingTest extends CQLTester
         SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
 
         // Mark the sstable as compacting directly in the tracker, without registering a
-        // CompactionInfo.Holder. There is nothing for interruptCompactionForCFs to stop, so
+        // table operation. There is nothing for interruptCompactionForCFs to stop, so
         // runWithCompactionsDisabled falls through to waitForCessation, then finds the sstable
         // still in the compacting set and returns null.
         try (LifecycleTransaction txn = cfs.getTracker().tryModify(sstable, OperationType.ANTICOMPACTION))
@@ -145,17 +145,16 @@ public class TruncateBlockingTest extends CQLTester
         ColumnFamilyStore indexCfs = baseCfs.indexManager.getAllIndexColumnFamilyStores().iterator().next();
 
         // Register a P0-priority compaction holder for the index cfs to force truncateBlocking to fail.
-        CompactionInfo.Holder holder = new CompactionInfo.Holder()
+        AbstractTableOperation holder = new AbstractTableOperation()
         {
-            public CompactionInfo getCompactionInfo()
+            public OperationProgress getProgress()
             {
-                return new CompactionInfo(indexCfs.metadata(),
-                                          OperationType.P0,
-                                          0,
-                                          100,
-                                          100,
-                                          nextTimeUUID(),
-                                          Collections.emptySet());
+                return new OperationProgress(indexCfs.metadata(),
+                        OperationType.P0,
+                        0,
+                        100,
+                        nextTimeUUID(),
+                        Collections.emptySet());
             }
 
             public boolean isGlobal()
@@ -164,7 +163,7 @@ public class TruncateBlockingTest extends CQLTester
             }
         };
 
-        CompactionManager.instance.active.beginCompaction(holder);
+        NonThrowingCloseable holderCloseable = CompactionManager.instance.active.onOperationStart(holder);
         try
         {
             RuntimeException scrubFailure = new RuntimeException("original scrub failure");
@@ -174,7 +173,7 @@ public class TruncateBlockingTest extends CQLTester
         }
         finally
         {
-            CompactionManager.instance.active.finishCompaction(holder);
+            holderCloseable.close();
         }
     }
 
@@ -190,17 +189,16 @@ public class TruncateBlockingTest extends CQLTester
 
         // Register a P0-priority compaction holder for this table to force runWithCompactionsDisabled
         // to return null
-        CompactionInfo.Holder holder = new CompactionInfo.Holder()
+        AbstractTableOperation holder = new AbstractTableOperation()
         {
-            public CompactionInfo getCompactionInfo()
+            public OperationProgress getProgress()
             {
-                return new CompactionInfo(cfs.metadata(),
-                                          OperationType.P0,
-                                          0,
-                                          100,
-                                          100,
-                                          nextTimeUUID(),
-                                          Collections.emptySet());
+                return new OperationProgress(cfs.metadata(),
+                        OperationType.P0,
+                        0,
+                        100,
+                        nextTimeUUID(),
+                        Collections.emptySet());
             }
 
             public boolean isGlobal()
@@ -209,7 +207,7 @@ public class TruncateBlockingTest extends CQLTester
             }
         };
 
-        CompactionManager.instance.active.beginCompaction(holder);
+        NonThrowingCloseable holderCloseable = CompactionManager.instance.active.onOperationStart(holder);
         try
         {
             // mutateSSTableRepairedState should report the null runWithCompactionsDisabled result as a
@@ -220,7 +218,7 @@ public class TruncateBlockingTest extends CQLTester
         }
         finally
         {
-            CompactionManager.instance.active.finishCompaction(holder);
+            holderCloseable.close();
         }
     }
 }

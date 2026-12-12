@@ -19,25 +19,29 @@ package org.apache.cassandra.index.sai.cql.types;
 
 import java.util.Collection;
 
-import org.junit.BeforeClass;
+import org.junit.Test;
+import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
-import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.index.sai.disk.format.Version;
 
+@RunWith(Parameterized.class)
 public class InetTest extends IndexingTypeSupport
 {
-    // TODO: Disable coordinator execution because we know SAI indexing for inet works differently than RowFilter,
-    // which can wrongly discard rows in the coordinator. This is reported in CASSANDRA-19492, and we should enable
-    // distributed execution again once we have a fix.
-    @BeforeClass
-    public static void disableCoordinatorExecution()
-    {
-        CQLTester.disableCoordinatorExecution();
-    }
-
-    @Parameterized.Parameters(name = "dataset={0},wide={1},scenario={2}")
+    @Parameterized.Parameters(name = "version={0},dataset={1},wide={2},scenario={3}")
     public static Collection<Object[]> generateParameters()
     {
         return generateParameters(new DataSet.InetDataSet());
+    }
+
+    public InetTest(Version version, DataSet<?> dataset, boolean widePartitions, Scenario scenario)
+    {
+        super(version, dataset, widePartitions, scenario);
+    }
+
+    @Test
+    public void test() throws Throwable
+    {
+        runIndexQueryScenarios();
     }
 }

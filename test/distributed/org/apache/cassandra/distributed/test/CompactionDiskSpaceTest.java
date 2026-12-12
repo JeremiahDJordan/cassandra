@@ -36,7 +36,7 @@ import org.junit.Test;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
-import org.apache.cassandra.db.compaction.ActiveCompactions;
+import org.apache.cassandra.db.compaction.ActiveOperations;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.io.util.File;
@@ -114,7 +114,7 @@ public class CompactionDiskSpaceTest extends TestBaseImpl
         static File sstableDir;
         public static void install(ClassLoader cl, Integer node)
         {
-            new ByteBuddy().rebase(ActiveCompactions.class)
+            new ByteBuddy().rebase(ActiveOperations.class)
                            .method(named("estimatedRemainingWriteToDiskBytes"))
                            .intercept(MethodDelegation.to(BB.class))
                            .make()

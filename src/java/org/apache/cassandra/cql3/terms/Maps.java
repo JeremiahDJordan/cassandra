@@ -20,6 +20,7 @@ package org.apache.cassandra.cql3.terms;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -82,6 +83,9 @@ public final class Maps
     public static <T extends AssignmentTestable> AssignmentTestable.TestResult testMapAssignment(ColumnSpecification receiver,
                                                                                                  List<Pair<T, T>> entries)
     {
+        if (!(receiver.type.unwrap() instanceof MapType))
+            return AssignmentTestable.TestResult.NOT_ASSIGNABLE;
+
         ColumnSpecification keySpec = keySpecOf(receiver);
         ColumnSpecification valueSpec = valueSpecOf(receiver);
 
@@ -140,30 +144,29 @@ public final class Maps
         AbstractType<?> valueType = null;
         for (Pair<T, T> entry : entries)
         {
-            if (keyType == null)
-                keyType = mapper.apply(entry.left);
-            if (valueType == null)
-                valueType = mapper.apply(entry.right);
-            if (keyType != null && valueType != null)
-                return MapType.getInstance(keyType, valueType, false);
+            keyType = Lists.selectElementType(keyType, mapper.apply(entry.left));
+            valueType = Lists.selectElementType(valueType, mapper.apply(entry.right));
         }
+
+        if (keyType != null && valueType != null)
+            return MapType.getInstance(keyType.freeze(), valueType.freeze(), false);
         return null;
     }
 
     public static <T> MapType<?, ?> getPreferredCompatibleType(List<Pair<T, T>> entries,
                                                                java.util.function.Function<T, AbstractType<?>> mapper)
     {
-        Set<AbstractType<?>> keyTypes = entries.stream().map(Pair::left).map(mapper).filter(Objects::nonNull).collect(Collectors.toSet());
+        Set<AbstractType<?>> keyTypes = entries.stream().map(Pair::left).map(mapper).filter(Objects::nonNull).collect(Collectors.toCollection(LinkedHashSet::new));
         AbstractType<?> keyType = AssignmentTestable.getCompatibleTypeIfKnown(keyTypes);
         if (keyType == null)
             return null;
 
-        Set<AbstractType<?>> valueTypes = entries.stream().map(Pair::right).map(mapper).filter(Objects::nonNull).collect(Collectors.toSet());
+        Set<AbstractType<?>> valueTypes = entries.stream().map(Pair::right).map(mapper).filter(Objects::nonNull).collect(Collectors.toCollection(LinkedHashSet::new));
         AbstractType<?> valueType = AssignmentTestable.getCompatibleTypeIfKnown(valueTypes);
         if (valueType == null)
             return null;
 
-        return  MapType.getInstance(keyType, valueType, false);
+        return  MapType.getInstance(keyType.freeze(), valueType.freeze(), false);
     }
 
     public static class Literal extends Term.Raw

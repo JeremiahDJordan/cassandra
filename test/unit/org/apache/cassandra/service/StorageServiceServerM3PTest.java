@@ -18,7 +18,6 @@
 
 package org.apache.cassandra.service;
 
-
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -48,10 +47,10 @@ public class StorageServiceServerM3PTest
         cleanup();
         ServerTestUtils.prepareServerNoRegister();
         StorageService.instance.initServer();
-        for (String path : DatabaseDescriptor.getAllDataFileLocations())
+        for (File file : DatabaseDescriptor.getAllDataFileLocations())
         {
             // verify that storage directories are there.
-            assertTrue(new File(path).exists());
+            assertTrue(file.exists());
         }
         // a proper test would be to call decommission here, but decommission() mixes both shutdown and datatransfer
         // calls.  This test is only interested in the shutdown-related items which a properly handled by just

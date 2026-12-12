@@ -24,6 +24,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
+import javax.annotation.Nullable;
+
 import com.google.common.collect.ImmutableList;
 
 import org.apache.commons.lang3.builder.ToStringBuilder;
@@ -136,6 +138,7 @@ public abstract class QueryOptions implements RealTimeFunctionContext
         return new OptionsWithPageSize(options, pageSize);
     }
 
+    public abstract void updateConsistency(ConsistencyLevel updatedLevel);
     public abstract ConsistencyLevel getConsistency();
     public abstract List<ByteBuffer> getValues();
 
@@ -248,9 +251,10 @@ public abstract class QueryOptions implements RealTimeFunctionContext
     }
 
     /**  Serial consistency for conditional updates. */
-    public ConsistencyLevel getSerialConsistency()
+    public ConsistencyLevel getSerialConsistency(@Nullable QueryState state)
     {
-        return getSpecificOptions().serialConsistency;
+        ConsistencyLevel cl = getSpecificOptions().serialConsistency;
+        return cl != null ? cl : ConsistencyLevel.defaultSerialConsistency(state);
     }
 
     public long getTimestamp(QueryState state)
@@ -387,7 +391,7 @@ public abstract class QueryOptions implements RealTimeFunctionContext
 
     static class DefaultQueryOptions extends QueryOptions
     {
-        private final ConsistencyLevel consistency;
+        private volatile ConsistencyLevel consistency;
         private List<ByteBuffer> values; // initialized on demand
         private final byte[][] valuesAsByteArray;
         private final boolean isByteArrayGetSupported;
@@ -409,6 +413,12 @@ public abstract class QueryOptions implements RealTimeFunctionContext
             this.skipMetadata = skipMetadata;
             this.options = options;
             this.protocolVersion = protocolVersion;
+        }
+
+        @Override
+        public void updateConsistency(ConsistencyLevel updatedLevel)
+        {
+            consistency = updatedLevel;
         }
 
         public ConsistencyLevel getConsistency()
@@ -484,6 +494,11 @@ public abstract class QueryOptions implements RealTimeFunctionContext
         public List<ByteBuffer> getValues()
         {
             return this.wrapped.getValues();
+        }
+
+        public void updateConsistency(ConsistencyLevel updatedLevel)
+        {
+            wrapped.updateConsistency(updatedLevel);
         }
 
         public ConsistencyLevel getConsistency()
@@ -663,7 +678,7 @@ public abstract class QueryOptions implements RealTimeFunctionContext
         {
             this.pageSize = pageSize;
             this.state = state;
-            this.serialConsistency = serialConsistency == null ? ConsistencyLevel.SERIAL : serialConsistency;
+            this.serialConsistency = serialConsistency;
             this.timestamp = timestamp;
             this.keyspace = keyspace;
             this.nowInSeconds = nowInSeconds;
@@ -691,7 +706,28 @@ public abstract class QueryOptions implements RealTimeFunctionContext
             KEYSPACE,
             NOW_IN_SECONDS,
             ELIGIBLE_FOR_ARTIFICIAL_LATENCY,
-            PAGE_SIZE_IN_BYTES;
+            PAGE_SIZE_IN_BYTES,
+            UNUSED_11,
+            UNUSED_12,
+            UNUSED_13,
+            UNUSED_14,
+            UNUSED_15,
+            UNUSED_16,
+            UNUSED_17,
+            UNUSED_18,
+            UNUSED_19,
+            UNUSED_20,
+            UNUSED_21,
+            UNUSED_22,
+            UNUSED_23,
+            UNUSED_24,
+            UNUSED_25,
+            UNUSED_26,
+            UNUSED_27,
+            UNUSED_28,
+            UNUSED_29,
+            PAGE_SIZE_IN_BYTES,
+            UNUSED_31;
 
             private final int mask;
 
@@ -764,7 +800,7 @@ public abstract class QueryOptions implements RealTimeFunctionContext
                                             : PageSize.inRows(body.readInt())
                                           : PageSize.NONE;
                 PagingState pagingState = Flag.contains(flags, Flag.PAGING_STATE) ? PagingState.deserialize(CBUtil.readValueNoCopy(body), version) : null;
-                ConsistencyLevel serialConsistency = Flag.contains(flags, Flag.SERIAL_CONSISTENCY) ? CBUtil.readConsistencyLevel(body) : ConsistencyLevel.SERIAL;
+                ConsistencyLevel serialConsistency = Flag.contains(flags, Flag.SERIAL_CONSISTENCY) ? CBUtil.readConsistencyLevel(body) : null;
                 long timestamp = Long.MIN_VALUE;
                 if (Flag.contains(flags, Flag.TIMESTAMP))
                 {
@@ -801,7 +837,7 @@ public abstract class QueryOptions implements RealTimeFunctionContext
             if (Flag.contains(flags, Flag.PAGING_STATE))
                 CBUtil.writeValue(options.getPagingState().serialize(version), dest);
             if (Flag.contains(flags, Flag.SERIAL_CONSISTENCY))
-                CBUtil.writeConsistencyLevel(options.getSerialConsistency(), dest);
+                CBUtil.writeConsistencyLevel(options.getSerialConsistency(null), dest);
             if (Flag.contains(flags, Flag.TIMESTAMP))
                 dest.writeLong(options.getSpecificOptions().timestamp);
             if (Flag.contains(flags, Flag.KEYSPACE))
@@ -830,7 +866,7 @@ public abstract class QueryOptions implements RealTimeFunctionContext
             if (Flag.contains(flags, Flag.PAGING_STATE))
                 size += CBUtil.sizeOfValue(options.getPagingState().serializedSize(version));
             if (Flag.contains(flags, Flag.SERIAL_CONSISTENCY))
-                size += CBUtil.sizeOfConsistencyLevel(options.getSerialConsistency());
+                size += CBUtil.sizeOfConsistencyLevel(options.getSerialConsistency(null));
             if (Flag.contains(flags, Flag.TIMESTAMP))
                 size += 8;
             if (Flag.contains(flags, Flag.KEYSPACE))
@@ -852,7 +888,7 @@ public abstract class QueryOptions implements RealTimeFunctionContext
                 flags = Flag.add(flags, Flag.PAGE_SIZE);
             if (options.getPagingState() != null)
                 flags = Flag.add(flags, Flag.PAGING_STATE);
-            if (options.getSerialConsistency() != ConsistencyLevel.SERIAL)
+            if (options.getSpecificOptions().serialConsistency != null)
                 flags = Flag.add(flags, Flag.SERIAL_CONSISTENCY);
             if (options.getSpecificOptions().timestamp != Long.MIN_VALUE)
                 flags = Flag.add(flags, Flag.TIMESTAMP);

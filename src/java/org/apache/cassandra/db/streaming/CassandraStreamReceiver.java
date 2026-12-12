@@ -20,8 +20,10 @@ package org.apache.cassandra.db.streaming;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.locks.Lock;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
@@ -36,16 +38,22 @@ import accord.primitives.TxnId;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.WriteOptions;
+import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.lifecycle.StreamingLifecycleTransaction;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.ThrottledUnfilteredIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.SSTableTxnSingleStreamWriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -90,6 +98,9 @@ public class CassandraStreamReceiver implements StreamReceiver
     private final boolean requiresWritePath;
 
     private final List<Range<Token>> ranges;
+    // The SSTable-attached indexes when this receiver is created, before its SSTable writers: the flush observers of
+    // those writers write the components of these indexes, but not those of an index created later.
+    private final Set<Index> sstableAttachedIndexesAtStart;
 
 
     public CassandraStreamReceiver(ColumnFamilyStore cfs, StreamSession session, List<Range<Token>> ranges, int totalFiles)
@@ -102,6 +113,7 @@ public class CassandraStreamReceiver implements StreamReceiver
         this.ranges = ranges;
         this.sstables = new ArrayList<>(totalFiles);
         this.requiresWritePath = requiresWritePath(cfs);
+        this.sstableAttachedIndexesAtStart = cfs.indexManager.listSSTableAttachedIndexes();
     }
 
     public static CassandraStreamReceiver fromReceiver(StreamReceiver receiver)
@@ -157,7 +169,7 @@ public class CassandraStreamReceiver implements StreamReceiver
 
     private boolean hasCDC(ColumnFamilyStore cfs)
     {
-        return cfs.metadata().params.cdc;
+        return DatabaseDescriptor.isCDCEnabled() && cfs.metadata().params.cdc;
     }
 
     // returns true if it is a cdc table and cdc on repair is enabled.
@@ -183,6 +195,36 @@ public class CassandraStreamReceiver implements StreamReceiver
                || (session.streamOperation().requiresViewBuild() && hasViews(cfs) && DatabaseDescriptor.isMaterializedViewsOnRepairEnabled());
     }
 
+    /**
+     * The given partition of an sstable holding data with a TTL, with stats that say that it may hold such data. Each
+     * partition reports the stats of the whole sstable, whose min TTL counts its data without TTL, so when the sstable
+     * also holds such data, a partition reports no data with a TTL, even one holding only data with a TTL, and the
+     * memtable it is written to would take it as holding none (see
+     * {@link org.apache.cassandra.db.memtable.Memtable#hasExpiringData}). Any TTL is at least 1.
+     */
+    private static UnfilteredRowIterator withExpiringDataStats(UnfilteredRowIterator partition)
+    {
+        EncodingStats stats = partition.stats();
+        if (stats.minTTL != EncodingStats.NO_STATS.minTTL)
+            return partition;
+
+        EncodingStats expiringStats = new EncodingStats(stats.minTimestamp, stats.minLocalDeletionTime, 1);
+        return new WrappingUnfilteredRowIterator()
+        {
+            @Override
+            public UnfilteredRowIterator wrapped()
+            {
+                return partition;
+            }
+
+            @Override
+            public EncodingStats stats()
+            {
+                return expiringStats;
+            }
+        };
+    }
+
     private void sendThroughWritePath(ColumnFamilyStore cfs, Collection<SSTableReader> readers)
     {
         boolean writeCDCCommitLog = cdcRequiresWriteCommitLog(cfs);
@@ -190,6 +232,8 @@ public class CassandraStreamReceiver implements StreamReceiver
         for (SSTableReader reader : readers)
         {
             Keyspace ks = Keyspace.open(reader.getKeyspaceName());
+            WriteOptions opts = WriteOptions.forStreaming(session.streamOperation(), writeCDCCommitLog);
+            boolean hasExpiringData = reader.getMaxTTL() > LivenessInfo.NO_TTL;
             // When doing mutation-based repair we split each partition into smaller batches
             // ({@link Stream MAX_ROWS_PER_BATCH}) to avoid OOMing and generating heap pressure
             try (ISSTableScanner scanner = reader.getScanner();
@@ -202,10 +246,10 @@ public class CassandraStreamReceiver implements StreamReceiver
                     //
                     // If the CFS has CDC, however, these updates need to be written to the CommitLog
                     // so they get archived into the cdc_raw folder
-                    ks.apply(new Mutation(PartitionUpdate.fromIterator(throttledPartitions.next(), filter)),
-                             writeCDCCommitLog,
-                             true,
-                             false);
+                    UnfilteredRowIterator partition = throttledPartitions.next();
+                    if (hasExpiringData)
+                        partition = withExpiringDataStats(partition);
+                    ks.apply(new Mutation(PartitionUpdate.fromIterator(partition, filter)), opts);
                 }
             }
         }
@@ -247,18 +291,46 @@ public class CassandraStreamReceiver implements StreamReceiver
             }
             else
             {
-                // Validate SSTable-attached indexes that should have streamed in an already complete state. When we
-                // don't stream the entire SSTable, validation is unnecessary, as the indexes have just been written
-                // via the SSTable flush observer, and an error there would have aborted the streaming transaction.
-                if (receivedEntireSSTable)
-                    // If we do validate, any exception thrown doing so will also abort the streaming transaction:
-                    cfs.indexManager.validateSSTableAttachedIndexes(readers, true, true);
+                Lock addLock;
+                try
+                {
+                    // Validate the SSTable-attached indexes of entire SSTables. Otherwise, the flush observers have
+                    // written the indexes in sstableAttachedIndexesAtStart, so only the indexes created since are built.
+                    // Any exception thrown doing so fails the stream.
+                    addLock = cfs.indexManager.buildSSTableAttachedIndexesBeforeAdding(readers,
+                                                                                      receivedEntireSSTable ? Collections.emptySet() : sstableAttachedIndexesAtStart,
+                                                                                      receivedEntireSSTable,
+                                                                                      receivedEntireSSTable);
+                }
+                catch (Throwable t)
+                {
+                    // This fails the stream, but this task has already received all its files, so the session doesn't
+                    // abort the transaction, and the received SSTables would stay on disk until a restart.
+                    try
+                    {
+                        abort();
+                    }
+                    catch (Throwable t2)
+                    {
+                        t.addSuppressed(t2);
+                    }
+                    throw t;
+                }
 
-                finishTransaction();
+                try
+                {
+                    finishTransaction();
 
-                // add sstables (this will build non-SSTable-attached secondary indexes too, see CASSANDRA-10130)
-                logger.debug("[Stream #{}] Received {} sstables from {} ({})", session.planId(), readers.size(), session.peer, readers);
-                cfs.addSSTables(readers);
+                    // add sstables (this will build non-SSTable-attached secondary indexes too, see CASSANDRA-10130)
+                    logger.debug("[Stream #{}] Received {} sstables from {} ({})", session.planId(), readers.size(), session.peer, readers);
+                    cfs.addSSTables(readers, OperationType.STREAM);
+                }
+                finally
+                {
+                    addLock.unlock();
+                }
+                // An SSTable-attached index created since they were validated or built doesn't cover them.
+                cfs.indexManager.checkSSTableAttachedIndexesAfterAdding(readers);
 
                 //invalidate row and counter cache
                 if (cfs.isRowCacheEnabled() || cfs.metadata().isCounter())

@@ -25,7 +25,6 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
-import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
 
 public interface ShardTracker
@@ -39,12 +38,12 @@ public interface ShardTracker
 
     double shardSpanSize();
 
-    /**
-     * Advance to the given token (e.g. before writing a key). Returns true if this resulted in advancing to a new
-     * shard, and false otherwise.
-     */
+    /// Advance to the given token (e.g. before writing a key). Returns true if this resulted in advancing to a new
+    /// shard, and false otherwise.
     boolean advanceTo(Token nextToken);
 
+    /// Returns the number of shards tracked by this tracker. This is not necessarily the number of shards requested
+    /// when [ShardManager#boundaries] was called, because this requests the per-disk number.
     int count();
 
     /**
@@ -55,13 +54,14 @@ public interface ShardTracker
 
     double rangeSpanned(PartitionPosition first, PartitionPosition last);
 
+    /// The index of the shard this tracker is currently on, between `0` and `count() - 1`.
     int shardIndex();
 
-    default long shardAdjustedKeyCount(Set<SSTableReader> sstables)
+    default long shardAdjustedKeyCount(Set<? extends CompactionSSTable> sstables)
     {
         // Note: computationally non-trivial; can be optimized if we save start/stop shards and size per table.
         long shardAdjustedKeyCount = 0;
-        for (SSTableReader sstable : sstables)
+        for (CompactionSSTable sstable : sstables)
             shardAdjustedKeyCount += sstable.estimatedKeys() * fractionInShard(ShardManager.coveringRange(sstable));
         return shardAdjustedKeyCount;
     }

@@ -74,6 +74,7 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.Throwables;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 import static org.apache.cassandra.service.ActiveRepairService.UNREPAIRED_SSTABLE;
 
@@ -262,7 +263,7 @@ public class MockSchema
                 BtiTableReader reader = new BtiTableReader.Builder(descriptor).setComponents(components)
                                                                               .setTableMetadataRef(cfs.metadata)
                                                                               .setDataFile(fileHandle.sharedCopy())
-                                                                              .setPartitionIndex(new PartitionIndex(fileHandle.sharedCopy(), 0, 0, readerBounds(firstToken), readerBounds(lastToken)))
+                                                                              .setPartitionIndex(new PartitionIndex(fileHandle.sharedCopy(), 0, 0, readerBounds(firstToken), readerBounds(lastToken), ByteComparable.Version.OSS50))
                                                                               .setRowIndexFile(fileHandle.sharedCopy())
                                                                               .setFilter(FilterFactory.AlwaysPresent)
                                                                               .setMaxDataAge(1L)
@@ -372,9 +373,8 @@ public class MockSchema
     public static void cleanup()
     {
         // clean up data directory which are stored as data directory/keyspace/data files
-        for (String dirName : DatabaseDescriptor.getAllDataFileLocations())
+        for (File dir : DatabaseDescriptor.getAllDataFileLocations())
         {
-            File dir = new File(dirName);
             if (!dir.exists())
                 continue;
             String[] children = dir.tryListNames();

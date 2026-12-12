@@ -99,7 +99,8 @@ public class AbstractTypeByteSourceTest
     @Parameterized.Parameters(name = "version={0}")
     public static Iterable<ByteComparable.Version> versions()
     {
-        return ImmutableList.of(ByteComparable.Version.OSS50);
+        return ImmutableList.of(ByteComparable.Version.OSS41,
+                                ByteComparable.Version.OSS50);
     }
 
     private final ByteComparable.Version version;
@@ -302,6 +303,18 @@ public class AbstractTypeByteSourceTest
                   new BigDecimal(BigInteger.TEN.negate(), Integer.MIN_VALUE),
                   new BigDecimal(BigInteger.TEN, Integer.MAX_VALUE),
                   new BigDecimal(BigInteger.TEN.negate(), Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.ONE, Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.ONE.negate(), Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.valueOf(123), Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.valueOf(-123), Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.valueOf(12), Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.valueOf(-12), Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.valueOf(1234), Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.valueOf(-1234), Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.ONE, Integer.MAX_VALUE - 1),
+                  new BigDecimal(BigInteger.ONE.negate(), Integer.MAX_VALUE - 1),
+                  new BigDecimal(BigInteger.ONE, Integer.MIN_VALUE),
+                  new BigDecimal(BigInteger.ONE.negate(), Integer.MIN_VALUE),
                   new BigDecimal(BigInteger.TEN.pow(1000), Integer.MIN_VALUE),
                   new BigDecimal(BigInteger.TEN.pow(1000).negate(), Integer.MIN_VALUE),
                   new BigDecimal(BigInteger.TEN.pow(1000), Integer.MAX_VALUE),
@@ -739,8 +752,8 @@ public class AbstractTypeByteSourceTest
     {
         // Test how ReversedType handles null ByteSource.Peekable - here the choice of base type is important, as
         // the base type should also be able to handle null ByteSource.Peekable.
-        ReversedType<BigInteger> reversedVarintType = ReversedType.getInstance(IntegerType.instance);
-        ByteBuffer decodedNull = reversedVarintType.fromComparableBytes(null, ByteComparable.Version.OSS50);
+        ReversedType<BigInteger> reversedVarintType = (ReversedType<BigInteger>) ReversedType.getInstance(IntegerType.instance);
+        ByteBuffer decodedNull = reversedVarintType.fromComparableBytes(null, version);
         Assert.assertEquals(ByteBufferUtil.EMPTY_BYTE_BUFFER, decodedNull);
 
         // Test how ReversedType handles random data with some common and important base types.
@@ -776,7 +789,7 @@ public class AbstractTypeByteSourceTest
         Random prng = new Random();
         for (Map.Entry<AbstractType<?>, BiFunction<Random, Integer, ByteBuffer>> entry : bufferGeneratorByType.entrySet())
         {
-            ReversedType<?> reversedType = ReversedType.getInstance(entry.getKey());
+            ReversedType<?> reversedType = (ReversedType<?>) ReversedType.getInstance(entry.getKey());
             for (int length = 32; length <= 512; length *= 4)
             {
                 for (int i = 0; i < 100; ++i)
@@ -951,6 +964,57 @@ public class AbstractTypeByteSourceTest
             }
         }
         testValuesForType(tt, tuplesData.toArray(new ByteBuffer[0]));
+    }
+
+    @Test
+    public void testNullComponentMarker()
+    {
+        // The OSS50 bytes are those of Apache Cassandra 5.0.9; OSS41 and LEGACY mark null components with 0x3f.
+        ByteBuffer zero = Int32Type.instance.decompose(0);
+        ByteBuffer one = Int32Type.instance.decompose(1);
+        ByteBuffer empty = ByteBufferUtil.EMPTY_BYTE_BUFFER;
+        TupleType tuple = new TupleType(Arrays.asList(Int32Type.instance, Int32Type.instance, Int32Type.instance));
+        ByteBuffer tupleValue = tuple.pack(Arrays.asList(one, null, one));
+        assertNullComponentMarker(tuple, tupleValue, tupleValue,
+                                  "40800000013e408000000138", "40800000013f4080000001");
+        assertNullComponentMarker(ReversedType.getInstance(tuple), tupleValue, tupleValue,
+                                  "bf7ffffffec1bf7ffffffec7", "bf7ffffffec0bf7ffffffe");
+        ListType<Integer> list = ListType.getInstance(Int32Type.instance, false);
+        ByteBuffer listValue = list.pack(Arrays.asList(one, empty, one));
+        assertNullComponentMarker(list, listValue, listValue,
+                                  "40800000013e408000000138", "40800000013f408000000138");
+        SetType<Integer> set = SetType.getInstance(Int32Type.instance, false);
+        ByteBuffer setValue = set.pack(Arrays.asList(empty, one));
+        assertNullComponentMarker(set, setValue, setValue,
+                                  "3e408000000138", "3f408000000138");
+        MapType<Integer, Integer> map = MapType.getInstance(Int32Type.instance, Int32Type.instance, false);
+        ByteBuffer mapValue = map.pack(Arrays.asList(empty, one, zero, one, one, empty));
+        assertNullComponentMarker(map, mapValue, mapValue,
+                                  "3e40800000014080000000408000000140800000013e38",
+                                  "3f40800000014080000000408000000140800000013f38");
+        CompositeType composite = CompositeType.getInstance(Int32Type.instance, Int32Type.instance, Int32Type.instance);
+        ByteBuffer compositeValue = composite.decompose(1, null, 1);
+        assertNullComponentMarker(composite, compositeValue, compositeValue,
+                                  "40408000000140803e40804080000001408038", "40408000000140803f40804080000001408038");
+
+        Assert.assertEquals("40800000013f4080000001", toHex(tuple, tupleValue, ByteComparable.Version.LEGACY));
+        Assert.assertEquals("40800000013f408000000100", toHex(list, listValue, ByteComparable.Version.LEGACY));
+    }
+
+    private void assertNullComponentMarker(AbstractType<?> type, ByteBuffer value, ByteBuffer decoded, String oss50, String oss41)
+    {
+        String encoded = version == ByteComparable.Version.OSS50 ? oss50 : oss41;
+        Assert.assertEquals(encoded, toHex(type, value, version));
+        ByteSource.Peekable bytes = ByteSource.peekable(type.asComparableBytes(value, version));
+        ByteBuffer read = type.fromComparableBytes(bytes, version);
+        Assert.assertEquals(ByteBufferUtil.bytesToHex(decoded), ByteBufferUtil.bytesToHex(read));
+        Assert.assertEquals(encoded, toHex(type, read, version));
+    }
+
+    private static String toHex(AbstractType<?> type, ByteBuffer value, ByteComparable.Version version)
+    {
+        byte[] bytes = ByteSourceInverse.readBytes(type.asComparableBytes(value, version));
+        return ByteBufferUtil.bytesToHex(ByteBuffer.wrap(bytes));
     }
 
     @Test

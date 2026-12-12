@@ -46,7 +46,14 @@ public abstract class RebufferingInputStream extends DataInputStreamPlus impleme
 
     protected RebufferingInputStream(ByteBuffer buffer)
     {
-        Preconditions.checkArgument(buffer == null || buffer.order() == ByteOrder.BIG_ENDIAN, "Buffer must have BIG ENDIAN byte ordering");
+        this(buffer, true);
+    }
+
+    protected RebufferingInputStream(ByteBuffer buffer, boolean validateByteOrder)
+    {
+        if (validateByteOrder)
+            Preconditions.checkArgument(buffer == null || buffer.order() == ByteOrder.BIG_ENDIAN,
+                                        "Buffer must have BIG ENDIAN byte ordering");
         this.buffer = buffer;
     }
 
@@ -136,7 +143,7 @@ public abstract class RebufferingInputStream extends DataInputStreamPlus impleme
     }
 
     @DontInline
-    protected long readPrimitiveSlowly(int bytes) throws IOException
+    protected long readBigEndianPrimitiveSlowly(int bytes) throws IOException
     {
         long result = 0;
         for (int i = 0; i < bytes; i++)
@@ -147,6 +154,8 @@ public abstract class RebufferingInputStream extends DataInputStreamPlus impleme
     @Override
     public int skipBytes(int n) throws IOException
     {
+        // Note: This implementation works correctly with files that may have holes between buffers
+        // (see EncryptedChunkReader). If changing this code, make sure to account for that.
         if (n <= 0)
             return 0;
         int requested = n;
@@ -195,8 +204,10 @@ public abstract class RebufferingInputStream extends DataInputStreamPlus impleme
     {
         if (buffer.remaining() >= 2)
             return buffer.getShort();
-        else
-            return (short) readPrimitiveSlowly(2);
+        var result = (short) readBigEndianPrimitiveSlowly(2);
+        if (buffer.order() == ByteOrder.LITTLE_ENDIAN)
+            return Short.reverseBytes(result);
+        return result;
     }
 
     @Override
@@ -210,8 +221,10 @@ public abstract class RebufferingInputStream extends DataInputStreamPlus impleme
     {
         if (buffer.remaining() >= 2)
             return buffer.getChar();
-        else
-            return (char) readPrimitiveSlowly(2);
+        var result = (char) readBigEndianPrimitiveSlowly(2);
+        if (buffer.order() == ByteOrder.LITTLE_ENDIAN)
+            return Character.reverseBytes(result);
+        return result;
     }
 
     @Override
@@ -219,8 +232,10 @@ public abstract class RebufferingInputStream extends DataInputStreamPlus impleme
     {
         if (buffer.remaining() >= 4)
             return buffer.getInt();
-        else
-            return (int) readPrimitiveSlowly(4);
+        var result = (int) readBigEndianPrimitiveSlowly(4);
+        if (buffer.order() == ByteOrder.LITTLE_ENDIAN)
+            return Integer.reverseBytes(result);
+        return result;
     }
 
     @Override
@@ -228,8 +243,10 @@ public abstract class RebufferingInputStream extends DataInputStreamPlus impleme
     {
         if (buffer.remaining() >= 8)
             return buffer.getLong();
-        else
-            return readPrimitiveSlowly(8);
+        var result = readBigEndianPrimitiveSlowly(8);
+        if (buffer.order() == ByteOrder.LITTLE_ENDIAN)
+            return Long.reverseBytes(result);
+        return result;
     }
 
     @Override
@@ -299,8 +316,10 @@ public abstract class RebufferingInputStream extends DataInputStreamPlus impleme
     {
         if (buffer.remaining() >= 4)
             return buffer.getFloat();
-        else
-            return Float.intBitsToFloat((int)readPrimitiveSlowly(4));
+        var intBits = (int) readBigEndianPrimitiveSlowly(4);
+        if (buffer.order() == ByteOrder.LITTLE_ENDIAN)
+            intBits = Integer.reverseBytes(intBits);
+        return Float.intBitsToFloat(intBits);
     }
 
     @Override
@@ -308,8 +327,10 @@ public abstract class RebufferingInputStream extends DataInputStreamPlus impleme
     {
         if (buffer.remaining() >= 8)
             return buffer.getDouble();
-        else
-            return Double.longBitsToDouble(readPrimitiveSlowly(8));
+        var longBits = readBigEndianPrimitiveSlowly(8);
+        if (buffer.order() == ByteOrder.LITTLE_ENDIAN)
+            longBits = Long.reverseBytes(longBits);
+        return Double.longBitsToDouble(longBits);
     }
 
     @Override

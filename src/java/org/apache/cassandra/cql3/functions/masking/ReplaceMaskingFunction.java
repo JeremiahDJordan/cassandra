@@ -21,6 +21,7 @@ package org.apache.cassandra.cql3.functions.masking;
 import java.nio.ByteBuffer;
 import java.util.List;
 
+import org.apache.cassandra.cql3.AssignmentTestable;
 import org.apache.cassandra.cql3.FunctionContext;
 import org.apache.cassandra.cql3.functions.Arguments;
 import org.apache.cassandra.cql3.functions.FunctionArguments;
@@ -67,12 +68,13 @@ public class ReplaceMaskingFunction extends MaskingFunction
                                            FunctionParameter.sameAs(0, true, FunctionParameter.anyType(true)))
         {
             @Override
-            protected NativeFunction doGetOrCreateFunction(List<AbstractType<?>> argTypes, AbstractType<?> receiverType)
+            protected NativeFunction doGetOrCreateFunction(List<? extends AssignmentTestable> args, List<AbstractType<?>> argTypes, AbstractType<?> receiverType)
             {
                 AbstractType<?> replacedType = argTypes.get(0);
                 AbstractType<?> replacementType = argTypes.get(1);
 
-                assert replacedType == replacementType
+                // equal, not identical: inferring a type that isn't interned, like a tuple type, builds a new instance
+                assert replacedType.equals(replacementType)
                 : String.format("Both arguments should have the same type, but found %s(%s, %s)",
                                 name, replacedType.asCQL3Type(), replacementType.asCQL3Type());
 

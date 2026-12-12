@@ -17,7 +17,10 @@
  */
 package org.apache.cassandra.cql3.statements.schema;
 
+import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 import com.google.common.collect.ImmutableSet;
 
@@ -27,7 +30,7 @@ import org.apache.cassandra.auth.DataResource;
 import org.apache.cassandra.auth.FunctionResource;
 import org.apache.cassandra.auth.IResource;
 import org.apache.cassandra.auth.Permission;
-import org.apache.cassandra.cql3.CQLStatement;
+import org.apache.cassandra.cql3.statements.RawKeyspaceAwareStatement;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.exceptions.AlreadyExistsException;
 import org.apache.cassandra.locator.LocalStrategy;
@@ -45,15 +48,16 @@ import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
 
-public final class CreateKeyspaceStatement extends AlterSchemaStatement
+public final class CreateKeyspaceStatement extends AlterSchemaStatement implements AlterSchemaStatement.WithKeyspaceAttributes
 {
     private final KeyspaceAttributes attrs;
     private final boolean ifNotExists;
     private String expandedCql;
 
-    public CreateKeyspaceStatement(String keyspaceName, KeyspaceAttributes attrs, boolean ifNotExists)
+    public CreateKeyspaceStatement(String queryString, String keyspaceName,
+                                   KeyspaceAttributes attrs, boolean ifNotExists)
     {
-        super(keyspaceName);
+        super(queryString, keyspaceName);
         this.attrs = attrs;
         this.ifNotExists = ifNotExists;
     }
@@ -64,6 +68,23 @@ public final class CreateKeyspaceStatement extends AlterSchemaStatement
         if (expandedCql != null)
             return expandedCql;
         return super.cql();
+    }
+
+    public Object getAttribute(String key)
+    {
+        return attrs.getProperty(key);
+    }
+
+    public void overrideAttribute(String oldKey, String newKey, String newValue)
+    {
+        attrs.removeProperty(oldKey);
+        attrs.addProperty(newKey, newValue);
+    }
+
+    public void overrideAttribute(String oldKey, String newKey, Map<String, String> newValue)
+    {
+        attrs.removeProperty(oldKey);
+        attrs.addProperty(newKey, newValue);
     }
 
     @Override
@@ -106,7 +127,7 @@ public final class CreateKeyspaceStatement extends AlterSchemaStatement
         if (keyspaceMetadata.params.replication.isMeta())
             throw ire("Can not create a keyspace with MetaReplicationStrategy");
 
-        keyspaceMetadata.params.validate(keyspaceName, state, metadata);
+        keyspaceMetadata.validate(metadata, state, null);
         keyspaceMetadata.replicationStrategy.validateExpectedOptions(metadata);
 
         expandedCql = keyspaceMetadata.toCqlString(false, true, ifNotExists);
@@ -152,7 +173,18 @@ public final class CreateKeyspaceStatement extends AlterSchemaStatement
         Guardrails.keyspaceProperties.guard(attrs.updatedProperties(), attrs::removeProperty, state);
     }
 
-    public static final class Raw extends CQLStatement.Raw
+    Set<String> clientWarnings(KeyspacesDiff diff)
+    {
+        HashSet<String> clientWarnings = new HashSet<>();
+        if (attrs.hasProperty("graph_engine"))
+        {
+            clientWarnings.add("The unsupported graph property 'graph_engine' was ignored.");
+        }
+
+        return clientWarnings;
+    }
+
+    public static final class Raw extends RawKeyspaceAwareStatement<CreateKeyspaceStatement>
     {
         public final String keyspaceName;
         private final KeyspaceAttributes attrs;
@@ -165,9 +197,10 @@ public final class CreateKeyspaceStatement extends AlterSchemaStatement
             this.ifNotExists = ifNotExists;
         }
 
-        public CreateKeyspaceStatement prepare(ClientState state)
+        @Override
+        public CreateKeyspaceStatement prepare(ClientState state, UnaryOperator<String> keyspaceMapper)
         {
-            return new CreateKeyspaceStatement(keyspaceName, attrs, ifNotExists);
+            return new CreateKeyspaceStatement(rawCQLStatement, keyspaceMapper.apply(keyspaceName), attrs, ifNotExists);
         }
     }
 }

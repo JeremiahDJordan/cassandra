@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Callable;
+import java.util.function.BiFunction;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.Operator;
@@ -41,6 +42,7 @@ import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Row;
@@ -64,7 +66,7 @@ public class StubIndex implements Index
     public List<DeletionTime> partitionDeletions = new ArrayList<>();
     public List<RangeTombstone> rangeTombstones = new ArrayList<>();
     public List<Row> rowsInserted = new ArrayList<>();
-    public List<Row> rowsDeleted = new ArrayList<>();
+    public List<Row> rowsDeleted = Collections.synchronizedList(new ArrayList<>());
     public List<Pair<Row,Row>> rowsUpdated = new ArrayList<>();
     public volatile boolean preJoinInvocation;
     private IndexMetadata indexMetadata;
@@ -105,6 +107,10 @@ public class StubIndex implements Index
         return UTF8Type.instance;
     }
 
+    public RowFilter postIndexQueryFilter(RowFilter filter)
+    {
+        return filter;
+    }
     public RowFilter getPostIndexQueryFilter(RowFilter filter)
     {
         return filter;
@@ -223,6 +229,11 @@ public class StubIndex implements Index
     public Searcher searcherFor(final ReadCommand command)
     {
         return new Searcher(command);
+    }
+
+    public BiFunction<PartitionIterator, ReadCommand, PartitionIterator> postProcessorFor(ReadCommand readCommand)
+    {
+        return (iter, command) -> iter;
     }
 
     public class Searcher implements Index.Searcher

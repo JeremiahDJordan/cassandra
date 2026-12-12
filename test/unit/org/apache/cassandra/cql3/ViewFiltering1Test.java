@@ -32,6 +32,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.MV_ALLOW_FILTERING_NONKEY_COLUMNS_UNSAFE;
+import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 
 /* ViewFilteringTest class has been split into multiple ones because of timeout issues (CASSANDRA-16670, CASSANDRA-17167)
  * Any changes here check if they apply to the other classes
@@ -371,15 +372,11 @@ public class ViewFiltering1Test extends ViewAbstractParameterizedTest
 
         for (String badStatement : badStatements)
         {
-            try
+            assertThatExceptionOfType(InvalidRequestException.class).isThrownBy(() ->
             {
                 createView(badStatement);
                 Assert.fail("Create MV statement should have failed due to missing IS NOT NULL restriction: " + badStatement);
-            }
-            catch (RuntimeException e)
-            {
-                Assert.assertSame(InvalidRequestException.class, e.getCause().getClass());
-            }
+            });
         }
 
         List<String> goodStatements = Arrays.asList(
@@ -505,5 +502,33 @@ public class ViewFiltering1Test extends ViewAbstractParameterizedTest
                    row(1, 0, 2),
                    row(1, 1, 3)
         );
+    }
+
+    @Test
+    public void testFilterWithPartitionKeyInAndIndexedColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b int, c int, PRIMARY KEY (a, b))");
+        createIndex("CREATE INDEX ON %s(c)");
+
+        execute("INSERT INTO %s (a, b, c) VALUES (?, ?, ?)", 0, 0, 1);
+        execute("INSERT INTO %s (a, b, c) VALUES (?, ?, ?)", 1, 0, 1);
+        execute("INSERT INTO %s (a, b, c) VALUES (?, ?, ?)", 1, 1, 2);
+        execute("INSERT INTO %s (a, b, c) VALUES (?, ?, ?)", 2, 0, 1);
+
+        createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
+                   "WHERE a IN (1, 2) AND b IS NOT NULL AND c = 1 " +
+                   "PRIMARY KEY (a, b, c)");
+
+        assertRowsIgnoringOrder(executeView("SELECT a, b, c FROM %s"),
+                                row(1, 0, 1),
+                                row(2, 0, 1));
+
+        updateView("INSERT INTO %s (a, b, c) VALUES (?, ?, ?)", 2, 1, 1);
+        updateView("INSERT INTO %s (a, b, c) VALUES (?, ?, ?)", 3, 0, 1);
+        updateView("UPDATE %s SET c = 2 WHERE a = ? AND b = ?", 1, 0);
+
+        assertRowsIgnoringOrder(executeView("SELECT a, b, c FROM %s"),
+                                row(2, 0, 1),
+                                row(2, 1, 1));
     }
 }

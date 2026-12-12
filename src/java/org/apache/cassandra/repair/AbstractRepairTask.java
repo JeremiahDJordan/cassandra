@@ -69,22 +69,15 @@ public abstract class AbstractRepairTask implements RepairTask
 
         for (CommonRange commonRange : commonRanges)
         {
-            logger.info("Starting RepairSession for {}", commonRange);
+            logger.info("Starting RepairSession for parentSession={} range={} endpoints={}",
+                        parentSession, commonRange, commonRange.endpoints);
             RepairSession session = coordinator.ctx.repair().submitRepairSession(parentSession,
                                                                                  commonRange,
                                                                                  excludedDeadNodes,
                                                                                  keyspace,
-                                                                                 options.getParallelism(),
+                                                                                 options,
                                                                                  neighborsAndRanges.includesAllReplicas,
                                                                                  isIncremental,
-                                                                                 options.isPullRepair(),
-                                                                                 options.getPreviewKind(),
-                                                                                 options.optimiseStreams(),
-                                                                                 options.repairData(),
-                                                                                 options.repairPaxos(),
-                                                                                 options.dontPurgeTombstones(),
-                                                                                 options.repairAccord(),
-                                                                                 options.permitNoQuorum(),
                                                                                  executor,
                                                                                  validationScheduler,
                                                                                  cfnames);

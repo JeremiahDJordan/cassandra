@@ -19,13 +19,13 @@ package org.apache.cassandra.db;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 
-import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CompositeType;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Range;
@@ -288,40 +288,63 @@ public class DataRange
         return new DataRange(range, clusteringIndexFilter);
     }
 
+    /**
+     * Whether this range queries a single partition. That happens for partition queries using secondary indexes, which
+     * are internally mapped to range commands using a single-key data range.
+     *
+     * @return {@code true} if this range queries a single partition, {@code false} otherwise
+     */
+    public boolean isSinglePartition()
+    {
+        return keyRange.inclusiveLeft() &&
+               keyRange.inclusiveRight() &&
+               keyRange.left instanceof DecoratedKey &&
+               keyRange.right instanceof DecoratedKey &&
+               keyRange.left.equals(keyRange.right);
+    }
+
     public String toString(TableMetadata metadata)
     {
         return String.format("range=%s pfilter=%s", keyRange.getString(metadata.partitionKeyType), clusteringIndexFilter.toString(metadata));
     }
 
-    public String toCQLString(TableMetadata metadata, RowFilter rowFilter)
+    public String toCQLString(TableMetadata metadata, RowFilter rowFilter, Redaction redaction)
     {
         if (isUnrestricted(metadata))
-            return rowFilter.toCQLString();
+            return rowFilter.toCQLString(redaction);
 
-        CqlBuilder builder = new CqlBuilder();
-
-        boolean needAnd = false;
-        if (!startKey().isMinimum())
+        if (isSinglePartition())
         {
-            appendClause(startKey(), builder, metadata, true, keyRange.isStartInclusive());
-            needAnd = true;
+            /*
+             * Single partition queries using an index are internally mapped to range commands where the start and end
+             * key are the same. If that is the case, we want to print the query as an equality on the partition key
+             * rather than a token range, as if it was a partition query, for better readability.
+             */
+            return ((DecoratedKey) startKey()).toCQLString(metadata, redaction);
         }
-        if (!stopKey().isMinimum())
+        else
         {
-            if (needAnd)
-                builder.append(" AND ");
-            appendClause(stopKey(), builder, metadata, false, keyRange.isEndInclusive());
-            needAnd = true;
+            StringBuilder builder = new StringBuilder();
+            if (!startKey().isMinimum())
+            {
+                appendCQLClause(startKey(), builder, metadata, true, keyRange.isStartInclusive(), redaction);
+            }
+            if (!stopKey().isMinimum())
+            {
+                if (builder.length() > 0)
+                    builder.append(" AND ");
+                appendCQLClause(stopKey(), builder, metadata, false, keyRange.isEndInclusive(), redaction);
+            }
+            return builder.toString();
         }
-
-        String filterString = clusteringIndexFilter.toCQLString(metadata, rowFilter);
-        if (!filterString.isEmpty())
-            builder.append(needAnd ? " AND " : "").append(filterString);
-
-        return builder.toString();
     }
 
-    private void appendClause(PartitionPosition pos, CqlBuilder builder, TableMetadata metadata, boolean isStart, boolean isInclusive)
+    private void appendCQLClause(PartitionPosition pos,
+                                 StringBuilder builder,
+                                 TableMetadata metadata,
+                                 boolean isStart,
+                                 boolean isInclusive,
+                                 Redaction redaction)
     {
         builder.append("token(");
         builder.append(ColumnMetadata.toCQLString(metadata.partitionKeyColumns()));
@@ -330,14 +353,14 @@ public class DataRange
         {
             builder.append(getOperator(isStart, isInclusive)).append(" ");
             builder.append("token(");
-            appendKeyString(builder, metadata.partitionKeyType, ((DecoratedKey)pos).getKey());
-            builder.append(")");
+            appendKeyString(builder, metadata.partitionKeyType, ((DecoratedKey)pos).getKey(), redaction);
+            builder.append(')');
         }
         else
         {
             Token.KeyBound keyBound = (Token.KeyBound) pos;
-            builder.append(getOperator(isStart, isStart == keyBound.isMinimumBound)).append(" ");
-            builder.append(keyBound.getToken());
+            builder.append(getOperator(isStart, isStart == keyBound.isMinimumBound)).append(' ');
+            builder.append(redaction == Redaction.REDACT ? "?" : keyBound.getToken());
         }
     }
 
@@ -348,18 +371,20 @@ public class DataRange
              : (isInclusive ? "<=" : "<");
     }
 
-    public static void appendKeyString(CqlBuilder builder, AbstractType<?> type, ByteBuffer key)
+    // TODO: this is reused in SinglePartitionReadCommand but this should not really be here. Ideally
+    // we need a more "native" handling of composite partition keys.
+    public static void appendKeyString(StringBuilder builder, AbstractType<?> type, ByteBuffer key, Redaction redaction)
     {
         if (type instanceof CompositeType)
         {
             CompositeType ct = (CompositeType)type;
             ByteBuffer[] values = ct.split(key);
-            for (int i = 0; i < ct.types.size(); i++)
-                builder.append(i == 0 ? "" : ", ").append(ct.types.get(i).toCQLString(values[i]));
+            for (int i = 0; i < ct.subTypes().size(); i++)
+                builder.append(i == 0 ? "" : ", ").append(ct.subTypes().get(i).toCQLString(values[i], redaction));
         }
         else
         {
-            builder.append(type.toCQLString(key));
+            builder.append(type.toCQLString(key, redaction));
         }
     }
 

@@ -160,7 +160,7 @@ The supported types are: `ASCII, BIGINT, BLOB, BOOLEAN, DATE, DECIMAL, DOUBLE, F
 
 [NOTE]
 ====
-* The `BLOB` support was new starting with Cassandra 6.0.
+* The `BLOB` support is new in 5.0.10. `BLOB` indexes serve equality and ORDER BY, and can only be created once all nodes run 5.0.10 or later.
 * SAI also supports collections -- see the xref:#saiCollectionColumnFaq[next FAQ].
 ====
 
@@ -338,6 +338,10 @@ SAI supports Normalization Form C (NFC) Unicode.
 When set to `true`, SAI normalizes the different versions of a given Unicode character to a single version, retaining all the marks and symbols in the index.
 For example, SAI would change the character Å (U+212B) to Å (U+00C5).
 See xref:reference/cql-commands/create-custom-index.adoc[CREATE CUSTOM INDEX].
+
+SAI indexes on string columns without an analyzer (`case_sensitive: false`, `normalize`, `ascii`, `index_analyzer` or `query_analyzer`) also serve the range operators `<`, `>`, `<=` and `>=`, and the inequalities `!=` and `NOT IN`.
+The values are ordered by their bytes, that is by Unicode code point, without locale-specific collation: `'Z'` sorts before `'a'`.
+`boolean` and `uuid` columns support the range operators and the inequalities as well.
 
 == Can the index's column name have special characters?
 

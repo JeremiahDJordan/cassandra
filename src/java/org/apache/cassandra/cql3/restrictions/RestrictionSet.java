@@ -29,12 +29,15 @@ import java.util.Set;
 import java.util.TreeMap;
 
 import com.google.common.collect.AbstractIterator;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Iterators;
 
 import org.apache.commons.lang3.builder.ToStringBuilder;
 import org.apache.commons.lang3.builder.ToStringStyle;
 
-import org.apache.cassandra.cql3.FunctionContext;
+import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.functions.Function;
+import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -63,12 +66,19 @@ final class RestrictionSet implements Restrictions, Iterable<SingleRestriction>
     };
 
     private static final RestrictionSet EMPTY = new RestrictionSet(Collections.unmodifiableNavigableMap(new TreeMap<>(COLUMN_DEFINITION_COMPARATOR)),
+                                                                   ImmutableList.of(),
                                                                    false, false, false, false,false);
 
     /**
      * The restrictions per column.
      */
     private final NavigableMap<ColumnMetadata, SingleRestriction> restrictions;
+
+    /**
+     * The restrictions on already restricted columns that are kept apart instead of being merged: those of a
+     * disjunction, and those that {@link SingleRestriction#shouldMerge} refuses to merge.
+     */
+    private final List<SingleRestriction> unmergedRestrictions;
 
     private final SingleRestriction lastRestriction;
 
@@ -96,6 +106,7 @@ final class RestrictionSet implements Restrictions, Iterable<SingleRestriction>
     }
 
     private RestrictionSet(NavigableMap<ColumnMetadata, SingleRestriction> restrictions,
+                           List<SingleRestriction> unmergedRestrictions,
                            boolean hasMultiColumnRestrictions,
                            boolean hasIn,
                            boolean hasSlice,
@@ -103,6 +114,7 @@ final class RestrictionSet implements Restrictions, Iterable<SingleRestriction>
                            boolean needsFilteringOrIndexing)
     {
         this.restrictions = restrictions;
+        this.unmergedRestrictions = unmergedRestrictions;
         // Map.lastEntry allocates an object, so we cache the value to avoid it, restrictions is immutable
         this.lastRestriction = restrictions.isEmpty() ? null : restrictions.lastEntry().getValue();
         this.hasMultiColumnRestrictions = hasMultiColumnRestrictions;
@@ -113,10 +125,14 @@ final class RestrictionSet implements Restrictions, Iterable<SingleRestriction>
     }
 
     @Override
-    public void addToRowFilter(RowFilter filter, IndexRegistry indexRegistry, FunctionContext context, IndexHints indexHints) throws InvalidRequestException
+    public void addToRowFilter(RowFilter.Builder filter,
+                               IndexRegistry indexRegistry,
+                               QueryOptions options,
+                               ANNOptions annOptions,
+                               IndexHints indexHints) throws InvalidRequestException
     {
         for (Restriction restriction : this)
-            restriction.addToRowFilter(filter, indexRegistry, context, indexHints);
+            filter.addAllAsConjunction(b -> restriction.addToRowFilter(b, indexRegistry, options, annOptions, indexHints));
     }
 
     @Override
@@ -153,14 +169,24 @@ final class RestrictionSet implements Restrictions, Iterable<SingleRestriction>
     public boolean isRestrictedByEquals(ColumnMetadata column)
     {
         SingleRestriction restriction = restrictions.get(column);
-        return restriction != null && restriction.isColumnLevel() && restriction.isEQ();
+        return restriction != null && restriction.isColumnLevel() && restriction.isEQ() && !hasUnmergedRestriction(column);
     }
 
     @Override
     public boolean isRestrictedByEqualsOrIN(ColumnMetadata column)
     {
         SingleRestriction restriction = restrictions.get(column);
-        return restriction != null && restriction.isColumnLevel() && (restriction.isEQ() || restriction.isIN());
+        return restriction != null && restriction.isColumnLevel() && (restriction.isEQ() || restriction.isIN()) && !hasUnmergedRestriction(column);
+    }
+
+    private boolean hasUnmergedRestriction(ColumnMetadata column)
+    {
+        for (SingleRestriction restriction : unmergedRestrictions)
+        {
+            if (restriction.columns().contains(column))
+                return true;
+        }
+        return false;
     }
 
     @Override
@@ -201,11 +227,35 @@ final class RestrictionSet implements Restrictions, Iterable<SingleRestriction>
         boolean newNeedsFilteringOrIndexing = needsFilteringOrIndexing || restriction.needsFilteringOrIndexing();
 
         return new RestrictionSet(mergeRestrictions(newRestricitons, restriction),
+                                  unmergedRestrictions,
                                   hasMultiColumnRestrictions || restriction.isMultiColumn(),
                                   newHasIN,
                                   newHasSlice,
                                   newHasANN,
                                   newNeedsFilteringOrIndexing);
+    }
+
+    /**
+     * Adds the specified restriction to this set of restrictions. The restrictions of a disjunction aren't merged with
+     * the restrictions on the same columns, and neither are those that {@link SingleRestriction#shouldMerge} refuses.
+     *
+     * @param restriction the restriction to add
+     * @param isDisjunction whether the restrictions of this set are joined by {@code OR}
+     * @return the new set of restrictions
+     */
+    public RestrictionSet addRestriction(SingleRestriction restriction, boolean isDisjunction)
+    {
+        Set<SingleRestriction> existings = getRestrictions(restriction.columns());
+        if (existings.isEmpty() || (!isDisjunction && existings.stream().allMatch(existing -> existing.shouldMerge(restriction))))
+            return addRestriction(restriction);
+
+        return new RestrictionSet(restrictions,
+                                  ImmutableList.<SingleRestriction>builder().addAll(unmergedRestrictions).add(restriction).build(),
+                                  hasMultiColumnRestrictions || restriction.isMultiColumn(),
+                                  hasIn || restriction.isIN(),
+                                  hasSlice || restriction.isSlice(),
+                                  hasAnn || restriction.isANN(),
+                                  needsFilteringOrIndexing || restriction.needsFilteringOrIndexing());
     }
 
     private NavigableMap<ColumnMetadata, SingleRestriction> mergeRestrictions(NavigableMap<ColumnMetadata,SingleRestriction> restrictions,
@@ -255,7 +305,7 @@ final class RestrictionSet implements Restrictions, Iterable<SingleRestriction>
     @Override
     public Index findSupportingIndex(Iterable<Index> indexes, IndexHints indexHints)
     {
-        for (SingleRestriction restriction : restrictions.values())
+        for (SingleRestriction restriction : this)
         {
             Index index = restriction.findSupportingIndex(indexes, indexHints);
             if (index != null)
@@ -279,7 +329,50 @@ final class RestrictionSet implements Restrictions, Iterable<SingleRestriction>
     public Iterator<SingleRestriction> iterator()
     {
         Iterator<SingleRestriction> iterator = restrictions.values().iterator();
-        return hasMultiColumnRestrictions ? new DistinctIterator<>(iterator) : iterator;
+        if (hasMultiColumnRestrictions)
+            iterator = new DistinctIterator<>(iterator);
+        return unmergedRestrictions.isEmpty() ? iterator : Iterators.concat(iterator, unmergedRestrictions.iterator());
+    }
+
+    /**
+     * Returns the restrictions of this set, in column order.
+     *
+     * @return the restrictions of this set
+     */
+    public List<SingleRestriction> restrictions()
+    {
+        return ImmutableList.copyOf(this);
+    }
+
+    @Override
+    public boolean hasContains()
+    {
+        for (SingleRestriction restriction : this)
+        {
+            if (restriction.isContains())
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Checks if the restrictions contain more than one {@code CONTAINS}, {@code CONTAINS KEY} or map entry
+     * restriction, which some indexes can only serve with filtering.
+     *
+     * @return {@code true} if the restrictions contain more than one contains restriction, {@code false} otherwise
+     */
+    public boolean hasMultipleContains()
+    {
+        int containsCount = 0;
+        for (SingleRestriction restriction : this)
+        {
+            containsCount += restriction instanceof MergedRestriction
+                             ? ((MergedRestriction) restriction).containsCount()
+                             : restriction.isContains() ? 1 : 0;
+            if (containsCount > 1)
+                return true;
+        }
+        return false;
     }
 
     @Override

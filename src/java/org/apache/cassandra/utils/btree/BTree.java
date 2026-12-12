@@ -375,8 +375,8 @@ public class BTree
 
         if (isEmpty(toUpdate))
         {
-            if (isSimple(updateF))
-                return insert; // if update is empty and updateF is trivial, return our new input
+//            if (isSimple(updateF))
+//                return insert; // if update is empty and updateF is trivial, return our new input
 
             // if update is empty and updateF is non-trivial, perform a simple fast transformation of the input tree
             insert = BTree.transform(insert, updateF::insert);
@@ -3629,6 +3629,7 @@ public class BTree
             super.reset();
         }
 
+        @VisibleForTesting
         public boolean validateEmpty()
         {
             LeafOrBranchBuilder cur = leaf();
@@ -4684,4 +4685,38 @@ public class BTree
             }
         }
     }
+
+    public interface ReduceFunction<ACC, I> extends BiFunction<ACC, I, ACC>
+    {
+        default public boolean stop(ACC res)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * Walk the btree forwards and apply a reduce function. Return the reduced value.
+     */
+    public static <R, V> R reduce(Object[] btree, R seed, ReduceFunction<R, V> function)
+    {
+        boolean isLeaf = isLeaf(btree);
+        int childOffset = isLeaf ? Integer.MAX_VALUE : getChildStart(btree);
+        int limit = isLeaf ? getLeafKeyEnd(btree) : btree.length - 1;
+        for (int i = 0 ; i < limit ; i++)
+        {
+            // we want to visit in iteration order, so we visit our key nodes inbetween our children
+            int idx = isLeaf ? i : (i / 2) + (i % 2 == 0 ? childOffset : 0);
+            Object current = btree[idx];
+            if (idx < childOffset)
+                seed = function.apply(seed, (V)current);
+            else
+                seed = reduce((Object[])current, seed, function);
+
+            if (function.stop(seed))
+                break;
+        }
+
+        return seed;
+    }
+
 }

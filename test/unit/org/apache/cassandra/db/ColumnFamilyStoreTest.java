@@ -20,6 +20,7 @@ package org.apache.cassandra.db;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Collection;
@@ -30,13 +31,19 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Iterators;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.googlecode.concurrenttrees.common.Iterables;
 
 import org.junit.After;
@@ -49,16 +56,21 @@ import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.UpdateBuilder;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ColumnFamilyStore.FlushReason;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
+import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
+import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.memtable.AbstractMemtable;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.FilteredPartition;
+import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Cell;
@@ -82,6 +94,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Indexes;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
@@ -98,10 +111,13 @@ import org.apache.cassandra.utils.concurrent.OpOrder.Barrier;
 import org.apache.cassandra.utils.concurrent.OpOrder.Group;
 
 import static org.apache.cassandra.cql3.statements.schema.IndexTarget.Type.VALUES;
+import static org.apache.cassandra.db.ColumnFamilyStore.STATUS.INVALID_DROPPED;
+import static org.apache.cassandra.db.ColumnFamilyStore.STATUS.INVALID_UNLOADED;
 import static org.apache.cassandra.schema.IndexMetadata.Kind.COMPOSITES;
 import static org.apache.cassandra.schema.IndexMetadata.Kind.CUSTOM;
 import static org.apache.cassandra.schema.IndexMetadata.fromIndexTargets;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -159,7 +175,68 @@ public class ColumnFamilyStoreTest
     }
 
     @Test
-    public void testMemtableTimestamp()
+    public void testRWCDLocking() throws InterruptedException
+    {
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD1);
+        CountDownLatch task1StaredtLatch = new CountDownLatch(1);
+        CountDownLatch task1FinishLatch = new CountDownLatch(1);
+        CountDownLatch task2StaredtLatch = new CountDownLatch(1);
+
+        Thread task1 = new Thread(() -> {
+            cfs.runWithCompactionsDisabled(() -> {
+                                               task1StaredtLatch.countDown();
+                                               try
+                                               {
+                                                   task1FinishLatch.await();
+                                               }
+                                               catch (InterruptedException e)
+                                               {
+                                                   throw new RuntimeException(e);
+                                               }
+                                               return null;
+                                           },
+                                           OperationType.P0,
+                                           true,
+                                           true,
+                                           TableOperation.StopTrigger.UNIT_TESTS);
+        });
+        Thread task2 = new Thread(() -> {
+            cfs.runWithCompactionsDisabled(() -> {
+                                               task2StaredtLatch.countDown();
+                                               return null;
+                                           },
+                                           OperationType.P0,
+                                           true,
+                                           true,
+                                           TableOperation.StopTrigger.UNIT_TESTS);
+        });
+
+        try
+        {
+            // Start task2 only once task1 holds the lock; started together, task2 can take it first
+            task1.start();
+            assertTrue(task1StaredtLatch.await(30, TimeUnit.SECONDS));
+            task2.start();
+
+            // Check that task2 is parked waiting for the lock and has not run
+            Util.spinAssertEquals(Thread.State.WAITING, task2::getState, 30);
+            assertEquals(1, task2StaredtLatch.getCount());
+        }
+        finally
+        {
+            // let task1 finish even if an assertion failed: later tests need its lock
+            task1FinishLatch.countDown();
+        }
+
+        // Check task2 completed next
+        assertTrue(task2StaredtLatch.await(30, TimeUnit.SECONDS));
+
+        task1.join();
+        task2.join();
+    }
+
+    @Test
+    public void testMemtableTimestamp() throws Throwable
     {
         ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD1);
         assertEquals(Memtable.NO_MIN_TIMESTAMP, fakeMemTableWithMinTS(cfs, EncodingStats.NO_STATS.minTimestamp).getMinTimestamp());
@@ -186,9 +263,9 @@ public class ColumnFamilyStoreTest
         .applyUnsafe();
         Util.flush(cfs);
 
-        ((ClearableHistogram) cfs.metric.sstablesPerReadHistogram.cf).clear(); // resets counts
+        ((ClearableHistogram)cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram()).clear(); // resets counts
         Util.getAll(Util.cmd(cfs, "key1").includeRow("c1").build());
-        assertEquals(1, cfs.metric.sstablesPerReadHistogram.cf.getCount());
+        assertEquals(1, cfs.metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount());
     }
 
     @Test
@@ -234,7 +311,28 @@ public class ColumnFamilyStoreTest
     }
 
     @Test
-    public void testDeleteStandardRowSticksAfterFlush()
+    public void testDiscardSSTables() throws ExecutionException, InterruptedException
+    {
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD1);
+
+        new RowUpdateBuilder(cfs.metadata(), 0, "key1").clustering("Column1").build().applyUnsafe();
+        cfs.forceFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS).get();
+
+        new RowUpdateBuilder(cfs.metadata(), 0, "key1").clustering("Column1").build().applyUnsafe();
+        cfs.forceFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS).get();
+
+        Set<SSTableReader> sstables = cfs.getLiveSSTables();
+        assertEquals(2, sstables.size());
+
+        SSTableReader discarded = sstables.iterator().next();
+        cfs.discardSSTables(sstables, s -> s == discarded, OperationType.SSTABLE_DISCARD);
+
+        assertEquals(1, cfs.getLiveSSTables().size());
+        assertFalse(cfs.getLiveSSTables().contains(discarded));
+    }
+
+    @Test
+    public void testDeleteStandardRowSticksAfterFlush() throws Throwable
     {
         // test to make sure flushing after a delete doesn't resurrect delted cols.
         String keyspaceName = KEYSPACE1;
@@ -489,7 +587,7 @@ public class ColumnFamilyStoreTest
                                              CF_STANDARD1,
                                              liveSSTable.descriptor.id,
                                              liveSSTable.descriptor.version.format);
-            for (Component c : liveSSTable.getComponents())
+            for (Component c : liveSSTable.components())
                 assertTrue("Cannot find backed-up file:" + desc.fileFor(c), desc.fileFor(c).exists());
         }
     }
@@ -517,13 +615,13 @@ public class ColumnFamilyStoreTest
         }
         // Sanity check the metrics - 50th percentile of linear 0-10000ms
         // remember, latencies are only an estimate - off by up to 20% by the 1.2 factor between buckets.
-        assertThat(cfs.metric.coordinatorReadLatency.getCount()).isEqualTo(count);
-        assertThat(cfs.metric.coordinatorReadLatency.getSnapshot().getValue(0.5))
-        .isBetween((double) TimeUnit.MILLISECONDS.toMicros(5839),
-                   (double) TimeUnit.MILLISECONDS.toMicros(5840));
+        assertThat(cfs.metric.coordinatorReadLatency.tableOrKeyspaceTimer().getCount()).isEqualTo(count);
+        assertThat(cfs.metric.coordinatorReadLatency.tableOrKeyspaceTimer().getSnapshot().getValue(0.5))
+            .isBetween((double) TimeUnit.MILLISECONDS.toMicros(5839),
+                       (double) TimeUnit.MILLISECONDS.toMicros(5840));
         // Sanity check the metrics - 75th percentileof linear 0-10000ms
-        assertThat(cfs.metric.coordinatorWriteLatency.getCount()).isEqualTo(count);
-        assertThat(cfs.metric.coordinatorWriteLatency.getSnapshot().getValue(0.75))
+        assertThat(cfs.metric.coordinatorWriteLatency.tableOrKeyspaceTimer().getCount()).isEqualTo(count);
+        assertThat(cfs.metric.coordinatorWriteLatency.tableOrKeyspaceTimer().getSnapshot().getValue(0.75))
         .isBetween((double) TimeUnit.MILLISECONDS.toMicros(8409),
                    (double) TimeUnit.MILLISECONDS.toMicros(8410));
 
@@ -678,7 +776,7 @@ public class ColumnFamilyStoreTest
         {
             for (FilteredPartition partition : Util.getAll(Util.cmd(cfs).filterOn(col.name.toString(), Operator.EQ, val).build()))
             {
-                for (Row r : partition)
+                for (Row r : partition.rows())
                 {
                     if (r.getCell(col).buffer().equals(val))
                         ++found;
@@ -717,12 +815,51 @@ public class ColumnFamilyStoreTest
         assertThat(baseTableFile).isNotEqualTo(indexTableFile);
         assertThat(Directories.isSecondaryIndexFolder(new File(indexTableFile).parent())).isTrue();
 
-        Set<String> originalFiles = new HashSet<>();
+        Set<File> originalFiles = new HashSet<>();
         Iterables.toList(cfs.concatWithIndexes()).stream()
                  .flatMap(c -> c.getLiveSSTables().stream().map(t -> t.descriptor.fileFor(Components.DATA)))
-                 .forEach(e -> originalFiles.add(e.toString()));
-        assertThat(originalFiles.stream().anyMatch(f -> f.endsWith(indexTableFile))).isTrue();
-        assertThat(originalFiles.stream().anyMatch(f -> f.endsWith(baseTableFile))).isTrue();
+                 .forEach(originalFiles::add);
+        assertThat(originalFiles.stream().anyMatch(f -> f.toString().endsWith(indexTableFile))).isTrue();
+        assertThat(originalFiles.stream().anyMatch(f -> f.toString().endsWith(baseTableFile))).isTrue();
+    }
+
+    @Test
+    public void testSnapshotWithNameOfSnapshotBeingTaken() throws Exception
+    {
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD1);
+        cfs.truncateBlocking();
+        writeData(cfs);
+        String snapshotName = "beingTaken";
+
+        // an ephemeral snapshot held while it selects its SSTables, before it creates any directory
+        CountDownLatch selecting = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CompletableFuture<TableSnapshot> held = CompletableFuture.supplyAsync(() -> cfs.snapshotWithoutMemtable(snapshotName, sstable -> {
+            selecting.countDown();
+            Uninterruptibles.awaitUninterruptibly(release, 1, TimeUnit.MINUTES);
+            return true;
+        }, true, null, null, FBUtilities.now()));
+        try
+        {
+            assertTrue(selecting.await(1, TimeUnit.MINUTES));
+            assertFalse(cfs.snapshotExists(snapshotName));
+            assertFalse(cfs.snapshotWithoutMemtableIfAbsent(snapshotName, FBUtilities.now()));
+            assertThatThrownBy(() -> cfs.snapshotWithoutMemtable(snapshotName)).hasMessageContaining("is being taken");
+        }
+        finally
+        {
+            release.countDown();
+        }
+        held.get(1, TimeUnit.MINUTES);
+        assertThat(SnapshotManifest.deserializeFromJsonFile(cfs.getDirectories().getSnapshotManifestFile(snapshotName)).getFiles()).hasSize(1);
+        assertFalse(cfs.snapshotWithoutMemtableIfAbsent(snapshotName, FBUtilities.now()));
+        cfs.clearSnapshot(snapshotName);
+
+        // a snapshot that fails frees its name
+        assertThatThrownBy(() -> cfs.snapshotWithoutMemtable("failed", sstable -> { throw new IllegalStateException(); }, false, null, null, FBUtilities.now()))
+        .isInstanceOf(IllegalStateException.class);
+        assertTrue(cfs.snapshotWithoutMemtableIfAbsent("failed", FBUtilities.now()));
+        cfs.clearSnapshot("failed");
     }
 
     private void createSnapshotAndDelete(String ks, String table, boolean writeData)
@@ -785,7 +922,7 @@ public class ColumnFamilyStoreTest
     {
         ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD1);
         List<String> dataPaths = cfs.getDataPaths();
-        Assert.assertFalse(dataPaths.isEmpty());
+        assertFalse(dataPaths.isEmpty());
 
         Path path = Paths.get(dataPaths.get(0));
 
@@ -839,6 +976,65 @@ public class ColumnFamilyStoreTest
         return schemaAndManifestFileSizes;
     }
 
+    @Test
+    public void testMutateRepaired() throws IOException
+    {
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(CF_STANDARD1);
+
+        new RowUpdateBuilder(cfs.metadata(), 0, "key1").clustering("Column1").add("val", "val1").build().applyUnsafe();
+        cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+
+        Set<SSTableReader> sstables = cfs.getLiveSSTables();
+        assertEquals(1, sstables.size());
+
+        SSTableReader sstable = sstables.iterator().next();
+        assertFalse(sstable.isRepaired());
+
+        int repaired = cfs.mutateRepaired(sstables, 1, null, false);
+        assertEquals(1, repaired);
+
+        sstables = cfs.getLiveSSTables();
+        sstable = sstables.iterator().next();
+        assertTrue(sstable.isRepaired());
+    }
+
+    @Test
+    public void testInvalidateWithDropping()
+    {
+        testInvalidateCFS(true);
+    }
+
+    @Test
+    public void testInvalidateWithoutDropping()
+    {
+        testInvalidateCFS(false);
+    }
+
+    private void testInvalidateCFS(boolean dropData)
+    {
+        DatabaseDescriptor.setIncrementalBackupsEnabled(false);
+        ColumnFamilyStore cfs = MockSchema.newCFS();
+        assertTrue(cfs.isValid());
+        Tracker tracker = cfs.getTracker();
+
+        Collection<SSTableReader> readers = IntStream.range(0, 10)
+                                                     .mapToObj(i -> MockSchema.sstable(i, 10, true, cfs))
+                                                     .collect(Collectors.toList());
+        tracker.addInitialSSTables(readers);
+        readers.forEach(reader -> assertEquals(1, reader.selfRef().globalCount()));
+
+        cfs.invalidate(false, dropData);
+        assertFalse(cfs.isValid());
+        assertThat(cfs.status()).isEqualTo(dropData ? INVALID_DROPPED : INVALID_UNLOADED);
+        System.gc();
+        System.gc();
+
+        readers.forEach(reader -> {
+            assertEquals(0, reader.selfRef().globalCount());
+            assertEquals(!dropData, Files.exists(reader.descriptor.pathFor(Components.DATA)));
+        });
+    }
+
     private Memtable fakeMemTableWithMinTS(ColumnFamilyStore cfs, long minTS)
     {
         return new AbstractMemtable(cfs.metadata, minTS)
@@ -848,6 +1044,12 @@ public class ColumnFamilyStoreTest
             public long put(PartitionUpdate update, UpdateTransaction indexer, Group opGroup, boolean assumeMissing)
             {
                 return 0;
+            }
+
+            @Override
+            public Partition getPartition(DecoratedKey key)
+            {
+                return null;
             }
 
             @Override
@@ -863,7 +1065,30 @@ public class ColumnFamilyStoreTest
             }
 
             @Override
+            public long getEstimatedAverageRowSize()
+            {
+                return 0;
+            }
+
+            @Override
             public void addMemoryUsageTo(MemoryUsage usage)
+            {
+            }
+
+            @Override
+            public DecoratedKey minPartitionKey()
+            {
+                return null;
+            }
+
+            @Override
+            public DecoratedKey maxPartitionKey()
+            {
+                return null;
+            }
+
+            @Override
+            public void signalFlushRequired(ColumnFamilyStore.FlushReason flushReason, boolean skipIfSignaled)
             {
             }
 

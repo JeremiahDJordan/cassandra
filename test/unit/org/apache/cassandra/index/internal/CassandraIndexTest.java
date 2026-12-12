@@ -34,30 +34,43 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.Attributes;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
+import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.accord.AccordKeyspace;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.Util.throwAssert;
 import static org.apache.cassandra.config.AccordConfig.RangeIndexMode.journal_sai;
@@ -66,6 +79,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 /**
@@ -119,6 +133,46 @@ public class CassandraIndexTest extends CQLTester
                                 row(1, 1, 2, 9, 2),
                                 row(3, 1, null, 9, null),
                                 row(4, 1, 1, 9, 1));
+    }
+
+    @Test
+    public void testWriteOfAFieldAddedToTheTypeOfAClusteringColumn() throws Throwable
+    {
+        String udt = createType("CREATE TYPE %s (a int, b int)");
+        createTable("CREATE TABLE %s (k int, c frozen<" + udt + ">, v int, PRIMARY KEY (k, c)) WITH memtable = 'trie'");
+        createIndex("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (k, c, v) VALUES (0, {a: 1, b: 2}, 0)");
+        // the index's keys from before the change are then in an sstable, and not in the memtables the reads look in
+        flush();
+        execute("ALTER TYPE " + KEYSPACE + '.' + udt + " ADD d int");
+
+        execute("INSERT INTO %s (k, c, v) VALUES (0, {a: 1, b: 2, d: 3}, 1)");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT c FROM %s WHERE v = 1"), row(userType("a", 1, "b", 2, "d", 3)));
+            assertRows(execute("SELECT c FROM %s WHERE v = 0"), row(userType("a", 1, "b", 2)));
+        });
+    }
+
+    /** As a node that is behind on the schema can get the DROP INDEX and the CREATE INDEX. */
+    @Test
+    public void testIndexCreatedAgainOnTheKeysOfAMapInOneSchemaChange() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, m map<int, int>, PRIMARY KEY (k, c))");
+        String index = createIndex("CREATE INDEX ON %s (values(m)) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (k, c, m) VALUES (0, 0, {1: 2})");
+
+        TableMetadata table = currentTableMetadata();
+        IndexMetadata old = table.indexes.get(index).get();
+        IndexMetadata recreated = IndexMetadata.fromSchemaMetadata(index, old.kind, ImmutableMap.of(IndexTarget.TARGET_OPTION_NAME, "keys(m)"));
+        SchemaTestUtil.announceTableUpdate(table.unbuild().indexes(table.indexes.replace(recreated)).build());
+        waitForIndexQueryable(index);
+
+        execute("INSERT INTO %s (k, c, m) VALUES (0, 1, {3: 4})");
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT c FROM %s WHERE m CONTAINS KEY 1"), row(0));
+            assertRows(execute("SELECT c FROM %s WHERE m CONTAINS KEY 3"), row(1));
+        });
     }
 
     @Test
@@ -524,6 +578,39 @@ public class CassandraIndexTest extends CQLTester
     }
 
     @Test
+    public void testIndexedClusteringValueKeepsExpirationPastLimit() throws Throwable
+    {
+        Util.assumeLegacySecondaryIndex();
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY(k,c))");
+        createIndex("CREATE INDEX ON %s(c)");
+        ColumnFamilyStore baseCfs = getCurrentColumnFamilyStore();
+        ColumnFamilyStore indexCfs = baseCfs.indexManager.listIndexes()
+                                                         .iterator()
+                                                         .next()
+                                                         .getBackingTable()
+                                                         .orElseThrow(throwAssert("No index found"));
+
+        // a row written by a node in NONE to a node in UPGRADING, which limits the expirations it computes to 2038
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
+        try
+        {
+            long expiration = CellData.MAX_DELETION_TIME_2038_LEGACY_CAP + 3600L;
+            Row.Builder builder = BTreeRow.unsortedBuilder();
+            builder.newRow(Clustering.make(ByteBufferUtil.bytes(2)));
+            builder.addPrimaryKeyLivenessInfo(LivenessInfo.withExpirationTime(FBUtilities.timestampMicros(), Attributes.MAX_TTL, expiration));
+            DecoratedKey key = baseCfs.decorateKey(ByteBufferUtil.bytes(1));
+            new Mutation(PartitionUpdate.singleRowUpdate(baseCfs.metadata(), key, builder.build())).apply();
+
+            assertEquals(expiration, indexRow(indexCfs, 2).primaryKeyLivenessInfo().localExpirationTime());
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
+    @Test
     public void indexBatchStatements() throws Throwable
     {
         // see CASSANDRA-10536
@@ -579,6 +666,22 @@ public class CassandraIndexTest extends CQLTester
     }
 
     @Test
+    public void indexTableFlushKeepsBaseTableCommitLogDirty() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (k, v) VALUES (0, 0)");
+
+        // an index build of new sstables, as after streaming, flushes the index table on its own
+        ColumnFamilyStore baseCfs = getCurrentColumnFamilyStore();
+        ColumnFamilyStore indexCfs = baseCfs.indexManager.getAllIndexColumnFamilyStores().iterator().next();
+        indexCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_COMPLETED);
+
+        assertTrue(CommitLog.instance.getSegmentManager().getActiveSegments().stream()
+                     .anyMatch(segment -> segment.getDirtyTableIds().contains(baseCfs.metadata.id)));
+    }
+
+    @Test
     public void indexCorrectlyMarkedAsBuildAndRemoved() throws Throwable
     {
         String selectBuiltIndexesQuery = String.format("SELECT * FROM %s.\"%s\"",
@@ -616,6 +719,24 @@ public class CassandraIndexTest extends CQLTester
         assertRows(execute(selectBuiltIndexesQuery), indexRows);
     }
 
+    @Test
+    public void rebuildOnFailedScrubKeepsBaseTableViewAndTruncationRecord() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
+        String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
+                                 "WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)");
+        execute("INSERT INTO %s (k, v) VALUES (1, 1)");
+        flush();
+
+        ColumnFamilyStore baseCfs = getCurrentColumnFamilyStore();
+        ColumnFamilyStore indexCfs = baseCfs.indexManager.getAllIndexColumnFamilyStores().iterator().next();
+        assertTrue(indexCfs.rebuildOnFailedScrub(new RuntimeException("scrub failure")));
+
+        assertRows(execute("SELECT k FROM %s WHERE v = 1"), row(1));
+        assertRows(execute("SELECT k FROM " + KEYSPACE + '.' + view), row(1));
+        assertEquals(Long.MIN_VALUE, SystemKeyspace.getTruncatedAt(baseCfs.metadata.id));
+    }
 
     // this is slightly annoying, but we cannot read rows from the methods in Util as
     // ReadCommand#executeLocally uses metadata retrieved via the tableId, which the index
@@ -623,6 +744,11 @@ public class CassandraIndexTest extends CQLTester
     // uses LocalPartition, the base table a real one, so we cannot read from the index
     // table with executeLocally
     private void assertIndexRowTtl(ColumnFamilyStore indexCfs, int indexedValue, int ttl) throws Throwable
+    {
+        assertEquals(ttl, indexRow(indexCfs, indexedValue).primaryKeyLivenessInfo().ttl());
+    }
+
+    private Row indexRow(ColumnFamilyStore indexCfs, int indexedValue) throws Throwable
     {
         DecoratedKey indexKey = indexCfs.decorateKey(ByteBufferUtil.bytes(indexedValue));
         ClusteringIndexFilter filter = new ClusteringIndexSliceFilter(Slices.with(indexCfs.metadata().comparator,
@@ -636,13 +762,10 @@ public class CassandraIndexTest extends CQLTester
         try (ReadExecutionController executionController = command.executionController();
              UnfilteredRowIterator iter = command.queryMemtableAndDisk(indexCfs, executionController))
         {
-            while( iter.hasNext())
-            {
-                Unfiltered unfiltered = iter.next();
-                assert (unfiltered.isRow());
-                Row indexRow = (Row) unfiltered;
-                assertEquals(ttl, indexRow.primaryKeyLivenessInfo().ttl());
-            }
+            Unfiltered unfiltered = iter.next();
+            assert (unfiltered.isRow());
+            assertFalse(iter.hasNext());
+            return (Row) unfiltered;
         }
     }
 

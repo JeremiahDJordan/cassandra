@@ -23,16 +23,28 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 
+import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.CqlBuilder;
+import org.apache.cassandra.schema.AutoRepairParams;
+import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaTestUtil;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.service.AutoRepairService;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -40,11 +52,21 @@ import static org.junit.Assert.assertTrue;
  */
 public class PrioritizedRepairPlanTest extends CQLTester
 {
+    private static StorageCompatibilityMode originalMode;
 
     @BeforeClass
     public static void setup()
     {
+        // system_schema.tables has no auto_repair column with storage_compatibility_mode HCD_1, the test default
+        originalMode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
         StorageService.instance.doAutoRepairSetup();
+    }
+
+    @AfterClass
+    public static void restoreStorageCompatibilityMode()
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(originalMode);
     }
 
     @Test
@@ -176,5 +198,64 @@ public class PrioritizedRepairPlanTest extends CQLTester
         // Verify the order is by descending priority and matches the expected tables
         assertEquals(5, prioritizedRepairPlans.get(0).getPriority());
         assertEquals(table1, prioritizedRepairPlans.get(0).getKeyspaceRepairPlans().get(0).getTableNames().get(0));
+    }
+
+    @Test
+    public void testBuildSkipsTableWithInvalidPriority()
+    {
+        String table1 = createTable("CREATE TABLE %s (k INT PRIMARY KEY, v INT) WITH auto_repair = {'full_enabled': 'true', 'priority': '2'}");
+        String table2 = createTable("CREATE TABLE %s (k INT PRIMARY KEY, v INT)");
+
+        // a stored priority that CREATE and ALTER reject
+        TableMetadata metadata = Schema.instance.getTableMetadata(KEYSPACE, table2);
+        TableParams params = metadata.params.unbuild().automatedRepair(AutoRepairParams.create(ImmutableMap.of("priority", "2147483648"))).build();
+        KeyspaceMetadata keyspace = Schema.instance.getKeyspaceMetadata(KEYSPACE);
+        SchemaTestUtil.addOrUpdateKeyspace(keyspace.withSwapped(keyspace.tables.withSwapped(metadata.unbuild().params(params).build())), true);
+
+        List<PrioritizedRepairPlan> prioritizedRepairPlans = PrioritizedRepairPlan.build(new HashMap<String, List<String>>(){{put(KEYSPACE, Arrays.asList(table1, table2));}}, AutoRepairConfig.RepairType.FULL, (l) -> {},
+                                                                                         AutoRepairService.instance.getAutoRepairConfig().getRepairPrimaryTokenRangeOnly(AutoRepairConfig.RepairType.FULL));
+        assertEquals(1, prioritizedRepairPlans.size());
+        assertEquals(2, prioritizedRepairPlans.get(0).getPriority());
+        assertEquals(Arrays.asList(table1), prioritizedRepairPlans.get(0).getKeyspaceRepairPlans().get(0).getTableNames());
+    }
+
+    @Test
+    public void testAutoRepairOptionRejectedInPre50CompatibilityMode() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k INT PRIMARY KEY, v INT)");
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_1);
+        try
+        {
+            assertInvalidMessage("auto_repair option is not supported while storage_compatibility_mode is HCD_1",
+                                 "ALTER TABLE %s WITH auto_repair = {'full_enabled': 'false'}");
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        }
+    }
+
+    @Test
+    public void testAutoRepairOptionInCqlOnlyIn50CompatibilityMode()
+    {
+        createTable("CREATE TABLE %s (k INT PRIMARY KEY, v INT)");
+        TableParams params = getCurrentColumnFamilyStore().metadata().params;
+        assertTrue(cqlOf(params).contains("auto_repair"));
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_1);
+        try
+        {
+            assertFalse(cqlOf(params).contains("auto_repair"));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        }
+    }
+
+    private static String cqlOf(TableParams params)
+    {
+        CqlBuilder builder = new CqlBuilder();
+        params.appendCqlTo(builder, false);
+        return builder.toString();
     }
 }

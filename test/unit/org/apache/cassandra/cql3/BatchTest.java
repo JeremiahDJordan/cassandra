@@ -18,6 +18,9 @@
 package org.apache.cassandra.cql3;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.Collections;
+import java.util.List;
 
 import com.datastax.driver.core.BatchStatement;
 import com.datastax.driver.core.Cluster;
@@ -31,8 +34,13 @@ import org.junit.Test;
 
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.service.EmbeddedCassandraService;
+import org.apache.cassandra.utils.ByteBufferUtil;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.Assert.assertSame;
 
 public class BatchTest
 {
@@ -48,6 +56,10 @@ public class BatchTest
     @BeforeClass()
     public static void setup() throws ConfigurationException, IOException
     {
+        // Set batch sizes for guardrails to the same values as in Apache
+        // Needed for testOversizedBatch()
+        DatabaseDescriptor.setBatchSizeWarnThresholdInKiB(5);
+        DatabaseDescriptor.setBatchSizeFailThresholdInKiB(50);
         cassandra = ServerTestUtils.startEmbeddedCassandraService();
 
         cluster = Cluster.builder().addContactPoint("127.0.0.1").withPort(DatabaseDescriptor.getNativeTransportPort()).build();
@@ -170,6 +182,28 @@ public class BatchTest
             b.add(noncounter.bind(i, "foobar"));
         }
         session.execute(b);
+    }
+
+    @Test
+    public void testQueryOptionConsistency()
+    {
+        BatchQueryOptions queryOptions = BatchQueryOptions.withoutPerStatementVariables(QueryOptions.DEFAULT);
+        assertSame(ConsistencyLevel.ONE, queryOptions.getConsistency());
+        queryOptions.updateConsistency(ConsistencyLevel.ALL);
+        assertSame(ConsistencyLevel.ALL, queryOptions.getConsistency());
+    }
+
+    @Test
+    public void testGetVariables()
+    {
+        BatchQueryOptions queryOptions = BatchQueryOptions.withoutPerStatementVariables(QueryOptions.DEFAULT);
+        assertThat(queryOptions.getVariables()).isEmpty();
+
+        List<List<ByteBuffer>> variables = Collections.singletonList(Collections.singletonList(ByteBufferUtil.bytes(1)));
+        List<Object> queryOrIdList = Collections.singletonList(1);
+        queryOptions = BatchQueryOptions.withPerStatementVariables(QueryOptions.DEFAULT, variables, queryOrIdList);
+        assertThat(queryOptions.getVariables()).isEqualTo(variables);
+        assertThat(queryOptions.getQueryOrIdList()).isEqualTo(queryOrIdList);
     }
 
     public void sendBatch(BatchStatement.Type type, boolean addCounter, boolean addNonCounter, boolean addClustering)

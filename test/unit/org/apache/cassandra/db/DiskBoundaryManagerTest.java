@@ -23,6 +23,7 @@ import java.net.UnknownHostException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -40,6 +41,8 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Splitter;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -48,7 +51,6 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.transformations.Register;
 import org.apache.cassandra.tcm.transformations.UnsafeJoin;
@@ -100,7 +102,7 @@ public class DiskBoundaryManagerTest extends CQLTester
     public void getBoundariesTest()
     {
         DiskBoundaries dbv = dbm.getDiskBoundaries(mock);
-        Assert.assertEquals(3, dbv.positions.size());
+        Assert.assertEquals(3, dbv.getPositions().size());
         assertEquals(dbv.directories, dirs.getWriteableLocations());
     }
 
@@ -108,11 +110,11 @@ public class DiskBoundaryManagerTest extends CQLTester
     public void disallowedDirectoriesTest()
     {
         DiskBoundaries dbv = dbm.getDiskBoundaries(mock);
-        Assert.assertEquals(3, dbv.positions.size());
+        Assert.assertEquals(3, dbv.getPositions().size());
         assertEquals(dbv.directories, dirs.getWriteableLocations());
         DisallowedDirectories.maybeMarkUnwritable(new File(tmpDir, "3"));
         dbv = dbm.getDiskBoundaries(mock);
-        Assert.assertEquals(2, dbv.positions.size());
+        Assert.assertEquals(2, dbv.getPositions().size());
         Assert.assertEquals(Lists.newArrayList(new Directories.DataDirectory(new File(tmpDir, "1")),
                                                new Directories.DataDirectory(new File(tmpDir, "2"))),
                                  dbv.directories);
@@ -145,15 +147,39 @@ public class DiskBoundaryManagerTest extends CQLTester
     }
 
     @Test
+    public void testNoLocalRanges() throws Throwable
+    {
+        // a keyspace replicated only in a datacenter whose node holds no tokens has no local ranges
+        ClusterMetadataTestHelper.register(InetAddressAndPort.getByName("127.0.0.11"), DATA_CENTER_REMOTE, "rack1");
+        String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'NetworkTopologyStrategy', '" + DATA_CENTER_REMOTE + "': 1}");
+        String table = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, x text)");
+        execute("INSERT INTO " + keyspace + '.' + table + " (id, x) VALUES (1, 'a')");
+        flush(keyspace, table);
+
+        ColumnFamilyStore cfs = Keyspace.open(keyspace).getColumnFamilyStore(table);
+        assertFalse(cfs.getLiveSSTables().isEmpty());
+        Assert.assertNull(cfs.getDiskBoundaries().getPositions());
+        assertFalse(cfs.hasMisplacedSSTables());
+    }
+
+    @Test
+    public void testRangesSmallerThanDirectories()
+    {
+        List<Splitter.WeightedRange> ranges = Collections.singletonList(new Splitter.WeightedRange(1.0, new Range<>(t(0), t(2))));
+        List<Token> boundaries = DiskBoundaryManager.getDiskBoundaries(ranges, Murmur3Partitioner.instance, dirs.getWriteableLocations());
+        Assert.assertEquals(Collections.singletonList(Murmur3Partitioner.instance.getMaximumTokenForSplitting()), boundaries);
+    }
+
+    @Test
     public void testGetDisksInBounds()
     {
-        List<PartitionPosition> pps = new ArrayList<>();
+        List<Token> pps = new ArrayList<>();
 
-        pps.add(pp(100));
-        pps.add(pp(200));
-        pps.add(pp(Long.MAX_VALUE)); // last position is always the max token
+        pps.add(t(100));
+        pps.add(t(200));
+        pps.add(t(Long.MAX_VALUE)); // last position is always the max token
 
-        DiskBoundaries diskBoundaries = new DiskBoundaries(mock, dirs.getWriteableLocations(), pps, Epoch.EMPTY, 0);
+        DiskBoundaries diskBoundaries = new DiskBoundaries(mock, dirs.getWriteableLocations(), pps, null, 0);
 
         Assert.assertEquals(Lists.newArrayList(datadirs.get(0)),                  diskBoundaries.getDisksInBounds(dk(10),  dk(50)));
         Assert.assertEquals(Lists.newArrayList(datadirs.get(2)),                  diskBoundaries.getDisksInBounds(dk(250), dk(500)));
@@ -173,7 +199,7 @@ public class DiskBoundaryManagerTest extends CQLTester
     public void testGetDataDirectoriesForFiles()
     {
         int gen = 1;
-        List<Murmur3Partitioner.LongToken> tokens = mock.getDiskBoundaries().positions.stream().map(t -> (Murmur3Partitioner.LongToken)t.getToken()).collect(Collectors.toList());
+        List<Murmur3Partitioner.LongToken> tokens = mock.getDiskBoundaries().getPositions().stream().map(t -> (Murmur3Partitioner.LongToken)t.getToken()).collect(Collectors.toList());
         IPartitioner partitioner = Murmur3Partitioner.instance;
 
         Murmur3Partitioner.LongToken sstableFirstDisk1 = (Murmur3Partitioner.LongToken) partitioner.midpoint(partitioner.getMinimumToken(), tokens.get(0));

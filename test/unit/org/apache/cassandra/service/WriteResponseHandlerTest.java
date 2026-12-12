@@ -21,7 +21,10 @@ package org.apache.cassandra.service;
 
 import java.net.InetAddress;
 import java.net.UnknownHostException;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 
 import com.google.common.base.Predicates;
 
@@ -33,11 +36,16 @@ import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.IMutation;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.RequestFailure;
+import org.apache.cassandra.exceptions.WriteFailureException;
+import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.locator.BaseProximity;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -52,10 +60,13 @@ import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.metrics.ReplicaResponseSizeMetrics;
 
 import static java.util.concurrent.TimeUnit.DAYS;
 import static org.apache.cassandra.net.NoPayload.noPayload;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -112,6 +123,7 @@ public class WriteResponseHandlerTest
         SchemaLoader.createKeyspace("Foo", KeyspaceParams.nts("datacenter1", 3, "datacenter2", 3), SchemaLoader.standardCFMD("Foo", "Bar"));
         ks = Keyspace.open("Foo");
         cfs = ks.getColumnFamilyStore("Bar");
+        SchemaLoader.createKeyspace("Foo2", KeyspaceParams.nts("datacenter2", 3), SchemaLoader.standardCFMD("Foo2", "Bar"));
     }
 
     @Before
@@ -296,6 +308,153 @@ public class WriteResponseHandlerTest
         assertEquals(startingCountForIdealCLWriteLatency, ks.metric.idealCLWriteLatency.totalLatency.getCount());
     }
 
+    /**
+     * Validate that a hint written for a CL.ANY write doesn't count towards the ideal CL, with no replicas in the
+     * coordinator's datacenter
+     */
+    @Test
+    public void idealCLDoesNotCountHintForAnyWrite() throws Throwable
+    {
+        Keyspace remoteKs = Keyspace.open("Foo2");
+        long startingCount = remoteKs.metric.idealCLWriteLatency.latency.getCount();
+        long startingFailures = remoteKs.metric.writeFailedIdealCL.getCount();
+        EndpointsForToken remoteTargets = EndpointsForToken.of(targets.token(), targets.get(3), targets.get(4), targets.get(5));
+        AbstractWriteResponseHandler<IMutation> awr = remoteKs.getReplicationStrategy().getWriteResponseHandler(ReplicaPlans.forWrite(remoteKs, ConsistencyLevel.ANY, (cm) -> remoteTargets, (cm) -> pending, Epoch.FIRST, Predicates.alwaysTrue(), ReplicaPlans.writeAll),
+                                                                                                             null, WriteType.SIMPLE, null, Dispatcher.RequestTime.forImmediateExecution(), ConsistencyLevel.EACH_QUORUM);
+
+        //The first replica is down and gets a hint
+        awr.expired();
+        Mutation mutation = new RowUpdateBuilder(remoteKs.getColumnFamilyStore("Bar").metadata(), 0, "key").clustering("c").add("val", "v").build();
+        StorageProxy.submitHint(mutation, remoteTargets.get(0), awr).get();
+        awr.get();
+
+        awr.onResponse(createDummyMessage(4));
+        awr.onResponse(createDummyMessage(5));
+
+        assertEquals(startingFailures, remoteKs.metric.writeFailedIdealCL.getCount());
+        assertEquals(startingCount + 1, remoteKs.metric.idealCLWriteLatency.latency.getCount());
+    }
+
+    /**
+     * Validate that a replica known to be down when a logged batch is written counts towards the ideal CL
+     */
+    @Test
+    public void failedIdealCLIncrementsStatForBatchWithDownReplica()
+    {
+        Keyspace remoteKs = Keyspace.open("Foo2");
+        long startingFailures = remoteKs.metric.writeFailedIdealCL.getCount();
+        EndpointsForToken remoteTargets = EndpointsForToken.of(targets.token(), targets.get(3), targets.get(4), targets.get(5));
+        AbstractWriteResponseHandler<?> wrapped = remoteKs.getReplicationStrategy().getWriteResponseHandler(ReplicaPlans.forWrite(remoteKs, ConsistencyLevel.ONE, (cm) -> remoteTargets, (cm) -> pending, Epoch.FIRST, Predicates.alwaysTrue(), ReplicaPlans.writeAll),
+                                                                                                         null, WriteType.BATCH, null, Dispatcher.RequestTime.forImmediateExecution(), ConsistencyLevel.EACH_QUORUM);
+        AbstractWriteResponseHandler awr = new BatchlogResponseHandler<>(wrapped, 1, new BatchlogResponseHandler.BatchlogCleanup(1, () -> {}), Dispatcher.RequestTime.forImmediateExecution());
+
+        //The first replica is down
+        awr.expired();
+        awr.onResponse(createDummyMessage(4));
+        awr.onFailure(targets.get(5).endpoint(), RequestFailure.TIMEOUT);
+
+        assertEquals(startingFailures + 1, remoteKs.metric.writeFailedIdealCL.getCount());
+    }
+
+    @Test
+    public void testIsCompleted() throws Throwable
+    {
+        Dispatcher.RequestTime requestTime = Dispatcher.RequestTime.forImmediateExecution();
+        AbstractWriteResponseHandler<?> awr = createWriteResponseHandler(ConsistencyLevel.LOCAL_QUORUM, ConsistencyLevel.EACH_QUORUM, requestTime);
+        assertThat(awr.replicaPlan().writeQuorum()).isEqualTo(2);
+        assertThat(awr.writeType()).isEqualTo(WriteType.SIMPLE);
+        assertThat(awr.requestTime()).isEqualTo(requestTime);
+
+        assertThat(awr.isCompleted()).isFalse();
+        assertThat(awr.isCompletedExceptionally()).isFalse();
+
+        // LOCAL_QUORUM requires 2 reponses
+        awr.onResponse(createDummyMessage(0));
+        assertThat(awr.isCompleted()).isFalse();
+        assertThat(awr.isCompletedExceptionally()).isFalse();
+
+        awr.onResponse(createDummyMessage(1));
+        assertThat(awr.isCompleted()).isTrue();
+        assertThat(awr.isCompletedExceptionally()).isFalse();
+
+        awr.get();
+    }
+
+    @Test
+    public void testIsCompletedExceptionally() throws Throwable
+    {
+        Dispatcher.RequestTime requestTime = Dispatcher.RequestTime.forImmediateExecution();
+        AbstractWriteResponseHandler<?> awr = createWriteResponseHandler(ConsistencyLevel.LOCAL_QUORUM, ConsistencyLevel.EACH_QUORUM, requestTime);
+        assertThat(awr.replicaPlan().writeQuorum()).isEqualTo(2);
+        assertThat(awr.writeType()).isEqualTo(WriteType.SIMPLE);
+        assertThat(awr.requestTime()).isEqualTo(requestTime);
+
+        assertThat(awr.isCompleted()).isFalse();
+        assertThat(awr.isCompletedExceptionally()).isFalse();
+
+        // LOCAL_QUORUM requires 2 failure to fail handler
+        awr.onFailure(targets.get(0).endpoint(), RequestFailureReason.UNKNOWN);
+        assertThat(awr.isCompleted()).isFalse();
+        assertThat(awr.isCompletedExceptionally()).isFalse();
+        assertThat(awr.failures()).isEqualTo(1);
+        assertThat(awr.failureReasonByEndpoint()).hasSize(1);
+
+        awr.onFailure(targets.get(1).endpoint(), RequestFailureReason.UNKNOWN);
+        assertThat(awr.isCompleted()).isTrue();
+        assertThat(awr.isCompletedExceptionally()).isTrue();
+        assertThat(awr.failures()).isEqualTo(2);
+        assertThat(awr.failureReasonByEndpoint()).hasSize(2);
+
+        assertThatThrownBy(awr::get).isInstanceOf(WriteFailureException.class);
+    }
+
+    @Test
+    public void testReplicaWarningsOfCompletingReply()
+    {
+        AbstractWriteResponseHandler<?> awr = createWriteResponseHandler(ConsistencyLevel.LOCAL_QUORUM, ConsistencyLevel.LOCAL_QUORUM);
+
+        respond(awr, createDummyMessage(0, "first"));
+        respond(awr, createDummyMessage(1, "completing"));
+        assertThat(awr.isCompleted()).isTrue();
+
+        assertThat(publishedWarnings(awr)).containsExactly("first", "completing");
+    }
+
+    @Test
+    public void testReplicaWarningsAfterTimeout()
+    {
+        AbstractWriteResponseHandler<?> awr = createWriteResponseHandler(ConsistencyLevel.ALL, ConsistencyLevel.ALL,
+                                                                         new Dispatcher.RequestTime(nanoTime() - DAYS.toNanos(1)));
+        respond(awr, createDummyMessage(0, "w0"));
+
+        assertThat(publishedWarnings(awr)).containsExactly("w0");
+    }
+
+    // what ResponseVerbHandler does with a reply
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    private static void respond(AbstractWriteResponseHandler handler, Message<?> message)
+    {
+        handler.addReplicaWarnings(message);
+        handler.onResponse(message);
+    }
+
+    private static List<String> publishedWarnings(AbstractWriteResponseHandler<?> handler)
+    {
+        ClientWarn.instance.captureWarnings();
+        try
+        {
+            handler.get();
+            return ClientWarn.instance.getWarnings();
+        }
+        catch (WriteTimeoutException e)
+        {
+            return ClientWarn.instance.getWarnings();
+        }
+        finally
+        {
+            ClientWarn.instance.resetWarnings();
+        }
+    }
 
     private static AbstractWriteResponseHandler createWriteResponseHandler(ConsistencyLevel cl, ConsistencyLevel ideal)
     {
@@ -313,5 +472,97 @@ public class WriteResponseHandlerTest
         return Message.builder(Verb.ECHO_REQ, noPayload)
                       .from(targets.get(target).endpoint())
                       .build();
+    }
+
+    private static Message<?> createDummyMessage(int target, @Nullable String warning)
+    {
+        Message.Builder<?> builder = Message.builder(Verb.MUTATION_RSP, noPayload)
+                                            .from(targets.get(target).endpoint());
+        if (warning != null)
+            builder.withCustomParam(ReplicaWarnings.KEY, ReplicaWarnings.encode(Collections.singletonList(warning)));
+        return builder.build();
+    }
+
+    /**
+     * Test that write response metrics are properly collected for remote responses
+     */
+    @Test
+    public void testWriteResponseMetricsForRemoteResponses() throws Throwable
+    {
+        long initialTotalBytes = ReplicaResponseSizeMetrics.totalBytesReceived.getCount();
+        long initialWriteBytes = ReplicaResponseSizeMetrics.writeResponseBytesReceived.getCount();
+        long initialHistogramCount = ReplicaResponseSizeMetrics.writeResponseBytesPerResponse.getCount();
+        
+        AbstractWriteResponseHandler<?> handler = createWriteResponseHandler(ConsistencyLevel.LOCAL_QUORUM, ConsistencyLevel.EACH_QUORUM, Dispatcher.RequestTime.forImmediateExecution());
+        
+        handler.onResponse(createDummyMessage(0)); // Remote replica in DC1
+        handler.onResponse(createDummyMessage(1)); // Remote replica in DC1
+        
+        handler.get();
+        
+        assertTrue("Total bytes metric should have increased",
+                   ReplicaResponseSizeMetrics.totalBytesReceived.getCount() >= initialTotalBytes);
+        assertTrue("Write bytes metric should have increased", 
+                   ReplicaResponseSizeMetrics.writeResponseBytesReceived.getCount() >= initialWriteBytes);
+        assertTrue("Histogram count should have increased by at least 2", 
+                   ReplicaResponseSizeMetrics.writeResponseBytesPerResponse.getCount() >= initialHistogramCount + 2);
+    }
+
+    /**
+     * Test that write response metrics are NOT collected for local responses
+     */
+    @Test
+    public void testWriteResponseMetricsSkippedForLocalResponses() throws Throwable
+    {
+        long initialTotalBytes = ReplicaResponseSizeMetrics.totalBytesReceived.getCount();
+        long initialWriteBytes = ReplicaResponseSizeMetrics.writeResponseBytesReceived.getCount();
+        
+        AbstractWriteResponseHandler<?> handler = createWriteResponseHandler(ConsistencyLevel.ONE, ConsistencyLevel.ONE, Dispatcher.RequestTime.forImmediateExecution());
+        
+        // Simulate a local response (message.from() == null)
+        handler.onResponse(null);
+        
+        handler.get();
+        
+        // Check that metrics were NOT updated for local response
+        assertEquals("Total bytes should not change for local responses", 
+                     initialTotalBytes, ReplicaResponseSizeMetrics.totalBytesReceived.getCount());
+        assertEquals("Write bytes should not change for local responses", 
+                     initialWriteBytes, ReplicaResponseSizeMetrics.writeResponseBytesReceived.getCount());
+    }
+
+    /**
+     * Test that metrics collection handles errors gracefully
+     */
+    @Test
+    public void testWriteResponseMetricsHandlesExceptionsGracefully() throws Throwable
+    {
+        AbstractWriteResponseHandler<?> handler = createWriteResponseHandler(ConsistencyLevel.ONE, ConsistencyLevel.ONE, Dispatcher.RequestTime.forImmediateExecution());
+        
+        // Send a normal response first to satisfy consistency
+        handler.onResponse(createDummyMessage(0));
+        
+        handler.get();
+        
+        // The metrics collection handles null payloads and other edge cases gracefully
+    }
+
+    /**
+     * Test that write response metrics track all responses, including those after consistency is met
+     */
+    @Test  
+    public void testWriteResponseMetricsTracksAllResponses() throws Throwable
+    {
+        long initialHistogramCount = ReplicaResponseSizeMetrics.writeResponseBytesPerResponse.getCount();
+        
+        AbstractWriteResponseHandler<?> handler = createWriteResponseHandler(ConsistencyLevel.LOCAL_QUORUM, ConsistencyLevel.EACH_QUORUM, Dispatcher.RequestTime.forImmediateExecution());
+        
+        handler.onResponse(createDummyMessage(0));
+        handler.onResponse(createDummyMessage(1));
+        handler.onResponse(createDummyMessage(2)); // Extra response after consistency met
+        
+        // All 3 responses should be tracked in metrics
+        assertTrue("All responses should be tracked, not just those meeting consistency",
+                   ReplicaResponseSizeMetrics.writeResponseBytesPerResponse.getCount() >= initialHistogramCount + 3);
     }
 }

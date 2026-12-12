@@ -47,13 +47,16 @@ import com.datastax.driver.core.utils.UUIDs;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Ignore;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -63,6 +66,11 @@ import org.apache.cassandra.cql3.functions.types.LocalDate;
 import org.apache.cassandra.cql3.functions.types.TypeCodec;
 import org.apache.cassandra.cql3.functions.types.UDTValue;
 import org.apache.cassandra.cql3.functions.types.UserType;
+import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
+import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.compression.CompressionDictionary;
 import org.apache.cassandra.db.compression.CompressionDictionary.DictId;
 import org.apache.cassandra.db.compression.ZstdCompressionDictionary;
@@ -76,8 +84,8 @@ import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
-import org.apache.cassandra.index.sai.utils.IndexIdentifier;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
@@ -85,10 +93,15 @@ import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.RangesAtEndpoint;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -97,6 +110,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JavaDriverUtils;
 import org.apache.cassandra.utils.OutputHandler;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.VECTOR_FLOAT_ONLY;
 import static org.apache.cassandra.db.compression.CompressionDictionary.Kind.ZSTD;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -107,6 +121,18 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+/**
+ * Tests for {@link CQLSSTableWriter}.
+ *
+ * Please note: most tests here both create sstables and try to load them, so for the last part, we need to make sure
+ * we have properly "loaded" the table (which we do with {@link SchemaLoader#load(String, String, String...)}). But
+ * a small subtlety is that this <b>must</b> be called before we call {@link CQLSSTableWriter#builder} because
+ * otherwise the guardrail validation in {@link CreateTableStatement#validate(ClientState)} ends up breaking because
+ * the {@link ColumnFamilyStore} is not loaded yet. This would not be a problem in real usage of
+ * {@link CQLSSTableWriter} because the later only calls {@link DatabaseDescriptor#clientInitialization}, not
+ * {@link DatabaseDescriptor#daemonInitialization}, so said guardrail validation don't execute, but this test does
+ * manually call {@link DatabaseDescriptor#daemonInitialization} so...
+ */
 @Ignore
 public abstract class CQLSSTableWriterTest
 {
@@ -125,11 +151,18 @@ public abstract class CQLSSTableWriterTest
     @Before
     public void perTestSetup() throws IOException
     {
+        VECTOR_FLOAT_ONLY.setBoolean(false);
         keyspace = "cql_keyspace" + idGen.incrementAndGet();
         table = "table" + idGen.incrementAndGet();
         qualifiedTable = keyspace + '.' + table;
         dataDir = new File(tempFolder.newFolder().getAbsolutePath() + File.pathSeparator() + keyspace + File.pathSeparator() + table);
         assert dataDir.tryCreateDirectories();
+    }
+
+    @After
+    public void perTestTearDown()
+    {
+        VECTOR_FLOAT_ONLY.setBoolean(true);
     }
 
     @Test
@@ -156,6 +189,9 @@ public abstract class CQLSSTableWriterTest
                             + "  v2 int"
                             + ")";
             String insert = "INSERT INTO " + qualifiedTable + " (k, v1, v2) VALUES (?, ?, ?)";
+
+            SchemaLoader.load(keyspace, schema);
+
             CQLSSTableWriter writer = CQLSSTableWriter.builder()
                                                       .inDirectory(dataDir)
                                                       .forTable(schema)
@@ -262,6 +298,7 @@ public abstract class CQLSSTableWriterTest
         String insert = String.format("UPDATE " + qualifiedTable + " SET my_counter = my_counter - ? WHERE my_id = ?");
         try
         {
+            SchemaLoader.load(keyspace, schema);
             CQLSSTableWriter.builder().inDirectory(dataDir)
                             .forTable(schema)
                             .withPartitioner(Murmur3Partitioner.instance)
@@ -285,6 +322,7 @@ public abstract class CQLSSTableWriterTest
                         + "  v blob"
                         + ")";
         String insert = "INSERT INTO " + qualifiedTable + " (k, v) VALUES (?, ?)";
+        SchemaLoader.load(keyspace, schema);
         CQLSSTableWriter writer = CQLSSTableWriter.builder()
                                                   .inDirectory(dataDir)
                                                   .using(insert)
@@ -313,6 +351,7 @@ public abstract class CQLSSTableWriterTest
                         + "  PRIMARY KEY (k)"
                         + ")";
         String insert = "INSERT INTO " + qualifiedTable + " (k, c) VALUES (?, ?)";
+        SchemaLoader.load(keyspace, schema);
         CQLSSTableWriter writer = CQLSSTableWriter.builder()
                                                   .inDirectory(dataDir)
                                                   .forTable(schema)
@@ -679,10 +718,13 @@ public abstract class CQLSSTableWriterTest
                               + "  PRIMARY KEY (k)"
                               + ")";
 
+        String type1 = "CREATE TYPE " + keyspace + ".tuple2 (a int, b int)";
+        String type2 = "CREATE TYPE " + keyspace + ".tuple3 (a int, b int, c int)";
+        SchemaLoader.load(keyspace, schema, type1, type2);
         CQLSSTableWriter writer = CQLSSTableWriter.builder()
                                                   .inDirectory(dataDir)
-                                                  .withType("CREATE TYPE " + keyspace + ".tuple2 (a int, b int)")
-                                                  .withType("CREATE TYPE " + keyspace + ".tuple3 (a int, b int, c int)")
+                                                  .withType(type1)
+                                                  .withType(type2)
                                                   .forTable(schema)
                                                   .using("INSERT INTO " + keyspace + "." + table + " (k, v1, v2) " +
                                                          "VALUES (?, ?, ?)").build();
@@ -748,10 +790,13 @@ public abstract class CQLSSTableWriterTest
                               + "  PRIMARY KEY (k)"
                               + ")";
 
+        String type1 = "CREATE TYPE " + keyspace + ".tuple2 (a int, b int)";
+        String type2 = "CREATE TYPE " + keyspace + ".nested_tuple (c int, tpl frozen<tuple2>)";
+        SchemaLoader.load(keyspace, schema, type1, type2);
         CQLSSTableWriter writer = CQLSSTableWriter.builder()
                                                   .inDirectory(dataDir)
-                                                  .withType("CREATE TYPE " + keyspace + ".nested_tuple (c int, tpl frozen<tuple2>)")
-                                                  .withType("CREATE TYPE " + keyspace + ".tuple2 (a int, b int)")
+                                                  .withType(type2)
+                                                  .withType(type1)
                                                   .forTable(schema)
                                                   .using("INSERT INTO " + keyspace + "." + table + " (k, v1) " +
                                                          "VALUES (?, ?)")
@@ -810,6 +855,7 @@ public abstract class CQLSSTableWriterTest
                               + "  PRIMARY KEY (k, c1, c2)"
                               + ")";
 
+        SchemaLoader.load(keyspace, schema);
         CQLSSTableWriter writer = CQLSSTableWriter.builder()
                                                   .inDirectory(dataDir)
                                                   .forTable(schema)
@@ -909,6 +955,7 @@ public abstract class CQLSSTableWriterTest
                               + "  PRIMARY KEY (k, c1, c2)"
                               + ")";
 
+        SchemaLoader.load(keyspace, schema);
         CQLSSTableWriter writer = CQLSSTableWriter.builder()
                                                   .inDirectory(dataDir)
                                                   .forTable(schema)
@@ -954,6 +1001,7 @@ public abstract class CQLSSTableWriterTest
                               + "  PRIMARY KEY (k, c1, c2)"
                               + ")";
 
+        SchemaLoader.load(keyspace, schema);
         CQLSSTableWriter writer = CQLSSTableWriter.builder()
                                                   .inDirectory(dataDir)
                                                   .forTable(schema)
@@ -1610,12 +1658,16 @@ public abstract class CQLSSTableWriterTest
         File[] dataFiles = dataDir.list(f -> f.name().endsWith('-' + BigFormat.Components.DATA.type.repr));
         assertNotNull(dataFiles);
 
-        IndexDescriptor indexDescriptor = IndexDescriptor.create(Descriptor.fromFile(dataFiles[0]),
-                                                                 Murmur3Partitioner.instance,
-                                                                 Schema.instance.getTableMetadata(keyspace, table).comparator);
+        IndexDescriptor indexDescriptor = IndexDescriptor.empty(Descriptor.fromFile(dataFiles[0]));
 
-        assertTrue(indexDescriptor.isPerColumnIndexBuildComplete(new IndexIdentifier(keyspace, table, "idx1")));
-        assertTrue(indexDescriptor.isPerColumnIndexBuildComplete(new IndexIdentifier(keyspace, table, "idx2")));
+        IndexContext idx1 = createIndexContext(writer.getMetadata().get().indexes.get("idx1").orElseThrow(), UTF8Type.instance);
+        IndexContext idx2 = createIndexContext(writer.getMetadata().get().indexes.get("idx2").orElseThrow(), UTF8Type.instance);
+        HashSet<IndexContext> indices = new HashSet<>(Arrays.asList(idx1, idx2));
+        SSTableReader sstable = SSTableReader.openNoValidation(null, indexDescriptor.descriptor, writer.getMetadata());
+        indexDescriptor.reload(sstable, indices);
+
+        assertTrue(indexDescriptor.perIndexComponents(idx1).isComplete());
+        assertTrue(indexDescriptor.perIndexComponents(idx2).isComplete());
 
         if (PathUtils.isDirectory(dataDir.toPath()))
             PathUtils.forEach(dataDir.toPath(), PathUtils::deleteRecursive);
@@ -1652,14 +1704,13 @@ public abstract class CQLSSTableWriterTest
 
         File[] dataFiles = dataDir.list(f -> f.name().endsWith('-' + BigFormat.Components.DATA.type.repr));
         assertNotNull(dataFiles);
+        assertEquals(1, dataFiles.length);
 
-        IndexDescriptor indexDescriptor = IndexDescriptor.create(Descriptor.fromFile(dataFiles[0]),
-                                                                 Murmur3Partitioner.instance,
-                                                                 Schema.instance.getTableMetadata(keyspace, table).comparator);
-
-        // no indexes built due to withBuildIndexes set to false
-        assertFalse(indexDescriptor.isPerColumnIndexBuildComplete(new IndexIdentifier(keyspace, table, "idx1")));
-        assertFalse(indexDescriptor.isPerColumnIndexBuildComplete(new IndexIdentifier(keyspace, table, "idx2")));
+        // no index is added to the schema or built due to withBuildIndexes set to false
+        assertTrue(writer.getMetadata().get().indexes.isEmpty());
+        File[] indexFiles = dataDir.list(f -> f.name().contains("-SAI+"));
+        assertNotNull(indexFiles);
+        assertEquals(0, indexFiles.length);
     }
 
     @Test
@@ -1732,6 +1783,28 @@ public abstract class CQLSSTableWriterTest
                 cnt++;
             }
         }
+    }
+
+    public IndexContext createIndexContext(IndexMetadata config, AbstractType<?> validator)
+    {
+        return new IndexContext(keyspace,
+                                table,
+                                TableId.generate(),
+                                UTF8Type.instance,
+                                new ClusteringComparator(),
+                                ColumnMetadata.regularColumn("sai", "internal", config.name, validator),
+                                IndexTarget.Type.SIMPLE,
+                                config,
+                                MockSchema.newCFS(keyspace));
+    }
+
+    protected void loadSSTables(File dataDir, String ksName)
+    {
+        ColumnFamilyStore cfs = Keyspace.openWithoutSSTables(ksName).getColumnFamilyStore(table);
+        Set<String> dataFilePaths = Set.of(dataDir.absolutePath());
+        cfs.importNewSSTables(dataFilePaths, false, false, false,
+                              false, false, false, false,
+                              true, false);
     }
 
     @Test
@@ -1887,6 +1960,7 @@ public abstract class CQLSSTableWriterTest
                             + "  PRIMARY KEY (k, v)"
                             + ")";
             String insert = "INSERT INTO " + qualifiedTable + " (k, v) VALUES (?, ?)";
+            SchemaLoader.load(keyspace, schema);
             CQLSSTableWriter writer = CQLSSTableWriter.builder()
                                                       .inDirectory(dataDir)
                                                       .forTable(schema)

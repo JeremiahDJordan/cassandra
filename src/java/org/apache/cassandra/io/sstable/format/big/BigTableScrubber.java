@@ -23,14 +23,14 @@ import java.nio.ByteBuffer;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
-import org.apache.cassandra.db.compaction.CompactionInterruptedException;
+import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.io.sstable.IScrubber;
-import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SortedTableScrubber;
 import org.apache.cassandra.io.sstable.format.big.BigFormat.Components;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.schema.TableMetadata;
@@ -77,13 +77,13 @@ public class BigTableScrubber extends SortedTableScrubber<BigTableReader> implem
     }
 
     @Override
-    protected UnfilteredRowIterator withValidation(UnfilteredRowIterator iter, String filename)
+    protected UnfilteredRowIterator withValidation(UnfilteredRowIterator iter, File file)
     {
-        return options.checkData && !isIndex ? UnfilteredRowIterators.withValidation(iter, filename) : iter;
+        return options.checkData && !isIndex ? UnfilteredRowIterators.withValidation(iter, file) : iter;
     }
 
     @Override
-    protected void scrubInternal(SSTableRewriter writer) throws IOException
+    protected void scrubInternal(CompactionAwareWriter writer) throws IOException
     {
         try
         {
@@ -106,11 +106,11 @@ public class BigTableScrubber extends SortedTableScrubber<BigTableReader> implem
 
         DecoratedKey prevKey = null;
 
-        TableMetadata tableMetadata = cfs.metadata.getLocal();
+        TableMetadata tableMetadata = realm.metadataRef().getLocal();
         while (!dataFile.isEOF())
         {
-            if (scrubInfo.isStopRequested())
-                throw new CompactionInterruptedException(scrubInfo.getCompactionInfo());
+            scrubInfo.throwIfStopRequested();
+            scrubInfo.updatePosition();
 
             long partitionStart = dataFile.getFilePointer();
             outputHandler.debug("Reading row at %d", partitionStart);

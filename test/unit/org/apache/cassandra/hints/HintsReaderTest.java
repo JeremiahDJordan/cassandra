@@ -20,7 +20,9 @@ package org.apache.cassandra.hints;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Iterator;
 import java.util.UUID;
@@ -28,6 +30,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 import com.google.common.collect.Iterables;
+
+import net.openhft.chronicle.core.util.ThrowingFunction;
 
 import org.hamcrest.Matchers;
 import org.junit.Assert;
@@ -37,6 +41,7 @@ import org.junit.Test;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.commitlog.ShortWriteChannel;
 import org.apache.cassandra.db.marshal.ValueAccessors;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
@@ -45,6 +50,7 @@ import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.metrics.HintsServiceMetrics;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaTestUtil;
@@ -53,6 +59,7 @@ import org.apache.cassandra.utils.memory.MemoryUtil;
 
 import static org.apache.cassandra.Util.dk;
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 
@@ -84,9 +91,15 @@ public class HintsReaderTest
 
     private void generateHints(int num, String ks) throws IOException
     {
-        try (HintsWriter writer = HintsWriter.create(directory, descriptor))
+        generateHints(num, ks, path -> FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW));
+    }
+
+    private void generateHints(int num, String ks, ThrowingFunction<Path, FileChannel, IOException> channelFactory) throws IOException
+    {
+        try (HintsWriter writer = HintsWriter.create(directory, descriptor, channelFactory))
         {
             ByteBuffer buffer = ByteBuffer.allocateDirect(256 * 1024);
+            long cnt0 = HintsServiceMetrics.hintsOnDisk.getCount();
             try (HintsWriter.Session session = writer.newSession(buffer))
             {
                 for (int i = 0; i < num; i++)
@@ -98,6 +111,8 @@ public class HintsReaderTest
                     session.append(Hint.create(m, timestamp));
                 }
             }
+            assertThat(HintsServiceMetrics.hintsOnDisk.getCount()).isEqualTo(cnt0 + num * 2L);
+            assertThat(writer.totalHintsWritten.get()).isEqualTo(num * 2L);
             MemoryUtil.clean(buffer);
         }
 
@@ -142,7 +157,7 @@ public class HintsReaderTest
         assertEquals(timestamp, hint.creationTime);
         assertEquals(dk(bytes(i)), mutation.key());
 
-        Row row = mutation.getPartitionUpdates().iterator().next().iterator().next();
+        Row row = mutation.getPartitionUpdates().iterator().next().rowIterator().next();
         assertEquals(1, Iterables.size(row.cells()));
         ValueAccessors.assertDataEquals(bytes(i), row.clustering().get(0));
         Cell<?> cell = row.cells().iterator().next();
@@ -234,6 +249,32 @@ public class HintsReaderTest
         finally
         {
             directory.tryDelete();
+        }
+    }
+
+    @Test
+    public void testShortWrites() throws IOException
+    {
+        String ks = "testShortWrites";
+        SchemaLoader.createKeyspace(ks,
+                                    KeyspaceParams.simple(1),
+                                    SchemaLoader.standardCFMD(ks, CF_STANDARD1),
+                                    SchemaLoader.standardCFMD(ks, CF_STANDARD2));
+        int numTable = 2;
+        directory = new File(Files.createTempDirectory(null));
+        try
+        {
+            // the descriptor and the hints are written through a channel that writes at most 5 bytes at a time
+            generateHints(3, ks, path -> {
+                ShortWriteChannel channel = new ShortWriteChannel(FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW));
+                channel.maxWrite = 5;
+                return channel;
+            });
+            readHints(3 * numTable, numTable);
+        }
+        finally
+        {
+            directory.deleteRecursive();
         }
     }
 

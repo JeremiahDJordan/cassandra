@@ -32,9 +32,11 @@ import java.util.stream.Collectors;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Iterators;
 
+import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -158,7 +160,15 @@ public abstract class Slices implements Iterable<Slice>
      */
     public abstract boolean intersects(Slice slice);
 
-    public abstract String toCQLString(TableMetadata metadata, RowFilter rowFilter);
+    /**
+     * Returns a CQL string representing this slice and the specified {@link RowFilter}.
+     *
+     * @param metadata the table metadata
+     * @param rowFilter a row filter
+     * @param redaction whether to redact the slice column values
+     * @return a CQL string representing this slice and the specified {@link RowFilter}
+     */
+    public abstract String toCQLString(TableMetadata metadata, RowFilter rowFilter, Redaction redaction);
 
     /**
      * Checks if this <code>Slices</code> is empty.
@@ -550,9 +560,9 @@ public abstract class Slices implements Iterable<Slice>
         }
 
         @Override
-        public String toCQLString(TableMetadata metadata, RowFilter rowFilter)
+        public String toCQLString(TableMetadata metadata, RowFilter rowFilter, Redaction redaction)
         {
-            StringBuilder sb = new StringBuilder();
+            CqlBuilder sb = new CqlBuilder();
 
             // In CQL, condition are expressed by column, so first group things that way,
             // i.e. for each column, we create a list of what each slice contains on that column
@@ -602,7 +612,7 @@ public abstract class Slices implements Iterable<Slice>
 
                     if (values.size() == 1)
                     {
-                        sb.append(" = ").append(column.type.toCQLString(first.startValue));
+                        sb.append(" = ").append(column.type.toCQLString(first.startValue, redaction));
                         rowFilter = rowFilter.without(column, Operator.EQ, first.startValue);
                     }
                     else
@@ -611,7 +621,7 @@ public abstract class Slices implements Iterable<Slice>
                         int j = 0;
                         for (ByteBuffer value : values)
                         {
-                            sb.append(j++ == 0 ? "" : ", ").append(column.type.toCQLString(value));
+                            sb.append(j++ == 0 ? "" : ", ").append(column.type.toCQLString(value, redaction));
                             rowFilter = rowFilter.without(column, Operator.EQ, value);
                         }
                         sb.append(")");
@@ -635,7 +645,7 @@ public abstract class Slices implements Iterable<Slice>
                         else
                             operator = first.startInclusive ? Operator.GTE : Operator.GT;
                         sb.append(' ').append(operator).append(' ')
-                          .append(column.type.toCQLString(first.startValue));
+                          .append(column.type.toCQLString(first.startValue, redaction));
                         rowFilter = rowFilter.without(column, operator, first.startValue);
                     }
                     if (first.endValue != null)
@@ -649,18 +659,21 @@ public abstract class Slices implements Iterable<Slice>
                         else
                             operator = first.endInclusive ? Operator.LTE : Operator.LT;
                         sb.append(' ').append(operator).append(' ')
-                          .append(column.type.toCQLString(first.endValue));
+                          .append(column.type.toCQLString(first.endValue, redaction));
                         rowFilter = rowFilter.without(column, operator, first.endValue);
                     }
                 }
+
+                // Remove index restrictions for this clustering column from the row filter, so we don't print them twice.
+                // The row filter can contain expressions copying the clustering filter restrictions, because indexed
+                // clustering key restrictions are added to the row filter at the CQL layer for easier consumption
+                // downstream. However, due to CQL validation the row filter won't contain additional expressions for
+                // columns that are included in the clustering filter, besided the aformentioned copies.
+                rowFilter = rowFilter.withoutFirstLevelExpression(column);
             }
 
-            if (!rowFilter.isEmpty())
-            {
-                if (needAnd)
-                    sb.append(" AND ");
-                sb.append(rowFilter.toCQLString());
-            }
+            // Append the row filter.
+            sb.append(rowFilter, true, redaction);
 
             return sb.toString();
         }
@@ -784,9 +797,9 @@ public abstract class Slices implements Iterable<Slice>
         }
 
         @Override
-        public String toCQLString(TableMetadata metadata, RowFilter rowFilter)
+        public String toCQLString(TableMetadata metadata, RowFilter rowFilter, Redaction redaction)
         {
-            return rowFilter.toCQLString();
+            return rowFilter.toCQLString(redaction);
         }
     }
 
@@ -861,7 +874,7 @@ public abstract class Slices implements Iterable<Slice>
         }
 
         @Override
-        public String toCQLString(TableMetadata metadata, RowFilter rowFilter)
+        public String toCQLString(TableMetadata metadata, RowFilter rowFilter, Redaction redaction)
         {
             return "";
         }

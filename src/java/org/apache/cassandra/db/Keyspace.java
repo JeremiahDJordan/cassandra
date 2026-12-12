@@ -30,6 +30,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -47,6 +48,9 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.repair.CassandraKeyspaceRepairManager;
 import org.apache.cassandra.db.view.ViewManager;
 import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
+import org.apache.cassandra.exceptions.InternalRequestExecutionException;
+import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.exceptions.UnknownKeyspaceException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.SecondaryIndexManager;
@@ -61,10 +65,13 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaProvider;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.TableMetadataRef;
+import org.apache.cassandra.service.ReplicaWarnings;
 import org.apache.cassandra.service.consensus.migration.ConsensusMigrationMutationHelper;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.OpOrder;
@@ -101,6 +108,9 @@ public class Keyspace
     //OpOrder is defined globally since we need to order writes across
     //Keyspaces in the case of Views (batchlog of view mutations)
     public static final OpOrder writeOrder = new OpOrder();
+
+    // Set during draining to indicate that no more mutations should be accepted
+    private volatile OpOrder.Barrier writeBarrier = null;
 
     /* ColumnFamilyStore per column family */
     private final ConcurrentMap<TableId, ColumnFamilyStore> columnFamilyStores = new ConcurrentHashMap<>();
@@ -155,14 +165,27 @@ public class Keyspace
     }
 
     // to only be used by org.apache.cassandra.tools.Standalone* classes
-    public static Keyspace openWithoutSSTables(String keyspaceName)
+    public static Keyspace openWithoutSSTables(String keyspaceName) throws UnknownKeyspaceException
     {
         return Schema.instance.getKeyspaceInstance(keyspaceName);
     }
 
+    public static Keyspace open(String keyspaceName, SchemaProvider schema, boolean loadSSTables) throws UnknownKeyspaceException
+    {
+        return schema.maybeAddKeyspaceInstance(keyspaceName, () -> {
+            logger.debug("New instance created for keyspace {}", keyspaceName);
+            return new Keyspace(keyspaceName, schema, loadSSTables);
+        });
+    }
+
+    public static ColumnFamilyStore openAndGetStore(TableMetadataRef tableRef)
+    {
+        return open(tableRef.keyspace).getColumnFamilyStore(tableRef.get());
+    }
+
     public static ColumnFamilyStore openAndGetStore(TableMetadata table)
     {
-        return open(table.keyspace).getColumnFamilyStore(table.id);
+        return open(table.keyspace).getColumnFamilyStore(table);
     }
 
     public static ColumnFamilyStore openAndGetStoreIfExists(TableMetadata table)
@@ -204,14 +227,33 @@ public class Keyspace
         TableMetadata table = schema.getTableMetadata(getName(), cfName);
         if (table == null)
             throw new IllegalArgumentException(String.format("Unknown keyspace/cf pair (%s.%s)", getName(), cfName));
-        return getColumnFamilyStore(table.id);
+        return getColumnFamilyStore(table);
+    }
+
+    public ColumnFamilyStore getColumnFamilyStore(TableMetadata table)
+    {
+        return getColumnFamilyStore(table.id,
+                                    () -> String.format("Cannot find table %s.%s with id %s, it may have been dropped",
+                                                        getName(), table.name, table.id));
     }
 
     public ColumnFamilyStore getColumnFamilyStore(TableId id)
     {
+        return getColumnFamilyStore(id,
+                                    () -> String.format("Cannot find table with id %s in keyspace %s, it may have been dropped",
+                                                        id, getName()));
+    }
+
+    private ColumnFamilyStore getColumnFamilyStore(TableId id, Supplier<String> errorMsg)
+    {
         ColumnFamilyStore cfs = columnFamilyStores.get(id);
         if (cfs == null)
-            throw new IllegalArgumentException(String.format("Unknown CF %s %s", id, columnFamilyStores));
+        {
+            // We log a more detailed error message here rather than complicating the client facing exception message
+            logger.error(errorMsg.get());
+            throw new IllegalArgumentException("Cannot find table, it may have been dropped. Table id" + id);
+        }
+
         return cfs;
     }
 
@@ -256,7 +298,7 @@ public class Keyspace
         return new Keyspace(keyspaceName, schema, true);
     }
 
-    private Keyspace(String keyspaceName, SchemaProvider schema, boolean loadSSTables)
+    private Keyspace(String keyspaceName, SchemaProvider schema, boolean loadSSTables) throws UnknownKeyspaceException
     {
         this(schema,  schema.getKeyspaceMetadata(keyspaceName), loadSSTables, true);
     }
@@ -342,11 +384,35 @@ public class Keyspace
         metric.release();
     }
 
-    // disassociate a cfs from this keyspace instance.
+    /**
+     * Unload the column family. For online services, it will also flush beforehand.
+     *
+     * Because this method is called by schema operations, it will not throw in case
+     * of failures, but just log an error.
+     *
+     * @param cfs the table to unload
+     * @param dropData true when data should also be dropped
+     */
     private void unloadCf(ColumnFamilyStore cfs, boolean dropData)
     {
-        cfs.unloadCf();
-        cfs.invalidate(true, dropData);
+        logger.debug("Unloading column family store for table {} with dropData={}", cfs.metadata, dropData);
+
+        Throwable err = null;
+
+        // offline services (e.g. standalone compactor) don't have Memtables or CommitLog. An attempt to flush would
+        // throw an exception
+        if (!cfs.getTracker().isDummy())
+            err = Throwables.perform(err, () -> cfs.unloadCf());
+
+        err = Throwables.perform(err, () -> cfs.invalidate(true, dropData));
+
+        if (err != null)
+        {
+            logger.error("Failed to unload {}:", cfs.metadata(), err);
+            JVMStabilityInspector.inspectThrowable(err);
+        }
+
+        logger.debug("Column family store has been unloaded for table {} with dropData={}", cfs.metadata, dropData);
     }
 
     /**
@@ -383,6 +449,9 @@ public class Keyspace
      */
     public void initCf(TableMetadata metadata, boolean loadSSTables, boolean addIndexes)
     {
+        logger.debug("Initializing column family store for table {} with loadSSTables={}",
+                     metadata, loadSSTables);
+
         ColumnFamilyStore cfs = columnFamilyStores.get(metadata.id);
 
         if (cfs == null)
@@ -403,28 +472,28 @@ public class Keyspace
             assert cfs.name.equals(metadata.name);
             cfs.reload(metadata);
         }
+
+        logger.debug("Column family store initialized for table {} with loadSSTables={}",
+                     metadata, loadSSTables);
     }
 
-    public Future<?> applyFuture(Mutation mutation, boolean writeCommitLog, boolean updateIndexes)
+    public Future<?> applyFuture(Mutation mutation, WriteOptions writeOptions)
     {
-        return applyInternal(mutation, writeCommitLog, updateIndexes, true, true, new AsyncPromise<>());
+        return applyFuture(mutation, writeOptions, true, false);
     }
 
-    public Future<?> applyFuture(Mutation mutation, boolean writeCommitLog, boolean updateIndexes, boolean isDroppable,
-                                            boolean isDeferrable)
+    public Future<?> applyFuture(Mutation mutation, WriteOptions writeOptions, boolean isDeferrable)
     {
-        return applyInternal(mutation, writeCommitLog, updateIndexes, isDroppable, isDeferrable, new AsyncPromise<>());
+        return applyFuture(mutation, writeOptions, isDeferrable, false);
     }
 
-    public void apply(Mutation mutation, boolean writeCommitLog, boolean updateIndexes)
+    /**
+     * @param captureWarnings whether the value of the future is the client warnings the write raised (see
+     *                        {@link ReplicaWarnings}), instead of {@code null}
+     */
+    public Future<List<String>> applyFuture(Mutation mutation, WriteOptions writeOptions, boolean isDeferrable, boolean captureWarnings)
     {
-        apply(mutation, writeCommitLog, updateIndexes, true);
-    }
-
-    public void apply(final Mutation mutation,
-                      final boolean writeCommitLog)
-    {
-        apply(mutation, writeCommitLog, true, true);
+        return applyInternal(mutation, writeOptions, isDeferrable, captureWarnings, new AsyncPromise<>());
     }
 
     /**
@@ -432,43 +501,53 @@ public class Keyspace
      * Otherwise there is a race condition where ALL mutation workers are beeing blocked ending
      * in a complete deadlock of the mutation stage. See CASSANDRA-12689.
      *
-     * @param mutation       the row to write.  Must not be modified after calling apply, since commitlog append
-     *                       may happen concurrently, depending on the CL Executor type.
-     * @param makeDurable    if true, don't return unless write has been made durable
-     * @param updateIndexes  false to disable index updates (used by CollationController "defragmenting")
-     * @param isDroppable    true if this should throw WriteTimeoutException if it does not acquire lock within write_request_timeout
+     * @param mutation     the row to write.  Must not be modified after calling apply, since commitlog append
+     *                     may happen concurrently, depending on the CL Executor type.
+     * @param writeOptions describes desired write properties
      */
-    public void apply(final Mutation mutation,
-                      final boolean makeDurable,
-                      boolean updateIndexes,
-                      boolean isDroppable)
+    public void apply(Mutation mutation, WriteOptions writeOptions)
     {
-        applyInternal(mutation, makeDurable, updateIndexes, isDroppable, false, null);
+        applyInternal(mutation, writeOptions, false, false, null);
+    }
+
+    /**
+     * Close this keyspace to further mutations, called when draining or shutting down.
+     *
+     * A final write barrier is issued and returned. After this barrier is set, new mutations
+     * will be rejected, see {@link Keyspace#applyInternal(Mutation, WriteOptions, boolean, boolean, Promise)}.
+     */
+    public OpOrder.Barrier stopMutations()
+    {
+        assert writeBarrier == null : "Keyspace has already been closed to mutations";
+        writeBarrier = writeOrder.newBarrier();
+        writeBarrier.issue();
+        return writeBarrier;
     }
 
     /**
      * This method appends a row to the global CommitLog, then updates memtables and indexes.
      *
-     * @param mutation       the row to write.  Must not be modified after calling apply, since commitlog append
-     *                       may happen concurrently, depending on the CL Executor type.
-     * @param makeDurable    if true, don't return unless write has been made durable
-     * @param updateIndexes  false to disable index updates (used by CollationController "defragmenting")
-     * @param isDroppable    true if this should throw WriteTimeoutException if it does not acquire lock within write_request_timeout
-     * @param isDeferrable   true if caller is not waiting for future to complete, so that future may be deferred
+     * @param mutation     the row to write.  Must not be modified after calling apply, since commitlog append
+     *                     may happen concurrently, depending on the CL Executor type.
+     * @param writeOptions describes desired write properties
+     * @param isDeferrable true if caller is not waiting for future to complete, so that future may be deferred
+     * @param captureWarnings whether the future completes with the client warnings the write raised
      */
-    private Future<?> applyInternal(final Mutation mutation,
-                                               final boolean makeDurable,
-                                               boolean updateIndexes,
-                                               boolean isDroppable,
+    private Future<List<String>> applyInternal(Mutation mutation,
+                                               WriteOptions writeOptions,
                                                boolean isDeferrable,
-                                               Promise<?> future)
+                                               boolean captureWarnings,
+                                               Promise<List<String>> future)
     {
         if (TEST_FAIL_WRITES && getMetadata().name.equals(TEST_FAIL_WRITES_KS))
             throw new RuntimeException("Testing write failures");
 
+        if (writeBarrier != null)
+            return failDueToWriteBarrier(mutation, future);
+
         Lock[] locks = null;
 
-        boolean requiresViewUpdate = updateIndexes && viewManager.updatesAffectView(mutation, false);
+        boolean requiresViewUpdate = writeOptions.requiresViewUpdate(viewManager, mutation);
 
         if (requiresViewUpdate)
         {
@@ -495,7 +574,7 @@ public class Keyspace
                     if (lock == null)
                     {
                         //throw WTE only if request is droppable
-                        if (isDroppable && (approxTime.isAfter(mutation.approxCreatedAtNanos + DatabaseDescriptor.getWriteRpcTimeout(NANOSECONDS))))
+                        if (writeOptions.isDroppable && (approxTime.isAfter(mutation.approxCreatedAtNanos + DatabaseDescriptor.getWriteRpcTimeout(NANOSECONDS))))
                         {
                             for (int j = 0; j < i; j++)
                                 locks[j].unlock();
@@ -517,10 +596,18 @@ public class Keyspace
                                 locks[j].unlock();
 
                             // This view update can't happen right now. so rather than keep this thread busy
-                            // we will re-apply ourself to the queue and try again later
-                            Stage.MUTATION.execute(() ->
-                                                   applyInternal(mutation, makeDurable, true, isDroppable, true, future)
-                            );
+                            // we will re-apply ourselve to the queue and try again later
+                            Stage.MUTATION.execute(() -> {
+                                try
+                                {
+                                    applyInternal(mutation, writeOptions, true, captureWarnings, future);
+                                }
+                                catch (Throwable t)
+                                {
+                                    future.tryFailure(t);
+                                    throw t;
+                                }
+                            });
                             return future;
                         }
                         else
@@ -552,13 +639,15 @@ public class Keyspace
             long acquireTime = currentTimeMillis() - Mutation.viewLockAcquireStartUpdater.get(mutation);
             // Metrics are only collected for droppable write operations
             // Bulk non-droppable operations (e.g. commitlog replay, hint delivery) are not measured
-            if (isDroppable)
+            if (writeOptions.isDroppable)
             {
                 for(TableId tableId : tableIds)
                     columnFamilyStores.get(tableId).metric.viewLockAcquireTime.update(acquireTime, MILLISECONDS);
             }
         }
-        try (WriteContext ctx = getWriteHandler().beginWrite(mutation, makeDurable))
+        Object previousWarnings = captureWarnings ? ReplicaWarnings.capture() : null;
+        boolean capturing = captureWarnings;
+        try (WriteContext ctx = getWriteHandler().beginWrite(mutation, writeOptions))
         {
             ConsensusMigrationMutationHelper.validateSafeToExecuteNonTransactionally(mutation);
             for (PartitionUpdate upd : mutation.getPartitionUpdates())
@@ -577,7 +666,7 @@ public class Keyspace
                     try
                     {
                         Tracing.trace("Creating materialized view mutations from base table replica");
-                        viewManager.forTable(upd.metadata()).pushViewReplicaUpdates(upd, makeDurable, baseComplete);
+                        viewManager.forTable(upd.metadata()).pushViewReplicaUpdates(upd, writeOptions, baseComplete);
                     }
                     catch (Throwable t)
                     {
@@ -588,19 +677,29 @@ public class Keyspace
                     }
                 }
 
-                cfs.getWriteHandler().write(upd, ctx, updateIndexes);
+                cfs.getWriteHandler().write(upd, ctx, writeOptions.updateIndexes);
 
                 if (requiresViewUpdate)
                     baseComplete.set(currentTimeMillis());
             }
 
             if (future != null) {
-                future.trySuccess(null);
+                List<String> warnings = null;
+                if (capturing)
+                {
+                    warnings = ReplicaWarnings.drain();
+                    ReplicaWarnings.restore(previousWarnings);
+                    capturing = false;
+                }
+                future.trySuccess(warnings);
             }
             return future;
         }
         finally
         {
+            if (capturing)
+                ReplicaWarnings.restore(previousWarnings);
+
             if (locks != null)
             {
                 for (Lock lock : locks)
@@ -608,6 +707,17 @@ public class Keyspace
                         lock.unlock();
             }
         }
+    }
+
+    private Promise<List<String>> failDueToWriteBarrier(Mutation mutation, Promise<List<String>> future)
+    {
+        assert writeBarrier != null : "Expected non-null write barrier";
+
+        logger.error("Attempted to apply mutation "+ mutation+" after final write barrier", new Throwable());
+        BarrierRejectionException exception = new BarrierRejectionException("Keyspace closed to new mutations");
+        if (future != null)
+            future.setFailure(exception);
+        throw exception;
     }
 
     public AbstractReplicationStrategy getReplicationStrategy()
@@ -791,6 +901,20 @@ public class Keyspace
         public void unsetInitial()
         {
             this.initial = null;
+        }
+    }
+
+    public static class BarrierRejectionException extends RejectException implements InternalRequestExecutionException
+    {
+        public BarrierRejectionException(String msg)
+        {
+            super(msg);
+        }
+
+        @Override
+        public RequestFailureReason getReason()
+        {
+            return RequestFailureReason.UNKNOWN;
         }
     }
 }

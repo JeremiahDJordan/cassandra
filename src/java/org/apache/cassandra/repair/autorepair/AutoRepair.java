@@ -49,15 +49,14 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.repair.RepairCoordinator;
 import org.apache.cassandra.repair.autorepair.AutoRepairUtils.RepairTurn;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.Tables;
 import org.apache.cassandra.service.AutoRepairService;
-import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.ExecutorUtils;
-import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.Condition;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.progress.ProgressEvent;
@@ -190,7 +189,12 @@ public class AutoRepair
             repairState.setLongestUnrepairedNode(AutoRepairUtils.getHostWithLongestUnrepairTime(repairType));
 
             //consistency level to use for local query
-            myId = StorageService.instance.getHostIdForEndpoint(FBUtilities.getBroadcastAddressAndPort());
+            myId = Nodes.local().get().getHostId();
+            if (myId == null)
+            {
+                logger.warn("Skipping auto-repair for repair type {} because the local host ID is not known", repairType);
+                return;
+            }
 
             // Skip this repair cycle if the minimum interval since the last repair has not elapsed,
             // unless force repair is set for this node, which bypasses the interval check

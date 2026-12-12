@@ -25,8 +25,10 @@ import java.util.Map;
 import com.google.common.collect.Sets;
 
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
+import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
 import org.apache.cassandra.index.IndexBuildInProgressException;
 import org.apache.cassandra.index.IndexNotAvailableException;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -34,6 +36,7 @@ import org.apache.cassandra.tcm.NotCMSException;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
 
 public enum RequestFailureReason
 {
@@ -52,8 +55,19 @@ public enum RequestFailureReason
     COORDINATOR_BEHIND                      (10),
     RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM   (11),
     TRUNCATE_FAILED                         (12),
+    // The following codes are not present in Apache Cassandra's RequestFailureReason
+    // We should add new codes in HCD (which do not exist in Apache Cassandra) only with big numbers, to avoid conflicts
+    UNKNOWN_COLUMN                          (500),
+    UNKNOWN_TABLE                           (501),
+    REMOTE_STORAGE_FAILURE                  (502),
     // The following codes have been ported from an external fork, where they were offset explicitly to avoid conflicts.
     INDEX_BUILD_IN_PROGRESS                 (503),
+    /**
+     * The index uses an old version that doesn't support the requested feature.
+     * The problematic old index version can be being used by either the entire index or only some sstables.
+     * Enabling the feature requires setting the right index version and running a sstable upgrade.
+     */
+    FEATURE_NEEDS_INDEX_REBUILD             (504),
     ;
 
     static
@@ -71,12 +85,19 @@ public enum RequestFailureReason
         this.code = code;
     }
 
+    public int codeForNativeProtocol()
+    {
+        // We explicitly indicated in the protocol spec that drivers should not error out on unknown code, and we
+        // currently support a superset of the OSS codes, so we don't yet worry about the version.
+        return code;
+    }
+
     private static final Map<Integer, RequestFailureReason> codeToReasonMap = new HashMap<>();
     private static final Map<Class<? extends Throwable>, RequestFailureReason> exceptionToReasonMap = new HashMap<>();
 
     static
     {
-        EnumSet<RequestFailureReason> withoutExceptions = EnumSet.of(UNKNOWN, NODE_DOWN, READ_TOO_MANY_INDEXES);
+        EnumSet<RequestFailureReason> withoutExceptions = EnumSet.of(UNKNOWN, NODE_DOWN, READ_TOO_MANY_INDEXES, REMOTE_STORAGE_FAILURE);
         Sets.SetView<RequestFailureReason> withExceptions =  Sets.difference(EnumSet.allOf(RequestFailureReason.class), withoutExceptions);
         RequestFailureReason[] reasons = values();
 
@@ -88,19 +109,23 @@ public enum RequestFailureReason
 
         exceptionToReasonMap.put(TombstoneOverwhelmingException.class, READ_TOO_MANY_TOMBSTONES);
         exceptionToReasonMap.put(WriteTimeoutException.class, TIMEOUT);
+        exceptionToReasonMap.put(AbortedOperationException.class, TIMEOUT);
         exceptionToReasonMap.put(IncompatibleSchemaException.class, INCOMPATIBLE_SCHEMA);
         exceptionToReasonMap.put(ReadSizeAbortException.class, READ_SIZE);
         exceptionToReasonMap.put(IndexNotAvailableException.class, INDEX_NOT_AVAILABLE);
         exceptionToReasonMap.put(NotCMSException.class, NOT_CMS);
         exceptionToReasonMap.put(InvalidRoutingException.class, INVALID_ROUTING);
         exceptionToReasonMap.put(CoordinatorBehindException.class, COORDINATOR_BEHIND);
+        exceptionToReasonMap.put(UnknownColumnException.class, UNKNOWN_COLUMN);
+        exceptionToReasonMap.put(UnknownTableException.class, UNKNOWN_TABLE);
         exceptionToReasonMap.put(IndexBuildInProgressException.class, INDEX_BUILD_IN_PROGRESS);
+        exceptionToReasonMap.put(FeatureNeedsIndexRebuildException.class, FEATURE_NEEDS_INDEX_REBUILD);
         exceptionToReasonMap.put(RetryOnDifferentSystemException.class, RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM);
         exceptionToReasonMap.put(TruncateException.class, TRUNCATE_FAILED);
 
-        if (exceptionToReasonMap.size() != reasons.length - withoutExceptions.size())
+        EnumSet<RequestFailureReason> actual = EnumSet.copyOf(exceptionToReasonMap.values());
+        if (!actual.equals(withExceptions))
         {
-            EnumSet<RequestFailureReason> actual = EnumSet.copyOf(exceptionToReasonMap.values());
             Sets.SetView<RequestFailureReason> missing = Sets.difference(withExceptions, actual);
             Sets.SetView<RequestFailureReason> added = Sets.difference(actual, withExceptions);
             StringBuilder sb = new StringBuilder();
@@ -144,7 +169,7 @@ public enum RequestFailureReason
         public void serialize(RequestFailureReason reason, DataOutputPlus out, int version) throws IOException
         {
             assert version >= VERSION_40;
-            out.writeUnsignedVInt32(reason.code);
+            out.writeUnsignedVInt32(codeFor(reason, version));
         }
 
         @Override
@@ -158,7 +183,18 @@ public enum RequestFailureReason
         public long serializedSize(RequestFailureReason reason, int version)
         {
             assert version >= VERSION_40;
-            return VIntCoding.computeUnsignedVIntSize(reason.code);
+            return VIntCoding.computeUnsignedVIntSize(codeFor(reason, version));
+        }
+
+        /**
+         * Apache Cassandra nodes (messaging versions below {@code VERSION_DS_10}) don't know
+         * {@link #UNKNOWN_COLUMN} and {@link #UNKNOWN_TABLE}, and report their exceptions as {@link #INCOMPATIBLE_SCHEMA}.
+         */
+        private static int codeFor(RequestFailureReason reason, int version)
+        {
+            if (version < VERSION_DS_10 && (reason == UNKNOWN_COLUMN || reason == UNKNOWN_TABLE))
+                return INCOMPATIBLE_SCHEMA.code;
+            return reason.code;
         }
     }
 }

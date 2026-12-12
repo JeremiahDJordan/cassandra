@@ -18,7 +18,10 @@
 
 package org.apache.cassandra.db.marshal;
 
+import java.nio.BufferOverflowException;
 import java.nio.ByteBuffer;
+import java.nio.ReadOnlyBufferException;
+import java.util.Arrays;
 
 import org.junit.AfterClass;
 import org.junit.Assert;
@@ -27,6 +30,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.utils.ByteBufferUtil;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.quicktheories.QuickTheory.qt;
 
 public class ByteBufferAccessorTest extends ValueAccessorTester
@@ -96,5 +100,56 @@ public class ByteBufferAccessorTest extends ValueAccessorTester
     {
         qt().forAll(accessors(), bbPadding(), bbPadding())
             .checkAssert(this::testCopyToOffsets);
+    }
+
+    private static ByteBuffer direct(ByteBuffer value)
+    {
+        ByteBuffer direct = ByteBuffer.allocateDirect(value.capacity());
+        direct.put(value.duplicate().clear()).position(value.position());
+        return direct;
+    }
+
+    /**
+     * Heap, direct and read-only values with a position and a heap array offset, written at an offset into heap and
+     * direct buffers
+     */
+    @Test
+    public void testWriteToByteBuffer()
+    {
+        ByteBuffer heap = ByteBuffer.wrap(array(-1, 11), 1, 10).slice();
+        heap.position(3);
+        ByteBuffer direct = direct(heap);
+        for (ByteBuffer value : Arrays.asList(heap, direct, heap.asReadOnlyBuffer(), direct.asReadOnlyBuffer()))
+        {
+            for (ByteBuffer out : Arrays.asList(ByteBuffer.allocate(12), ByteBuffer.allocateDirect(12)))
+            {
+                int valuePosition = value.position();
+                out.position(2);
+                ByteBufferAccessor.instance.write(value, out);
+                Assert.assertEquals(valuePosition, value.position());
+                Assert.assertEquals(9, out.position());
+                out.flip().position(2);
+                Assert.assertEquals(ByteBuffer.wrap(array(3, 7)), out);
+            }
+        }
+    }
+
+    @Test
+    public void testWriteToByteBufferRejects()
+    {
+        ByteBuffer heap = ByteBuffer.wrap(array(0, 10));
+        for (ByteBuffer value : Arrays.asList(heap, direct(heap)))
+        {
+            assertThatThrownBy(() -> ByteBufferAccessor.instance.write(value, ByteBuffer.allocate(9)))
+                .isInstanceOf(BufferOverflowException.class);
+            assertThatThrownBy(() -> ByteBufferAccessor.instance.write(value, ByteBuffer.allocateDirect(9)))
+                .isInstanceOf(BufferOverflowException.class);
+            for (ByteBuffer readOnly : Arrays.asList(ByteBuffer.allocate(10).asReadOnlyBuffer(),
+                                                     ByteBuffer.allocateDirect(10).asReadOnlyBuffer()))
+            {
+                assertThatThrownBy(() -> ByteBufferAccessor.instance.write(value, readOnly))
+                    .isInstanceOf(ReadOnlyBufferException.class);
+            }
+        }
     }
 }

@@ -22,6 +22,7 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Objects;
 
 import org.apache.cassandra.auth.IAuthenticator.AuthenticationMode;
@@ -189,6 +190,33 @@ public class AuthenticatedUser
     {
         return permissionsCache.getPermissions(this, resource);
     }
+
+    /**
+     * Clears all entries from the permissions cache.
+     * 
+     * Used by CNDB Authorizer to clear all entries from the cache.
+     */
+    @VisibleForTesting
+    public static void clearCache()
+    {
+        permissionsCache.invalidate();
+    }
+
+    /**
+     * Clears all entries belonging to the given {@link RoleResource}
+     * from the permissions cache.
+     * 
+     * Used by CNDB Authorizer to clear entries after permissions are granted
+     * or revoked.
+     * 
+     * @param roleResource the {@link RoleResource} to clear from the cache 
+     */
+    @VisibleForTesting
+    public static void clearCache(RoleResource roleResource)
+    {
+        permissionsCache.maybeInvalidateByFilter(key -> key.left.equals(new AuthenticatedUser(roleResource.getRoleName())));
+    }
+
 
     /**
      * Check whether this user has login privileges.

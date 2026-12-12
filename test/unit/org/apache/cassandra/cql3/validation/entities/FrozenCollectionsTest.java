@@ -17,9 +17,11 @@
  */
 package org.apache.cassandra.cql3.validation.entities;
 
-import java.util.ArrayList;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 import org.apache.commons.lang3.StringUtils;
 import org.junit.Assert;
@@ -29,12 +31,15 @@ import org.junit.Test;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.TupleType;
+import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.dht.ByteOrderedPartitioner;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -42,6 +47,10 @@ import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static java.lang.String.format;
+import static org.apache.cassandra.config.CassandraRelevantProperties.VECTOR_FLOAT_ONLY;
+import static org.apache.cassandra.utils.ByteBufferUtil.EMPTY_BYTE_BUFFER;
+import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 import static org.junit.Assert.assertEquals;
 
 public class FrozenCollectionsTest extends CQLTester
@@ -49,6 +58,7 @@ public class FrozenCollectionsTest extends CQLTester
     @BeforeClass
     public static void setUpClass()     // overrides CQLTester.setUpClass()
     {
+        VECTOR_FLOAT_ONLY.setBoolean(false);
         daemonInitialization();
         // Selecting partitioner for a table is not exposed on CREATE TABLE.
         StorageService.instance.setPartitionerUnsafe(ByteOrderedPartitioner.instance);
@@ -772,6 +782,75 @@ public class FrozenCollectionsTest extends CQLTester
     }
 
     @Test
+    public void testBoundListWithEmptyElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b frozen<list<int>>, c list<int>, PRIMARY KEY (a, b))");
+
+        ByteBuffer list = ListType.getInstance(Int32Type.instance, false).pack(Arrays.asList(bytes(1), EMPTY_BYTE_BUFFER, bytes(1)));
+        execute("INSERT INTO %s (a, b) VALUES (0, ?)", list);
+        assertRows(execute("SELECT b FROM %s WHERE a = 0"), row(list));
+        execute("UPDATE %s SET c = ? WHERE a = 0 AND b = ?", list, list);
+        execute("INSERT INTO %s (a, b, c) VALUES (1, [1, blobAsInt(0x), 1], [1, blobAsInt(0x), 1])");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT * FROM %s"),
+                       row(0, list, list),
+                       row(1, list, list));
+            assertRows(execute("SELECT * FROM %s WHERE a = 0 AND b = ?", list),
+                       row(0, list, list));
+        });
+    }
+
+    @Test
+    public void testBoundListWithUnsortedSetElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b frozen<set<int>>, c list<frozen<set<int>>>, PRIMARY KEY (a, b))");
+
+        SetType<Integer> setType = SetType.getInstance(Int32Type.instance, false);
+        ByteBuffer unsorted = setType.pack(Arrays.asList(bytes(2), bytes(1), bytes(2)));
+        ByteBuffer sorted = setType.pack(Arrays.asList(bytes(1), bytes(2)));
+        ListType<Set<Integer>> listType = ListType.getInstance(setType.freeze(), false);
+        ByteBuffer list = listType.pack(Arrays.asList(unsorted));
+        execute("INSERT INTO %s (a, b, c) VALUES (0, {1, 2}, ?)", list);
+
+        assertRows(execute("SELECT c FROM %s WHERE a = 0"), row(listType.pack(Arrays.asList(sorted))));
+        assertRows(execute("SELECT a, b FROM %s WHERE a = 0 AND b IN ?", list), row(0, set(1, 2)));
+    }
+
+    @Test
+    public void testBoundListWithUnsortedSetInVectorElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b vector<frozen<set<int>>, 1>, c list<vector<frozen<set<int>>, 1>>, " +
+                    "PRIMARY KEY (a, b))");
+
+        VectorType<?> type = VectorType.getInstance(SetType.getInstance(Int32Type.instance, false), 1);
+        ByteBuffer unsorted = type.pack(Arrays.asList(unsortedSet()));
+        ByteBuffer sorted = type.pack(Arrays.asList(sortedSet()));
+        ByteBuffer list = pack(unsorted);
+        execute("INSERT INTO %s (a, b, c) VALUES (0, [{1, 2}], ?)", list);
+
+        assertRows(execute("SELECT c FROM %s WHERE a = 0"), row(pack(sorted)));
+        assertRows(execute("SELECT a, b FROM %s WHERE a = 0 AND b IN ?", list), row(0, sorted));
+    }
+
+    @Test
+    public void testBoundInListWithEmptyElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b int, c int, PRIMARY KEY (a, b))");
+        execute("INSERT INTO %s (a, b, c) VALUES (0, blobAsInt(0x), 0)");
+        execute("INSERT INTO %s (a, b, c) VALUES (0, 1, blobAsInt(0x))");
+        execute("INSERT INTO %s (a, b) VALUES (0, 2)");
+
+        ByteBuffer list = pack(EMPTY_BYTE_BUFFER);
+        assertRows(execute("SELECT b FROM %s WHERE a = 0 AND b IN ?", list), row(EMPTY_BYTE_BUFFER));
+        assertRows(execute("SELECT b FROM %s WHERE c IN ? ALLOW FILTERING", list), row(1));
+        assertRows(execute("UPDATE %s SET c = 3 WHERE a = 0 AND b = 2 IF c IN ?", list), row(false, null));
+        assertRows(execute("UPDATE %s SET c = 3 WHERE a = 0 AND b = 1 IF c IN ?", list), row(true));
+        execute("DELETE FROM %s WHERE a = 0 AND b IN ?", list);
+        assertRows(execute("SELECT b, c FROM %s WHERE a = 0"), row(1, 3), row(2, null));
+    }
+
+    @Test
     public void testStaticColumnUsage() throws Throwable
     {
         createTable("CREATE TABLE %s (a int, b int, c frozen<map<set<int>, list<int>>> static, d int, PRIMARY KEY (a, b))");
@@ -854,10 +933,10 @@ public class FrozenCollectionsTest extends CQLTester
         assertInvalid("DELETE m[?] FROM %s WHERE k=?", 0, 0);
 
         assertInvalidCreateWithMessage("CREATE TABLE %s (k int PRIMARY KEY, t set<set<int>>)",
-                "Non-frozen collections are not allowed inside collections");
+                                       "non-frozen collections are only supported at top-level");
 
         assertInvalidCreateWithMessage("CREATE TABLE %s (k int PRIMARY KEY, t frozen<set<counter>>)",
-                                       "Counters are not allowed inside collections");
+                                       "counters are not allowed within collections");
 
         assertInvalidCreateWithMessage("CREATE TABLE %s (k int PRIMARY KEY, t frozen<text>)",
                 "frozen<> is only allowed on collections, tuples, and user-defined types");
@@ -919,7 +998,7 @@ public class FrozenCollectionsTest extends CQLTester
                    row(0, list(1, 2, 3), set(1, 2, 3), map(1, "a")),
                    row(1, list(1, 2, 3), set(4, 5, 6), map(2, "b")));
 
-        assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE,
+        assertInvalidMessage(String.format(StatementRestrictions.HAS_UNSUPPORTED_INDEX_RESTRICTION_MESSAGE_SINGLE, "d"),
                              "SELECT * FROM %s WHERE d CONTAINS KEY ?", 1);
 
         assertRows(execute("SELECT * FROM %s WHERE b CONTAINS ? AND d CONTAINS KEY ? ALLOW FILTERING", 1, 1),
@@ -1092,6 +1171,23 @@ public class FrozenCollectionsTest extends CQLTester
         assertRows(execute("SELECT * FROM %s WHERE a=? AND c=? AND b CONTAINS KEY ? ALLOW FILTERING", 0, 0, 0),
                 row(0, map(0, 0, 1, 1), 0, 0)
         );
+    }
+
+    /**
+     * CONTAINS on a frozen list that holds a null element, as DataStax 5.0 writes from a bound list value.
+     */
+    @Test
+    public void testContainsWithNullElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, l frozen<list<int>>)");
+        new RowUpdateBuilder(currentTableMetadata(), 0, 0).add("l", ListType.getInstance(Int32Type.instance, false).pack(Arrays.asList(null, Int32Type.instance.decompose(1))))
+                                                         .build()
+                                                         .apply();
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT k FROM %s WHERE l CONTAINS 1 ALLOW FILTERING"), row(0));
+            assertEmpty(execute("SELECT k FROM %s WHERE l CONTAINS 2 ALLOW FILTERING"));
+        });
     }
 
     @Test
@@ -1355,6 +1451,94 @@ public class FrozenCollectionsTest extends CQLTester
     }
 
     @Test
+    public void testBoundListWithUnsortedSetElementInClusteringKey() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b frozen<list<frozen<set<int>>>>, c list<frozen<set<int>>>, PRIMARY KEY (a, b))");
+
+        ByteBuffer list = pack(unsortedSet());
+        execute("INSERT INTO %s (a, b, c) VALUES (0, ?, ?)", list, list);
+        execute("INSERT INTO %s (a, b) VALUES (0, [{1, 2}])");
+
+        assertRowCount(execute("SELECT * FROM %s"), 1);
+        assertRows(execute("SELECT a FROM %s WHERE c CONTAINS {1, 2} ALLOW FILTERING"), row(0));
+
+        execute("UPDATE %s SET c = c - [{1, 2}] WHERE a = 0 AND b = [{1, 2}]");
+        assertRows(execute("SELECT c FROM %s"), row((Object) null));
+    }
+
+    @Test
+    public void testBoundSetWithUnsortedSetElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, s set<frozen<set<int>>>, fs frozen<set<frozen<set<int>>>>)");
+
+        execute("INSERT INTO %s (k, s, fs) VALUES (0, ?, ?)", pack(unsortedSet()), pack(sortedSet(), unsortedSet()));
+        assertEquals(pack(sortedSet()), execute("SELECT fs FROM %s").one().getBytes("fs"));
+
+        execute("UPDATE %s SET s = s - {{1, 2}} WHERE k = 0");
+        assertRows(execute("SELECT s FROM %s"), row((Object) null));
+    }
+
+    @Test
+    public void testBoundMapWithUnsortedSetKeyAndValue() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, m map<frozen<set<int>>, frozen<set<int>>>)");
+
+        execute("INSERT INTO %s (k, m) VALUES (0, ?)", packMap(unsortedSet(), unsortedSet()));
+        assertEquals(packMap(sortedSet(), sortedSet()), execute("SELECT m FROM %s").one().getBytes("m"));
+
+        execute("DELETE m[{1, 2}] FROM %s WHERE k = 0");
+        assertRows(execute("SELECT m FROM %s"), row((Object) null));
+    }
+
+    @Test
+    public void testBoundMapWithUnsortedSetKeyInPartitionKey() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k frozen<map<frozen<set<int>>, int>> PRIMARY KEY)");
+
+        execute("INSERT INTO %s (k) VALUES (?)", packMap(unsortedSet(), bytes(1)));
+        assertRows(execute("SELECT * FROM %s WHERE k = {{1, 2}: 1}"), row(map(set(1, 2), 1)));
+        assertRows(execute("SELECT * FROM %s WHERE k = ?", packMap(unsortedSet(), bytes(1))), row(map(set(1, 2), 1)));
+    }
+
+    @Test
+    public void testBoundUnsortedSetInDescendingClustering() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b frozen<set<int>>, c frozen<list<frozen<set<int>>>>, d frozen<map<int, int>>, PRIMARY KEY (a, b, c, d)) WITH CLUSTERING ORDER BY (b DESC, c DESC, d DESC)");
+
+        // {2: 0, 1: 0}
+        ByteBuffer map = packMap(bytes(2), bytes(0), bytes(1), bytes(0));
+        execute("INSERT INTO %s (a, b, c, d) VALUES (0, ?, ?, ?)", unsortedSet(), pack(unsortedSet()), map);
+        execute("INSERT INTO %s (a, b, c, d) VALUES (0, {1, 2}, [{1, 2}], {1: 0, 2: 0})");
+        assertRowCount(execute("SELECT * FROM %s"), 1);
+        assertRowCount(execute("SELECT * FROM %s WHERE a = 0 AND b = ? AND c = ?", unsortedSet(), pack(unsortedSet())), 1);
+        assertRowCount(execute("SELECT * FROM %s WHERE a = 0 AND (b, c) = ?", tuple(unsortedSet(), pack(unsortedSet()))), 1);
+        assertRowCount(execute("SELECT * FROM %s WHERE a = 0 AND (b, c) IN ?", list(tuple(unsortedSet(), pack(unsortedSet())))), 1);
+    }
+
+    /**
+     * {2, 1, 2} as sent by a client that doesn't sort or deduplicate a set.
+     */
+    private static ByteBuffer unsortedSet()
+    {
+        return pack(bytes(2), bytes(1), bytes(2));
+    }
+
+    private static ByteBuffer sortedSet()
+    {
+        return pack(bytes(1), bytes(2));
+    }
+
+    private static ByteBuffer pack(ByteBuffer... elements)
+    {
+        return ListType.getInstance(BytesType.instance, false).pack(Arrays.asList(elements));
+    }
+
+    private static ByteBuffer packMap(ByteBuffer... keysAndValues)
+    {
+        return MapType.getInstance(BytesType.instance, BytesType.instance, false).pack(Arrays.asList(keysAndValues));
+    }
+
+    @Test
     public void testUserDefinedTypes() throws Throwable
     {
         String myType = createType("CREATE TYPE %s (a set<int>, b tuple<list<int>>)");
@@ -1398,6 +1582,27 @@ public class FrozenCollectionsTest extends CQLTester
         assertRows(execute("SELECT c FROM %s WHERE k=0 AND c={1:2, 3:4}"), row(map(1, 2, 3, 4)));
     }
 
+    /**
+     * Test parsing of the empty literal {} when the column type is a reversed map or set
+     */
+    @Test
+    public void testLiteralReversedEmptyMap() throws Throwable
+    {
+        createTable("CREATE TABLE %s (a int, b frozen<map<int, int>>, c frozen<set<int>>, PRIMARY KEY (a, b, c)) " +
+                    "WITH CLUSTERING ORDER BY (b DESC, c DESC)");
+
+        execute("INSERT INTO %s (a, b, c) VALUES (0, {}, {})");
+        execute("INSERT INTO %s (a, b, c) VALUES (0, {1: 10}, {1})");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT * FROM %s WHERE a = 0"), row(0, map(1, 10), set(1)), row(0, map(), set()));
+            assertRows(execute("SELECT * FROM %s WHERE a = 0 AND b = {}"), row(0, map(), set()));
+            assertRows(execute("SELECT * FROM %s WHERE a = 0 AND b = {} AND c = {}"), row(0, map(), set()));
+            assertRows(execute("SELECT * FROM %s WHERE a = 0 AND b IN ({}, {2: 20})"), row(0, map(), set()));
+            assertRows(execute("SELECT * FROM %s WHERE a = 0 AND b = {1: 10} AND c IN ({}, {1})"), row(0, map(1, 10), set(1)));
+        });
+    }
+
     private static String clean(String classname)
     {
         return StringUtils.remove(classname, "org.apache.cassandra.db.marshal.");
@@ -1427,10 +1632,9 @@ public class FrozenCollectionsTest extends CQLTester
         assertEquals("MapType(ListType(Int32Type),Int32Type)", clean(m.toString(true)));
 
         // tuple<set<int>>
-        List<AbstractType<?>> types = new ArrayList<>();
-        types.add(SetType.getInstance(Int32Type.instance, true));
+        List<AbstractType<?>> types = Collections.singletonList(SetType.getInstance(Int32Type.instance, true));
         TupleType tuple = new TupleType(types);
-        assertEquals("TupleType(SetType(Int32Type))", clean(tuple.toString()));
+        assertEquals("FrozenType(TupleType(SetType(Int32Type)))", clean(tuple.toString()));
     }
 
     @Test
@@ -1528,5 +1732,45 @@ public class FrozenCollectionsTest extends CQLTester
         flush();
 
         assertRows(execute("SELECT s FROM %s WHERE k = 0"), row(set(largeText, "v1", "v2")));
+    }
+
+    @Test
+    public void testInvalidSyntax() throws Throwable
+    {
+        // lists
+        assertInvalidThrowMessage("no viable alternative at input '>'",
+                                  SyntaxException.class,
+                                  format("CREATE TABLE %s.t (k int PRIMARY KEY, v frozen<list<>>)", KEYSPACE));
+        assertInvalidThrowMessage("mismatched input ',' expecting '>'",
+                                  SyntaxException.class,
+                                  format("CREATE TABLE %s.t (k int PRIMARY KEY, v frozen<list<int, int>>)", KEYSPACE));
+        assertInvalidThrowMessage("Unknown type cql_test_keyspace.list",
+                                  InvalidRequestException.class,
+                                  format("CREATE TABLE %s.t (k int PRIMARY KEY, v frozen<list>)", KEYSPACE));
+
+        // sets
+        assertInvalidThrowMessage("no viable alternative at input '>'",
+                                  SyntaxException.class,
+                                  format("CREATE TABLE %s.t (k int PRIMARY KEY, v frozen<set<>>)", KEYSPACE));
+        assertInvalidThrowMessage("mismatched input ',' expecting '>'",
+                                  SyntaxException.class,
+                                  format("CREATE TABLE %s.t (k int PRIMARY KEY, v frozen<set<int, int>>)", KEYSPACE));
+        assertInvalidThrowMessage("mismatched input '>' expecting '<'",
+                                  SyntaxException.class,
+                                  format("CREATE TABLE %s.t (k int PRIMARY KEY, v frozen<set>)", KEYSPACE));
+
+        // maps
+        assertInvalidThrowMessage("mismatched input '>' expecting ','",
+                                  SyntaxException.class,
+                                  format("CREATE TABLE %s.t (k int PRIMARY KEY, v frozen<map<text>>)", KEYSPACE));
+        assertInvalidThrowMessage("no viable alternative at input '2'",
+                                  SyntaxException.class,
+                                  format("CREATE TABLE %s.t (k int PRIMARY KEY, v frozen<map<2>>)", KEYSPACE));
+        assertInvalidThrowMessage("no viable alternative at input '>'",
+                                  SyntaxException.class,
+                                  format("CREATE TABLE %s.t (k int PRIMARY KEY, v frozen<map<>>)", KEYSPACE));
+        assertInvalidThrowMessage("Unknown type cql_test_keyspace.map",
+                                  InvalidRequestException.class,
+                                  format("CREATE TABLE %s.t (k int PRIMARY KEY, v frozen<map>)", KEYSPACE));
     }
 }

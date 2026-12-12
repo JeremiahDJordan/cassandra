@@ -32,6 +32,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
 import org.apache.cassandra.db.BufferClustering;
 import org.apache.cassandra.db.Clustering;
@@ -141,6 +142,19 @@ public class PaxosRowsTest
 
         SystemKeyspace.savePaxosCommit(emptyCommitFor(ballots[2], key));
         Assert.assertEquals(new PaxosKeyState(tableId, key, ballots[2], true), PaxosRows.getCommitState(key, paxosRowFor(key), null));
+    }
+
+    @Test
+    public void testRowWithoutBallot()
+    {
+        DecoratedKey key = dk(5);
+        Ballot ballot = createBallots(1)[0];
+        SystemKeyspace.savePaxosWritePromise(key, metadata, ballot);
+        // a superuser deletes the row
+        QueryProcessor.executeInternal("DELETE FROM system.paxos USING TIMESTAMP ? WHERE row_key = ? AND cf_id = ?",
+                                       ballot.unixMicros() + 1, key.getKey(), tableId.asUUID());
+
+        Assert.assertNull(PaxosRows.getCommitState(key, paxosRowFor(key), null));
     }
 
     @Test

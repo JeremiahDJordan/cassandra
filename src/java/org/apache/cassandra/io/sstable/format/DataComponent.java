@@ -22,15 +22,15 @@ import java.util.EnumMap;
 
 import com.google.common.annotations.VisibleForTesting;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config.DiskAccessMode;
-import org.apache.cassandra.config.Config.FlushCompression;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compression.CompressionDictionaryManager;
 import org.apache.cassandra.io.DirectIoSupport;
 import org.apache.cassandra.io.compress.CompressedSequentialWriter;
 import org.apache.cassandra.io.compress.DirectCompressedSequentialWriter;
-import org.apache.cassandra.io.compress.ICompressor;
+import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
@@ -38,6 +38,7 @@ import org.apache.cassandra.io.util.ChecksummedSequentialWriter;
 import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.utils.ChecksumType;
 
 import static org.apache.cassandra.io.DirectIoSupport.NOT_A_WRITER;
 import static org.apache.cassandra.io.DirectIoSupport.SUPPORTED;
@@ -94,24 +95,42 @@ public class DataComponent
         return m;
     }
 
+    private static final ChecksumType checksumType = CassandraRelevantProperties.SSTABLE_CHECKSUM_TYPE.getEnum(ChecksumType.CRC32);
+    static final Component digestComponent = getDigestComponent();
+
+    private static Component getDigestComponent()
+    {
+        switch (checksumType)
+        {
+            case CRC32:
+                return Components.DIGEST;
+            case CRC32C:
+                return Components.DIGEST_CRC32C;
+            case CRC64NVME:
+                return Components.DIGEST_CRC64NVME;
+            default:
+                throw new IllegalStateException("Unexpected checksumType for digest file: " + checksumType);
+        }
+    }
+
     public static SequentialWriter buildWriter(Descriptor descriptor,
                                                CompressionParams compression,
                                                SequentialWriterOption options,
                                                MetadataCollector metadataCollector,
                                                OperationType operationType,
-                                               FlushCompression flushCompression,
                                                CompressionDictionaryManager compressionDictionaryManager)
     {
         if (compression.isEnabled())
         {
-            CompressionParams compressionParams = buildCompressionParams(compression, operationType, flushCompression);
+            CompressionParams compressionParams = buildCompressionParams(compression, descriptor.ksname, operationType);
 
             if (DatabaseDescriptor.getBackgroundWriteDiskAccessMode() == DiskAccessMode.direct
                 && isDirectWriteSupported(operationType))
             {
                 return new DirectCompressedSequentialWriter(descriptor.fileFor(Components.DATA),
                                                             descriptor.fileFor(Components.COMPRESSION_INFO),
-                                                            descriptor.fileFor(Components.DIGEST),
+                                                            descriptor.fileFor(digestComponent),
+                                                            checksumType,
                                                             options,
                                                             compressionParams,
                                                             metadataCollector,
@@ -121,7 +140,8 @@ public class DataComponent
             {
                 return new CompressedSequentialWriter(descriptor.fileFor(Components.DATA),
                                                       descriptor.fileFor(Components.COMPRESSION_INFO),
-                                                      descriptor.fileFor(Components.DIGEST),
+                                                      descriptor.fileFor(digestComponent),
+                                                      checksumType,
                                                       options,
                                                       compressionParams,
                                                       metadataCollector,
@@ -132,7 +152,8 @@ public class DataComponent
         {
             return new ChecksummedSequentialWriter(descriptor.fileFor(Components.DATA),
                                                    descriptor.fileFor(Components.CRC),
-                                                   descriptor.fileFor(Components.DIGEST),
+                                                   descriptor.fileFor(digestComponent),
+                                                   checksumType,
                                                    options);
         }
     }
@@ -142,37 +163,24 @@ public class DataComponent
      *
      * @return {@link CompressionParams}
      */
-    private static CompressionParams buildCompressionParams(CompressionParams compression, OperationType operationType, FlushCompression flushCompression)
+    private static CompressionParams buildCompressionParams(CompressionParams compression, String keyspace, OperationType operationType)
     {
         CompressionParams compressionParams = compression;
-        final ICompressor compressor = compressionParams.getSstableCompressor();
 
-        if (null != compressor && operationType == OperationType.FLUSH)
+        if (compressionParams.getSstableCompressor() != null)
         {
-            // When we are flushing out of the memtable throughput of the compressor is critical as flushes,
-            // especially of large tables, can queue up and potentially block writes.
-            // This optimization allows us to fall back to a faster compressor if a particular
-            // compression algorithm indicates we should. See CASSANDRA-15379 for more details.
-            switch (flushCompression)
+            if (operationType == OperationType.FLUSH)
             {
-                // It is relatively easier to insert a Noop compressor than to disable compressed writing
-                // entirely as the "compression" member field is provided outside the scope of this class.
-                // It may make sense in the future to refactor the ownership of the compression flag so that
-                // We can bypass the CompressedSequentialWriter in this case entirely.
-                case none:
-                    compressionParams = CompressionParams.NOOP;
-                    break;
-                case fast:
-                    if (!compressor.recommendedUses().contains(ICompressor.Uses.FAST_COMPRESSION))
-                    {
-                        // The default compressor is generally fast (LZ4 with 16KiB block size)
-                        compressionParams = CompressionParams.DEFAULT;
-                        break;
-                    }
-                    // else fall through
-                case table:
-                default:
-                    break;
+                // When we are flushing out of the memtable throughput of the compressor is critical as flushes,
+                // especially of large tables, can queue up and potentially block writes.
+                // This optimization allows us to fall back to a faster compressor if a particular
+                // compression algorithm indicates we should. See CASSANDRA-15379 for more details.
+                compressionParams = compressionParams.forFlush(keyspace);
+            }
+            else
+            {
+                // Allows to plugin custom per-keyspace resolution of compressionParams
+                compressionParams = compressionParams.forCompaction(keyspace);
             }
         }
         return compressionParams;

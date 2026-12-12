@@ -20,9 +20,8 @@ package org.apache.cassandra.db.compaction;
 
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.util.Collection;
 import java.util.Random;
-
-import com.google.common.collect.Iterables;
 
 import org.apache.commons.lang3.StringUtils;
 import org.junit.Test;
@@ -36,6 +35,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 public class SingleSSTableLCSTaskTest extends CQLTester
@@ -48,19 +48,22 @@ public class SingleSSTableLCSTaskTest extends CQLTester
         execute("insert into %s (id, t) values (1, 'meep')");
         Util.flush(cfs);
         SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        LeveledCompactionStrategy lcs = (LeveledCompactionStrategy) cfs.getCompactionStrategyContainer()
+                                                                       .getStrategies(false, null)
+                                                                       .get(0);
 
         try (LifecycleTransaction txn = cfs.getTracker().tryModify(sstable, OperationType.COMPACTION))
         {
             if (txn != null)
             {
-                SingleSSTableLCSTask task = new SingleSSTableLCSTask(cfs, txn, 2);
-                task.executeInternal(null);
+                SingleSSTableLCSTask task = new SingleSSTableLCSTask(lcs, txn, 2);
+                task.executeInternal();
             }
         }
         assertEquals(1, cfs.getLiveSSTables().size());
         cfs.getLiveSSTables().forEach(s -> assertEquals(2, s.getSSTableLevel()));
         // make sure compaction strategy is notified:
-        LeveledCompactionStrategy lcs = (LeveledCompactionStrategy) cfs.getCompactionStrategyManager().getUnrepairedUnsafe().first();
+
         for (int i = 0; i < lcs.manifest.getLevelCount(); i++)
         {
             if (i == 2)
@@ -102,18 +105,34 @@ public class SingleSSTableLCSTaskTest extends CQLTester
                 Util.flush(cfs);
         }
         // now we have a bunch of data in L0, first compaction will be a normal one, containing all sstables:
-        LeveledCompactionStrategy lcs = (LeveledCompactionStrategy) cfs.getCompactionStrategyManager().getUnrepairedUnsafe().first();
-        AbstractCompactionTask act = Iterables.getOnlyElement(lcs.getNextBackgroundTasks(0), null);
-        act.execute(ActiveCompactionsTracker.NOOP);
+        LeveledCompactionStrategy lcs = (LeveledCompactionStrategy) ((CompactionStrategyManager) cfs.getCompactionStrategyContainer())
+                                                                    .getUnrepairedUnsafe()
+                                                                    .first();
+        Collection<AbstractCompactionTask> tasks = lcs.getNextBackgroundTasks(0);
+        assertEquals(1, tasks.size());
+        AbstractCompactionTask act = tasks.iterator().next();
+        assertNotNull(act);
+        act.execute();
 
         // now all sstables are laid out non-overlapping in L1, this means that the rest of the compactions
         // will be single sstable ones, make sure that we use SingleSSTableLCSTask if singleSSTUplevel is true:
-        while (lcs.getEstimatedRemainingTasks() > 0)
+        tasks = lcs.getNextBackgroundTasks(0);
+        while (!tasks.isEmpty())
         {
-            act = Iterables.getOnlyElement(lcs.getNextBackgroundTasks(0), null);
+            assertEquals(1, tasks.size());
+            act = tasks.iterator().next();
+            assertNotNull(act);
+
+            assertTrue(lcs.getTotalCompactions() > 0);
             assertEquals(singleSSTUplevel, act instanceof SingleSSTableLCSTask);
-            act.execute(ActiveCompactionsTracker.NOOP);
+            act.execute();
+
+            tasks = lcs.getNextBackgroundTasks(0);
         }
+
+        assertEquals(0, lcs.getTotalCompactions());
+        assertEquals(0, lcs.getEstimatedRemainingTasks());
+
         assertEquals(0, lcs.getLevelSize(0));
         int l1size = lcs.getLevelSize(1);
         // this should be 10, but it might vary a bit depending on partition sizes etc
@@ -136,12 +155,16 @@ public class SingleSSTableLCSTaskTest extends CQLTester
             fc.write(ByteBufferUtil.bytes(StringUtils.repeat('z', 2)));
         }
         boolean gotException = false;
+        LeveledCompactionStrategy lcs = (LeveledCompactionStrategy) ((CompactionStrategyManager) cfs.getCompactionStrategyContainer())
+                                                                    .getUnrepairedUnsafe()
+                                                                    .first();
+
         try (LifecycleTransaction txn = cfs.getTracker().tryModify(sstable, OperationType.COMPACTION))
         {
             if (txn != null)
             {
-                SingleSSTableLCSTask task = new SingleSSTableLCSTask(cfs, txn, 2);
-                task.executeInternal(null);
+                SingleSSTableLCSTask task = new SingleSSTableLCSTask(lcs, txn, 2);
+                task.executeInternal();
             }
         }
         catch (Throwable t)
@@ -152,7 +175,7 @@ public class SingleSSTableLCSTaskTest extends CQLTester
         assertEquals(1, cfs.getLiveSSTables().size());
         for (SSTableReader sst : cfs.getLiveSSTables())
             assertEquals(0, sst.getSSTableMetadata().sstableLevel);
-        LeveledCompactionStrategy lcs = (LeveledCompactionStrategy) cfs.getCompactionStrategyManager().getUnrepairedUnsafe().first();
+
         assertEquals(1, lcs.getLevelSize(0));
         assertTrue(cfs.getTracker().getCompacting().isEmpty());
     }

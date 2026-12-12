@@ -25,6 +25,7 @@ import java.nio.file.Path;
 import net.openhft.chronicle.core.util.ThrowingFunction;
 
 import org.apache.cassandra.io.FSWriteError;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.SyncUtil;
 
 /**
@@ -46,7 +47,8 @@ public abstract class FileDirectSegment extends CommitLogSegment
         super.writeLogHeader();
         try
         {
-            channel.write((ByteBuffer) buffer.duplicate().flip());
+            ByteBuffer header = (ByteBuffer) buffer.duplicate().flip();
+            FileUtils.writeFully(channel, header);
             manager.addSize(lastWrittenPos = buffer.position());
         }
         catch (IOException e)

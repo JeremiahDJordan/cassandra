@@ -19,8 +19,6 @@
 package org.apache.cassandra.simulator;
 
 import java.io.IOException;
-import java.lang.reflect.Field;
-import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
@@ -1029,21 +1027,7 @@ public class ClusterSimulation<S extends Simulation> implements AutoCloseable
     public synchronized void close() throws IOException
     {
         // Re-enable time on shutdown
-        try
-        {
-            Field field = Clock.Global.class.getDeclaredField("instance");
-            field.setAccessible(true);
-
-            Field modifiersField = Field.class.getDeclaredField("modifiers");
-            modifiersField.setAccessible(true);
-            modifiersField.setInt(field, field.getModifiers() & ~Modifier.FINAL);
-
-            field.set(null, new Clock.Default());
-        }
-        catch (NoSuchFieldException|IllegalAccessException e)
-        {
-            throw new RuntimeException(e);
-        }
+        Clock.Global.unsafeSet(new Clock.Default());
 
         threadLocalRandomCheck.stop();
         simulated.execution.forceStop();

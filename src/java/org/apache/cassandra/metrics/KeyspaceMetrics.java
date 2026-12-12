@@ -87,6 +87,22 @@ public class KeyspaceMetrics
     public final Histogram tombstoneScannedHistogram;
     /** Purgeable tombstones scanned in queries on this Keyspace */
     public final Histogram purgeableTombstoneScannedHistogram;
+    /** Time spent flushing memtables */
+    public final Counter flushTime;
+    public final Counter storageAttachedIndexBuildTime;
+
+    /** Time spent writing SAI */
+    public final Counter storageAttachedIndexWritingTimeForIndexBuild;
+    public final Counter storageAttachedIndexWritingTimeForCompaction;
+    public final Counter storageAttachedIndexWritingTimeForFlush;
+    public final Counter storageAttachedIndexWritingTimeForOther;
+
+    /** Time spent writing  memtables during compaction */
+    public final Counter compactionTime;
+
+    /** Shadowed keys scan metrics **/
+    public final Histogram shadowedKeysScannedHistogram;
+    public final Histogram shadowedKeysLoopsHistogram;
     /** Live cells scanned in queries on this Keyspace */
     public final Histogram liveScannedHistogram;
     /** Rows mutated in writes on this Keyspace */
@@ -148,6 +164,19 @@ public class KeyspaceMetrics
     public final Counter outOfRangeTokenWrites;
     /** Lifetime count of paxos requests for keys outside the node's owned token ranges for this keyspace **/
     public final Counter outOfRangeTokenPaxosRequests;
+    /** Coordinator read metrics */
+    public final Timer coordinatorReadLatency;
+    /** Coordinator CAS read metrics */
+    public final Timer coordinatorCasReadLatency;
+    /** Coordinator range metrics */
+    public final Timer coordinatorScanLatency;
+    /** Coordinator write metrics */
+    public final Timer coordinatorWriteLatency;
+    /** Coordinator CAS write metrics */
+    public final Timer coordinatorCasWriteLatency;
+    /** Time spent waiting for free memtable space, either on- or off-heap */
+    public final Histogram waitingOnFreeMemtableSpace;
+    public final Counter deleteRequests;
 
     /*
      * Metrics for inconsistencies detected between repaired data sets across replicas. These
@@ -182,6 +211,13 @@ public class KeyspaceMetrics
     public final Meter coordinatorReadSizeWarnings;
     public final Meter coordinatorReadSizeAborts;
     public final Histogram coordinatorReadSize;
+    public final Histogram coordinatorRangeReadSize;
+    public final Histogram coordinatorRangeReadSizeWithIndex;
+    public final Histogram coordinatorRangeReadSizeWithoutIndex;
+    public final Histogram coordinatorSingleReadSize;
+    public final Histogram coordinatorSingleReadSizeWithIndex;
+    public final Histogram coordinatorSingleReadSizeWithoutIndex;
+
 
     public final Meter localReadSizeWarnings;
     public final Meter localReadSizeAborts;
@@ -259,6 +295,15 @@ public class KeyspaceMetrics
         sstablesPerRangeReadHistogram = createKeyspaceHistogram("SSTablesPerRangeReadHistogram", true);
         tombstoneScannedHistogram = createKeyspaceHistogram("TombstoneScannedHistogram", false);
         purgeableTombstoneScannedHistogram = createKeyspaceHistogram("PurgeableTombstoneScannedHistogram", false);
+        flushTime = createKeyspaceCounter("FlushTime", v -> v.flushTime.getCount());
+        storageAttachedIndexBuildTime = createKeyspaceCounter("StorageAttachedIndexBuildTime", v -> v.storageAttachedIndexBuildTime.getCount());
+        storageAttachedIndexWritingTimeForIndexBuild = createKeyspaceCounter("StorageAttachedIndexWritingTimeForIndexBuild", v -> v.storageAttachedIndexWritingTimeForIndexBuild.getCount());
+        storageAttachedIndexWritingTimeForCompaction = createKeyspaceCounter("StorageAttachedIndexWritingTimeForCompaction", v -> v.storageAttachedIndexWritingTimeForCompaction.getCount());
+        storageAttachedIndexWritingTimeForFlush = createKeyspaceCounter("StorageAttachedIndexWritingTimeForFlush", v -> v.storageAttachedIndexWritingTimeForFlush.getCount());
+        storageAttachedIndexWritingTimeForOther = createKeyspaceCounter("StorageAttachedIndexWritingTimeForOther", v -> v.storageAttachedIndexWritingTimeForOther.getCount());
+        compactionTime = createKeyspaceCounter("CompactionTime", v -> v.compactionTime.getCount());
+        shadowedKeysScannedHistogram = createKeyspaceHistogram("ShadowedKeysScannedHistogram", false);
+        shadowedKeysLoopsHistogram = createKeyspaceHistogram("ShadowedKeysLoopsHistogram", false);
         liveScannedHistogram = createKeyspaceHistogram("LiveScannedHistogram", false);
         rowsMutatedPerWriteHistogram = createKeyspaceHistogram("RowsMutatedPerWriteHistogram", false);
         colUpdateTimeDeltaHistogram = createKeyspaceHistogram("ColUpdateTimeDeltaHistogram", false);
@@ -292,6 +337,14 @@ public class KeyspaceMetrics
         partitionsValidated = createKeyspaceHistogram("PartitionsValidated", false);
         bytesValidated = createKeyspaceHistogram("BytesValidated", false);
 
+        coordinatorReadLatency = createKeyspaceTimer("CoordinatorReadLatency");
+        coordinatorCasReadLatency = createKeyspaceTimer("CoordinatorCasReadLatency");
+        coordinatorScanLatency = createKeyspaceTimer("CoordinatorScanLatency");
+        coordinatorWriteLatency = createKeyspaceTimer("CoordinatorWriteLatency");
+        coordinatorCasWriteLatency = createKeyspaceTimer("CoordinatorCasWriteLatency");
+        waitingOnFreeMemtableSpace = createKeyspaceHistogram("WaitingOnFreeMemtableSpace", false);
+        deleteRequests = createKeyspaceCounter("DeleteRequests", metric -> metric.deleteRequests.getCount());
+
         confirmedRepairedInconsistencies = createKeyspaceMeter("RepairedDataInconsistenciesConfirmed");
         unconfirmedRepairedInconsistencies = createKeyspaceMeter("RepairedDataInconsistenciesUnconfirmed");
 
@@ -304,6 +357,13 @@ public class KeyspaceMetrics
         coordinatorReadSizeWarnings = createKeyspaceMeter("CoordinatorReadSizeWarnings");
         coordinatorReadSizeAborts = createKeyspaceMeter("CoordinatorReadSizeAborts");
         coordinatorReadSize = createKeyspaceHistogram("CoordinatorReadSize", false);
+        coordinatorRangeReadSize = createKeyspaceHistogram("CoordinatorRangeReadSize", false);
+        coordinatorRangeReadSizeWithIndex = createKeyspaceHistogram("CoordinatorRangeReadSizeWithIndex", false);
+        coordinatorRangeReadSizeWithoutIndex = createKeyspaceHistogram("CoordinatorRangeReadSizeWithoutIndex", false);
+        coordinatorSingleReadSize = createKeyspaceHistogram("CoordinatorSingleReadSize", false);
+        coordinatorSingleReadSizeWithIndex = createKeyspaceHistogram("CoordinatorSingleReadSizeWithIndex", false);
+        coordinatorSingleReadSizeWithoutIndex = createKeyspaceHistogram("CoordinatorSingleReadSizeWithoutIndex", false);
+
 
         localReadSizeWarnings = createKeyspaceMeter("LocalReadSizeWarnings");
         localReadSizeAborts = createKeyspaceMeter("LocalReadSizeAborts");

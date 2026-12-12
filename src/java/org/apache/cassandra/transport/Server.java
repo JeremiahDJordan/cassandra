@@ -19,7 +19,6 @@ package org.apache.cassandra.transport;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -32,6 +31,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
+
+import com.google.common.annotations.VisibleForTesting;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -124,6 +125,12 @@ public class Server implements CassandraDaemon.Server
         notifier.registerConnectionTracker(connectionTracker);
         StorageService.instance.register(notifier);
         Schema.instance.registerListener(notifier);
+    }
+
+    @VisibleForTesting
+    public ChannelGroup allChannels()
+    {
+        return connectionTracker.allChannels;
     }
 
     public void stop()
@@ -466,19 +473,9 @@ public class Server implements CassandraDaemon.Server
             this.connectionTracker = connectionTracker;
         }
 
-        private InetAddressAndPort getNativeAddress(InetAddressAndPort endpoint)
+        protected InetAddressAndPort getNativeAddress(InetAddressAndPort endpoint)
         {
-            try
-            {
-                return InetAddressAndPort.getByName(StorageService.instance.getNativeaddress(endpoint, true));
-            }
-            catch (UnknownHostException e)
-            {
-                // That should not happen, so log an error, but return the
-                // endpoint address since there's a good change this is right
-                logger.error("Problem retrieving RPC address for {}", endpoint, e);
-                return InetAddressAndPort.getByAddressOverrideDefaults(endpoint.getAddress(), DatabaseDescriptor.getNativeTransportPort());
-            }
+            return StorageService.instance.getNativeAddressAndPort(endpoint);
         }
 
         private void send(InetAddressAndPort endpoint, Event.NodeEvent event)

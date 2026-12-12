@@ -153,10 +153,10 @@ public class UnfilteredRowIteratorSerializer
         out.writeByte((byte)flags);
 
         serializer.serialize(out, header, hasStatic, param);
-        SerializationHelper helper = new SerializationHelper(header);
+        SerializationHelper helper = new SerializationHelper(header, version);
 
         if (!partitionDeletion.isLive())
-            header.writeDeletionTime(partitionDeletion, out);
+            header.writeDeletionTime(partitionDeletion, helper.hasUIntDeletionTime, out);
 
         if (hasStatic)
             UnfilteredSerializer.serializer.serialize(staticRow, helper, out, version);
@@ -197,7 +197,7 @@ public class UnfilteredRowIteratorSerializer
         if (iterator.isEmpty())
             return size;
 
-        SerializationHelper helper = new SerializationHelper(header);
+        SerializationHelper helper = new SerializationHelper(header, version);
         DeletionTime partitionDeletion = iterator.partitionLevelDeletion();
         Row staticRow = iterator.staticRow();
         boolean hasStatic = staticRow != Rows.EMPTY_STATIC_ROW;
@@ -205,7 +205,7 @@ public class UnfilteredRowIteratorSerializer
         size += serializer.serializedSize(header, hasStatic, param);
 
         if (!partitionDeletion.isLive())
-            size += header.deletionTimeSerializedSize(partitionDeletion);
+            size += header.deletionTimeSerializedSize(partitionDeletion, helper.hasUIntDeletionTime);
 
         if (hasStatic)
             size += UnfilteredSerializer.serializer.serializedSize(staticRow, helper, version);
@@ -247,7 +247,7 @@ public class UnfilteredRowIteratorSerializer
 
         SerializationHeader header = serializer.deserialize(in, metadata, hasStatic, param);
 
-        DeletionTime partitionDeletion = hasPartitionDeletion ? header.readDeletionTime(in) : DeletionTime.LIVE;
+        DeletionTime partitionDeletion = hasPartitionDeletion ? header.readDeletionTime(in, version) : DeletionTime.LIVE;
 
         Row staticRow = Rows.EMPTY_STATIC_ROW;
         if (hasStatic)

@@ -24,8 +24,12 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Consumer;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.apache.cassandra.cql3.functions.FunctionName;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.Redaction;
 
 /**
  * Utility class to facilitate the creation of the CQL representation of {@code SchemaElements}.
@@ -61,6 +65,11 @@ public final class CqlBuilder
         builder = new StringBuilder(capacity);
     }
 
+    public int length()
+    {
+        return builder.length();
+    }
+
     public CqlBuilder append(Object o)
     {
         return append(String.valueOf(o));
@@ -71,6 +80,19 @@ public final class CqlBuilder
         indentIfNeeded();
         builder.append(str);
         return this;
+    }
+
+    public CqlBuilder appendTypeQuotingIfNeeded(String str)
+    {
+        return append(maybeQuoteTypeName(str));
+    }
+
+    @VisibleForTesting
+    public static String maybeQuoteTypeName(String nameAsString)
+    {
+        return ReservedTypeNames.isReserved(nameAsString)
+               ? ColumnIdentifier.quote(nameAsString)
+               : ColumnIdentifier.maybeQuote(nameAsString);
     }
 
     public CqlBuilder appendQuotingIfNeeded(String str)
@@ -259,6 +281,41 @@ public final class CqlBuilder
         return this;
     }
 
+    /**
+     * Appends a row filter to the CQL string we are building.
+     *
+     * @param filter the row filter to append
+     * @param hasKeyRestrictions whether the query has key restrictions that have already been appended
+     * @param redaction whether to redact the column values in the row filter
+     * @return this CQL builder after appending the row filter
+     */
+    public CqlBuilder append(RowFilter filter, boolean hasKeyRestrictions, Redaction redaction)
+    {
+        return filter.isEmpty() ? this : appendRestrictions(filter.toCQLString(redaction), hasKeyRestrictions);
+    }
+
+    /**
+     * Appends the specified CQL restrictions to the CQL string we are building.
+     *
+     * @param filter the CQL restrictions to append
+     * @param hasMoreRestrictions whether the CQL query already has other restrictions appended
+     * @return this CQL builder after appending the row filter
+     */
+    public CqlBuilder appendRestrictions(String filter, boolean hasMoreRestrictions)
+    {
+        if (filter.isEmpty())
+            return this;
+
+        if (filter.startsWith("ORDER BY"))
+            append(' ');
+        else if (hasMoreRestrictions)
+            append(" AND ");
+        else
+            append(" WHERE ");
+
+        return append(filter);
+    }
+
     public static class OptionsBuilder
     {
         private final CqlBuilder builder;
@@ -271,7 +328,7 @@ public final class CqlBuilder
 
         public OptionsBuilder append(String name, Map<String, String> options)
         {
-            return options.isEmpty() ? this : append(name, () -> builder.append(options, false));
+            return options.isEmpty() ? this : append(name, () -> builder.append(options, true));
         }
 
         public OptionsBuilder append(String name, Set<String> options)

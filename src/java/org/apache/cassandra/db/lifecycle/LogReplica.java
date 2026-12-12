@@ -31,7 +31,7 @@ import org.apache.cassandra.io.FSError;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
-import org.apache.cassandra.utils.NativeLibrary;
+import org.apache.cassandra.utils.INativeLibrary;
 import org.apache.cassandra.utils.SyncUtil;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORE_MISSING_NATIVE_FILE_HINTS;
@@ -44,6 +44,8 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORE_MIS
  * Each replica contains the exact same content but we do allow for final
  * partial records in case we crashed after writing to one replica but
  * before compliting the write to another replica.
+ *
+ * Note: this is used by {@link LogTransaction}
  *
  * @see LogFile
  */
@@ -58,7 +60,7 @@ final class LogReplica implements AutoCloseable
 
     static LogReplica create(File directory, String fileName)
     {
-        int folderFD = NativeLibrary.tryOpenDirectory(directory.path());
+        int folderFD = INativeLibrary.instance.tryOpenDirectory(directory);
         if (folderFD == -1  && REQUIRE_FD)
         {
             if (DatabaseDescriptor.isClientInitialized())
@@ -71,12 +73,12 @@ final class LogReplica implements AutoCloseable
             }
         }
 
-        return new LogReplica(new File(fileName), folderFD);
+        return new LogReplica(directory.resolve(fileName), folderFD);
     }
 
     static LogReplica open(File file)
     {
-        int folderFD = NativeLibrary.tryOpenDirectory(file.parent().path());
+        int folderFD = INativeLibrary.instance.tryOpenDirectory(file.parent());
         if (folderFD == -1)
         {
             if (DatabaseDescriptor.isClientInitialized())
@@ -166,7 +168,7 @@ final class LogReplica implements AutoCloseable
     {
         if (directoryDescriptor >= 0)
         {
-            NativeLibrary.tryCloseFD(directoryDescriptor);
+            INativeLibrary.instance.tryCloseFD(directoryDescriptor);
             directoryDescriptor = -1;
         }
     }

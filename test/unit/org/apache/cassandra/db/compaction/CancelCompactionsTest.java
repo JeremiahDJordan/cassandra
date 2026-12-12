@@ -18,18 +18,24 @@
 
 package org.apache.cassandra.db.compaction;
 
+import java.io.Closeable;
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
+import com.google.common.base.Predicates;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -38,6 +44,7 @@ import org.assertj.core.api.Assertions;
 import org.junit.Assume;
 import org.junit.Test;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -58,14 +65,17 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.repair.consistent.admin.CleanupSummary;
+import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.CompactionParams.TombstoneOption;
 import org.apache.cassandra.schema.MockSchema;
-import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NonThrowingCloseable;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 
+import static org.apache.cassandra.db.compaction.TableOperation.StopTrigger.UNIT_TESTS;
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -90,12 +100,12 @@ public class CancelCompactionsTest extends CQLTester
         {
             tct.start();
 
-            List<CompactionInfo.Holder> activeCompactions = getActiveCompactionsForTable(cfs);
+            List<TableOperation> activeCompactions = getActiveCompactionsForTable(cfs);
             assertEquals(1, activeCompactions.size());
-            assertEquals(activeCompactions.get(0).getCompactionInfo().getSSTables(), toMarkCompacting);
+            assertEquals(activeCompactions.get(0).getProgress().sstables(), toMarkCompacting);
             // predicate requires the non-compacting sstables, should not cancel the one currently compacting:
             cfs.runWithCompactionsDisabled(() -> null, (sstable) -> !toMarkCompacting.contains(sstable),
-                                           OperationType.P0, false, false, true);
+                                           OperationType.P0, false, false, true, UNIT_TESTS);
             assertEquals(1, activeCompactions.size());
             assertFalse(activeCompactions.get(0).isStopRequested());
 
@@ -103,21 +113,21 @@ public class CancelCompactionsTest extends CQLTester
             // compaction we actually run the callable (countdown the latch)
             CountDownLatch cdl = new CountDownLatch(1);
             Thread t = new Thread(() -> cfs.runWithCompactionsDisabled(() -> { cdl.countDown(); return null; }, toMarkCompacting::contains,
-                                                                       OperationType.P0, false, false, true));
+                                                                       OperationType.P0, false, false, true, UNIT_TESTS));
             t.start();
             while (!activeCompactions.get(0).isStopRequested())
                 Thread.sleep(100);
 
             // cdl.countDown will not get executed until we have aborted all compactions for the sstables in toMarkCompacting
             assertFalse(cdl.await(2, TimeUnit.SECONDS));
-            tct.abort();
+            tct.resumeAndJoin();
             // now the compactions are aborted and we can successfully wait for the latch
             t.join();
             assertTrue(cdl.await(2, TimeUnit.SECONDS));
         }
         finally
         {
-            tct.abort();
+            tct.resumeAndJoin();
         }
     }
 
@@ -138,46 +148,46 @@ public class CancelCompactionsTest extends CQLTester
         {
             tcts.forEach(TestCompactionTask::start);
 
-            List<CompactionInfo.Holder> activeCompactions = getActiveCompactionsForTable(cfs);
+            List<TableOperation> activeCompactions = getActiveCompactionsForTable(cfs);
             assertEquals(2, activeCompactions.size());
 
             Set<Set<SSTableReader>> compactingSSTables = new HashSet<>();
-            compactingSSTables.add(activeCompactions.get(0).getCompactionInfo().getSSTables());
-            compactingSSTables.add(activeCompactions.get(1).getCompactionInfo().getSSTables());
+            compactingSSTables.add(activeCompactions.get(0).getProgress().sstables());
+            compactingSSTables.add(activeCompactions.get(1).getProgress().sstables());
             Set<Set<SSTableReader>> expectedSSTables = new HashSet<>();
             expectedSSTables.add(new HashSet<>(sstables.subList(0, 3)));
             expectedSSTables.add(new HashSet<>(sstables.subList(6, 9)));
             assertEquals(compactingSSTables, expectedSSTables);
 
             cfs.runWithCompactionsDisabled(() -> null, (sstable) -> false,
-                                           OperationType.P0, false, false, true);
+                                           OperationType.P0, false, false, true, UNIT_TESTS);
             assertEquals(2, activeCompactions.size());
-            assertTrue(activeCompactions.stream().noneMatch(CompactionInfo.Holder::isStopRequested));
+            assertTrue(activeCompactions.stream().noneMatch(TableOperation::isStopRequested));
 
             CountDownLatch cdl = new CountDownLatch(1);
             // start a compaction which only needs the sstables where first token is > 50 - these are the sstables compacted by tcts.get(1)
             Thread t = new Thread(() -> cfs.runWithCompactionsDisabled(() -> { cdl.countDown(); return null; },
                                                                        (sstable) -> first(sstable) > 50,
-                                                                       OperationType.P0, false, false, true));
+                                                                       OperationType.P0, false, false, true, UNIT_TESTS));
             t.start();
             activeCompactions = getActiveCompactionsForTable(cfs);
             assertEquals(2, activeCompactions.size());
             Thread.sleep(500);
-            for (CompactionInfo.Holder holder : activeCompactions)
+            for (TableOperation compaction : activeCompactions)
             {
-                if (holder.getCompactionInfo().getSSTables().containsAll(sstables.subList(6, 9)))
-                    assertTrue(holder.isStopRequested());
+                if (compaction.getProgress().sstables().containsAll(sstables.subList(6, 9)))
+                    assertTrue(compaction.isStopRequested());
                 else
-                    assertFalse(holder.isStopRequested());
+                    assertFalse(compaction.isStopRequested());
             }
-            tcts.get(1).abort();
-            assertEquals(1, CompactionManager.instance.active.getCompactions().size());
+            tcts.get(1).resumeAndJoin();
+            assertEquals(1, CompactionManager.instance.active.getTableOperations().size());
             cdl.await();
             t.join();
         }
         finally
         {
-            tcts.forEach(TestCompactionTask::abort);
+            tcts.forEach(TestCompactionTask::resumeAndJoin);
         }
     }
 
@@ -199,7 +209,7 @@ public class CancelCompactionsTest extends CQLTester
         {
             tcts.forEach(TestCompactionTask::start);
 
-            List<CompactionInfo.Holder> activeCompactions = getActiveCompactionsForTable(cfs);
+            List<TableOperation> activeCompactions = getActiveCompactionsForTable(cfs);
             assertEquals(4, activeCompactions.size());
             Range<Token> range = new Range<>(token(0), token(49));
             Thread t = new Thread(() -> {
@@ -218,31 +228,82 @@ public class CancelCompactionsTest extends CQLTester
             Thread.sleep(500);
             assertEquals(4, getActiveCompactionsForTable(cfs).size());
             List<TestCompactionTask> toAbort = new ArrayList<>();
-            for (CompactionInfo.Holder holder : getActiveCompactionsForTable(cfs))
+            for (TableOperation compaction : getActiveCompactionsForTable(cfs))
             {
-                if (holder.getCompactionInfo().getSSTables().stream().anyMatch(sstable -> sstable.intersects(Collections.singleton(range))))
+                if (compaction.getProgress().sstables().stream().anyMatch(sstable -> sstable.intersects(Collections.singleton(range))))
                 {
-                    assertTrue(holder.isStopRequested());
+                    assertTrue(compaction.isStopRequested());
                     for (TestCompactionTask tct : tcts)
-                        if (tct.sstables.equals(holder.getCompactionInfo().getSSTables()))
+                        if (tct.sstables.equals(compaction.getProgress().sstables()))
                             toAbort.add(tct);
                 }
                 else
-                    assertFalse(holder.isStopRequested());
+                    assertFalse(compaction.isStopRequested());
             }
             assertEquals(2, toAbort.size());
-            toAbort.forEach(TestCompactionTask::abort);
+            toAbort.forEach(TestCompactionTask::resumeAndJoin);
             t.join();
-
         }
         finally
         {
-            tcts.forEach(TestCompactionTask::abort);
+            tcts.forEach(TestCompactionTask::resumeAndJoin);
+        }
+    }
+
+    /**
+     * Makes sure sub range compaction now only cancels the relevant compactions, not all of them
+     */
+    @Test
+    public void testSubrangeCompactionScheduledNotActive() throws InterruptedException
+    {
+        ColumnFamilyStore cfs = MockSchema.newCFS();
+        List<SSTableReader> sstables = createSSTables(cfs, 10, 0);
+
+        List<TestCompactionTask> tcts = new ArrayList<>();
+        tcts.add(new TestCompactionTask(cfs, new HashSet<>(sstables.subList(0, 2))));
+        tcts.add(new TestCompactionTask(cfs, new HashSet<>(sstables.subList(3, 4))));
+        tcts.add(new TestCompactionTask(cfs, new HashSet<>(sstables.subList(5, 7))));
+        tcts.add(new TestCompactionTask(cfs, new HashSet<>(sstables.subList(8, 9))));
+        try
+        {
+            assertEquals(0, getActiveCompactionsForTable(cfs).size());
+            Range<Token> range = new Range<>(token(0), token(49));
+            Thread t = new Thread(() -> {
+                try
+                {
+                    cfs.forceCompactionForTokenRange(Collections.singleton(range));
+                }
+                catch (Throwable e)
+                {
+                    throw new RuntimeException(e);
+                }
+            });
+
+            t.start();
+            t.join();
+
+            tcts.forEach(TestCompactionTask::start);
+
+            for (TableOperation compaction : getActiveCompactionsForTable(cfs))
+            {
+                if (compaction.getProgress().sstables().stream().anyMatch(sstable -> sstable.intersects(Collections.singleton(range))))
+                {
+                    fail("Affected compaction should have been cancelled.");
+                }
+                else
+                    assertFalse(compaction.isStopRequested());
+            }
+
+            assertEquals(2, getActiveCompactionsForTable(cfs).size());
+        }
+        finally
+        {
+            tcts.forEach(TestCompactionTask::resumeAndJoin);
         }
     }
 
     @Test
-    public void testAnticompaction() throws InterruptedException, ExecutionException
+    public void testAnticompaction() throws InterruptedException, ExecutionException, IOException
     {
         ColumnFamilyStore cfs = MockSchema.newCFS();
         List<SSTableReader> sstables = createSSTables(cfs, 10, 0);
@@ -263,7 +324,7 @@ public class CancelCompactionsTest extends CQLTester
         {
             tcts.forEach(TestCompactionTask::start);
             nonAffectedTcts.forEach(TestCompactionTask::start);
-            List<CompactionInfo.Holder> activeCompactions = getActiveCompactionsForTable(cfs);
+            List<TableOperation> activeCompactions = getActiveCompactionsForTable(cfs);
             assertEquals(5, activeCompactions.size());
             // make sure that sstables are fully contained so that the metadata gets mutated
             Range<Token> range = new Range<>(token(-1), token(49));
@@ -278,28 +339,28 @@ public class CancelCompactionsTest extends CQLTester
             Future<?> fut = pac.run();
             Thread.sleep(600);
             List<TestCompactionTask> toAbort = new ArrayList<>();
-            for (CompactionInfo.Holder holder : getActiveCompactionsForTable(cfs))
+            for (TableOperation compaction : getActiveCompactionsForTable(cfs))
             {
-                if (holder.getCompactionInfo().getSSTables().stream().anyMatch(sstable -> sstable.intersects(Collections.singleton(range)) && !sstable.isRepaired() && !sstable.isPendingRepair()))
+                if (compaction.getProgress().sstables().stream().anyMatch(sstable -> sstable.intersects(Collections.singleton(range)) && !sstable.isRepaired() && !sstable.isPendingRepair()))
                 {
-                    assertTrue(holder.isStopRequested());
+                    assertTrue(compaction.isStopRequested());
                     for (TestCompactionTask tct : tcts)
-                        if (tct.sstables.equals(holder.getCompactionInfo().getSSTables()))
+                        if (tct.sstables.equals(compaction.getProgress().sstables()))
                             toAbort.add(tct);
                 }
                 else
-                    assertFalse(holder.isStopRequested());
+                    assertFalse(compaction.isStopRequested());
             }
             assertEquals(2, toAbort.size());
-            toAbort.forEach(TestCompactionTask::abort);
+            toAbort.forEach(TestCompactionTask::resumeAndJoin);
             fut.get();
             for (SSTableReader sstable : sstables)
                 assertTrue(!sstable.intersects(Collections.singleton(range)) || sstable.isPendingRepair());
         }
         finally
         {
-            tcts.forEach(TestCompactionTask::abort);
-            nonAffectedTcts.forEach(TestCompactionTask::abort);
+            tcts.forEach(TestCompactionTask::resumeAndJoin);
+            nonAffectedTcts.forEach(TestCompactionTask::resumeAndJoin);
         }
     }
 
@@ -307,7 +368,7 @@ public class CancelCompactionsTest extends CQLTester
      * Make sure index rebuilds get cancelled
      */
     @Test
-    public void testIndexRebuild() throws ExecutionException, InterruptedException
+    public void testIndexRebuild() throws ExecutionException, InterruptedException, TimeoutException
     {
         ColumnFamilyStore cfs = MockSchema.newCFS();
         List<SSTableReader> sstables = createSSTables(cfs, 5, 0);
@@ -337,33 +398,35 @@ public class CancelCompactionsTest extends CQLTester
         indexBuildStarted.await();
         assertEquals(1, getActiveCompactionsForTable(cfs).size());
         boolean foundCompaction = false;
-        for (CompactionInfo.Holder holder : getActiveCompactionsForTable(cfs))
+        for (TableOperation compaction : getActiveCompactionsForTable(cfs))
         {
-            if (holder.getCompactionInfo().getSSTables().equals(new HashSet<>(sstables)))
+            if (compaction.getProgress().sstables().equals(new HashSet<>(sstables)))
             {
-                assertFalse(holder.isStopRequested());
+                assertFalse(compaction.isStopRequested());
                 foundCompaction = true;
             }
         }
         assertTrue(foundCompaction);
-        cfs.runWithCompactionsDisabled(() -> { compactionsStopped.countDown(); return null; },
-                                       (sstable) -> true, OperationType.P0, false, false, true);
-        // wait for the runWithCompactionsDisabled callable
-        compactionsStopped.await();
-        assertEquals(1, getActiveCompactionsForTable(cfs).size());
-        foundCompaction = false;
-        for (CompactionInfo.Holder holder : getActiveCompactionsForTable(cfs))
+        TableOperation build = Iterables.getOnlyElement(getActiveCompactionsForTable(cfs));
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try
         {
-            if (holder.getCompactionInfo().getSSTables().equals(new HashSet<>(sstables)))
-            {
-                assertTrue(holder.isStopRequested());
-                foundCompaction = true;
-            }
+            Future<?> disabled = executor.submit(() -> cfs.runWithCompactionsDisabled(() -> { compactionsStopped.countDown(); return null; },
+                                                                                         (sstable) -> true, OperationType.P0, false, false, true, UNIT_TESTS));
+            Util.spinAssertEquals(true, build::isStopRequested, 10);
+            // the callable waits for the stopped build to end
+            assertFalse(compactionsStopped.await(1, TimeUnit.SECONDS));
+            // signal that the index build should be finished
+            indexBuildRunning.countDown();
+            f.get();
+            disabled.get(1, TimeUnit.MINUTES);
         }
-        assertTrue(foundCompaction);
-        // signal that the index build should be finished
-        indexBuildRunning.countDown();
-        f.get();
+        finally
+        {
+            indexBuildRunning.countDown();
+            executor.shutdownNow();
+        }
+        assertEquals(0, compactionsStopped.getCount());
         assertTrue(getActiveCompactionsForTable(cfs).isEmpty());
     }
 
@@ -377,13 +440,13 @@ public class CancelCompactionsTest extends CQLTester
         return new Murmur3Partitioner.LongToken(t);
     }
 
-    private CompactionInfo.Holder p0Holder(ColumnFamilyStore cfs)
+    private AbstractTableOperation p0Operation(ColumnFamilyStore cfs)
     {
-        return new CompactionInfo.Holder()
+        return new AbstractTableOperation()
         {
-            public CompactionInfo getCompactionInfo()
+            public OperationProgress getProgress()
             {
-                return new CompactionInfo(cfs.metadata(), OperationType.P0, 0, 100, 100, nextTimeUUID(), Collections.emptySet());
+                return new OperationProgress(cfs.metadata(), OperationType.P0, 0, 100, nextTimeUUID(), Collections.emptySet());
             }
 
             public boolean isGlobal()
@@ -401,9 +464,7 @@ public class CancelCompactionsTest extends CQLTester
 
         // Register a P0-priority compaction holder for this table to force runWithCompactionsDisabled
         // to return null
-        CompactionInfo.Holder holder = p0Holder(cfs);
-        CompactionManager.instance.active.beginCompaction(holder);
-        try
+        try (NonThrowingCloseable ignored = CompactionManager.instance.active.onOperationStart(p0Operation(cfs)))
         {
             Range<Token> allData = new Range<>(cfs.getPartitioner().getMinimumToken(), cfs.getPartitioner().getMaximumTokenForSplitting());
 
@@ -411,10 +472,6 @@ public class CancelCompactionsTest extends CQLTester
             Assertions.assertThatThrownBy(() -> cfs.forceCompactionForTokenRange(Collections.singleton(allData)))
                       .as("Unable to cancel in-progress compactions. Usually retrying will work")
                       .isInstanceOf(RuntimeException.class);
-        }
-        finally
-        {
-            CompactionManager.instance.active.finishCompaction(holder);
         }
     }
 
@@ -426,17 +483,11 @@ public class CancelCompactionsTest extends CQLTester
 
         // Register a P0-priority compaction holder for this table to force runWithCompactionsDisabled
         // to return null immediately.
-        CompactionInfo.Holder holder = p0Holder(cfs);
-        CompactionManager.instance.active.beginCompaction(holder);
-        try
+        try (NonThrowingCloseable ignored = CompactionManager.instance.active.onOperationStart(p0Operation(cfs)))
         {
             // garbageCollect goes through withAllSSTables, which must be able to pass a null
             // LifecycleTransaction to its caller-supplied op without NPEing.
             assertEquals(CompactionManager.AllSSTableOpStatus.UNABLE_TO_CANCEL, cfs.garbageCollect(TombstoneOption.ROW, 0));
-        }
-        finally
-        {
-            CompactionManager.instance.active.finishCompaction(holder);
         }
     }
 
@@ -450,40 +501,100 @@ public class CancelCompactionsTest extends CQLTester
 
         // Register a P0-priority compaction holder for this table to force runWithCompactionsDisabled
         // to return null immediately.
-        CompactionInfo.Holder holder = p0Holder(cfs);
-        CompactionManager.instance.active.beginCompaction(holder);
-        try
+        try (NonThrowingCloseable ignored = CompactionManager.instance.active.onOperationStart(p0Operation(cfs)))
         {
             // force release should report the sessions as unsuccessful rather than throwing
-            CleanupSummary summary = cfs.releaseRepairData(sessions, true);
+            CleanupSummary summary = ActiveRepairService.instance().consistent.local.releaseRepairData(cfs, sessions, true);
             assertTrue(summary.successful.isEmpty());
             assertEquals(sessions, summary.unsuccessful);
-        }
-        finally
-        {
-            CompactionManager.instance.active.finishCompaction(holder);
         }
     }
 
     @Test
     public void testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled()
     {
-        ColumnFamilyStore cfs = MockSchema.newCFS();
+        testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled(MockSchema.newCFS(builder -> builder.compaction(CompactionParams.stcs(Collections.emptyMap()))));
+        testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled(MockSchema.newCFS(builder -> builder.compaction(CompactionParams.ucs(Collections.emptyMap()))));
+    }
+
+    private void testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled(ColumnFamilyStore cfs)
+    {
         createSSTables(cfs, 3, 0);
 
         // Register a P0-priority compaction holder for this table to force runWithCompactionsDisabled
         // to return null immediately.
-        CompactionInfo.Holder holder = p0Holder(cfs);
-        CompactionManager.instance.active.beginCompaction(holder);
-        try
+        try (NonThrowingCloseable ignored = CompactionManager.instance.active.onOperationStart(p0Operation(cfs)))
         {
             // submitMaximal should no-op on null getMaximalTasks result
             assertTrue(CompactionManager.instance.submitMaximal(cfs, false, -1).isEmpty());
         }
+    }
+
+    @Test
+    public void testMajorCompactionStopsCompactionOfItsSSTables() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, v int) WITH compaction = {'class': 'UnifiedCompactionStrategy'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int i = 0; i < 4; i++)
+        {
+            execute("INSERT INTO %s (id, v) VALUES (?, ?)", i, i);
+            flush();
+        }
+        Set<SSTableReader> sstables = new HashSet<>(cfs.getLiveSSTables());
+        assertEquals(4, sstables.size());
+
+        TestCompactionTask tct = new TestCompactionTask(cfs, sstables);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        boolean stopRequested;
+        try
+        {
+            tct.start();
+            TableOperation compaction = Iterables.getOnlyElement(getActiveCompactionsForTable(cfs));
+            Future<?> major = executor.submit(() -> cfs.forceMajorCompaction());
+            // the fixture completes on its own after 10 seconds
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!compaction.isStopRequested() && !major.isDone() && System.nanoTime() < deadline)
+                Thread.sleep(10);
+            stopRequested = compaction.isStopRequested();
+            tct.resumeAndJoin();
+            major.get(1, TimeUnit.MINUTES);
+        }
         finally
         {
-            CompactionManager.instance.active.finishCompaction(holder);
+            tct.resumeAndJoin();
+            executor.shutdownNow();
         }
+        assertTrue(stopRequested);
+        assertEquals(1, cfs.getLiveSSTables().size());
+        assertTrue(Collections.disjoint(sstables, cfs.getLiveSSTables()));
+    }
+
+    @Test
+    public void testPausedUnifiedCompactionStrategySelectsNoBackgroundTasks() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, v int) WITH compaction = {'class': 'UnifiedCompactionStrategy', 'scaling_parameters': 'T4'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int i = 0; i < 4; i++)
+        {
+            execute("INSERT INTO %s (id, v) VALUES (?, ?)", 0, i);
+            flush();
+        }
+
+        CompactionStrategyContainer container = cfs.getCompactionStrategyContainer();
+        container.pause();
+        try
+        {
+            assertTrue(container.getNextBackgroundTasks(FBUtilities.nowInSeconds()).isEmpty());
+        }
+        finally
+        {
+            container.resume();
+        }
+        Collection<AbstractCompactionTask> tasks = container.getNextBackgroundTasks(FBUtilities.nowInSeconds());
+        assertFalse(tasks.isEmpty());
+        tasks.forEach(task -> task.rejected(null));
     }
 
     private List<SSTableReader> createSSTables(ColumnFamilyStore cfs, int count, int startGeneration)
@@ -493,50 +604,98 @@ public class CancelCompactionsTest extends CQLTester
         {
             long first = i * 10;
             long last  = (i + 1) * 10 - 1;
-            sstables.add(MockSchema.sstable(startGeneration + i, 0, true, first, last, cfs));
+            sstables.add(MockSchema.sstable(startGeneration + i, -1, true, first, last, cfs));
         }
         cfs.disableAutoCompaction();
         cfs.addSSTables(sstables);
         return sstables;
     }
 
-    private static class TestCompactionTask
+    private static class TestCompactionTask extends AbstractCompactionTask
     {
         private ColumnFamilyStore cfs;
         private final Set<SSTableReader> sstables;
-        private LifecycleTransaction txn;
         private CompactionController controller;
         private CompactionIterator ci;
         private List<ISSTableScanner> scanners;
+        private Closeable closeable;
+        private CountDownLatch resumeLatch = new CountDownLatch(1);
+        private CountDownLatch startedLatch = new CountDownLatch(1);
+        private ExecutorService executor;
+        private Future<?> future;
+
 
         public TestCompactionTask(ColumnFamilyStore cfs, Set<SSTableReader> sstables)
         {
+            super(cfs, cfs.getTracker().tryModify(sstables, OperationType.COMPACTION));
             this.cfs = cfs;
             this.sstables = sstables;
         }
 
-        public void start()
+        public void runMayThrow() throws InterruptedException
         {
             scanners = sstables.stream().map(SSTableReader::getScanner).collect(Collectors.toList());
-            txn = cfs.getTracker().tryModify(sstables, OperationType.COMPACTION);
-            assertNotNull(txn);
+            assertNotNull(transaction);
             controller = new CompactionController(cfs, sstables, Integer.MIN_VALUE);
-            ci = new CompactionIterator(txn.opType(), scanners, controller, FBUtilities.nowInSeconds(), nextTimeUUID());
-            CompactionManager.instance.active.beginCompaction(ci);
+            ci = new CompactionIterator(transaction.opType(), scanners, controller, FBUtilities.nowInSeconds(), nextTimeUUID());
+            TableOperation op = ci.getOperation();
+            closeable = CompactionManager.instance.active.onOperationStart(op);
+            switchToActive();
+
+            startedLatch.countDown();
+            resumeLatch.await(10, TimeUnit.SECONDS);
+            complete();
         }
 
-        public void abort()
+        public void complete()
         {
             if (controller != null)
                 controller.close();
             if (ci != null)
                 ci.close();
-            if (txn != null)
-                txn.abort();
             if (scanners != null)
                 scanners.forEach(ISSTableScanner::close);
-            CompactionManager.instance.active.finishCompaction(ci);
+            if (closeable != null)
+                Throwables.maybeFail(Throwables.close(null, closeable));
+        }
 
+        public void resumeAndJoin()
+        {
+            if (future == null)
+                return;
+
+            resumeLatch.countDown();
+            try
+            {
+                future.get(1, TimeUnit.MINUTES);
+            }
+            catch (InterruptedException | ExecutionException | TimeoutException e)
+            {
+                throw new RuntimeException(e);
+            }
+            finally
+            {
+                executor.shutdownNow();
+            }
+        }
+
+        @Override
+        public void cancelledOnStart()
+        {
+            startedLatch.countDown();
+        }
+
+        @Override
+        public long getSpaceOverhead()
+        {
+            return sstables.stream().mapToLong(SSTableReader::onDiskLength).sum();
+        }
+
+        public void start()
+        {
+            executor = Executors.newSingleThreadExecutor();
+            future = executor.submit(() -> execute());
+            Uninterruptibles.awaitUninterruptibly(startedLatch,10, TimeUnit.SECONDS);
         }
     }
 
@@ -556,7 +715,7 @@ public class CancelCompactionsTest extends CQLTester
         try (LifecycleTransaction txn = idx.getTracker().tryModify(idx.getLiveSSTables(), OperationType.COMPACTION))
         {
             getCurrentColumnFamilyStore().runWithCompactionsDisabled(() -> true, (sstable) -> { sstables.add(sstable); return true;},
-                                                                     OperationType.P0, false, false, false);
+                                                                     OperationType.P0, false, false, false, UNIT_TESTS);
         }
         // the predicate only gets compacting sstables, and we are only compacting the 2i sstables - with interruptIndexes = false we should see no sstables here
         assertTrue(sstables.isEmpty());
@@ -587,7 +746,7 @@ public class CancelCompactionsTest extends CQLTester
         createTable("create table %s (id int primary key, something int)");
         getCurrentColumnFamilyStore().disableAutoCompaction();
 
-        for (int i = 0; i < 10; i++)
+        for (int i = 0; i < 15; i++)
         {
             for (int j = 0; j < 3; ++j) // write more than once to ensure overlap for UCS
                 execute("insert into %s (id, something) values (?,?)", i * (j+1), i + j);
@@ -595,21 +754,21 @@ public class CancelCompactionsTest extends CQLTester
         }
         AbstractCompactionTask ct = null;
 
-        for (List<AbstractCompactionStrategy> css : getCurrentColumnFamilyStore().getCompactionStrategyManager().getStrategies())
+        for (CompactionStrategy cs : getCurrentColumnFamilyStore().getCompactionStrategyContainer().getStrategies())
         {
-            for (AbstractCompactionStrategy cs : css)
+            Collection<AbstractCompactionTask> tasks = cs.getNextBackgroundTasks(0);
+            if (!tasks.isEmpty())
             {
-                ct = Iterables.getOnlyElement(cs.getNextBackgroundTasks(0), null);
+                ct = tasks.iterator().next();
                 if (ct != null)
                     break;
             }
-            if (ct != null) break;
         }
         assertNotNull(ct);
 
         CountDownLatch waitForBeginCompaction = new CountDownLatch(1);
         CountDownLatch waitForStart = new CountDownLatch(1);
-        Iterable<TableMetadata> metadatas = Collections.singleton(getCurrentColumnFamilyStore().metadata());
+        Iterable<ColumnFamilyStore> cfss = Collections.singleton(getCurrentColumnFamilyStore());
         /*
         Here we ask strategies to pause & interrupt compactions right before calling beginCompaction in CompactionTask
         The code running in the separate thread below mimics CFS#runWithCompactionsDisabled but we only allow
@@ -617,24 +776,26 @@ public class CancelCompactionsTest extends CQLTester
          */
         Thread t = new Thread(() -> {
             Uninterruptibles.awaitUninterruptibly(waitForBeginCompaction);
-            getCurrentColumnFamilyStore().getCompactionStrategyManager().pause();
-            CompactionManager.instance.interruptCompactionFor(metadatas, (s) -> true, false);
+            getCurrentColumnFamilyStore().getCompactionStrategyContainer().pause();
+            CompactionManager.instance.active.cancelScheduledTasksAffecting(cfss, Predicates.alwaysTrue(), UNIT_TESTS);
+            CompactionManager.instance.interruptCompactionFor(Iterables.transform(cfss, ColumnFamilyStore::metadata),
+                                                              Predicates.alwaysTrue(), false, UNIT_TESTS);
             waitForStart.countDown();
             CompactionManager.instance.waitForCessation(Collections.singleton(getCurrentColumnFamilyStore()), (s) -> true);
-            getCurrentColumnFamilyStore().getCompactionStrategyManager().resume();
+            getCurrentColumnFamilyStore().getCompactionStrategyContainer().resume();
         });
         t.start();
 
         try
         {
-            ct.execute(new ActiveCompactions()
+            ct.execute(new ActiveOperations()
             {
                 @Override
-                public void beginCompaction(CompactionInfo.Holder ci)
+                public NonThrowingCloseable onOperationStart(TableOperation op)
                 {
                     waitForBeginCompaction.countDown();
                     Uninterruptibles.awaitUninterruptibly(waitForStart);
-                    super.beginCompaction(ci);
+                    return super.onOperationStart(op);
                 }
             });
             fail("execute should throw CompactionInterruptedException");
@@ -650,11 +811,11 @@ public class CancelCompactionsTest extends CQLTester
         }
     }
 
-    private List<CompactionInfo.Holder> getActiveCompactionsForTable(ColumnFamilyStore cfs)
+    private List<TableOperation> getActiveCompactionsForTable(ColumnFamilyStore cfs)
     {
-        return CompactionManager.instance.active.getCompactions()
+        return CompactionManager.instance.active.getTableOperations()
                                                 .stream()
-                                                .filter(holder -> holder.getCompactionInfo().getTable().orElse("unknown").equalsIgnoreCase(cfs.name))
+                                                .filter(operation -> operation.getProgress().table().orElse("unknown").equalsIgnoreCase(cfs.name))
                                                 .collect(Collectors.toList());
     }
 }

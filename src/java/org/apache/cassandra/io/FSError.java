@@ -25,11 +25,12 @@ import org.apache.cassandra.io.util.File;
 public abstract class FSError extends IOError
 {
     final String message;
-    public final String path;
+    public final transient File file;
+    private final String path;
 
-    public FSError(Throwable cause, File path)
+    public FSError(Throwable cause, File file)
     {
-        this(null, cause, path);
+        this(null, cause, file);
     }
 
     public FSError(Throwable cause, Path path)
@@ -37,18 +38,26 @@ public abstract class FSError extends IOError
         this(null, cause, path);
     }
 
-    public FSError(String message, Throwable cause, File path)
+    public FSError(String message, Throwable cause, File file)
     {
         super(cause);
         this.message = message;
-        this.path = path.toString();
+        this.file = file;
+        this.path = file == null ? null : file.toString();
     }
 
     public FSError(String message, Throwable cause, Path path)
     {
         super(cause);
         this.message = message;
-        this.path = path.toString();
+        this.file = new File(path);
+        this.path = this.file.toString();
+    }
+
+    @Override
+    public String getMessage()
+    {
+        return (message == null ? super.getMessage() : message) + " on file " + path;
     }
 
     /**

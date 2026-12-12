@@ -18,21 +18,31 @@
 package org.apache.cassandra.schema;
 
 import java.io.IOException;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Objects;
+import com.google.common.base.Splitter;
+import com.google.common.collect.ImmutableMap;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.locator.NetworkTopologyStrategy;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.accord.topology.FastPathStrategy;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.serialization.MetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.SYSTEM_DISTRIBUTED_NTS_DC_OVERRIDE_PROPERTY;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SYSTEM_DISTRIBUTED_NTS_RF_OVERRIDE_PROPERTY;
 import static org.apache.cassandra.tcm.serialization.Version.MIN_ACCORD_VERSION;
 import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
 
@@ -42,6 +52,8 @@ import static org.apache.cassandra.utils.LocalizeString.toLowerCaseLocalized;
 public final class KeyspaceParams
 {
     public static final Serializer serializer = new Serializer();
+
+    private static final Logger logger = LoggerFactory.getLogger(KeyspaceParams.class);
 
     public static final boolean DEFAULT_DURABLE_WRITES = true;
     private static final String EMPTY_COMMENT = "";
@@ -78,6 +90,8 @@ public final class KeyspaceParams
     {
         this(durableWrites, replication, fastPath, EMPTY_COMMENT, EMPTY_SECURITY_LABEL);
     }
+
+    private static final Map<String, String> SYSTEM_DISTRIBUTED_NTS_OVERRIDE = getSystemDistributedNtsOverride();
 
     public KeyspaceParams(boolean durableWrites, ReplicationParams replication, FastPathStrategy fastPath, String comment, String securityLabel)
     {
@@ -123,6 +137,11 @@ public final class KeyspaceParams
         return new KeyspaceParams(false, ReplicationParams.simple(replicationFactor), FastPathStrategy.simple(), EMPTY_COMMENT, EMPTY_SECURITY_LABEL);
     }
 
+    public static KeyspaceParams everywhere()
+    {
+        return new KeyspaceParams(true, ReplicationParams.everywhere(), FastPathStrategy.simple(), EMPTY_COMMENT, EMPTY_SECURITY_LABEL);
+    }
+
     public static KeyspaceParams nts(Object... args)
     {
         return new KeyspaceParams(true, ReplicationParams.nts(args), FastPathStrategy.simple(), EMPTY_COMMENT, EMPTY_SECURITY_LABEL);
@@ -146,6 +165,25 @@ public final class KeyspaceParams
     public void validate(String name, ClientState state, ClusterMetadata metadata)
     {
         replication.validate(name, state, metadata);
+    }
+
+    /**
+     * Used to pick the default replication strategy for all distributed system keyspaces.
+     * The default will be SimpleStrategy and a hard coded RF factor.
+     * <p>
+     * One can change this default to NTS by passing in system properties:
+     * -Dcassandra.system_distributed_replication_per_dc=3
+     * -Dcassandra.system_distributed_replication_dc_names=cloud-east,cloud-west
+     */
+    public static KeyspaceParams systemDistributed(int rf)
+    {
+        if (!SYSTEM_DISTRIBUTED_NTS_OVERRIDE.isEmpty())
+        {
+            logger.info("Using override for distributed system keyspaces: {}", SYSTEM_DISTRIBUTED_NTS_OVERRIDE);
+            return create(true, SYSTEM_DISTRIBUTED_NTS_OVERRIDE);
+        }
+
+        return simple(rf);
     }
 
     @Override
@@ -224,5 +262,42 @@ public final class KeyspaceParams
                    (version.isAtLeast(Version.V8) ? TypeSizes.sizeof(t.securityLabel) : 0) +
                    (version.isAtLeast(MIN_ACCORD_VERSION) ? FastPathStrategy.serializer.serializedSize(t.fastPath, version) : 0);
         }
+    }
+
+    @VisibleForTesting
+    static Map<String, String> getSystemDistributedNtsOverride()
+    {
+        int rfOverride = -1;
+        List<String> dcOverride = Collections.emptyList();
+        ImmutableMap.Builder<String, String> ntsOverride = ImmutableMap.builder();
+
+        try
+        {
+            rfOverride = SYSTEM_DISTRIBUTED_NTS_RF_OVERRIDE_PROPERTY.getInt(-1);
+            dcOverride = Splitter.on(',').trimResults().omitEmptyStrings().splitToList(SYSTEM_DISTRIBUTED_NTS_DC_OVERRIDE_PROPERTY.getString(","));
+        }
+        catch (RuntimeException ex)
+        {
+            logger.error("Error parsing system distributed replication override properties", ex);
+        }
+
+        if (rfOverride != -1 && !dcOverride.isEmpty())
+        {
+            // Validate reasonable defaults
+            if (rfOverride <= 0 || rfOverride > 5)
+            {
+                logger.error("Invalid value for {}", SYSTEM_DISTRIBUTED_NTS_RF_OVERRIDE_PROPERTY.getKey());
+            }
+            else
+            {
+                for (String dc : dcOverride)
+                    ntsOverride.put(dc, String.valueOf(rfOverride));
+
+                ntsOverride.put(ReplicationParams.CLASS, NetworkTopologyStrategy.class.getCanonicalName());
+                return ntsOverride.build();
+            }
+        }
+
+        return Collections.emptyMap();
     }
 }

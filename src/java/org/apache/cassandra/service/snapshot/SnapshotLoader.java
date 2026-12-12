@@ -65,26 +65,21 @@ public class SnapshotLoader
                                                                 "(-(?<tableId>[0-9a-f]{32}))?" +
                                                                 "/snapshots/(?<tag>.+)$");
 
-    private final Collection<Path> dataDirectories;
+    private final Collection<File> dataDirectories;
 
     public SnapshotLoader()
     {
         this(DatabaseDescriptor.getAllDataFileLocations());
     }
 
-    public SnapshotLoader(String[] dataDirectories)
+    public SnapshotLoader(File[] dataDirectories)
     {
-        this(Arrays.stream(dataDirectories).map(File::getPath).collect(Collectors.toList()));
-    }
-
-    public SnapshotLoader(Collection<Path> dataDirs)
-    {
-        this.dataDirectories = dataDirs;
+        this.dataDirectories = Arrays.stream(dataDirectories).collect(Collectors.toList());
     }
 
     public SnapshotLoader(Directories directories)
     {
-        this(directories.getCFDirectories().stream().map(File::toPath).collect(Collectors.toList()));
+        this.dataDirectories = directories.getCFDirectories();
     }
 
     @VisibleForTesting
@@ -210,15 +205,15 @@ public class SnapshotLoader
         Map<String, TableSnapshot.Builder> snapshots = new HashMap<>();
         Visitor visitor = new Visitor(snapshots);
 
-        for (Path dataDir : dataDirectories)
+        for (File dataDir : dataDirectories)
         {
             if (keyspace != null)
                 dataDir = dataDir.resolve(keyspace);
 
             try
             {
-                if (new File(dataDir).exists())
-                    Files.walkFileTree(dataDir, Collections.emptySet(), maxDepth, visitor);
+                if (dataDir.exists())
+                    Files.walkFileTree(dataDir.toPath(), Collections.emptySet(), maxDepth, visitor);
                 else
                     logger.debug("Skipping non-existing data directory {}", dataDir);
             }

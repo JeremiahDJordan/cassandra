@@ -35,6 +35,7 @@ import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaCollection;
 import org.apache.cassandra.locator.ReplicaMultimap;
 import org.apache.cassandra.locator.SimpleLocationProvider;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeVersion;
@@ -74,6 +75,7 @@ public class StorageServiceTest extends TestBaseImpl
                                                               SimpleLocationProvider.LOCATION,
                                                               NodeVersion.CURRENT));
         CommitLog.instance.start();
+        Nodes.peers().get().forEach(p -> Nodes.peers().remove(p.getPeerAddressAndPort(), false, true));
     }
 
     @Before
@@ -293,6 +295,21 @@ public class StorageServiceTest extends TestBaseImpl
         catch (IllegalArgumentException ex)
         {
             assertEquals("Cannot specify tokens without keyspace.", ex.getMessage());
+        }
+    }
+
+    @Test
+    public void testSettingColumnIndexCacheSize()
+    {
+        int old = StorageService.instance.getColumnIndexCacheSize();
+        try
+        {
+            StorageService.instance.setColumnIndexCacheSize(old + 2);
+            assertEquals(old + 2, DatabaseDescriptor.getColumnIndexCacheSizeInKiB());
+        }
+        finally
+        {
+            StorageService.instance.setColumnIndexCacheSize(old);
         }
     }
 }

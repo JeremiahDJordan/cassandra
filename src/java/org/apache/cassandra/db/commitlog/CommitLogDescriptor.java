@@ -44,6 +44,7 @@ import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.security.EncryptionContext;
 import org.apache.cassandra.utils.JsonUtils;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.utils.FBUtilities.updateChecksumInt;
 
@@ -59,18 +60,30 @@ public class CommitLogDescriptor
     static final String COMPRESSION_PARAMETERS_KEY = "compressionParameters";
     static final String COMPRESSION_CLASS_KEY = "compressionClass";
 
+    /**
+     * the versions below ARE NOT the same thing as MessagingService versions
+     * see {@link #getMessagingVersion()}
+     */
     // We don't support anything pre-3.0
     public static final int VERSION_30 = 6;
     public static final int VERSION_40 = 7;
     public static final int VERSION_50 = 8;
     public static final int VERSION_60 = 9;
+    // Stargazer 1.0 messaging
+    static final int VERSION_DS_10 = MessagingService.VERSION_DS_10;
+    static final int VERSION_DS_11 = MessagingService.VERSION_DS_11;
+    static final int VERSION_DS_12 = MessagingService.VERSION_DS_12;
+    static final int VERSION_DS_20 = MessagingService.VERSION_DS_20;
+    // For compatibility with CNDB
+    public static final int VERSION_DSE_68 = 680;
 
     /**
      * Increment this number if there is a changes in the commit log disc layout or MessagingVersion changes.
-     * Note: make sure to handle {@link #getMessagingVersion()}
+     * Note: make sure to handle  {@link #currentVersion()} and {@link #getMessagingVersion()}
      */
     @VisibleForTesting
     public static final int current_version = DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5) ? VERSION_40 : VERSION_60;
+    public static final int CURRENT_VERSION = currentVersion();
 
     final int version;
     public final long id;
@@ -87,7 +100,19 @@ public class CommitLogDescriptor
 
     public CommitLogDescriptor(long id, ParameterizedClass compression, EncryptionContext encryptionContext)
     {
-        this(current_version, id, compression, encryptionContext);
+        this(currentStorageVersion(), id, compression, encryptionContext);
+    }
+
+    /**
+     * Returns the commit log version to use for new segments, respecting storage compatibility mode.
+     * When compatibility mode is set (e.g., HCD_1), this ensures commit logs are written in a format
+     * that older versions can read.
+     *
+     * @return the commit log version appropriate for the current storage compatibility mode
+     */
+    public static int currentStorageVersion()
+    {
+        return currentVersion(StorageCompatibilityMode.current().storageMessagingVersion());
     }
 
     public static void writeHeader(ByteBuffer out, CommitLogDescriptor descriptor)
@@ -218,18 +243,67 @@ public class CommitLogDescriptor
 
     public int getMessagingVersion()
     {
-        switch (version)
+        return getMessagingVersion(version);
+    }
+
+    @VisibleForTesting
+    static int getMessagingVersion(int commitLogVersion)
+    {
+        switch (commitLogVersion)
         {
             case VERSION_30:
-                return MessagingService.VERSION_30;
+                return MessagingService.Version.VERSION_30.value;
             case VERSION_40:
-                return MessagingService.VERSION_40;
+                return MessagingService.Version.VERSION_40.value;
             case VERSION_50:
-                return MessagingService.VERSION_50;
+                return MessagingService.Version.VERSION_50.value;
             case VERSION_60:
                 return MessagingService.VERSION_60;
+            case VERSION_DS_10:
+                return MessagingService.Version.VERSION_DS_10.value;
+            case VERSION_DS_11:
+                return MessagingService.Version.VERSION_DS_11.value;
+            case VERSION_DS_12:
+                return MessagingService.VERSION_DS_12;
+            case VERSION_DS_20:
+                return MessagingService.Version.VERSION_DS_20.value;
+            case VERSION_DSE_68:
+                return MessagingService.Version.VERSION_DSE_68.value;
             default:
-                throw new IllegalStateException("Unknown commitlog version " + version);
+                throw new IllegalStateException("Unknown commitlog version " + commitLogVersion);
+        }
+    }
+
+    private static int currentVersion()
+    {
+        return currentVersion(MessagingService.current_version);
+    }
+
+    @VisibleForTesting
+    static int currentVersion(int messagingVersion)
+    {
+        switch(messagingVersion)
+        {
+            case MessagingService.VERSION_30:
+            case MessagingService.VERSION_3014:
+                return VERSION_30;
+            case MessagingService.VERSION_40:
+                return VERSION_40;
+            case MessagingService.VERSION_50:
+                return VERSION_50;
+            case MessagingService.VERSION_DSE_68:
+                return VERSION_DSE_68;
+            case MessagingService.VERSION_DS_10:
+                return VERSION_DS_10;
+            case MessagingService.VERSION_DS_11:
+                return VERSION_DS_11;
+            case MessagingService.VERSION_DS_12:
+                return VERSION_DS_12;
+            case MessagingService.VERSION_DS_20:
+            case MessagingService.VERSION_DS_21: // serialized as VERSION_DS_20
+                return VERSION_DS_20;
+            default:
+                throw new IllegalStateException("Unknown messaging version " + messagingVersion);
         }
     }
 

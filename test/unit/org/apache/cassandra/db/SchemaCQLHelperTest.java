@@ -30,6 +30,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.io.Files;
 
+import org.assertj.core.api.Assertions;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -45,8 +46,9 @@ import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.ReversedType;
 import org.apache.cassandra.db.marshal.UserType;
+import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.index.internal.CassandraIndex;
-import org.apache.cassandra.index.sasi.SASIIndex;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.CompressionParams;
@@ -54,6 +56,7 @@ import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Indexes;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.schema.Tables;
 import org.apache.cassandra.schema.Types;
 import org.apache.cassandra.service.accord.topology.FastPathStrategy;
@@ -61,14 +64,18 @@ import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.snapshot.SnapshotManager;
 import org.apache.cassandra.service.snapshot.SnapshotOptions;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JsonUtils;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.hamcrest.CoreMatchers.allOf;
 import static org.hamcrest.CoreMatchers.containsString;
+import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.startsWith;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThat;
+import static org.junit.Assert.fail;
 
 public class SchemaCQLHelperTest extends CQLTester
 {
@@ -174,8 +181,61 @@ public class SchemaCQLHelperTest extends CQLTester
     @Test
     public void testDroppedColumnsCQL()
     {
-        String keyspace = "cql_test_keyspace_dropped_columns";
-        String table = "test_table_dropped_columns";
+        String keyspace = createKeyspaceName();
+        String table = createTableName();
+
+        TableMetadata.Builder builder =
+        TableMetadata.builder(keyspace, table)
+                     .addPartitionKeyColumn("pk1", IntegerType.instance)
+                     .addClusteringColumn("ck1", IntegerType.instance)
+                     .addStaticColumn("st1", IntegerType.instance)
+                     .addRegularColumn("reg1", IntegerType.instance)
+                     .addRegularColumn("reg2", IntegerType.instance)
+                     .addRegularColumn("reg3", IntegerType.instance)
+                     .addRegularColumn(ColumnIdentifier.getInterned("Reg3", true), IntegerType.instance); // Mixed case column
+
+        ColumnMetadata st1 = builder.getColumn(ByteBufferUtil.bytes("st1"));
+        ColumnMetadata reg1 = builder.getColumn(ByteBufferUtil.bytes("reg1"));
+        ColumnMetadata reg2 = builder.getColumn(ByteBufferUtil.bytes("reg2"));
+        ColumnMetadata reg3 = builder.getColumn(ByteBufferUtil.bytes("reg3"));
+        ColumnMetadata reg3MixedCase = builder.getColumn(ByteBufferUtil.bytes("Reg3"));
+
+        builder.removeRegularOrStaticColumn(st1.name)
+               .removeRegularOrStaticColumn(reg1.name)
+               .removeRegularOrStaticColumn(reg2.name)
+               .removeRegularOrStaticColumn(reg3.name)
+               .removeRegularOrStaticColumn(reg3MixedCase.name);
+
+        builder.recordColumnDrop(st1, 5000)
+               .recordColumnDrop(reg1, 10000)
+               .recordColumnDrop(reg2, 20000)
+               .recordColumnDrop(reg3, 30000)
+               .recordColumnDrop(reg3MixedCase, 40000);
+
+        SchemaLoader.createKeyspace(keyspace, KeyspaceParams.simple(1), builder);
+
+        ColumnFamilyStore cfs = Keyspace.open(keyspace).getColumnFamilyStore(table);
+
+        String expected = "CREATE TABLE IF NOT EXISTS " + keyspace + '.' + table + " (\n" +
+                          "    pk1 varint,\n" +
+                          "    ck1 varint,\n" +
+                          "    PRIMARY KEY (pk1, ck1)\n) WITH ID =";
+        String actual = SchemaCQLHelper.getTableMetadataAsCQL(cfs.metadata(), cfs.keyspace.getMetadata());
+
+        assertThat(actual,
+                   allOf(startsWith(expected),
+                         containsString("DROPPED COLUMN RECORD reg1 varint USING TIMESTAMP 10000"),
+                         containsString("DROPPED COLUMN RECORD reg2 varint USING TIMESTAMP 20000"),
+                         containsString("DROPPED COLUMN RECORD reg3 varint USING TIMESTAMP 30000"),
+                         containsString("DROPPED COLUMN RECORD \"Reg3\" varint USING TIMESTAMP 40000"),
+                         containsString("DROPPED COLUMN RECORD st1 varint static USING TIMESTAMP 5000")));
+    }
+
+    @Test
+    public void testDroppedColumnsCQLWithEarlierTimestamp()
+    {
+        String keyspace = createKeyspaceName();
+        String table = createTableName();
 
         TableMetadata.Builder builder =
         TableMetadata.builder(keyspace, table)
@@ -187,47 +247,26 @@ public class SchemaCQLHelperTest extends CQLTester
                      .addRegularColumn("reg3", IntegerType.instance);
 
         ColumnMetadata st1 = builder.getColumn(ByteBufferUtil.bytes("st1"));
-        ColumnMetadata reg1 = builder.getColumn(ByteBufferUtil.bytes("reg1"));
-        ColumnMetadata reg2 = builder.getColumn(ByteBufferUtil.bytes("reg2"));
-        ColumnMetadata reg3 = builder.getColumn(ByteBufferUtil.bytes("reg3"));
+        builder.removeRegularOrStaticColumn(st1.name);
 
-        builder.removeRegularOrStaticColumn(st1.name)
-               .removeRegularOrStaticColumn(reg1.name)
-               .removeRegularOrStaticColumn(reg2.name)
-               .removeRegularOrStaticColumn(reg3.name);
-
-        builder.recordColumnDrop(st1, 5000)
-               .recordColumnDrop(reg1, 10000)
-               .recordColumnDrop(reg2, 20000)
-               .recordColumnDrop(reg3, 30000);
-
-        SchemaLoader.createKeyspace(keyspace, KeyspaceParams.simple(1), builder);
-
-        ColumnFamilyStore cfs = Keyspace.open(keyspace).getColumnFamilyStore(table);
-
-        String expected = "CREATE TABLE IF NOT EXISTS cql_test_keyspace_dropped_columns.test_table_dropped_columns (\n" +
-                          "    pk1 varint,\n" +
-                          "    ck1 varint,\n" +
-                          "    reg1 varint,\n" +
-                          "    reg3 varint,\n" +
-                          "    reg2 varint,\n" +
-                          "    st1 varint static,\n" +
-                          "    PRIMARY KEY (pk1, ck1)\n) WITH ID =";
-        String actual = SchemaCQLHelper.getTableMetadataAsCQL(cfs.metadata(), cfs.keyspace.getMetadata());
-
-        assertThat(actual,
-                   allOf(startsWith(expected),
-                         containsString("ALTER TABLE cql_test_keyspace_dropped_columns.test_table_dropped_columns DROP reg1 USING TIMESTAMP 10000;"),
-                         containsString("ALTER TABLE cql_test_keyspace_dropped_columns.test_table_dropped_columns DROP reg3 USING TIMESTAMP 30000;"),
-                         containsString("ALTER TABLE cql_test_keyspace_dropped_columns.test_table_dropped_columns DROP reg2 USING TIMESTAMP 20000;"),
-                         containsString("ALTER TABLE cql_test_keyspace_dropped_columns.test_table_dropped_columns DROP st1 USING TIMESTAMP 5000;")));
+        String expectedMessage = String.format("Invalid dropped column record for column st1 in %s at 5000: pre-existing record at 1000 is newer", table);
+        try
+        {
+            builder.recordColumnDrop(st1, 5000)
+                   .recordColumnDrop(st1, 1000);
+            fail("Expected an ConfigurationException: " + expectedMessage);
+        }
+        catch (ConfigurationException e)
+        {
+            assertThat(e.getMessage(), containsString(expectedMessage));
+        }
     }
 
     @Test
     public void testReaddedColumns()
     {
-        String keyspace = "cql_test_keyspace_readded_columns";
-        String table = "test_table_readded_columns";
+        String keyspace = createKeyspaceName();
+        String table = createTableName();
 
         TableMetadata.Builder builder =
         TableMetadata.builder(keyspace, table)
@@ -255,21 +294,19 @@ public class SchemaCQLHelperTest extends CQLTester
 
         // when re-adding, column is present as both column and as dropped column record.
         String actual = SchemaCQLHelper.getTableMetadataAsCQL(cfs.metadata(), cfs.keyspace.getMetadata());
-        String expected = "CREATE TABLE IF NOT EXISTS cql_test_keyspace_readded_columns.test_table_readded_columns (\n" +
+        String expected = "CREATE TABLE IF NOT EXISTS " + keyspace + '.' + table + " (\n" +
                           "    pk1 varint,\n" +
                           "    ck1 varint,\n" +
-                          "    reg2 varint,\n" +
-                          "    reg1 varint,\n" +
                           "    st1 varint static,\n" +
+                          "    reg1 varint,\n" +
+                          "    reg2 varint,\n" +
                           "    PRIMARY KEY (pk1, ck1)\n" +
                           ") WITH ID";
 
         assertThat(actual,
                    allOf(startsWith(expected),
-                         containsString("ALTER TABLE cql_test_keyspace_readded_columns.test_table_readded_columns DROP reg1 USING TIMESTAMP 10000;"),
-                         containsString("ALTER TABLE cql_test_keyspace_readded_columns.test_table_readded_columns ADD reg1 varint;"),
-                         containsString("ALTER TABLE cql_test_keyspace_readded_columns.test_table_readded_columns DROP st1 USING TIMESTAMP 20000;"),
-                         containsString("ALTER TABLE cql_test_keyspace_readded_columns.test_table_readded_columns ADD st1 varint static;")));
+                         containsString("DROPPED COLUMN RECORD reg1 varint USING TIMESTAMP 10000"),
+                         containsString("DROPPED COLUMN RECORD st1 varint static USING TIMESTAMP 20000")));
     }
 
     @Test
@@ -341,23 +378,33 @@ public class SchemaCQLHelperTest extends CQLTester
 
         ColumnFamilyStore cfs = Keyspace.open(keyspace).getColumnFamilyStore(table);
 
+        boolean isCompatibilityMode = DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5);
+        String memtableFormat = DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1
+                                ? "    AND memtable = {}\n"
+                                : "    AND memtable = 'default'\n";
+
+        // allow_auto_snapshot and incremental_backups are not present in pre-5.0 compatibility mode
+        String autoSnapshot = isCompatibilityMode ? "" : "    AND allow_auto_snapshot = true\n";
+        String incrementalBackups = isCompatibilityMode ? "" : "    AND incremental_backups = true\n";
+
         assertThat(SchemaCQLHelper.getTableMetadataAsCQL(cfs.metadata(), cfs.keyspace.getMetadata()),
-                   containsString("CLUSTERING ORDER BY (cl1 ASC)\n" +
+                   containsString("AND CLUSTERING ORDER BY (cl1 ASC)\n" +
+                            "    AND DROPPED COLUMN RECORD reg1 ascii USING TIMESTAMP " + droppedTimestamp +"\n" +
                             "    AND additional_write_policy = 'ALWAYS'\n" +
-                            "    AND allow_auto_snapshot = true\n" +
+                            autoSnapshot +
                             "    AND bloom_filter_fp_chance = 1.0\n" +
                             "    AND caching = {'keys': 'ALL', 'rows_per_partition': 'NONE'}\n" +
                             "    AND cdc = false\n" +
                             "    AND comment = 'comment'\n" +
                             "    AND compaction = {'class': 'org.apache.cassandra.db.compaction.LeveledCompactionStrategy', 'max_threshold': '32', 'min_threshold': '4', 'sstable_size_in_mb': '1'}\n" +
                             "    AND compression = {'chunk_length_in_kb': '64', 'class': 'org.apache.cassandra.io.compress.LZ4Compressor', 'min_compress_ratio': '2.0'}\n" +
-                            "    AND memtable = 'default'\n" +
+                            memtableFormat +
                             "    AND crc_check_chance = 0.3\n" +
                             "    AND fast_path = 'simple'\n" +
                             "    AND default_time_to_live = 4\n" +
                             "    AND extensions = {'ext1': 0x76616c31}\n" +
                             "    AND gc_grace_seconds = 5\n" +
-                            "    AND incremental_backups = true\n" +
+                            incrementalBackups +
                             "    AND max_index_interval = 7\n" +
                             "    AND memtable_flush_period_in_ms = 8\n" +
                             "    AND min_index_interval = 6\n" +
@@ -402,12 +449,12 @@ public class SchemaCQLHelperTest extends CQLTester
                    Collections.singletonList(new IndexTarget(reg1, IndexTarget.Type.KEYS_AND_VALUES)),
                    "indexName4",
                    IndexMetadata.Kind.CUSTOM,
-                   Collections.singletonMap(IndexTarget.CUSTOM_INDEX_OPTION_NAME, SASIIndex.class.getName())),
+                   Collections.singletonMap(IndexTarget.CUSTOM_INDEX_OPTION_NAME, StubIndex.class.getName())),
                    IndexMetadata.fromIndexTargets(
                    Collections.singletonList(new IndexTarget(reg1, IndexTarget.Type.KEYS_AND_VALUES)),
                    "indexName5",
                    IndexMetadata.Kind.CUSTOM,
-                   ImmutableMap.of(IndexTarget.CUSTOM_INDEX_OPTION_NAME,SASIIndex.class.getName(),
+                   ImmutableMap.of(IndexTarget.CUSTOM_INDEX_OPTION_NAME, StubIndex.class.getName(),
                                    "is_literal", "false"))
                    ));
 
@@ -419,8 +466,8 @@ public class SchemaCQLHelperTest extends CQLTester
         assertEquals(ImmutableList.of("CREATE INDEX \"indexName\" ON cql_test_keyspace_3.test_table_3 (values(reg1)) USING 'legacy_local_table';",
                                       "CREATE INDEX \"indexName2\" ON cql_test_keyspace_3.test_table_3 (keys(reg1)) USING 'legacy_local_table';",
                                       "CREATE INDEX \"indexName3\" ON cql_test_keyspace_3.test_table_3 (entries(reg1)) USING 'legacy_local_table';",
-                                      "CREATE CUSTOM INDEX \"indexName4\" ON cql_test_keyspace_3.test_table_3 (entries(reg1)) USING 'org.apache.cassandra.index.sasi.SASIIndex';",
-                                      "CREATE CUSTOM INDEX \"indexName5\" ON cql_test_keyspace_3.test_table_3 (entries(reg1)) USING 'org.apache.cassandra.index.sasi.SASIIndex' WITH OPTIONS = {'is_literal': 'false'};"),
+                                      "CREATE CUSTOM INDEX \"indexName4\" ON cql_test_keyspace_3.test_table_3 (entries(reg1)) USING 'org.apache.cassandra.index.StubIndex';",
+                                      "CREATE CUSTOM INDEX \"indexName5\" ON cql_test_keyspace_3.test_table_3 (entries(reg1)) USING 'org.apache.cassandra.index.StubIndex' WITH OPTIONS = {'is_literal': 'false'};"),
                      SchemaCQLHelper.getIndexesAsCQL(cfs.metadata(), false).collect(Collectors.toList()));
     }
 
@@ -485,16 +532,14 @@ public class SchemaCQLHelperTest extends CQLTester
                           "    ck1 varint,\n" +
                           "    ck2 varint,\n" +
                           "    reg2 int,\n" +
-                          "    reg1 " + typeC+ ",\n" +
                           "    reg3 int,\n" +
+                          "    reg1 " + typeC + ",\n" +
                           "    PRIMARY KEY ((pk1, pk2), ck1, ck2)\n" +
                           ") WITH ID = " + cfs.metadata.id.toLongString() + "\n" +
-                          "    AND CLUSTERING ORDER BY (ck1 ASC, ck2 DESC)";
+                          "    AND CLUSTERING ORDER BY (ck1 ASC, ck2 DESC)" + "\n" +
+                          "    AND DROPPED COLUMN RECORD reg3 int USING TIMESTAMP 10000";
 
-        assertThat(schema,
-                   allOf(startsWith(expected),
-                         containsString("ALTER TABLE " + keyspace() + "." + tableName + " DROP reg3 USING TIMESTAMP 10000;"),
-                         containsString("ALTER TABLE " + keyspace() + "." + tableName + " ADD reg3 int;")));
+        assertThat(schema, startsWith(expected));
 
         final boolean isIndexLegacy = DatabaseDescriptor.getDefaultSecondaryIndex().equals(CassandraIndex.NAME);
         assertThat(schema, containsString(
@@ -541,16 +586,14 @@ public class SchemaCQLHelperTest extends CQLTester
                           "    ck1 varint,\n" +
                           "    ck2 varint,\n" +
                           "    reg1 int,\n" +
-                          "    reg3 int,\n" +
-                          "    reg2 int,\n" +
                           "    PRIMARY KEY ((pk1, pk2), ck1, ck2)\n" +
                           ") WITH ID = " + cfs.metadata.id.toLongString() + "\n" +
                           "    AND CLUSTERING ORDER BY (ck1 ASC, ck2 DESC)";
 
         assertThat(schema,
                    allOf(startsWith(expected),
-                         containsString("ALTER TABLE " + keyspace() + "." + tableName + " DROP reg2 USING TIMESTAMP 10000;"),
-                         containsString("ALTER TABLE " + keyspace() + "." + tableName + " DROP reg3 USING TIMESTAMP 10000;")));
+                         containsString("DROPPED COLUMN RECORD reg3 int USING TIMESTAMP 10000"),
+                         containsString("DROPPED COLUMN RECORD reg2 int USING TIMESTAMP 10000")));
 
         JsonNode manifest = JsonUtils.JSON_OBJECT_MAPPER.readTree(cfs.getDirectories().getSnapshotManifestFile(SNAPSHOT).toJavaIOFile());
         JsonNode files = manifest.get("files");
@@ -580,15 +623,13 @@ public class SchemaCQLHelperTest extends CQLTester
         schema = schema.substring(schema.indexOf("CREATE TABLE")); // trim to ensure order
         String expected = "CREATE TABLE IF NOT EXISTS " + keyspace() + "." + tableName + " (\n" +
                           "    pk1 varint PRIMARY KEY,\n" +
-                          "    reg1 int,\n" +
-                          "    reg3 int,\n" +
-                          "    reg2 int\n" +
+                          "    reg1 int\n" +
                           ") WITH ID = " + cfs.metadata.id.toLongString() + "\n";
 
         assertThat(schema,
                    allOf(startsWith(expected),
-                         containsString("ALTER TABLE " + keyspace() + "." + tableName + " DROP reg2 USING TIMESTAMP 10000;"),
-                         containsString("ALTER TABLE " + keyspace() + "." + tableName + " DROP reg3 USING TIMESTAMP 10000;")));
+                         containsString("DROPPED COLUMN RECORD reg3 int USING TIMESTAMP 10000"),
+                         containsString("DROPPED COLUMN RECORD reg2 int USING TIMESTAMP 10000")));
 
         JsonNode manifest = JsonUtils.JSON_OBJECT_MAPPER.readTree(cfs.getDirectories().getSnapshotManifestFile(SNAPSHOT).toJavaIOFile());
         JsonNode files = manifest.get("files");
@@ -607,6 +648,57 @@ public class SchemaCQLHelperTest extends CQLTester
     }
 
     @Test
+    public void testDroppedType()
+    {
+        String typeA = createType("CREATE TYPE %s (a1 varint, a2 varint, a3 varint);");
+        String typeB = createType("CREATE TYPE %s (b1 frozen<" + typeA + ">, b2 frozen<" + typeA + ">, b3 frozen<" + typeA + ">);");
+
+        String tableName = createTable("CREATE TABLE IF NOT EXISTS %s (" +
+                                       "pk1 varint," +
+                                       "ck1 varint," +
+                                       "reg1 " + typeB + ',' +
+                                       "reg2 varint," +
+                                       "PRIMARY KEY (pk1, ck1));");
+
+        alterTable("ALTER TABLE %s DROP reg1 USING TIMESTAMP 10000;");
+
+        Runnable validate = () -> {
+            try
+            {
+                ColumnFamilyStore cfs = Keyspace.open(keyspace()).getColumnFamilyStore(tableName);
+                cfs.snapshot(SNAPSHOT);
+                String schema = Files.asCharSource(cfs.getDirectories().getSnapshotSchemaFile(SNAPSHOT).toJavaIOFile(),
+                                                   Charset.defaultCharset()).read();
+
+                Assertions.assertThat(schema)
+                          .startsWith("CREATE TABLE IF NOT EXISTS " + keyspace() + '.' + tableName + " (\n" +
+                                      "    pk1 varint,\n" +
+                                      "    ck1 varint,\n" +
+                                      "    reg2 varint,\n" +
+                                      "    PRIMARY KEY (pk1, ck1)\n)");
+
+                // Note that the dropped record will have converted the initial UDT to a tuple. Further, that tuple
+                // will be genuinely non-frozen (the parsing code will interpret it as non-frozen).
+                Assertions.assertThat(schema)
+                          .contains("DROPPED COLUMN RECORD reg1 tuple<" +
+                                    "frozen<tuple<varint, varint, varint>>, " +
+                                    "frozen<tuple<varint, varint, varint>>, " +
+                                    "frozen<tuple<varint, varint, varint>>>");
+            }
+            catch (Exception e)
+            {
+                throw new RuntimeException(e);
+            }
+        };
+
+        // Validate before and after the type drop
+        validate.run();
+        schemaChange("DROP TYPE " + keyspace() + '.' + typeB);
+        schemaChange("DROP TYPE " + keyspace() + '.' + typeA);
+        validate.run();
+    }
+
+    @Test
     public void testBooleanCompositeKey() throws Throwable
     {
         createTable("CREATE TABLE %s (t_id boolean, id boolean, ck boolean, nk boolean, PRIMARY KEY ((t_id, id), ck))");
@@ -622,5 +714,276 @@ public class SchemaCQLHelperTest extends CQLTester
 
         execute("insert into %s (t_id, id, ck, nk) VALUES (true, true, false, true)");
         assertRows(execute("select t_id, id, ck, nk from %s"), row(true, true, false, true), row(true, false, false, true));
+    }
+
+    @Test
+    public void testParseCreateTableWithDroppedColumns()
+    {
+        String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication={ 'class' : 'SimpleStrategy', 'replication_factor' : 1 }");
+        String createTable = "CREATE TABLE IF NOT EXISTS %s (\n" +
+                             "    pk1 varint,\n" +
+                             "    ck1 varint,\n" +
+                             "    PRIMARY KEY (pk1, ck1)\n" +
+                             ") WITH ID = 552f4510-b8fd-11eb-aef4-518b3b328020\n" +
+                             "    AND CLUSTERING ORDER BY (ck1 ASC)\n" +
+                             "    AND DROPPED COLUMN RECORD reg1 varint USING TIMESTAMP 10000\n" +
+                             "    AND DROPPED COLUMN RECORD st1 varint static USING TIMESTAMP 5000\n";
+        createTable(keyspace, createTable);
+    }
+
+    @Test
+    public void testParseCreateTableWithDuplicateDroppedColumns()
+    {
+        String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication={ 'class' : 'SimpleStrategy', 'replication_factor' : 1 }");
+        String createTable = "CREATE TABLE IF NOT EXISTS %s (\n" +
+                             "    pk1 varint,\n" +
+                             "    ck1 varint,\n" +
+                             "    PRIMARY KEY (pk1, ck1)\n" +
+                             ") WITH ID = 552f4510-b8fd-11eb-aef4-518b3b328020\n" +
+                             "    AND CLUSTERING ORDER BY (ck1 ASC)\n" +
+                             "    AND DROPPED COLUMN RECORD reg1 varint USING TIMESTAMP 10000\n" +
+                             "    AND DROPPED COLUMN RECORD reg1 varint static USING TIMESTAMP 5000\n";
+        try
+        {
+            createTable(keyspace, createTable);
+            fail("Expected an InvalidRequestException: Cannot have multiple dropped column record for column reg1");
+        }
+        catch (RuntimeException e)
+        {
+            assertThat(e, instanceOf(org.apache.cassandra.exceptions.InvalidRequestException.class));
+            assertThat(e.getMessage(),
+                       containsString("Cannot have multiple dropped column record for column"));
+        }
+    }
+
+    @Test
+    public void testSchemaBackwardCompatibilityCc40()
+    {
+        String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication={ 'class' : 'SimpleStrategy', 'replication_factor' : 1 }");
+
+        // Save original value
+        StorageCompatibilityMode originalMode = TableParams.storageCompatibilityModeOverride;
+
+        try
+        {
+            // Test filtering when CC 4.0 backward compatibility mode is enabled
+            TableParams.storageCompatibilityModeOverride = StorageCompatibilityMode.HCD_1;
+
+            String tableName = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text)");
+            ColumnFamilyStore cfs = Keyspace.open(keyspace).getColumnFamilyStore(tableName);
+            String cql = SchemaCQLHelper.getTableMetadataAsCQL(cfs.metadata(), cfs.keyspace.getMetadata());
+
+            // Should not contain new 5.0 properties
+            Assertions.assertThat(cql).doesNotContain("allow_auto_snapshot");
+            Assertions.assertThat(cql).doesNotContain("incremental_backups");
+            // Should contain other properties
+            Assertions.assertThat(cql).contains("bloom_filter_fp_chance");
+            // Should use empty map for default memtable (CC 4.0 compatible)
+            // This lets each Cassandra version interpret "default" according to its own configuration
+            Assertions.assertThat(cql).contains("memtable = {}");
+            // Should NOT contain fully qualified class name
+            Assertions.assertThat(cql).doesNotContain("org.apache.cassandra.db.memtable");
+
+            // Test filtering when disabled (default)
+            TableParams.storageCompatibilityModeOverride = StorageCompatibilityMode.NONE;
+
+            String tableName2 = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text)");
+            ColumnFamilyStore cfs2 = Keyspace.open(keyspace).getColumnFamilyStore(tableName2);
+            String cql2 = SchemaCQLHelper.getTableMetadataAsCQL(cfs2.metadata(), cfs2.keyspace.getMetadata());
+
+            // Should contain new 5.0 properties when filtering is disabled
+            Assertions.assertThat(cql2).contains("allow_auto_snapshot");
+            Assertions.assertThat(cql2).contains("incremental_backups");
+            // Should use string format for memtable (5.0 format)
+            Assertions.assertThat(cql2).contains("memtable = '");
+            Assertions.assertThat(cql2).doesNotContain("memtable = {'class'");
+        }
+        finally
+        {
+            // Restore original value
+            TableParams.storageCompatibilityModeOverride = originalMode;
+        }
+    }
+
+    @Test
+    public void testParseCc40MemtableFormat()
+    {
+        String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication={ 'class' : 'SimpleStrategy', 'replication_factor' : 1 }");
+
+        // Test parsing CC 4.0 format with short class name
+        String tableName1 = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = {'class': 'TrieMemtable'}");
+        ColumnFamilyStore cfs1 = Keyspace.open(keyspace).getColumnFamilyStore(tableName1);
+        Assertions.assertThat(cfs1.metadata().params.memtable.configurationKey()).isEqualTo("trie");
+
+        // Test parsing CC 4.0 format with fully qualified class name
+        String tableName2 = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = {'class': 'org.apache.cassandra.db.memtable.TrieMemtable'}");
+        ColumnFamilyStore cfs2 = Keyspace.open(keyspace).getColumnFamilyStore(tableName2);
+        Assertions.assertThat(cfs2.metadata().params.memtable.configurationKey()).isEqualTo("trie");
+
+        // Test parsing CC 4.0 format with SkipListMemtable (short name)
+        String tableName3 = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = {'class': 'SkipListMemtable'}");
+        ColumnFamilyStore cfs3 = Keyspace.open(keyspace).getColumnFamilyStore(tableName3);
+        Assertions.assertThat(cfs3.metadata().params.memtable.configurationKey()).isEqualTo("skiplist");
+
+        // Test parsing CC 4.0 format with SkipListMemtable (fully qualified)
+        String tableName4 = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = {'class': 'org.apache.cassandra.db.memtable.SkipListMemtable'}");
+        ColumnFamilyStore cfs4 = Keyspace.open(keyspace).getColumnFamilyStore(tableName4);
+        Assertions.assertThat(cfs4.metadata().params.memtable.configurationKey()).isEqualTo("skiplist");
+
+        // Test parsing CC 4.0 format with PersistentMemoryMemtable (short name)
+        String tableName5 = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = {'class': 'PersistentMemoryMemtable'}");
+        ColumnFamilyStore cfs5 = Keyspace.open(keyspace).getColumnFamilyStore(tableName5);
+        Assertions.assertThat(cfs5.metadata().params.memtable.configurationKey()).isEqualTo("persistent_memory");
+
+        // Test parsing CC 4.0 format with PersistentMemoryMemtable (fully qualified)
+        String tableName6 = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = {'class': 'org.apache.cassandra.db.memtable.PersistentMemoryMemtable'}");
+        ColumnFamilyStore cfs6 = Keyspace.open(keyspace).getColumnFamilyStore(tableName6);
+        Assertions.assertThat(cfs6.metadata().params.memtable.configurationKey()).isEqualTo("persistent_memory");
+
+        // Test parsing CC 4.0 format with TrieMemtableStage1 (legacy class)
+        String tableName7 = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = {'class': 'TrieMemtableStage1'}");
+        ColumnFamilyStore cfs7 = Keyspace.open(keyspace).getColumnFamilyStore(tableName7);
+        Assertions.assertThat(cfs7.metadata().params.memtable.configurationKey()).isEqualTo("trie_stage1");
+
+        // Sharded memtables require Cassandra 5.0+, skip this test in compatibility mode
+        if (!DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major))
+        {
+            // Test parsing CC 4.0 format with ShardedSkipListMemtable (short name)
+            String tableName8 = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = {'class': 'ShardedSkipListMemtable'}");
+            ColumnFamilyStore cfs8 = Keyspace.open(keyspace).getColumnFamilyStore(tableName8);
+            Assertions.assertThat(cfs8.metadata().params.memtable.configurationKey()).isEqualTo("skiplist_sharded");
+        }
+        // Test parsing CC 4.0 format with empty map (default)
+        String tableName9 = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = {}");
+        ColumnFamilyStore cfs9 = Keyspace.open(keyspace).getColumnFamilyStore(tableName9);
+        // Empty map should use default memtable
+        Assertions.assertThat(cfs9.metadata().params.memtable).isNotNull();
+    }
+
+    @Test
+    public void testParseCc40MemtableFormatWithUnknownClass()
+    {
+        String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication={ 'class' : 'SimpleStrategy', 'replication_factor' : 1 }");
+
+        // Test parsing CC 4.0 format with unknown short class name (not in cassandra.yaml)
+        // This should throw ConfigurationException because the configuration key doesn't exist
+        try
+        {
+            createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = {'class': 'UnknownMemtable'}");
+            fail("Expected ConfigurationException for unknown memtable class");
+        }
+        catch (RuntimeException e)
+        {
+            assertThat(e.getCause(), instanceOf(ConfigurationException.class));
+            assertThat(e.getCause().getMessage(), containsString("Memtable configuration \"UnknownMemtable\" not found"));
+        }
+
+        // Test parsing CC 4.0 format with custom fully qualified class name from different package
+        // This should also throw ConfigurationException because it's not configured in cassandra.yaml
+        try
+        {
+            createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = {'class': 'com.example.CustomMemtable'}");
+            fail("Expected ConfigurationException for unconfigured custom memtable class");
+        }
+        catch (RuntimeException e)
+        {
+            assertThat(e.getCause(), instanceOf(ConfigurationException.class));
+            assertThat(e.getCause().getMessage(), containsString("Memtable configuration \"com.example.CustomMemtable\" not found"));
+        }
+    }
+
+    @Test
+    public void testMemtableFormatInCassandra4Mode()
+    {
+        String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication={ 'class' : 'SimpleStrategy', 'replication_factor' : 1 }");
+        StorageCompatibilityMode originalMode = TableParams.storageCompatibilityModeOverride;
+
+        try
+        {
+            TableParams.storageCompatibilityModeOverride = StorageCompatibilityMode.CASSANDRA_4;
+
+            String tableName = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = 'trie'");
+            ColumnFamilyStore cfs = Keyspace.open(keyspace).getColumnFamilyStore(tableName);
+            String cql = SchemaCQLHelper.getTableMetadataAsCQL(cfs.metadata(), cfs.keyspace.getMetadata());
+            // Cassandra 4.1 and 5.0 syntax
+            Assertions.assertThat(cql).contains("memtable = 'trie'");
+            Assertions.assertThat(cql).doesNotContain("memtable = {");
+        }
+        finally
+        {
+            TableParams.storageCompatibilityModeOverride = originalMode;
+        }
+    }
+
+    @Test
+    public void testToMapForCC4OutputFormat()
+    {
+        String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication={ 'class' : 'SimpleStrategy', 'replication_factor' : 1 }");
+        StorageCompatibilityMode originalMode = TableParams.storageCompatibilityModeOverride;
+
+        try
+        {
+            // Enable CC 4.0 backward compatibility mode to test toMapForCC4() output
+            TableParams.storageCompatibilityModeOverride = StorageCompatibilityMode.HCD_1;
+
+            // Test that standard Cassandra memtables output short class names
+            String tableName1 = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = 'trie'");
+            ColumnFamilyStore cfs1 = Keyspace.open(keyspace).getColumnFamilyStore(tableName1);
+            String cql1 = SchemaCQLHelper.getTableMetadataAsCQL(cfs1.metadata(), cfs1.keyspace.getMetadata());
+            // Should output short class name for standard Cassandra memtable
+            Assertions.assertThat(cql1).contains("memtable = {'class': 'TrieMemtable'");
+            Assertions.assertThat(cql1).doesNotContain("org.apache.cassandra.db.memtable.TrieMemtable");
+
+            String tableName2 = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = 'skiplist'");
+            ColumnFamilyStore cfs2 = Keyspace.open(keyspace).getColumnFamilyStore(tableName2);
+            String cql2 = SchemaCQLHelper.getTableMetadataAsCQL(cfs2.metadata(), cfs2.keyspace.getMetadata());
+            // Should output short class name for standard Cassandra memtable
+            Assertions.assertThat(cql2).contains("memtable = {'class': 'SkipListMemtable'");
+            Assertions.assertThat(cql2).doesNotContain("org.apache.cassandra.db.memtable.SkipListMemtable");
+
+            // Sharded memtables require Cassandra 5.0+, skip this test in compatibility mode
+            if (!DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major))
+            {
+                String tableName3 = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = 'skiplist_sharded'");
+                ColumnFamilyStore cfs3 = Keyspace.open(keyspace).getColumnFamilyStore(tableName3);
+                String cql3 = SchemaCQLHelper.getTableMetadataAsCQL(cfs3.metadata(), cfs3.keyspace.getMetadata());
+                // Should output short class name for standard Cassandra memtable
+                Assertions.assertThat(cql3).contains("memtable = {'class': 'ShardedSkipListMemtable'");
+                Assertions.assertThat(cql3).doesNotContain("org.apache.cassandra.db.memtable.ShardedSkipListMemtable");
+            }
+
+            // Test that tables created with fully qualified class names also output short class names
+            String tableName4 = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = {'class': 'org.apache.cassandra.db.memtable.TrieMemtable'}");
+            ColumnFamilyStore cfs4 = Keyspace.open(keyspace).getColumnFamilyStore(tableName4);
+            String cql4 = SchemaCQLHelper.getTableMetadataAsCQL(cfs4.metadata(), cfs4.keyspace.getMetadata());
+            // Should output short class name even though input was fully qualified
+            Assertions.assertThat(cql4).contains("memtable = {'class': 'TrieMemtable'");
+            Assertions.assertThat(cql4).doesNotContain("org.apache.cassandra.db.memtable.TrieMemtable");
+
+            String tableName5 = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = {'class': 'org.apache.cassandra.db.memtable.SkipListMemtable'}");
+            ColumnFamilyStore cfs5 = Keyspace.open(keyspace).getColumnFamilyStore(tableName5);
+            String cql5 = SchemaCQLHelper.getTableMetadataAsCQL(cfs5.metadata(), cfs5.keyspace.getMetadata());
+            // Should output short class name even though input was fully qualified
+            Assertions.assertThat(cql5).contains("memtable = {'class': 'SkipListMemtable'");
+            Assertions.assertThat(cql5).doesNotContain("org.apache.cassandra.db.memtable.SkipListMemtable");
+
+            // Test that tables created with memtable = 'default' output empty map in CC 4.0 mode
+            // This ensures backward compatibility with CC 4.0 which uses {} for default memtable
+            String tableName6 = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH memtable = 'default'");
+            ColumnFamilyStore cfs6 = Keyspace.open(keyspace).getColumnFamilyStore(tableName6);
+            String cql6 = SchemaCQLHelper.getTableMetadataAsCQL(cfs6.metadata(), cfs6.keyspace.getMetadata());
+            // Should output empty map to let each version interpret "default" according to its own configuration
+            Assertions.assertThat(cql6).contains("memtable = {}");
+
+            // Test that custom memtables from other packages preserve fully qualified class names
+            // Note: We can't easily test this without adding a custom memtable configuration to cassandra.yaml,
+            // but the logic in toMapForCC4() ensures that only classes starting with
+            // "org.apache.cassandra.db.memtable." get their short names extracted.
+        }
+        finally
+        {
+            // Restore original value
+            TableParams.storageCompatibilityModeOverride = originalMode;
+        }
     }
 }

@@ -81,6 +81,7 @@ public class DatacenterSyncWriteResponseHandler<T> extends AbstractWriteResponse
 
     public void onResponse(Message<T> message)
     {
+        trackReplicaResponseSize(message);
         try
         {
             Map<ParamType, Object> params;
@@ -121,7 +122,7 @@ public class DatacenterSyncWriteResponseHandler<T> extends AbstractWriteResponse
         }
     }
 
-    protected int ackCount()
+    public int ackCount()
     {
         return acks.get();
     }

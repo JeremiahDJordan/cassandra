@@ -19,6 +19,8 @@
 package org.apache.cassandra;
 
 import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
+import java.util.List;
 
 import javax.xml.parsers.DocumentBuilderFactory;
 
@@ -96,10 +98,19 @@ public class CassandraXMLJUnitResultFormatterTest
         formatter.endTestSuite(suite);
 
         Document doc = parseOutput();
-        NodeList testcases = doc.getElementsByTagName("testcase");
-        assertEquals("Expected exactly one testcase element", 1, testcases.getLength());
+        // the formatter also emits a suite-level testcase element (classname junit.framework.TestSuite)
+        // carrying the time spent outside test methods (STAR-1248), so only count this test's elements
+        List<Element> testcases = new ArrayList<>();
+        NodeList allTestcases = doc.getElementsByTagName("testcase");
+        for (int i = 0; i < allTestcases.getLength(); i++)
+        {
+            Element e = (Element) allTestcases.item(i);
+            if (!junit.framework.TestSuite.class.getName().equals(e.getAttribute("classname")))
+                testcases.add(e);
+        }
+        assertEquals("Expected exactly one testcase element", 1, testcases.size());
 
-        Element testcase = (Element) testcases.item(0);
+        Element testcase = testcases.get(0);
         NodeList failures = testcase.getElementsByTagName("failure");
         NodeList errors = testcase.getElementsByTagName("error");
         int totalStatusChildren = failures.getLength() + errors.getLength();

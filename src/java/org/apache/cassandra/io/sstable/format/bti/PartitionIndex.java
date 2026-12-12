@@ -21,6 +21,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.ByteBuffer;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
@@ -31,20 +32,26 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.io.compress.CompressionMetadata;
+import org.apache.cassandra.io.sstable.Component;
+import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.metadata.ZeroCopyMetadata;
+import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.tries.SerializationNode;
 import org.apache.cassandra.io.tries.TrieNode;
 import org.apache.cassandra.io.tries.TrieSerializer;
 import org.apache.cassandra.io.tries.ValueIterator;
 import org.apache.cassandra.io.tries.Walker;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.SizedInts;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.concurrent.Ref;
 import org.apache.cassandra.utils.concurrent.SharedCloseable;
@@ -67,7 +74,6 @@ import org.apache.cassandra.utils.memory.MemoryUtil;
  * The indexes are created by {@link PartitionIndexBuilder}. To read the index one must obtain a thread-unsafe
  * {@link Reader} or {@link IndexPosIterator}.
  */
-@VisibleForTesting
 public class PartitionIndex implements SharedCloseable
 {
     private static final Logger logger = LoggerFactory.getLogger(PartitionIndex.class);
@@ -77,6 +83,12 @@ public class PartitionIndex implements SharedCloseable
     private final DecoratedKey first;
     private final DecoratedKey last;
     private final long root;
+    /** Key to apply when a caller asks for a full index. Normally null, but set to first for zero-copied indexes. */
+    private final DecoratedKey filterFirst;
+    /** Key to apply when a caller asks for a full index. Normally null, but set to last for zero-copied indexes. */
+    private final DecoratedKey filterLast;
+
+    public final ByteComparable.Version version;
 
     public static final long NOT_FOUND = Long.MIN_VALUE;
     public static final int FOOTER_LENGTH = 3 * 8;
@@ -90,18 +102,26 @@ public class PartitionIndex implements SharedCloseable
     private static final int PRELOAD_CHUNK_SIZE = (int) FileUtils.ONE_MIB;
 
     @VisibleForTesting
-    public PartitionIndex(FileHandle fh, long trieRoot, long keyCount, DecoratedKey first, DecoratedKey last)
+    public PartitionIndex(FileHandle fh, long trieRoot, long keyCount, DecoratedKey first, DecoratedKey last, ByteComparable.Version version)
+    {
+        this(fh, trieRoot, keyCount, first, last, null, null, version);
+    }
+
+    PartitionIndex(FileHandle fh, long trieRoot, long keyCount, DecoratedKey first, DecoratedKey last, DecoratedKey filterFirst, DecoratedKey filterLast, ByteComparable.Version version)
     {
         this.keyCount = keyCount;
         this.fh = fh.sharedCopy();
         this.first = first;
         this.last = last;
         this.root = trieRoot;
+        this.filterFirst = filterFirst;
+        this.filterLast = filterLast;
+        this.version = version;
     }
 
     protected PartitionIndex(PartitionIndex src)
     {
-        this(src.fh, src.root, src.keyCount, src.first, src.last);
+        this(src.fh, src.root, src.keyCount, src.first, src.last, src.filterFirst, src.filterLast, src.version);
     }
 
     static class Payload
@@ -178,25 +198,78 @@ public class PartitionIndex implements SharedCloseable
         fh.addTo(identities);
     }
 
+    @VisibleForTesting
+    FileHandle fileHandle()
+    {
+        return fh;
+    }
+
     public static PartitionIndex load(FileHandle.Builder fhBuilder,
                                       IPartitioner partitioner,
-                                      boolean preload) throws IOException
+                                      boolean preload,
+                                      ByteComparable.Version version) throws IOException
+    {
+        return load(fhBuilder, partitioner, preload, null, version);
+    }
+
+    public static PartitionIndex load(FileHandle.Builder fhBuilder,
+                                      IPartitioner partitioner,
+                                      boolean preload,
+                                      ZeroCopyMetadata zeroCopyMetadata,
+                                      ByteComparable.Version version) throws IOException
     {
         try (FileHandle fh = fhBuilder.complete())
         {
-            return load(fh, partitioner, preload);
+            return load(fh, partitioner, preload, zeroCopyMetadata, version);
         }
     }
 
-    public static Pair<DecoratedKey, DecoratedKey> readFirstAndLastKey(File file, IPartitioner partitioner) throws IOException
+    /**
+     * Reads the first and last key of the partition index of an existing sstable, without preloading it. The index
+     * is decrypted if the sstable's indexes are encrypted (see
+     * {@link BtiTableReaderLoadingBuilder#withIndexEncryption(FileHandle.Builder, Descriptor, CompressionMetadata)}).
+     *
+     * @param descriptor  the sstable
+     * @param component   the partition index component
+     * @param partitioner the partitioner used to decorate the keys
+     * @param version     the byte-comparable version of the sstable
+     */
+    public static Pair<DecoratedKey, DecoratedKey> readFirstAndLastKey(Descriptor descriptor, Component component, IPartitioner partitioner, ByteComparable.Version version) throws IOException
     {
-        try (PartitionIndex index = load(new FileHandle.Builder(file), partitioner, false))
+        return readFirstAndLastKey(descriptor, component, partitioner, null, version);
+    }
+
+    /**
+     * Reads the first and last key of the partition index of an existing sstable, without preloading it, like
+     * {@link #readFirstAndLastKey(Descriptor, Component, IPartitioner, ByteComparable.Version)}. If the sstable is a
+     * zero-copy slice of another sstable, whose partition index it shares, the keys are those of the slice, as given
+     * by its zero-copy metadata (see {@link #load(FileHandle, IPartitioner, boolean, ZeroCopyMetadata, ByteComparable.Version)}).
+     *
+     * @param descriptor       the sstable
+     * @param component        the partition index component
+     * @param partitioner      the partitioner used to decorate the keys
+     * @param zeroCopyMetadata the zero-copy metadata of the sstable (from its stats metadata), or {@code null}
+     * @param version          the byte-comparable version of the sstable
+     */
+    public static Pair<DecoratedKey, DecoratedKey> readFirstAndLastKey(Descriptor descriptor, Component component, IPartitioner partitioner, @Nullable ZeroCopyMetadata zeroCopyMetadata, ByteComparable.Version version) throws IOException
+    {
+        try (CompressionMetadata encryptionMetadata = BtiTableReaderLoadingBuilder.maybeLoadIndexEncryptionMetadata(descriptor))
         {
-            return Pair.create(index.firstKey(), index.lastKey());
+            FileHandle.Builder builder = BtiTableReaderLoadingBuilder.withIndexEncryption(StorageProvider.instance.fileHandleBuilderFor(descriptor, component),
+                                                                                          descriptor,
+                                                                                          encryptionMetadata);
+            try (PartitionIndex index = load(builder, partitioner, false, zeroCopyMetadata, version))
+            {
+                return Pair.create(index.firstKey(), index.lastKey());
+            }
         }
     }
 
-    public static PartitionIndex load(FileHandle fh, IPartitioner partitioner, boolean preload) throws IOException
+    public static PartitionIndex load(FileHandle fh,
+                                      IPartitioner partitioner,
+                                      boolean preload,
+                                      ZeroCopyMetadata zeroCopyMetadata,
+                                      ByteComparable.Version version) throws IOException
     {
         try (FileDataInput rdr = fh.createReader(fh.dataLength() - FOOTER_LENGTH))
         {
@@ -209,7 +282,26 @@ public class PartitionIndex implements SharedCloseable
             if (preload)
                 warmIndex(fh, firstPos);
 
-            return new PartitionIndex(fh, root, keyCount, first, last);
+            DecoratedKey filterFirst = null;
+            DecoratedKey filterLast = null;
+
+            // Adjust keys estimate plus bounds if ZeroCopy, otherwise we would see un-owned data from the index:
+            if (zeroCopyMetadata != null && zeroCopyMetadata.exists() && partitioner != null)
+            {
+                DecoratedKey newFirst = partitioner.decorateKey(zeroCopyMetadata.firstKey());
+                DecoratedKey newLast = partitioner.decorateKey(zeroCopyMetadata.lastKey());
+                if (!newFirst.equals(first))
+                {
+                    filterFirst = first = newFirst;
+                }
+                if (!newLast.equals(last))
+                {
+                    filterLast = last = newLast;
+                }
+                keyCount = zeroCopyMetadata.estimatedKeys();
+            }
+
+            return new PartitionIndex(fh, root, keyCount, first, last, filterFirst, filterLast, version);
         }
     }
 
@@ -289,7 +381,7 @@ public class PartitionIndex implements SharedCloseable
 
     public Reader openReader()
     {
-        return new Reader(this);
+        return new Reader(this, version);
     }
 
     protected IndexPosIterator allKeysIterator()
@@ -299,7 +391,7 @@ public class PartitionIndex implements SharedCloseable
 
     protected Rebufferer instantiateRebufferer()
     {
-        return fh.instantiateRebufferer(null);
+        return fh.instantiateRebufferer(null, ReadPattern.SEQUENTIAL);
     }
 
 
@@ -334,9 +426,9 @@ public class PartitionIndex implements SharedCloseable
      */
     public static class Reader extends Walker<Reader>
     {
-        protected Reader(PartitionIndex index)
+        protected Reader(PartitionIndex index, ByteComparable.Version version)
         {
-            super(index.instantiateRebufferer(), index.root);
+            super(index.instantiateRebufferer(), index.root, version);
         }
 
         /**
@@ -452,9 +544,6 @@ public class PartitionIndex implements SharedCloseable
      */
     public static class IndexPosIterator extends ValueIterator<IndexPosIterator>
     {
-        static final long INVALID = -1;
-        long pos = INVALID;
-
         /**
          * @param index PartitionIndex to use for the iteration.
          * <p>
@@ -463,12 +552,12 @@ public class PartitionIndex implements SharedCloseable
          */
         public IndexPosIterator(PartitionIndex index)
         {
-            super(index.instantiateRebufferer(), index.root);
+            super(index.instantiateRebufferer(), index.root, index.filterFirst, index.filterLast, LeftBoundTreatment.ADMIT_PREFIXES, index.version);
         }
 
         IndexPosIterator(PartitionIndex index, PartitionPosition start, PartitionPosition end)
         {
-            super(index.instantiateRebufferer(), index.root, start, end, true);
+            super(index.instantiateRebufferer(), index.root, start, end, LeftBoundTreatment.ADMIT_PREFIXES, index.version);
         }
 
         /**
@@ -476,18 +565,12 @@ public class PartitionIndex implements SharedCloseable
          */
         protected long nextIndexPos()
         {
-            // without missing positions, we save and reuse the unreturned position.
-            if (pos == INVALID)
-            {
-                pos = nextPayloadedNode();
-                if (pos == INVALID)
-                    return NOT_FOUND;
-            }
+            return nextValueAsLong(this::getCurrentIndexPos, NOT_FOUND);
+        }
 
-            go(pos);
-
-            pos = INVALID; // make sure next time we call nextPayloadedNode() again
-            return getIndexPos(buf, payloadPosition(), payloadFlags()); // this should not throw
+        private long getCurrentIndexPos()
+        {
+            return getIndexPos(buf, payloadPosition(), payloadFlags());
         }
     }
 

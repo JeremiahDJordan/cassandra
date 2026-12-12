@@ -22,9 +22,11 @@ import java.util.Arrays;
 import java.util.Iterator;
 
 import org.junit.Assert;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
@@ -57,6 +59,11 @@ public class UnfilteredRowIteratorsTest
         v2Metadata = metadata.regularAndStaticColumns().columns(false).getSimple(1);
     }
 
+    @BeforeClass
+    public static void setupClass()
+    {
+        DatabaseDescriptor.daemonInitialization();
+    }
 
     @Test
     public void concatTest()

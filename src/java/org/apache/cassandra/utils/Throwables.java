@@ -69,9 +69,48 @@ public final class Throwables
         }
     }
 
+    /**
+     * Check if the provided throwable is of the provided class, or than any of the throwable in his clause chain is
+     * of the provided class.
+     *
+     * @param t the {@link Throwable} to check.
+     * @param causeClass the class to check if the exception is an instance of, or is caused by.
+     * @return {@code true} if {@code t} is of class {@code causeClass} or any of its cause is.
+     */
+    public static <T extends Throwable> boolean isCausedBy(Throwable t, Class<T> causeClass)
+    {
+        while (t != null)
+        {
+            if (causeClass.isInstance(t))
+                return true;
+            t = t.getCause();
+        }
+        return false;
+    }
+
     public static boolean isCausedBy(Throwable t, Predicate<Throwable> cause)
     {
         return cause.test(t) || (t.getCause() != null && cause.test(t.getCause()));
+    }
+
+    /**
+     * Returns an Optional containing the provided throwable if it is of the provided class or the first throwable in the
+     * cause chain that is of the provided class.
+     *
+     * @param t the {@link Throwable} to check.
+     * @param causeClass the class to check if the Throwable is an instance of, or is caused by.
+     * @return Optional containing the provided throwable if it is of the provided class or the first throwable in the
+     * cause chain that is of the provided class, or an empty Optional if no such throwable is found.
+     */
+    public static <T extends Throwable> Optional<T> getCauseOfType(Throwable t, Class<T> causeClass)
+    {
+        while (t != null)
+        {
+            if (causeClass.isInstance(t))
+                return Optional.of(causeClass.cast(t));
+            t = t.getCause();
+        }
+        return Optional.empty();
     }
 
     public static boolean anyCauseMatches(Throwable t, Predicate<Throwable> cause)
@@ -280,8 +319,13 @@ public final class Throwables
      */
     public static Throwable close(Throwable accumulate, Iterable<? extends AutoCloseable> closeables)
     {
+        if (closeables == null)
+            return accumulate;
+        
         for (AutoCloseable closeable : closeables)
         {
+            if (closeable != null)
+            {
             try
             {
                 closeable.close();
@@ -290,6 +334,7 @@ public final class Throwables
             {
                 accumulate = merge(accumulate, t);
             }
+        }
         }
         return accumulate;
     }

@@ -83,4 +83,10 @@ public class LocalStrategy extends SystemStrategy
             placement = new DataPlacement(rg, rg);
         }
     }
+
+    @Override
+    public boolean isPartitioned()
+    {
+        return false;
+    }
 }

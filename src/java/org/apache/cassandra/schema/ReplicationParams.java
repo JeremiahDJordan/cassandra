@@ -36,6 +36,7 @@ import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
+import org.apache.cassandra.locator.EverywhereStrategy;
 import org.apache.cassandra.locator.LocalStrategy;
 import org.apache.cassandra.locator.MetaStrategy;
 import org.apache.cassandra.locator.NetworkTopologyStrategy;
@@ -63,7 +64,7 @@ public final class ReplicationParams
     {
         this.klass = klass;
         this.options = ImmutableMap.copyOf(options);
-        this.hashCode = Objects.hashCode(this.klass, this.options);
+        this.hashCode = Objects.hashCode(this.klass.getName(), this.options);
     }
 
     @VisibleForTesting
@@ -176,6 +177,11 @@ public final class ReplicationParams
         ReplicationParams metaParams = metadata.schema.getKeyspaceMetadata(SchemaConstants.METADATA_KEYSPACE_NAME).params.replication;
         assert metaParams.isMeta() : metaParams;
         return metaParams;
+    }
+
+    static ReplicationParams everywhere()
+    {
+        return new ReplicationParams(EverywhereStrategy.class, ImmutableMap.of());
     }
 
     static ReplicationParams nts(Object... args)

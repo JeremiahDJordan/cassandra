@@ -19,10 +19,12 @@
 package org.apache.cassandra.hints;
 
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.db.WriteOrigin;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.exceptions.RetryOnDifferentSystemException;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -30,12 +32,16 @@ import org.apache.cassandra.metrics.HintsServiceMetrics;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.StorageProxy;
-import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NoSpamLogger;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_HINTS_HANDLER;
+import static org.apache.cassandra.exceptions.RequestFailureReason.INCOMPATIBLE_SCHEMA;
 import static org.apache.cassandra.exceptions.RequestFailureReason.RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM;
 
 /**
@@ -47,22 +53,43 @@ import static org.apache.cassandra.exceptions.RequestFailureReason.RETRY_ON_DIFF
  */
 public final class HintVerbHandler implements IVerbHandler<HintMessage>
 {
-    public static final HintVerbHandler instance = new HintVerbHandler();
+    public static final IVerbHandler<HintMessage> instance = CUSTOM_HINTS_HANDLER.isPresent()
+                                                             ? FBUtilities.construct(CUSTOM_HINTS_HANDLER.getString(),
+                                                                                     "Custom Hint Verb Handler")
+                                                             : new HintVerbHandler();
 
     private static final Logger logger = LoggerFactory.getLogger(HintVerbHandler.class);
 
+    @Override
     public void doVerb(Message<HintMessage> message)
     {
         UUID hostId = message.payload.hostId;
         Hint hint = message.payload.hint;
-        InetAddressAndPort address = StorageService.instance.getEndpointForHostId(hostId);
+        InetAddressAndPort address = HintsEndpointProvider.instance.endpointForHost(hostId);
 
-        // If we see an unknown table id, it means the table, or one of the tables in the mutation, had been dropped.
-        // In that case there is nothing we can really do, or should do, other than log it go on.
-        // This will *not* happen due to a not-yet-seen table, because we don't transfer hints unless there
-        // is schema agreement between the sender and the receiver.
+        // If we see an unknown table id, either the table, or one of the tables in the mutation, had been dropped, or
+        // this node hadn't caught up with its creation yet. The sender knew the table when it stored the hint, so if
+        // this node has the schema version the sender gossips and still doesn't know the table, the table is taken as
+        // dropped, and there is nothing we can really do, or should do, other than log it and go on. Otherwise the hint
+        // fails, so that the sender can send it again later. The version goes first, as a schema change makes its
+        // tables visible before its version.
         if (hint == null)
         {
+            if (!HintsEndpointProvider.instance.isSameSchemaVersion(message.from())
+                || Schema.instance.getTableMetadata(message.payload.unknownTableID) != null)
+            {
+                NoSpamLogger.log(logger,
+                                 NoSpamLogger.Level.INFO,
+                                 1,
+                                 TimeUnit.SECONDS,
+                                 "Rejected a hint from {} for table {}, unknown when decoded (local schema version {})",
+                                 message.from(),
+                                 message.payload.unknownTableID,
+                                 Schema.instance.getVersion());
+                MessagingService.instance().send(message.failureResponse(INCOMPATIBLE_SCHEMA), message.from());
+                return;
+            }
+
             if (logger.isTraceEnabled())
                 logger.trace("Failed to decode and apply a hint for {}: {} - table with id {} is unknown",
                              address,
@@ -107,6 +134,10 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
             try
             {
                 // the common path - the node is both the destination and a valid replica for the hint.
+                // The origin of a replayed hint is the node that held it, which is where the write was
+                // coordinated from and so may well be another datacenter; Mutation.without preserves it across
+                // the truncation filtering Hint.applyFuture does.
+                hint.mutation.withOrigin(WriteOrigin.fromMessage(message));
                 hint.applyFuture().addCallback(
                 o -> {
                     HintsServiceMetrics.hintsApplySucceeded.mark();

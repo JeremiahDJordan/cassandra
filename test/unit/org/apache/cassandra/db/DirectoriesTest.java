@@ -53,6 +53,7 @@ import com.google.common.collect.Sets;
 import org.apache.commons.lang3.StringUtils;
 import org.junit.After;
 import org.junit.AfterClass;
+import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -78,6 +79,7 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
 import org.apache.cassandra.io.sstable.UUIDBasedSSTableId;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat.Components;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileOutputStreamPlus;
@@ -105,6 +107,7 @@ import static org.apache.cassandra.utils.FBUtilities.now;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -288,7 +291,7 @@ public class DirectoriesTest
         for (Component c : DatabaseDescriptor.getSelectedSSTableFormat().uploadComponents())
         {
             File f = desc.fileFor(c);
-            f.createFileIfNotExists();
+            assert f.createFileIfNotExists();
             components.add(f);
         }
         return components;
@@ -341,6 +344,53 @@ public class DirectoriesTest
             tagSnapshotsMap.put(snapshot.getTag(), snapshot);
 
         return tagSnapshotsMap;
+    }
+
+    @Test
+    public void testGetCFDirectoriesUnchecked()
+    {
+        for (TableMetadata cfm : CFM)
+        {
+            Directories directories = new Directories(cfm, toDataDirectories(tempDataDir));
+
+            // getCFDirectoriesUnchecked should return all paths without checking if they're directories
+            List<File> uncheckedDirs = directories.getCFDirectoriesUnchecked();
+            assertFalse(uncheckedDirs.isEmpty());
+            assertEquals(1, uncheckedDirs.size());
+
+            // The unchecked method should include the directory
+            assertTrue(uncheckedDirs.contains(cfDir(cfm)));
+
+            // getCFDirectories should also return the same for valid directories
+            List<File> checkedDirs = directories.getCFDirectories();
+            assertEquals(uncheckedDirs.size(), checkedDirs.size());
+            assertEquals(uncheckedDirs, checkedDirs);
+        }
+    }
+
+    @Test
+    public void testGetCFDirectoriesUncheckedWithNonExistentPaths() throws IOException
+    {
+        // Create a temporary directory that doesn't exist
+        Path tmpDir = Files.createTempDirectory(this.getClass().getSimpleName());
+        File nonExistentDir = new File(tmpDir.resolve("nonexistent").resolve("ks").resolve("cf-123"));
+
+        TableMetadata cfm = CFM.iterator().next();
+
+        // Create DataDirectory pointing to non-existent location
+        DataDirectory[] dataDirs = new DataDirectory[] { new DataDirectory(nonExistentDir.parent().parent()) };
+        Directories directories = new Directories(cfm, dataDirs);
+
+        // getCFDirectoriesUnchecked should return the path even if it doesn't exist
+        List<File> uncheckedDirs = directories.getCFDirectoriesUnchecked();
+        assertFalse(uncheckedDirs.isEmpty());
+
+        // getCFDirectories should filter out non-directories (returns empty list)
+        List<File> checkedDirs = directories.getCFDirectories();
+
+        // The unchecked version should have at least as many (or more) entries than the checked version
+        // since it doesn't filter out non-existent paths
+        assertTrue(uncheckedDirs.size() >= checkedDirs.size());
     }
 
     @Test
@@ -400,6 +450,33 @@ public class DirectoriesTest
 
             assertEquals(manifest, loadedManifest);
         }
+    }
+
+    @Test
+    public void testResolve() throws IOException
+    {
+        TableMetadata cfm = CFM.iterator().next();
+        Directories directories = new Directories(cfm, toDataDirectories(tempDataDir));
+
+        Descriptor resolved = directories.resolve("me-123-big-Data.db", 0);
+
+        assertEquals(cfm.keyspace, resolved.ksname);
+        assertEquals(cfm.name, resolved.cfname);
+        assertTrue(BigFormat.is(resolved.getFormat()));
+        assertEquals(BigFormat.getInstance().getVersion("me"), resolved.version);
+        assertEquals("123", resolved.id.toString());
+
+        Descriptor resolved2 = directories.resolve("me-234-big-Data.db", 0);
+
+        assertEquals(cfm.keyspace, resolved2.ksname);
+        assertEquals(cfm.name, resolved2.cfname);
+        assertTrue(BigFormat.is(resolved2.getFormat()));
+        assertEquals(BigFormat.getInstance().getVersion("me"), resolved2.version);
+        assertEquals("234", resolved2.id.toString());
+
+        // not the same instance because of toCanonical() in Descriptor constructor
+        assertEquals(resolved.directory, resolved2.directory);
+        assertNotSame(resolved.directory, resolved2.directory);;
     }
 
     @Test
@@ -502,6 +579,17 @@ public class DirectoriesTest
         }
         catch (IOException ignore) {}
         return file;
+    }
+
+    @Test
+    public void testVerifyFullPermissions() throws IOException
+    {
+        Assert.assertFalse(Directories.verifyFullPermissions(new File("non_directory.txt")));
+
+        Path tmpDir = Files.createTempDirectory(this.getClass().getSimpleName());
+        File dir = new File(tmpDir, "sub_dir");
+        dir.tryCreateDirectories();
+        Assert.assertTrue(Directories.verifyFullPermissions(dir));
     }
 
     @Test
@@ -837,6 +925,20 @@ public class DirectoriesTest
         testDirectoriesSymlinksHelper(false);
     }
 
+    @Test
+    public void testFileActionHasPrivilege() throws IOException
+    {
+        Path p = Files.createTempDirectory("something");
+        File file = new File(p);
+        assertTrue(Directories.FileAction.hasPrivilege(file, Directories.FileAction.X));
+        assertTrue(Directories.FileAction.hasPrivilege(file, Directories.FileAction.W));
+        assertTrue(Directories.FileAction.hasPrivilege(file, Directories.FileAction.XW));
+        assertTrue(Directories.FileAction.hasPrivilege(file, Directories.FileAction.R));
+        assertTrue(Directories.FileAction.hasPrivilege(file, Directories.FileAction.XR));
+        assertTrue(Directories.FileAction.hasPrivilege(file, Directories.FileAction.RW));
+        assertTrue(Directories.FileAction.hasPrivilege(file, Directories.FileAction.XRW));
+    }
+
     /**
      * Makes sure we can find the data directory for a file when the table directory is a symlink
      *
@@ -859,7 +961,7 @@ public class DirectoriesTest
         for (TableMetadata tm : CFM)
         {
             Path keyspacedir = Files.createDirectories(ddir2.resolve(tm.keyspace));
-            String tabledir = tm.name + (oldStyle ? "" : Component.separator + tm.id.toHexString());
+            String tabledir = tm.name + (oldStyle ? "" : Component.SEPARATOR + tm.id.toHexString());
             Files.createSymbolicLink(keyspacedir.resolve(tabledir), symlinktarget);
         }
 
@@ -894,30 +996,28 @@ public class DirectoriesTest
     public void testDataDirectoriesIterator() throws IOException
     {
         Path tmpDir = Files.createTempDirectory(this.getClass().getSimpleName());
-        Path subDir_1 = Files.createDirectory(tmpDir.resolve("a"));
-        Path subDir_2 = Files.createDirectory(tmpDir.resolve("b"));
-        Path subDir_3 = Files.createDirectory(tmpDir.resolve("c"));
+        File subDir_1 = new File(Files.createDirectory(tmpDir.resolve("a")));
+        File subDir_2 = new File(Files.createDirectory(tmpDir.resolve("b")));
+        File subDir_3 = new File(Files.createDirectory(tmpDir.resolve("c")));
 
-        DataDirectories directories = new DataDirectories(new String[]{subDir_1.toString(), subDir_2.toString()},
-                                                          new String[]{subDir_3.toString()});
+        DataDirectories directories = new DataDirectories(new File[]{subDir_1, subDir_2}, new File[]{subDir_3});
 
         Iterator<DataDirectory> iter = directories.iterator();
         assertTrue(iter.hasNext());
-        assertEquals(new DataDirectory(new File(subDir_1)), iter.next());
+        assertEquals(new DataDirectory(subDir_1), iter.next());
         assertTrue(iter.hasNext());
-        assertEquals(new DataDirectory(new File(subDir_2)), iter.next());
+        assertEquals(new DataDirectory(subDir_2), iter.next());
         assertTrue(iter.hasNext());
-        assertEquals(new DataDirectory(new File(subDir_3)), iter.next());
+        assertEquals(new DataDirectory(subDir_3), iter.next());
         assertFalse(iter.hasNext());
 
-        directories = new DataDirectories(new String[]{subDir_1.toString(), subDir_2.toString()},
-                                                          new String[]{subDir_1.toString()});
+        directories = new DataDirectories(new File[]{subDir_1, subDir_2}, new File[]{subDir_1});
 
         iter = directories.iterator();
         assertTrue(iter.hasNext());
-        assertEquals(new DataDirectory(new File(subDir_1)), iter.next());
+        assertEquals(new DataDirectory(subDir_1), iter.next());
         assertTrue(iter.hasNext());
-        assertEquals(new DataDirectory(new File(subDir_2)), iter.next());
+        assertEquals(new DataDirectory(subDir_2), iter.next());
         assertFalse(iter.hasNext());
     }
 
@@ -1128,7 +1228,7 @@ public class DirectoriesTest
 
     private String getNewFilename(TableMetadata tm, boolean oldStyle)
     {
-        return tm.keyspace + File.pathSeparator() + tm.name + (oldStyle ? "" : Component.separator + tm.id.toHexString()) + "/na-1-big-Data.db";
+        return tm.keyspace + File.pathSeparator() + tm.name + (oldStyle ? "" : Component.SEPARATOR + tm.id.toHexString()) + "/na-1-big-Data.db";
     }
 
     private List<Directories.DataDirectoryCandidate> getWriteableDirectories(DataDirectory[] dataDirectories, long writeSize)

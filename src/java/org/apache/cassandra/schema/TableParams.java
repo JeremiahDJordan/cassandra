@@ -22,6 +22,8 @@ import java.nio.ByteBuffer;
 import java.util.Map;
 import java.util.Map.Entry;
 
+import com.google.common.annotations.VisibleForTesting;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Objects;
 import com.google.common.collect.ImmutableMap;
@@ -110,6 +112,9 @@ public final class TableParams
         }
     }
 
+    @VisibleForTesting
+    public static StorageCompatibilityMode storageCompatibilityModeOverride = null;
+
     public final String comment;
     public final String securityLabel;
     public final boolean allowAutoSnapshot;
@@ -169,9 +174,15 @@ public final class TableParams
         autoRepair = builder.autoRepair;
     }
 
-    public static Builder builder()
+
+    /**
+     * Creates a builder pre-seeded with keyspace-specific defaults. Use this when creating new tables via DDL
+     * so that any per-keyspace policy (e.g. a tenant-aware compression selector) takes effect when the
+     * corresponding option is not explicitly specified in the statement.
+     */
+    public static Builder builder(String keyspace)
     {
-        return new Builder();
+        return new Builder().compression(CompressionParams.forNewTables(keyspace));
     }
 
     public static Builder builder(TableParams params)
@@ -210,7 +221,7 @@ public final class TableParams
 
     public void validate()
     {
-        compaction.validate();
+        // compaction parameters are validated during CompactionParams construction
         compression.validate();
 
         double minBloomFilterFpChanceValue = BloomCalculations.minSupportedBloomFilterFpChance();
@@ -370,12 +381,23 @@ public final class TableParams
 
     public void appendCqlTo(CqlBuilder builder, boolean isView)
     {
+        StorageCompatibilityMode compatibilityMode = storageCompatibilityModeOverride != null
+                                                      ? storageCompatibilityModeOverride
+                                                      : StorageCompatibilityMode.current();
+        boolean usePre50Schema = compatibilityMode.isBefore(5);
+
         // option names should be in alphabetical order
         builder.append("additional_write_policy = ").appendWithSingleQuotes(additionalWritePolicy.toString())
-               .newLine()
-               .append("AND allow_auto_snapshot = ").append(allowAutoSnapshot)
-               .newLine()
-               .append("AND bloom_filter_fp_chance = ").append(bloomFilterFpChance)
+               .newLine();
+
+        // Exclude allow_auto_snapshot in backward compatibility mode (new in 5.0)
+        if (!usePre50Schema)
+        {
+            builder.append("AND allow_auto_snapshot = ").append(allowAutoSnapshot)
+                   .newLine();
+        }
+
+        builder.append("AND bloom_filter_fp_chance = ").append(bloomFilterFpChance)
                .newLine()
                .append("AND caching = ").append(caching.asMap())
                .newLine()
@@ -388,9 +410,15 @@ public final class TableParams
                .append("AND compaction = ").append(compaction.asMap())
                .newLine()
                .append("AND compression = ").append(compression.asMap())
-               .newLine()
-               .append("AND memtable = ").appendWithSingleQuotes(memtable.configurationKey())
-               .newLine()
+               .newLine();
+
+        // Use map format for CC4 compatibility, string format otherwise
+        if (compatibilityMode == StorageCompatibilityMode.HCD_1)
+            builder.append("AND memtable = ").append(memtable.toMapForCC4());
+        else
+            builder.append("AND memtable = ").appendWithSingleQuotes(memtable.configurationKey());
+
+        builder.newLine()
                .append("AND crc_check_chance = ").append(crcCheckChance)
                .newLine();
 
@@ -407,10 +435,16 @@ public final class TableParams
                                                    false)
                .newLine()
                .append("AND gc_grace_seconds = ").append(gcGraceSeconds)
-               .newLine()
-               .append("AND incremental_backups = ").append(incrementalBackups)
-               .newLine()
-               .append("AND max_index_interval = ").append(maxIndexInterval)
+               .newLine();
+
+        // Exclude incremental_backups in backward compatibility mode (new in 5.0)
+        if (!usePre50Schema)
+        {
+            builder.append("AND incremental_backups = ").append(incrementalBackups)
+                   .newLine();
+        }
+
+        builder.append("AND max_index_interval = ").append(maxIndexInterval)
                .newLine()
                .append("AND memtable_flush_period_in_ms = ").append(memtableFlushPeriodInMs)
                .newLine()
@@ -428,7 +462,8 @@ public final class TableParams
         }
 
         builder.append("AND speculative_retry = ").appendWithSingleQuotes(speculativeRetry.toString());
-        if (DatabaseDescriptor.getRawConfig() != null
+        if (!usePre50Schema
+            && DatabaseDescriptor.getRawConfig() != null
             && DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
         {
             builder.newLine()
@@ -453,7 +488,7 @@ public final class TableParams
         private SpeculativeRetryPolicy additionalWritePolicy = PercentileSpeculativeRetryPolicy.NINETY_NINE_P;
         private CachingParams caching = CachingParams.DEFAULT;
         private CompactionParams compaction = CompactionParams.DEFAULT;
-        private CompressionParams compression = CompressionParams.DEFAULT;
+        private CompressionParams compression = CompressionParams.noCompression();
         private MemtableParams memtable = MemtableParams.DEFAULT;
         private ImmutableMap<String, ByteBuffer> extensions = ImmutableMap.of();
         private boolean cdc;
@@ -464,9 +499,6 @@ public final class TableParams
         public boolean pendingDrop = false;
 
         private AutoRepairParams autoRepair = AutoRepairParams.DEFAULT;
-        public Builder()
-        {
-        }
 
         public TableParams build()
         {

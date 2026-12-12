@@ -41,8 +41,11 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.security.EncryptionContextGenerator;
+import org.apache.cassandra.service.CassandraDaemon;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.KillerForTests;
 
@@ -64,6 +67,11 @@ public class CommitLogReaderTest extends CQLTester
 
         // Once per-JVM is enough
         prepareServer();
+
+        // Register a daemon and mark it as setup complete to avoid JVM kill during commit log error handling
+        CassandraDaemon daemon = new CassandraDaemon();
+        daemon.completeSetup();
+        StorageService.instance.registerDaemon(daemon);
     }
 
     @Before
@@ -251,7 +259,7 @@ public class CommitLogReaderTest extends CQLTester
                 continue;
             }
 
-            for (Row r : pu)
+            for (Row r : pu.rows())
             {
                 String expected = Integer.toString(i + offset);
                 String seen = new String(r.getCell(cd).buffer().array());
@@ -264,7 +272,7 @@ public class CommitLogReaderTest extends CQLTester
 
     static ArrayList<File> getCommitLogs()
     {
-        File dir = new File(DatabaseDescriptor.getCommitLogLocation());
+        File dir = DatabaseDescriptor.getCommitLogLocation();
         File[] files = dir.tryList();
         ArrayList<File> results = new ArrayList<>();
         for (File f : files)
@@ -312,6 +320,8 @@ public class CommitLogReaderTest extends CQLTester
                 seenMutations.add(m);
         }
 
+        public void handleInvalidMutation(TableId id){}
+
         public int seenMutationCount() { return seenMutations.size(); }
     }
 
@@ -338,6 +348,28 @@ public class CommitLogReaderTest extends CQLTester
                 .getColumnFamilyStore(currentTable())
                 .forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
         return result;
+    }
+
+    @Test
+    public void testSegmentWithOnlyItsHeaderIsSkipped() throws IOException
+    {
+        ByteBuffer header = ByteBuffer.allocate(DatabaseDescriptor.getCommitLogSegmentSize());
+        CommitLogDescriptor descriptor = new CommitLogDescriptor(CORRUPTED_COMMIT_LOG_FILE_ID, null, EncryptionContextGenerator.createDisabledContext());
+        CommitLogDescriptor.writeHeader(header, descriptor);
+        File file = new File(DatabaseDescriptor.getCommitLogLocation(), descriptor.fileName());
+        try (FileOutputStream fos = new FileOutputStream(file.toJavaIOFile()))
+        {
+            fos.write(header.array(), 0, header.position());
+        }
+
+        try
+        {
+            Assertions.assertThat(CommitLogReader.filterCommitLogFiles(new File[]{ file })).isEmpty();
+        }
+        finally
+        {
+            file.delete();
+        }
     }
 
     private static File createAndWriteCorruptedCommitLogFile() throws IOException

@@ -406,6 +406,11 @@ partitioner: org.apache.cassandra.dht.Murmur3Partitioner
 # data_file_directories:
 #     - /var/lib/cassandra/data
 
+# Metadata directory that holds information about the cluster, local node and its peers.
+# Currently, only a single subdirectory called 'nodes' will be used.
+# If not set, the default directory is $CASSANDRA_HOME/data/metadata.
+# metadata_directory: /var/lib/cassandra/metadata
+
 # Directory were Cassandra should store the data of the local system keyspaces.
 # By default Cassandra will store the data of the local system keyspaces in the first of the data directories specified
 # by data_file_directories.
@@ -678,13 +683,23 @@ commitlog_segment_size: 32MiB
 #     parameters:
 #         -
 
+# Memory that the buffers of commit log segments not yet written and synced to disk may take, when
+# the commit log uses direct or standard I/O, compression or encryption. While it is used up, writes
+# wait for a new segment, which happens when syncs fall behind the writes. The buffers are off-heap
+# (counted against -XX:MaxDirectMemorySize), or on-heap with encryption or a compressor that uses
+# on-heap buffers, such as Deflate. At least commitlog_max_compression_buffers_in_pool (3) segments
+# get a buffer.
+# The default is the smaller of 1GiB and 1/8 of the heap.
+# Min unit: MiB
+# commitlog_buffer_space: 1024MiB
+
 # Set the disk access mode for writing commitlog segments. The allowed values are:
 # - auto: version dependent optimal setting
 # - legacy: the default mode as used in Cassandra 4.x and earlier (standard I/O when the commitlog is either
 #   compressed or encrypted or mmap otherwise)
 # - mmap: use memory mapped I/O - available only when the commitlog is neither compressed nor encrypted
 # - direct: use direct I/O - available only when the commitlog is neither compressed nor encrypted
-# - standard: use standard I/O - available only when the commitlog is compressed or encrypted
+# - standard: use standard I/O - the only mode available when the commitlog is compressed or encrypted
 # The default setting is legacy when the storage compatibility is set to 4 or auto otherwise.
 commitlog_disk_access_mode: legacy
 
@@ -716,7 +731,8 @@ cursor_compaction_enabled: false
 # direct_write_buffer_size: 1MiB
 
 # Compression to apply to SSTables as they flush for compressed tables.
-# Note that tables without compression enabled do not respect this flag.
+# Note that tables without compression enabled, or whose compression includes
+# an encryption component, do not respect this flag.
 #
 # As high ratio compressors like LZ4HC, Zstd, and Deflate can potentially
 # block flushes for too long, the default is to flush with a known fast
@@ -724,6 +740,8 @@ cursor_compaction_enabled: false
 #
 # none : Flush without compressing blocks but while still doing checksums.
 # fast : Flush with a fast compressor. If the table is already using a
+#        fast compressor that compressor is used.
+# adaptive : Flush with a fast adaptive compressor. If the table is already using a
 #        fast compressor that compressor is used.
 # table: Always flush with the same compressor that the table uses. This
 #        was the pre 4.0 behavior.
@@ -822,10 +840,16 @@ memtable:
   configurations:
     skiplist:
       class_name: SkipListMemtable
+    trie_stage1:
+      class_name: TrieMemtableStage1
+    trie_stage2:
+      class_name: TrieMemtableStage2
+    trie_stage3:
+      class_name: TrieMemtableStage3
     trie:
       class_name: TrieMemtable
     default:
-      inherits: skiplist
+      inherits: trie
 
 # Total permitted memory to use for memtables. Cassandra will stop
 # accepting writes when the limit is exceeded until a flush completes,
@@ -863,7 +887,7 @@ memtable:
 #
 # offheap_objects
 #    off heap objects
-memtable_allocation_type: heap_buffers
+memtable_allocation_type: offheap_objects
 
 # Limit memory usage for Merkle tree calculations during repairs of a certain
 # table and common token range. Repair commands targeting multiple tables or
@@ -889,7 +913,7 @@ memtable_allocation_type: heap_buffers
 # There isn't a limit by default for backwards compatibility, but this can
 # produce OOM for  commands repairing multiple tables or multiple virtual nodes.
 # A limit of just 1 simultaneous Merkle tree request is generally recommended
-# with no virtual nodes so repair_session_space, and thereof the Merkle tree
+# with no virtual nodes so repair_session_space, and therefore the Merkle tree
 # resolution, can be high. For virtual nodes a value of 1 with the default
 # repair_session_space value will produce higher resolution Merkle trees
 # at the expense of speed. Alternatively, when working with virtual nodes it
@@ -1104,6 +1128,19 @@ native_transport_allow_older_protocols: true
 # Min unit: ms
 # native_transport_idle_timeout: 60000ms
 
+# Controls the maximum time allowed for a native transport connection to reach READY.
+# The timeout starts when the TCP connection is established, includes TLS negotiation
+# if enabled, and covers protocol startup and authentication. Connections that do not
+# reach READY within this period are closed, regardless of connection activity.
+# The connection is closed without an error being sent to the client, which sees only
+# a closed connection. Closed connections are counted in the AuthTimeout client metric.
+#
+# Authentication timeouts are enabled by default (15000ms). Set to 0ms to disable.
+# The timeout can be changed at runtime via JMX (StorageServiceMBean), the new value
+# applies to connections established after the change.
+# Min unit: ms
+# native_transport_auth_timeout: 15000ms
+
 # When enabled, limits the number of native transport requests dispatched for processing per second.
 # Behavior once the limit has been breached depends on the value of THROW_ON_OVERLOAD specified in
 # the STARTUP message sent by the client during connection establishment. (See section "4.1.1. STARTUP"
@@ -1203,9 +1240,10 @@ snapshot_links_per_second: 0
 # loaded using the service loader mechanism. In this section, one can select
 # the format for created sstables and pass additional parameters for the formats
 # available on the classpath.
-# The default format is "big", the legacy SSTable format in use since Cassandra 3.0.
-# Cassandra versions 5.0 and later also support the trie-indexed "bti" format,
-# which offers better performance.
+# The default format is the trie-indexed "bti", which offers better performance
+# than "big", the legacy SSTable format in use since Cassandra 3.0. In
+# storage_compatibility_mode CASSANDRA_4 the default is "big", and "bti" is
+# refused, as Apache Cassandra 4.x can't read it.
 #sstable:
 #  selected_format: big
 
@@ -1279,6 +1317,21 @@ column_index_cache_size: 2KiB
 # Number of simultaneous materialized view builder tasks to allow.
 concurrent_materialized_view_builders: 1
 
+# Whether the threads of compactions, repair validations, materialized view builds, cache cleanups and secondary index
+# builds run at a lower priority than the threads serving requests, so that requests take precedence when the CPUs are
+# busy, at the cost of compaction falling behind under sustained load. Set it to false to give compaction the same
+# priority as requests. On Linux the lower priority is nice 4 instead of 0, with -XX:ThreadPriorityPolicy=1, which the
+# shipped jvm options set.
+# nodetool setcompactionthreadpriority changes it at runtime. Lowering applies to running threads. Raising gives new
+# compaction threads normal priority, but where the operating system doesn't let a process raise the priority of its
+# threads (Linux without CAP_SYS_NICE), running compaction threads, and threads they start, stay at the lower priority
+# until they exit; nodetool getcompactionthreadpriority then reports "normal; N running compaction threads still at low
+# priority until they exit".
+# Unless the process may raise the priority of its threads, a thread of another pool that a compaction thread at the
+# lower priority starts keeps the lower priority for as long as it lives: for example a request thread started by a
+# materialized view build's local write, or a memtable flush thread started by the flush before a repair validation.
+compaction_low_thread_priority_enabled: true
+
 # Throttles compaction to the given total throughput across the entire
 # system. The faster you insert data, the faster you need to compact in
 # order to keep the sstable count down, but in general, setting this to
@@ -1302,7 +1355,8 @@ sstable_preemptive_open_interval: 50MiB
 # set to true, each newly created sstable will have a UUID based generation identifier and such files are
 # not readable by previous Cassandra versions. At some point, this option will become true by default
 # and eventually get removed from the configuration.
-uuid_sstable_identifiers_enabled: false
+# In Converged Cassandra, we enable this option by default
+uuid_sstable_identifiers_enabled: true
 
 # When enabled, permits Cassandra to zero-copy stream entire eligible
 # SSTables between nodes, including every component.
@@ -1362,14 +1416,21 @@ uuid_sstable_identifiers_enabled: false
 # low is equally ill-advised since clients could get timeouts even for successful
 # operations just because the timeout setting is too tight.
 
-# How long the coordinator should wait for read operations to complete.
+# How long the coordinator should wait for read operations to complete. This
+# timeout does not apply to aggregated queries such as SELECT COUNT(*), MIN(x), etc.
 # Lowest acceptable value is 10 ms.
 # Min unit: ms
 read_request_timeout: 5000ms
-# How long the coordinator should wait for seq or index scans to complete.
+# How long the coordinator should wait for seq or index scans to complete. This
+# timeout does not apply to aggregated queries such as SELECT COUNT(*), MIN(x), etc.
 # Lowest acceptable value is 10 ms.
 # Min unit: ms
 range_request_timeout: 10000ms
+# How long the coordinator should wait for aggregation read operations to complete,
+# such as SELECT COUNT(*), MIN(x), etc.
+# Lowest acceptable value is 10 ms.
+# Min unit: ms
+aggregation_request_timeout: 120000ms
 # How long the coordinator should wait for writes to complete.
 # Lowest acceptable value is 10 ms.
 # Min unit: ms
@@ -1393,6 +1454,16 @@ truncate_request_timeout: 60000ms
 # Lowest acceptable value is 10 ms.
 # Min unit: ms
 request_timeout: 10000ms
+# Upper bound for how long any request received via native transport
+# should be considered live and serviceable by the system. This is
+# currently considered at two points: when the message is dequeued and
+# executed by the NATIVE_TRANSPORT_REQUESTS stage, and when the message
+# is dequeued and executed by an async stage if NATIVE_TRANSPORT_ASYNC_READ_WRITE_ENABLED
+# is set to true. If the request is not completed within this time, an
+# OverloadedException is thrown.
+# Min unit: ms
+native_transport_timeout: 12000ms
+
 
 # How long removing a node from the Cluster Metadata Service (decommission, removenode, assassinate,
 # or replacing a CMS member) waits for a CMS reconfiguration which is already in progress. Only one
@@ -1416,9 +1487,10 @@ request_timeout: 10000ms
 # internode_tcp_user_timeout: 30000ms
 
 # The amount of time unacknowledged data is allowed on a streaming connection.
-# The default is 5 minutes. Increase it or set it to 0 in order to increase the timeout.
+# The default is 10 minutes. Increase it or set it to 0 in order to increase the timeout.
+# Make sure it is long enough for keep-alives to fit in
 # Min unit: ms
-# internode_streaming_tcp_user_timeout: 300000ms
+# internode_streaming_tcp_user_timeout: 600000ms
 
 # Global, per-endpoint and per-connection limits imposed on messages queued for delivery to other nodes
 # and waiting to be processed on arrival from other nodes in the cluster.  These limits are applied to the on-wire
@@ -1755,7 +1827,8 @@ dynamic_snitch_badness_threshold: 1.0
 # Configures Java crypto provider. By default, it will use DefaultCryptoProvider
 # which will install Amazon Correto Crypto Provider.
 #
-# Amazon Correto Crypto Provider works currently for x86_64 and aarch_64 platforms.
+# Amazon Corretto Crypto Provider works currently on Linux on x86_64 and aarch_64 with glibc 2.34 or later,
+# and on macOS 15 or later on Apple silicon.
 # If this provider fails it will fall back to the default crypto provider in the JRE.
 #
 # To force failure when the provider was not installed properly, set the property "fail_on_missing_provider" to "true".
@@ -2062,9 +2135,33 @@ transparent_data_encryption_options:
   # segment_write_buffer_size: 1024MiB
   #
   ## When more than one index exists on a single column, this flag determines whether or not SAI
-  ## should take precedence over legacy table-backed indexes during reads. By default, legacy
-  ## indexes take precedence to maintain continuity during migration. 
-  # prioritize_over_legacy_index: false
+  ## should take precedence over legacy table-backed indexes during reads. Defaults to true (Apache Cassandra:
+  ## false); set it to false to prefer legacy indexes.
+  # prioritize_over_legacy_index: true
+  #
+  ## Whether the reads this node coordinates that need reconciliation (consistency levels above ONE/LOCAL_ONE with
+  ## more than one replica) and restrict more than one non-primary key column let the replicas relax their filtering,
+  ## and filter the reconciled rows instead, as Apache Cassandra does (CASSANDRA-19018). That finds rows whose columns
+  ## were written to different replicas, which strict filtering misses, but it can make queries whose restrictions
+  ## match many unrepaired rows much more expensive. Reads that can contact a node below messaging version DS 10 are
+  ## relaxed whatever the setting (see NEWS.txt). It can also be changed at runtime with the
+  ## setSAINonStrictReplicaFilteringEnabled operation of the StorageService MBean.
+  # non_strict_replica_filtering_enabled: false
+
+# LIKE restrictions, served by an index or filtered, are rejected while the query can contact a node on a messaging
+# version below DS 21 (the messaging version of 5.0.10), such as Apache Cassandra nodes and DataStax nodes before
+# 5.0.10, which may match them as a plain "contains" and return wrong rows (see NEWS.txt for the nodes a query can
+# contact). CREATE INDEX of a storage-attached index on blob values is rejected while any node, even down, is below
+# DS 21 and not on Apache Cassandra 6.0, as such nodes don't support blob indexes. The DataStax-only SELECT features
+# (see NEWS.txt) are rejected while the query can contact a node that doesn't read them the same way, and ANN options,
+# index hints and SAI optimizer options while a connection to a node the query can contact is on a version that
+# doesn't read them. This setting can also be set at runtime through the StorageService MBean
+# (setNewFeaturePeerVersionCheck).
+# - messaging: the messaging versions of the nodes are checked.
+# - none: nothing is checked, and an older node may return wrong rows or fail the query, or fail to build a blob
+#   index. Only use it in a deployment that guarantees that every node runs the same build and messaging version,
+#   such as one without gossip.
+# new_feature_peer_version_check: messaging
 
 #####################
 # SAFETY THRESHOLDS #
@@ -2195,6 +2292,11 @@ unlogged_batch_across_partitions_warn_threshold: 10
 # For BinAuditLogger and FileAuditLogger, the following optional parameters can be configured:
 # - key_value_separator: Specifies the key-value separator to use for the log message. (Defaults to ":")
 # - field_separator: Specifies the separator between fields in the log message. (Defaults to "|")
+# NOTE: Chronicle Queue has changed the enums used for log rolling roll_cycle).
+# Older legacy options will still work for the foreseeable future, but you will see warnings in logs and future dependency
+# upgrades may break your log rolling param. The default log rolling param will be changed with the next major release
+# from HOURLY to FAST_HOURLY, primarily different on how frequently indexes are built. For more info refer to:
+# net.openhft.chronicle.queue.RollCycles
 audit_logging_options:
   enabled: false
   logger:
@@ -2301,10 +2403,6 @@ materialized_views_enabled: false
 # (losing > quorum # nodes in a replica set), you may have data in your SSTables that never makes it to the Materialized View.
 # materialized_views_on_repair_enabled: true
 
-# Enables SASI index creation on this node.
-# SASI indexes are considered experimental and are not recommended for production use.
-sasi_indexes_enabled: false
-
 # Enables creation of transiently replicated keyspaces on this node.
 # Transient replication is experimental and is not recommended for production use.
 transient_replication_enabled: false
@@ -2361,13 +2459,29 @@ drop_compact_storage_enabled: false
 # columns_per_table_warn_threshold: -1
 # columns_per_table_fail_threshold: -1
 #
-# Guardrail to warn or fail when creating more secondary indexes per table than threshold.
+# Guardrail to warn or fail when creating more secondary indexes per table than threshold (does not apply to CUSTOM INDEX StorageAttachedIndex).
 # The two thresholds default to -1 to disable.
 # secondary_indexes_per_table_warn_threshold: -1
 # secondary_indexes_per_table_fail_threshold: -1
 #
 # Guardrail to enable or disable the creation of secondary indexes
 # secondary_indexes_enabled: true
+#
+# Failure threshold for number of StorageAttachedIndex per table (only applies to CUSTOM INDEX StorageAttachedIndex)
+# Default is 10 (same when apply_dbaas_defaults is enabled)
+# sai_indexes_per_table_warn_threshold: -1
+# sai_indexes_per_table_fail_threshold: 10
+#
+# Failure threshold for total number of StorageAttachedIndex across all keyspaces (only applies to CUSTOM INDEX StorageAttachedIndex)
+# Default is 10 (same when apply_dbaas_defaults is enabled)
+# sai_indexes_total_warn_threshold: -1
+# sai_indexes_total_fail_threshold: 100
+#
+# Guardrail to warn or fail when creating more trusted custom indexes (cassandra.trusted_index_implementations)
+# per table than threshold, counted per implementation class.
+# The two thresholds default to -1 to disable.
+# trusted_indexes_per_table_warn_threshold: -1
+# trusted_indexes_per_table_fail_threshold: -1
 #
 # Guardrail to warn or fail when creating more materialized views per table than threshold.
 # The two thresholds default to -1 to disable.
@@ -2584,7 +2698,7 @@ drop_compact_storage_enabled: false
 # Guardrail to warn or fail when creating a vector column with more dimensions than threshold.
 # Default -1 to disable.
 # vector_dimensions_warn_threshold: -1
-# vector_dimensions_fail_threshold: -1
+# vector_dimensions_fail_threshold: 8192
 #
 # Guardrail to indicate whether or not users are allowed to use ALTER TABLE commands to make column changes to tables
 # alter_table_enabled: true
@@ -2754,6 +2868,10 @@ max_security_label_length: 48
 # before emitting a failure (defaults to -1 to disable)
 #sai_sstable_indexes_per_query_fail_threshold: -1
 
+# The fail thresholds of the four SAI term size guardrails below are also the maximum size of a term SAI indexes:
+# larger terms written by superusers or internally, which guardrails don't apply to, are not indexed. String and frozen
+# terms are never indexed over 32766 bytes, the most the index files can hold: client writes of larger ones are rejected
+# whatever the fail threshold.
 # Guardrail specifying warn/fail thresholds for the size of string terms written to an SAI index
 # sai_string_term_size_warn_threshold: 1KiB
 # sai_string_term_size_fail_threshold: 8KiB
@@ -2769,6 +2887,20 @@ max_security_label_length: 48
 # Guardrail specifying warn/fail thresholds for the size of vector terms written to an SAI index
 # sai_vector_term_size_warn_threshold: 16KiB
 # sai_vector_term_size_fail_threshold: 32KiB
+
+# Guardrail to warn or fail when using LIMIT/OFFSET paging skipping more rows than threshold.
+# Default offset_rows_warn_threshold is 10000, may differ if emulate_dbaas_defaults is enabled
+# Default offset_rows_failure_threshold is 20000, may differ if emulate_dbaas_defaults is enabled
+# offset_rows_warn_threshold: 10000
+# offset_rows_failure_threshold: 20000
+
+# Guardrail to warn or fail when a SELECT query has more column value filters than threshold.
+# Note that restrictions on indexed columns can be expanded to multiple column filters if the indexes have an analyzer.
+# In that case, there will be a filter for every token produced by the analyzer for the queried column value. This can
+# prevent that productive analyzers such as n-gram explode the query to a large number of filtering operations.
+# Default -1 to disable, may differ if emulate_dbaas_defaults is enabled
+# query_filters_warn_threshold: -1
+# query_filters_fail_threshold: -1
 
 # The default secondary index implementation when CREATE INDEX does not specify one via USING.
 # ex. "legacy_local_table" - (default) legacy secondary index, implemented as a hidden table
@@ -2838,23 +2970,21 @@ max_security_label_length: 48
 # This property indicates with what Cassandra major version the storage format will be compatible with.
 #
 # The chosen storage compatibility mode will determine the versions of the written sstables, commitlogs, hints, etc.
-# For example, if we're going to remain compatible with Cassandra 4.x, the value of this property should be 4, which
-# will make us use sstables in the latest N version of the BIG format.
 #
 # This will also determine if certain features that depend on newer formats are available. For example, extended TTL
 # (up to 2106) depends on the sstable, commit-log, hints, and messaging versions introduced by Cassandra 5.0, so that
-# feature won't be available if this property is set to CASSANDRA_4. See the upgrade guide for more details.
+# feature isn't available in CASSANDRA_4 and HCD_1, nor in UPGRADING unless the node comes from CASSANDRA_5 or HCD_2.
 #
 # Possible values are:
 #
-# ** CASSANDRA_4: Stays compatible with the 4.x line in features, formats and component versions.
+# ** HCD_1: Stays compatible with the 4.x line in features, formats and component versions.
 # ** UPGRADING:   The cluster monitors the version of each node during this interim stage. This has a cost but ensures
 #                all new features, formats, versions, etc. are enabled safely.
 # ** NONE:        Start with all the new features and formats enabled.
 #
 # A typical upgrade would be:
 #
-# . Do a rolling upgrade, starting all nodes in CASSANDRA_X compatibility mode.
+# . Do a rolling upgrade, starting all nodes in HCD_1 compatibility mode.
 # . Once the new binary is rendered stable, do a rolling restart with the UPGRADING mode. The cluster will keep new
 #   features disabled until all nodes are started in the UPGRADING mode; when that happens, new features controlled by
 #   the storage compatibility mode are enabled.
@@ -2863,6 +2993,9 @@ max_security_label_length: 48
 #   compatibility mode would no longer toggle behaviors as when it was running in the UPGRADING mode.
 #
 storage_compatibility_mode: NONE
+
+# Changes defaults considered production safest for HCD users
+# hcd_guardrail_defaults: false
 
 #accord:
 #  # Enables the execution of Accord (multi-key) transactions on this node.

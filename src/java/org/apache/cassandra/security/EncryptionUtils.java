@@ -33,6 +33,7 @@ import org.apache.cassandra.db.commitlog.EncryptedSegment;
 import org.apache.cassandra.io.compress.ICompressor;
 import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.FileDataInput;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import io.netty.util.concurrent.FastThreadLocal;
@@ -99,7 +100,7 @@ public class EncryptionUtils
         ByteBuffer intBuf = ByteBuffer.allocate(ENCRYPTED_BLOCK_HEADER_SIZE);
         intBuf.putInt(0, encryptLength);
         intBuf.putInt(4, plainTextLength);
-        channel.write(intBuf);
+        FileUtils.writeFully(channel, intBuf);
 
         try
         {
@@ -111,7 +112,7 @@ public class EncryptionUtils
         }
 
         outputBuffer.position(0).limit(encryptLength);
-        channel.write(outputBuffer);
+        FileUtils.writeFully(channel, outputBuffer);
         outputBuffer.position(0).limit(encryptLength);
 
         return outputBuffer;

@@ -19,17 +19,24 @@
 package org.apache.cassandra.db.streaming;
 
 import java.util.Collections;
+import java.util.Set;
+
+import com.google.common.collect.Iterables;
+import com.google.common.collect.Sets;
 
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
+import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamSession;
 
@@ -49,6 +56,17 @@ public class CassandraStreamReceiverTest extends CQLTester
     private static final String MV_TABLE = "mv_table";
     private static final String CDC_MV_TABLE = "cdc_mv_table";
     private static final String NO_CDC_MV_TABLE = "no_cdc_mv_table";
+
+    @BeforeClass
+    public static void setUpClass()
+    {
+        // CDC tables are streamed through the write path only when CDC is also enabled on the node
+        ServerTestUtils.daemonInitialization();
+        DatabaseDescriptor.setCDCEnabled(true);
+        CQLTester.setUpClass();
+        // dropping the views in CQLTester.afterTest needs system_distributed, which only exists once the node is started
+        requireNetwork();
+    }
 
     @Before
     public void setup()
@@ -149,5 +167,38 @@ public class CassandraStreamReceiverTest extends CQLTester
         DatabaseDescriptor.setCDCOnRepairEnabled(true);
         CassandraStreamReceiver receiver2 = new CassandraStreamReceiver(cfs, session, Collections.EMPTY_LIST, 1);
         assertTrue(receiver2.requiresWritePath(cfs));
+    }
+
+    /**
+     * A row of a table with a materialized view, alive by an older cell under a row marker without TTL, and a streamed
+     * sstable holding a newer row marker with a TTL and data without TTL: once that marker has expired, a read that
+     * doesn't select the cell still finds the row while the streamed data is in the memtable.
+     */
+    @Test
+    public void testRowAliveByOlderCellUnderStreamedExpiredMarker() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, r int, x int, PRIMARY KEY (k, c))");
+        createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s WHERE k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (c, k)");
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(currentTable());
+        cfs.disableAutoCompaction();
+        execute("INSERT INTO %s (k, c, r) VALUES (1, 1, 7) USING TIMESTAMP 1");
+        execute("INSERT INTO %s (k, c) VALUES (1, 1) USING TIMESTAMP 10");
+        flush();
+        Set<SSTableReader> older = cfs.getLiveSSTables();
+        execute("INSERT INTO %s (k, c) VALUES (1, 1) USING TIMESTAMP 20 AND TTL 1");
+        execute("INSERT INTO %s (k, c, x) VALUES (2, 1, 1) USING TIMESTAMP 20");
+        flush();
+        SSTableReader streamed = Iterables.getOnlyElement(Sets.difference(cfs.getLiveSSTables(), older));
+        cfs.getTracker().removeUnsafe(Collections.singleton(streamed));
+
+        when(session.streamOperation()).thenReturn(StreamOperation.REPAIR);
+        CassandraStreamReceiver receiver = new CassandraStreamReceiver(cfs, session, Collections.EMPTY_LIST, 1);
+        assertTrue(receiver.requiresWritePath(cfs));
+        receiver.sstables.add(streamed);
+        receiver.finished();
+        Thread.sleep(2000);
+
+        assertRows(execute("SELECT k, c, x FROM %s WHERE k = 1"), row(1, 1, null));
+        assertRows(execute("SELECT k, c, x FROM %s WHERE k = 1 AND c = 1"), row(1, 1, null));
     }
 }

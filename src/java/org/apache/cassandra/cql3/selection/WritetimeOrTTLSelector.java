@@ -71,7 +71,7 @@ final class WritetimeOrTTLSelector extends Selector
             protected AbstractType<?> getReturnType()
             {
                 AbstractType<?> type = kind.returnType;
-                return isMultiCell && !kind.aggregatesMultiCell() ? ListType.getInstance(type, false) : type;
+                return isMultiCell && !kind.aggregatesMultiCell() ? ListType.getInstance(type.freeze(), false) : type;
             }
 
             @Override
@@ -118,6 +118,7 @@ final class WritetimeOrTTLSelector extends Selector
         };
     }
 
+    @Override
     public void addFetchedColumns(ColumnFilter.Builder builder)
     {
         selected.addFetchedColumns(builder);
@@ -147,11 +148,13 @@ final class WritetimeOrTTLSelector extends Selector
         }
     }
 
+    @Override
     public ByteBuffer getOutput(ProtocolVersion protocolVersion)
     {
         return current;
     }
 
+    @Override
     public void reset()
     {
         selected.reset();
@@ -159,10 +162,11 @@ final class WritetimeOrTTLSelector extends Selector
         current = null;
     }
 
+    @Override
     public AbstractType<?> getType()
     {
         AbstractType<?> type = kind.returnType;
-        return isMultiCell ? ListType.getInstance(type, false) : type;
+        return isMultiCell ? ListType.getInstance(type.freeze(), false) : type;
     }
 
     @Override

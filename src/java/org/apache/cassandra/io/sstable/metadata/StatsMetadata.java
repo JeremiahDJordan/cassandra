@@ -19,7 +19,12 @@ package org.apache.cassandra.io.sstable.metadata;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Collections;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+import com.google.common.collect.ImmutableMap;
 
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.commons.lang3.builder.EqualsBuilder;
@@ -35,6 +40,7 @@ import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.commitlog.IntervalSet;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.io.ISerializer;
 import org.apache.cassandra.io.sstable.format.Version;
@@ -43,6 +49,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.serializers.AbstractTypeSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.EstimatedHistogram;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.UUIDSerializer;
 import org.apache.cassandra.utils.streamhist.TombstoneHistogram;
@@ -51,6 +58,10 @@ import static java.lang.Math.min;
 
 /**
  * SSTable metadata that always stay on heap.
+ *
+ * Note that some of the metadata of this class include user data (for instance {@link #coveredClustering} or
+ * {@link #zeroCopyMetadata}) and this component must thus be encrypted
+ * when encryption is enabled. This is done by {@link MetadataSerializer}.
  */
 public class StatsMetadata extends MetadataComponent
 {
@@ -89,6 +100,7 @@ public class StatsMetadata extends MetadataComponent
      * deletions in this sstable. Obviously, this is pretty imprecise: a single partition deletion in the sstable
      * means we have to assume _any_ key may have a partition deletion. This is still likely useful as workloads that
      * does not use partition level deletions, or only very rarely, are probably not that rare.
+     *
      * TODO we could replace this by a small bloom-filter instead; the only downside being that we'd have to care about
      *  the size of this bloom filters not getting out of hands, and it's a tiny bit unclear if it's worth the added
      *  complexity.
@@ -97,6 +109,9 @@ public class StatsMetadata extends MetadataComponent
 
     public final ByteBuffer firstKey;
     public final ByteBuffer lastKey;
+    private final ImmutableMap<ByteBuffer, Integer> maxColumnValueLengths;
+
+    public final ZeroCopyMetadata zeroCopyMetadata;
 
     public StatsMetadata(EstimatedHistogram estimatedPartitionSize,
                          EstimatedHistogram estimatedCellPerPartitionCount,
@@ -122,7 +137,9 @@ public class StatsMetadata extends MetadataComponent
                          boolean isTransient,
                          boolean hasPartitionLevelDeletions,
                          ByteBuffer firstKey,
-                         ByteBuffer lastKey)
+                         ByteBuffer lastKey,
+                         Map<ByteBuffer, Integer> maxColumnValueLengths,
+                         ZeroCopyMetadata zeroCopyMetadata)
     {
         this.estimatedPartitionSize = estimatedPartitionSize;
         this.estimatedCellPerPartitionCount = estimatedCellPerPartitionCount;
@@ -150,6 +167,8 @@ public class StatsMetadata extends MetadataComponent
         this.hasPartitionLevelDeletions = hasPartitionLevelDeletions;
         this.firstKey = firstKey;
         this.lastKey = lastKey;
+        this.maxColumnValueLengths = ImmutableMap.copyOf(maxColumnValueLengths);
+        this.zeroCopyMetadata = zeroCopyMetadata;
     }
 
     public MetadataType getType()
@@ -207,7 +226,9 @@ public class StatsMetadata extends MetadataComponent
                                  isTransient,
                                  hasPartitionLevelDeletions,
                                  firstKey,
-                                 lastKey);
+                                 lastKey,
+                                 maxColumnValueLengths,
+                                 zeroCopyMetadata);
     }
 
     public StatsMetadata mutateRepairedMetadata(long newRepairedAt, TimeUUID newPendingRepair, boolean newIsTransient)
@@ -236,7 +257,9 @@ public class StatsMetadata extends MetadataComponent
                                  newIsTransient,
                                  hasPartitionLevelDeletions,
                                  firstKey,
-                                 lastKey);
+                                 lastKey,
+                                 maxColumnValueLengths,
+                                 zeroCopyMetadata);
     }
 
     @Override
@@ -270,6 +293,8 @@ public class StatsMetadata extends MetadataComponent
                        .append(hasPartitionLevelDeletions, that.hasPartitionLevelDeletions)
                        .append(firstKey, that.firstKey)
                        .append(lastKey, that.lastKey)
+                       .append(maxColumnValueLengths, that.maxColumnValueLengths)
+                       .append(zeroCopyMetadata, that.zeroCopyMetadata)
                        .build();
     }
 
@@ -300,18 +325,21 @@ public class StatsMetadata extends MetadataComponent
                        .append(hasPartitionLevelDeletions)
                        .append(firstKey)
                        .append(lastKey)
+                       .append(maxColumnValueLengths)
+                       .append(zeroCopyMetadata)
                        .build();
     }
 
     public static class StatsMetadataSerializer implements IMetadataComponentSerializer<StatsMetadata>
     {
         private static final Logger logger = LoggerFactory.getLogger(StatsMetadataSerializer.class);
+        private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1L, TimeUnit.MINUTES);
 
         private final AbstractTypeSerializer typeSerializer = new AbstractTypeSerializer();
 
         public int serializedSize(Version version, StatsMetadata component) throws IOException
         {
-            int size = 0;
+            long size = 0;
             size += EstimatedHistogram.serializer.serializedSize(component.estimatedPartitionSize);
             size += EstimatedHistogram.serializer.serializedSize(component.estimatedCellPerPartitionCount);
             size += CommitLogPosition.serializer.serializedSize(component.commitLogIntervals.upperBound().orElse(CommitLogPosition.NONE));
@@ -327,11 +355,11 @@ public class StatsMetadata extends MetadataComponent
                 // min column names
                 size += 4;
                 ClusteringBound<?> minClusteringValues = component.coveredClustering.start();
-                size += minClusteringValues.size() * 2 /* short length */ + minClusteringValues.dataSize();
+                size += countUntilNull(minClusteringValues.getBufferArray()) * 2L /* short length */ + minClusteringValues.dataSize();
                 // max column names
                 size += 4;
                 ClusteringBound<?> maxClusteringValues = component.coveredClustering.end();
-                size += maxClusteringValues.size() * 2 /* short length */ + maxClusteringValues.dataSize();
+                size += countUntilNull(maxClusteringValues.getBufferArray()) * 2L /* short length */ + maxClusteringValues.dataSize();
             }
             else if (version.hasImprovedMinMax())
             {
@@ -352,26 +380,47 @@ public class StatsMetadata extends MetadataComponent
                     size += TimeUUID.sizeInBytes();
             }
 
+            // we do not have zero copy metadata, but we need to support loading such sstables
+            if (version.hasZeroCopyMetadata())
+            {
+                size += 1;
+                if (component.zeroCopyMetadata.exists())
+                    size += ZeroCopyMetadata.serializer.serializedSize(component.zeroCopyMetadata);
+            }
+
+            // we do not have node sync metadata
+            if (version.hasIncrementalNodeSyncMetadata())
+            {
+                size += Long.BYTES;
+            }
+
+            if (version.hasMaxColumnValueLengths())
+            {
+                size += 4; // num columns
+                for (Map.Entry<ByteBuffer, Integer> entry : component.maxColumnValueLengths.entrySet())
+                    size += ByteBufferUtil.serializedSizeWithVIntLength(entry.getKey()) + 4; // column name, max value length
+            }
+
             if (version.hasIsTransient())
             {
                 size += TypeSizes.sizeof(component.isTransient);
+            }
+
+            if (version.hasMisplacedPartitionLevelDeletionsPresenceMarker())
+            {
+                size += TypeSizes.sizeof(component.hasPartitionLevelDeletions);
             }
 
             if (version.hasOriginatingHostId())
             {
                 size += 1; // boolean: is originatingHostId present
                 if (component.originatingHostId != null)
-                    size += UUIDSerializer.serializer.serializedSize(component.originatingHostId, version.correspondingMessagingVersion());
+                    size += (int) UUIDSerializer.serializer.serializedSize(component.originatingHostId, version.correspondingMessagingVersion());
             }
 
             if (version.hasPartitionLevelDeletionsPresenceMarker())
             {
                 size += TypeSizes.sizeof(component.hasPartitionLevelDeletions);
-            }
-
-            if (version.hasImprovedMinMax() && version.hasLegacyMinMax())
-            {
-                size = improvedMinMaxSize(version, component, size);
             }
 
             if (version.hasKeyRange())
@@ -385,15 +434,15 @@ public class StatsMetadata extends MetadataComponent
                 size += Double.BYTES;
             }
 
-            return size;
+            return Math.toIntExact(size);
         }
 
-        private int improvedMinMaxSize(Version version, StatsMetadata component, int size)
+        private long improvedMinMaxSize(Version version, StatsMetadata component, long size)
         {
             size += typeSerializer.serializedArraySize(component.clusteringTypes);
             size += Slice.serializer.serializedSize(component.coveredClustering,
-                                                    version.correspondingMessagingVersion(),
-                                                    component.clusteringTypes);
+                                                          version.correspondingMessagingVersion(),
+                                                          component.clusteringTypes);
             return size;
         }
 
@@ -406,14 +455,16 @@ public class StatsMetadata extends MetadataComponent
             out.writeLong(component.maxTimestamp);
             if (version.hasUIntDeletionTime())
             {
-                out.writeInt(Cell.deletionTimeLongToUnsignedInteger(component.minLocalDeletionTime));
-                out.writeInt(Cell.deletionTimeLongToUnsignedInteger(component.maxLocalDeletionTime));
+                out.writeInt(CellData.deletionTimeLongToUnsignedInteger(component.minLocalDeletionTime));
+                out.writeInt(CellData.deletionTimeLongToUnsignedInteger(component.maxLocalDeletionTime));
             }
             else
             {
                 int mld = component.minLocalDeletionTime == Long.MAX_VALUE ? Integer.MAX_VALUE : (int)min(component.minLocalDeletionTime, (long)Integer.MAX_VALUE - 1);
                 out.writeInt(mld);
-                mld = component.maxLocalDeletionTime == Long.MAX_VALUE ? Integer.MAX_VALUE : (int)min(component.maxLocalDeletionTime, (long)Integer.MAX_VALUE - 1);
+                // a max at the 2038 cap may stand for a later time, so it is written as no deletion time: an sstable
+                // whose data expires after 2038 must not be taken for fully expired once the cap is past
+                mld = component.maxLocalDeletionTime >= Cell.MAX_DELETION_TIME_2038_LEGACY_CAP ? Integer.MAX_VALUE : (int) component.maxLocalDeletionTime;
                 out.writeInt(mld);
             }
             out.writeInt(component.minTTL);
@@ -470,9 +521,45 @@ public class StatsMetadata extends MetadataComponent
                 }
             }
 
+            // we do not produce such sstables, but we need to be able to rewrite the metadata
+            if (version.hasZeroCopyMetadata())
+            {
+                if (component.zeroCopyMetadata != null && component.zeroCopyMetadata.exists())
+                {
+                    out.writeByte(1);
+                    ZeroCopyMetadata.serializer.serialize(component.zeroCopyMetadata, out);
+                }
+                else
+                {
+                    out.writeByte(0);
+                }
+            }
+
+            // we do not have node sync metadata
+            if (version.hasIncrementalNodeSyncMetadata())
+            {
+                out.writeLong(Long.MAX_VALUE);
+            }
+
+            // left for being able to import DSE sstables, not used
+            if (version.hasMaxColumnValueLengths())
+            {
+                out.writeInt(component.maxColumnValueLengths.size());
+                for (Map.Entry<ByteBuffer, Integer> entry : component.maxColumnValueLengths.entrySet())
+                {
+                    ByteBufferUtil.writeWithVIntLength(entry.getKey(), out);
+                    out.writeInt(entry.getValue());
+                }
+            }
+
             if (version.hasIsTransient())
             {
                 out.writeBoolean(component.isTransient);
+            }
+
+            if (version.hasMisplacedPartitionLevelDeletionsPresenceMarker())
+            {
+                out.writeBoolean(component.hasPartitionLevelDeletions);
             }
 
             if (version.hasOriginatingHostId())
@@ -491,11 +578,6 @@ public class StatsMetadata extends MetadataComponent
             if (version.hasPartitionLevelDeletionsPresenceMarker())
             {
                 out.writeBoolean(component.hasPartitionLevelDeletions);
-            }
-
-            if (version.hasImprovedMinMax() && version.hasLegacyMinMax())
-            {
-                serializeImprovedMinMax(version, component, out);
             }
 
             if (version.hasKeyRange())
@@ -552,8 +634,8 @@ public class StatsMetadata extends MetadataComponent
             long maxLocalDeletionTime;
             if (version.hasUIntDeletionTime())
             {
-                minLocalDeletionTime = Cell.deletionTimeUnsignedIntegerToLong(in.readInt());
-                maxLocalDeletionTime = Cell.deletionTimeUnsignedIntegerToLong(in.readInt());
+                minLocalDeletionTime = CellData.deletionTimeUnsignedIntegerToLong(in.readInt());
+                maxLocalDeletionTime = CellData.deletionTimeUnsignedIntegerToLong(in.readInt());
             }
             else
             {
@@ -561,8 +643,9 @@ public class StatsMetadata extends MetadataComponent
                 if (minLocalDeletionTime == Integer.MAX_VALUE)
                     minLocalDeletionTime = Cell.NO_DELETION_TIME;
 
+                // earlier releases wrote a later max as the cap, see serialize()
                 maxLocalDeletionTime = in.readInt();
-                if (maxLocalDeletionTime == Integer.MAX_VALUE)
+                if (maxLocalDeletionTime >= Cell.MAX_DELETION_TIME_2038_LEGACY_CAP)
                     maxLocalDeletionTime = Cell.NO_DELETION_TIME;
             }
             int minTTL = in.readInt();
@@ -618,25 +701,51 @@ public class StatsMetadata extends MetadataComponent
                 pendingRepair = TimeUUID.deserialize(in);
             }
 
+            ZeroCopyMetadata zeroCopyMetadata = ZeroCopyMetadata.EMPTY;
+            if (version.hasZeroCopyMetadata() && in.readByte() != 0)
+            {
+                zeroCopyMetadata = ZeroCopyMetadata.serializer.deserialize(in);
+            }
+
+            if (version.hasIncrementalNodeSyncMetadata())
+            {
+                noSpamLogger.warn("Ignoring incremental node sync metadata from {} as it is not supported", in);
+                in.readLong();
+            }
+
+            // left for being able to import DSE sstables, not used
+            final Map<ByteBuffer, Integer> maxColumnValueLengths;
+            if (version.hasMaxColumnValueLengths())
+            {
+                int colCount = in.readInt();
+                ImmutableMap.Builder<ByteBuffer, Integer> builder = ImmutableMap.builderWithExpectedSize(colCount);
+
+                for (int i = 0; i < colCount; i++)
+                    builder.put(ByteBufferUtil.readWithVIntLength(in), in.readInt());
+                maxColumnValueLengths = builder.build();
+            }
+            else
+            {
+                maxColumnValueLengths = Collections.emptyMap();
+            }
+
             boolean isTransient = version.hasIsTransient() && in.readBoolean();
+
+            // If not recorded, the only time we can guarantee there is no partition level deletion is if there is no
+            // deletion at all. Otherwise, we have to assume there may be some.
+            boolean hasPartitionLevelDeletions = minLocalDeletionTime != Cell.NO_DELETION_TIME;
+            if (version.hasMisplacedPartitionLevelDeletionsPresenceMarker())
+            {
+                hasPartitionLevelDeletions = in.readBoolean();
+            }
 
             UUID originatingHostId = null;
             if (version.hasOriginatingHostId() && in.readByte() != 0)
                 originatingHostId = UUIDSerializer.serializer.deserialize(in, 0);
 
-            // If not recorded, the only time we can guarantee there is no partition level deletion is if there is no
-            // deletion at all. Otherwise, we have to assume there may be some.
-            boolean hasPartitionLevelDeletions = minLocalDeletionTime != Cell.NO_DELETION_TIME;
             if (version.hasPartitionLevelDeletionsPresenceMarker())
             {
                 hasPartitionLevelDeletions = in.readBoolean();
-            }
-
-            if (version.hasImprovedMinMax() && version.hasLegacyMinMax())
-            {
-                // improvedMinMax will be in this place until legacyMinMax is removed
-                clusteringTypes = typeSerializer.deserializeArray(in);
-                coveredClustering = Slice.serializer.deserialize(in, version.correspondingMessagingVersion(), clusteringTypes);
             }
 
             ByteBuffer firstKey = null;
@@ -677,7 +786,9 @@ public class StatsMetadata extends MetadataComponent
                                      isTransient,
                                      hasPartitionLevelDeletions,
                                      firstKey,
-                                     lastKey);
+                                     lastKey,
+                                     maxColumnValueLengths,
+                                     zeroCopyMetadata);
         }
 
         private int countUntilNull(ByteBuffer[] bufferArray)

@@ -19,6 +19,7 @@ package org.apache.cassandra.db.commitlog;
 
 import java.io.DataOutputStream;
 import java.io.EOFException;
+import java.io.IOError;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -63,7 +64,8 @@ public class CommitLogReader
     @VisibleForTesting
     public static final int ALL_MUTATIONS = -1;
     private final CRC32 checksum;
-    private final Map<TableId, AtomicInteger> invalidMutations;
+    private final Map<TableId, AtomicInteger> invalidMutations; // if we can't find a table for a mutation, we count it here
+    private final Set<String> segmentsWithInvalidMutations;
 
     private byte[] buffer;
 
@@ -71,7 +73,13 @@ public class CommitLogReader
     {
         checksum = new CRC32();
         invalidMutations = new HashMap<>();
+        segmentsWithInvalidMutations = new HashSet<>();
         buffer = new byte[4096];
+    }
+
+    public Set<String> getSegmentsWithInvalidMutations()
+    {
+        return segmentsWithInvalidMutations;
     }
 
     public Set<Map.Entry<TableId, AtomicInteger>> getInvalidMutations()
@@ -91,7 +99,10 @@ public class CommitLogReader
     {
         try(RandomAccessReader reader = RandomAccessReader.open(file))
         {
-            CommitLogDescriptor.readHeader(reader, DatabaseDescriptor.getEncryptionContext());
+            CommitLogDescriptor descriptor = CommitLogDescriptor.readHeader(reader, DatabaseDescriptor.getEncryptionContext());
+            // a compressed, encrypted or standard segment that was created but never written holds only its header
+            if (descriptor != null && reader.isEOF())
+                return true;
             int end = reader.readInt();
             long filecrc = reader.readInt() & 0xffffffffL;
             return end == 0 && filecrc == 0;
@@ -118,6 +129,19 @@ public class CommitLogReader
             {
                 // let recover deal with it
                 filtered.add(file);
+            }
+            catch (IOError e)
+            {
+                // Only handle file-not-found errors gracefully; let other IOErrors propagate
+                // as they may indicate corruption or serious I/O issues
+                if (e.getCause() instanceof java.nio.file.NoSuchFileException)
+                {
+                    filtered.add(file);
+                }
+                else
+                {
+                    throw e;
+                }
             }
         }
 
@@ -191,6 +215,15 @@ public class CommitLogReader
                 // desc outside this block and set it to null in the exception case.
                 desc = CommitLogDescriptor.readHeader(reader, DatabaseDescriptor.getEncryptionContext());
             }
+            catch (ConfigurationException e)
+            {
+                // the descriptor passed its CRC check, but the node can't load its key provider to read the segment
+                handler.handleUnrecoverableError(new CommitLogReadException(
+                    String.format("Could not read commit log descriptor in file %s: %s", file, e),
+                    CommitLogReadErrorReason.UNRECOVERABLE_DESCRIPTOR_ERROR,
+                    false));
+                return;
+            }
             catch (Exception e)
             {
                 desc = null;
@@ -227,10 +260,11 @@ public class CommitLogReader
             }
             catch(Exception e)
             {
+                // the descriptor passed its CRC check and the segment's data is read only later, so this is a configuration error
                 handler.handleUnrecoverableError(new CommitLogReadException(
                     String.format("Unable to create segment reader for commit log file: %s", e),
                     CommitLogReadErrorReason.UNRECOVERABLE_UNKNOWN_ERROR,
-                    tolerateTruncation));
+                    false));
                 return;
             }
 
@@ -452,9 +486,12 @@ public class CommitLogReader
             {
                 i = new AtomicInteger(1);
                 invalidMutations.put(ex.id, i);
+                segmentsWithInvalidMutations.add(desc.fileName());
             }
             else
                 i.incrementAndGet();
+
+            handler.handleInvalidMutation(ex.id);
             return;
         }
         catch (Throwable t)

@@ -30,7 +30,7 @@ import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.BYTES;
 import static org.junit.Assert.assertEquals;
 
 /**
- * Tests the guardrails around the size of SAI blob terms
+ * Tests the guardrails around the size of SAI blob terms.
  *
  * @see Guardrails#saiBlobTermSize
  */
@@ -83,6 +83,22 @@ public class GuardrailSaiBlobTermSizeTest extends ValueThresholdTester
         testThreshold("s", "INSERT INTO %s (k, c, s, r) VALUES (0, 0, ?, 0)");
         testThreshold("s", "UPDATE %s SET s = ? WHERE k = 0");
         testThreshold("s", "UPDATE %s SET s = ?, r = 0 WHERE k = 0 AND c = 0");
+    }
+
+    @Test
+    public void testSelect() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k blob, c blob, r blob, s blob STATIC, PRIMARY KEY(k, c))");
+        createIndex("CREATE INDEX ON %s (c) USING 'sai'");
+        createIndex("CREATE INDEX ON %s (r) USING 'sai'");
+        createIndex("CREATE INDEX ON %s (s) USING 'sai'");
+
+        // the guardrail is only checked for writes; reads are excluded
+        testNoThreshold("SELECT * FROM %s WHERE k = ?");
+        testNoThreshold("SELECT * FROM %s WHERE k = 0x00 AND c = ?");
+        testNoThreshold("SELECT * FROM %s WHERE c = ? ALLOW FILTERING");
+        testNoThreshold("SELECT * FROM %s WHERE s = ? ALLOW FILTERING");
+        testNoThreshold("SELECT * FROM %s WHERE r = ? ALLOW FILTERING");
     }
 
     @Test

@@ -99,7 +99,7 @@ public class CoordinatorWarnings
             if (cfs == null)
                 return;
 
-            String cql = command.toCQLString();
+            String cql = command.toRedactedCQLString();
             String loggableTokens = command.loggableTokens();
             recordAborts(merged.tombstones, cql, loggableTokens, cfs.metric.clientTombstoneAborts, WarningsSnapshot::tombstoneAbortMessage);
             recordWarnings(merged.tombstones, cql, loggableTokens, cfs.metric.clientTombstoneWarnings, WarningsSnapshot::tombstoneWarnMessage);
@@ -113,6 +113,14 @@ public class CoordinatorWarnings
             recordAborts(merged.indexReadSSTablesCount, cql, loggableTokens, cfs.metric.tooManySSTableIndexesReadAborts, WarningsSnapshot::tooManyIndexesReadAbortMessage);
             recordWarnings(merged.indexReadSSTablesCount, cql, loggableTokens, cfs.metric.tooManySSTableIndexesReadWarnings, WarningsSnapshot::tooManyIndexesReadWarnMessage);
         });
+    }
+
+    /**
+     * Drops the warnings collected so far by this request, which stays initialized.
+     */
+    public static void clearState()
+    {
+        STATE.mutable().clear();
     }
 
     // utility interface to let callers use static functions

@@ -17,136 +17,158 @@
  */
 package org.apache.cassandra.index.sai.iterators;
 
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 
-import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Iterables;
 
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.util.FileUtils;
 
 /**
- * Range Union Iterator is used to return sorted stream of elements from multiple RangeIterator instances.
+ * Range Union Iterator is used to return sorted stream of elements from multiple KeyRangeIterator instances.
+ * Keys are sorted by natural order of PrimaryKey, however if two keys are equal by their natural order,
+ * the one with an empty clustering always wins.
  */
+@SuppressWarnings("resource")
 public class KeyRangeUnionIterator extends KeyRangeIterator
 {
-    private final List<KeyRangeIterator> ranges;
-    private final List<KeyRangeIterator> candidates;
+    public final List<KeyRangeIterator> ranges;
 
-    private KeyRangeUnionIterator(Builder.Statistics statistics, List<KeyRangeIterator> ranges, Runnable onClose)
+    // If set, we must first skip this partition.
+    private DecoratedKey partitionToSkip = null;
+
+    private KeyRangeUnionIterator(Builder.Statistics statistics, List<KeyRangeIterator> ranges)
     {
-        super(statistics, onClose);
-        this.ranges = ranges;
-        this.candidates = new ArrayList<>(ranges.size());
+        super(statistics);
+        this.ranges = new ArrayList<>(ranges);
     }
 
-    @Override
     public PrimaryKey computeNext()
     {
-        // the design is to find the next best value from all the ranges,
-        // and then advance all the ranges that have the same value.
-        candidates.clear();
-        PrimaryKey candidateKey = null;
+        // If we already emitted a partition key for the whole partition (== pk with empty clustering),
+        // we should not emit any more keys from this partition.
+        maybeSkipCurrentPartition();
+
+        // Keep track of the next best candidate. If another candidate has the same value, advance it to prevent
+        // duplicate results. This design avoids unnecessary list operations.
+        KeyRangeIterator candidate = null;
         for (KeyRangeIterator range : ranges)
         {
             if (!range.hasNext())
                 continue;
 
-            if (candidateKey == null)
+            if (candidate == null)
             {
-                candidateKey = range.peek();
-                candidates.add(range);
+                candidate = range;
             }
             else
             {
-                PrimaryKey peeked = range.peek();
-    
-                int cmp = candidateKey.compareTo(peeked, false);
-
+                int cmp = candidate.peek().compareTo(range.peek());
                 if (cmp == 0)
                 {
-                    // Replace any existing candidate key if this one is STATIC:
-                    if (peeked.kind() == PrimaryKey.Kind.STATIC)
-                        candidateKey = peeked;
-
-                    candidates.add(range);
+                    // Due to the way how we compare PrimaryKeys with empty clusterings which is hard to change now,
+                    // the fact that two primary keys compare the same doesn't guarantee they have the same clustering.
+                    // The clustering information is ignored if one key has empty clustering, so a key with an empty
+                    // clustering will match any key with a non-empty clustering (as long as the partition keys are the same).
+                    // So we may end up in a situation when one or more ranges have empty clustering and the others
+                    // have non-empty. This situation is likely if we mix row-aware (DC, EC, ...) indexes with older
+                    // non-row-aware (AA) indexes.
+                    // In that case we absolutely *must* pick the key with an empty clustering,
+                    // as it matches all rows in the partition
+                    // (and hence, it includes all the rows matched by the keys from the other candidates).
+                    // Thanks to postfiltering, we are allowed to return more rows than necessary in SAI, but not less.
+                    // If we chose one of the specific keys with non-empty clustering (e.g. pick the first one we see),
+                    // we may miss rows matched by the non-row-aware index, as well as the rows matched by
+                    // the other row-aware indexes.
+                    if (!range.peek().hasClustering() && candidate.peek().hasClustering())
+                        candidate = range;
+                    else
+                        range.next();   // truly equal by partition and clustering, so we can just get rid of one
                 }
                 else if (cmp > 0)
                 {
-                    // we found a new best candidate, throw away the old ones
-                    candidates.clear();
-                    candidateKey = peeked;
-                    candidates.add(range);
+                    candidate = range;
                 }
-                // else, existing candidate is less than the next in this range
             }
         }
-        if (candidates.isEmpty())
+
+        if (candidate == null)
             return endOfData();
 
-        for (KeyRangeIterator candidate : candidates)
-        {
-            do
-            {
-                // Consume the remaining values equal to the candidate key:
-                candidate.next();
-            }
-            while (candidate.hasNext() && candidate.peek().compareTo(candidateKey, false) == 0);
-        }
+        var result = candidate.next();
 
-        return candidateKey;
+        // If the winning candidate has an empty clustering, this means it selects the whole partition, so
+        // advance all other ranges to the end of this partition to avoid duplicates.
+        // We delay that to the next call to computeNext() though, because if we have a wide partition, it's better
+        // to first let the caller consume all the rows from this partition - maybe they won't call again.
+        if (!result.hasClustering())
+            partitionToSkip = result.partitionKey();
+
+        return result;
     }
 
-    @Override
+    private void maybeSkipCurrentPartition()
+    {
+        if (partitionToSkip != null)
+        {
+            for (KeyRangeIterator range : ranges)
+                skipPartition(range, partitionToSkip);
+
+            partitionToSkip = null;
+        }
+    }
+
+    private void skipPartition(KeyRangeIterator iterator, DecoratedKey partitionKey)
+    {
+        // TODO: Push this logic down to the iterator where it can be more efficient
+        while (iterator.hasNext() && !iterator.peek().isTokenOnly() && iterator.peek().partitionKey().compareTo(partitionKey) <= 0)
+            iterator.next();
+    }
+
     protected void performSkipTo(PrimaryKey nextKey)
     {
+        // Resist the temptation to call range.hasNext before skipTo: this is a pessimisation, hasNext will invoke
+        // computeNext under the hood, which is an expensive operation to produce a value that we plan to throw away.
+        // Instead, it is the responsibility of the child iterators to make skipTo fast when the iterator is exhausted.
         for (KeyRangeIterator range : ranges)
-        {
-            if (range.hasNext())
-                range.skipTo(nextKey);
-        }
+            range.skipTo(nextKey);
     }
 
-    @Override
-    public void close()
+    public void close() throws IOException
     {
-        super.close();
-
         // Due to lazy key fetching, we cannot close iterator immediately
-        FileUtils.closeQuietly(ranges);
+        ranges.forEach(FileUtils::closeQuietly);
     }
 
     public static Builder builder(int size)
     {
-        return builder(size, () -> {});
+        return new Builder(size);
     }
 
-    public static Builder builder(int size, Runnable onClose)
+    public static Builder builder()
     {
-        return new Builder(size, onClose);
+        return builder(10);
     }
 
-    public static KeyRangeIterator build(List<KeyRangeIterator> keys, Runnable onClose)
+    public static KeyRangeIterator build(Iterable<KeyRangeIterator> tokens)
     {
-        return new Builder(keys.size(), onClose).add(keys).build();
-    }
-    public static KeyRangeIterator build(List<KeyRangeIterator> keys)
-    {
-        return build(keys, () -> {});
+        return KeyRangeUnionIterator.builder(Iterables.size(tokens)).add(tokens).build();
     }
 
-    @VisibleForTesting
     public static class Builder extends KeyRangeIterator.Builder
     {
-        protected final List<KeyRangeIterator> rangeIterators;
+        protected List<KeyRangeIterator> rangeIterators;
 
-        Builder(int size, Runnable onClose)
+        public Builder(int size)
         {
-            super(new UnionStatistics(), onClose);
+            super(IteratorType.UNION);
             this.rangeIterators = new ArrayList<>(size);
         }
 
-        @Override
         public KeyRangeIterator.Builder add(KeyRangeIterator range)
         {
             if (range == null)
@@ -158,48 +180,66 @@ public class KeyRangeUnionIterator extends KeyRangeIterator
                 statistics.update(range);
             }
             else
-            {
                 FileUtils.closeQuietly(range);
-            }
 
             return this;
         }
 
         @Override
+        public KeyRangeIterator.Builder add(List<KeyRangeIterator> ranges)
+        {
+            if (ranges == null || ranges.isEmpty())
+                return this;
+
+            ranges.forEach(this::add);
+            return this;
+        }
+
+        public KeyRangeIterator.Builder add(Iterable<KeyRangeIterator> ranges)
+        {
+            if (ranges == null || Iterables.isEmpty(ranges))
+                return this;
+
+            ranges.forEach(this::add);
+            return this;
+        }
+
         public int rangeCount()
         {
             return rangeIterators.size();
         }
 
         @Override
-        public void cleanup()
+        public Collection<KeyRangeIterator> ranges()
         {
-            super.cleanup();
-            FileUtils.closeQuietly(rangeIterators);
+            return rangeIterators;
         }
 
-        @Override
         protected KeyRangeIterator buildIterator()
         {
-            if (rangeCount() == 1)
+            switch (rangeCount())
             {
-                KeyRangeIterator single = rangeIterators.get(0);
-                single.setOnClose(onClose);
-                return single;
+                case 1:
+                    return rangeIterators.get(0);
+
+                default:
+                    rangeIterators.sort((a, b) -> a.getMinimum().compareTo(b.getMinimum()));
+                    boolean isDisjoint = true;
+                    for (int i = 0; i < rangeIterators.size() - 1; i++)
+                    {
+                        // If a's max is greater than or equal to b's min, then the ranges are not disjoint
+                        var a = rangeIterators.get(i);
+                        var b = rangeIterators.get(i + 1);
+                        if (a.getMaximum().compareTo(b.getMinimum()) >= 0)
+                        {
+                            isDisjoint = false;
+                            break;
+                        }
+                    }
+                    // If the iterators are not overlapping, then we can use the concat iterator which is more efficient
+                    return isDisjoint ? new KeyRangeConcatIterator(statistics, rangeIterators)
+                                      : new KeyRangeUnionIterator(statistics, rangeIterators);
             }
-
-            return new KeyRangeUnionIterator(statistics, rangeIterators, onClose);
-        }
-    }
-
-    private static class UnionStatistics extends KeyRangeIterator.Builder.Statistics
-    {
-        @Override
-        public void update(KeyRangeIterator range)
-        {
-            min = nullSafeMin(min, range.getMinimum());
-            max = nullSafeMax(max, range.getMaximum());
-            count += range.getMaxKeys();
         }
     }
 }

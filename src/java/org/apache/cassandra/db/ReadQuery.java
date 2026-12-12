@@ -27,6 +27,7 @@ import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.pager.PagingState;
@@ -40,7 +41,10 @@ import org.apache.cassandra.utils.FBUtilities;
  */
 public interface ReadQuery
 {
-    static ReadQuery empty(final TableMetadata metadata)
+    /**
+     * @return a read query that returns no rows
+     */
+    static ReadQuery empty(final TableMetadata metadata, DataLimits limits)
     {
         return new ReadQuery()
         {
@@ -113,13 +117,19 @@ public interface ReadQuery
             @Override
             public RowFilter rowFilter()
             {
-                return RowFilter.none();
+                return RowFilter.REJECT_ALL; // filters out all rows, so no rows are returned
             }
 
             @Override
             public ColumnFilter columnFilter()
             {
                 return ColumnFilter.NONE;
+            }
+
+            @Override
+            public void validateSelectOptions(SelectOptions selectOptions, ClientState state, ConsistencyLevel consistency)
+            {
+                selectOptions.validate(state, metadata(), consistency, limits.count(), IndexRegistry.obtain(metadata()), null);
             }
         };
     }
@@ -216,7 +226,10 @@ public interface ReadQuery
     long nowInSec();
 
     /**
-     * Checks if this {@code ReadQuery} selects full partitions, that is it has no filtering on clustering or regular columns.
+     * Checks if this {@code ReadQuery} selects full partitions, that is it doesn't restrict the clustering and its row
+     * filter can keep the partitions with only static data (see
+     * {@link org.apache.cassandra.db.filter.RowFilter#canKeepPartitionsWithOnlyStaticData()}), which the limits then
+     * count as a row each.
      * @return {@code true} if this {@code ReadQuery} selects full partitions, {@code false} otherwise.
      */
     boolean selectsFullPartition();
@@ -261,7 +274,7 @@ public interface ReadQuery
      * validation method to check that nothing in this query's parameters
      * violates the implementation specific validation rules.
      */
-    default void maybeValidateIndex(SelectOptions selectOptions)
+    default void maybeValidateIndexes()
     {
     }
 
@@ -270,10 +283,14 @@ public interface ReadQuery
     }
 
     /**
-     * The query is a top-k query if the query has an {@link org.apache.cassandra.index.Index.QueryPlan} that
-     * supports top-k ordering.
-     *
-     * @return {@code true} if this is a top-k query
+     * Validates the specified {@link SelectOptions} against this query.
+     */
+    default void validateSelectOptions(SelectOptions selectOptions, ClientState state, ConsistencyLevel consistency)
+    {
+    }
+
+    /**
+     * @return true given read query is a top-k request
      */
     default boolean isTopK()
     {

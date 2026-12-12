@@ -105,7 +105,7 @@ public class ReadAheadBuffer implements Closeable
         ByteBuffer blockBuffer = getBuffer();
         int bufferSize = blockBuffer.capacity();
         if (position >= channelSize)
-            throw new CorruptBlockException(channel.filePath(), position, bufferSize);
+            throw new CorruptBlockException(channel.getFile(), position, bufferSize);
 
         int blockNo = (int) (position / bufferSize);
         long blockPosition = blockNo * (long) bufferSize;
@@ -114,6 +114,8 @@ public class ReadAheadBuffer implements Closeable
         int sizeToRead = (int) Math.min(remaining, bufferSize);
         if (index != blockNo)
         {
+            // a failed load leaves the buffer partly overwritten
+            index = -1;
             blockBuffer.flip();
             loadBlock(blockBuffer, blockPosition, sizeToRead);
             index = blockNo;
@@ -128,7 +130,7 @@ public class ReadAheadBuffer implements Closeable
     {
         blockBuffer.limit(sizeToRead);
         if (channel.read(blockBuffer, blockPosition) != sizeToRead)
-            throw new CorruptBlockException(channel.filePath(), blockPosition, sizeToRead);
+            throw new CorruptBlockException(channel.getFile(), blockPosition, sizeToRead);
     }
 
     public int read(ByteBuffer dest, int length)

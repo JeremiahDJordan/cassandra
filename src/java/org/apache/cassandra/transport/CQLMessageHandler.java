@@ -77,7 +77,7 @@ import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
  * has exceeded the maximum number of allowed permits. The choices are to either pause reads from the incoming socket
  * and allow TCP backpressure to do the work, or to throw an explict exception and rely on the client to back off.
  */
-public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler implements Flusher.OnFlushCleanup<Envelope>
+public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler implements Flusher.OnFlushCleanup<Message.Response>
 {
     private static final Logger logger = LoggerFactory.getLogger(CQLMessageHandler.class);
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1L, TimeUnit.SECONDS);
@@ -157,6 +157,12 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
         // new frame, clean slate for processing errors
         consecutiveMessageErrors = 0;
         return super.process(frame);
+    }
+
+    @Override
+    protected void onDecoderReactivated()
+    {
+        ClientMetrics.instance.unpauseConnection();
     }
 
     /**
@@ -348,6 +354,7 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
             // transform the exception to a fatal one so the exception handler closes the channel
             if (!exception.isFatal())
                 exception = ProtocolException.toFatalException(exception);
+            decoder.discard();
             handleError(exception, streamId);
             return false;
         }
@@ -414,6 +421,7 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
                     e = new ProtocolException("Error encountered decoding CQL message: " + e.getMessage());
                 }
                 e = ProtocolException.toFatalException((ProtocolException) e);
+                decoder.discard();
                 continueProcessing = false;
             }
             handleErrorAndRelease(e, request.header);
@@ -480,30 +488,26 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
     // Acts as a Dispatcher.FlushItemConverter
     private Framed toFlushItem(Channel channel, Message.Request request, Message.Response response)
     {
-        // Returns a FlushItem.Framed instance which wraps a Consumer<FlushItem> that performs
-        // the work of returning the capacity allocated for processing the request.
+        // Returns a FlushItem.Framed instance whose OnFlushCleanup, this handler's cleanup method,
+        // performs the work of returning the capacity allocated for processing the request.
         // The Dispatcher will call this to obtain the FlushItem to enqueue with its Flusher once
         // a dispatched request has been processed.
 
         Envelope.Header header = request.getSource().header;
-        Envelope responseFrame = response.encode(header.version, header.streamId);
-        int responseSize = envelopeSize(responseFrame.header);
-        ClientMessageSizeMetrics.bytesSent.inc(responseSize);
-        ClientMessageSizeMetrics.bytesSentPerResponse.update(responseSize);
-
         return new Framed(channel,
-                          responseFrame,
+                          response,
+                          header.version,
+                          header.streamId,
                           request.getSource(),
                           payloadAllocator,
                           this);
     }
 
     @Override
-    public void cleanup(Flusher.FlushItem<Envelope> flushItem)
+    public void cleanup(Flusher.FlushItem<Message.Response> flushItem)
     {
         release(flushItem.requestEnvelope.header);
         flushItem.requestEnvelope.release();
-        flushItem.responseEnvelope.release();
     }
 
     private void release(Envelope.Header header)
@@ -527,6 +531,7 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
                 // Hard fail on any decoding error as we can't trust the subsequent frames of
                 // the large message. The stream id is a best-effort value read before extraction
                 // failed, so route it back where possible rather than defaulting.
+                decoder.discard();
                 handleError(ProtocolException.toFatalException(extracted.error()), extracted.streamId());
                 return false;
             }
@@ -733,6 +738,7 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
                 processSubsequentFrameOfLargeMessage(frame);
         }
 
+        decoder.discard();
         handleError(ProtocolException.toFatalException(new ProtocolException(error)));
     }
 
@@ -833,7 +839,17 @@ public class CQLMessageHandler<M extends Message> extends AbstractMessageHandler
                 else
                     handleErrorAndRelease(buildOverloadedException(endpointReserveCapacity, globalReserveCapacity, requestRateLimiter, overload), header);
             else if (!isCorrupt)
-                processRequest(assembleFrame(), backpressure);
+            {
+                try
+                {
+                    processRequest(assembleFrame(), backpressure);
+                }
+                finally
+                {
+                    // the request is decoded by now, and its body is a view of the buffers
+                    releaseBuffers();
+                }
+            }
         }
 
         @Override

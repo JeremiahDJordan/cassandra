@@ -17,6 +17,8 @@
  */
 package org.apache.cassandra.streaming;
 
+import org.apache.cassandra.db.compaction.OperationType;
+
 public enum StreamOperation
 {
     OTHER("Other", true, false, false), // Fallback to avoid null types when deserializing from string
@@ -26,7 +28,9 @@ public enum StreamOperation
     BOOTSTRAP("Bootstrap", false, true, false),
     REBUILD("Rebuild", false, true, false),
     BULK_LOAD("Bulk Load", true, false, false),
-    REPAIR("Repair", true, false, true);
+    REPAIR("Repair", true, false, true),
+    REGION_DECOMMISSION("Region Decommission", false, true, false),
+    REGION_REPAIR("Region Repair", true, false, true);
 
     private final String description;
     private final boolean requiresViewBuild;
@@ -78,5 +82,18 @@ public enum StreamOperation
     public boolean requiresBarrierTransaction()
     {
         return requiresBarrierTransaction;
+    }
+
+    /**
+     * @return the corresponding compaction operation type
+     */
+    public OperationType opType()
+    {
+        switch (this)
+        {
+            case REGION_DECOMMISSION: return OperationType.REGION_DECOMMISSION;
+            case REGION_REPAIR:       return OperationType.REGION_REPAIR;
+            default:                  return OperationType.STREAM;
+        }
     }
 }

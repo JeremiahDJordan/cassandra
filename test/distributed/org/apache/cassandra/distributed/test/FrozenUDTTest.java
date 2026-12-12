@@ -125,6 +125,7 @@ public class FrozenUDTTest extends TestBaseImpl
         }
     }
 
+    /* See CASSANDRA-19764 */
     @Test
     public void testDivergentSchemas() throws Throwable
     {

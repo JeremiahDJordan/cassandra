@@ -62,6 +62,12 @@ public class EmptySSTableScanner extends AbstractUnfilteredPartitionIterator imp
         return false;
     }
 
+    @Override
+    public int level()
+    {
+        return 0;
+    }
+
     public long getCurrentPosition()
     {
         return 0;

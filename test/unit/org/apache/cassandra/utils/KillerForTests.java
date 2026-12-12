@@ -41,13 +41,13 @@ public class KillerForTests extends JVMStabilityInspector.Killer
     }
 
     @Override
-    public void killCurrentJVM(Throwable t, boolean quiet)
+    public void killJVM(Throwable t, boolean quiet)
     {
-        killCurrentJVM(t, quiet, false);
+        killJVM(t, quiet, false);
     }
 
     @Override
-    public void killCurrentJVM(Throwable t, boolean quiet, boolean callShutDownOnLogger)
+    public void killJVM(Throwable t, boolean quiet, boolean callShutDownOnLogger)
     {
         if (!expected)
             Assert.fail("Saw JVM Kill but did not expect it.");

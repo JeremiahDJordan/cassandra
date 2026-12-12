@@ -24,6 +24,7 @@ import com.google.common.annotations.VisibleForTesting;
 
 import org.agrona.collections.IntArrayList;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -37,8 +38,8 @@ import org.apache.cassandra.tcm.Epoch;
  * In practice, each keyspace has its associated boundaries, see {@link Keyspace}.
  * <p>
  * Technically, if we use {@code n} shards, this is a list of {@code n-1} tokens and each token {@code tk} gets assigned
- * to the shard ID corresponding to the slot of the smallest token in the list that is greater to {@code tk}, or {@code n}
- * if {@code tk} is bigger than any token in the list.
+ * to the shard ID corresponding to the slot of the smallest token in the list that is equal or greater than {@code tk},
+ * or {@code n} if {@code tk} is bigger than any token in the list.
  */
 public class ShardBoundaries
 {
@@ -153,6 +154,33 @@ public class ShardBoundaries
         if (shardId < 0 || shardId >= boundaries.length)
             return null;
         return boundaries[shardId];
+    }
+
+    public AbstractBounds<PartitionPosition> getBounds(int shard)
+    {
+        checkShardIndex(shard);
+        return AbstractBounds.bounds(getMinBound(shard), false, getMaxBound(shard), true);
+    }
+
+    private void checkShardIndex(int shard)
+    {
+        if (shard < 0 || shard > boundaries.length)
+            throw new IllegalArgumentException(String.format("Shard %d out of bounds [0, %d]", shard, boundaries.length));
+    }
+
+
+    private PartitionPosition getMinBound(int shard)
+    {
+        return (shard == 0)
+               ? DatabaseDescriptor.getPartitioner().getMinimumToken().maxKeyBound()
+               : boundaries[shard - 1].maxKeyBound();
+    }
+
+    private PartitionPosition getMaxBound(int shard)
+    {
+        return (shard == boundaries.length)
+               ? DatabaseDescriptor.getPartitioner().getMaximumToken().maxKeyBound()
+               : boundaries[shard].maxKeyBound();
     }
 
     /**

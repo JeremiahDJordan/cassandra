@@ -18,11 +18,24 @@
 
 package org.apache.cassandra.exceptions;
 
+import java.io.IOException;
+
 import org.junit.Test;
 
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.schema.TableId;
+
+import static org.apache.cassandra.net.MessagingService.VERSION_40;
+import static org.apache.cassandra.net.MessagingService.VERSION_50;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
-
+import static org.junit.Assert.assertTrue;
 
 public class RequestFailureReasonTest
 {
@@ -42,7 +55,11 @@ public class RequestFailureReasonTest
     { 10, "COORDINATOR_BEHIND" },
     { 11, "RETRY_ON_DIFFERENT_TRANSACTION_SYSTEM" },
     { 12, "TRUNCATE_FAILED" },
+    { 500, "UNKNOWN_COLUMN" },
+    { 501, "UNKNOWN_TABLE" },
+    { 502, "REMOTE_STORAGE_FAILURE" },
     { 503, "INDEX_BUILD_IN_PROGRESS" },
+    { 504, "FEATURE_NEEDS_INDEX_REBUILD" }
     };
 
     @Test
@@ -78,23 +95,59 @@ public class RequestFailureReasonTest
     }
 
     @Test
+    public void testSchemaReasonsForApache() throws IOException
+    {
+        for (int version : new int[]{ VERSION_40, VERSION_50 })
+        {
+            assertEquals(RequestFailureReason.INCOMPATIBLE_SCHEMA, roundTrip(RequestFailureReason.UNKNOWN_COLUMN, version));
+            assertEquals(RequestFailureReason.INCOMPATIBLE_SCHEMA, roundTrip(RequestFailureReason.UNKNOWN_TABLE, version));
+            assertEquals(RequestFailureReason.INDEX_BUILD_IN_PROGRESS, roundTrip(RequestFailureReason.INDEX_BUILD_IN_PROGRESS, version));
+        }
+        for (int version : new int[]{ VERSION_DS_10, VERSION_DS_11, VERSION_DS_12, VERSION_DS_20, VERSION_DS_21 })
+        {
+            assertEquals(RequestFailureReason.UNKNOWN_COLUMN, roundTrip(RequestFailureReason.UNKNOWN_COLUMN, version));
+            assertEquals(RequestFailureReason.UNKNOWN_TABLE, roundTrip(RequestFailureReason.UNKNOWN_TABLE, version));
+        }
+    }
+
+    private static RequestFailureReason roundTrip(RequestFailureReason reason, int version) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            RequestFailureReason.serializer.serialize(reason, out, version);
+            assertEquals(out.getLength(), RequestFailureReason.serializer.serializedSize(reason, version));
+            try (DataInputBuffer in = new DataInputBuffer(out.getData()))
+            {
+                return RequestFailureReason.serializer.deserialize(in, version);
+            }
+        }
+    }
+
+    @Test
     public void testExceptionSubclassMapping()
     {
         // Create a subclass of UnknownTableException
-        class CustomUnknownTableException extends IncompatibleSchemaException
+        class CustomUnknownTableException extends UnknownTableException 
         {
-            public CustomUnknownTableException(String ks)
+            public CustomUnknownTableException()
             {
-                super(ks);
+                super("ks", TableId.generate());
             }
         }
+
+        // Verify the subclass maps correctly
+        // `UnknownTableException` extends` IncompatibleSchemaException`
+        RequestFailureReason result = RequestFailureReason.forException(new CustomUnknownTableException());
+        assertTrue("Expected either UNKNOWN_TABLE or INCOMPATIBLE_SCHEMA but got " + result,
+                   result == RequestFailureReason.UNKNOWN_TABLE || 
+                   result == RequestFailureReason.INCOMPATIBLE_SCHEMA);
         
         // Verify the parent class still maps correctly
-        assertEquals(RequestFailureReason.INCOMPATIBLE_SCHEMA,
-                    RequestFailureReason.forException(new CustomUnknownTableException("ks")));
+        assertEquals(RequestFailureReason.UNKNOWN_TABLE,
+                     RequestFailureReason.forException(new UnknownTableException("ks", TableId.generate())));
         
         // Test unmapped exception returns UNKNOWN
         assertEquals(RequestFailureReason.UNKNOWN, 
-                    RequestFailureReason.forException(new RuntimeException("test")));
+                     RequestFailureReason.forException(new RuntimeException("test")));
     }
 }

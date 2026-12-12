@@ -21,6 +21,7 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Row;
@@ -44,6 +45,7 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.schema.SchemaConstants.ACCORD_KEYSPACE_NAME;
@@ -89,6 +91,8 @@ public class DescribeStatementTest extends CQLTester
     @Test
     public void testDescribeFunctionAndAggregate() throws Throwable
     {
+        waitForSchemaCleanupCompleted(60, TimeUnit.SECONDS);
+
         String fNonOverloaded = createFunction(KEYSPACE_PER_TEST,
                                                "",
                                                "CREATE OR REPLACE FUNCTION %s() " +
@@ -227,8 +231,8 @@ public class DescribeStatementTest extends CQLTester
         assertRowsNet(executeDescribeNet("DESCRIBE FUNCTION " + function),
                       row(KEYSPACE_PER_TEST,
                           "function",
-                          shortFunctionName(function) + "(tuple<int>, list<frozen<tuple<int, text>>>, tuple<frozen<tuple<int, text>>, text>)",
-                          "CREATE FUNCTION " + function + "(t tuple<int>, l list<frozen<tuple<int, text>>>, nt tuple<frozen<tuple<int, text>>, text>)\n" +
+                              shortFunctionName(function) + "(tuple<int>, list<tuple<int, text>>, tuple<tuple<int, text>, text>)",
+                              "CREATE FUNCTION " + function + "(t tuple<int>, l list<tuple<int, text>>, nt tuple<tuple<int, text>, text>)\n" +
                           "    CALLED ON NULL INPUT\n" +
                           "    RETURNS tuple<int, text>\n" +
                           "    LANGUAGE java\n" +
@@ -289,6 +293,8 @@ public class DescribeStatementTest extends CQLTester
     {
         try
         {
+            waitForSchemaCleanupCompleted(60, TimeUnit.SECONDS);
+
             execute("CREATE KEYSPACE test WITH REPLICATION = {'class' : 'SimpleStrategy', 'replication_factor' : 1};");
             execute("CREATE TABLE test.users ( userid text PRIMARY KEY, firstname text, lastname text, age int);");
             execute("CREATE INDEX myindex ON test.users (age);");
@@ -512,25 +518,37 @@ public class DescribeStatementTest extends CQLTester
                                       "    v3 int,\n" +
                                       "    PRIMARY KEY ((pk1, pk2), c)\n" +
                                       ") WITH ID = " + id.toLongString() + "\n" +
-                                      "    AND CLUSTERING ORDER BY (c ASC)\n" +
-                                      "    AND " + tableParametersCql();
+                                      "    AND CLUSTERING ORDER BY (c ASC)\n";
 
         assertRowsNet(executeDescribeNet("DESCRIBE TABLE " + KEYSPACE_PER_TEST + "." + table + " WITH INTERNALS"),
                       row(KEYSPACE_PER_TEST,
                           "table",
                           table,
-                          tableCreateStatement));
+                          tableCreateStatement +
+                          "    AND " + tableParametersCql()));
 
         String dropStatement = "ALTER TABLE " + KEYSPACE_PER_TEST + "." + table + " DROP v3 USING TIMESTAMP 1589286942065000;";
 
         execute(dropStatement);
 
+        String tableCreateStatementAfterDrop = "CREATE TABLE " + KEYSPACE_PER_TEST + "." + table + " (\n" +
+                                      "    pk1 text,\n" +
+                                      "    pk2 int,\n" +
+                                      "    c int,\n" +
+                                      "    s decimal static,\n" +
+                                      "    v1 text,\n" +
+                                      "    v2 int,\n" +
+                                      "    PRIMARY KEY ((pk1, pk2), c)\n" +
+                                      ") WITH ID = " + id.toLongString() + "\n" +
+                                      "    AND CLUSTERING ORDER BY (c ASC)\n";
+
         assertRowsNet(executeDescribeNet("DESCRIBE TABLE " + KEYSPACE_PER_TEST + "." + table + " WITH INTERNALS"),
                       row(KEYSPACE_PER_TEST,
                           "table",
                           table,
-                          tableCreateStatement + "\n" +
-                          dropStatement));
+                          tableCreateStatementAfterDrop +
+                          "    AND DROPPED COLUMN RECORD v3 int USING TIMESTAMP 1589286942065000" + "\n" +
+                          "    AND " + tableParametersCql()));
 
         String addStatement = "ALTER TABLE " + KEYSPACE_PER_TEST + "." + table + " ADD v3 int;";
 
@@ -540,9 +558,9 @@ public class DescribeStatementTest extends CQLTester
                       row(KEYSPACE_PER_TEST,
                           "table",
                           table,
-                          tableCreateStatement + "\n" +
-                          dropStatement + "\n" +
-                          addStatement));
+                          tableCreateStatement +
+                          "    AND DROPPED COLUMN RECORD v3 int USING TIMESTAMP 1589286942065000" + "\n" +
+                          "    AND " + tableParametersCql()));
     }
 
     @Test
@@ -600,25 +618,31 @@ public class DescribeStatementTest extends CQLTester
                                       "    v1 text,\n" +
                                       "    v2 int,\n" +
                                       "    v3 int\n" +
-                                      ") WITH ID = " + id.toLongString() + "\n" +
-                                      "    AND " + tableParametersCql();
-
-        assertRowsNet(executeDescribeNet("DESCRIBE TABLE " + KEYSPACE_PER_TEST + "." + table + " WITH INTERNALS"),
-                      row(KEYSPACE_PER_TEST,
-                          "table",
-                          table,
-                          tableCreateStatement));
-
-        String dropStatement = "ALTER TABLE " + KEYSPACE_PER_TEST + "." + table + " DROP v3 USING TIMESTAMP 1589286942065000;";
-
-        execute(dropStatement);
+                                      ") WITH ID = " + id.toLongString();
 
         assertRowsNet(executeDescribeNet("DESCRIBE TABLE " + KEYSPACE_PER_TEST + "." + table + " WITH INTERNALS"),
                       row(KEYSPACE_PER_TEST,
                           "table",
                           table,
                           tableCreateStatement + "\n" +
-                          dropStatement));
+                          "    AND " + tableParametersCql()));
+        String dropStatement = "ALTER TABLE " + KEYSPACE_PER_TEST + "." + table + " DROP v3 USING TIMESTAMP 1589286942065000;";
+
+        execute(dropStatement);
+
+        String tableCreateStatementAfterDrop = "CREATE TABLE " + KEYSPACE_PER_TEST + "." + table + " (\n" +
+                                      "    pk text PRIMARY KEY,\n" +
+                                      "    v1 text,\n" +
+                                      "    v2 int\n" +
+                                      ") WITH ID = " + id.toLongString();
+
+        assertRowsNet(executeDescribeNet("DESCRIBE TABLE " + KEYSPACE_PER_TEST + "." + table + " WITH INTERNALS"),
+                      row(KEYSPACE_PER_TEST,
+                          "table",
+                          table,
+                          tableCreateStatementAfterDrop + "\n" +
+                          "    AND DROPPED COLUMN RECORD v3 int USING TIMESTAMP 1589286942065000" + "\n" +
+                          "    AND " + tableParametersCql()));
 
         String tableCreateStatementWithoutDroppedColumn = "CREATE TABLE " + KEYSPACE_PER_TEST + "." + table + " (\n" +
                                                           "    pk text PRIMARY KEY,\n" +
@@ -814,8 +838,8 @@ public class DescribeStatementTest extends CQLTester
     public void testDescribeWithCustomIndex() throws Throwable
     {
         String table = createTable(KEYSPACE_PER_TEST, "CREATE TABLE %s (id int PRIMARY KEY, value text);");
-        String indexWithoutOptions = createIndex(KEYSPACE_PER_TEST, "CREATE CUSTOM INDEX ON %s(value) USING 'org.apache.cassandra.index.sasi.SASIIndex';");
-        String indexWithOptions = createIndex(KEYSPACE_PER_TEST, "CREATE CUSTOM INDEX ON %s(value) USING 'org.apache.cassandra.index.sasi.SASIIndex' WITH OPTIONS = {'is_literal': 'false'};");
+        String indexWithoutOptions = createIndex(KEYSPACE_PER_TEST, "CREATE CUSTOM INDEX ON %s(value) USING 'org.apache.cassandra.index.StubIndex';");
+        String indexWithOptions = createIndex(KEYSPACE_PER_TEST, "CREATE CUSTOM INDEX ON %s(value) USING 'org.apache.cassandra.index.StubIndex' WITH OPTIONS = {'is_literal': 'false'};");
 
         String expectedKeyspaceStmt = "CREATE KEYSPACE " + KEYSPACE_PER_TEST +
                                       " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '1'}" +
@@ -827,8 +851,8 @@ public class DescribeStatementTest extends CQLTester
                                    "    value text\n" +
                                    ") WITH " + tableParametersCql();
 
-        String expectedIndexStmtWithoutOptions = "CREATE CUSTOM INDEX " + indexWithoutOptions + " ON " + KEYSPACE_PER_TEST + "." + table + " (value) USING 'org.apache.cassandra.index.sasi.SASIIndex';";
-        String expectedIndexStmtWithOptions = "CREATE CUSTOM INDEX " + indexWithOptions + " ON " + KEYSPACE_PER_TEST + "." + table + " (value) USING 'org.apache.cassandra.index.sasi.SASIIndex' WITH OPTIONS = {'is_literal': 'false'};";
+        String expectedIndexStmtWithoutOptions = "CREATE CUSTOM INDEX " + indexWithoutOptions + " ON " + KEYSPACE_PER_TEST + "." + table + " (value) USING 'org.apache.cassandra.index.StubIndex';";
+        String expectedIndexStmtWithOptions = "CREATE CUSTOM INDEX " + indexWithOptions + " ON " + KEYSPACE_PER_TEST + "." + table + " (value) USING 'org.apache.cassandra.index.StubIndex' WITH OPTIONS = {'is_literal': 'false'};";
 
         assertRowsNet(executeDescribeNet("DESCRIBE KEYSPACE " + KEYSPACE_PER_TEST),
                       row(KEYSPACE_PER_TEST, "keyspace", KEYSPACE_PER_TEST, expectedKeyspaceStmt),
@@ -1241,7 +1265,7 @@ public class DescribeStatementTest extends CQLTester
                "    textcol text,\n" +
                "    timestampcol timestamp,\n" +
                "    tinyintcol tinyint,\n" +
-               "    tuplecol frozen<tuple<text, int, frozen<tuple<timestamp>>>>,\n" +
+               "    tuplecol tuple<text, int, tuple<timestamp>>,\n" +
                "    uuidcol uuid,\n" +
                "    varcharcol text,\n" +
                "    varintcol varint,\n" +
@@ -1311,23 +1335,34 @@ public class DescribeStatementTest extends CQLTester
 
     private static String tableParametersCql(String comment)
     {
+        // In compatibility mode (pre-5.0), some properties differ
+        boolean isCompatibilityMode = DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5);
+
+        String memtableFormat = DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1
+                                ? "    AND memtable = {}\n"
+                                : "    AND memtable = 'default'\n";
+
+        // allow_auto_snapshot and incremental_backups are not present in pre-5.0 compatibility mode
+        String autoSnapshot = isCompatibilityMode ? "" : "    AND allow_auto_snapshot = true\n";
+        String incrementalBackups = isCompatibilityMode ? "" : "    AND incremental_backups = true\n";
+
         if (!DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
         {
             return "additional_write_policy = '99p'\n" +
-                   "    AND allow_auto_snapshot = true\n" +
+                   autoSnapshot +
                    "    AND bloom_filter_fp_chance = 0.01\n" +
                    "    AND caching = {'keys': 'ALL', 'rows_per_partition': 'NONE'}\n" +
                    "    AND cdc = false\n" +
                    "    AND comment = '" + comment + "'\n" +
                    "    AND compaction = " + cqlQuoted(CompactionParams.DEFAULT.asMap()) + "\n" +
-                   "    AND compression = {'chunk_length_in_kb': '16', 'class': 'org.apache.cassandra.io.compress.LZ4Compressor'}\n" +
-                   "    AND memtable = 'default'\n" +
+                   "    AND compression = {'chunk_length_in_kb': '16', 'class': '" + defaultCompressorClassName() + "'}\n" +
+                   memtableFormat +
                    "    AND crc_check_chance = 1.0\n" +
                    "    AND fast_path = 'keyspace'\n" +
                    "    AND default_time_to_live = 0\n" +
                    "    AND extensions = {}\n" +
                    "    AND gc_grace_seconds = 864000\n" +
-                   "    AND incremental_backups = true\n" +
+                   incrementalBackups +
                    "    AND max_index_interval = 2048\n" +
                    "    AND memtable_flush_period_in_ms = 0\n" +
                    "    AND min_index_interval = 128\n" +
@@ -1339,20 +1374,20 @@ public class DescribeStatementTest extends CQLTester
         else
         {
             return "additional_write_policy = '99p'\n" +
-                   "    AND allow_auto_snapshot = true\n" +
+                   autoSnapshot +
                    "    AND bloom_filter_fp_chance = 0.01\n" +
                    "    AND caching = {'keys': 'ALL', 'rows_per_partition': 'NONE'}\n" +
                    "    AND cdc = false\n" +
                    "    AND comment = ''\n" +
                    "    AND compaction = " + cqlQuoted(CompactionParams.DEFAULT.asMap()) + "\n" +
-                   "    AND compression = {'chunk_length_in_kb': '16', 'class': 'org.apache.cassandra.io.compress.LZ4Compressor'}\n" +
-                   "    AND memtable = 'default'\n" +
+                   "    AND compression = {'chunk_length_in_kb': '16', 'class': '" + defaultCompressorClassName() + "'}\n" +
+                   memtableFormat +
                    "    AND crc_check_chance = 1.0\n" +
                    "    AND fast_path = 'keyspace'\n" +
                    "    AND default_time_to_live = 0\n" +
                    "    AND extensions = {}\n" +
                    "    AND gc_grace_seconds = 864000\n" +
-                   "    AND incremental_backups = true\n" +
+                   incrementalBackups +
                    "    AND max_index_interval = 2048\n" +
                    "    AND memtable_flush_period_in_ms = 0\n" +
                    "    AND min_index_interval = 128\n" +
@@ -1371,21 +1406,32 @@ public class DescribeStatementTest extends CQLTester
 
     private static String mvParametersCql()
     {
+        // In compatibility mode (pre-5.0), some properties differ
+        boolean isCompatibilityMode = DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5);
+
+        String memtableFormat = DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1
+                                ? "    AND memtable = {}\n"
+                                : "    AND memtable = 'default'\n";
+
+        // allow_auto_snapshot and incremental_backups are not present in pre-5.0 compatibility mode
+        String autoSnapshot = isCompatibilityMode ? "" : "    AND allow_auto_snapshot = true\n";
+        String incrementalBackups = isCompatibilityMode ? "" : "    AND incremental_backups = true\n";
+
         if (!DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
         {
             return "additional_write_policy = '99p'\n" +
-                   "    AND allow_auto_snapshot = true\n" +
+                   autoSnapshot +
                    "    AND bloom_filter_fp_chance = 0.01\n" +
                    "    AND caching = {'keys': 'ALL', 'rows_per_partition': 'NONE'}\n" +
                    "    AND cdc = false\n" +
                    "    AND comment = ''\n" +
                    "    AND compaction = " + cqlQuoted(CompactionParams.DEFAULT.asMap()) + "\n" +
-                   "    AND compression = {'chunk_length_in_kb': '16', 'class': 'org.apache.cassandra.io.compress.LZ4Compressor'}\n" +
-                   "    AND memtable = 'default'\n" +
+                   "    AND compression = {'chunk_length_in_kb': '16', 'class': '" + defaultCompressorClassName() + "'}\n" +
+                   memtableFormat +
                    "    AND crc_check_chance = 1.0\n" +
                    "    AND extensions = {}\n" +
                    "    AND gc_grace_seconds = 864000\n" +
-                   "    AND incremental_backups = true\n" +
+                   incrementalBackups +
                    "    AND max_index_interval = 2048\n" +
                    "    AND memtable_flush_period_in_ms = 0\n" +
                    "    AND min_index_interval = 128\n" +
@@ -1395,18 +1441,18 @@ public class DescribeStatementTest extends CQLTester
         else
         {
             return "additional_write_policy = '99p'\n" +
-                   "    AND allow_auto_snapshot = true\n" +
+                   autoSnapshot +
                    "    AND bloom_filter_fp_chance = 0.01\n" +
                    "    AND caching = {'keys': 'ALL', 'rows_per_partition': 'NONE'}\n" +
                    "    AND cdc = false\n" +
                    "    AND comment = ''\n" +
                    "    AND compaction = " + cqlQuoted(CompactionParams.DEFAULT.asMap()) + "\n" +
-                   "    AND compression = {'chunk_length_in_kb': '16', 'class': 'org.apache.cassandra.io.compress.LZ4Compressor'}\n" +
-                   "    AND memtable = 'default'\n" +
+                   "    AND compression = {'chunk_length_in_kb': '16', 'class': '" + defaultCompressorClassName() + "'}\n" +
+                   memtableFormat +
                    "    AND crc_check_chance = 1.0\n" +
                    "    AND extensions = {}\n" +
                    "    AND gc_grace_seconds = 864000\n" +
-                   "    AND incremental_backups = true\n" +
+                   incrementalBackups +
                    "    AND max_index_interval = 2048\n" +
                    "    AND memtable_flush_period_in_ms = 0\n" +
                    "    AND min_index_interval = 128\n" +

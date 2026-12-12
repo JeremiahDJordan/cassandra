@@ -26,6 +26,7 @@ import java.util.Set;
 import java.util.StringTokenizer;
 
 import com.google.common.base.Joiner;
+import com.google.common.base.Preconditions;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -55,6 +56,7 @@ public class RepairOption
     public static final String HOSTS_KEY = "hosts";
     public static final String TRACE_KEY = "trace";
     public static final String SUB_RANGE_REPAIR_KEY = "sub_range_repair";
+    public static final String PUSH_REPAIR_KEY = "pushRepair";
     public static final String PULL_REPAIR_KEY = "pullRepair";
     public static final String FORCE_REPAIR_KEY = "forceRepair";
     public static final String PREVIEW = "previewKind";
@@ -65,6 +67,10 @@ public class RepairOption
     public static final String NO_TOMBSTONE_PURGING = "nopurge";
     public static final String REPAIR_ACCORD_KEY = "repairAccord";
     public static final String PERMIT_NO_QUORUM_KEY = "permitNoQuorum";
+    public static final String PAXOS_ONLY_KEY = "paxosOnly";
+    public static final String OFFLINE_SERVICE = "offlineService";
+    public static final String ENTITY_ID_KEY = "entityId";
+    public static final String REPAIR_TYPE_KEY = "repairType";
 
     // we don't want to push nodes too much for repair
     public static final int MAX_JOB_THREADS = 4;
@@ -161,6 +167,11 @@ public class RepairOption
      *             <td></td>
      *         </tr>
      *         <tr>
+     *             <td>pushRepair</td>
+     *             <td>"true" if the repair should only stream data one way from local host to remote host.</td>
+     *             <td>false</td>
+     *         </tr>
+     *         <tr>
      *             <td>pullRepair</td>
      *             <td>"true" if the repair should only stream data one way from a remote host to this host.
      *             This is only allowed if exactly 2 hosts are specified along with a token range that they share.</td>
@@ -183,6 +194,24 @@ public class RepairOption
      *             that once repair completes all Accord transactions are replicated at quorum</td>
      *             <td>false</td>
      *         </tr>
+     *         <tr>
+     *             <td>offlineService</td>
+     *             <td>"true" if current repair task is executed by an offline service which has no token metadata and
+     *              it's not part of the ring. Repair should use tokens and hosts directly from repair options.</td>
+     *             <td>false</td>
+     *         </tr>
+     *         <tr>
+     *             <td>entityId</td>
+     *             <td>Opaque entity identifier set by CNDB orchestration. Not used by Cassandra internals.
+     *             Included in repair log lines for observability. Ignored when absent.</td>
+     *             <td>null</td>
+     *         </tr>
+     *         <tr>
+     *             <td>repairType</td>
+     *             <td>Source of the repair as set by CNDB (e.g. "continuous", "decommission", "on_demand").
+     *             Not used by Cassandra internals. Included in repair log lines for observability. Ignored when absent.</td>
+     *             <td>null</td>
+     *         </tr>
      *     </tbody>
      * </table>
      *
@@ -199,6 +228,7 @@ public class RepairOption
         PreviewKind previewKind = PreviewKind.valueOf(options.getOrDefault(PREVIEW, PreviewKind.NONE.toString()));
         boolean trace = Boolean.parseBoolean(options.get(TRACE_KEY));
         boolean force = Boolean.parseBoolean(options.get(FORCE_REPAIR_KEY));
+        boolean pushRepair = Boolean.parseBoolean(options.get(PUSH_REPAIR_KEY));
         boolean pullRepair = Boolean.parseBoolean(options.get(PULL_REPAIR_KEY));
         boolean ignoreUnreplicatedKeyspaces = Boolean.parseBoolean(options.get(IGNORE_UNREPLICATED_KS));
         // Default to true because historically it was a default and some tests were written to expect it
@@ -218,6 +248,11 @@ public class RepairOption
             checkArgument(!repairPaxos, "repairPaxos must be set to false for preview repairs");
             checkArgument(!repairAccord, "repairAccord must be set to false for preview repairs");
         }
+        boolean offlineService = Boolean.parseBoolean(options.get(OFFLINE_SERVICE));
+        String entityId   = options.get(ENTITY_ID_KEY);   // null if absent - no default needed
+        String repairType = options.get(REPAIR_TYPE_KEY);  // null if absent
+
+        Preconditions.checkArgument(!pullRepair || !pushRepair, "Cannot use pushRepair and pullRepair as the same time");
 
         int jobThreads = 1;
         if (options.containsKey(JOB_THREADS_KEY))
@@ -236,7 +271,10 @@ public class RepairOption
 
         boolean asymmetricSyncing = Boolean.parseBoolean(options.get(OPTIMISE_STREAMS_KEY));
 
-        RepairOption option = new RepairOption(parallelism, primaryRange, incremental, trace, jobThreads, ranges, pullRepair, force, previewKind, asymmetricSyncing, ignoreUnreplicatedKeyspaces, repairData, repairPaxos, dontPurgeTombstones, repairAccord, permitNoQuorum);
+        RepairOption option = new RepairOption(parallelism, primaryRange, incremental, trace, jobThreads, ranges,
+                                               pushRepair, pullRepair, force, previewKind, asymmetricSyncing,
+                                               ignoreUnreplicatedKeyspaces, repairData, repairPaxos, dontPurgeTombstones,
+                                               repairAccord, permitNoQuorum, offlineService, entityId, repairType);
 
         // data centers
         String dataCentersStr = options.get(DATACENTERS_KEY);
@@ -310,6 +348,7 @@ public class RepairOption
     private final boolean incremental;
     private final boolean trace;
     private final int jobThreads;
+    private final boolean pushRepair;
     private final boolean pullRepair;
     private final boolean forceRepair;
     private final PreviewKind previewKind;
@@ -320,6 +359,9 @@ public class RepairOption
     private final boolean dontPurgeTombstones;
     private final boolean repairAccord;
     private final boolean permitNoQuorum; // has an effect only for Accord at present
+    private final boolean offlineService;
+    private final String entityId;   // nullable - absent when not set by CNDB
+    private final String repairType; // nullable - e.g. "continuous", "decommission", "on_demand"
 
     private final Collection<String> columnFamilies = new HashSet<>();
     private final Collection<String> dataCenters = new HashSet<>();
@@ -328,6 +370,18 @@ public class RepairOption
 
     public RepairOption(RepairParallelism parallelism, boolean primaryRange, boolean incremental, boolean trace, int jobThreads, Collection<Range<Token>> ranges, boolean pullRepair, boolean forceRepair, PreviewKind previewKind, boolean optimiseStreams, boolean ignoreUnreplicatedKeyspaces, boolean repairData, boolean repairPaxos, boolean dontPurgeTombstones, boolean repairAccord, boolean permitNoQuorum)
     {
+        this(parallelism, primaryRange, incremental, trace, jobThreads, ranges, false, pullRepair, forceRepair, previewKind,
+             optimiseStreams, ignoreUnreplicatedKeyspaces, repairData, repairPaxos, dontPurgeTombstones, repairAccord,
+             permitNoQuorum, false, null, null);
+    }
+
+    public RepairOption(RepairParallelism parallelism, boolean primaryRange, boolean incremental, boolean trace,
+                        int jobThreads, Collection<Range<Token>> ranges, boolean pushRepair, boolean pullRepair,
+                        boolean forceRepair, PreviewKind previewKind, boolean optimiseStreams,
+                        boolean ignoreUnreplicatedKeyspaces, boolean repairData, boolean repairPaxos,
+                        boolean dontPurgeTombstones, boolean repairAccord, boolean permitNoQuorum,
+                        boolean offlineService, String entityId, String repairType)
+    {
         checkArgument(repairData || repairAccord || repairPaxos, "Repair needs to repair at least one of data, Paxos, or Accord");
         this.parallelism = parallelism;
         this.primaryRange = primaryRange;
@@ -335,6 +389,7 @@ public class RepairOption
         this.trace = trace;
         this.jobThreads = jobThreads;
         this.ranges.addAll(ranges);
+        this.pushRepair = pushRepair;
         this.pullRepair = pullRepair;
         this.forceRepair = forceRepair;
         this.previewKind = previewKind;
@@ -345,6 +400,9 @@ public class RepairOption
         this.dontPurgeTombstones = dontPurgeTombstones;
         this.repairAccord = repairAccord;
         this.permitNoQuorum = permitNoQuorum;
+        this.offlineService = offlineService;
+        this.entityId = entityId;
+        this.repairType = repairType;
     }
 
     public RepairParallelism getParallelism()
@@ -365,6 +423,16 @@ public class RepairOption
     public boolean isTraced()
     {
         return trace;
+    }
+
+    public boolean isOfflineService()
+    {
+        return offlineService;
+    }
+
+    public boolean isPushRepair()
+    {
+        return pushRepair;
     }
 
     public boolean isPullRepair()
@@ -480,6 +548,22 @@ public class RepairOption
         return !repairPaxos && !repairData && repairAccord;
     }
 
+    /**
+     * @return entity identifier supplied by CNDB at repair initiation, or null if not set
+     */
+    public String getEntityId()
+    {
+        return entityId;
+    }
+
+    /**
+     * @return repair source label supplied by CNDB (e.g. "continuous", "decommission", "on_demand"), or null if not set
+     */
+    public String getRepairType()
+    {
+        return repairType;
+    }
+
     @Override
     public String toString()
     {
@@ -493,6 +577,7 @@ public class RepairOption
                ", hosts: " + hosts +
                ", previewKind: " + previewKind +
                ", # of ranges: " + ranges.size() +
+               ", push repair: " + pushRepair +
                ", pull repair: " + pullRepair +
                ", force repair: " + forceRepair +
                ", optimise streams: "+ optimiseStreams() +
@@ -501,6 +586,9 @@ public class RepairOption
                ", repairPaxos: " + repairPaxos +
                ", dontPurgeTombstones: " + dontPurgeTombstones +
                ", repairAccord: " + repairAccord +
+               ", offline service: " + offlineService +
+               (entityId   != null ? ", entityId: "   + entityId   : "") +
+               (repairType != null ? ", repairType: " + repairType : "") +
                ')';
     }
 
@@ -516,6 +604,7 @@ public class RepairOption
         options.put(HOSTS_KEY, Joiner.on(",").join(hosts));
         options.put(TRACE_KEY, Boolean.toString(trace));
         options.put(RANGES_KEY, Joiner.on(",").join(ranges));
+        options.put(PUSH_REPAIR_KEY, Boolean.toString(pushRepair));
         options.put(PULL_REPAIR_KEY, Boolean.toString(pullRepair));
         options.put(FORCE_REPAIR_KEY, Boolean.toString(forceRepair));
         options.put(PREVIEW, previewKind.toString());
@@ -525,6 +614,7 @@ public class RepairOption
         options.put(NO_TOMBSTONE_PURGING, Boolean.toString(dontPurgeTombstones));
         options.put(REPAIR_ACCORD_KEY, Boolean.toString(repairAccord));
         options.put(PERMIT_NO_QUORUM_KEY, Boolean.toString(permitNoQuorum));
+        options.put(OFFLINE_SERVICE, Boolean.toString(offlineService));
         return options;
     }
 }

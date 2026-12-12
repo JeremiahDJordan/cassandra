@@ -20,7 +20,6 @@ package org.apache.cassandra.db.compaction.unified;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.BitSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
@@ -36,22 +35,26 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
-import org.apache.cassandra.db.compaction.CompactionInfo;
+import org.apache.cassandra.db.compaction.AbstractTableOperation;
 import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.compaction.CompactionStrategy;
+import org.apache.cassandra.db.compaction.CompactionStrategyStatistics;
+import org.apache.cassandra.db.compaction.TableOperation;
+import org.apache.cassandra.db.compaction.UnifiedCompactionStatistics;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.utils.TimeUUID;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.assertSame;
 
 @RunWith(BMUnitRunner.class)
 @BMUnitConfig(debug=true)
 @BMRule(
 name = "Get stats before task completion",
-targetClass = "org.apache.cassandra.db.compaction.ActiveCompactions",
-targetMethod = "finishCompaction",
+targetClass = "org.apache.cassandra.db.compaction.ActiveOperations",
+targetMethod = "completeOperation",
 targetLocation = "AT ENTRY",
 action = "org.apache.cassandra.db.compaction.unified.BackgroundCompactionTrackingTest.getStats()"
 )
@@ -70,41 +73,53 @@ public class BackgroundCompactionTrackingTest extends CQLTester
     }
 
     @Test
-    public void testBackgroundCompactionTracking()
+    public void testBackgroundCompactionTrackingIterators() throws InterruptedException
     {
-        testBackgroundCompactionTracking(false, 3);
+        testBackgroundCompactionTracking(false, false, 5);
     }
 
     @Test
-    public void testBackgroundCompactionTrackingParallelized()
+    public void testBackgroundCompactionTrackingIteratorsParallelized() throws InterruptedException
     {
-        testBackgroundCompactionTracking(true, 3);
+        testBackgroundCompactionTracking(true, false, 5);
     }
 
-    public void testBackgroundCompactionTracking(boolean parallelize, int shards)
+    @Test
+    public void testBackgroundCompactionTrackingCursors() throws InterruptedException
     {
-        int bytes_per_row = 5000;
-        int partitions = 5000;
-        int rows_per_partition = 10;
-        long targetSize = 1L * partitions * rows_per_partition * bytes_per_row / shards;
+        testBackgroundCompactionTracking(false, true,5);
+    }
+
+    @Test
+    public void testBackgroundCompactionTrackingCursorsParallelized() throws InterruptedException
+    {
+        testBackgroundCompactionTracking(true, true,5);
+    }
+
+    public void testBackgroundCompactionTracking(boolean parallelize, boolean useCursors, int shards) throws InterruptedException
+    {
         CompactionManager.instance.setMaximumCompactorThreads(50);
         CompactionManager.instance.setCoreCompactorThreads(50);
+        CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION.setBoolean(useCursors);
         String table = createTable(String.format("CREATE TABLE %%s (k int, t int, v blob, PRIMARY KEY (k, t))" +
-                                                 " with compression = {'enabled': false} " +
-                                                 " and compaction = {" +
+                                                 " with compaction = {" +
                                                  "'class': 'UnifiedCompactionStrategy', " +
                                                  "'parallelize_output_shards': '%s', " +
-                                                 "'base_shard_count': %d, " +
-                                                 "'min_sstable_size': '%dB', " + // to disable sharding on flush
+                                                 "'num_shards': %d, " +
+                                                 "'min_sstable_size': '1KiB', " +
+                                                 "'log': 'all', " +
                                                  "'scaling_parameters': 'T4, T7'" +
                                    "}",
-                                   parallelize, shards, targetSize));
+                                   parallelize, shards));
         ColumnFamilyStore cfs = getColumnFamilyStore(KEYSPACE, table);
         cfs.disableAutoCompaction();
+        strategy = cfs.getCompactionStrategy();
+        int partitions = 5000;
+        int rows_per_partition = 10;
 
         for (int iter = 1; iter <= 5; ++iter)
         {
-            byte [] payload = new byte[bytes_per_row];
+            byte [] payload = new byte[5000];
             new Random(42).nextBytes(payload);
             ByteBuffer b = ByteBuffer.wrap(payload);
             Set<SSTableReader> before = new HashSet<>(cfs.getLiveSSTables());
@@ -119,62 +134,68 @@ public class BackgroundCompactionTrackingTest extends CQLTester
             }
             cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
             operations = new ArrayList<>();
+            statistics = new ArrayList<>();
             Set<SSTableReader> newSSTables = new HashSet<>(cfs.getLiveSSTables());
             newSSTables.removeAll(before);
+            long totalSize = newSSTables.stream().mapToLong(SSTableReader::onDiskLength).sum();
             long uncompressedSize = newSSTables.stream().mapToLong(SSTableReader::uncompressedLength).sum();
 
             cfs.enableAutoCompaction(true); // since the trigger is hit, this initiates an L0 compaction
+            CompactionManager.instance.submitBackground(cfs).await();    // no more compactions to run, refresh stats
             cfs.disableAutoCompaction();
 
             // Check that the background compactions state is correct during the compaction
             Assert.assertTrue("Byteman rule did not fire", !operations.isEmpty());
             printStats();
-            int tasks = parallelize ? shards : 1;
-            assertEquals(tasks, operations.size());
-            TimeUUID mainOpId = null;
-            for (int i = 0; i < operations.size(); ++i)
+            assertEquals(1, operations.size());
+            var ops = operations.get(0)
+                                .stream()
+                                .filter(op -> op.metadata() == cfs.metadata())
+                                .collect(Collectors.toList());
+            assertEquals(1, ops.size());
+            var op = ops.get(0);
             {
-                BitSet seqs = new BitSet(shards);
-                int expectedSize = tasks - i;
-                final List<CompactionInfo> ops = getCompactionOps(i, cfs);
-                final int size = ops.size();
-                int finished = tasks - size;
-                assertTrue(size >= expectedSize); // some task may have not managed to close
-                for (var op : ops)
-                {
-                    final TimeUUID opIdSeq0 = op.getTaskId().withSequence(0);
-                    if (mainOpId == null)
-                        mainOpId = opIdSeq0;
-                    else
-                        assertEquals(mainOpId, opIdSeq0);
-                    seqs.set(op.getTaskId().sequence());
+                assertSame(cfs.metadata(), op.metadata());
 
-                    if (i == 0)
-                        Assert.assertEquals(uncompressedSize * 1.0 / tasks, op.getTotal(), uncompressedSize * 0.03);
-                    assertTrue("Expected:" + op.getCompleted() +"<=" + (long)(op.getTotal() * 1.03), op.getCompleted() <= op.getTotal() * 1.03);
-                    if (op.getCompleted() >= op.getTotal() * 0.97)
-                        ++finished;
-                }
-                assertTrue(finished > i);
-                assertEquals(size, seqs.cardinality());
+                assertEquals(uncompressedSize, op.total());
+                assertEquals(uncompressedSize, op.completed());
             }
+
+            var stats = statistics.get(0).get(0); // unrepaired
+            if (stats.aggregates().size() > 1)
+            {
+                var L1 = (UnifiedCompactionStatistics) stats.aggregates().get(1);
+                assertEquals(1, L1.bucket());
+                assertEquals(shards * (iter - 1), L1.numSSTables());  // pre-compaction state
+                assertEquals(totalSize * 1.0 * (iter - 1), L1.sizeInBytes(), totalSize * 0.03);
+                assertEquals(iter - 1, L1.maxOverlap());
+            }
+            var L0 = (UnifiedCompactionStatistics) stats.aggregates().get(0);
+            assertEquals(0, L0.bucket());
+            assertEquals(totalSize * 1.0, L0.sizeInBytes(), totalSize * 0.03);
+            assertEquals(uncompressedSize * 1.0, L0.tot(), uncompressedSize * 0.03);
+            assertEquals(uncompressedSize * 1.0, L0.written(), uncompressedSize * 0.03);
+            assertEquals(uncompressedSize * 1.0, L0.read(), uncompressedSize * 0.03);
+            assertEquals(1, L0.numCompactionsInProgress());
+            assertEquals(4, L0.numCompactingSSTables());
+            assertEquals(4, L0.numSSTables());
+            assertEquals(4, L0.maxOverlap());
+
             assertEquals(iter * shards, cfs.getLiveSSTables().size());
 
             // Check that the background compactions state is correct after the compaction
             operations.clear();
+            statistics.clear();
             getStats();
             printStats();
-            final List<CompactionInfo> ops = getCompactionOps(0, cfs);
-            assertEquals(0, ops.size());
+            assertEquals(0, operations.get(0).size());
+            stats = statistics.get(statistics.size() - 1).get(0); // unrepaired
+            var L1 = (UnifiedCompactionStatistics) stats.aggregates().get(0);
+            assertEquals(1, L1.bucket());
+            assertEquals(shards * iter, L1.numSSTables());  // pre-compaction state
+            assertEquals(totalSize * 1.0 * iter, L1.sizeInBytes(), totalSize * 0.03);
+            assertEquals(iter, L1.maxOverlap());
         }
-    }
-
-    private static List<CompactionInfo> getCompactionOps(int i, ColumnFamilyStore cfs)
-    {
-        return operations.get(i)
-                         .stream()
-                         .filter(op -> op.getTableMetadata() == cfs.metadata())
-                         .collect(Collectors.toList());
     }
 
     private void printStats()
@@ -182,13 +203,35 @@ public class BackgroundCompactionTrackingTest extends CQLTester
         for (int i = 0; i < operations.size(); ++i)
         {
             System.out.println(operations.get(i).stream().map(Object::toString).collect(Collectors.joining("\n")));
+            System.out.println(statistics.get(i));
         }
     }
 
     public static synchronized void getStats()
     {
-        operations.add(CompactionManager.instance.getSSTableTasks());
+        operations.add(CompactionManager.instance.getSSTableTasks()
+                                                 .stream()
+                                                 .map(BackgroundCompactionTrackingTest::snapshot)
+                                                 .collect(Collectors.toList()));
+        statistics.add(strategy.getStatistics());
     }
 
-    static List<List<CompactionInfo>> operations;
+    private static TableOperation.Progress snapshot(TableOperation.Progress progress)
+    {
+        // Take a snapshot to make sure we are capturing the values at the time ActiveOperations is called.
+        // This is to make sure we report the completed state then, and not end up okay because they were corrected
+        // when some component closed at a later time.
+        return new AbstractTableOperation.OperationProgress(progress.metadata(),
+                                                            progress.operationType(),
+                                                            progress.completed(),
+                                                            progress.total(),
+                                                            progress.unit(),
+                                                            progress.operationId(),
+                                                            progress.sstables(),
+                                                            null);
+    }
+
+    static CompactionStrategy strategy;
+    static List<List<CompactionStrategyStatistics>> statistics;
+    static List<List<TableOperation.Progress>> operations;
 }

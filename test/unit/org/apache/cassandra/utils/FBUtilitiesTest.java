@@ -38,6 +38,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.Ints;
 import com.vdurmont.semver4j.Semver;
 
@@ -69,6 +70,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 public class FBUtilitiesTest
@@ -347,6 +349,15 @@ public class FBUtilitiesTest
     }
 
     @Test
+    public void testPrettyPrintMemoryNoModifier()
+    {
+        for (long v : ImmutableList.of(0, 1, 8, 15, 60, 125, 980, 1000, 1023, -1, -15, -1023))
+        {
+            assertEquals(v + "B", FBUtilities.prettyPrintMemory(v));
+        }
+    }
+
+    @Test
     public void testPrettyPrintAndParse()
     {
         String[] tests = new String[]{
@@ -490,5 +501,11 @@ public class FBUtilitiesTest
         Semver kernelVersion = FBUtilities.getKernelVersion();
         assertThat(kernelVersion).isGreaterThan(new Semver("0.0.0", Semver.SemverType.LOOSE));
         assertThat(kernelVersion).isLessThan(new Semver("100.0.0", Semver.SemverType.LOOSE));
+    }
+    
+    public void testDebug()
+    {
+        String trace = FBUtilities.Debug.getStackTrace();
+        assertTrue(trace.contains("testDebug"));
     }
 }

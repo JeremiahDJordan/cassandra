@@ -22,17 +22,25 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.UnaryOperator;
+
+import com.google.common.collect.ImmutableList;
 
 import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
 import org.apache.cassandra.cql3.CQL3Type;
-import org.apache.cassandra.cql3.CQLStatement;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.Constants;
 import org.apache.cassandra.cql3.FieldIdentifier;
 import org.apache.cassandra.cql3.UTName;
+import org.apache.cassandra.cql3.statements.RawKeyspaceAwareStatement;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.UserType;
+import org.apache.cassandra.index.internal.CassandraIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.TableMetadata;
@@ -42,6 +50,7 @@ import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
 import org.apache.cassandra.transport.Event.SchemaChange.Target;
+import org.apache.cassandra.utils.Collections3;
 
 import static com.google.common.collect.Iterables.any;
 import static com.google.common.collect.Iterables.filter;
@@ -56,9 +65,9 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
     protected final String typeName;
     protected final boolean ifExists;
 
-    public AlterTypeStatement(String keyspaceName, String typeName, boolean ifExists)
+    public AlterTypeStatement(String queryString, String keyspaceName, String typeName, boolean ifExists)
     {
-        super(keyspaceName);
+        super(queryString, keyspaceName);
         this.ifExists = ifExists;
         this.typeName = typeName;
     }
@@ -90,7 +99,13 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
             return schema;
         }
 
-        return schema.withAddedOrUpdated(keyspace.withUpdatedUserType(apply(keyspace, type)));
+        UserType updated = apply(keyspace, type);
+        CreateTypeStatement.validate(updated);
+
+        KeyspaceMetadata newKeyspace = keyspace.withUpdatedUserType(updated);
+        newKeyspace.validate(state, keyspace);
+
+        return schema.withAddedOrUpdated(newKeyspace);
     }
 
     abstract UserType apply(KeyspaceMetadata keyspace, UserType type);
@@ -106,6 +121,13 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
         return String.format("%s (%s, %s)", getClass().getSimpleName(), keyspaceName, typeName);
     }
 
+    // CNDB-14199: the method is needed for CNDB
+    public boolean containsDateRangeTypeColumn()
+    {
+        // Classes that need this method exposed have to override it
+        return false;
+    }
+
     private static final class AddField extends AlterTypeStatement
     {
         private final FieldIdentifier fieldName;
@@ -114,9 +136,10 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
 
         private ClientState state;
 
-        private AddField(String keyspaceName, String typeName, FieldIdentifier fieldName, CQL3Type.Raw type, boolean ifExists, boolean ifFieldNotExists)
+        private AddField(String queryString, String keyspaceName, String typeName,
+                         FieldIdentifier fieldName, CQL3Type.Raw type, boolean ifExists, boolean ifFieldNotExists)
         {
-            super(keyspaceName, typeName, ifExists);
+            super(queryString, keyspaceName, typeName, ifExists);
             this.fieldName = fieldName;
             this.ifFieldNotExists = ifFieldNotExists;
             this.type = type;
@@ -164,13 +187,26 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
                           String.join(", ", transform(tablesWithTypeInPartitionKey, TableMetadata::toString)));
             }
 
+            Collection<String> indexesWithTypeInKey = findIndexesReferencingTypeInKey(keyspace, userType);
+            if (!indexesWithTypeInKey.isEmpty())
+            {
+                throw ire("Cannot add new field %s of type %s to user type %s as the type is being used in the keys of the following indexes: %s. " +
+                          "Drop the indexes, alter the type and create the indexes again",
+                          fieldName, type, userType.getCqlTypeName(), String.join(", ", indexesWithTypeInKey));
+            }
+
             Guardrails.fieldsPerUDT.guard(userType.size() + 1, userType.getNameAsString(), false, state);
             type.validate(state, "Field " + fieldName);
 
-            List<FieldIdentifier> fieldNames = new ArrayList<>(userType.fieldNames()); fieldNames.add(fieldName);
-            List<AbstractType<?>> fieldTypes = new ArrayList<>(userType.fieldTypes()); fieldTypes.add(fieldType);
-
+            ImmutableList<FieldIdentifier> fieldNames = Collections3.withAppended(userType.fieldNames(), fieldName);
+            ImmutableList<AbstractType<?>> fieldTypes = Collections3.withAppended(userType.fieldTypes(), fieldType);
             return new UserType(keyspaceName, userType.name, fieldNames, fieldTypes, true);
+        }
+
+        @Override
+        public boolean containsDateRangeTypeColumn()
+        {
+            return type.isDateRange();
         }
 
         private static Collection<TableMetadata> findTablesReferencingTypeInPartitionKey(KeyspaceMetadata keyspace, UserType userType)
@@ -181,6 +217,29 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
                   .forEach(tables::add);
             return tables;
         }
+
+        /**
+         * The indexes whose keys have values of the type, which they encode with the type they were created with:
+         * storage-attached indexes on a table with the type in its clustering, and legacy indexes keyed by values of
+         * the type.
+         */
+        private static Collection<String> findIndexesReferencingTypeInKey(KeyspaceMetadata keyspace, UserType userType)
+        {
+            Collection<String> indexes = new ArrayList<>();
+            for (TableMetadata table : keyspace.tables)
+            {
+                boolean typeInClustering = any(table.clusteringColumns(), column -> column.type.referencesUserType(userType.name));
+                for (IndexMetadata index : table.indexes)
+                {
+                    boolean inKey = index.isCustom()
+                                    ? typeInClustering && StorageAttachedIndex.isStorageAttachedIndexClass(index.getIndexClassName())
+                                    : CassandraIndex.indexCfsMetadata(table, index).partitionKeyType.referencesUserType(userType.name);
+                    if (inKey)
+                        indexes.add(ColumnIdentifier.maybeQuote(index.name) + " on " + table);
+                }
+            }
+            return indexes;
+        }
     }
 
     private static final class RenameFields extends AlterTypeStatement
@@ -188,9 +247,10 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
         private final Map<FieldIdentifier, FieldIdentifier> renamedFields;
         private final boolean ifFieldExists;
 
-        private RenameFields(String keyspaceName, String typeName, Map<FieldIdentifier, FieldIdentifier> renamedFields, boolean ifExists, boolean ifFieldExists)
+        private RenameFields(String queryString, String keyspaceName, String typeName,
+                             Map<FieldIdentifier, FieldIdentifier> renamedFields, boolean ifExists, boolean ifFieldExists)
         {
-            super(keyspaceName, typeName, ifExists);
+            super(queryString, keyspaceName, typeName, ifExists);
             this.ifFieldExists = ifFieldExists;
             this.renamedFields = renamedFields;
         }
@@ -243,9 +303,9 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
 
     private static final class AlterField extends AlterTypeStatement
     {
-        private AlterField(String keyspaceName, String typeName, boolean ifExists)
+        private AlterField(String queryString, String keyspaceName, String typeName, boolean ifExists)
         {
-            super(keyspaceName, typeName, ifExists);
+            super(queryString, keyspaceName, typeName, ifExists);
         }
 
         @Override
@@ -260,7 +320,7 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
         }
     }
 
-    public static final class Raw extends CQLStatement.Raw
+    public static final class Raw extends RawKeyspaceAwareStatement<AlterTypeStatement>
     {
         private enum Kind
         {
@@ -287,16 +347,20 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
             this.name = name;
         }
 
-        public AlterTypeStatement prepare(ClientState state)
+        @Override
+        public AlterTypeStatement prepare(ClientState state, UnaryOperator<String> keyspaceMapper)
         {
-            String keyspaceName = name.hasKeyspace() ? name.getKeyspace() : state.getKeyspace();
+            String keyspaceName = keyspaceMapper.apply(name.hasKeyspace() ? name.getKeyspace() : state.getKeyspace());
             String typeName = name.getStringTypeName();
 
             switch (kind)
             {
-                case     ADD_FIELD: return new AddField(keyspaceName, typeName, newFieldName, newFieldType, ifExists, ifFieldNotExists);
-                case RENAME_FIELDS: return new RenameFields(keyspaceName, typeName, renamedFields, ifExists, ifFieldExists);
-                case   ALTER_FIELD: return new AlterField(keyspaceName, typeName, ifExists);
+                case     ADD_FIELD:
+                    if (keyspaceMapper != Constants.IDENTITY_STRING_MAPPER)
+                        newFieldType.forEachUserType(utName -> utName.updateKeyspaceIfDefined(keyspaceMapper));
+                    return new AddField(rawCQLStatement, keyspaceName, typeName, newFieldName, newFieldType, ifExists, ifFieldNotExists);
+                case RENAME_FIELDS: return new RenameFields(rawCQLStatement, keyspaceName, typeName, renamedFields, ifExists, ifFieldExists);
+                case   ALTER_FIELD: return new AlterField(rawCQLStatement, keyspaceName, typeName, ifExists);
             }
 
             throw new AssertionError();

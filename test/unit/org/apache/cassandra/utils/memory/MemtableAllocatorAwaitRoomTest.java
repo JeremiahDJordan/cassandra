@@ -15,9 +15,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+
 package org.apache.cassandra.utils.memory;
 
 import java.util.concurrent.TimeUnit;
+
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 import org.junit.BeforeClass;
 import org.junit.Test;

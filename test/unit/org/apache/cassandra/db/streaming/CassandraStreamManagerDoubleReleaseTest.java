@@ -244,7 +244,7 @@ public class CassandraStreamManagerDoubleReleaseTest
             return;
         for (OutgoingStream stream : streams)
         {
-            Ref<SSTableReader> ref = CassandraOutgoingFile.fromStream(stream).getRef();
+            Ref<? extends SSTableReader> ref = CassandraOutgoingFile.fromStream(stream).getRef();
             ref.release();
         }
     }

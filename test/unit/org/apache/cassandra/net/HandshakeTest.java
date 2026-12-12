@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -45,16 +46,20 @@ import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.gms.GossipDigestSyn;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.OutboundConnectionInitiator.Result.MessagingSuccess;
+import org.apache.cassandra.net.OutboundConnectionInitiator.Result.StreamingSuccess;
 import org.apache.cassandra.security.DefaultSslContextFactory;
 import org.apache.cassandra.transport.TlsTestUtils;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 
+import io.netty.buffer.Unpooled;
 import io.netty.channel.EventLoop;
+import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.concurrent.Future;
 
 import static org.apache.cassandra.config.EncryptionOptions.ClientEncryptionOptions.ClientAuth.NOT_REQUIRED;
 import static org.apache.cassandra.config.EncryptionOptions.ClientEncryptionOptions.ClientAuth.REQUIRED;
 import static org.apache.cassandra.net.ConnectionType.SMALL_MESSAGES;
+import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.MessagingService.current_version;
 import static org.apache.cassandra.net.MessagingService.minimum_version;
 import static org.apache.cassandra.net.OutboundConnectionInitiator.Result;
@@ -95,6 +100,29 @@ public class HandshakeTest
         handshakeEx = null;
     }
 
+    @Test
+    public void testTimeoutWithoutFirstMessageClosesConnection()
+    {
+        InboundConnectionSettings settings = new InboundConnectionSettings();
+        EmbeddedChannel channel = new EmbeddedChannel(new InboundConnectionInitiator.Handler(settings));
+        // part of a first message
+        channel.writeInbound(Unpooled.wrappedBuffer(new byte[]{ 1, 2, 3 }));
+        assertTrue(channel.isOpen());
+        channel.advanceTimeBy(HandshakeProtocol.TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+        channel.runScheduledPendingTasks();
+        assertFalse(channel.isOpen());
+    }
+
+    @Test
+    public void testTimeoutCancelledWhenHandlerRemoved()
+    {
+        InboundConnectionInitiator.Handler handler = new InboundConnectionInitiator.Handler(new InboundConnectionSettings());
+        EmbeddedChannel channel = new EmbeddedChannel(handler);
+        // as the pipeline does when the channel closes; EmbeddedChannel#close cancels every scheduled task itself
+        channel.pipeline().remove(handler);
+        Assert.assertEquals(-1, channel.runScheduledPendingTasks());
+    }
+
     private Result handshake(int outMin, int outMax) throws ExecutionException, InterruptedException
     {
         return handshake(new AcceptVersions(outMin, outMax), null);
@@ -127,6 +155,72 @@ public class HandshakeTest
         }
     }
 
+    private Result streamingHandshake(int outMin, int outMax, int inMin, int inMax) throws ExecutionException, InterruptedException
+    {
+        InboundSockets inbound = new InboundSockets(new InboundConnectionSettings().withAcceptStreaming(new AcceptVersions(inMin, inMax)));
+        try
+        {
+            inbound.open();
+            InetAddressAndPort endpoint = inbound.sockets().stream().map(s -> s.settings.bindAddress).findFirst().get();
+            EventLoop eventLoop = factory.defaultGroup().next();
+            Future<Result<StreamingSuccess>> future =
+            initiateStreaming(eventLoop,
+                              new OutboundConnectionSettings(endpoint)
+                                                    .withAcceptVersions(new AcceptVersions(outMin, outMax))
+                                                    .withDefaults(ConnectionCategory.STREAMING),
+                              SslFallbackConnectionType.SERVER_CONFIG);
+            return future.get(20, TimeUnit.SECONDS);
+        }
+        catch (TimeoutException e)
+        {
+            throw new RuntimeException(e);
+        }
+        finally
+        {
+            inbound.close().await(1L, TimeUnit.SECONDS);
+        }
+    }
+
+    private static int latestStreamingVersionBeforeCurrent()
+    {
+        List<MessagingService.Version> versions = MessagingService.Version.supportedVersions();
+        int previousVersion = -1;
+        for (MessagingService.Version version : versions)
+        {
+            if (version.value >= VERSION_40 && version.value < current_version)
+                previousVersion = version.value;
+        }
+        Assert.assertTrue(previousVersion >= VERSION_40);
+        return previousVersion;
+    }
+
+    @Test
+    public void testStreamingNegotiatesCommonVersion() throws InterruptedException, ExecutionException
+    {
+        int previousVersion = latestStreamingVersionBeforeCurrent();
+        Result result = streamingHandshake(VERSION_40, current_version, VERSION_40, previousVersion);
+        Assert.assertEquals(Result.Outcome.SUCCESS, result.outcome);
+        Assert.assertEquals(previousVersion, result.success().messagingVersion);
+        result.success().channel.close();
+    }
+
+    @Test
+    public void testStreamingNegotiatesCommonVersionReversed() throws InterruptedException, ExecutionException
+    {
+        int previousVersion = latestStreamingVersionBeforeCurrent();
+        Result result = streamingHandshake(VERSION_40, previousVersion, VERSION_40, current_version);
+        Assert.assertEquals(Result.Outcome.SUCCESS, result.outcome);
+        Assert.assertEquals(previousVersion, result.success().messagingVersion);
+        result.success().channel.close();
+    }
+
+    @Test
+    public void testStreamingIncompatibleVersions() throws InterruptedException, ExecutionException
+    {
+        int previousVersion = latestStreamingVersionBeforeCurrent();
+        Result result = streamingHandshake(current_version, current_version, VERSION_40, previousVersion);
+        Assert.assertEquals(Result.Outcome.INCOMPATIBLE, result.outcome);
+    }
 
     @Test
     public void testBothCurrentVersion() throws InterruptedException, ExecutionException

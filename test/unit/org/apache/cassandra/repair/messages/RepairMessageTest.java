@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.repair.messages;
 
+import java.util.UUID;
+
 import org.assertj.core.api.Assertions;
 import org.junit.Before;
 import org.junit.Test;
@@ -26,8 +28,11 @@ import org.mockito.Mockito;
 import org.mockito.stubbing.Answer;
 
 import org.apache.cassandra.concurrent.ScheduledExecutorPlus;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.RequestFailure;
+import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.IGossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.RepairMetrics;
@@ -51,7 +56,7 @@ import static org.apache.cassandra.test.asserts.ExtendedAssertions.assertThat;
 public class RepairMessageTest
 {
     private static final TimeUUID SESSION = new TimeUUID(0, 0);
-    private static final InetAddressAndPort ADDRESS = FBUtilities.getBroadcastAddressAndPort();
+    private static final InetAddressAndPort ADDRESS;
     private static final Answer REJECT_ALL = ignore -> {
         throw new UnsupportedOperationException();
     };
@@ -67,6 +72,9 @@ public class RepairMessageTest
         DatabaseDescriptor.daemonInitialization();
         ClusterMetadataService.unsetInstance();
         ClusterMetadataService.setInstance(StubClusterMetadataService.forTesting());
+        ADDRESS = FBUtilities.getBroadcastAddressAndPort();
+        // this will initialize Nodes.local() with RELEASE_VERSION
+        Gossiper.instance.initializeNodeUnsafe(ADDRESS, UUID.randomUUID(), 1);
         RepairMetrics.init();
     }
 
@@ -119,6 +127,34 @@ public class RepairMessageTest
             callback.onFailure(ADDRESS, RequestFailure.UNKNOWN);
             assertMetrics(maxRetries, false, true);
         });
+    }
+
+    @Test
+    public void errorHandlingWithUnknownPeerReturnsNoneByDefault() throws Exception
+    {
+        InetAddressAndPort unknownPeer = InetAddressAndPort.getByName("127.0.0.3");
+        // VALIDATION_REQ has a timeout version, so with unknown peer version it returns NONE
+        RepairMessage.ErrorHandling result = RepairMessage.errorHandlingSupported(ctx(), unknownPeer, Verb.VALIDATION_REQ, SESSION);
+        Assertions.assertThat(result).isEqualTo(RepairMessage.ErrorHandling.NONE);
+    }
+
+    @Test
+    public void errorHandlingWithUnknownPeerReturnsRetryWhenPropertySet() throws Exception
+    {
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.REPAIR_ALWAYS_CONSIDER_TIMEOUTS_SUPPORTED, true))
+        {
+            InetAddressAndPort unknownPeer = InetAddressAndPort.getByName("127.0.0.3");
+            RepairMessage.ErrorHandling result = RepairMessage.errorHandlingSupported(ctx(), unknownPeer, Verb.VALIDATION_REQ, SESSION);
+            Assertions.assertThat(result).isEqualTo(RepairMessage.ErrorHandling.RETRY);
+        }
+    }
+
+    @Test
+    public void errorHandlingWithKnownPeerIgnoresProperty() throws Exception
+    {
+        // ADDRESS is local and has a version >= SUPPORTS_RETRY, so should return RETRY regardless of property
+        RepairMessage.ErrorHandling result = RepairMessage.errorHandlingSupported(ctx(), ADDRESS, Verb.VALIDATION_REQ, SESSION);
+        Assertions.assertThat(result).isEqualTo(RepairMessage.ErrorHandling.RETRY);
     }
 
     private void assertNoRetries()

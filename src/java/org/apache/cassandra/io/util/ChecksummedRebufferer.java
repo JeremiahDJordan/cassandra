@@ -27,17 +27,17 @@ class ChecksummedRebufferer extends BufferManagingRebufferer
 {
     private final DataIntegrityMetadata.ChecksumValidator validator;
 
-    ChecksummedRebufferer(ChannelProxy channel, DataIntegrityMetadata.ChecksumValidator validator)
+    ChecksummedRebufferer(ChannelProxy channel, DataIntegrityMetadata.ChecksumValidator validator, long startOffset)
     {
-        super(new SimpleChunkReader(channel, channel.size(), BufferType.ON_HEAP, validator.chunkSize));
+        super(new SimpleChunkReader(channel, channel.size(), BufferType.ON_HEAP, validator.chunkSize, startOffset));
         this.validator = validator;
     }
 
     @Override
     public BufferHolder rebuffer(long desiredPosition)
     {
-        if (desiredPosition != offset + buffer.position())
-            validator.seek(desiredPosition);
+        // always seek: a failed validation leaves the validator past the checksum of the chunk it checked
+        validator.seek(desiredPosition);
 
         // align with buffer size, as checksums were computed in chunks of buffer size each.
         offset = alignedPosition(desiredPosition);
@@ -49,7 +49,7 @@ class ChecksummedRebufferer extends BufferManagingRebufferer
         }
         catch (IOException e)
         {
-            throw new CorruptFileException(e, channel().filePath());
+            throw new CorruptFileException(e, channel().getFile());
         }
 
         return this;

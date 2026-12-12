@@ -59,7 +59,7 @@ import org.apache.cassandra.repair.consistent.LocalSessions;
 import org.apache.cassandra.repair.messages.SyncResponse;
 import org.apache.cassandra.repair.messages.ValidationResponse;
 import org.apache.cassandra.repair.state.SessionState;
-import org.apache.cassandra.schema.SystemDistributedKeyspace;
+import org.apache.cassandra.repair.messages.RepairOption;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.consensus.migration.ConsensusTableMigration;
 import org.apache.cassandra.streaming.PreviewKind;
@@ -117,6 +117,7 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
 
     public final SessionState state;
     public final RepairParallelism parallelismDegree;
+    public final boolean pushRepair;
     public final boolean pullRepair;
 
     /** Range to repair */
@@ -130,6 +131,14 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
     public final boolean dontPurgeTombstones;
     public final boolean excludedDeadNodes;
     public final boolean permitNoQuorum;
+
+    /** Entity identifier supplied by CNDB, null when not set */
+    @Nullable
+    public final String entityId;
+
+    /** Repair type supplied by CNDB (e.g. "continuous", "on_demand"), null when not set */
+    @Nullable
+    public final String repairType;
 
     private final AtomicBoolean isFailed = new AtomicBoolean(false);
 
@@ -150,13 +159,18 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
     /**
      * Create new repair session.
      *
+     * @param ctx                  shared context
+     * @param validationScheduler  scheduler for validation tasks
      * @param parentRepairSession  the parent sessions id
      * @param commonRange          ranges to repair
      * @param excludedDeadNodes    Was the repair started for --force and were dead nodes excluded as a result
      * @param keyspace             name of keyspace
-     * @param parallelismDegree    specifies the degree of parallelism when calculating the merkle trees
-     * @param pullRepair           true if the repair should be one way (from remote host to this host and only applicable between two hosts--see RepairOption)
-     * @param repairPaxos          true if incomplete paxos operations should be completed as part of repair
+     * @param options              repair options — parallelism, push/pull, preview kind, optimise streams,
+     *                             paxos, entity context, etc. are read from here
+     * @param allReplicas          true if the repair includes all replicas of the ranges
+     * @param isIncremental        true only for genuine incremental (consistent) repair sessions, which
+     *                             manage their own snapshotting via CoordinatorSession and must not send
+     *                             SNAPSHOT_MSG. Pass false for full and preview repairs.
      * @param cfnames              names of columnfamilies
      */
     public RepairSession(SharedContext ctx,
@@ -165,33 +179,29 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
                          CommonRange commonRange,
                          boolean excludedDeadNodes,
                          String keyspace,
-                         RepairParallelism parallelismDegree,
+                         RepairOption options,
                          boolean allReplicas,
                          boolean isIncremental,
-                         boolean pullRepair,
-                         PreviewKind previewKind,
-                         boolean optimiseStreams,
-                         boolean repairData,
-                         boolean repairPaxos,
-                         boolean dontPurgeTombstones,
-                         boolean repairAccord, boolean permitNoQuorum,
                          String... cfnames)
     {
         this.ctx = ctx;
         this.validationScheduler = validationScheduler;
-        this.repairData = repairData;
-        this.repairPaxos = repairPaxos;
-        this.repairAccord = repairAccord;
-        this.permitNoQuorum = permitNoQuorum;
+        this.repairData = options.repairData();
+        this.repairPaxos = options.repairPaxos();
+        this.repairAccord = options.repairAccord();
+        this.permitNoQuorum = options.permitNoQuorum();
         assert cfnames.length > 0 : "Repairing no column families seems pointless, doesn't it";
         this.state = new SessionState(ctx, parentRepairSession, keyspace, cfnames, commonRange);
-        this.parallelismDegree = parallelismDegree;
+        this.parallelismDegree = options.getParallelism();
+        this.pushRepair = options.isPushRepair();
         this.isIncremental = isIncremental;
-        this.previewKind = previewKind;
-        this.pullRepair = pullRepair;
+        this.previewKind = options.getPreviewKind();
+        this.pullRepair = options.isPullRepair();
         this.allReplicas = allReplicas && !commonRange.hasSkippedReplicas;
-        this.optimiseStreams = optimiseStreams;
-        this.dontPurgeTombstones = dontPurgeTombstones;
+        this.optimiseStreams = options.optimiseStreams();
+        this.dontPurgeTombstones = options.dontPurgeTombstones();
+        this.entityId = options.getEntityId();
+        this.repairType = options.getRepairType();
         this.taskExecutor = new SafeExecutor(createExecutor(ctx));
         this.excludedDeadNodes = excludedDeadNodes;
     }
@@ -258,7 +268,7 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
         }
 
         String msg = String.format("Received merkle tree for %s from %s", desc.columnFamily, endpoint);
-        logger.info("{} {}", previewKind.logPrefix(getId()), msg);
+        logger.info("{} parentSession={} {}{}", previewKind.logPrefix(getId()), state.parentRepairSession, msg, entityTag());
         Tracing.traceRepair(msg);
         task.treesReceived(trees);
     }
@@ -278,9 +288,21 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
         if (task == null)
             return;
 
-        if (logger.isDebugEnabled())
-            logger.debug("{} Repair completed between {} and {} on {}", previewKind.logPrefix(getId()), nodes.coordinator, nodes.peer, desc.columnFamily);
+        if (!message.payload.success)
+            logger.info("{} parentSession={} sync FAILED between {} and {} on {}{}",
+                        previewKind.logPrefix(getId()), state.parentRepairSession,
+                        nodes.coordinator, nodes.peer, desc.columnFamily, entityTag());
+        else if (logger.isDebugEnabled())
+            logger.debug("{} parentSession={} sync completed between {} and {} on {}{}",
+                         previewKind.logPrefix(getId()), state.parentRepairSession,
+                         nodes.coordinator, nodes.peer, desc.columnFamily, entityTag());
         task.syncComplete(message.payload.success, message.payload.summaries);
+    }
+
+    @VisibleForTesting
+    public int syncingCount()
+    {
+        return syncingTasks.size();
     }
 
     @VisibleForTesting
@@ -299,6 +321,15 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
     }
 
     /**
+     * Returns " [entityId: &lt;id&gt;, repairType: &lt;type&gt;]" (with a leading space for inline log message formatting)
+     * when entityId is set, or an empty string otherwise.
+     */
+    private String entityTag()
+    {
+        return entityId != null ? " [entityId: " + entityId + ", repairType: " + repairType + ']' : "";
+    }
+
+    /**
      * Start RepairJob on given ColumnFamilies.
      *
      * This first validates if all replica are available, and if they are,
@@ -313,12 +344,12 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
         if (terminated)
             return;
 
-        logger.info("{} parentSessionId = {}: new session: will sync {} on range {} for {}.{}",
-                    previewKind.logPrefix(getId()), state.parentRepairSession, repairedNodes(), state.commonRange, state.keyspace, Arrays.toString(state.cfnames));
+        logger.info("{} parentSession={}: new session: will sync {} on range {} for {}.{}{}",
+                    previewKind.logPrefix(getId()), state.parentRepairSession, repairedNodes(), state.commonRange, state.keyspace, Arrays.toString(state.cfnames), entityTag());
         Tracing.traceRepair("Syncing range {}", state.commonRange);
         if (!previewKind.isPreview() && repairData)
         {
-            SystemDistributedKeyspace.startRepairs(getId(), state.parentRepairSession, state.keyspace, state.cfnames, state.commonRange);
+            RepairProgressReporter.instance.onRepairsStarted(getId(), state.parentRepairSession, state.keyspace, state.cfnames, state.commonRange);
         }
 
         if (state.commonRange.endpoints.isEmpty())
@@ -329,7 +360,7 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
             trySuccess(new RepairSessionResult(state.id, state.keyspace, state.commonRange.ranges, Lists.<RepairResult>newArrayList(), state.commonRange.hasSkippedReplicas));
             if (!previewKind.isPreview())
             {
-                SystemDistributedKeyspace.failRepairs(getId(), state.keyspace, state.cfnames, new RuntimeException(message));
+                RepairProgressReporter.instance.onRepairsFailed(getId(), state.keyspace, state.cfnames, new RuntimeException(message));
             }
             return;
         }
@@ -346,7 +377,7 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
                 tryFailure(e);
                 if (!previewKind.isPreview())
                 {
-                    SystemDistributedKeyspace.failRepairs(getId(), state.keyspace, state.cfnames, e);
+                    RepairProgressReporter.instance.onRepairsFailed(getId(), state.keyspace, state.cfnames, e);
                 }
                 return;
             }
@@ -357,7 +388,7 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
         List<RepairJob> jobs = new ArrayList<>(state.cfnames.length);
         for (String cfname : state.cfnames)
         {
-            RepairJob job = new RepairJob(this, cfname);
+            RepairJob job = createJob(cfname);
             // Repairs can drive forward progress for consensus migration so always check
             job.addCallback(ConsensusTableMigration.completedRepairJobHandler);
             state.register(job.state);
@@ -373,7 +404,8 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
             {
                 state.phase.success();
                 // this repair session is completed
-                logger.info("{} {}", previewKind.logPrefix(getId()), "Session completed successfully");
+                logger.info("{} parentSession={} session completed successfully on range {} for {}.{}{}",
+                            previewKind.logPrefix(getId()), state.parentRepairSession, state.commonRange, state.keyspace, Arrays.toString(state.cfnames), entityTag());
                 Tracing.traceRepair("Completed sync of range {}", state.commonRange);
                 trySuccess(new RepairSessionResult(state.id, state.keyspace, state.commonRange.ranges, results, state.commonRange.hasSkippedReplicas));
 
@@ -385,15 +417,22 @@ public class RepairSession extends AsyncFuture<RepairSessionResult> implements I
             public void onFailure(Throwable t)
             {
                 state.phase.fail(t);
-                String msg = "{} Session completed with the following error";
                 if (Throwables.anyCauseMatches(t, RepairException::shouldWarn))
-                    logger.warn(msg+ ": {}", previewKind.logPrefix(getId()), t.getMessage());
+                    logger.warn("{} parentSession={} session failed on range {} for {}.{}{}: {}",
+                                previewKind.logPrefix(getId()), state.parentRepairSession, state.commonRange, state.keyspace, Arrays.toString(state.cfnames), entityTag(), t.getMessage());
                 else
-                    logger.error(msg, previewKind.logPrefix(getId()), t);
+                    logger.error("{} parentSession={} session failed on range {} for {}.{}{}",
+                                 previewKind.logPrefix(getId()), state.parentRepairSession, state.commonRange, state.keyspace, Arrays.toString(state.cfnames), entityTag(), t);
                 Tracing.traceRepair("Session completed with the following error: {}", t);
                 forceShutdown(t);
             }
         }, taskExecutor);
+    }
+
+    @VisibleForTesting
+    protected RepairJob createJob(String columnFamily)
+    {
+        return new RepairJob(this, columnFamily);
     }
 
     public synchronized void terminate(@Nullable Throwable reason)

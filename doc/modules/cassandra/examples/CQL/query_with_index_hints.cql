@@ -20,5 +20,5 @@ CREATE INDEX birth_year_idx ON users (birth_year) USING 'sai';
 CREATE INDEX country_idx ON users (country) USING 'sai';
 
 SELECT * FROM users
-WHERE birth_year = 1981 AND country = 'FR'
+WHERE birth_year = 1981 AND country = 'FR' ALLOW FILTERING
 WITH included_indexes = {birth_year_idx} AND excluded_indexes = {country_idx};

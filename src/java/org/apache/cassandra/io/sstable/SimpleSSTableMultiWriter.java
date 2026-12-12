@@ -32,6 +32,7 @@ import org.apache.cassandra.io.sstable.format.SSTableWriter;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadataRef;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 
 public class SimpleSSTableMultiWriter implements SSTableMultiWriter
@@ -50,9 +51,9 @@ public class SimpleSSTableMultiWriter implements SSTableMultiWriter
         writer.append(partition);
     }
 
-    public Collection<SSTableReader> finish(boolean openResult)
+    public Collection<SSTableReader> finish(boolean openResult, StorageHandler storageHandler)
     {
-        return Collections.singleton(writer.finish(openResult));
+        return Collections.singleton(writer.finish(openResult, storageHandler));
     }
 
     public Collection<SSTableReader> finished()
@@ -60,10 +61,9 @@ public class SimpleSSTableMultiWriter implements SSTableMultiWriter
         return Collections.singleton(writer.finished());
     }
 
-    public SSTableMultiWriter setOpenResult(boolean openResult)
+    public void openResult(StorageHandler storageHandler)
     {
-        writer.setOpenResult(openResult);
-        return this;
+        writer.openResult(storageHandler);
     }
 
     public String getFilename()
@@ -86,6 +86,11 @@ public class SimpleSSTableMultiWriter implements SSTableMultiWriter
         return writer.getTotalRows();
     }
 
+    public int getSegmentCount()
+    {
+        return 1;
+    }
+
     public TableId getTableId()
     {
         return writer.metadata().id;
@@ -98,7 +103,7 @@ public class SimpleSSTableMultiWriter implements SSTableMultiWriter
 
     public Throwable abort(Throwable accumulate)
     {
-        txn.untrackNew(writer);
+        accumulate = Throwables.perform(accumulate, () -> txn.untrackNew(writer));
         return writer.abort(accumulate);
     }
 

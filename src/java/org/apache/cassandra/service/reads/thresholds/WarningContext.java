@@ -17,7 +17,6 @@
  */
 package org.apache.cassandra.service.reads.thresholds;
 
-import java.util.Collections;
 import java.util.EnumSet;
 import java.util.Map;
 import java.util.Set;
@@ -40,7 +39,15 @@ public class WarningContext
 
     public static boolean isSupported(Set<ParamType> keys)
     {
-        return !Collections.disjoint(keys, SUPPORTED);
+        // a response has few params, so check them against the supported set rather than the other way round
+        if (keys.isEmpty())
+            return false;
+        for (ParamType key : keys)
+        {
+            if (SUPPORTED.contains(key))
+                return true;
+        }
+        return false;
     }
 
     public RequestFailure updateCounters(Map<ParamType, Object> params, InetAddressAndPort from)

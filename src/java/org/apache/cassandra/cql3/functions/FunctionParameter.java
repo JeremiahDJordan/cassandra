@@ -20,15 +20,16 @@ package org.apache.cassandra.cql3.functions;
 
 import java.util.Arrays;
 import java.util.List;
-import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.cql3.AssignmentTestable;
 import org.apache.cassandra.cql3.CQL3Type;
+import org.apache.cassandra.cql3.Constants;
 import org.apache.cassandra.cql3.selection.Selectable;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CollectionType;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.NumberType;
@@ -63,12 +64,21 @@ public interface FunctionParameter
         return arg.getCompatibleTypeIfKnown(keyspace);
     }
 
-    void validateType(FunctionName name, AssignmentTestable arg, AbstractType<?> argType);
+    void validateType(FunctionFactory factory, AssignmentTestable arg, AbstractType<?> argType);
 
     /**
      * @return whether this parameter is optional
      */
     default boolean isOptional()
+    {
+        return false;
+    }
+
+    /**
+     * @return whether the type of this parameter is the type of another argument of the function call when that type
+     * is known, rather than the type inferred from the argument of this parameter (see {@link #sameAs})
+     */
+    default boolean prefersTypeOfOtherArgument()
     {
         return false;
     }
@@ -93,15 +103,21 @@ public interface FunctionParameter
             }
 
             @Override
-            public void validateType(FunctionName name, AssignmentTestable arg, AbstractType<?> argType)
+            public void validateType(FunctionFactory factory, AssignmentTestable arg, AbstractType<?> argType)
             {
-                wrapped.validateType(name, arg, argType);
+                wrapped.validateType(factory, arg, argType);
             }
 
             @Override
             public boolean isOptional()
             {
                 return true;
+            }
+
+            @Override
+            public boolean prefersTypeOfOtherArgument()
+            {
+                return wrapped.prefersTypeOfOtherArgument();
             }
 
             @Override
@@ -117,14 +133,32 @@ public interface FunctionParameter
      */
     static FunctionParameter string()
     {
-        return fixed(CQL3Type.Native.TEXT, CQL3Type.Native.VARCHAR, CQL3Type.Native.ASCII);
+        return fixed("string", CQL3Type.Native.TEXT, CQL3Type.Native.VARCHAR, CQL3Type.Native.ASCII);
     }
 
     /**
-     * @param types the accepted data types
+     * @return a function parameter definition that accepts values that can be interpreted as floats
+     */
+    static FunctionParameter float32()
+    {
+        return fixed("float", CQL3Type.Native.FLOAT, CQL3Type.Native.DOUBLE, CQL3Type.Native.INT, CQL3Type.Native.BIGINT);
+    }
+
+    /**
+     * @param type the accepted data type
      * @return a function parameter definition that accepts values of a specific data type
      */
-    static FunctionParameter fixed(CQL3Type... types)
+    static FunctionParameter fixed(CQL3Type type)
+    {
+        return fixed(type.toString(), type);
+    }
+
+    /**
+     * @param name the name of the data type
+     * @param types the accepted data types
+     * @return a function parameter definition that accepts values of the specified data types
+     */
+    static FunctionParameter fixed(String name, CQL3Type... types)
     {
         assert types.length > 0;
 
@@ -141,21 +175,18 @@ public interface FunctionParameter
             }
 
             @Override
-            public void validateType(FunctionName name, AssignmentTestable arg, AbstractType<?> argType)
+            public void validateType(FunctionFactory factory, AssignmentTestable arg, AbstractType<?> argType)
             {
                 if (Arrays.stream(types).allMatch(t -> argType.testAssignment(t.getType()) == NOT_ASSIGNABLE))
                     throw new InvalidRequestException(format("Function %s requires an argument of type %s, " +
                                                              "but found argument %s of type %s",
-                                                             name, this, arg, argType.asCQL3Type()));
+                                                             factory, this, arg, argType.asCQL3Type()));
             }
 
             @Override
             public String toString()
             {
-                if (types.length == 1)
-                    return types[0].toString();
-
-                return '[' + Arrays.stream(types).map(Object::toString).collect(Collectors.joining("|")) + ']';
+                return name;
             }
         };
     }
@@ -179,7 +210,7 @@ public interface FunctionParameter
             }
 
             @Override
-            public void validateType(FunctionName name, AssignmentTestable arg, AbstractType<?> argType)
+            public void validateType(FunctionFactory factory, AssignmentTestable arg, AbstractType<?> argType)
             {
                 // nothing to do here, all types are accepted
             }
@@ -219,9 +250,15 @@ public interface FunctionParameter
             }
 
             @Override
-            public void validateType(FunctionName name, AssignmentTestable arg, AbstractType<?> argType)
+            public void validateType(FunctionFactory factory, AssignmentTestable arg, AbstractType<?> argType)
             {
-                parameter.validateType(name, arg, argType);
+                parameter.validateType(factory, arg, argType);
+            }
+
+            @Override
+            public boolean prefersTypeOfOtherArgument()
+            {
+                return preferOther;
             }
 
             @Override
@@ -241,12 +278,12 @@ public interface FunctionParameter
         return new FunctionParameter()
         {
             @Override
-            public void validateType(FunctionName name, AssignmentTestable arg, AbstractType<?> argType)
+            public void validateType(FunctionFactory factory, AssignmentTestable arg, AbstractType<?> argType)
             {
                 if (!argType.isCollection())
                     throw new InvalidRequestException(format("Function %s requires a collection argument, " +
                                                              "but found argument %s of type %s",
-                                                             name, arg, argType.asCQL3Type()));
+                                                             factory, arg, argType.asCQL3Type()));
             }
 
             @Override
@@ -265,7 +302,7 @@ public interface FunctionParameter
         return new FunctionParameter()
         {
             @Override
-            public void validateType(FunctionName name, AssignmentTestable arg, AbstractType<?> argType)
+            public void validateType(FunctionFactory factory, AssignmentTestable arg, AbstractType<?> argType)
             {
                 if (argType.isCollection())
                 {
@@ -276,7 +313,7 @@ public interface FunctionParameter
 
                 throw new InvalidRequestException(format("Function %s requires a set or list argument, " +
                                                          "but found argument %s of type %s",
-                                                         name, arg, argType.asCQL3Type()));
+                                                         factory, arg, argType.asCQL3Type()));
             }
 
             @Override
@@ -296,7 +333,7 @@ public interface FunctionParameter
         return new FunctionParameter()
         {
             @Override
-            public void validateType(FunctionName name, AssignmentTestable arg, AbstractType<?> argType)
+            public void validateType(FunctionFactory factory, AssignmentTestable arg, AbstractType<?> argType)
             {
                 AbstractType<?> elementType = null;
                 if (argType.isCollection())
@@ -315,7 +352,7 @@ public interface FunctionParameter
                 if (!(elementType instanceof NumberType))
                     throw new InvalidRequestException(format("Function %s requires a numeric set/list argument, " +
                                                              "but found argument %s of type %s",
-                                                             name, arg, argType.asCQL3Type()));
+                                                             factory, arg, argType.asCQL3Type()));
             }
 
             @Override
@@ -335,12 +372,12 @@ public interface FunctionParameter
         return new FunctionParameter()
         {
             @Override
-            public void validateType(FunctionName name, AssignmentTestable arg, AbstractType<?> argType)
+            public void validateType(FunctionFactory factory, AssignmentTestable arg, AbstractType<?> argType)
             {
                 if (!argType.isUDT() && !(argType instanceof MapType))
                     throw new InvalidRequestException(format("Function %s requires a map argument, " +
                                                              "but found argument %s of type %s",
-                                                             name, arg, argType.asCQL3Type()));
+                                                             factory, arg, argType.asCQL3Type()));
             }
 
             @Override
@@ -374,7 +411,7 @@ public interface FunctionParameter
             }
 
             @Override
-            public void validateType(FunctionName name, AssignmentTestable arg, AbstractType<?> argType)
+            public void validateType(FunctionFactory factory, AssignmentTestable arg, AbstractType<?> argType)
             {
                 if (argType.isVector())
                 {
@@ -391,7 +428,7 @@ public interface FunctionParameter
 
                 throw new InvalidRequestException(format("Function %s requires a %s vector argument, " +
                                                          "but found argument %s of type %s",
-                                                         name, type, arg, argType.asCQL3Type()));
+                                                         factory, type, arg, argType.asCQL3Type()));
             }
 
             @Override
@@ -400,5 +437,57 @@ public interface FunctionParameter
                 return format("vector<%s, n>", type);
             }
         };
+    }
+
+    /**
+     * @param name the name of the function parameter
+     * @param type the accepted type of literal
+     * @param inferredType the inferred type of the literal
+     * @return a function parameter definition that accepts a specific literal type
+     */
+    static FunctionParameter literal(String name, Constants.Type type, AbstractType<?> inferredType)
+    {
+        return new FunctionParameter()
+        {
+            @Override
+            public AbstractType<?> inferType(String keyspace,
+                                             AssignmentTestable arg,
+                                             @Nullable AbstractType<?> receiverType,
+                                             @Nullable List<AbstractType<?>> inferredTypes)
+            {
+                return inferredType;
+            }
+
+            @Override
+            public void validateType(FunctionFactory factory, AssignmentTestable arg, AbstractType<?> argType)
+            {
+                if (arg instanceof Selectable.WithTerm)
+                    arg = ((Selectable.WithTerm) arg).rawTerm;
+
+                if (!(arg instanceof Constants.Literal))
+                    throw invalidArgumentException(factory, arg);
+
+                Constants.Literal literal = (Constants.Literal) arg;
+                if (literal.type != type)
+                    throw invalidArgumentException(factory, arg);
+            }
+
+            private InvalidRequestException invalidArgumentException(FunctionFactory factory, AssignmentTestable arg)
+            {
+                throw new InvalidRequestException(format("Function %s requires a %s argument, but found %s",
+                                                         factory, this, arg));
+            }
+
+            @Override
+            public String toString()
+            {
+                return name;
+            }
+        };
+    }
+
+    static FunctionParameter literalInteger()
+    {
+        return literal("literal_int", Constants.Type.INTEGER, Int32Type.instance);
     }
 }

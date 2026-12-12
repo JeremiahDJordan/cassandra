@@ -64,7 +64,7 @@ public class TokenRange
         {
             Location location = locator.location(ep);
             details.add(new EndpointDetails(ep,
-                                            StorageService.instance.getNativeaddress(ep, withPorts),
+                                            StorageService.instance.getNativeAddress(ep, withPorts),
                                             location.datacenter,
                                             location.rack));
         }

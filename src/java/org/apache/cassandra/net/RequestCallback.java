@@ -17,11 +17,16 @@
  */
 package org.apache.cassandra.net;
 
+import java.util.List;
 import java.util.Map;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.Type;
 
 /**
  * implementors of {@link RequestCallback} need to make sure that any public methods
@@ -57,11 +62,12 @@ public interface RequestCallback<T>
         return false;
     }
 
+
     /**
-     * @return true if this callback is on the read path and its latency should be
+     * @return true if this callback is on the read path or it's expired counter leader response then its latency should be
      * given as input to the dynamic snitch.
      */
-    default boolean trackLatencyForSnitch()
+    default boolean trackLatencyForSnitch(Verb responseVerb, boolean isTimeout)
     {
         return false;
     }
@@ -81,4 +87,41 @@ public interface RequestCallback<T>
         return failureReasonByEndpoint.values().stream().allMatch(RequestFailureReason.TIMEOUT::equals);
     }
 
+    /**
+     * @return the {@link RequestSensors} associated with the request to track sensors as reported by response replicas.
+     * If null, sensor tracking will be disabled for this request.
+     */
+    @Nullable
+    default RequestSensors getRequestSensors()
+    {
+        return null;
+    }
+
+    /**
+     * Accumulates a replica's execution-time value into this callback's per-request accumulator.
+     * When enough responses have been received (callback-defined threshold), writes the accumulated
+     * max into the sensor (see {@link #onResponse(Message)} implementations) so it can be summed across sequential phases
+     * (e.g. CAS prepare + propose + commit).
+     *
+     * <p>Default is a no-op; callbacks that track execution time override this.</p>
+     */
+    default void accumulateExecutionTimeSensor(Context context, Type type, double value)
+    {
+    }
+
+    /**
+     * Called with a successful response before {@link #onResponse(Message)}, for the callback to keep the client
+     * warnings the replica sent with it (see {@link org.apache.cassandra.service.ReplicaWarnings}).
+     */
+    default void addReplicaWarnings(Message<?> response)
+    {
+    }
+
+    /**
+     * Called by a local apply with the client warnings it raised, before {@link #onResponse(Message)} or
+     * {@link #onFailure(InetAddressAndPort, RequestFailureReason)}.
+     */
+    default void addReplicaWarnings(List<String> warnings)
+    {
+    }
 }

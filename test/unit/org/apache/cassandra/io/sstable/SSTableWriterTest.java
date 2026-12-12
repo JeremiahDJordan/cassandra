@@ -54,7 +54,7 @@ public class SSTableWriterTest extends SSTableWriterTestBase
         truncate(cfs);
 
         File dir = cfs.getDirectories().getDirectoryForNewSSTables();
-        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE);
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, cfs.metadata);
         try (SSTableWriter writer = getWriter(cfs, dir, txn))
         {
             for (int i = 0; i < 10000; i++)
@@ -100,7 +100,6 @@ public class SSTableWriterTest extends SSTableWriterTestBase
         }
     }
 
-
     @Test
     public void testAbortTxnWithClosedWriterShouldRemoveSSTable()
     {
@@ -109,7 +108,7 @@ public class SSTableWriterTest extends SSTableWriterTestBase
         truncate(cfs);
 
         File dir = cfs.getDirectories().getDirectoryForNewSSTables();
-        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM);
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM, cfs.metadata);
         try (SSTableWriter writer = getWriter(cfs, dir, txn))
         {
             for (int i = 0; i < 10000; i++)
@@ -128,7 +127,7 @@ public class SSTableWriterTest extends SSTableWriterTestBase
                     builder.newRow("" + j).add("val", ByteBuffer.allocate(1000));
                 writer.append(builder.build().unfilteredIterator());
             }
-            SSTableReader sstable = writer.finish(true);
+            SSTableReader sstable = writer.finish(true, null);
             int datafiles = assertFileCounts(dir.tryListNames());
             assertEquals(datafiles, 1);
 
@@ -153,7 +152,7 @@ public class SSTableWriterTest extends SSTableWriterTestBase
         truncate(cfs);
 
         File dir = cfs.getDirectories().getDirectoryForNewSSTables();
-        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM);
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM, cfs.metadata);
 
         SSTableWriter writer1 = getWriter(cfs, dir, txn);
         SSTableWriter writer2 = getWriter(cfs, dir, txn);
@@ -175,7 +174,7 @@ public class SSTableWriterTest extends SSTableWriterTestBase
                     builder.newRow("" + j).add("val", ByteBuffer.allocate(1000));
                 writer2.append(builder.build().unfilteredIterator());
             }
-            SSTableReader sstable = writer1.finish(true);
+            SSTableReader sstable = writer1.finish(true, null);
             txn.update(sstable, false);
 
             assertFileCounts(dir.tryListNames());
@@ -207,7 +206,7 @@ public class SSTableWriterTest extends SSTableWriterTestBase
         truncate(cfs);
 
         File dir = cfs.getDirectories().getDirectoryForNewSSTables();
-        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM);
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM, cfs.metadata);
 
         try (SSTableWriter writer1 = getWriter(cfs, dir, txn))
         {
@@ -215,7 +214,7 @@ public class SSTableWriterTest extends SSTableWriterTestBase
             largeValue.newRow("clustering").add("val", ByteBuffer.allocate(2 * 1024 * 1024));
             writer1.append(largeValue.build().unfilteredIterator());
 
-            SSTableReader sstable = writer1.finish(true);
+            SSTableReader sstable = writer1.finish(true, null);
 
             txn.update(sstable, false);
 
@@ -248,7 +247,7 @@ public class SSTableWriterTest extends SSTableWriterTestBase
         Keyspace keyspace = Keyspace.open(KEYSPACE);
         ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_SMALL_MAX_VALUE);
         File dir = cfs.getDirectories().getDirectoryForNewSSTables();
-        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM);
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM, cfs.metadata);
 
         try (SSTableWriter writer = getWriter(cfs, dir, txn, repairedAt, pendingRepair, isTransient))
         {
@@ -268,7 +267,7 @@ public class SSTableWriterTest extends SSTableWriterTestBase
         Keyspace keyspace = Keyspace.open(KEYSPACE);
         ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_SMALL_MAX_VALUE);
         File dir = cfs.getDirectories().getDirectoryForNewSSTables();
-        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM);
+        LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.STREAM, cfs.metadata);
 
         try (SSTableWriter writer = getWriter(cfs, dir, txn, repairedAt, pendingRepair, isTransient))
         {

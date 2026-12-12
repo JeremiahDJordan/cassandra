@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.db;
 
+import java.io.IOException;
 import java.net.UnknownHostException;
 import java.util.Collections;
 import java.util.Random;
@@ -35,10 +36,13 @@ import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageFlag;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
@@ -49,8 +53,10 @@ import org.apache.cassandra.tcm.transformations.UnsafeJoin;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static org.apache.cassandra.net.Verb.RANGE_REQ;
 import static org.apache.cassandra.net.Verb.READ_REQ;
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -134,6 +140,48 @@ public class ReadCommandVerbHandlerTest
                               .from(peer())
                               .build());
         assertFalse(command.isTrackingRepairedData());
+    }
+
+    private static ReadCommand singlePartitionRead(TableMetadata table, RowFilter filter)
+    {
+        return SinglePartitionReadCommand.create(table,
+                                                 FBUtilities.nowInSeconds(),
+                                                 ColumnFilter.all(table),
+                                                 filter,
+                                                 DataLimits.NONE,
+                                                 key(table, 1),
+                                                 new ClusteringIndexSliceFilter(Slices.ALL, false));
+    }
+
+    private static ReadCommand rangeRead(TableMetadata table, RowFilter filter)
+    {
+        return PartitionRangeReadCommand.create(table,
+                                                FBUtilities.nowInSeconds(),
+                                                ColumnFilter.all(table),
+                                                filter,
+                                                DataLimits.NONE,
+                                                DataRange.allData(table.partitioner));
+    }
+
+    private static void assertStrictFilteringRequired(ReadCommand command, int version, boolean required) throws IOException
+    {
+        assertFalse(command.rowFilter().isStrict());
+        Verb verb = command instanceof PartitionRangeReadCommand ? RANGE_REQ : READ_REQ;
+        Message<ReadCommand> received = serializeRoundTrip(Message.builder(verb, command).from(peer()).withId(messageId()).build(), version);
+        handler.doVerb(received);
+        assertEquals(command.getClass().getSimpleName() + " at version " + version, required, received.payload.isStrictFilteringRequired());
+    }
+
+    private static Message<ReadCommand> serializeRoundTrip(Message<ReadCommand> message, int version) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            Message.serializer.serialize(message, out, version);
+            try (DataInputBuffer in = new DataInputBuffer(out.unsafeGetBufferAndFlip(), false))
+            {
+                return Message.serializer.deserialize(in, message.from(), version);
+            }
+        }
     }
 
     @Test (expected = InvalidRequestException.class)

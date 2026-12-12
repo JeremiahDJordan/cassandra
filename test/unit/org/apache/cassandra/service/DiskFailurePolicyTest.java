@@ -38,6 +38,7 @@ import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.utils.JVMKiller;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.KillerForTests;
 
@@ -55,7 +56,7 @@ import static org.junit.Assert.assertTrue;
 public class DiskFailurePolicyTest
 {
     DiskFailurePolicy originalDiskFailurePolicy;
-    JVMStabilityInspector.Killer originalKiller;
+    JVMKiller originalKiller;
     KillerForTests killerForTests;
     DiskFailurePolicy testPolicy;
     boolean isStartUpInProgress;
@@ -151,11 +152,11 @@ public class DiskFailurePolicyTest
                 throw e;
         }
 
-        if (testPolicy == best_effort && ((FSReadError) t).path.equals("best_effort_io_exception"))
+        if (testPolicy == best_effort && ((FSReadError) t).file.path().equals("best_effort_io_exception"))
             assertTrue(DisallowedDirectories.isUnreadable(new File("best_effort_io_exception")));
 
         // when we have OOM, as cause, there is no reason to remove data
-        if (testPolicy == best_effort && ((FSReadError) t).path.equals("best_effort_oom"))
+        if (testPolicy == best_effort && ((FSReadError) t).file.path().equals("best_effort_oom"))
             assertFalse(DisallowedDirectories.isUnreadable(new File("best_effort_oom")));
 
         assertEquals(expectJVMKilled, killerForTests.wasKilled());

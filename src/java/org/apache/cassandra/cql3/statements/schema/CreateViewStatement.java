@@ -23,6 +23,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
@@ -32,7 +33,6 @@ import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.cql3.VariableSpecifications;
@@ -40,6 +40,7 @@ import org.apache.cassandra.cql3.WhereClause;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.selection.RawSelector;
 import org.apache.cassandra.cql3.selection.Selectable;
+import org.apache.cassandra.cql3.statements.RawKeyspaceAwareStatement;
 import org.apache.cassandra.cql3.statements.StatementType;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.guardrails.Guardrails;
@@ -87,7 +88,8 @@ public final class CreateViewStatement extends AlterSchemaStatement
 
     private ClientState state;
 
-    public CreateViewStatement(String keyspaceName,
+    public CreateViewStatement(String queryString,
+                               String keyspaceName,
                                String tableName,
                                String viewName,
 
@@ -102,7 +104,7 @@ public final class CreateViewStatement extends AlterSchemaStatement
 
                                boolean ifNotExists)
     {
-        super(keyspaceName);
+        super(queryString, keyspaceName);
         this.tableName = tableName;
         this.viewName = viewName;
 
@@ -261,7 +263,8 @@ public final class CreateViewStatement extends AlterSchemaStatement
             if (type.isCounter())
                 throw ire("counter type is not supported for PRIMARY KEY column '%s'", name);
 
-            if (type.referencesDuration())
+            // A primary key column of the base table can already have a duration, see TableMetadata.validate
+            if (type.referencesDuration() && !column.isPrimaryKeyColumn())
                 throw ire("duration type is not supported for PRIMARY KEY column '%s'", name);
         });
 
@@ -337,7 +340,7 @@ public final class CreateViewStatement extends AlterSchemaStatement
          * Validate WITH params
          */
 
-        attrs.validate();
+        attrs.validate(keyspaceName);
 
         if (attrs.hasOption(TableParams.Option.DEFAULT_TIME_TO_LIVE)
             && attrs.getInt(TableParams.Option.DEFAULT_TIME_TO_LIVE.toString(), 0) != 0)
@@ -375,7 +378,7 @@ public final class CreateViewStatement extends AlterSchemaStatement
                        .forEach(column -> builder.addRegularColumn(column.name, getType(column), column.getMask()));
 
         ViewMetadata view = new ViewMetadata(table.id, table.name, rawColumns.isEmpty(), whereClause, builder.build());
-        view.metadata.validate();
+        view.metadata.validate(table);
 
         return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.views.with(view)));
     }
@@ -398,7 +401,7 @@ public final class CreateViewStatement extends AlterSchemaStatement
             boolean reverse = !clusteringOrder.get(column.name);
 
             if (type.isReversed() && !reverse)
-                return ((ReversedType<?>) type).baseType;
+                return type.unwrap();
 
             if (!type.isReversed() && reverse)
                 return ReversedType.getInstance(type);
@@ -423,7 +426,7 @@ public final class CreateViewStatement extends AlterSchemaStatement
         return String.format("%s (%s, %s)", getClass().getSimpleName(), keyspaceName, viewName);
     }
 
-    public final static class Raw extends CQLStatement.Raw
+    public static final class Raw extends RawKeyspaceAwareStatement<CreateViewStatement>
     {
         private final QualifiedName tableName;
         private final QualifiedName viewName;
@@ -447,7 +450,8 @@ public final class CreateViewStatement extends AlterSchemaStatement
             this.ifNotExists = ifNotExists;
         }
 
-        public CreateViewStatement prepare(ClientState state)
+        @Override
+        public CreateViewStatement prepare(ClientState state, UnaryOperator<String> keyspaceMapper)
         {
             String keyspaceName = viewName.hasKeyspace() ? viewName.getKeyspace() : state.getKeyspace();
 
@@ -460,7 +464,8 @@ public final class CreateViewStatement extends AlterSchemaStatement
             if (null == partitionKeyColumns)
                 throw ire("No PRIMARY KEY specifed for view '%s' (exactly one required)", viewName);
 
-            return new CreateViewStatement(keyspaceName,
+            return new CreateViewStatement(rawCQLStatement,
+                                           keyspaceMapper.apply(keyspaceName),
                                            tableName.getName(),
                                            viewName.getName(),
 

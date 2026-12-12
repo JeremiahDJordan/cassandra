@@ -21,12 +21,14 @@ import java.io.IOException;
 import java.util.NavigableSet;
 import java.util.Objects;
 
-import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.partitions.CachedPartition;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.rows.Row;
@@ -120,6 +122,14 @@ public class ClusteringIndexNamesFilter extends AbstractClusteringIndexFilter
         class FilterNotIndexed extends Transformation
         {
             @Override
+            protected RegularAndStaticColumns applyToPartitionColumns(RegularAndStaticColumns columns)
+            {
+                // See ClusteringIndexSliceFilter#filterNotIndexed: the rows are filtered with the column filter, so
+                // the resulting iterator must advertise the fetched columns rather than the ones of the source.
+                return columnFilter.fetchedColumns();
+            }
+
+            @Override
             public Row applyToStatic(Row row)
             {
                 return columnFilter.fetchedColumns().statics.isEmpty() ? null : row.filter(columnFilter, iterator.metadata());
@@ -171,38 +181,44 @@ public class ClusteringIndexNamesFilter extends AbstractClusteringIndexFilter
     }
 
     @Override
-    public String toCQLString(TableMetadata metadata, RowFilter rowFilter)
+    public String toCQLString(TableMetadata metadata, RowFilter rowFilter, Redaction redaction)
     {
         if (metadata.clusteringColumns().isEmpty() || clusterings.isEmpty())
-            return rowFilter.toCQLString();
+            return rowFilter.toCQLString(redaction);
 
         boolean isSingleColumn = metadata.clusteringColumns().size() == 1;
         boolean isSingleClustering = clusterings.size() == 1;
 
-        StringBuilder sb = new StringBuilder();
-        sb.append(isSingleColumn ? "" : '(')
-          .append(ColumnMetadata.toCQLString(metadata.clusteringColumns()))
-          .append(isSingleColumn ? "" : ')');
+        CqlBuilder builder = new CqlBuilder();
+        builder.append(isSingleColumn ? "" : '(')
+               .append(ColumnMetadata.toCQLString(metadata.clusteringColumns()))
+               .append(isSingleColumn ? "" : ')');
 
-        sb.append(isSingleClustering ? " = " : " IN (");
+        builder.append(isSingleClustering ? " = " : " IN (");
         int i = 0;
+        int maxClusteringSize = 0;
         for (Clustering<?> clustering : clusterings)
         {
-            sb.append(i++ == 0 ? "" : ", ")
-              .append(isSingleColumn ? "" : '(')
-              .append(clustering.toCQLString(metadata))
-              .append(isSingleColumn ? "" : ')');
+            builder.append(i++ == 0 ? "" : ", ")
+                   .append(isSingleColumn ? "" : '(')
+                   .append(clustering.toCQLString(metadata, redaction))
+                   .append(isSingleColumn ? "" : ')');
 
-            for (int j = 0; j < clustering.size(); j++)
-                rowFilter = rowFilter.without(metadata.clusteringColumns().get(j), Operator.EQ, clustering.bufferAt(j));
+            maxClusteringSize = Math.max(maxClusteringSize, clustering.size());
         }
-        sb.append(isSingleClustering ? "" : ")");
+        builder.append(isSingleClustering ? "" : ")");
 
-        if (!rowFilter.isEmpty())
-            sb.append(" AND ").append(rowFilter.toCQLString());
+        // Remove index restrictions for the clustering columns of this clustering filter from the row filter,
+        // so we don't print them twice. The row filter can contain expressions copying the clustering filter
+        // restrictions, because indexed clustering key restrictions are added to the row filter at the CQL layer for
+        // easier consumption downstream. However, due to CQL validation the row filter won't contain additional
+        // expressions for columns that are included in the clustering filter, besided the aformentioned copies.
+        for (i = 0; i < clusterings.first().size(); i++)
+            rowFilter = rowFilter.withoutFirstLevelExpression(metadata.clusteringColumns().get(i));
 
-        appendOrderByToCQLString(metadata, sb);
-        return sb.toString();
+        builder.append(rowFilter, true, redaction);
+        appendOrderByToCQLString(metadata, builder);
+        return builder.toString();
     }
 
     @Override

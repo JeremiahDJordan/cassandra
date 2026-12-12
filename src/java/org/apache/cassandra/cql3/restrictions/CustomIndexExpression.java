@@ -30,7 +30,7 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.schema.TableMetadata;
 
-public class CustomIndexExpression
+public class CustomIndexExpression implements ExternalRestriction
 {
     private final ColumnIdentifier valueColId = new ColumnIdentifier("custom index expression", false);
 
@@ -52,7 +52,7 @@ public class CustomIndexExpression
         value.collectMarkerSpecification(boundNames, owner);
     }
 
-    public void addToRowFilter(RowFilter filter, TableMetadata table, QueryOptions options)
+    public void addToRowFilter(RowFilter.Builder filter, TableMetadata table, QueryOptions options)
     {
         filter.addCustomIndexExpression(table,
                                         table.indexes

@@ -111,22 +111,29 @@ public class SyncUtil
         if (SKIP_SYNC)
             return;
 
-        NativeLibrary.trySync(fd);
+        INativeLibrary.instance.trySync(fd);
     }
 
-    public static void trySyncDir(File dir)
+    /**
+     * @return false if the directory could not be opened, so that syncing it again later may succeed
+     */
+    public static boolean trySyncDir(File dir)
     {
         if (SKIP_SYNC)
-            return;
+            return true;
 
-        int directoryFD = NativeLibrary.tryOpenDirectory(dir.path());
+        int directoryFD = INativeLibrary.instance.tryOpenDirectory(dir);
+        if (directoryFD == -1)
+            return !INativeLibrary.instance.isAvailable();
+
         try
         {
             trySync(directoryFD);
         }
         finally
         {
-            NativeLibrary.tryCloseFD(directoryFD);
+            INativeLibrary.instance.tryCloseFD(directoryFD);
         }
+        return true;
     }
 }

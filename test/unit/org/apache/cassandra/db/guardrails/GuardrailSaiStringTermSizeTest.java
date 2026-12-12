@@ -20,10 +20,12 @@ package org.apache.cassandra.db.guardrails;
 
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.Collections;
 
 import org.junit.Test;
 
 import org.apache.cassandra.config.DataStorageSpec;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.transport.messages.ResultMessage;
 
 import static java.nio.ByteBuffer.allocate;
@@ -75,6 +77,22 @@ public class GuardrailSaiStringTermSizeTest extends ValueThresholdTester
     }
 
     @Test
+    public void testCompositePartitionKeyWithStaticColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k1 int, k2 text, c int, s int STATIC, v int, PRIMARY KEY((k1, k2), c))");
+        createIndex("CREATE INDEX ON %s (k2) USING 'sai'");
+
+        testThreshold("k2", "INSERT INTO %s (k1, k2, s) VALUES (0, ?, 0)");
+        testThreshold("k2", "UPDATE %s SET s = 1 WHERE k1 = 0 AND k2 = ?");
+        testThreshold("k2", "INSERT INTO %s (k1, k2, c, s, v) VALUES (0, ?, 0, 0, 0)");
+
+        // a static-only delete writes no term, also for a key over the threshold that is already there
+        ByteBuffer key = allocate(FAIL_THRESHOLD + 1);
+        execute(superClientState, "INSERT INTO %s (k1, k2, s) VALUES (1, ?, 0)", Collections.singletonList(key));
+        assertValid("DELETE s FROM %s WHERE k1 = 1 AND k2 = ?", key);
+    }
+
+    @Test
     public void testSimpleClustering() throws Throwable
     {
         createTable("CREATE TABLE %s (k int, c text, v int, PRIMARY KEY(k, c))");
@@ -104,6 +122,20 @@ public class GuardrailSaiStringTermSizeTest extends ValueThresholdTester
         testThreshold("s", "INSERT INTO %s (k, c, s, r) VALUES (0, 0, ?, 0)");
         testThreshold("s", "UPDATE %s SET s = ? WHERE k = 0");
         testThreshold("s", "UPDATE %s SET s = ?, r = 0 WHERE k = 0 AND c = 0");
+    }
+
+    @Test
+    public void testAnalyzedTermLargerThanValue() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': '{" +
+                    "\"tokenizer\": {\"name\": \"keyword\"}, \"filters\": [{\"name\": \"patternReplace\", " +
+                    "\"args\": {\"pattern\": \"a\", \"replacement\": \"aaaaaaaaaaaa\", \"replace\": \"all\"}}]}'}");
+
+        // each 'a' becomes 12 bytes, so the terms are over the thresholds while the values are under the warning one
+        String query = "INSERT INTO %s (k, v) VALUES (0, ?)";
+        assertWarns("v", query, UTF8Type.instance.decompose("a".repeat(WARN_THRESHOLD / 12) + "bbbbb"));
+        assertFails("v", query, UTF8Type.instance.decompose("a".repeat(FAIL_THRESHOLD / 12) + "bbbbb"));
     }
 
     @Test

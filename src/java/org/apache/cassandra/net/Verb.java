@@ -21,6 +21,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 
@@ -34,6 +35,8 @@ import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.CounterMutation;
 import org.apache.cassandra.db.CounterMutationVerbHandler;
+import org.apache.cassandra.db.MultiRangeReadCommand;
+import org.apache.cassandra.db.MultiRangeReadResponse;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.MutationVerbHandler;
 import org.apache.cassandra.db.ReadCommand;
@@ -177,9 +180,11 @@ import static org.apache.cassandra.net.Verb.Priority.P2;
 import static org.apache.cassandra.net.Verb.Priority.P3;
 import static org.apache.cassandra.net.Verb.Priority.P4;
 import static org.apache.cassandra.net.VerbTimeouts.counterTimeout;
+import static org.apache.cassandra.net.VerbTimeouts.hintTimeout;
 import static org.apache.cassandra.net.VerbTimeouts.longTimeout;
 import static org.apache.cassandra.net.VerbTimeouts.noTimeout;
 import static org.apache.cassandra.net.VerbTimeouts.pingTimeout;
+import static org.apache.cassandra.net.VerbTimeouts.prepareWithBackoffTimeout;
 import static org.apache.cassandra.net.VerbTimeouts.rangeTimeout;
 import static org.apache.cassandra.net.VerbTimeouts.readTimeout;
 import static org.apache.cassandra.net.VerbTimeouts.repairTimeout;
@@ -205,8 +210,8 @@ public enum Verb
     MUTATION_REQ           (0,   P3, writeTimeout,    MUTATION,          () -> Mutation.serializer,                  () -> MutationVerbHandler.instance,        MUTATION_RSP        ),
     VIRTUAL_MUTATION_RSP   (200, P1, writeTimeout,    REQUEST_RESPONSE,  () -> NoPayload.serializer,                 RESPONSE_HANDLER                             ),
     VIRTUAL_MUTATION_REQ   (201, P3, writeTimeout,    MUTATION,          () -> VirtualMutation.serializer,           () -> VirtualMutation.handler,             VIRTUAL_MUTATION_RSP),
-    HINT_RSP               (61,  P1, writeTimeout,    REQUEST_RESPONSE,  () -> NoPayload.serializer,                 RESPONSE_HANDLER                             ),
-    HINT_REQ               (1,   P4, writeTimeout,    MUTATION,          () -> HintMessage.serializer,               () -> HintVerbHandler.instance,            HINT_RSP            ),
+    HINT_RSP               (61,  P1, hintTimeout,     REQUEST_RESPONSE,  () -> NoPayload.serializer,                 RESPONSE_HANDLER                             ),
+    HINT_REQ               (1,   P4, hintTimeout,     MUTATION,          () -> HintMessage.serializer,               () -> HintVerbHandler.instance,            HINT_RSP            ),
     READ_REPAIR_RSP        (62,  P1, writeTimeout,    REQUEST_RESPONSE,  () -> NoPayload.serializer,                 RESPONSE_HANDLER                             ),
     READ_REPAIR_REQ        (2,   P1, writeTimeout,    MUTATION,          () -> Mutation.serializer,                  () -> ReadRepairVerbHandler.instance,      READ_REPAIR_RSP     ),
     BATCH_STORE_RSP        (65,  P1, writeTimeout,    REQUEST_RESPONSE,  () -> NoPayload.serializer,                 RESPONSE_HANDLER                             ),
@@ -231,6 +236,8 @@ public enum Verb
     READ_REQ               (3,   P3, readTimeout,     READ,              () -> ReadCommand.serializer,               () -> ReadCommandVerbHandler.instance,     READ_RSP            ),
     RANGE_RSP              (69,  P2, rangeTimeout,    REQUEST_RESPONSE,  () -> ReadResponse.serializer,              RESPONSE_HANDLER                             ),
     RANGE_REQ              (9,   P3, rangeTimeout,    READ,              () -> ReadCommand.serializer,               () -> ReadCommandVerbHandler.instance,     RANGE_RSP           ),
+    MULTI_RANGE_RSP        (67,  P2, rangeTimeout,    REQUEST_RESPONSE,  () -> MultiRangeReadResponse.serializer,    RESPONSE_HANDLER                             ),
+    MULTI_RANGE_REQ        (7,   P3, rangeTimeout,    READ,              () -> MultiRangeReadCommand.serializer,     () -> ReadCommandVerbHandler.instance,     MULTI_RANGE_RSP     ),
 
     GOSSIP_DIGEST_SYN      (14,  P0, longTimeout,     GOSSIP,            () -> GossipDigestSyn.serializer,           () -> GossipDigestSynVerbHandler.instance                      ),
     GOSSIP_DIGEST_ACK      (15,  P0, longTimeout,     GOSSIP,            () -> GossipDigestAck.serializer,           () -> GossipDigestAckVerbHandler.instance                      ),
@@ -261,7 +268,7 @@ public enum Verb
     VALIDATION_REQ         (101, P1, repairWithBackoffTimeout,      ANTI_ENTROPY,      () -> ValidationRequest.serializer,         () -> RepairMessageVerbHandler.instance(),   REPAIR_RSP          ),
     SYNC_RSP               (104, P1, repairWithBackoffTimeout,      ANTI_ENTROPY,      () -> SyncResponse.serializer,              () -> RepairMessageVerbHandler.instance(),   REPAIR_RSP          ),
     SYNC_REQ               (103, P1, repairWithBackoffTimeout,      ANTI_ENTROPY,      () -> SyncRequest.serializer,               () -> RepairMessageVerbHandler.instance(),   REPAIR_RSP          ),
-    PREPARE_MSG            (105, P1, repairWithBackoffTimeout,      ANTI_ENTROPY,      () -> PrepareMessage.serializer,            () -> RepairMessageVerbHandler.instance(),   REPAIR_RSP          ),
+    PREPARE_MSG            (105, P1, prepareWithBackoffTimeout, ANTI_ENTROPY,      () -> PrepareMessage.serializer,            () -> RepairMessageVerbHandler.instance(),   REPAIR_RSP          ),
     SNAPSHOT_MSG           (106, P1, repairWithBackoffTimeout,      ANTI_ENTROPY,      () -> SnapshotMessage.serializer,           () -> RepairMessageVerbHandler.instance(),   REPAIR_RSP          ),
     CLEANUP_MSG            (107, P1, repairWithBackoffTimeout,      ANTI_ENTROPY,      () -> CleanupMessage.serializer,            () -> RepairMessageVerbHandler.instance(),   REPAIR_RSP          ),
     PREPARE_CONSISTENT_RSP (109, P1, repairWithBackoffTimeout,      ANTI_ENTROPY,      () -> PrepareConsistentResponse.serializer, () -> RepairMessageVerbHandler.instance(),   REPAIR_RSP          ),
@@ -403,7 +410,7 @@ public enum Verb
 
     /** @deprecated See CASSANDRA-15066 */
     @Deprecated(since = "4.0")
-    REQUEST_RSP            (4,   P1, rpcTimeout,      REQUEST_RESPONSE,  () -> null,                                 () -> ResponseVerbHandler.instance                             ),
+    REQUEST_RSP            (4,   P1, rpcTimeout,      REQUEST_RESPONSE,  () -> null,                                 CustomResponseVerbHandlerProvider.instance                     ),
     /** @deprecated See CASSANDRA-15066 */
     @Deprecated(since = "4.0")
     INTERNAL_RSP           (23,  P1, rpcTimeout,      INTERNAL_RESPONSE, () -> null,                                 () -> ResponseVerbHandler.instance                             ),
@@ -416,6 +423,11 @@ public enum Verb
     ;
 
     public static final List<Verb> VERBS = ImmutableList.copyOf(Verb.values());
+
+    public static List<Verb> getValues()
+    {
+        return VERBS;
+    }
 
     public enum Priority
     {
@@ -449,7 +461,7 @@ public enum Verb
      * NOTE: we use a Supplier to avoid loading the dependent classes until necessary.
      */
     private final Supplier<? extends IVersionedAsymmetricSerializer<?, ?>> serializer;
-    private final Supplier<? extends IVerbHandler<?>> handler;
+    private Supplier<? extends IVerbHandler<?>> handler;
 
     public final Verb responseVerb;
     private final boolean isResponse;
@@ -658,11 +670,40 @@ public enum Verb
     }
 
     /**
-     * calculate an id for a custom verb
+     * Convert to/from relative and absolute id for a custom verb.
+     *
+     * <pre>{@code
+     *          relId = idForCustomVerb(absId)
+     *          absId = idForCustomVerb(relId).
+     * }</pre>
+     *
+     * <p>Relative ids can be used for indexing idToCustomVerbMap. Absolute ids exist to distinguish
+     * regular verbs from custom verbs in the id space.</p>
+     *
+     * @param id the relative or absolute id.
+     * @return a relative id if {@code id} is absolute, or absolute id if {@code id} is relative.
      */
     private static int idForCustomVerb(int id)
     {
         return CUSTOM_VERB_START - id;
+    }
+
+    /**
+     * Decorates the specified verb handler with the provided method.
+     *
+     * <p>An example use case is to run a custom method after every write request.</p>
+     *
+     * @param verbs the list of verbs whose handlers should be wrapped by {@code decoratorFn}.
+     * @param decoratorFn the method that decorates the handlers in verbs.
+     */
+    public static synchronized void decorateHandler(List<Verb> verbs, Function<IVerbHandler<?>, IVerbHandler<?>> decoratorFn)
+    {
+        for (Verb v : verbs)
+        {
+            IVerbHandler<?> handler = v.handler();
+            final IVerbHandler<?> decoratedHandler = decoratorFn.apply(handler);
+            v.handler = () -> decoratedHandler;
+        }
     }
 
     private static <A, B> IVersionedAsymmetricSerializer<A, B> accordEmbedded(AsymmetricVersionedSerializer<A, B, Version> delegate)
@@ -682,6 +723,7 @@ class VerbTimeouts
     static final ToLongFunction<TimeUnit> rpcTimeout      = DatabaseDescriptor::getRpcTimeout;
     static final ToLongFunction<TimeUnit> shortTimeout    = DatabaseDescriptor::getShortRpcTimeout;
     static final ToLongFunction<TimeUnit> writeTimeout    = DatabaseDescriptor::getWriteRpcTimeout;
+    static final ToLongFunction<TimeUnit> hintTimeout     = DatabaseDescriptor::getHintsRpcTimeout;
     static final ToLongFunction<TimeUnit> readTimeout     = DatabaseDescriptor::getReadRpcTimeout;
     static final ToLongFunction<TimeUnit> rangeTimeout    = DatabaseDescriptor::getRangeRpcTimeout;
     static final ToLongFunction<TimeUnit> counterTimeout  = DatabaseDescriptor::getCounterWriteRpcTimeout;
@@ -702,6 +744,13 @@ class VerbTimeouts
             return longTimeout.applyAsLong(units);
         return rpcTimeout.applyAsLong(units);
     };
+    static final ToLongFunction<TimeUnit> prepareTimeout  = DatabaseDescriptor::getRepairPrepareMessageTimeout;
+    static final ToLongFunction<TimeUnit> prepareWithBackoffTimeout    = units -> {
+        if (!DatabaseDescriptor.getRepairRetrySpec().isEnabled())
+            return prepareTimeout.applyAsLong(units);
+        return rpcTimeout.applyAsLong(units);
+    };
+    static final ToLongFunction<TimeUnit> repairMsgTimeout= DatabaseDescriptor::getRepairRpcTimeout;
 }
 
 class ResponseHandlerSupplier

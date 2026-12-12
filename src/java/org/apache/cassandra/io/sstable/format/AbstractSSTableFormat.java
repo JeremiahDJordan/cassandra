@@ -35,7 +35,9 @@ import org.apache.cassandra.io.util.File;
 
 public abstract class AbstractSSTableFormat<R extends SSTableReader, W extends SSTableWriter> implements SSTableFormat<R, W>
 {
-    private final Logger logger = LoggerFactory.getLogger(getClass());
+    // Static: every Descriptor references its format, so an instance logger would put the logback context in the
+    // Ref graph of every sstable (walked per sstable with cassandra.debugrefcount).
+    private static final Logger logger = LoggerFactory.getLogger(AbstractSSTableFormat.class);
 
     public final String name;
     protected final Map<String, String> options;
@@ -67,7 +69,7 @@ public abstract class AbstractSSTableFormat<R extends SSTableReader, W extends S
 
     protected final void deleteComponentsOldestFirst(Descriptor desc, Set<Component> components)
     {
-        logger.info("[{}] Deleting sstable: {}", getClass().getSimpleName(), desc);
+        logger.debug("[{}] Deleting sstable: {}", getClass().getSimpleName(), desc);
 
         // delete older files first so the overall SSTable timestamp stays the same on partial deletes
         Map<Component, File> files = new HashMap<>();

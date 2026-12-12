@@ -28,6 +28,7 @@ import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.commons.lang3.StringUtils;
 
+import org.apache.cassandra.cql3.AssignmentTestable;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.FunctionContext;
 import org.apache.cassandra.cql3.functions.ArgumentDeserializer;
@@ -180,7 +181,8 @@ public class PartialMaskingFunction extends MaskingFunction
                      .collect(Collectors.toSet());
     }
 
-    private static FunctionFactory factory(Kind kind)
+    @VisibleForTesting
+    public static FunctionFactory factory(Kind kind)
     {
         return new MaskingFunction.Factory(kind.name(),
                                            FunctionParameter.string(),
@@ -190,7 +192,7 @@ public class PartialMaskingFunction extends MaskingFunction
         {
             @Override
             @SuppressWarnings("unchecked")
-            protected NativeFunction doGetOrCreateFunction(List<AbstractType<?>> argTypes, AbstractType<?> receiverType)
+            protected NativeFunction doGetOrCreateFunction(List<? extends AssignmentTestable> args, List<AbstractType<?>> argTypes, AbstractType<?> receiverType)
             {
                 AbstractType<String> inputType = (AbstractType<String>) argTypes.get(0);
                 return new PartialMaskingFunction(name, kind, inputType, argTypes.size() == 4);

@@ -99,7 +99,7 @@ public enum KindOfSequence
         public long get(RandomSource random)
         {
             long result = cur;
-            cur += step;
+            cur = Math.max(range.min, Math.min(range.max, cur + step));
             if (step < 0 && cur <= target) next(random);
             else if (step > 0 && cur >= target) next(random);
             return result;
@@ -202,7 +202,7 @@ public enum KindOfSequence
             --from;--to;
             long[] state = this.state[from][to];
             long cur = state[CUR];
-            state[CUR] += state[STEP];
+            state[CUR] = Math.max(range.min, Math.min(range.max, cur + state[STEP]));
             if (state[STEP] < 0 && cur <= state[TARGET]) next(random, state);
             else if (state[STEP] > 0 && cur >= state[TARGET]) next(random, state);
             return cur;
@@ -292,7 +292,7 @@ public enum KindOfSequence
             --from;--to;
             float[] state = this.state[from][to];
             float cur = state[CUR];
-            state[CUR] += state[STEP];
+            state[CUR] = Math.max(range.min, Math.min(range.max, cur + state[STEP]));
             if (state[STEP] < 0 && cur <= state[TARGET]) next(random, state);
             else if (state[STEP] > 0 && cur >= state[TARGET]) next(random, state);
             return random.decide(cur);
@@ -348,7 +348,7 @@ public enum KindOfSequence
         public boolean get(RandomSource random)
         {
             float chance = cur;
-            cur += step;
+            cur = Math.max(range.min, Math.min(range.max, cur + step));
             if (step < 0 && cur <= target) next(random);
             else if (step > 0 && cur >= target) next(random);
             return random.decide(chance);

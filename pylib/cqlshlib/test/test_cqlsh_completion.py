@@ -1273,8 +1273,56 @@ class TestCqlshCompletion(CqlshCompletionCase):
         self.trycompletions('SHOW REPLICAS ', choices=['-', '<wholenumber>'])
 
     def test_complete_in_tracing(self):
-        self.trycompletions('TRACING ', choices=[';', '<enter>', 'OFF', 'ON'])
+        self.trycompletions('TRACING ', choices=[';', '<enter>', 'OFF', 'ON', 'FULL', 'COMPACT'])
 
     def test_complete_in_select_include_exclude_index(self):
         self.trycompletions('SELECT * FROM system.peers WHERE native_port = 8100 WITH i', immediate='ncluded_indexes = { ',)
         self.trycompletions('SELECT * FROM system.peers WHERE native_port = 8100 WITH e', immediate='xcluded_indexes = { ',)
+
+    def test_complete_in_select_limit_clause(self):
+        self.trycompletions('SELECT * FROM system.peers LI', immediate='MIT ')
+        self.trycompletions('SELECT * FROM system.peers LIMIT ', choices=['<wholenumber>'])
+        self.trycompletions('SELECT * FROM system.peers LIMIT 1 ', choices=[';', 'ALLOW', 'OFFSET', 'WITH'])
+        self.trycompletions('SELECT * FROM system.peers LIMIT 1 OF', immediate='FSET ')
+        self.trycompletions('SELECT * FROM system.peers LIMIT 1 OFFSET ', choices=['<wholenumber>'])
+        self.trycompletions('SELECT * FROM system.peers LIMIT 1 OFFSET 1 ', choices=[';', 'ALLOW', 'WITH'])
+
+    def test_complete_in_select_order_by_ann_of(self):
+        self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ', choices=[',', ';', 'ALLOW', 'ANN', 'ASC', 'DESC', 'LIMIT', 'PER', 'WITH'])
+        self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN ', immediate='OF [ ')
+        self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.2, ', choices=['<float>'])
+        self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 ', choices=[';', 'ALLOW', 'OFFSET', 'WITH'])
+        self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 WITH ', choices=['ann_options', 'included_indexes', 'excluded_indexes'])
+        self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 WITH a', immediate='nn_options = { ',)
+        self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 WITH i', immediate='ncluded_indexes = { ',)
+        self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 WITH e', immediate='xcluded_indexes = { ',)
+
+
+class FakeUsersSession(object):
+    def __init__(self, names):
+        self.names = names
+
+    def execute(self, query):
+        assert query == 'LIST USERS'
+        return [{'name': name} for name in self.names]
+
+
+class FakeUsersConnection(object):
+    def __init__(self, names):
+        self.session = FakeUsersSession(names)
+
+
+class TestCqlshUserNameCompletion(BaseTestCase):
+
+    def test_complete_in_alter_and_drop_user(self):
+        # user names can't be quoted names, and no keyword, such as user, is an identifier there, so the names that
+        # aren't plain identifiers or are keywords complete as string literals
+        cass = FakeUsersConnection(['jane', 'Jane Doe', "o'brien", 'user', 'ann', 'like', 'per', 'true'])
+        for statement, keywords in (('ALTER USER ', ['IF']), ('DROP USER IF EXISTS ', [])):
+            self.assertCountEqual(CqlRuleSet.cql_complete(statement, '', cassandra_conn=cass),
+                                  keywords + ['jane', "'Jane Doe'", "'o''brien'", "'user'", "'ann'", "'like'", "'per'",
+                                              "'true'"])
+            # a single completion comes with what follows it, a space or the closing ;
+            for prefix, name in (('ja', 'jane'), ("'Jane", "'Jane Doe'"), ("'us", "'user'")):
+                completions = CqlRuleSet.cql_complete(statement, prefix, cassandra_conn=cass)
+                self.assertEqual([c.rstrip(' ;') for c in completions], [name])

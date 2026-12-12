@@ -24,6 +24,7 @@ import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.WriteType;
@@ -31,6 +32,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.ParamType;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.writes.thresholds.WriteWarningContext;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.FBUtilities;
@@ -41,6 +43,8 @@ import org.apache.cassandra.utils.FBUtilities;
 public class WriteResponseHandler<T> extends AbstractWriteResponseHandler<T>
 {
     protected static final Logger logger = LoggerFactory.getLogger(WriteResponseHandler.class);
+
+    private static final boolean useDynamicSnitchForCounterLeader = CassandraRelevantProperties.USE_DYNAMIC_SNITCH_FOR_COUNTER_LEADER.getBoolean();
 
     protected volatile int responses;
     private static final AtomicIntegerFieldUpdater<WriteResponseHandler> responsesUpdater
@@ -61,7 +65,29 @@ public class WriteResponseHandler<T> extends AbstractWriteResponseHandler<T>
         this(replicaPlan, null, writeType, hintOnFailure, requestTime);
     }
 
+    @Override
+    public boolean trackLatencyForSnitch(Verb responseVerb, boolean isTimeout)
+    {
+        return useDynamicSnitchForCounterLeader && responseVerb == Verb.COUNTER_MUTATION_RSP && isTimeout;
+    }
+
+    @Override
     public void onResponse(Message<T> m)
+    {
+        countResponse(m);
+        //Must be last after all subclass processing
+        //The two current subclasses both assume logResponseToIdealCLDelegate is called
+        //here.
+        logResponseToIdealCLDelegate(m);
+    }
+
+    @Override
+    public void onHintWritten()
+    {
+        countResponse(null);
+    }
+
+    private void countResponse(Message<T> m)
     {
         InetAddressAndPort from = m == null ? FBUtilities.getBroadcastAddressAndPort() : m.from();
         Map<ParamType, Object> params = m != null ? m.header.params() : MessageParams.capture();
@@ -70,15 +96,14 @@ public class WriteResponseHandler<T> extends AbstractWriteResponseHandler<T>
             getWarningContext().updateCounters(params);
 
         replicaPlan.collectSuccess(from);
+        execTimeAccumulator.onResponse(requestSensors);
+
+        trackReplicaResponseSize(m);
         if (responsesUpdater.decrementAndGet(this) == 0)
             signal();
-        //Must be last after all subclass processing
-        //The two current subclasses both assume logResponseToIdealCLDelegate is called
-        //here.
-        logResponseToIdealCLDelegate(m);
     }
 
-    protected int ackCount()
+    public int ackCount()
     {
         return blockFor() - responses;
     }

@@ -17,493 +17,206 @@
  */
 package org.apache.cassandra.index.sai.utils;
 
-import java.nio.ByteBuffer;
-import java.util.Arrays;
-import java.util.Objects;
-import java.util.stream.Collectors;
+import java.util.Comparator;
+import java.util.function.Supplier;
 
-import org.apache.cassandra.db.BufferDecoratedKey;
+import io.github.jbellis.jvector.util.Accountable;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.DecoratedKey;
-import org.apache.cassandra.db.marshal.ByteBufferAccessor;
-import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Token;
-import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
+import org.apache.cassandra.index.sai.disk.v1.PartitionAwarePrimaryKeyFactory;
+import org.apache.cassandra.index.sai.disk.v2.TokenOnlyPrimaryKey;
+import org.apache.cassandra.index.sai.disk.v2.V2RowAwarePrimaryKeyFactory;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
-import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
+
+import static org.apache.cassandra.db.ClusteringPrefix.Kind.STATIC_CLUSTERING;
 
 /**
  * Representation of the primary key for a row consisting of the {@link DecoratedKey} and
  * {@link Clustering} associated with a {@link org.apache.cassandra.db.rows.Row}.
- * The {@link Factory.TokenOnlyPrimaryKey} is used by the {@link org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher} to
- * position the search within the query range.
+ *
+ * For legacy V1 support only the {@link DecoratedKey} will ever be supported for a row.
+ *
+ * For the V2 on-disk format the {@link DecoratedKey} and {@link Clustering} are supported.
+ *
  */
-public interface PrimaryKey extends Comparable<PrimaryKey>, ByteComparable
+public interface PrimaryKey extends Comparable<PrimaryKey>, Accountable, ByteComparable
 {
     /**
-     * See the javadoc for {@link #kind()} for how this enum is used.
-      */
-    enum Kind
+     * The natural order, but with the key of a static row before the row keys of its partition, which it otherwise
+     * compares equal to (hash collections don't merge the forms of a static key either). For collections that must
+     * tell them apart; token-only keys compare as in the natural order.
+     */
+    Comparator<PrimaryKey> STATIC_BEFORE_ROWS = (a, b) -> {
+        int cmp = a.compareTo(b);
+        if (cmp != 0 || a.isTokenOnly() || b.isTokenOnly())
+            return cmp;
+        return Boolean.compare(a.hasClustering(), b.hasClustering());
+    };
+
+    /**
+     * A factory for creating {@link PrimaryKey} instances
+     */
+    interface Factory
     {
-        TOKEN(false),
-        SKINNY(false),
-        WIDE(true),
-        STATIC(true);
-
-        public final boolean hasClustering;
-
-        Kind(boolean hasClustering)
-        {
-            this.hasClustering = hasClustering;
-        }
-
-        public boolean isIntersectable(Kind other)
-        {
-            if (this == TOKEN)
-                return other == TOKEN;
-            else if (this == SKINNY)
-                return other == SKINNY;
-            else if (this == WIDE || this == STATIC)
-                return other == WIDE || other == STATIC;
-            
-            throw new AssertionError("Unknown Kind: " + other);
-        }
-    }
-
-    class Factory
-    {
-        private final IPartitioner partitioner;
-        private final ClusteringComparator clusteringComparator;
-
-        public Factory(IPartitioner partitioner, ClusteringComparator clusteringComparator)
-        {
-            this.partitioner = partitioner;
-            this.clusteringComparator = clusteringComparator;
-        }
-
         /**
          * Creates a {@link PrimaryKey} that is represented by a {@link Token}.
-         * <p>
+         *
          * {@link Token} only primary keys are used for defining the partition range
          * of a query.
+         *
+         * @param token the {@link Token}
+         * @return a {@link PrimaryKey} represented by a token only
          */
-        public PrimaryKey create(Token token)
+        default PrimaryKey createTokenOnly(Token token)
         {
-            assert token != null : "Cannot create a primary key with a null token";
-
+            assert token != null;
             return new TokenOnlyPrimaryKey(token);
         }
 
         /**
-         * Create a {@link PrimaryKey} for tables without clustering columns
+         * Creates a {@link PrimaryKey} that is represented by a {@link DecoratedKey}.
+         *
+         * {@link DecoratedKey} only primary keys are used to define the minumum and
+         * maximum coverage of an index.
+         *
+         * @param partitionKey the {@link DecoratedKey}
+         * @return a {@link PrimaryKey} represented by a partition key only
          */
-        public PrimaryKey create(DecoratedKey partitionKey)
+        default PrimaryKey createPartitionKeyOnly(DecoratedKey partitionKey)
         {
-            assert clusteringComparator.size() == 0 : "Cannot create a skinny primary key for a table with clustering columns";
-            assert partitionKey != null : "Cannot create a primary key with a null partition key";
-
-            return new SkinnyPrimaryKey(partitionKey);
+            return create(partitionKey, Clustering.EMPTY);
         }
+
+        /**
+         * Creates a {@link PrimaryKey} with deferred loading. Deferred loading means
+         * that the key will only be fully loaded when the full representation of the
+         * key is needed for comparison. Before the key is loaded it will be represented
+         * by a token only, so it will only need loading if the token is matched in a
+         * comparison or the byte comparable representation of the key is required.
+         *
+         * @param token the {@link Token}
+         * @param primaryKeySupplier the supplier of the full key
+         * @return a {@link PrimaryKey} the token and a primary key supplier
+         */
+        PrimaryKey createDeferred(Token token, Supplier<PrimaryKey> primaryKeySupplier);
 
         /**
          * Creates a {@link PrimaryKey} that is fully represented by partition key
          * and clustering.
+         *
+         * @param partitionKey the {@link DecoratedKey}
+         * @param clustering the {@link Clustering}
+         * @return a {@link PrimaryKey} contain the partition key and clustering
          */
-        public PrimaryKey create(DecoratedKey partitionKey, Clustering<?> clustering)
-        {
-            assert clusteringComparator.size() > 0 : "Cannot create a wide primary key for a table without clustering columns";
-            assert partitionKey != null : "Cannot create a primary key with a null partition key";
-            assert clustering != null : "Cannot create a primary key with a null clustering";
-
-            return clustering == Clustering.STATIC_CLUSTERING ? new StaticPrimaryKey(partitionKey) : new WidePrimaryKey(partitionKey, clustering);
-        }
-
-        public boolean hasClusteringColumns()
-        {
-            return clusteringComparator != null && clusteringComparator.size() > 0;
-        }
-
-        /**
-         * Create a {@link PrimaryKey} from a {@link ByteSource}. This should only be used with {@link ByteSource} instances
-         * created by calls to {@link PrimaryKey#asComparableBytes(Version)}.
-         */
-        public PrimaryKey fromComparableBytes(ByteSource byteSource)
-        {
-            if (clusteringComparator.size() > 0)
-            {
-                ByteSource.Peekable peekable = ByteSource.peekable(byteSource);
-                DecoratedKey partitionKey = partitionKeyFromComparableBytes(ByteSourceInverse.nextComponentSource(peekable));
-                Clustering<?> clustering = clusteringFromByteComparable(ByteSourceInverse.nextComponentSource(peekable));
-                return create(partitionKey, clustering);
-            }
-            else
-            {
-                return create(partitionKeyFromComparableBytes(byteSource));
-            }
-        }
-
-        /**
-         * Create a {@link DecoratedKey} from a {@link ByteSource}. This is a separate method because of it's use by
-         * the {@link org.apache.cassandra.index.sai.disk.PrimaryKeyMap} implementations to create partition keys.
-         */
-        public DecoratedKey partitionKeyFromComparableBytes(ByteSource byteSource)
-        {
-            ByteBuffer decoratedKey = ByteBuffer.wrap(ByteSourceInverse.getUnescapedBytes(ByteSource.peekable(byteSource)));
-            return new BufferDecoratedKey(partitioner.getToken(decoratedKey), decoratedKey);
-        }
-
-        /**
-         * Create a {@link Clustering} from a {@link ByteSource}. This is a separate method because of its use by
-         * the {@link org.apache.cassandra.index.sai.disk.v1.WidePrimaryKeyMap} to create its clustering keys.
-         */
-        public Clustering<?> clusteringFromByteComparable(ByteSource byteSource)
-        {
-            Clustering<?> clustering = clusteringComparator.clusteringFromByteComparable(ByteBufferAccessor.instance, v -> byteSource);
-
-            // Clustering is null for static rows
-            return (clustering == null) ? Clustering.STATIC_CLUSTERING : clustering;
-        }
-
-        class TokenOnlyPrimaryKey implements PrimaryKey
-        {
-            protected final Token token;
-
-            TokenOnlyPrimaryKey(Token token)
-            {
-                this.token = token;
-            }
-
-            @Override
-            public Kind kind()
-            {
-                return Kind.TOKEN;
-            }
-
-            @Override
-            public Token token()
-            {
-                return token;
-            }
-
-            @Override
-            public DecoratedKey partitionKey()
-            {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public Clustering<?> clustering()
-            {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public ByteSource asComparableBytes(Version version)
-            {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public int compareTo(PrimaryKey o)
-            {
-                return token().compareTo(o.token());
-            }
-
-            @Override
-            public int hashCode()
-            {
-                return Objects.hash(token(), clusteringComparator);
-            }
-
-            @Override
-            public boolean equals(Object o)
-            {
-                if (o instanceof PrimaryKey)
-                    return compareTo((PrimaryKey) o) == 0;
-                return false;
-            }
-
-            @Override
-            public boolean equals(Object o, boolean strict)
-            {
-                if (o == null)
-                    return false;
-                if (o instanceof PrimaryKey)
-                    return compareTo((PrimaryKey) o, strict) == 0;
-                return false;
-            }
-
-            @Override
-            public String toString()
-            {
-                return String.format("PrimaryKey: { token: %s }", token());
-            }
-        }
-
-        class SkinnyPrimaryKey extends TokenOnlyPrimaryKey
-        {
-            protected final DecoratedKey partitionKey;
-
-            SkinnyPrimaryKey(DecoratedKey partitionKey)
-            {
-                super(partitionKey.getToken());
-                this.partitionKey = partitionKey;
-            }
-
-            @Override
-            public Kind kind()
-            {
-                return Kind.SKINNY;
-            }
-
-            @Override
-            public DecoratedKey partitionKey()
-            {
-                return partitionKey;
-            }
-
-            @Override
-            public ByteSource asComparableBytes(Version version)
-            {
-                return ByteSource.of(partitionKey().getKey(), version);
-            }
-
-            @Override
-            public int compareTo(PrimaryKey o)
-            {
-                int cmp = super.compareTo(o);
-
-                // If the tokens don't match then we don't need to compare any more of the key.
-                // Otherwise, if the other key is token only we can only compare tokens
-                // This is used by the ResultRetriever to skip to the current key range start position
-                // during result retrieval.
-                if (cmp != 0 || o.kind() == Kind.TOKEN)
-                    return cmp;
-
-                return partitionKey().compareTo(o.partitionKey());
-            }
-
-            @Override
-            public int hashCode()
-            {
-                return Objects.hash(token(), partitionKey(), Clustering.EMPTY, clusteringComparator);
-            }
-
-            @Override
-            public String toString()
-            {
-                return String.format("PrimaryKey: { token: %s, partition: %s }", token(), partitionKey());
-            }
-        }
-
-        class StaticPrimaryKey extends SkinnyPrimaryKey
-        {
-            StaticPrimaryKey(DecoratedKey partitionKey)
-            {
-                super(partitionKey);
-            }
-
-            @Override
-            public Kind kind()
-            {
-                return Kind.STATIC;
-            }
-
-            @Override
-            public Clustering<?> clustering()
-            {
-                return Clustering.STATIC_CLUSTERING;
-            }
-
-            @Override
-            public ByteSource asComparableBytes(ByteComparable.Version version)
-            {
-                ByteSource keyComparable = ByteSource.of(partitionKey().getKey(), version);
-                // Static clustering cannot be serialized or made to a byte comparable, so we use null as the component.
-                return ByteSource.withTerminator(version == ByteComparable.Version.LEGACY ? ByteSource.END_OF_STREAM
-                                                                                          : ByteSource.TERMINATOR,
-                                                 keyComparable,
-                                                 null);
-            }
-
-            @Override
-            public int compareTo(PrimaryKey o, boolean strict)
-            {
-                int cmp = super.compareTo(o);
-                if (cmp != 0 || o.kind() == Kind.TOKEN || o.kind() == Kind.SKINNY)
-                    return cmp;
-
-                // If we're comparing strictly, order this STATIC key before a WIDE key, as this corresponds to the
-                // order of the corresponding row IDs in an on-disk postings list. If we're not being strict, treat
-                // the keys as being equal, given they are in the same partition.
-                if (strict && o.kind() == Kind.WIDE)
-                    return -1;
-
-                return 0;
-            }
-
-            @Override
-            public int compareTo(PrimaryKey o)
-            {
-                return compareTo(o, true);
-            }
-
-            @Override
-            public int hashCode()
-            {
-                return Objects.hash(token(), partitionKey(), Clustering.STATIC_CLUSTERING, clusteringComparator);
-            }
-
-            @Override
-            public String toString()
-            {
-                return String.format("PrimaryKey: { token: %s, partition: %s, clustering: STATIC } ", token(), partitionKey());
-            }
-
-            @Override
-            public PrimaryKey toStatic()
-            {
-                return this;
-            }
-        }
-
-        class WidePrimaryKey extends SkinnyPrimaryKey
-        {
-            private final Clustering<?> clustering;
-
-            WidePrimaryKey(DecoratedKey partitionKey, Clustering<?> clustering)
-            {
-                super(partitionKey);
-                this.clustering = clustering;
-            }
-
-            @Override
-            public Kind kind()
-            {
-                return Kind.WIDE;
-            }
-
-            @Override
-            public Clustering<?> clustering()
-            {
-                return clustering;
-            }
-
-            @Override
-            public ByteSource asComparableBytes(ByteComparable.Version version)
-            {
-                ByteSource keyComparable = ByteSource.of(partitionKey().getKey(), version);
-                // It is important that the ClusteringComparator.asBytesComparable method is used
-                // to maintain the correct clustering sort order.
-                ByteSource clusteringComparable = clusteringComparator.asByteComparable(clustering()).asComparableBytes(version);
-                return ByteSource.withTerminator(version == ByteComparable.Version.LEGACY ? ByteSource.END_OF_STREAM
-                                                                                          : ByteSource.TERMINATOR,
-                                                 keyComparable,
-                                                 clusteringComparable);
-            }
-
-            @Override
-            public int compareTo(PrimaryKey o, boolean strict)
-            {
-                int cmp = super.compareTo(o);
-                if (cmp != 0 || o.kind() == Kind.TOKEN || o.kind() == Kind.SKINNY)
-                    return cmp;
-
-                if (o.kind() == Kind.STATIC)
-                    // If we're comparing strictly, order this WIDE key after the STATIC key, as this corresponds to the
-                    // order of the corresponding row IDs in an on-disk postings list. If we're not being strict, treat
-                    // the keys as being equal, given they are in the same partition.
-                    return strict ? 1 : 0;
-
-                return clusteringComparator.compare(clustering(), o.clustering());
-            }
-
-            @Override
-            public int compareTo(PrimaryKey o)
-            {
-                return compareTo(o, true);
-            }
-
-            @Override
-            public int hashCode()
-            {
-                return Objects.hash(token(), partitionKey(), clustering(), clusteringComparator);
-            }
-
-            @Override
-            public String toString()
-            {
-                return String.format("PrimaryKey: { token: %s, partition: %s, clustering: %s:%s } ",
-                                     token(),
-                                     partitionKey(),
-                                     clustering().kind(),
-                                     Arrays.stream(clustering().getBufferArray())
-                                           .map(ByteBufferUtil::bytesToHex)
-                                           .collect(Collectors.joining(", ")));
-            }
-
-            @Override
-            public PrimaryKey toStatic()
-            {
-                return new StaticPrimaryKey(partitionKey);
-            }
-        }
+        PrimaryKey create(DecoratedKey partitionKey, Clustering<?> clustering);
     }
 
     /**
-     * Returns the {@link Kind} of the {@link PrimaryKey}. The {@link Kind} is used locally in the {@link #compareTo(Object)}
-     * methods to determine how far the comparision needs to go between keys.
-     * <p>
-     * The {@link Kind} values have a categorization of {@code isClustering}. This indicates whether the key belongs to
-     * a table with clustering tables or not.
+     * Returns a {@link Factory} for creating {@link PrimaryKey} instances. The factory
+     * returned is based on the capabilities of the {@link IndexFeatureSet}.
+     *
+     * @param clusteringComparator the {@link ClusteringComparator} used by the
+     *                             {@link V2RowAwarePrimaryKeyFactory} for clustering comparisons
+     * @param indexFeatureSet the {@link IndexFeatureSet} used to decide the type of
+     *                        factory to use
+     * @return a {@link Factory} for {@link PrimaryKey} creation
      */
-    Kind kind();
+    static Factory factory(ClusteringComparator clusteringComparator, IndexFeatureSet indexFeatureSet)
+    {
+        return indexFeatureSet.isRowAware() ? new V2RowAwarePrimaryKeyFactory(clusteringComparator)
+                                            : new PartitionAwarePrimaryKeyFactory();
+    }
 
     /**
-     * Returns the {@link Token} component of the {@link PrimaryKey}
+     * Returns a {@link PrimaryKey} to fetch the static row of the partition associated with this primary key.
+     *
+     * @return a {@link PrimaryKey} for the static row
+     */
+    PrimaryKey forStaticRow();
+
+    default boolean isTokenOnly()
+    {
+        return false;
+    }
+
+    /**
+     * Returns the {@link Token} associated with this primary key.
+     *
+     * @return the {@link Token}
      */
     Token token();
 
     /**
-     * Returns the {@link DecoratedKey} representing the partition key of the {@link PrimaryKey}.
-     * <p>
-     * Note: This cannot be null but some {@link PrimaryKey} implementations can throw {@link UnsupportedOperationException}
-     * if they do not support partition keys.
+     * Returns the {@link DecoratedKey} associated with this primary key.
+     *
+     * @return the {@link DecoratedKey}
      */
     DecoratedKey partitionKey();
 
     /**
-     * Returns the {@link Clustering} representing the clustering component of the {@link PrimaryKey}.
-     * <p>
-     * Note: This cannot be null but some {@link PrimaryKey} implementations can throw {@link UnsupportedOperationException}
-     * if they do not support clustering columns.
+     * Returns the {@link Clustering} associated with this primary key
+     *
+     * @return the {@link Clustering}
      */
     Clustering<?> clustering();
 
     /**
+     * Return whether the primary key has a clustering, i.e., has non-static clustering column(s).
+     * This operation might require loading the primary key.
+     */
+    default boolean hasClustering()
+    {
+        return clustering() != null && !clustering().isEmpty();
+    }
+
+    /**
+     * Return whether this primary key represents a static row (i.e., its clustering is
+     * {@link Clustering#STATIC_CLUSTERING}).
+     */
+    default boolean isStaticRow()
+    {
+        Clustering<?> c = clustering();
+        return c != null && c.kind() == STATIC_CLUSTERING;
+    }
+
+    /**
+     * Load the primary key from the {@link Supplier} (if one
+     * is available) and fully populate the primary key.
+     *
+     * @return the fully populated {@link PrimaryKey}
+     */
+    PrimaryKey loadDeferred();
+
+    /**
      * Returns the {@link PrimaryKey} as a {@link ByteSource} byte comparable representation.
-     * <p>
+     *
      * It is important that these representations are only ever used with byte comparables using
      * the same elements. This means that {@code asComparableBytes} responses can only be used
      * together from the same {@link PrimaryKey} implementation.
      *
      * @param version the {@link ByteComparable.Version} to use for the implementation
      * @return the {@code ByteSource} byte comparable.
-     * @throws UnsupportedOperationException for {@link PrimaryKey} implementations that are not byte-comparable
      */
+    @Override
     ByteSource asComparableBytes(ByteComparable.Version version);
 
-    default PrimaryKey toStatic()
-    {
-        throw new UnsupportedOperationException("Only STATIC and WIDE keys can be converted to STATIC");
-    }
+    /**
+     * Returns the {@link PrimaryKey} as a {@link ByteSource} min prefix byte comparable representation.
+     *
+     * @param version the {@link ByteComparable.Version} to use for the implementation
+     * @return the {@code ByteSource} min prefix byte comparable.
+     */
+    ByteSource asComparableBytesMinPrefix(ByteComparable.Version version);
 
-    default int compareTo(PrimaryKey key, boolean strict)
-    {
-        return compareTo(key);
-    }
-
-    boolean equals(Object obj, boolean strict);
+    /**
+     * Returns the {@link PrimaryKey} as a {@link ByteSource} max prefix byte comparable representation.
+     *
+     * @param version the {@link ByteComparable.Version} to use for the implementation
+     * @return the {@code ByteSource} max prefix byte comparable.
+     */
+    ByteSource asComparableBytesMaxPrefix(ByteComparable.Version version);
 }

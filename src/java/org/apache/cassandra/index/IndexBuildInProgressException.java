@@ -18,10 +18,13 @@
 
 package org.apache.cassandra.index;
 
+import org.apache.cassandra.exceptions.InternalRequestExecutionException;
+import org.apache.cassandra.exceptions.RequestFailureReason;
+
 /**
  * Thrown if a secondary index is not currently available because it is building.
  */
-public final class IndexBuildInProgressException extends RuntimeException
+public final class IndexBuildInProgressException extends RuntimeException implements InternalRequestExecutionException
 {
     public static final String INDEX_BUILD_IN_PROGRESS_ERROR = "The secondary index '%s' is not yet available as it is building";
 
@@ -32,5 +35,11 @@ public final class IndexBuildInProgressException extends RuntimeException
     public IndexBuildInProgressException(Index index)
     {
         super(String.format(INDEX_BUILD_IN_PROGRESS_ERROR, index.getIndexMetadata().name));
+    }
+
+    @Override
+    public RequestFailureReason getReason()
+    {
+        return RequestFailureReason.INDEX_BUILD_IN_PROGRESS;
     }
 }

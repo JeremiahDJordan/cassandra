@@ -21,15 +21,14 @@ package org.apache.cassandra.index.sai.disk;
 import java.io.Closeable;
 import java.io.IOException;
 
+import javax.annotation.Nonnull;
 import javax.annotation.concurrent.NotThreadSafe;
-import javax.annotation.concurrent.ThreadSafe;
 
-import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.sstable.SSTableId;
 
 /**
- * A bidirectional map of {@link PrimaryKey} to row ID. Implementations of this interface
+ * A bidirectional map of {@link PrimaryKey} to row Id. Implementations of this interface
  * are not expected to be threadsafe.
  */
 @NotThreadSafe
@@ -39,19 +38,34 @@ public interface PrimaryKeyMap extends Closeable
      * A factory for creating {@link PrimaryKeyMap} instances. Implementations of this
      * interface are expected to be threadsafe.
      */
-    @ThreadSafe
     interface Factory extends Closeable
     {
         /**
          * Creates a new {@link PrimaryKeyMap} instance
          *
          * @return a {@link PrimaryKeyMap}
-         * @throws IOException if the {@link PrimaryKeyMap} couldn't be created
          */
-        PrimaryKeyMap newPerSSTablePrimaryKeyMap() throws IOException;
+        PrimaryKeyMap newPerSSTablePrimaryKeyMap();
+
+        /**
+         * Returns the number of primary keys in the map. This is part of the factory because
+         * it can be retrieved without opening the map.
+         * @return the number of primary keys in the map
+         */
+        default long count()
+        {
+            try (PrimaryKeyMap map = newPerSSTablePrimaryKeyMap())
+            {
+                return map.count();
+            }
+            catch (IOException e)
+            {
+                throw new RuntimeException(e);
+            }
+        }
 
         @Override
-        default void close()
+        default void close() throws IOException
         {
         }
     }
@@ -60,44 +74,155 @@ public interface PrimaryKeyMap extends Closeable
      * Returns the {@link SSTableId} associated with this {@link PrimaryKeyMap}
      * @return an {@link SSTableId}
      */
-    SSTableId getSSTableId();
+    SSTableId<?> getSSTableId();
+
+    /**
+     * Identifies the row ids of this map: maps with equal row id spaces give the same row id to the same key.
+     * The SSTable id by default; the components written by Apache Cassandra skip the rows without live data, so they
+     * use {@link ApacheRowIdSpace}.
+     */
+    default Object rowIdSpace()
+    {
+        return getSSTableId();
+    }
+
+    final class ApacheRowIdSpace
+    {
+        private final SSTableId<?> sstableId;
+
+        public ApacheRowIdSpace(SSTableId<?> sstableId)
+        {
+            this.sstableId = sstableId;
+        }
+
+        @Override
+        public boolean equals(Object o)
+        {
+            return o instanceof ApacheRowIdSpace && sstableId.equals(((ApacheRowIdSpace) o).sstableId);
+        }
+
+        @Override
+        public int hashCode()
+        {
+            return sstableId.hashCode() * 31 + 1;
+        }
+
+        @Override
+        public String toString()
+        {
+            return sstableId + "(apache)";
+        }
+    }
 
     /**
      * Returns a {@link PrimaryKey} for a row ID
      *
-     * @param sstableRowId the row ID to lookup
-     * @return the {@link PrimaryKey} associated with the row ID
+     * @param sstableRowId the row Id to lookup
+     * @return the {@link PrimaryKey} associated with the row Id
      */
     PrimaryKey primaryKeyFromRowId(long sstableRowId);
 
     /**
-     * Returns a row ID for a {@link PrimaryKey}
+     * Returns a {@link PrimaryKey} for a row Id
+     *
+     * Note: the lower and upper bounds are used to avoid reading the primary key from disk in the event
+     * that compared primary keys are in non-overlapping ranges. The ranges can be within the table, and must
+     * contain the row id. This requirement is not validated, as validation would remove the performance benefit
+     * of this optimization.
+     *
+     * @param sstableRowId the row Id to lookup
+     * @param lowerBound the inclusive lower bound of the primary key being created
+     * @param upperBound the inclusive upper bound of the primary key being created
+     * @return the {@link PrimaryKey} associated with the row Id
+     */
+    default PrimaryKey primaryKeyFromRowId(long sstableRowId, @Nonnull PrimaryKey lowerBound, @Nonnull PrimaryKey upperBound)
+    {
+        return primaryKeyFromRowId(sstableRowId);
+    }
+
+    /**
+     * Returns a row Id for a {@link PrimaryKey}. If there is no such term, returns the `-(next row id) - 1` where
+     * `next row id` is the row id of the next greatest {@link PrimaryKey} in the map.
      *
      * @param key the {@link PrimaryKey} to lookup
-     * @return the row ID associated with the {@link PrimaryKey}
+     * @return the row Id associated with the {@link PrimaryKey}
      */
-    long rowIdFromPrimaryKey(PrimaryKey key);
+    long exactRowIdOrInvertedCeiling(PrimaryKey key);
 
     /**
-     * Returns the first row ID of the nearest {@link Token} greater than or equal to the given {@link Token},
-     * or a negative value if not found
+     * Returns the sstable row id associated with the least {@link PrimaryKey} greater than or equal to the given
+     * {@link PrimaryKey}. If the {@link PrimaryKey} is a prefix of multiple {@link PrimaryKey}s in the map, e.g. it is
+     * just a token or a token and a partition key, the row id associated with the least {@link PrimaryKey} will be
+     * returned. If there is no {@link PrimaryKey} in the map that meets this definition, returns a negative value.
      *
-     * @param token the {@link Token} to lookup
-     * @return the ceiling row ID associated with the {@link Token} or a negative value
+     * @param key the {@link PrimaryKey} to lookup
+     * @return an sstable row id or a negative value if no row is found
      */
-    long ceiling(Token token);
+    long ceiling(PrimaryKey key);
 
     /**
-     * Returns the last row ID of the nearest {@link Token} less than or equal to the given {@link Token},
-     * or a negative value if the {@link Token} is at its minimum value
+     * Returns the row id a skip to the given key starts from: {@link #ceiling} of the key, or the first row of its
+     * token where telling the keys of a token apart requires reading them. {@link #isBefore} says which of the rows
+     * from there on are before the key.
      *
-     * @param token the {@link Token} to lookup
-     * @return the floor row ID associated with the {@link Token}
+     * @param key the {@link PrimaryKey} to lookup
+     * @return a row id, negative only if no row is at or after the key
      */
-    long floor(Token token);
+    default long ceilingOfToken(PrimaryKey key)
+    {
+        return ceiling(key);
+    }
+
+    /**
+     * Whether a row at or after {@link #ceilingOfToken} of the given key is before that key.
+     */
+    default boolean isBefore(long sstableRowId, PrimaryKey key)
+    {
+        return false;
+    }
+
+    /**
+     * Returns the sstable row id associated with the greatest {@link PrimaryKey} less than or equal to the given
+     * {@link PrimaryKey}. If the {@link PrimaryKey} is a prefix of multiple {@link PrimaryKey}s in the map, e.g. it is
+     * just a token or a token and a partition key, the row id associated with the greatest {@link PrimaryKey} will be
+     * returned. If there is no {@link PrimaryKey} in the map that meets this definition, returns a negative value.
+     *
+     * @param key the {@link PrimaryKey} to lookup
+     * @return an sstable row id or a negative value if no row is found
+     */
+    long floor(PrimaryKey key);
+
+    /**
+     * Returns the number of primary keys in the map
+     */
+    long count();
 
     @Override
-    default void close()
+    default void close() throws IOException
     {
+    }
+
+    /**
+     * When SAI_INDEX_READS_DISABLED is true, this is used to avoid loading SAI files to reduce disk access and memory usage
+     */
+    class DummyThrowingFactory implements Factory
+    {
+        @Override
+        public PrimaryKeyMap newPerSSTablePrimaryKeyMap()
+        {
+            throw new UnsupportedOperationException("EmptyFactory doesn't support newPerSSTablePrimaryKeyMap()");
+        }
+
+        @Override
+        public long count()
+        {
+            throw new UnsupportedOperationException("EmptyFactory doesn't support count()");
+        }
+
+        @Override
+        public void close() throws IOException
+        {
+            // no-op
+        }
     }
 }

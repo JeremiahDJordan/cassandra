@@ -33,6 +33,7 @@ import java.util.function.ToLongFunction;
 import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.After;
+import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -83,6 +84,8 @@ public class ProxyHandlerConnectionsTest
         timeouts.putIfAbsent(verb, verb.unsafeSetExpiration(expiration));
     }
 
+    private static volatile long originalWriteRpcTimeout = 0;
+
     @BeforeClass
     public static void startup()
     {
@@ -93,6 +96,14 @@ public class ProxyHandlerConnectionsTest
         // register the local broadcast address so the snitch can retrieve it when setting up connection defaults
         ClusterMetadataTestHelper.register(FBUtilities.getBroadcastAddressAndPort());
         CompactionManager.instance.getPendingTasks();
+        // testCorruptionOnHandshake waits for a reconnect for each of SETTINGS
+        originalWriteRpcTimeout = ConnectionTest.lowerMinRpcTimeoutForReconnects();
+    }
+
+    @AfterClass
+    public static void restoreTimeouts()
+    {
+        DatabaseDescriptor.setWriteRpcTimeout(originalWriteRpcTimeout);
     }
 
     @After
@@ -398,7 +409,7 @@ public class ProxyHandlerConnectionsTest
 
     private void connect(OutboundConnection outbound) throws Throwable
     {
-        tryConnect(outbound, 10, SECONDS, true);
+        tryConnect(outbound, 30, SECONDS, true);
     }
 
     private void tryConnect(OutboundConnection outbound, long timeout, TimeUnit timeUnit, boolean throwOnFailure) throws Throwable

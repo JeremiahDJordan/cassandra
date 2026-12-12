@@ -17,9 +17,11 @@
  */
 package org.apache.cassandra.index.sai.disk.v1.postings;
 
+import java.io.IOException;
+
 import org.apache.lucene.util.packed.PackedLongValues;
 
-import org.apache.cassandra.index.sai.postings.PostingList;
+import org.apache.cassandra.index.sai.disk.PostingList;
 
 /**
  * Adapter class for {@link PackedLongValues} to expose it as {@link PostingList}.
@@ -36,11 +38,13 @@ public class PackedLongsPostingList implements PostingList
     }
 
     @Override
-    public long nextPosting()
+    public int nextPosting()
     {
         if (iterator.hasNext())
         {
-            return iterator.next();
+            // This is assumed to be safe because we only insert segment row ids, which are always integers,
+            // into the packed longs object
+            return Math.toIntExact(iterator.next());
         }
         else
         {
@@ -49,13 +53,14 @@ public class PackedLongsPostingList implements PostingList
     }
 
     @Override
-    public long size()
+    public int size()
     {
-        return values.size();
+        // We know that the size of the packed longs object is less than or equal to Integer.MAX_VALUE
+        return Math.toIntExact(values.size());
     }
 
     @Override
-    public long advance(long targetRowID)
+    public int advance(int targetRowID) throws IOException
     {
         throw new UnsupportedOperationException();
     }

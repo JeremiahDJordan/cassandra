@@ -21,19 +21,20 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.FileStore;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
-
-import com.google.common.collect.Iterables;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 import org.apache.commons.lang3.StringUtils;
 import org.assertj.core.api.Assertions;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.Util;
@@ -49,7 +50,6 @@ import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
 import org.apache.cassandra.db.compaction.writers.MaxSSTableSizeWriter;
-import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
@@ -57,6 +57,7 @@ import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
+import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.LegacySSTableTest;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
@@ -64,6 +65,8 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.serializers.MarshalException;
+import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.NonThrowingCloseable;
 
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
 import static org.junit.Assert.assertEquals;
@@ -80,6 +83,13 @@ public class CompactionsCQLTest extends CQLTester
     private static String NEGATIVE_LDTS_INVALID_DELETES_TEST_DIR = "test/data/negative-ldts-invalid-deletions-test/";
     private static File testSStablesDir = new File(NEGATIVE_LDTS_INVALID_DELETES_TEST_DIR);
 
+
+    @BeforeClass
+    public static void beforeClass()
+    {
+        CQLTester.setUpClass();
+        StorageService.instance.initServer();
+    }
 
     @Before
     public void before() throws IOException
@@ -99,7 +109,7 @@ public class CompactionsCQLTest extends CQLTester
     public void testTriggerMinorCompactionSTCS() throws Throwable
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY)  WITH compaction = {'class':'SizeTieredCompactionStrategy', 'min_threshold':2};");
-        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyManager().isEnabled());
+        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyContainer().isEnabled());
         execute("insert into %s (id) values ('1')");
         flush();
         execute("insert into %s (id) values ('1')");
@@ -111,7 +121,7 @@ public class CompactionsCQLTest extends CQLTester
     public void testTriggerMinorCompactionLCS() throws Throwable
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY) WITH compaction = {'class':'LeveledCompactionStrategy', 'sstable_size_in_mb':1, 'fanout_size':5};");
-        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyManager().isEnabled());
+        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyContainer().isEnabled());
         execute("insert into %s (id) values ('1')");
         flush();
         execute("insert into %s (id) values ('1')");
@@ -123,7 +133,7 @@ public class CompactionsCQLTest extends CQLTester
     public void testTriggerMinorCompactionTWCS() throws Throwable
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY) WITH compaction = {'class':'TimeWindowCompactionStrategy', 'min_threshold':2};");
-        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyManager().isEnabled());
+        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyContainer().isEnabled());
         execute("insert into %s (id) values ('1')");
         flush();
         execute("insert into %s (id) values ('1')");
@@ -136,7 +146,7 @@ public class CompactionsCQLTest extends CQLTester
     public void testTriggerNoMinorCompactionSTCSDisabled() throws Throwable
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY)  WITH compaction = {'class':'SizeTieredCompactionStrategy', 'min_threshold':2, 'enabled':false};");
-        assertFalse(getCurrentColumnFamilyStore().getCompactionStrategyManager().isEnabled());
+        assertFalse(getCurrentColumnFamilyStore().getCompactionStrategyContainer().isEnabled());
         execute("insert into %s (id) values ('1')");
         flush();
         execute("insert into %s (id) values ('1')");
@@ -148,14 +158,13 @@ public class CompactionsCQLTest extends CQLTester
     public void testTriggerMinorCompactionSTCSNodetoolEnabled() throws Throwable
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY)  WITH compaction = {'class':'SizeTieredCompactionStrategy', 'min_threshold':2, 'enabled':false};");
-        assertFalse(getCurrentColumnFamilyStore().getCompactionStrategyManager().isEnabled());
+        assertFalse(getCurrentColumnFamilyStore().getCompactionStrategyContainer().isEnabled());
         getCurrentColumnFamilyStore().enableAutoCompaction();
-        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyManager().isEnabled());
+        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyContainer().isEnabled());
 
         // Alter keyspace replication settings to force compaction strategy reload and check strategy is still enabled
         execute("alter keyspace "+keyspace()+" with replication = { 'class' : 'SimpleStrategy', 'replication_factor' : 3 }");
-        getCurrentColumnFamilyStore().getCompactionStrategyManager().maybeReloadDiskBoundaries();
-        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyManager().isEnabled());
+        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyContainer().isEnabled());
 
         execute("insert into %s (id) values ('1')");
         flush();
@@ -168,9 +177,9 @@ public class CompactionsCQLTest extends CQLTester
     public void testTriggerNoMinorCompactionSTCSNodetoolDisabled() throws Throwable
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY)  WITH compaction = {'class':'SizeTieredCompactionStrategy', 'min_threshold':2, 'enabled':true};");
-        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyManager().isEnabled());
+        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyContainer().isEnabled());
         getCurrentColumnFamilyStore().disableAutoCompaction();
-        assertFalse(getCurrentColumnFamilyStore().getCompactionStrategyManager().isEnabled());
+        assertFalse(getCurrentColumnFamilyStore().getCompactionStrategyContainer().isEnabled());
         execute("insert into %s (id) values ('1')");
         flush();
         execute("insert into %s (id) values ('1')");
@@ -182,9 +191,9 @@ public class CompactionsCQLTest extends CQLTester
     public void testTriggerNoMinorCompactionSTCSAlterTable() throws Throwable
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY)  WITH compaction = {'class':'SizeTieredCompactionStrategy', 'min_threshold':2, 'enabled':true};");
-        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyManager().isEnabled());
+        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyContainer().isEnabled());
         execute("ALTER TABLE %s WITH compaction = {'class': 'SizeTieredCompactionStrategy', 'enabled': false}");
-        assertFalse(getCurrentColumnFamilyStore().getCompactionStrategyManager().isEnabled());
+        assertFalse(getCurrentColumnFamilyStore().getCompactionStrategyContainer().isEnabled());
         execute("insert into %s (id) values ('1')");
         flush();
         execute("insert into %s (id) values ('1')");
@@ -196,9 +205,9 @@ public class CompactionsCQLTest extends CQLTester
     public void testTriggerMinorCompactionSTCSAlterTable() throws Throwable
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY)  WITH compaction = {'class':'SizeTieredCompactionStrategy', 'min_threshold':2, 'enabled':false};");
-        assertFalse(getCurrentColumnFamilyStore().getCompactionStrategyManager().isEnabled());
+        assertFalse(getCurrentColumnFamilyStore().getCompactionStrategyContainer().isEnabled());
         execute("ALTER TABLE %s WITH compaction = {'class': 'SizeTieredCompactionStrategy', 'min_threshold': 2, 'enabled': true}");
-        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyManager().isEnabled());
+        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyContainer().isEnabled());
         execute("insert into %s (id) values ('1')");
         flush();
         execute("insert into %s (id) values ('1')");
@@ -207,7 +216,7 @@ public class CompactionsCQLTest extends CQLTester
     }
 
     @Test
-    public void testSetLocalCompactionStrategy() throws Throwable
+    public void testSetLocalCompactionStrategySTCS() throws Throwable
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY)");
         testSetLocalCompactionStrategy(SizeTieredCompactionStrategy.class);
@@ -219,27 +228,27 @@ public class CompactionsCQLTest extends CQLTester
         testSetLocalCompactionStrategy(UnifiedCompactionStrategy.class);
     }
 
-    private void testSetLocalCompactionStrategy(Class<? extends AbstractCompactionStrategy> strategy) throws Throwable
+    private void testSetLocalCompactionStrategy(Class<? extends CompactionStrategy> strategy) throws Throwable
     {
         createTable(String.format("CREATE TABLE %%s (id text PRIMARY KEY) with compaction = {'class': '%s'}", strategy.getSimpleName()));
         Map<String, String> localOptions = new HashMap<>();
         localOptions.put("class", "SizeTieredCompactionStrategy");
         getCurrentColumnFamilyStore().setCompactionParameters(localOptions);
-        assertTrue(verifyStrategies(getCurrentColumnFamilyStore().getCompactionStrategyManager(), SizeTieredCompactionStrategy.class));
+        assertTrue(verifyStrategies(getCurrentColumnFamilyStore().getCompactionStrategyContainer(), SizeTieredCompactionStrategy.class));
         // Invalidate disk boundaries to ensure that boundary invalidation will not cause the old strategy to be reloaded
-        getCurrentColumnFamilyStore().invalidateLocalRanges();
+        getCurrentColumnFamilyStore().invalidateLocalRangesAndDiskBoundaries();
         // altering something non-compaction related
         execute("ALTER TABLE %s WITH gc_grace_seconds = 1000");
         // should keep the local compaction strat
-        assertTrue(verifyStrategies(getCurrentColumnFamilyStore().getCompactionStrategyManager(), SizeTieredCompactionStrategy.class));
+        assertTrue(verifyStrategies(getCurrentColumnFamilyStore().getCompactionStrategyContainer(), SizeTieredCompactionStrategy.class));
         // Alter keyspace replication settings to force compaction strategy reload
         execute("alter keyspace "+keyspace()+" with replication = { 'class' : 'SimpleStrategy', 'replication_factor' : 3 }");
         // should keep the local compaction strat
-        assertTrue(verifyStrategies(getCurrentColumnFamilyStore().getCompactionStrategyManager(), SizeTieredCompactionStrategy.class));
+        assertTrue(verifyStrategies(getCurrentColumnFamilyStore().getCompactionStrategyContainer(), SizeTieredCompactionStrategy.class));
         // altering a compaction option
         execute("ALTER TABLE %s WITH compaction = {'class':'SizeTieredCompactionStrategy', 'min_threshold': 3}");
         // will use the new option
-        assertTrue(verifyStrategies(getCurrentColumnFamilyStore().getCompactionStrategyManager(), SizeTieredCompactionStrategy.class));
+        assertTrue(verifyStrategies(getCurrentColumnFamilyStore().getCompactionStrategyContainer(), SizeTieredCompactionStrategy.class));
     }
 
     @Test
@@ -250,12 +259,12 @@ public class CompactionsCQLTest extends CQLTester
         localOptions.put("class", "SizeTieredCompactionStrategy");
         localOptions.put("enabled", "false");
         getCurrentColumnFamilyStore().setCompactionParameters(localOptions);
-        assertFalse(getCurrentColumnFamilyStore().getCompactionStrategyManager().isEnabled());
+        assertFalse(getCurrentColumnFamilyStore().getCompactionStrategyContainer().isEnabled());
         localOptions.clear();
         localOptions.put("class", "SizeTieredCompactionStrategy");
         // localOptions.put("enabled", "true"); - this is default!
         getCurrentColumnFamilyStore().setCompactionParameters(localOptions);
-        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyManager().isEnabled());
+        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyContainer().isEnabled());
     }
 
     @Test
@@ -266,10 +275,10 @@ public class CompactionsCQLTest extends CQLTester
         localOptions.put("class", "LeveledCompactionStrategy");
 
         getCurrentColumnFamilyStore().disableAutoCompaction();
-        assertFalse(getCurrentColumnFamilyStore().getCompactionStrategyManager().isEnabled());
+        assertFalse(getCurrentColumnFamilyStore().getCompactionStrategyContainer().isEnabled());
 
         getCurrentColumnFamilyStore().setCompactionParameters(localOptions);
-        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyManager().isEnabled());
+        assertTrue(getCurrentColumnFamilyStore().getCompactionStrategyContainer().isEnabled());
     }
 
     @Test(expected = IllegalArgumentException.class)
@@ -492,11 +501,14 @@ public class CompactionsCQLTest extends CQLTester
             Util.flush(cfs);
         }
         assertEquals(50, cfs.getLiveSSTables().size());
-        LeveledCompactionStrategy lcs = (LeveledCompactionStrategy) cfs.getCompactionStrategyManager().getUnrepairedUnsafe().first();
-        AbstractCompactionTask act = Iterables.getOnlyElement(lcs.getNextBackgroundTasks(0), null);
+        LeveledCompactionStrategy lcs = (LeveledCompactionStrategy) ((CompactionStrategyManager) cfs.getCompactionStrategyContainer())
+                                                                    .getUnrepairedUnsafe().first();
+        Collection<AbstractCompactionTask> tasks = lcs.getNextBackgroundTasks(0);
+        assertEquals(1, tasks.size());
+        AbstractCompactionTask act = tasks.iterator().next();
         // we should be compacting all 50 sstables:
         assertEquals(50, act.transaction.originals().size());
-        act.execute(ActiveCompactionsTracker.NOOP);
+        act.execute();
     }
 
     @Test
@@ -526,14 +538,79 @@ public class CompactionsCQLTest extends CQLTester
 
         // mark the L1 sstable as compacting to make sure we trigger STCS in L0:
         LifecycleTransaction txn = cfs.getTracker().tryModify(l1sstable, OperationType.COMPACTION);
-        LeveledCompactionStrategy lcs = (LeveledCompactionStrategy) cfs.getCompactionStrategyManager().getUnrepairedUnsafe().first();
-        AbstractCompactionTask act = Iterables.getOnlyElement(lcs.getNextBackgroundTasks(0), null);
+        LeveledCompactionStrategy lcs = (LeveledCompactionStrategy) ((CompactionStrategyManager) cfs.getCompactionStrategyContainer())
+                                                                    .getUnrepairedUnsafe()
+                                                                    .first();
+        Collection<AbstractCompactionTask> tasks = lcs.getNextBackgroundTasks(0);
+        assertEquals(1, tasks.size());
+        AbstractCompactionTask act = tasks.iterator().next();
         // note that max_threshold is 60 (more than the amount of L0 sstables), but MAX_COMPACTING_L0 is 32, which means we will trigger STCS with at most max_threshold sstables
         assertEquals(50, act.transaction.originals().size());
         assertEquals(0, ((LeveledCompactionTask)act).getLevel());
         assertTrue(act.transaction.originals().stream().allMatch(s -> s.getSSTableLevel() == 0));
         txn.abort(); // unmark the l1 sstable compacting
-        act.execute(ActiveCompactionsTracker.NOOP);
+        act.execute();
+    }
+
+    @Test
+    public void testABAReloadUCS()
+    {
+        testABAReload(UnifiedCompactionStrategy.class);
+    }
+
+    @Test
+    public void testABAReloadSTCS()
+    {
+        testABAReload(SizeTieredCompactionStrategy.class);
+    }
+
+    @Test
+    public void testABAReloadLCS()
+    {
+        testABAReload(LeveledCompactionStrategy.class);
+    }
+
+    private void testABAReload(Class<? extends CompactionStrategy> strategyClass)
+    {
+        createTable(String.format("CREATE TABLE %%s (id text PRIMARY KEY) WITH compaction = {'class':'%s'};", strategyClass.getSimpleName()));
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        assertEquals(strategyClass, cfs.getCompactionStrategyContainer().getCompactionParams().klass());
+        alterTable("ALTER TABLE %s WITH compaction = {'class': 'TimeWindowCompactionStrategy'}");
+        assertEquals(TimeWindowCompactionStrategy.class, cfs.getCompactionStrategyContainer().getCompactionParams().klass());
+        alterTable(String.format("ALTER TABLE %%s WITH compaction = {'class': '%s'}", strategyClass.getSimpleName()));
+        assertEquals(strategyClass, cfs.getCompactionStrategyContainer().getCompactionParams().klass());
+    }
+
+    @Test
+    public void testWithSecondaryIndexUCS() throws Throwable
+    {
+        testWithSecondaryIndex(UnifiedCompactionStrategy.class);
+    }
+
+    @Test
+    public void testWithSecondaryIndexSTCS() throws Throwable
+    {
+        testWithSecondaryIndex(SizeTieredCompactionStrategy.class);
+    }
+
+    @Test
+    public void testWithSecondaryIndexLCS() throws Throwable
+    {
+        testWithSecondaryIndex(LeveledCompactionStrategy.class);
+    }
+
+    public void testWithSecondaryIndex(Class<? extends CompactionStrategy> strategyClass) throws Throwable
+    {
+        createTable(String.format("CREATE TABLE %%s (pk int, c int, s int static, v int, PRIMARY KEY(pk, c)) WITH compaction = {'class':'%s'};", strategyClass.getSimpleName()));
+        createIndex("CREATE INDEX ON %s (v)");
+
+        execute("INSERT INTO %s (pk, c, s, v) VALUES (?, ?, ?, ?)", 1, 1, 9, 1);
+        execute("INSERT INTO %s (pk, c, s, v) VALUES (?, ?, ?, ?)", 1, 2, 9, 2);
+        execute("INSERT INTO %s (pk, c, s, v) VALUES (?, ?, ?, ?)", 3, 1, 9, 1);
+        execute("INSERT INTO %s (pk, c, s, v) VALUES (?, ?, ?, ?)", 4, 1, 9, 1);
+        flush();
+
+        compact();
     }
 
     @Test
@@ -556,13 +633,16 @@ public class CompactionsCQLTest extends CQLTester
         }
         getCurrentColumnFamilyStore().forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
 
-        LeveledCompactionStrategy lcs = (LeveledCompactionStrategy) getCurrentColumnFamilyStore().getCompactionStrategyManager().getUnrepairedUnsafe().first();
+        LeveledCompactionStrategy lcs = (LeveledCompactionStrategy) ((CompactionStrategyManager) getCurrentColumnFamilyStore().getCompactionStrategyContainer())
+                                                                    .getUnrepairedUnsafe()
+                                                                    .first();
         AbstractCompactionTask lcsTask;
         while (true)
         {
-            lcsTask = Iterables.getOnlyElement(lcs.getNextBackgroundTasks(0), null);
-            if (lcsTask != null)
+            Collection<AbstractCompactionTask> tasks = lcs.getNextBackgroundTasks(0);
+            if (tasks.size() > 0)
             {
+                lcsTask = tasks.iterator().next();
                 lcsTask.execute(CompactionManager.instance.active);
                 break;
             }
@@ -597,7 +677,9 @@ public class CompactionsCQLTest extends CQLTester
         // sstables have been removed.
         try
         {
-            AbstractCompactionTask task = new NotifyingCompactionTask((LeveledCompactionTask) Iterables.getOnlyElement(lcs.getNextBackgroundTasks(0), null));
+            Collection<AbstractCompactionTask> tasks = lcs.getNextBackgroundTasks(0);
+            assertEquals(1, tasks.size());
+            AbstractCompactionTask task = new NotifyingCompactionTask(lcs, (LeveledCompactionTask) tasks.iterator().next());
             task.execute(CompactionManager.instance.active);
             fail("task should throw exception");
         }
@@ -606,42 +688,33 @@ public class CompactionsCQLTest extends CQLTester
             // ignored
         }
 
-        lcsTask = Iterables.getOnlyElement(lcs.getNextBackgroundTasks(0), null);
-        try
-        {
-            assertNotNull(lcsTask);
-        }
-        finally
-        {
-            if (lcsTask != null)
-                lcsTask.transaction.abort();
-        }
+        Collection<AbstractCompactionTask> tasks = lcs.getNextBackgroundTasks(0);
+        assertEquals(1, tasks.size());
+        lcsTask = tasks.iterator().next();
+        lcsTask.transaction.abort();
     }
 
     private static class NotifyingCompactionTask extends LeveledCompactionTask
     {
-        public NotifyingCompactionTask(LeveledCompactionTask task)
+        public NotifyingCompactionTask(LeveledCompactionStrategy lcs, LeveledCompactionTask task)
         {
-            super(task.cfs, task.transaction, task.getLevel(), task.gcBeforeSeconds, task.getLevel(), false);
+            super(lcs, task.transaction, task.getLevel(), task.gcBefore, task.getLevel(), false);
         }
 
         @Override
-        public CompactionAwareWriter getCompactionAwareWriter(ColumnFamilyStore cfs,
+        public CompactionAwareWriter getCompactionAwareWriter(CompactionRealm realm,
                                                               Directories directories,
-                                                              ILifecycleTransaction txn,
                                                               Set<SSTableReader> nonExpiredSSTables)
         {
-            return new MaxSSTableSizeWriter(cfs, directories, txn, nonExpiredSSTables, 1 << 20, 1)
+            return new MaxSSTableSizeWriter(realm, directories, transaction, nonExpiredSSTables, 1 << 20, 1)
             {
                 int switchCount = 0;
-
-                @Override
-                public SSTableWriter sstableWriter(Directories.DataDirectory directory, DecoratedKey nextKey)
+                public SSTableWriter switchCompactionWriter(Directories.DataDirectory directory, DecoratedKey nextKey)
                 {
                     switchCount++;
                     if (switchCount > 5)
                         throw new RuntimeException("Throw after a few sstables have had their starts moved");
-                    return super.sstableWriter(directory, nextKey);
+                    return super.switchCompactionWriter(directory, nextKey);
                 }
             };
         }
@@ -831,16 +904,15 @@ public class CompactionsCQLTest extends CQLTester
          localOptions.put("provide_overlapping_tombstones","row");
 
          getCurrentColumnFamilyStore().setCompactionParameters(localOptions);
-         assertEquals(CompactionParams.TombstoneOption.ROW, getCurrentColumnFamilyStore().getCompactionStrategyManager().getCompactionParams().tombstoneOption());
+         assertEquals(CompactionParams.TombstoneOption.ROW, getCurrentColumnFamilyStore().getCompactionParams().tombstoneOption());
      }
 
-
-    public boolean verifyStrategies(CompactionStrategyManager manager, Class<? extends AbstractCompactionStrategy> expected)
+    public boolean verifyStrategies(CompactionStrategyContainer strategyContainer, Class<? extends AbstractCompactionStrategy> expected)
     {
         boolean found = false;
-        for (List<AbstractCompactionStrategy> strategies : manager.getStrategies())
+        for (CompactionStrategy strategy : strategyContainer.getStrategies())
         {
-            if (!strategies.stream().allMatch((strategy) -> strategy.getClass().equals(expected)))
+            if (!strategy.getClass().equals(expected))
                 return false;
             found = true;
         }
@@ -879,9 +951,8 @@ public class CompactionsCQLTest extends CQLTester
         }
         // When we have an existing compaction with sstables of total size more than double the available space,
         // we should not be able to then run a major compaction
-        CompactionInfo.Holder holder = holder(OperationType.COMPACTION, 2);
-        CompactionManager.instance.active.beginCompaction(holder);
-        try
+        AbstractTableOperation holder = holder(OperationType.COMPACTION, 2);
+        try (NonThrowingCloseable c = CompactionManager.instance.active.onOperationStart(holder))
         {
             getCurrentColumnFamilyStore().forceMajorCompaction();
             fail("Exception expected");
@@ -890,40 +961,26 @@ public class CompactionsCQLTest extends CQLTester
         {
             // expected
         }
-        finally
-        {
-            CompactionManager.instance.active.finishCompaction(holder);
-        }
         // don't block compactions if there is a huge validation
         holder = holder(OperationType.VALIDATION, 2);
-        CompactionManager.instance.active.beginCompaction(holder);
-        try
+        try (NonThrowingCloseable c = CompactionManager.instance.active.onOperationStart(holder))
         {
             getCurrentColumnFamilyStore().forceMajorCompaction();
-        }
-        finally
-        {
-            CompactionManager.instance.active.finishCompaction(holder);
         }
 
         // Should be able to run when the sstables in question are 90% of the total available space
         holder = holder(OperationType.COMPACTION, 0.9);
-        CompactionManager.instance.active.beginCompaction(holder);
-        try
+        try (NonThrowingCloseable c = CompactionManager.instance.active.onOperationStart(holder))
         {
             getCurrentColumnFamilyStore().forceMajorCompaction();
         }
-        finally
-        {
-            CompactionManager.instance.active.finishCompaction(holder);
-        }
     }
 
-    private CompactionInfo.Holder holder(OperationType opType, double availableSpaceMultiplier)
+    private AbstractTableOperation holder(OperationType opType, double availableSpaceMultiplier)
     {
-        CompactionInfo.Holder holder = new CompactionInfo.Holder()
+        AbstractTableOperation holder = new AbstractTableOperation()
         {
-            public CompactionInfo getCompactionInfo()
+            public OperationProgress getProgress()
             {
                 long availableSpace = 0;
                 for (File f : getCurrentColumnFamilyStore().getDirectories().getCFDirectories())
@@ -933,16 +990,21 @@ public class CompactionsCQLTest extends CQLTester
                 long totalDiskUsage = (long)(availableSpace * availableSpaceMultiplier);
                 // Arbitrary compression ratio of 3.4
                 long totalUncompressedSize = (long) ((double) totalDiskUsage * 3.4);
-                return new CompactionInfo(getCurrentColumnFamilyStore().metadata(),
-                                          opType,
-                                          +0,
-                                          totalUncompressedSize,
-                                          totalDiskUsage,
-                                          nextTimeUUID(),
-                                          liveSSTables);
+                return new OperationProgress(getCurrentColumnFamilyStore().metadata(),
+                                             opType,
+                                             +0,
+                                             totalUncompressedSize,
+                                             nextTimeUUID(),
+                                             liveSSTables).withTotalCompressed(totalDiskUsage);
             }
 
             public boolean isGlobal()
+            {
+                return false;
+            }
+
+            // an operation the major compaction doesn't stop, whose disk space it counts
+            public boolean shouldStop(Predicate<SSTableReader> predicate)
             {
                 return false;
             }
@@ -950,9 +1012,78 @@ public class CompactionsCQLTest extends CQLTester
         return holder;
     }
 
+    @Test
+    public void testPeriodicCompactionsCall()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY) WITH compaction = {'class': 'TestCompactionClass'}");
+        TestCompactionClass cs = (TestCompactionClass) getCurrentColumnFamilyStore().getCompactionStrategyContainer().getStrategies().get(0);
+        int prCount = cs.periodicReportsCalled;
+        CompactionManager.periodicReports();
+        assertTrue(cs.periodicReportsCalled > prCount);
+    }
+
+    @Test
+    public void testScrubSplitsAtUCSShards() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int k = 0; k < 100; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, k);
+        flush();
+        assertEquals(1, cfs.getLiveSSTables().size());
+
+        execute("ALTER TABLE %s WITH compaction = {'class': 'UnifiedCompactionStrategy', 'base_shard_count': '4', 'min_sstable_size': '0B'}");
+        cfs.disableAutoCompaction();
+        assertEquals(CompactionManager.AllSSTableOpStatus.SUCCESSFUL, cfs.scrub(true, IScrubber.options().checkData().build(), 1));
+
+        assertEquals(4, cfs.getLiveSSTables().size());
+        assertEquals(100, execute("SELECT * FROM %s").size());
+        assertTrue(CompactionManager.instance.active.getScheduledTasks().stream().noneMatch(task -> task.affectsAny(cfs, sstable -> true)));
+    }
+
+    @Test
+    public void testSnapshotBeforeParallelMajorCompaction() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH compaction = {'class': 'UnifiedCompactionStrategy', 'base_shard_count': '8', 'min_sstable_size': '0B'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        boolean snapshotBeforeCompaction = DatabaseDescriptor.getRawConfig().snapshot_before_compaction;
+        try
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                for (int k = 0; k < 2000; k++)
+                    execute("INSERT INTO %s (k, v) VALUES (?, ?)", i * 2000 + k, i);
+                flush();
+            }
+            Set<SSTableReader> before = cfs.getLiveSSTables();
+
+            DatabaseDescriptor.getRawConfig().snapshot_before_compaction = true;
+            cfs.forceMajorCompaction(true, 8);
+
+            assertTrue(Collections.disjoint(before, cfs.getLiveSSTables()));
+            // one snapshot per task
+            List<String> snapshots = SnapshotManager.instance.getSnapshots(s -> s.getKeyspaceName().equals(KEYSPACE) && s.getTableName().equals(cfs.name))
+                                                             .stream()
+                                                             .map(s -> s.getTag())
+                                                             .collect(Collectors.toList());
+            assertTrue(snapshots.size() > 1);
+            assertTrue(snapshots.toString(), snapshots.stream().allMatch(tag -> tag.matches("\\d+-compact-[0-9a-f-]{36}")));
+            assertEquals(8000, execute("SELECT * FROM %s").size());
+        }
+        finally
+        {
+            DatabaseDescriptor.getRawConfig().snapshot_before_compaction = snapshotBeforeCompaction;
+            SnapshotManager.instance.clearAllSnapshots(KEYSPACE, cfs.name);
+        }
+    }
+
     private void loadTestSStables(ColumnFamilyStore cfs, File ksDir) throws IOException
     {
         Keyspace.open(cfs.getKeyspaceName()).getColumnFamilyStore(cfs.name).truncateBlocking();
+        // truncate deletes the flushed sstables asynchronously; loadNewSSTables() must not find them half-deleted
+        LifecycleTransaction.waitForDeletions();
         for (File cfDir : cfs.getDirectories().getCFDirectories())
         {
             File tableDir = new File(ksDir, cfs.name);

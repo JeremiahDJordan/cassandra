@@ -189,7 +189,7 @@ public class SystemKeyspaceMigrator41Test extends CQLTester
             assertEquals(InetAddress.getByName("127.0.0.1"), row.getInetAddress("peer"));
             assertEquals(DatabaseDescriptor.getStoragePort(), row.getInt("peer_port"));
             assertEquals("bar", row.getString("keyspace_name"));
-            assertEquals(ImmutableSet.of(ByteBuffer.wrap(new byte[] { 42 })), row.getSet("ranges", BytesType.instance));
+            assertEquals(ImmutableSet.of(ByteBuffer.wrap(new byte[]{ 42 })), row.getSet("ranges", BytesType.instance));
         }
         assertEquals(1, rowCount);
 
@@ -311,7 +311,9 @@ public class SystemKeyspaceMigrator41Test extends CQLTester
             assertEquals(compactAt, row.getTimestamp("compacted_at"));
             assertEquals("keyspace", row.getString("keyspace_name"));
             assertEquals(rowsMerged, row.getMap("rows_merged", Int32Type.instance, LongType.instance));
-            assertEquals(ImmutableMap.of(), row.getMap("compaction_properties", UTF8Type.instance, UTF8Type.instance));
+            // compaction_properties column only exists in Cassandra 5.0+
+            if (!DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major))
+                assertEquals(ImmutableMap.of(), row.getMap("compaction_properties", UTF8Type.instance, UTF8Type.instance));
         }
         assertEquals(1, rowCount);
         Keyspace.all().forEach(ks -> {

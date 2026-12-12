@@ -36,4 +36,10 @@ public class RepairResult
         this.stats = stats;
         this.consensusMigrationRepairResult = consensusMigrationRepairResult;
     }
+
+    @Override
+    public String toString()
+    {
+        return "RepairResult{desc=" + desc + ", stats=" + stats + '}';
+    }
 }

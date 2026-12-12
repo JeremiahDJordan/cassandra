@@ -41,7 +41,7 @@ import static org.apache.cassandra.io.sstable.format.SSTableReader.PartitionPosi
 /// Simple SSTable scanner that reads sequentially through an SSTable without using the index.
 ///
 /// This is a significant improvement for the performance of compaction over using the full-blown DataRange-capable
-/// [SSTableScanner] and enables correct calculation of data sizes to process.
+/// SSTable scanners and enables correct calculation of data sizes to process.
 public class SSTableSimpleScanner
 implements ISSTableScanner
 {
@@ -85,8 +85,9 @@ implements ISSTableScanner
         this.compressedSizeInBytes = sstable.compression ? sstable.onDiskSizeForPartitionPositions(boundsList) : sizeInBytes;
         this.boundsList = boundsList;
         this.rangeIterator = boundsList.iterator();
-        this.currentEndPosition = 0;
-        this.currentStartPosition = 0;
+        // a slice's data file starts at its first partition (see ZeroCopyMetadata)
+        this.currentStartPosition = dfile.getFilePointer();
+        this.currentEndPosition = currentStartPosition;
         this.bytesScannedInPreviousRanges = 0;
         this.currentIterator = null;
         this.lastKey = null;
@@ -144,6 +145,12 @@ implements ISSTableScanner
     public Collection<PartitionPositionBounds> positionBounds()
     {
         return boundsList;
+    }
+
+    @Override
+    public int level()
+    {
+        return sstable.getSSTableLevel();
     }
 
     public TableMetadata metadata()

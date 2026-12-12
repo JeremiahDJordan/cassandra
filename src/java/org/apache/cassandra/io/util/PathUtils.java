@@ -23,12 +23,15 @@ import java.io.IOError;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.UncheckedIOException;
+import java.net.URI;
 import java.nio.channels.FileChannel;
+import java.nio.file.*;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
+import java.nio.file.NotDirectoryException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -47,6 +50,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntFunction;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -54,6 +58,7 @@ import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.RateLimiter;
 
 import net.openhft.chronicle.core.util.ThrowingFunction;
@@ -65,6 +70,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.io.FSError;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.FSWriteError;
+import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.utils.NoSpamLogger;
 
 import static java.nio.file.StandardOpenOption.APPEND;
@@ -73,7 +79,6 @@ import static java.nio.file.StandardOpenOption.READ;
 import static java.nio.file.StandardOpenOption.TRUNCATE_EXISTING;
 import static java.nio.file.StandardOpenOption.WRITE;
 import static java.util.Collections.unmodifiableSet;
-import static org.apache.cassandra.config.CassandraRelevantProperties.USE_NIX_RECURSIVE_DELETE;
 import static org.apache.cassandra.utils.Throwables.merge;
 
 /**
@@ -81,7 +86,7 @@ import static org.apache.cassandra.utils.Throwables.merge;
  *
  * This class tries to apply uniform IOException handling, and does not propagate IOException except for NoSuchFileException.
  * Any harmless/application error exceptions are propagated as UncheckedIOException, and anything else as an FSReadError or FSWriteError.
- * Semantically this is a little incoherent throughout the codebase, as we intercept IOException haphazardly and treaat
+ * Semantically this is a little incoherent throughout the codebase, as we intercept IOException haphazardly and treat
  * it inconsistently - we should ideally migrate to using {@link #propagate(IOException, Path, boolean)} et al globally.
  */
 public final class PathUtils
@@ -96,6 +101,17 @@ public final class PathUtils
 
     private static final Logger logger = LoggerFactory.getLogger(PathUtils.class);
     private static final NoSpamLogger nospam1m = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
+
+    private static final boolean USE_NIX_RECURSIVE_DELETE = CassandraRelevantProperties.USE_NIX_RECURSIVE_DELETE.getBoolean();
+
+    private static final CopyOption[] ATOMIC_MOVE_OPTIONS = {
+        StandardCopyOption.REPLACE_EXISTING,
+        StandardCopyOption.ATOMIC_MOVE
+    };
+
+    private static final CopyOption[] REPLACE_EXISTING_OPTIONS = {
+        StandardCopyOption.REPLACE_EXISTING
+    };
 
     private static Consumer<Path> onDeletion = path -> {};
 
@@ -417,7 +433,7 @@ public final class PathUtils
      */
     public static void deleteRecursive(Path path)
     {
-        if (USE_NIX_RECURSIVE_DELETE.getBoolean() && path.getFileSystem() == java.nio.file.FileSystems.getDefault())
+        if (USE_NIX_RECURSIVE_DELETE && path.getFileSystem() == FileSystems.getDefault())
         {
             deleteRecursiveUsingNixCommand(path, false);
             return;
@@ -431,13 +447,33 @@ public final class PathUtils
     }
 
     /**
+     * Deletes all files and subdirectories under "path",
+     * ignoring IOExceptions along the way.
+     * @param path file to be deleted
+     */
+    public static void deleteQuietly(Path path)
+    {
+        if (USE_NIX_RECURSIVE_DELETE && path.getFileSystem() == FileSystems.getDefault())
+        {
+            deleteRecursiveUsingNixCommand(path, true);
+            return;
+        }
+
+        if (isDirectory(path))
+            forEach(path, PathUtils::deleteQuietly);
+
+        // The directory is now empty so now it can be smoked
+        tryDelete(path);
+    }
+
+    /**
      * Deletes all files and subdirectories under "path".
      * @param path file to be deleted
      * @throws FSWriteError if any part of the tree cannot be deleted
      */
     public static void deleteRecursive(Path path, RateLimiter rateLimiter)
     {
-        if (USE_NIX_RECURSIVE_DELETE.getBoolean() && path.getFileSystem() == java.nio.file.FileSystems.getDefault())
+        if (USE_NIX_RECURSIVE_DELETE && path.getFileSystem() == java.nio.file.FileSystems.getDefault())
         {
             deleteRecursiveUsingNixCommand(path, false);
             return;
@@ -458,6 +494,49 @@ public final class PathUtils
 
         // The directory is now empty so now it can be smoked
         delete(path, rateLimiter);
+    }
+
+    /**
+     * Recursively delete the content of the directory, but not the directory itself.
+     * @param dirPath directory for which content should be deleted
+     */
+    public static void deleteContent(Path dirPath)
+    {
+        if (isDirectory(dirPath))
+            forEach(dirPath, PathUtils::deleteRecursive);
+    }
+
+    /**
+     * List all paths in this directory
+     * @param dirPath directory for which to list all paths
+     * @return list of all paths contained in the given directory
+     */
+    public static List<Path> listPaths(Path dirPath)
+    {
+        return listPaths(dirPath, p -> true);
+    }
+
+    /**
+     * List paths in this directory that match the filter
+     * @param dirPath directory for which to list all paths matching the given filter
+     * @param filter predicate used to filter paths
+     * @return filtered list of paths contained in the given directory
+     */
+    public static List<Path> listPaths(Path dirPath, Predicate<Path> filter)
+    {
+        try (Stream<Path> stream = Files.list(dirPath))
+        {
+            return (consistentDirectoryListings ? stream.sorted() : stream).filter(filter).collect(Collectors.toList());
+        }
+        catch(NotDirectoryException | NoSuchFileException ex)
+        {
+            // Don't throw if the file does not exist or is not a directory
+            return ImmutableList.of();
+        }
+        catch(IOException ex)
+        {
+            throw new FSReadError(ex, dirPath);
+        }
     }
 
     /**
@@ -483,7 +562,7 @@ public final class PathUtils
         logger.trace("Renaming {} to {}", from, to);
         try
         {
-            atomicMoveWithFallback(from, to);
+            atomicMoveWithFallback(StorageProvider.instance.getLocalPath(from), StorageProvider.instance.getLocalPath(to));
             return true;
         }
         catch (IOException e)
@@ -498,7 +577,7 @@ public final class PathUtils
         logger.trace("Renaming {} to {}", from, to);
         try
         {
-            atomicMoveWithFallback(from, to);
+            atomicMoveWithFallback(StorageProvider.instance.getLocalPath(from), StorageProvider.instance.getLocalPath(to));
         }
         catch (IOException e)
         {
@@ -516,12 +595,28 @@ public final class PathUtils
     {
         try
         {
-            Files.move(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            Files.move(from, to, ATOMIC_MOVE_OPTIONS);
         }
         catch (AtomicMoveNotSupportedException e)
         {
             logger.trace("Could not do an atomic move", e);
-            Files.move(from, to, StandardCopyOption.REPLACE_EXISTING);
+            Files.move(from, to, REPLACE_EXISTING_OPTIONS);
+        }
+    }
+
+    /**
+     * Copy a file to a target file
+     */
+    public static void copy(Path from, Path to, StandardCopyOption option)
+    {
+        logger.trace("Copying {} to {}", from, to);
+        try
+        {
+            Files.copy(from, to, option);
+        }
+        catch (IOException e)
+        {
+            throw new RuntimeException(String.format("Failed to copy %s to %s", from, to), e);
         }
     }
 
@@ -626,6 +721,41 @@ public final class PathUtils
         if (parent == file)
             return toRealPath(file);
         return toRealPath(parent).resolve(parent.relativize(file));
+    }
+
+    /**
+     * @param path to check file szie
+     * @return file size or 0 if failed to get file size
+     */
+    public static long size(Path path)
+    {
+        try
+        {
+            return Files.size(path);
+        }
+        catch (IOException e)
+        {
+            // it's possible that between the time that the caller has checked if the file exists and the time it retrieves the creation time,
+            // the file is actually deleted. File.length() returns a positive value only if the file is valid, otherwise it returns 0L, here
+            // we do the same
+            return 0;
+        }
+    }
+
+    /**
+     * @param pathOrURI path or uri in string
+     * @return nio Path
+     */
+    public static Path getPath(String pathOrURI)
+    {
+        try
+        {
+            return Paths.get(URI.create(pathOrURI));
+        }
+        catch (IllegalArgumentException ex)
+        {
+            return Paths.get(pathOrURI);
+        }
     }
 
     private static Path toRealPath(Path path)

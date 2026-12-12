@@ -34,16 +34,17 @@ import org.junit.Test;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
-import org.apache.cassandra.db.compaction.ActiveCompactions;
-import org.apache.cassandra.db.compaction.CompactionInfo;
+import org.apache.cassandra.db.compaction.ActiveOperations;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.LogAction;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NonThrowingCloseable;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
@@ -87,7 +88,7 @@ public class UpgradeSSTablesTest extends TestBaseImpl
 
             Future<?> future = cluster.get(1).asyncAcceptsOnInstance((String ks) -> {
                 ColumnFamilyStore cfs = Keyspace.open(ks).getColumnFamilyStore("tbl");
-                CompactionManager.instance.submitMaximal(cfs, FBUtilities.nowInSeconds(), false, 1, OperationType.COMPACTION);
+                CompactionManager.instance.submitMaximal(cfs, FBUtilities.nowInSeconds(), false, CompactionManager.instance.active, OperationType.COMPACTION);
             }).apply(KEYSPACE);
 
             Assert.assertTrue(cluster.get(1).callOnInstance(() -> CompactionLatchByteman.starting.awaitUninterruptibly(1, TimeUnit.MINUTES)));
@@ -133,7 +134,7 @@ public class UpgradeSSTablesTest extends TestBaseImpl
 
             cluster.get(1).acceptsOnInstance((String ks) -> {
                 ColumnFamilyStore cfs = Keyspace.open(ks).getColumnFamilyStore("tbl");
-                FBUtilities.allOf(CompactionManager.instance.submitMaximal(cfs, FBUtilities.nowInSeconds(), false, 1, OperationType.COMPACTION))
+                FBUtilities.allOf(CompactionManager.instance.submitMaximal(cfs, FBUtilities.nowInSeconds(), false, CompactionManager.instance.active, OperationType.COMPACTION))
                            .awaitUninterruptibly(1, TimeUnit.MINUTES);
 
             }).accept(KEYSPACE);
@@ -323,24 +324,25 @@ public class UpgradeSSTablesTest extends TestBaseImpl
 
         public static void install(ClassLoader classLoader, Integer num)
         {
-            new ByteBuddy().rebase(ActiveCompactions.class)
-                           .method(named("beginCompaction"))
+            new ByteBuddy().rebase(ActiveOperations.class)
+                           .method(named("onOperationStart"))
                            .intercept(MethodDelegation.to(UpgradeSStablesLatchByteman.class))
                            .make()
                            .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
         }
 
         @SuppressWarnings("unused")
-        public static void beginCompaction(CompactionInfo.Holder ci, @SuperCall Callable<Void> zuperCall)
+        public static NonThrowingCloseable onOperationStart(TableOperation op, @SuperCall Callable<NonThrowingCloseable> zuperCall)
         {
             try
             {
-                zuperCall.call();
-                if (ci.getCompactionInfo().getTaskType() == OperationType.UPGRADE_SSTABLES)
+                NonThrowingCloseable result = zuperCall.call();
+                if (op.getProgress().operationType() == OperationType.UPGRADE_SSTABLES)
                 {
                     starting.decrement();
                     Assert.assertTrue(start.awaitUninterruptibly(1, TimeUnit.MINUTES));
                 }
+                return result;
             }
             catch (Exception e)
             {
@@ -357,24 +359,25 @@ public class UpgradeSSTablesTest extends TestBaseImpl
 
         public static void install(ClassLoader classLoader, Integer num)
         {
-            new ByteBuddy().rebase(ActiveCompactions.class)
-                           .method(named("beginCompaction"))
+            new ByteBuddy().rebase(ActiveOperations.class)
+                           .method(named("onOperationStart"))
                            .intercept(MethodDelegation.to(CompactionLatchByteman.class))
                            .make()
                            .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
         }
 
         @SuppressWarnings("unused")
-        public static void beginCompaction(CompactionInfo.Holder ci, @SuperCall Callable<Void> zuperCall)
+        public static NonThrowingCloseable onOperationStart(TableOperation op, @SuperCall Callable<NonThrowingCloseable> zuperCall)
         {
             try
             {
-                zuperCall.call();
-                if (ci.getCompactionInfo().getTaskType() == OperationType.COMPACTION)
+                NonThrowingCloseable result = zuperCall.call();
+                if (op.getProgress().operationType() == OperationType.COMPACTION)
                 {
                     starting.decrement();
                     Assert.assertTrue(start.awaitUninterruptibly(1, TimeUnit.MINUTES));
                 }
+                return result;
             }
             catch (Exception e)
             {

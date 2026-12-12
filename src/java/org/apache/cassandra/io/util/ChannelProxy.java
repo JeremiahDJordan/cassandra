@@ -18,6 +18,7 @@
 package org.apache.cassandra.io.util;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
@@ -27,8 +28,12 @@ import java.nio.file.StandardOpenOption;
 
 import com.sun.nio.file.ExtendedOpenOption;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import org.apache.cassandra.io.FSReadError;
-import org.apache.cassandra.utils.NativeLibrary;
+import org.apache.cassandra.utils.INativeLibrary;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.concurrent.RefCounted;
 import org.apache.cassandra.utils.concurrent.SharedCloseableImpl;
 
@@ -43,6 +48,7 @@ import org.apache.cassandra.utils.concurrent.SharedCloseableImpl;
  */
 public final class ChannelProxy extends SharedCloseableImpl
 {
+    private static final Logger log = LoggerFactory.getLogger(ChannelProxy.class);
 
     public enum IOMode
     {
@@ -62,7 +68,7 @@ public final class ChannelProxy extends SharedCloseableImpl
         }
         catch (IOException e)
         {
-            throw new RuntimeException(e);
+            throw new UncheckedIOException(e);
         }
     }
 
@@ -77,11 +83,6 @@ public final class ChannelProxy extends SharedCloseableImpl
             default:
                 throw new IllegalArgumentException("Unknown IOMode " + ioMode);
         }
-    }
-
-    public ChannelProxy(String path)
-    {
-        this(new File(path));
     }
 
     public ChannelProxy(File file)
@@ -148,7 +149,7 @@ public final class ChannelProxy extends SharedCloseableImpl
      */
     public final ChannelProxy newChannel()
     {
-        return new ChannelProxy(filePath);
+        return new ChannelProxy(file);
     }
 
     public ChannelProxy sharedCopy()
@@ -158,7 +159,12 @@ public final class ChannelProxy extends SharedCloseableImpl
 
     public String filePath()
     {
-        return filePath;
+        return file.path();
+    }
+
+    public File getFile()
+    {
+        return file;
     }
 
     public File file()
@@ -173,9 +179,10 @@ public final class ChannelProxy extends SharedCloseableImpl
             // FIXME: consider wrapping in a while loop
             return channel.read(buffer, position);
         }
-        catch (IOException e)
+        catch (Throwable e)
         {
-            throw new FSReadError(e, filePath);
+            JVMStabilityInspector.inspectThrowable(e);
+            throw new FSReadError(e, filePath());
         }
     }
 
@@ -185,9 +192,10 @@ public final class ChannelProxy extends SharedCloseableImpl
         {
             return channel.transferTo(position, count, target);
         }
-        catch (IOException e)
+        catch (Throwable e)
         {
-            throw new FSReadError(e, filePath);
+            JVMStabilityInspector.inspectThrowable(e);
+            throw new FSReadError(e, filePath());
         }
     }
 
@@ -197,9 +205,10 @@ public final class ChannelProxy extends SharedCloseableImpl
         {
             return channel.map(mode, position, size);
         }
-        catch (IOException e)
+        catch (Throwable e)
         {
-            throw new FSReadError(e, filePath);
+            JVMStabilityInspector.inspectThrowable(e);
+            throw new FSReadError(e, filePath());
         }
     }
 
@@ -211,13 +220,17 @@ public final class ChannelProxy extends SharedCloseableImpl
         }
         catch (IOException e)
         {
-            throw new FSReadError(e, filePath);
+            throw new FSReadError(e, filePath());
         }
     }
 
-    public int getFileDescriptor()
+    /**
+     * Apply FADV_DONTNEED to the file region.
+     */
+    public void trySkipCache(long offset, long length)
     {
-        return NativeLibrary.getfd(channel);
+        int fd = INativeLibrary.instance.getfd(channel);
+        INativeLibrary.instance.trySkipCache(fd, offset, length, file.absolutePath());
     }
 
     @Override

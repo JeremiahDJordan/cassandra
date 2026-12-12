@@ -32,7 +32,7 @@ import org.apache.cassandra.harry.SchemaSpec;
 import org.apache.cassandra.harry.gen.EntropySource;
 import org.apache.cassandra.harry.gen.Generator;
 import org.apache.cassandra.harry.gen.SchemaGenerators;
-import org.apache.cassandra.index.sai.utils.IndexTermType;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 
 import static org.apache.cassandra.harry.checker.TestHelper.withRandom;
@@ -119,7 +119,7 @@ public abstract class SingleNodeSAITestBase extends HarryTestBase
     @Override
     protected boolean isEqualityOnly(ColumnSpec<?> column)
     {
-        return IndexTermType.isEqOnlyType(column.type.asServerType());
+        return IndexContext.isEqOnlyType(column.type.asServerType());
     }
 
     @Override

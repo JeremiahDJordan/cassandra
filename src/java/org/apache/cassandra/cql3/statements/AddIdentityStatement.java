@@ -22,6 +22,7 @@ import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
 import org.apache.cassandra.auth.RoleResource;
+import org.apache.cassandra.auth.Roles;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
@@ -29,6 +30,7 @@ import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.CassandraVersion;
 
 /**
  * Cqlsh statement to add identity into roles_to_identity table for storing authorized identities for mTLS connections.
@@ -54,7 +56,14 @@ public class AddIdentityStatement extends AuthenticationStatement
     {
         checkPermission(state, Permission.CREATE, RoleResource.root());
 
-        if (!state.getUser().isSuper() && DatabaseDescriptor.getRoleManager().isSuper(RoleResource.role(role)))
+        if (state.getUser().isSuper())
+            return;
+
+        RoleResource target = RoleResource.role(role);
+        if (!DatabaseDescriptor.getRoleManager().isExistingRole(target))
+            throw nonExistentRoleException();
+
+        if (Roles.hasSuperuserStatus(target))
             throw new UnauthorizedException("Only superusers can bind identities to a role with superuser status");
     }
 
@@ -63,10 +72,13 @@ public class AddIdentityStatement extends AuthenticationStatement
     {
         state.ensureNotAnonymous();
 
+        if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major))
+            throw new InvalidRequestException(String.format("Identities are not supported while storage_compatibility_mode is %s; " +
+                                                            "set storage_compatibility_mode to UPGRADING or NONE",
+                                                            DatabaseDescriptor.getStorageCompatibilityMode()));
+
         if (!DatabaseDescriptor.getRoleManager().isExistingRole(RoleResource.role(role)))
-        {
-            throw new InvalidRequestException(String.format("Can not add identity for non-existent role '%s'", role));
-        }
+            throw nonExistentRoleException();
 
         if (!ifNotExists && DatabaseDescriptor.getRoleManager().isExistingIdentity(identity))
             throw new InvalidRequestException(String.format("%s already exists", identity));
@@ -86,5 +98,10 @@ public class AddIdentityStatement extends AuthenticationStatement
             DatabaseDescriptor.getRoleManager().addIdentity(identity, role);
         }
         return null;
+    }
+
+    private InvalidRequestException nonExistentRoleException()
+    {
+        return new InvalidRequestException(String.format("Can not add identity for non-existent role '%s'", role));
     }
 }

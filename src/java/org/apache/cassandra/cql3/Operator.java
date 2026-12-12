@@ -22,6 +22,7 @@ import java.io.DataOutput;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Function;
@@ -43,6 +44,7 @@ import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.serializers.ListSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -114,6 +116,12 @@ public enum Operator
         {
             return true;
         }
+
+        @Override
+        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
+        {
+            return ANALYZER_MATCHES.isSatisfiedByAnalyzed(type, leftTokens, rightTokens);
+        }
     },
     LT(4)
     {
@@ -166,7 +174,7 @@ public enum Operator
         public boolean isSupportedByRestrictionsOn(ColumnsExpression expression)
         {
             // this method is used only in restrictions, not in conditions where different rules apply for now
-            return expression.kind() != ColumnsExpression.Kind.ELEMENT;
+            return expression.kind() != ColumnsExpression.Kind.ELEMENT || expression.isMapElementExpression();
         }
     },
     LTE(3)
@@ -219,7 +227,7 @@ public enum Operator
         @Override
         public boolean isSupportedByRestrictionsOn(ColumnsExpression expression)
         {
-            return expression.kind() != ColumnsExpression.Kind.ELEMENT;
+            return expression.kind() != ColumnsExpression.Kind.ELEMENT || expression.isMapElementExpression();
         }
 
     },
@@ -273,7 +281,7 @@ public enum Operator
         @Override
         public boolean isSupportedByRestrictionsOn(ColumnsExpression expression)
         {
-            return expression.kind() != ColumnsExpression.Kind.ELEMENT;
+            return expression.kind() != ColumnsExpression.Kind.ELEMENT || expression.isMapElementExpression();
         }
     },
     GT(2)
@@ -326,7 +334,7 @@ public enum Operator
         @Override
         public boolean isSupportedByRestrictionsOn(ColumnsExpression expression)
         {
-            return expression.kind() != ColumnsExpression.Kind.ELEMENT;
+            return expression.kind() != ColumnsExpression.Kind.ELEMENT || expression.isMapElementExpression();
         }
     },
     IN(7)
@@ -340,7 +348,7 @@ public enum Operator
         public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
         {
             checkTrue(rightOperand != null, "Invalid comparison with null for operator \"%s\"", this);
-            ListSerializer<?> serializer = ListType.getInstance(type, false).getSerializer();
+            ListSerializer<?> serializer = ListType.getInstance(type.freeze(), false).getSerializer();
 
             if (leftOperand == null)
                 return serializer.anyMatch(rightOperand, Objects::isNull);
@@ -352,7 +360,7 @@ public enum Operator
         public boolean isSatisfiedBy(MultiElementType<?> type, ComplexColumnData leftOperand, ByteBuffer rightOperand)
         {
             checkTrue(rightOperand != null, "Invalid comparison with null for operator \"%s\"", this);
-            ListSerializer<?> serializer = ListType.getInstance(type, false).getSerializer();
+            ListSerializer<?> serializer = ListType.getInstance(type.freeze(), false).getSerializer();
 
             if (leftOperand == null)
                 return serializer.anyMatch(rightOperand, Objects::isNull);
@@ -382,20 +390,8 @@ public enum Operator
             if (leftOperand == null)
                 return false;
 
-            AbstractType<?> unwrapped = type.unwrap();
-            switch(((CollectionType<?>) unwrapped).kind)
-            {
-                case LIST:
-                    ListType<?> listType = (ListType<?>) unwrapped;
-                    return listType.compose(leftOperand).contains(listType.getElementsType().compose(rightOperand));
-                case SET:
-                    SetType<?> setType = (SetType<?>) unwrapped;
-                    return setType.compose(leftOperand).contains(setType.getElementsType().compose(rightOperand));
-                case MAP:
-                    MapType<?, ?> mapType = (MapType<?, ?>) unwrapped;
-                    return mapType.compose(leftOperand).containsValue(mapType.getValuesType().compose(rightOperand));
-            }
-            throw new AssertionError();
+            CollectionType<?> collectionType = (CollectionType<?>) type.unwrap();
+            return collectionType.contains(leftOperand, rightOperand);
         }
 
         @Override
@@ -436,7 +432,7 @@ public enum Operator
         {
             checkTrue(rightOperand != null, "Invalid comparison with null for operator \"%s\"", this);
             MapType<?, ?> mapType = (MapType<?, ?>) type.unwrap();
-            return leftOperand != null && mapType.compose(leftOperand).containsKey(mapType.getKeysType().compose(rightOperand));
+            return leftOperand != null && mapType.containsKey(leftOperand, rightOperand);
         }
 
         @Override
@@ -535,6 +531,12 @@ public enum Operator
         {
             return true;
         }
+
+        @Override
+        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
+        {
+            return !EQ.isSatisfiedByAnalyzed(type, leftTokens, rightTokens);
+        }
     },
     IS_NOT(9)
     {
@@ -611,7 +613,10 @@ public enum Operator
 
         public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
         {
-            return leftOperand != null && leftOperand.equals(rightOperand);
+            // The value is a literal or a whole LIKE pattern, in the internal form of LikePatterns#ESCAPE (see
+            // LikeRestriction#makeSpecific). The column isn't known here: an InvalidPatternException for a
+            // pattern that can't be compiled is completed with it by the caller (RowFilter).
+            return leftOperand != null && LikePatterns.accepts(LikePatterns.forPatternOperator(this, rightOperand, null), leftOperand);
         }
     },
     LIKE(14)
@@ -818,6 +823,187 @@ public enum Operator
         {
             return expression.kind() != ColumnsExpression.Kind.ELEMENT;
         }
+    },
+    NOT_LIKE_PREFIX(105)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT LIKE '<term>%'";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            return !LIKE_PREFIX.isSatisfiedBy(type, leftOperand, rightOperand);
+        }
+    },
+    NOT_LIKE_SUFFIX(106)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT LIKE '%<term>'";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            return !LIKE_SUFFIX.isSatisfiedBy(type, leftOperand, rightOperand);
+        }
+    },
+    NOT_LIKE_CONTAINS(107)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT LIKE '%<term>%'";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            return !LIKE_CONTAINS.isSatisfiedBy(type, leftOperand, rightOperand);
+        }
+    },
+    NOT_LIKE_MATCHES(108)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT LIKE '<term>'";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            return !LIKE_MATCHES.isSatisfiedBy(type, leftOperand, rightOperand);
+        }
+    },
+    NOT_LIKE(109)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT LIKE";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            return !LIKE.isSatisfiedBy(type, leftOperand, rightOperand);
+        }
+    },
+    /**
+     * An operator that only performs matching against analyzed columns.
+     */
+    ANALYZER_MATCHES(100)
+    {
+        @Override
+        public String toString()
+        {
+            return ":";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            throw new UnsupportedOperationException(": operation can only be computed by an indexed column with a configured analyzer");
+        }
+
+        @Override
+        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
+        {
+            // a value the analyzer makes no terms of, such as stop words, matches no row, as with the index
+            if (rightTokens.isEmpty())
+                return false;
+
+            Iterator<ByteBuffer> it = rightTokens.iterator();
+
+            do
+            {
+                if (!it.hasNext())
+                    return true;
+            }
+            while (hasToken(type, leftTokens, it.next()));
+
+            return false;
+        }
+
+        private boolean hasToken(AbstractType<?> type, List<ByteBuffer> tokens, ByteBuffer token)
+        {
+            for (ByteBuffer t : tokens)
+            {
+                if (type.compareForCQL(t, token) == 0)
+                    return true;
+            }
+            return false;
+        }
+    },
+
+    /**
+     * An operator that performs a distance bounded approximate nearest neighbor search against a vector column such
+     * that all result vectors are within a given distance of the query vector. The notable difference between this
+     * operator and {@link #ANN} is that it does not introduce an arbitrary limit on the number of results returned,
+     * and as a consequence, it can be logically combined with other predicates and even unioned with other
+     * {@code #BOUNDED_ANN} predicates.
+     */
+    BOUNDED_ANN(101)
+    {
+        @Override
+        public String toString()
+        {
+            return "BOUNDED_ANN";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            throw new UnsupportedOperationException();
+        }
+    },
+    // VSTODO find a way to break this out, but for now, we're doing this to get the poc running
+    ORDER_BY_ASC(102)
+    {
+        @Override
+        public String toString()
+        {
+            return "ASC";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            throw new UnsupportedOperationException();
+        }
+    },
+    ORDER_BY_DESC(103)
+    {
+        @Override
+        public String toString()
+        {
+            return "DESC";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            throw new UnsupportedOperationException();
+        }
+    },
+    BM25(104)
+    {
+        @Override
+        public String toString()
+        {
+            return "BM25";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            throw new UnsupportedOperationException();
+        }
     };
 
     /**
@@ -829,6 +1015,16 @@ public enum Operator
     };
 
     private static final Operator[] idToOperatorMapping;
+
+    /**
+     * The NOT LIKE operators, which DataStax 5.0-based nodes serialize with the ids from {@link #DS_50_NOT_LIKE_FIRST_ID}
+     * on, where Apache Cassandra 6.0 has {@link #BETWEEN} and its later operators.
+     */
+    private static final List<Operator> DS_50_NOT_LIKE_OPERATORS = List.of(NOT_LIKE_PREFIX, NOT_LIKE_SUFFIX, NOT_LIKE_CONTAINS, NOT_LIKE_MATCHES, NOT_LIKE);
+    private static final int DS_50_NOT_LIKE_FIRST_ID = 19;
+
+    /** The first id of the operators that only exist in DataStax's Cassandra. */
+    private static final int DATASTAX_ONLY_FIRST_ID = 100;
 
     static
     {
@@ -883,9 +1079,65 @@ public enum Operator
         output.writeUnsignedVInt32(b);
     }
 
+    /**
+     * Write the serialized version of this <code>Operator</code> for the specified messaging version.
+     *
+     * @param output the output to write to
+     * @param version the messaging version of the node that reads it
+     * @throws IOException if an I/O problem occurs while writing to the specified output
+     */
+    public void writeTo(DataOutput output, int version) throws IOException
+    {
+        output.writeInt(getValue(version));
+    }
+
     public int getValue()
     {
         return b;
+    }
+
+    /**
+     * The id of this operator for the specified messaging version: nodes on a DataStax 5.0-based version use other
+     * ids for the NOT LIKE operators, and don't know the operators that Apache Cassandra 6.0 gave those ids.
+     *
+     * @throws IllegalArgumentException if nodes on the specified version don't know this operator
+     */
+    public int getValue(int version)
+    {
+        if (!usesDataStax50Ids(version))
+            return b;
+
+        int index = DS_50_NOT_LIKE_OPERATORS.indexOf(this);
+        if (index >= 0)
+            return DS_50_NOT_LIKE_FIRST_ID + index;
+
+        checkArgument(isSerializableFor(version), "Operator %s can't be serialized for messaging version %s", this, version);
+        return b;
+    }
+
+    /**
+     * Whether nodes on the specified messaging version know this operator: nodes below
+     * {@link MessagingService#VERSION_60}, such as Apache Cassandra 5.0 nodes, know the operators up to {@link #ANN},
+     * Apache Cassandra 6.0 nodes those with an id below {@link #DATASTAX_ONLY_FIRST_ID}, and nodes on a DataStax
+     * 5.0-based version all but the operators that Apache Cassandra 6.0 gave the ids of their NOT LIKE operators.
+     */
+    public boolean isSerializableFor(int version)
+    {
+        if (version < MessagingService.VERSION_60)
+            return b <= ANN.b;
+
+        if (version < MessagingService.VERSION_DS_10)
+            return b < DATASTAX_ONLY_FIRST_ID;
+
+        return !usesDataStax50Ids(version)
+               || DS_50_NOT_LIKE_OPERATORS.contains(this)
+               || b < DS_50_NOT_LIKE_FIRST_ID
+               || b >= DS_50_NOT_LIKE_FIRST_ID + DS_50_NOT_LIKE_OPERATORS.size();
+    }
+
+    private static boolean usesDataStax50Ids(int version)
+    {
+        return version >= MessagingService.VERSION_DS_10 && version <= MessagingService.VERSION_DS_21;
     }
 
     /**
@@ -919,6 +1171,22 @@ public enum Operator
     }
 
     /**
+     * Deserializes a <code>Operator</code> instance written for the specified messaging version.
+     *
+     * @param input the input to read from
+     * @param version the messaging version it was written with
+     * @return the <code>Operator</code> instance deserialized
+     * @throws IOException if a problem occurs while deserializing the <code>Type</code> instance.
+     */
+    public static Operator readFrom(DataInput input, int version) throws IOException
+    {
+        int b = input.readInt();
+        if (usesDataStax50Ids(version) && b >= DS_50_NOT_LIKE_FIRST_ID && b < DS_50_NOT_LIKE_FIRST_ID + DS_50_NOT_LIKE_OPERATORS.size())
+            return DS_50_NOT_LIKE_OPERATORS.get(b - DS_50_NOT_LIKE_FIRST_ID);
+        return fromBinary(b);
+    }
+
+    /**
      * Deserializes a <code>Operator</code> instance from the specified input.
      *
      * @param input the input to read from
@@ -933,7 +1201,7 @@ public enum Operator
     private static Operator fromBinary(int b) throws IOException
     {
         checkArgument(b > -1, "b must be > -1 to be a valid Operator id");
-        if (b > idToOperatorMapping.length)
+        if (b >= idToOperatorMapping.length || idToOperatorMapping[b] == null)
             throw new IOException(String.format("Cannot resolve Operator from binary representation: %s", b));
         return idToOperatorMapping[b];
     }
@@ -965,6 +1233,18 @@ public enum Operator
         if (type.isCollection() && elements.isEmpty())
             throw  invalidRequest("Invalid comparison with an empty %s for operator \"%s\"", ((CollectionType<?>) type).kind, this);
         return elements;
+    }
+
+    /**
+     * Whether 2 index-analyzed values satisfy this operator (given the type they should be compared with).
+     *
+     * @param type the type of the index-analyzed tokens to compare.
+     * @param leftTokens the left operand of the comparison, decomposed as index-analyzed tokens.
+     * @param rightTokens the right operand of the comparison, decomposed as index-analyzed tokens.
+     */
+    public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
+    {
+        throw new UnsupportedOperationException(this + " operation does not support analyzers");
     }
 
     public static int serializedSize()
@@ -1004,6 +1284,11 @@ public enum Operator
             case ELEMENT:
                 ColumnMetadata column = expression.firstColumn();
                 AbstractType<?> type = column.type;
+                checkFalse(isSlice() && this != Operator.NEQ && expression.isMapElementExpression() && type.referencesDuration(),
+                           "Slice restrictions are not supported on collections containing durations");
+                // ranges on map entries are supported on non-frozen maps only
+                checkFalse(isSlice() && this != Operator.NEQ && expression.isMapElementExpression() && !type.isMultiCell(),
+                           Relation.FROZEN_MAP_ENTRY_PREDICATES_NOT_SUPPORTED, column.name);
                 if (type.isMultiCell())
                 {
                     // Non-frozen UDTs don't support any operator
@@ -1098,6 +1383,15 @@ public enum Operator
     }
 
     /**
+     * Checks if this operator is a like operator.
+     * @return {@code true} if this operator is a like operator, {@code false} otherwise.
+     */
+    public boolean isLike()
+    {
+        return this == LIKE || this == LIKE_PREFIX || this == LIKE_CONTAINS || this == LIKE_SUFFIX || this == LIKE_MATCHES;
+    }
+
+    /**
      * Checks if this operator returning a slice of the data.
      * @return {@code true} if this operator is a slice operator, {@code false} otherwise.
      */
@@ -1119,6 +1413,55 @@ public enum Operator
     public boolean isIN()
     {
         return this == IN;
+    }
+
+    /**
+     * Checks if this operator is any of the variations of contains ({@code [NOT] CONTAINS [KEY]}).
+     *
+     * @return {@code true} if this operator is any kind of contains operator, {@code false} otherwise.
+     */
+    public boolean isAnyContains()
+    {
+        return this == CONTAINS || this == CONTAINS_KEY || this == NOT_CONTAINS || this == NOT_CONTAINS_KEY;
+    }
+
+    /**
+     * Checks if this operator is any of the variations of ORDER BY, such as ANN, BM25 and generic ORDER BY.
+     *
+     * @return {@code true} if this operator is any kind of ORDER BY, {@code false} otherwise.
+     */
+    public boolean isOrderBy()
+    {
+        return this == ANN || this == BM25 || this == ORDER_BY_ASC || this == ORDER_BY_DESC;
+    }
+
+    /**
+     * Checks if this operator is any of the variations of contains ({@code [NOT] CONTAINS [KEY]}).
+     *
+     * @return {@code true} if this operator is any kind of contains operator, {@code false} otherwise.
+     */
+    public boolean isContains()
+    {
+        return this == CONTAINS || this == CONTAINS_KEY || this == NOT_CONTAINS || this == NOT_CONTAINS_KEY;
+    }
+
+    /**
+     * Checks if this operator is CONTAINS KEY operator.
+     * @return {@code true} if this operator is a CONTAINS KEY operator, {@code false} otherwise.
+     */
+    public boolean isContainsKey()
+    {
+        return this == CONTAINS_KEY;
+    }
+
+    /**
+     * Checks if only an index can evaluate this operator: ANN, BM25, ORDER BY and the analyzer match operator, whose
+     * {@link #isSatisfiedBy} throws.
+     * @return {@code true} if a filter with this operator can't be applied without an index, {@code false} otherwise.
+     */
+    public boolean requiresIndex()
+    {
+        return this == ANN || this == BM25 || this == ORDER_BY_ASC || this == ORDER_BY_DESC || this == ANALYZER_MATCHES;
     }
 
     /**

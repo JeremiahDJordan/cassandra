@@ -37,7 +37,7 @@ public abstract class BatchQueryOptions
 {
     public static BatchQueryOptions DEFAULT = withoutPerStatementVariables(QueryOptions.DEFAULT);
 
-    protected final QueryOptions wrapped;
+    public final QueryOptions wrapped;
     private final List<Object> queryOrIdList;
 
     protected BatchQueryOptions(QueryOptions wrapped, List<Object> queryOrIdList)
@@ -63,6 +63,11 @@ public abstract class BatchQueryOptions
         forStatement(i).prepare(boundNames);
     }
 
+    public void updateConsistency(ConsistencyLevel updatedLevel)
+    {
+        wrapped.updateConsistency(updatedLevel);
+    }
+
     public ConsistencyLevel getConsistency()
     {
         return wrapped.getConsistency();
@@ -73,9 +78,14 @@ public abstract class BatchQueryOptions
         return wrapped.getKeyspace();
     }
 
-    public ConsistencyLevel getSerialConsistency()
+    public ConsistencyLevel getSerialConsistency(QueryState queryState)
     {
-        return wrapped.getSerialConsistency();
+        return wrapped.getSerialConsistency(queryState);
+    }
+
+    public List<List<ByteBuffer>> getVariables()
+    {
+        return Collections.emptyList();
     }
 
     public List<Object> getQueryOrIdList()
@@ -163,6 +173,7 @@ public abstract class BatchQueryOptions
                 perStatementOptions[i++] = new BatchQueryOptionsWrapper(wrapped, vars);
         }
 
+        @Override
         public QueryOptions forStatement(int i)
         {
             return perStatementOptions[i];
@@ -188,8 +199,17 @@ public abstract class BatchQueryOptions
         {
             return getQueryOrIdList().get(i) instanceof MD5Digest;
         }
+
+        @Override
+        public List<List<ByteBuffer>> getVariables()
+        {
+            List<List<ByteBuffer>> variables = new ArrayList<>(perStatementOptions.length);
+            for (QueryOptions options : perStatementOptions)
+                variables.add(options.getValues());
+            return variables;
+        }
     }
-    
+
     @Override
     public String toString()
     {

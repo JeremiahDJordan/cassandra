@@ -137,7 +137,9 @@ public class CassandraAuthorizer implements IAuthorizer
         if (!existingPermissions.isEmpty())
         {
             modifyRolePermissions(existingPermissions, resource, revokee, "-");
-            removeLookupEntry(resource, revokee);
+            // the entry finds the role's other permissions on the resource when the resource is dropped
+            if (!hasPermissions(roleName, resourceName))
+                removeLookupEntry(resource, revokee);
         }
 
         return existingPermissions;
@@ -188,8 +190,10 @@ public class CassandraAuthorizer implements IAuthorizer
     // Called after a resource is removed (DROP KEYSPACE, DROP TABLE, etc.).
     // Execute a logged batch removing all the permissions for the resource
     // as well as the index table entry
-    public void revokeAllOn(IResource droppedResource)
+    @Override
+    public Set<RoleResource> revokeAllOn(IResource droppedResource)
     {
+        Set<RoleResource> affectedRoles = new HashSet<>();
         try
         {
             UntypedResultSet rows = process(String.format("SELECT role FROM %s.%s WHERE resource = '%s'",
@@ -201,10 +205,12 @@ public class CassandraAuthorizer implements IAuthorizer
             List<CQLStatement> statements = new ArrayList<>();
             for (UntypedResultSet.Row row : rows)
             {
+                String role = row.getString("role");
+                affectedRoles.add(RoleResource.role(role));
                 statements.add(QueryProcessor.getStatement(String.format("DELETE FROM %s.%s WHERE role = '%s' AND resource = '%s'",
                                                                          SchemaConstants.AUTH_KEYSPACE_NAME,
                                                                          AuthKeyspace.ROLE_PERMISSIONS,
-                                                                         escape(row.getString("role")),
+                                                                         escape(role),
                                                                          escape(droppedResource.getName())),
                                                            ClientState.forInternalCalls()));
             }
@@ -221,6 +227,8 @@ public class CassandraAuthorizer implements IAuthorizer
         {
             logger.warn(String.format("CassandraAuthorizer failed to revoke all permissions on %s", droppedResource), e);
         }
+
+        return affectedRoles;
     }
 
     /**
@@ -246,6 +254,9 @@ public class CassandraAuthorizer implements IAuthorizer
             return Collections.emptySet();
 
         Row one = rs.one();
+        // a row written with INSERT outlives its permissions
+        if (!one.has(PERMISSIONS))
+            return Collections.emptySet();
 
         Set<Permission> existingPermissions = Sets.newHashSetWithExpectedSize(expectedPermissions.size());
         for (String permissionName : one.getSet("permissions", UTF8Type.instance))
@@ -257,13 +268,26 @@ public class CassandraAuthorizer implements IAuthorizer
         return existingPermissions;
     }
 
+    // Whether the role has any permission on the resource
+    private boolean hasPermissions(String roleName, String resourceName)
+    {
+        UntypedResultSet rs = process(String.format("SELECT permissions FROM %s.%s WHERE role = '%s' AND resource = '%s'",
+                                                    SchemaConstants.AUTH_KEYSPACE_NAME,
+                                                    AuthKeyspace.ROLE_PERMISSIONS,
+                                                    roleName,
+                                                    resourceName),
+                                      authReadConsistencyLevel());
+        return !rs.isEmpty() && rs.one().has(PERMISSIONS);
+    }
+
     private void executeLoggedBatch(List<CQLStatement> statements)
     throws RequestExecutionException, RequestValidationException
     {
-        BatchStatement batch = new BatchStatement(BatchStatement.Type.LOGGED,
-                                                  VariableSpecifications.empty(),
-                                                  Lists.newArrayList(Iterables.filter(statements, ModificationStatement.class)),
-                                                  Attributes.none());
+        BatchStatement batch = new BatchStatement(null,
+                BatchStatement.Type.LOGGED,
+                VariableSpecifications.empty(),
+                Lists.newArrayList(Iterables.filter(statements, ModificationStatement.class)),
+                Attributes.none());
         processBatch(batch);
     }
 

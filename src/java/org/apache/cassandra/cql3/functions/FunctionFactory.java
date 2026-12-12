@@ -26,6 +26,7 @@ import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.cql3.AssignmentTestable;
+import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -85,10 +86,7 @@ public abstract class FunctionFactory
                                               String receiverKeyspace,
                                               String receiverTable)
     {
-        // validate the number of arguments
-        int numArgs = args.size();
-        if (numArgs < numMandatoryParameters || numArgs > numParameters)
-            throw invalidNumberOfArgumentsException();
+        validateNumberOfArguments(args.size());
 
         // Do a first pass trying to infer the types of the arguments individually, without any context about the types
         // of the other arguments. We don't do any validation during this first pass.
@@ -102,7 +100,9 @@ public abstract class FunctionFactory
 
         // Do a second pass trying to infer the types of the arguments considering the types of other inferred types.
         // We can validate the inferred types during this second pass.
-        for (int i = 0; i < args.size(); i++)
+        // This is done in reverse order to favour a left-to-right reading, so arguments on the right have to match
+        // arguments on the left.
+        for (int i = args.size() - 1; i >= 0; i--)
         {
             AssignmentTestable arg = args.get(i);
             FunctionParameter parameter = parameters.get(i);
@@ -111,29 +111,58 @@ public abstract class FunctionFactory
                 throw new InvalidRequestException(String.format("Cannot infer type of argument %s in call to " +
                                                                 "function %s: use type casts to disambiguate",
                                                                 arg, this));
-            parameter.validateType(name, arg, type);
+            parameter.validateType(this, arg, type);
             type = type.udfType();
             types.set(i, type);
         }
 
-        return doGetOrCreateFunction(types, receiverType);
+        return doGetOrCreateFunction(args, types, receiverType);
     }
 
-    public InvalidRequestException invalidNumberOfArgumentsException()
+    /**
+     * Tests an argument of a function call that isn't assignable to its parameter type in the function that this
+     * factory built for the call, in case that type is the type inferred from the argument itself, like a collection
+     * literal of non-frozen values (see {@link AssignmentTestable#testAssignmentToInferredType}). The values are passed to
+     * the function in their frozen form.
+     *
+     * @return {@code NOT_ASSIGNABLE} if the parameter type isn't the type inferred from the argument, like a type taken
+     * from another argument (see {@link FunctionParameter#prefersTypeOfOtherArgument()})
+     */
+    public AssignmentTestable.TestResult testArgumentAgainstInferredType(String keyspace,
+                                                                         List<? extends AssignmentTestable> args,
+                                                                         int index,
+                                                                         ColumnSpecification receiver)
     {
-        return new InvalidRequestException("Invalid number of arguments for function " + this);
+        if (index >= parameters.size() || parameters.get(index).prefersTypeOfOtherArgument())
+            return AssignmentTestable.TestResult.NOT_ASSIGNABLE;
+
+        AssignmentTestable arg = args.get(index);
+        AbstractType<?> inferred = arg.getCompatibleTypeIfKnown(SchemaConstants.SYSTEM_KEYSPACE_NAME);
+        if (inferred == null || !inferred.udfType().equals(receiver.type))
+            return AssignmentTestable.TestResult.NOT_ASSIGNABLE;
+
+        return arg.testAssignmentToInferredType(keyspace, receiver);
+    }
+
+    protected void validateNumberOfArguments(int numArgs)
+    {
+        if (numArgs < numMandatoryParameters || numArgs > numParameters)
+            throw new InvalidRequestException("Invalid number of arguments for function " + this);
     }
 
     /**
      * Returns a function compatible with the specified signature.
      *
+     * @param args the arguments in the function call for which the function is going to be built
      * @param argTypes the types of the function arguments
      * @param receiverType the expected return type of the function
      * @return a function compatible with the specified signature, or {@code null} if this cannot create a function for
      * the supplied arguments but there might be another factory with the same {@link #name()} able to do it.
      */
     @Nullable
-    protected abstract NativeFunction doGetOrCreateFunction(List<AbstractType<?>> argTypes, AbstractType<?> receiverType);
+    protected abstract NativeFunction doGetOrCreateFunction(List<? extends AssignmentTestable> args,
+                                                            List<AbstractType<?>> argTypes,
+                                                            AbstractType<?> receiverType);
 
     @Override
     public String toString()

@@ -25,8 +25,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableList;
@@ -41,6 +39,7 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.mockito.Mockito;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -55,16 +54,16 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.DiskBoundaries;
 import org.apache.cassandra.db.Keyspace;
-import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.SortedLocalRanges;
 import org.apache.cassandra.db.compaction.AbstractStrategyHolder.GroupedSSTableContainer;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.notifications.SSTableAddedNotification;
 import org.apache.cassandra.notifications.SSTableDeletingNotification;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.KeyspaceParams;
-import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
@@ -74,6 +73,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.mockito.Mockito.when;
 
 /**
  * We use byte ordered partitioner in this test to be able to easily infer an SSTable
@@ -132,12 +132,12 @@ public class CompactionStrategyManagerTest extends CassandraTestBase
             if (i % 3 == 0)
             {
                 //make 1 third of sstables repaired
-                cfs.getCompactionStrategyManager().mutateRepaired(newSSTables, System.currentTimeMillis(), null, false);
+                cfs.mutateRepaired(newSSTables, System.currentTimeMillis(), null, false);
             }
             else if (i % 3 == 1)
             {
                 //make 1 third of sstables pending repair
-                cfs.getCompactionStrategyManager().mutateRepaired(newSSTables, 0, nextTimeUUID(), false);
+                cfs.mutateRepaired(newSSTables, 0, nextTimeUUID(), false);
             }
             previousSSTables = currentSSTables;
         }
@@ -154,6 +154,7 @@ public class CompactionStrategyManagerTest extends CassandraTestBase
     {
         // Create a mock CFS with the given number of disks
         MockCFS cfs = createJBODMockCFS(numDisks);
+        CompactionStrategyFactory strategyFactory = new CompactionStrategyFactory(cfs);
         //Check that CFS will contain numSSTables
         assertEquals(numSSTables, cfs.getLiveSSTables().size());
 
@@ -162,8 +163,11 @@ public class CompactionStrategyManagerTest extends CassandraTestBase
 
         MockBoundaryManager mockBoundaryManager = new MockBoundaryManager(cfs, boundaries);
         logger.debug("Boundaries for {} disks is {}", numDisks, Arrays.toString(boundaries));
-        CompactionStrategyManager csm = new CompactionStrategyManager(cfs, mockBoundaryManager::getBoundaries,
+        CompactionStrategyManager csm = new CompactionStrategyManager(strategyFactory,
+                                                                      mockBoundaryManager::getBoundaries,
+                                                                      true,
                                                                       true);
+        csm.reload(csm, cfs.metadata().params.compaction, CompactionStrategyContainer.ReloadReason.FULL);
 
         // Check that SSTables are assigned to the correct Compaction Strategy
         for (SSTableReader reader : cfs.getLiveSSTables())
@@ -203,84 +207,10 @@ public class CompactionStrategyManagerTest extends CassandraTestBase
         }
     }
 
-    @Test
-    public void testAutomaticUpgradeConcurrency() throws Exception
-    {
-        ColumnFamilyStore cfs = Keyspace.open(KS_PREFIX).getColumnFamilyStore(TABLE_PREFIX);
-        DatabaseDescriptor.setAutomaticSSTableUpgradeEnabled(true);
-        DatabaseDescriptor.setMaxConcurrentAutoUpgradeTasks(1);
-
-        // latch to block CompactionManager.BackgroundCompactionCandidate#maybeRunUpgradeTask
-        // inside the currentlyBackgroundUpgrading check - with max_concurrent_auto_upgrade_tasks = 1 this will make
-        // sure that BackgroundCompactionCandidate#maybeRunUpgradeTask returns false until the latch has been counted down
-        CountDownLatch latch = new CountDownLatch(1);
-        CountDownLatch inFindUpgradeSSTables = new CountDownLatch(1);
-        AtomicInteger upgradeTaskCount = new AtomicInteger(0);
-        MockCFSForCSM mock = new MockCFSForCSM(cfs, latch, inFindUpgradeSSTables, upgradeTaskCount);
-
-        CompactionManager.BackgroundCompactionCandidate r = CompactionManager.instance.getBackgroundCompactionCandidate(mock);
-        CompactionStrategyManager mgr = mock.getCompactionStrategyManager();
-        // basic idea is that we start a thread which will be able to get in to the currentlyBackgroundUpgrading-guarded
-        // code in CompactionManager, then we try to run a bunch more of the upgrade tasks which should return false
-        // due to the currentlyBackgroundUpgrading count being >= max_concurrent_auto_upgrade_tasks
-        Thread t = new Thread(() -> r.maybeRunUpgradeTask(mgr));
-        t.start();
-        inFindUpgradeSSTables.await();
-        assertEquals(1, CompactionManager.instance.currentlyBackgroundUpgrading.get());
-        assertFalse(r.maybeRunUpgradeTask(mgr));
-        assertFalse(r.maybeRunUpgradeTask(mgr));
-        latch.countDown();
-        t.join();
-        assertEquals(1, upgradeTaskCount.get()); // we should only call findUpgradeSSTableTask once when concurrency = 1
-        assertEquals(0, CompactionManager.instance.currentlyBackgroundUpgrading.get());
-
-        DatabaseDescriptor.setAutomaticSSTableUpgradeEnabled(false);
-    }
-
-    @Test
-    public void testAutomaticUpgradeConcurrency2() throws Exception
-    {
-        ColumnFamilyStore cfs = Keyspace.open(KS_PREFIX).getColumnFamilyStore(TABLE_PREFIX);
-        DatabaseDescriptor.setAutomaticSSTableUpgradeEnabled(true);
-        DatabaseDescriptor.setMaxConcurrentAutoUpgradeTasks(2);
-        // latch to block CompactionManager.BackgroundCompactionCandidate#maybeRunUpgradeTask
-        // inside the currentlyBackgroundUpgrading check - with max_concurrent_auto_upgrade_tasks = 1 this will make
-        // sure that BackgroundCompactionCandidate#maybeRunUpgradeTask returns false until the latch has been counted down
-        CountDownLatch latch = new CountDownLatch(1);
-        CountDownLatch inFindUpgradeSSTables = new CountDownLatch(2);
-        AtomicInteger upgradeTaskCount = new AtomicInteger();
-        MockCFSForCSM mock = new MockCFSForCSM(cfs, latch, inFindUpgradeSSTables, upgradeTaskCount);
-
-        CompactionManager.BackgroundCompactionCandidate r = CompactionManager.instance.getBackgroundCompactionCandidate(mock);
-        CompactionStrategyManager mgr = mock.getCompactionStrategyManager();
-
-        // basic idea is that we start 2 threads who will be able to get in to the currentlyBackgroundUpgrading-guarded
-        // code in CompactionManager, then we try to run a bunch more of the upgrade task which should return false
-        // due to the currentlyBackgroundUpgrading count being >= max_concurrent_auto_upgrade_tasks
-        Thread t = new Thread(() -> r.maybeRunUpgradeTask(mgr));
-        t.start();
-        Thread t2 = new Thread(() -> r.maybeRunUpgradeTask(mgr));
-        t2.start();
-        inFindUpgradeSSTables.await();
-        assertEquals(2, CompactionManager.instance.currentlyBackgroundUpgrading.get());
-        assertFalse(r.maybeRunUpgradeTask(mgr));
-        assertFalse(r.maybeRunUpgradeTask(mgr));
-        assertFalse(r.maybeRunUpgradeTask(mgr));
-        assertEquals(2, CompactionManager.instance.currentlyBackgroundUpgrading.get());
-        latch.countDown();
-        t.join();
-        t2.join();
-        assertEquals(2, upgradeTaskCount.get());
-        assertEquals(0, CompactionManager.instance.currentlyBackgroundUpgrading.get());
-
-        DatabaseDescriptor.setMaxConcurrentAutoUpgradeTasks(1);
-        DatabaseDescriptor.setAutomaticSSTableUpgradeEnabled(false);
-    }
-
     private static void assertHolderExclusivity(boolean isRepaired, boolean isPendingRepair, boolean isTransient, Class<? extends AbstractStrategyHolder> expectedType)
     {
         ColumnFamilyStore cfs = Keyspace.open(KS_PREFIX).getColumnFamilyStore(TABLE_PREFIX);
-        CompactionStrategyManager csm = cfs.getCompactionStrategyManager();
+        CompactionStrategyManager csm = (CompactionStrategyManager) cfs.getCompactionStrategy();
 
         AbstractStrategyHolder holder = csm.getHolder(isRepaired, isPendingRepair, isTransient);
         assertNotNull(holder);
@@ -301,7 +231,7 @@ public class CompactionStrategyManagerTest extends CassandraTestBase
     private static void assertInvalieHolderConfig(boolean isRepaired, boolean isPendingRepair, boolean isTransient)
     {
         ColumnFamilyStore cfs = Keyspace.open(KS_PREFIX).getColumnFamilyStore(TABLE_PREFIX);
-        CompactionStrategyManager csm = cfs.getCompactionStrategyManager();
+        CompactionStrategyManager csm = (CompactionStrategyManager) cfs.getCompactionStrategy();
         try
         {
             csm.getHolder(isRepaired, isPendingRepair, isTransient);
@@ -330,10 +260,10 @@ public class CompactionStrategyManagerTest extends CassandraTestBase
         assertInvalieHolderConfig(true, false, true);
     }
 
-    PartitionPosition forKey(int key)
+    Token forKey(int key)
     {
         DecoratedKey dk = Util.dk(String.format("%04d", key));
-        return dk.getToken().minKeyBound();
+        return dk.getToken();
     }
 
     /**
@@ -344,7 +274,8 @@ public class CompactionStrategyManagerTest extends CassandraTestBase
     {
         final int numDir = 4;
         ColumnFamilyStore cfs = createJBODMockCFS(numDir);
-        Keyspace.open(cfs.getKeyspaceName()).getColumnFamilyStore(cfs.name).disableAutoCompaction();
+        CompactionStrategyFactory strategyFactory = new CompactionStrategyFactory(cfs);
+        Keyspace.open(cfs.keyspace.getName()).getColumnFamilyStore(cfs.name).disableAutoCompaction();
         assertTrue(cfs.getLiveSSTables().isEmpty());
         List<SSTableReader> transientRepairs = new ArrayList<>();
         List<SSTableReader> pendingRepair = new ArrayList<>();
@@ -353,28 +284,33 @@ public class CompactionStrategyManagerTest extends CassandraTestBase
 
         for (int i = 0; i < numDir; i++)
         {
-            int key = 100 * i;
+            int key = 100 * i + 1;  // key must not fall on boundary where it would be taken to belong to previous disk
             transientRepairs.add(createSSTableWithKey(cfs.getKeyspaceName(), cfs.name, key++));
             pendingRepair.add(createSSTableWithKey(cfs.getKeyspaceName(), cfs.name, key++));
             unrepaired.add(createSSTableWithKey(cfs.getKeyspaceName(), cfs.name, key++));
             repaired.add(createSSTableWithKey(cfs.getKeyspaceName(), cfs.name, key++));
         }
 
-        cfs.getCompactionStrategyManager().mutateRepaired(transientRepairs, 0, nextTimeUUID(), true);
-        cfs.getCompactionStrategyManager().mutateRepaired(pendingRepair, 0, nextTimeUUID(), false);
-        cfs.getCompactionStrategyManager().mutateRepaired(repaired, 1000, null, false);
+        cfs.mutateRepaired(transientRepairs, 0, nextTimeUUID(), true);
+        cfs.mutateRepaired(pendingRepair, 0, nextTimeUUID(), false);
+        cfs.mutateRepaired(repaired, 1000, null, false);
+
+
+        SortedLocalRanges localRanges = Mockito.mock(SortedLocalRanges.class);
+        when(localRanges.getRingVersion()).thenReturn(10L);
 
         DiskBoundaries boundaries = new DiskBoundaries(cfs, cfs.getDirectories().getWriteableLocations(),
                                                        Lists.newArrayList(forKey(100), forKey(200), forKey(300)),
-                                                       Epoch.create(10), 10);
+                                                       localRanges, 10);
 
-        CompactionStrategyManager csm = new CompactionStrategyManager(cfs, () -> boundaries, true);
+        CompactionStrategyManager csm = new CompactionStrategyManager(strategyFactory, () -> boundaries, true, true);
+        csm.reload(csm, cfs.metadata().params.compaction, CompactionStrategyContainer.ReloadReason.FULL);
 
-        List<GroupedSSTableContainer> grouped = csm.groupSSTables(Iterables.concat( transientRepairs, pendingRepair, repaired, unrepaired));
+        List<GroupedSSTableContainer<SSTableReader>> grouped = csm.groupSSTables(Iterables.concat( transientRepairs, pendingRepair, repaired, unrepaired));
 
         for (int x=0; x<grouped.size(); x++)
         {
-            GroupedSSTableContainer group = grouped.get(x);
+            GroupedSSTableContainer<SSTableReader> group = grouped.get(x);
             AbstractStrategyHolder holder = csm.getHolders().get(x);
             for (int y=0; y<numDir; y++)
             {
@@ -531,7 +467,7 @@ public class CompactionStrategyManagerTest extends CassandraTestBase
         int index = getSSTableIndex(boundaries, reader);
         assertEquals(index, csm.compactionStrategyIndexFor(reader));
         // Check that compaction strategy actually contains SSTable
-        assertTrue(((SizeTieredCompactionStrategy)csm.compactionStrategyFor(reader)).sstables.contains(reader));
+        assertTrue(((SizeTieredCompactionStrategy) csm.compactionStrategyFor(reader)).sstables.contains(reader));
     }
 
     /**
@@ -555,13 +491,13 @@ public class CompactionStrategyManagerTest extends CassandraTestBase
     {
         int index = 0;
         int firstKey = Integer.parseInt(new String(ByteBufferUtil.getArray(reader.getFirst().getKey())));
-        while (boundaries[index] <= firstKey)
+        while (boundaries[index] < firstKey)
             index++;
         logger.debug("Index for SSTable {} on boundary {} is {}", reader.descriptor.id, Arrays.toString(boundaries), index);
         return index;
     }
 
-    class MockBoundaryManager
+    private class MockBoundaryManager
     {
         private final ColumnFamilyStore cfs;
         private Integer[] positions;
@@ -588,8 +524,10 @@ public class CompactionStrategyManagerTest extends CassandraTestBase
 
         private DiskBoundaries createDiskBoundaries(ColumnFamilyStore cfs, Integer[] boundaries)
         {
-            List<PartitionPosition> positions = Arrays.stream(boundaries).map(b -> Util.token(String.format(String.format("%04d", b))).minKeyBound()).collect(Collectors.toList());
-            return new DiskBoundaries(cfs, cfs.getDirectories().getWriteableLocations(), positions, Epoch.create(0), 0);
+            List<Token> positions = Arrays.stream(boundaries).map(b -> Util.token(String.format(String.format("%04d", b)))).collect(Collectors.toList());
+            SortedLocalRanges localRanges = Mockito.mock(SortedLocalRanges.class);
+            when(localRanges.getRingVersion()).thenReturn(0L);
+            return new DiskBoundaries(cfs, cfs.getDirectories().getWriteableLocations(), positions, localRanges, 0);
         }
     }
 
@@ -615,57 +553,6 @@ public class CompactionStrategyManagerTest extends CassandraTestBase
         MockCFS(ColumnFamilyStore cfs, Directories dirs)
         {
             super(cfs.keyspace, cfs.getTableName(), Util.newSeqGen(), cfs.metadata.get(), dirs, false, false);
-        }
-    }
-
-    private static class MockCFSForCSM extends ColumnFamilyStore
-    {
-        private final CountDownLatch latch;
-        private final CountDownLatch inFindUpgradeSSTables;
-        private final AtomicInteger upgradeTaskCount;
-
-        private MockCFSForCSM(ColumnFamilyStore cfs, CountDownLatch latch, CountDownLatch inFindUpgradeSSTables, AtomicInteger upgradeTaskCount)
-        {
-            super(cfs.keyspace, cfs.name, Util.newSeqGen(10), cfs.metadata.get(), cfs.getDirectories(), true, false);
-            this.latch = latch;
-            this.inFindUpgradeSSTables = inFindUpgradeSSTables;
-            this.upgradeTaskCount = upgradeTaskCount;
-        }
-        @Override
-        public CompactionStrategyManager getCompactionStrategyManager()
-        {
-            return new MockCSM(this, latch, inFindUpgradeSSTables, upgradeTaskCount);
-        }
-    }
-
-    private static class MockCSM extends CompactionStrategyManager
-    {
-        private final CountDownLatch latch;
-        private final AtomicInteger upgradeTaskCount;
-        private final CountDownLatch inFindUpgradeSSTables;
-
-        private MockCSM(ColumnFamilyStore cfs, CountDownLatch latch, CountDownLatch inFindUpgradeSSTables, AtomicInteger upgradeTaskCount)
-        {
-            super(cfs);
-            this.latch = latch;
-            this.inFindUpgradeSSTables = inFindUpgradeSSTables;
-            this.upgradeTaskCount = upgradeTaskCount;
-        }
-
-        @Override
-        public AbstractCompactionTask findUpgradeSSTableTask()
-        {
-            try
-            {
-                inFindUpgradeSSTables.countDown();
-                latch.await();
-                upgradeTaskCount.incrementAndGet();
-            }
-            catch (InterruptedException e)
-            {
-                throw new RuntimeException(e);
-            }
-            return null;
         }
     }
 }

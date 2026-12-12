@@ -17,8 +17,8 @@
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <modelVersion>4.0.0</modelVersion>
   <parent>
-    <artifactId>cassandra-parent</artifactId>
-    <groupId>org.apache.cassandra</groupId>
+    <artifactId>dse-db-parent</artifactId>
+    <groupId>com.datastax.dse</groupId>
     <version>@version@</version>
     <relativePath>@final.name@-parent.pom</relativePath>
   </parent>
@@ -45,6 +45,16 @@
     <dependency>
       <groupId>org.mockito</groupId>
       <artifactId>mockito-inline</artifactId>
+    </dependency>
+    <!-- Declared directly so the version managed in the parent pom (bytebuddy.version) wins over the older
+         one pulled in transitively by mockito, which does not support recent JDKs (e.g. 21 / class file 65). -->
+    <dependency>
+      <groupId>net.bytebuddy</groupId>
+      <artifactId>byte-buddy</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>net.bytebuddy</groupId>
+      <artifactId>byte-buddy-agent</artifactId>
     </dependency>
     <dependency>
       <groupId>org.ow2.asm</groupId>
@@ -140,10 +150,6 @@
       <artifactId>wiremock-jre8</artifactId>
     </dependency>
     <dependency>
-      <groupId>de.jflex</groupId>
-      <artifactId>jflex</artifactId>
-    </dependency>
-    <dependency>
       <groupId>com.carrotsearch.randomizedtesting</groupId>
       <artifactId>randomizedtesting-runner</artifactId>
     </dependency>
@@ -163,6 +169,14 @@
       <groupId>org.apache.cassandra</groupId>
       <artifactId>cassandra-accord</artifactId>
       <classifier>tests</classifier>
+    </dependency>
+    <dependency>
+      <groupId>com.bpodgursky</groupId>
+      <artifactId>jbool_expressions</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>software.amazon.awssdk.crt</groupId>
+      <artifactId>aws-crt</artifactId>
     </dependency>
   </dependencies>
 </project>

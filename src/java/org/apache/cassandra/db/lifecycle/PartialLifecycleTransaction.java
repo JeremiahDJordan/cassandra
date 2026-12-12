@@ -54,6 +54,17 @@ public class PartialLifecycleTransaction implements ILifecycleTransaction
         // don't do anything, composite will checkpoint at end
     }
 
+    /**
+     * A no-op, like {@link #checkpoint()}. The only user of {@code abortCheckpoint} is the early open of
+     * {@code SSTableRewriter}, and its {@code update} calls throw here before anything is staged (for readers opened
+     * early and for the originals with moved starts), so there is never anything of that attempt to roll back. The
+     * staged state of the shared main transaction also holds the other parts' readers, which must not be touched.
+     */
+    public Throwable abortCheckpoint(Throwable accumulate)
+    {
+        return accumulate;
+    }
+
     private RuntimeException earlyOpenUnsupported()
     {
         throw new UnsupportedOperationException("PartialLifecycleTransaction does not support early opening of SSTables");
@@ -62,7 +73,7 @@ public class PartialLifecycleTransaction implements ILifecycleTransaction
     public void update(SSTableReader reader, boolean original)
     {
         throwIfCompositeAborted();
-        if (original)
+        if (original || reader.openReason == SSTableReader.OpenReason.EARLY)
             throw earlyOpenUnsupported();
 
         synchronized (mainTransaction)
@@ -74,7 +85,7 @@ public class PartialLifecycleTransaction implements ILifecycleTransaction
     public void update(Collection<SSTableReader> readers, boolean original)
     {
         throwIfCompositeAborted();
-        if (original)
+        if (original || readers.stream().anyMatch(reader -> reader.openReason == SSTableReader.OpenReason.EARLY))
             throw earlyOpenUnsupported();
 
         synchronized (mainTransaction)
@@ -118,8 +129,6 @@ public class PartialLifecycleTransaction implements ILifecycleTransaction
 
     /// Commit the transaction part. Because this is a part of a composite transaction, the actual commit will be
     /// carried out only after all parts have committed.
-    ///
-    ///
     public Throwable commit(Throwable accumulate)
     {
         Throwables.maybeFail(accumulate); // we must be called with a null accumulate
@@ -170,6 +179,24 @@ public class PartialLifecycleTransaction implements ILifecycleTransaction
         }
     }
 
+    @Override
+    public void trackNewWritten(SSTable table)
+    {
+        throwIfCompositeAborted();
+        // Beware: not synchronized. Thread safety shall be ensured in the main transaction trackNewWritten.
+        mainTransaction.trackNewWritten(table);
+    }
+
+    @Override
+    public void trackNewAttachedIndexFiles(SSTable table)
+    {
+        throwIfCompositeAborted();
+        synchronized (mainTransaction)
+        {
+            mainTransaction.trackNewAttachedIndexFiles(table);
+        }
+    }
+
     public void untrackNew(SSTable table)
     {
         synchronized (mainTransaction)
@@ -197,7 +224,7 @@ public class PartialLifecycleTransaction implements ILifecycleTransaction
     @Override
     public String opIdString()
     {
-        return String.format("%s (%d/%d)", id, id.sequence(), composite.partsCount());
+        return String.format("%s (%d/%d)", id, TimeUUID.Generator.sequence(id), composite.partsCount());
     }
 
     @Override

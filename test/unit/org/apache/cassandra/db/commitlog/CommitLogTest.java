@@ -25,6 +25,8 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -48,6 +50,7 @@ import com.google.common.io.Files;
 
 import org.junit.After;
 import org.junit.AfterClass;
+import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Ignore;
@@ -59,9 +62,11 @@ import org.junit.runners.Parameterized.Parameters;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.Config.DiskFailurePolicy;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.ParameterizedClass;
+import org.apache.cassandra.db.*;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
@@ -97,21 +102,25 @@ import org.apache.cassandra.schema.MemtableParams;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.security.CipherFactory;
 import org.apache.cassandra.security.EncryptionContext;
 import org.apache.cassandra.security.EncryptionContextGenerator;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Hex;
+import org.apache.cassandra.utils.JVMKiller;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.KillerForTests;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static java.lang.String.format;
-import static org.apache.cassandra.config.CassandraRelevantProperties.COMMITLOG_IGNORE_REPLAY_ERRORS;
-import static org.apache.cassandra.config.CassandraRelevantProperties.COMMIT_LOG_REPLAY_LIST;
+import static org.apache.cassandra.config.CassandraRelevantProperties.*;
+import static org.apache.cassandra.db.ColumnFamilyStore.FlushReason.STARTUP;
 import static org.apache.cassandra.db.commitlog.CommitLogSegment.ENTRY_OVERHEAD_SIZE;
+import static org.apache.cassandra.db.commitlog.CommitLogSegment.SYNC_MARKER_SIZE;
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -132,28 +141,40 @@ public abstract class CommitLogTest
     private static final String KEYSPACE2_REPLAY = "CommitLogTestReplay2";
     private static final String KEYSPACE2_REPLAY_TABLE2 = "CommitLogTestReplay2Table2";
 
-    private static JVMStabilityInspector.Killer oldKiller;
+    private static JVMKiller oldKiller;
     private static KillerForTests testKiller;
+    private static Config.DiskAccessMode configuredCommitLogDiskAccessMode;
 
-    public CommitLogTest(ParameterizedClass commitLogCompression, EncryptionContext encryptionContext)
+    private final boolean standardSegments;
+
+    public CommitLogTest(ParameterizedClass commitLogCompression, EncryptionContext encryptionContext, Config.DiskAccessMode diskAccessMode)
     {
         DatabaseDescriptor.setCommitLogCompression(commitLogCompression);
         DatabaseDescriptor.setEncryptionContext(encryptionContext);
+        // standard also selects buffered segments for an uncompressed, unencrypted log
+        standardSegments = diskAccessMode == Config.DiskAccessMode.standard && commitLogCompression == null && !encryptionContext.isEnabled();
+        DatabaseDescriptor.setCommitLogWriteDiskAccessMode(standardSegments ? Config.DiskAccessMode.standard : configuredCommitLogDiskAccessMode);
         DatabaseDescriptor.initializeCommitLogDiskAccessMode();
+        if (diskAccessMode != null)
+            DatabaseDescriptor.setDiskAccessMode(diskAccessMode);
     }
 
     @Parameters()
     public static Collection<Object[]> generateData() throws Exception
     {
-        return Arrays.asList(new Object[][]
-                             {
-                             { null, EncryptionContextGenerator.createDisabledContext() }, // No compression, no encryption
-                             { null, newEncryptionContext() }, // Encryption
-                             { new ParameterizedClass(LZ4Compressor.class.getName(), Collections.emptyMap()), EncryptionContextGenerator.createDisabledContext() },
-                             { new ParameterizedClass(SnappyCompressor.class.getName(), Collections.emptyMap()), EncryptionContextGenerator.createDisabledContext() },
-                             { new ParameterizedClass(DeflateCompressor.class.getName(), Collections.emptyMap()), EncryptionContextGenerator.createDisabledContext() },
-                             { new ParameterizedClass(ZstdCompressor.class.getName(), Collections.emptyMap()), EncryptionContextGenerator.createDisabledContext() }
-                             });
+        List<Object[]> params = new ArrayList<>();
+        for (Config.DiskAccessMode mode : Config.DiskAccessMode.values())
+        {
+            params.addAll(Arrays.asList(new Object[][]{
+            { null, EncryptionContextGenerator.createDisabledContext(), mode }, // No compression, no encryption
+            { null, newEncryptionContext(), mode }, // Encryption
+            { new ParameterizedClass(LZ4Compressor.class.getName(), Collections.emptyMap()), EncryptionContextGenerator.createDisabledContext(), mode },
+            { new ParameterizedClass(SnappyCompressor.class.getName(), Collections.emptyMap()), EncryptionContextGenerator.createDisabledContext(), mode },
+            { new ParameterizedClass(DeflateCompressor.class.getName(), Collections.emptyMap()), EncryptionContextGenerator.createDisabledContext(), mode },
+            { new ParameterizedClass(ZstdCompressor.class.getName(), Collections.emptyMap()), EncryptionContextGenerator.createDisabledContext(), mode }
+                                        }));
+        }
+        return params;
     }
 
     private static EncryptionContext newEncryptionContext() throws Exception
@@ -171,6 +192,7 @@ public abstract class CommitLogTest
         // see CASSANDRA-12854
         KeyspaceParams.DEFAULT_LOCAL_DURABLE_WRITES = false;
 
+        configuredCommitLogDiskAccessMode = DatabaseDescriptor.getRawConfig().commitlog_disk_access_mode;
         SchemaLoader.prepareServer();
 //        StorageService.instance.getTokenMetadata().updateHostId(UUID.randomUUID(), FBUtilities.getBroadcastAddressAndPort());
 
@@ -232,15 +254,82 @@ public abstract class CommitLogTest
     {
         CommitLogSegmentReader.setAllowSkipSyncMarkerCrc(false);
         COMMIT_LOG_REPLAY_LIST.clearValue(); // checkstyle: suppress nearby 'clearValueSystemPropertyUsage'
+        COMMIT_LOG_REPLAY_LIST.clearValue(); // checkstyle: suppress nearby 'clearValueSystemPropertyUsage'
+        CUSTOM_REPLAY_FILTER_CLASS.clearValue(); // checkstyle: suppress nearby 'clearValueSystemPropertyUsage'
         testKiller.reset();
+    }
+
+
+    /**
+     * Regression test for HCD-619: when TDE is enabled, commitlog_disk_access_mode=legacy must resolve to
+     * standard (not mmap). This requires initializeCommitLogDiskAccessMode() to run after the encryption
+     * context has been initialised.
+     */
+    @Test
+    public void testCommitLogDiskAccessModeResolvesStandardWithLegacyAndTDE() throws Exception
+    {
+        // Save the raw configured value (not the resolved one) so that restore leaves conf in a
+        // consistent state for subsequent parameterized constructor invocations.
+        Config.DiskAccessMode savedRawMode = DatabaseDescriptor.getRawConfig().commitlog_disk_access_mode;
+        EncryptionContext savedContext = DatabaseDescriptor.getEncryptionContext();
+        try
+        {
+            DatabaseDescriptor.setCommitLogWriteDiskAccessMode(Config.DiskAccessMode.legacy);
+            DatabaseDescriptor.setEncryptionContext(newEncryptionContext());
+            DatabaseDescriptor.initializeCommitLogDiskAccessMode();
+            assertEquals("legacy + TDE must resolve to standard",
+                         Config.DiskAccessMode.standard,
+                         DatabaseDescriptor.getCommitLogWriteDiskAccessMode());
+        }
+        finally
+        {
+            // Restore encryption context first, then the raw configured mode.
+            DatabaseDescriptor.setEncryptionContext(savedContext);
+            DatabaseDescriptor.setCommitLogWriteDiskAccessMode(savedRawMode);
+        }
+    }
+
+    /**
+     * Regression test for HCD-619: when TDE is enabled, commitlog_disk_access_mode=auto must also resolve
+     * to standard (not mmap). Same root cause as the legacy case.
+     */
+    @Test
+    public void testCommitLogDiskAccessModeResolvesStandardWithAutoAndTDE() throws Exception
+    {
+        // Save the raw configured value (not the resolved one) so that restore leaves conf in a
+        // consistent state for subsequent parameterized constructor invocations.
+        Config.DiskAccessMode savedRawMode = DatabaseDescriptor.getRawConfig().commitlog_disk_access_mode;
+        EncryptionContext savedContext = DatabaseDescriptor.getEncryptionContext();
+        try
+        {
+            DatabaseDescriptor.setCommitLogWriteDiskAccessMode(Config.DiskAccessMode.auto);
+            DatabaseDescriptor.setEncryptionContext(newEncryptionContext());
+            DatabaseDescriptor.initializeCommitLogDiskAccessMode();
+            assertEquals("auto + TDE must resolve to standard",
+                         Config.DiskAccessMode.standard,
+                         DatabaseDescriptor.getCommitLogWriteDiskAccessMode());
+        }
+        finally
+        {
+            // Restore encryption context first, then the raw configured mode.
+            DatabaseDescriptor.setEncryptionContext(savedContext);
+            DatabaseDescriptor.setCommitLogWriteDiskAccessMode(savedRawMode);
+        }
+    }
+
+
+    @Test
+    public void testUncompressedSegmentInStandardMode()
+    {
+        assertEquals(standardSegments, CommitLog.instance.getSegmentManager().allocatingFrom() instanceof UncompressedSegment);
     }
 
     @Test
     public void testRecoveryWithEmptyLog() throws Exception
     {
         runExpecting(() -> {
-            CommitLog.instance.recoverFiles(tmpFile(CommitLogDescriptor.current_version),
-                                            tmpFile(CommitLogDescriptor.current_version));
+            CommitLog.instance.recoverFiles(STARTUP, tmpFile(CommitLogDescriptor.CURRENT_VERSION),
+                                            tmpFile(CommitLogDescriptor.CURRENT_VERSION));
             return null;
         }, CommitLogReplayException.class);
     }
@@ -248,7 +337,7 @@ public abstract class CommitLogTest
     @Test
     public void testRecoveryWithEmptyFinalLog() throws Exception
     {
-        CommitLog.instance.recoverFiles(tmpFile(CommitLogDescriptor.current_version));
+        CommitLog.instance.recoverFiles(STARTUP, tmpFile(CommitLogDescriptor.CURRENT_VERSION));
     }
 
     /**
@@ -263,8 +352,8 @@ public abstract class CommitLogTest
 
         File directory = new File(Files.createTempDir());
 
-        CommitLogDescriptor desc1 = new CommitLogDescriptor(CommitLogDescriptor.current_version, 1, null, DatabaseDescriptor.getEncryptionContext());
-        CommitLogDescriptor desc2 = new CommitLogDescriptor(CommitLogDescriptor.current_version, 2, null, DatabaseDescriptor.getEncryptionContext());
+        CommitLogDescriptor desc1 = new CommitLogDescriptor(CommitLogDescriptor.CURRENT_VERSION, 1, null, DatabaseDescriptor.getEncryptionContext());
+        CommitLogDescriptor desc2 = new CommitLogDescriptor(CommitLogDescriptor.CURRENT_VERSION, 2, null, DatabaseDescriptor.getEncryptionContext());
 
         ByteBuffer buffer;
 
@@ -294,13 +383,13 @@ public abstract class CommitLogTest
 
         // one corrupt file and one header only file should be ok
         runExpecting(() -> {
-            CommitLog.instance.recoverFiles(file1, file2);
+            CommitLog.instance.recoverFiles(STARTUP, file1, file2);
             return null;
         }, null);
 
         // 2 corrupt files and one header only file should fail
         runExpecting(() -> {
-            CommitLog.instance.recoverFiles(file1, file1, file2);
+            CommitLog.instance.recoverFiles(STARTUP, file1, file1, file2);
             return null;
         }, CommitLogReplayException.class);
     }
@@ -322,9 +411,31 @@ public abstract class CommitLogTest
     public void testRecoveryWithShortSize() throws Exception
     {
         runExpecting(() -> {
-            testRecovery(new byte[2], CommitLogDescriptor.current_version);
+            testRecovery(new byte[2], CommitLogDescriptor.CURRENT_VERSION);
             return null;
         }, CommitLogReplayException.class);
+    }
+
+    @Test
+    public void testRecoveryWithTruncatedFileAndTruncationToleration() throws Exception
+    {
+        CommitLogDescriptor desc = new CommitLogDescriptor(CommitLogDescriptor.CURRENT_VERSION,
+                                                           CommitLog.instance.getSegmentManager().getNextId(),
+                                                           DatabaseDescriptor.getCommitLogCompression(),
+                                                           DatabaseDescriptor.getEncryptionContext());
+
+        byte[] randomData = new byte[100];
+        (new java.util.Random()).nextBytes(randomData);
+
+        // Simulates a truncated log segment section by writing a segment section marker with a section end offset
+        // that is greater than the log file size.
+        //
+        // This is achieved by using a data length greater than the actual data contents, which will be used when
+        // writing the segment marker.
+        int dataLength = randomData.length * 2;
+
+        // Recovery should succeed when truncation toleration is specified
+        testRecovery(desc, randomData, dataLength, true);
     }
 
     @Test
@@ -337,7 +448,7 @@ public abstract class CommitLogTest
     {
         byte[] garbage = new byte[100];
         (new java.util.Random()).nextBytes(garbage);
-        testRecovery(garbage, CommitLogDescriptor.current_version);
+        testRecovery(garbage, CommitLogDescriptor.CURRENT_VERSION);
     }
 
     @Test
@@ -400,13 +511,13 @@ public abstract class CommitLogTest
                       .build();
         CommitLog.instance.add(m2);
 
-        assertEquals(2, CommitLog.instance.segmentManager.getActiveSegments().size());
+        assertEquals(2, CommitLog.instance.getSegmentManager().getActiveSegments().size());
 
         TableId id2 = m2.getTableIds().iterator().next();
         CommitLog.instance.discardCompletedSegments(id2, CommitLogPosition.NONE, CommitLog.instance.getCurrentPosition());
 
         // Assert we still have both our segments
-        assertEquals(2, CommitLog.instance.segmentManager.getActiveSegments().size());
+        assertEquals(2, CommitLog.instance.getSegmentManager().getActiveSegments().size());
     }
 
     @Test
@@ -426,14 +537,14 @@ public abstract class CommitLogTest
         CommitLog.instance.add(rm);
         CommitLog.instance.add(rm);
 
-        assertEquals(1, CommitLog.instance.segmentManager.getActiveSegments().size());
+        assertEquals(1, CommitLog.instance.getSegmentManager().getActiveSegments().size());
 
         // "Flush": this won't delete anything
         TableId id1 = rm.getTableIds().iterator().next();
         CommitLog.instance.sync(true);
         CommitLog.instance.discardCompletedSegments(id1, CommitLogPosition.NONE, CommitLog.instance.getCurrentPosition());
 
-        assertEquals(1, CommitLog.instance.segmentManager.getActiveSegments().size());
+        assertEquals(1, CommitLog.instance.getSegmentManager().getActiveSegments().size());
 
         // Adding new mutation on another CF, large enough (including CL entry overhead) that a new segment is created
         Mutation rm2 = new RowUpdateBuilder(cfs2.metadata(), 0, "k")
@@ -445,7 +556,7 @@ public abstract class CommitLogTest
         CommitLog.instance.add(rm2);
         CommitLog.instance.add(rm2);
 
-        Collection<CommitLogSegment> segments = CommitLog.instance.segmentManager.getActiveSegments();
+        Collection<CommitLogSegment> segments = CommitLog.instance.getSegmentManager().getActiveSegments();
 
         assertEquals(format("Expected 3 segments but got %d (%s)", segments.size(), getDirtyCFIds(segments)),
                      3,
@@ -457,7 +568,7 @@ public abstract class CommitLogTest
         TableId id2 = rm2.getTableIds().iterator().next();
         CommitLog.instance.discardCompletedSegments(id2, CommitLogPosition.NONE, CommitLog.instance.getCurrentPosition());
 
-        segments = CommitLog.instance.segmentManager.getActiveSegments();
+        segments = CommitLog.instance.getSegmentManager().getActiveSegments();
 
         // Assert we still have both our segment
         assertEquals(format("Expected 1 segment but got %d (%s)", segments.size(), getDirtyCFIds(segments)),
@@ -608,8 +719,8 @@ public abstract class CommitLogTest
     protected Pair<File, Integer> tmpFile() throws IOException
     {
         EncryptionContext encryptionContext = DatabaseDescriptor.getEncryptionContext();
-        CommitLogDescriptor desc = new CommitLogDescriptor(CommitLogDescriptor.current_version,
-                                                           CommitLogSegment.getNextId(),
+        CommitLogDescriptor desc = new CommitLogDescriptor(CommitLogDescriptor.CURRENT_VERSION,
+                                                           CommitLog.instance.getSegmentManager().getNextId(),
                                                            DatabaseDescriptor.getCommitLogCompression(),
                                                            encryptionContext);
 
@@ -659,21 +770,32 @@ public abstract class CommitLogTest
         return null;
     }
 
-    protected Void testRecovery(CommitLogDescriptor desc, byte[] logData) throws Exception
+    protected Void testRecovery(CommitLogDescriptor desc, byte[] logData, int dataLength, boolean tolerateTruncation) throws Exception
     {
         File logFile = tmpFile(desc.version);
         CommitLogDescriptor fromFile = CommitLogDescriptor.fromFileName(logFile.name());
         // Change id to match file.
         desc = new CommitLogDescriptor(desc.version, fromFile.id, desc.compression, desc.getEncryptionContext());
+
         ByteBuffer buf = ByteBuffer.allocate(1024);
         CommitLogDescriptor.writeHeader(buf, desc, getAdditionalHeaders(desc.getEncryptionContext()));
+
+        // Write a section marker using the given data length
+        CommitLogSegment.writeSyncMarker(fromFile.id, buf, buf.position(), buf.position(), buf.position() + SYNC_MARKER_SIZE + dataLength);
+
+        // Update buffer position for sync marker
+        buf.position(buf.position() + SYNC_MARKER_SIZE);
+
+        // Add data to byte buffer
+        buf.put(logData);
+
         try (OutputStream lout = new FileOutputStreamPlus(logFile))
         {
             lout.write(buf.array(), 0, buf.position());
-            lout.write(logData);
-            //statics make it annoying to test things correctly
-            CommitLog.instance.recover(logFile.path()); //CASSANDRA-1119 / CASSANDRA-1179 throw on failure*/
         }
+
+        //statics make it annoying to test things correctly
+        CommitLog.instance.recoverPath(logFile.path(), tolerateTruncation); //CASSANDRA-1119 / CASSANDRA-1179 throw on failure
         return null;
     }
 
@@ -700,9 +822,38 @@ public abstract class CommitLogTest
     {
         CommitLogDescriptor desc = new CommitLogDescriptor(4, new ParameterizedClass("UnknownCompressor", null), EncryptionContextGenerator.createDisabledContext());
         runExpecting(() -> {
-            testRecovery(desc, new byte[0]);
+            testRecovery(desc, new byte[0], 0, false);
             return null;
         }, CommitLogReplayException.class);
+    }
+
+    @Test
+    public void testRecoveryWithBadCompressorInLastSegment() throws Exception
+    {
+        CommitLogDescriptor desc = new CommitLogDescriptor(4, new ParameterizedClass("UnknownCompressor", null), EncryptionContextGenerator.createDisabledContext());
+        runExpecting(() -> {
+            testRecovery(desc, new byte[0], 0, true);
+            return null;
+        }, CommitLogReplayException.class);
+    }
+
+    @Test
+    public void testRecoveryWithoutKeyProviderInLastSegment() throws Exception
+    {
+        CommitLogDescriptor desc = new CommitLogDescriptor(4, null, newEncryptionContext());
+        EncryptionContext context = DatabaseDescriptor.getEncryptionContext();
+        DatabaseDescriptor.setEncryptionContext(EncryptionContextGenerator.createDisabledContext());
+        try
+        {
+            runExpecting(() -> {
+                testRecovery(desc, new byte[0], 0, true);
+                return null;
+            }, CommitLogReplayException.class);
+        }
+        finally
+        {
+            DatabaseDescriptor.setEncryptionContext(context);
+        }
     }
 
     protected void runExpecting(Callable<Void> r, Class<?> expected)
@@ -726,7 +877,7 @@ public abstract class CommitLogTest
 
     protected void testRecovery(final byte[] logData, Class<?> expected) throws Exception
     {
-        runExpecting(() -> testRecovery(logData, CommitLogDescriptor.current_version), expected);
+        runExpecting(() -> testRecovery(logData, CommitLogDescriptor.CURRENT_VERSION), expected);
     }
 
     @Test
@@ -752,13 +903,13 @@ public abstract class CommitLogTest
             for (int i = 0; i < 5; i++)
                 CommitLog.instance.add(m2);
 
-            assertEquals(2, CommitLog.instance.segmentManager.getActiveSegments().size());
+            assertEquals(2, CommitLog.instance.getSegmentManager().getActiveSegments().size());
             CommitLogPosition position = CommitLog.instance.getCurrentPosition();
             for (Keyspace keyspace : Keyspace.system())
                 for (ColumnFamilyStore syscfs : keyspace.getColumnFamilyStores())
                     CommitLog.instance.discardCompletedSegments(syscfs.metadata().id, CommitLogPosition.NONE, position);
             CommitLog.instance.discardCompletedSegments(cfs2.metadata().id, CommitLogPosition.NONE, position);
-            assertEquals(1, CommitLog.instance.segmentManager.getActiveSegments().size());
+            assertEquals(1, CommitLog.instance.getSegmentManager().getActiveSegments().size());
         }
         finally
         {
@@ -820,7 +971,7 @@ public abstract class CommitLogTest
         List<String> activeSegments = CommitLog.instance.getActiveSegmentNames();
         assertFalse(activeSegments.isEmpty());
 
-        File[] files = new File(CommitLog.instance.segmentManager.storageDirectory).tryList((file, name) -> activeSegments.contains(name));
+        File[] files = CommitLog.instance.getSegmentManager().storageDirectory.tryList((file, name) -> activeSegments.contains(name));
         replayer.replayFiles(files);
 
         assertEquals(cellCount, replayer.cells);
@@ -936,7 +1087,7 @@ public abstract class CommitLogTest
             }};
 
             List<String> activeSegments = CommitLog.instance.getActiveSegmentNames();
-            File[] files = new File(CommitLog.instance.segmentManager.storageDirectory).tryList((file, name) -> activeSegments.contains(name));
+            File[] files = CommitLog.instance.getSegmentManager().storageDirectory.tryList((file, name) -> activeSegments.contains(name));
             ReplayListPropertyReplayer replayer = new ReplayListPropertyReplayer(CommitLog.instance, CommitLogPosition.NONE, cfPersisted, CommitLogReplayer.ReplayFilter.create());
             replayer.replayFiles(files);
 
@@ -958,7 +1109,7 @@ public abstract class CommitLogTest
         List<String> activeSegments = CommitLog.instance.getActiveSegmentNames();
         assertFalse(activeSegments.isEmpty());
 
-        File directory = new File(CommitLog.instance.segmentManager.storageDirectory);
+        File directory = CommitLog.instance.getSegmentManager().storageDirectory;
         File firstActiveFile = Objects.requireNonNull(directory.tryList((file, name) -> activeSegments.contains(name)))[0];
         zeroFirstSyncMarkerCRC(firstActiveFile);
 
@@ -969,7 +1120,7 @@ public abstract class CommitLogTest
             // If compression or encryption are enabled, expect an error, and do not attempt to replay using only mutation CRCs.
             runExpecting(() ->
                          {
-                             CommitLog.instance.recoverFiles(firstActiveFile);
+                             CommitLog.instance.recoverFiles(STARTUP, firstActiveFile);
                              return null;
                          },
                          CommitLogReplayException.class);
@@ -1013,6 +1164,29 @@ public abstract class CommitLogTest
     }
 
     @Test
+    public void failedToReplayMultipleTimes() throws IOException
+    {
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(STANDARD1);
+        final Mutation rm1 = new RowUpdateBuilder(cfs.metadata(), 0, "k1")
+                             .clustering("bytes")
+                             .add("val", bytes("this is a string"))
+                             .build();
+        CommitLog.instance.add(rm1);
+        CommitLog.instance.sync(true);
+
+        SimpleCountingReplayer replayer = new SimpleCountingReplayer(CommitLog.instance, CommitLogPosition.NONE, cfs.metadata());
+        List<String> activeSegments = CommitLog.instance.getActiveSegmentNames();
+        assertFalse(activeSegments.isEmpty());
+
+        File[] files = CommitLog.instance.getSegmentManager().storageDirectory.tryList((file, name) -> activeSegments.contains(name));
+        replayer.replayFiles(files);
+        assertEquals(1, replayer.cells);
+
+        // replayer twice should fail
+        assertThatThrownBy(() -> replayer.replayFiles(files)).hasMessageContaining("CommitlogReplayer can only replay once");
+    }
+
+    @Test
     public void replayWithDiscard() throws IOException
     {
         int cellCount = 0;
@@ -1043,7 +1217,7 @@ public abstract class CommitLogTest
         List<String> activeSegments = CommitLog.instance.getActiveSegmentNames();
         assertFalse(activeSegments.isEmpty());
 
-        File[] files = new File(CommitLog.instance.segmentManager.storageDirectory).tryList((file, name) -> activeSegments.contains(name));
+        File[] files = CommitLog.instance.getSegmentManager().storageDirectory.tryList((file, name) -> activeSegments.contains(name));
         replayer.replayFiles(files);
 
         assertEquals(cellCount, replayer.cells);
@@ -1082,15 +1256,14 @@ public abstract class CommitLogTest
                 // whether or not system keyspaces will be mutated during a test.
                 if (partitionUpdate.metadata().name.equals(metadata.name))
                 {
-                    for (Row row : partitionUpdate)
+                    for (Row row : partitionUpdate.rows())
                         cells += Iterables.size(row.cells());
                 }
             }
         }
     }
 
-    @Test
-    public void testUnwriteableFlushRecovery() throws ExecutionException, InterruptedException, IOException
+    private void prepareUnwriteableFlushRecovery() throws ExecutionException, InterruptedException, IOException
     {
         CommitLog.instance.resetUnsafe(true);
 
@@ -1131,11 +1304,229 @@ public abstract class CommitLogTest
         }
 
         CommitLog.instance.sync(true);
+    }
+
+    @Test
+    public void testReplayMovesSegmentsAfterFailedFlush() throws IOException
+    {
+        CommitLog.instance.resetUnsafe(true);
+
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(STANDARD1);
+        new RowUpdateBuilder(cfs.metadata(), 0, "k")
+        .clustering("c").add("val", ByteBuffer.allocate(100))
+        .build()
+        .apply();
+        CommitLog.instance.sync(true);
+        List<String> segments = CommitLog.instance.getActiveSegmentNames();
+
+        File unflushedDirectory = new File(DatabaseDescriptor.getCommitLogLocation(), CommitLog.UNFLUSHED_REPLAY_DIRECTORY);
+        try
+        {
+            // copies of the segments from an earlier replay
+            unflushedDirectory.createDirectoriesIfNotExists();
+            for (String segment : segments)
+                new File(unflushedDirectory, segment).createFileIfNotExists();
+
+            assertEquals(1, replayWithFailedFlush(cfs));
+            for (String segment : segments)
+            {
+                assertEquals(segment, 0, new File(unflushedDirectory, segment).length());
+                assertTrue(segment, new File(unflushedDirectory, segment + ".1").exists());
+            }
+
+            assertEquals(0, replayed(CommitLog.instance.resetUnsafe(false)));
+
+            for (String segment : segments)
+                new File(unflushedDirectory, segment + ".1").move(new File(DatabaseDescriptor.getCommitLogLocation(), segment));
+            assertEquals(1, replayed(CommitLog.instance.resetUnsafe(false)));
+        }
+        finally
+        {
+            if (unflushedDirectory.exists())
+                unflushedDirectory.deleteRecursive();
+        }
+    }
+
+    @Test
+    public void testReplayMovedSegmentWithTornTail() throws Exception
+    {
+        // only uncompressed and unencrypted segments are written at their commit log positions
+        Assume.assumeTrue(DatabaseDescriptor.getCommitLogCompression() == null && !DatabaseDescriptor.getEncryptionContext().isEnabled());
+        CommitLog.instance.resetUnsafe(true);
+
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE1).getColumnFamilyStore(STANDARD1);
+        new RowUpdateBuilder(cfs.metadata(), 0, "k")
+        .clustering("c1").add("val", ByteBuffer.allocate(100))
+        .build()
+        .apply();
+        CommitLogPosition torn = CommitLog.instance.add(new RowUpdateBuilder(cfs.metadata(), 0, "k")
+                                                        .clustering("c2").add("val", ByteBuffer.allocate(100))
+                                                        .build());
+        CommitLog.instance.sync(true);
+        List<String> segments = CommitLog.instance.getActiveSegmentNames();
+
+        File unflushedDirectory = new File(DatabaseDescriptor.getCommitLogLocation(), CommitLog.UNFLUSHED_REPLAY_DIRECTORY);
+        try
+        {
+            assertEquals(2, replayWithFailedFlush(cfs));
+
+            new RowUpdateBuilder(cfs.metadata(), 0, "k")
+            .clustering("c3").add("val", ByteBuffer.allocate(100))
+            .build()
+            .apply();
+            CommitLog.instance.sync(true);
+
+            // the checksum at the end of the last entry of the moved segment doesn't match
+            String tornSegment = segments.stream().filter(s -> s.endsWith("-" + torn.segmentId + ".log")).findFirst().get();
+            try (FileChannel channel = FileChannel.open(new File(unflushedDirectory, tornSegment).toPath(), StandardOpenOption.READ, StandardOpenOption.WRITE))
+            {
+                ByteBuffer checksum = ByteBuffer.allocate(4);
+                channel.read(checksum, torn.position - 4);
+                checksum.put(0, (byte) (checksum.get(0) ^ 1));
+                checksum.rewind();
+                channel.write(checksum, torn.position - 4);
+            }
+            for (String segment : segments)
+                new File(unflushedDirectory, segment).move(new File(DatabaseDescriptor.getCommitLogLocation(), segment));
+
+            runExpecting(() -> {
+                CommitLog.instance.resetUnsafe(false);
+                return null;
+            }, CommitLogReplayException.class);
+            testKiller.reset();
+
+            try (WithProperties properties = new WithProperties().set(COMMITLOG_IGNORE_REPLAY_ERRORS, "true"))
+            {
+                assertEquals(2, replayed(CommitLog.instance.resetUnsafe(false)));
+            }
+        }
+        finally
+        {
+            if (unflushedDirectory.exists())
+                unflushedDirectory.deleteRecursive();
+        }
+    }
+
+    /**
+     * Restarts the commit log with a replay that flushes the table to unwriteable data directories after each mutation,
+     * so the replay's final flush finds a clean memtable.
+     *
+     * @return the number of mutations replayed
+     */
+    private int replayWithFailedFlush(ColumnFamilyStore cfs) throws IOException
+    {
+        CommitLogReplayer.MutationInitiator originalInitiator = CommitLogReplayer.mutationInitiator;
+        CommitLogReplayer.mutationInitiator = new CommitLogReplayer.MutationInitiator()
+        {
+            @Override
+            protected org.apache.cassandra.utils.concurrent.Future<Integer> initiateMutation(Mutation mutation,
+                                                                                             CommitLogDescriptor desc,
+                                                                                             int serializedSize,
+                                                                                             int entryLocation,
+                                                                                             CommitLogReplayer clr)
+            {
+                org.apache.cassandra.utils.concurrent.Future<Integer> future = super.initiateMutation(mutation, desc, serializedSize, entryLocation, clr);
+                FBUtilities.waitOnFuture(future);
+                try (Closeable c = Util.markDirectoriesUnwriteable(cfs))
+                {
+                    Util.flush(cfs);
+                }
+                catch (Throwable t)
+                {
+                    // expected, the data directories are unwriteable
+                }
+                return future;
+            }
+        };
+        DiskFailurePolicy oldPolicy = DatabaseDescriptor.getDiskFailurePolicy();
+        DatabaseDescriptor.setDiskFailurePolicy(DiskFailurePolicy.ignore);
+        int replayed;
+        try (WithProperties properties = new WithProperties().set(COMMIT_LOG_REPLAY_LIST, KEYSPACE1 + '.' + STANDARD1))
+        {
+            replayed = replayed(CommitLog.instance.resetUnsafe(false));
+        }
+        finally
+        {
+            CommitLogReplayer.mutationInitiator = originalInitiator;
+            DatabaseDescriptor.setDiskFailurePolicy(oldPolicy);
+        }
+        assertFalse(testKiller.wasKilled());
+        return replayed;
+    }
+
+    private static int replayed(Map<Keyspace, Integer> replayedKeyspaces)
+    {
+        return replayedKeyspaces.values().stream().mapToInt(Integer::intValue).sum();
+    }
+
+    @Test
+    public void testUnwriteableFlushRecoveryNoFilter() throws ExecutionException, InterruptedException, IOException
+    {
+        prepareUnwriteableFlushRecovery();
+
+        Map<Keyspace, Integer> replayedKeyspaces = CommitLog.instance.resetUnsafe(false);
+        Assert.assertEquals(1, replayedKeyspaces.size());
+        Map.Entry<Keyspace, Integer> firstKeyspace = replayedKeyspaces.entrySet().iterator().next();
+        Assert.assertEquals(KEYSPACE1, firstKeyspace.getKey().getName());
+        Assert.assertEquals(1, (long)firstKeyspace.getValue());
+    }
+
+    @Test
+    public void testUnwriteableFlushRecoveryIncludingFilter() throws ExecutionException, InterruptedException, IOException
+    {
+        prepareUnwriteableFlushRecovery();
+
         try (WithProperties properties = new WithProperties().set(COMMIT_LOG_REPLAY_LIST, KEYSPACE1 + '.' + STANDARD1))
         {
             // Currently we don't attempt to re-flush a memtable that failed, thus make sure data is replayed by commitlog.
             // If retries work subsequent flushes should clear up error and this should change to expect 0.
-            assertEquals(1, CommitLog.instance.resetUnsafe(false));
+            Map<Keyspace, Integer> replayedKeyspaces = CommitLog.instance.resetUnsafe(false);
+            Assert.assertEquals(1, replayedKeyspaces.size());
+            Map.Entry<Keyspace, Integer> firstKeyspace = replayedKeyspaces.entrySet().iterator().next();
+            Assert.assertEquals(KEYSPACE1, firstKeyspace.getKey().getName());
+            Assert.assertEquals(1, (long)firstKeyspace.getValue());
+        }
+    }
+
+    @Test
+    public void testUnwriteableFlushRecoveryNotmachingFilter() throws ExecutionException, InterruptedException, IOException
+    {
+        prepareUnwriteableFlushRecovery();
+
+        try (WithProperties properties = new WithProperties().set(COMMIT_LOG_REPLAY_LIST, KEYSPACE2 + '.' + STANDARD2))
+        {
+            Map<Keyspace, Integer> replayedKeyspaces = CommitLog.instance.resetUnsafe(false);
+            Assert.assertEquals(0, replayedKeyspaces.size());
+        }
+    }
+
+    /**
+     * Test that Custom filter class is being called by the fact that the custom filter has 
+     * different behavior than default. It filters everything and nothing is replayed.
+     */
+    @Test
+    public void testUnwriteableFlushRecoveryCustomExcludingFilter() throws ExecutionException, InterruptedException, IOException
+    {
+        prepareUnwriteableFlushRecovery();
+
+        // Test the custom filter, which excludes everything.
+        CUSTOM_REPLAY_FILTER_CLASS.setString(NeverReplayFilter.class.getName());
+        Map<Keyspace, Integer> replayedKeyspaces = CommitLog.instance.resetUnsafe(false);
+        Assert.assertEquals(0, replayedKeyspaces.size());
+    }
+
+    public static class NeverReplayFilter extends CommitLogReplayer.ReplayFilter
+    {
+        @Override
+        public Iterable<PartitionUpdate> filter(Mutation mutation)
+        {
+            return Collections.emptySet();
+        }
+
+        @Override
+        public boolean includes(TableMetadataRef tableMetadataRef)
+        {
+            return false;
         }
     }
 
@@ -1170,7 +1561,8 @@ public abstract class CommitLogTest
         // In the absence of error, this should be 0 because forceBlockingFlush/forceRecycleAllSegments would have
         // persisted all data in the commit log. Because we know there was an error, there must be something left to
         // replay.
-        assertEquals(1, CommitLog.instance.resetUnsafe(false));
+        Assert.assertEquals(1, CommitLog.instance.resetUnsafe(false).size());
+        System.clearProperty("cassandra.replayList");
     }
 
     BiConsumer<ColumnFamilyStore, Memtable> flush = (cfs, current) ->
@@ -1241,14 +1633,14 @@ public abstract class CommitLogTest
         Mutation rm = rb.build();
         CommitLog.instance.add(rm);
 
-        int replayed = 0;
+        Map<Keyspace, Integer> replayed;
 
         try (WithProperties properties = new WithProperties().set(COMMITLOG_IGNORE_REPLAY_ERRORS, true))
         {
             replayed = CommitLog.instance.resetUnsafe(false);
         }
-        
-        assertEquals(replayed, 1);
+
+        Assert.assertEquals(replayed.size(), 1);
     }
 }
 

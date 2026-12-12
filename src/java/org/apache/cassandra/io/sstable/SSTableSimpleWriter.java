@@ -101,7 +101,7 @@ class SSTableSimpleWriter extends AbstractSSTableSimpleWriter
                 writePartition(update.build()); // might switch to a new sstable writer and reset currentSize
 
             currentKey = key;
-            update = new PartitionUpdate.Builder(metadata.get(), currentKey, columns, 4);
+            update = PartitionUpdate.builder(metadata.get(), currentKey, columns, 4);
         }
 
         Preconditions.checkState(update != null, "Partition update to write cannot be null");
@@ -160,7 +160,7 @@ class SSTableSimpleWriter extends AbstractSSTableSimpleWriter
             if (writer == null)
                 return;
 
-            Collection<SSTableReader> finished = writer.finish(shouldOpenSSTables());
+            Collection<SSTableReader> finished = writer.finish(shouldOpenSSTables(), null);
             notifySSTableProduced(finished);
         }
         catch (Throwable t)

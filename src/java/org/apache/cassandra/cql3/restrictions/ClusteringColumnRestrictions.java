@@ -24,12 +24,12 @@ import javax.annotation.Nullable;
 
 import com.google.common.collect.RangeSet;
 
-import org.apache.cassandra.cql3.FunctionContext;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.MultiCBuilder;
 import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.guardrails.Guardrails;
@@ -39,6 +39,7 @@ import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.utils.btree.BTreeSet;
 
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
@@ -105,6 +106,10 @@ final class ClusteringColumnRestrictions extends RestrictionSetWrapper
 
     public NavigableSet<Clustering<?>> valuesAsClustering(QueryOptions options, ClientState state) throws InvalidRequestException
     {
+        // a table without clustering columns has the one empty clustering
+        if (comparator.size() == 0)
+            return BTreeSet.of(comparator, Clustering.EMPTY);
+
         // fast path, a typical case when a single full restriction is used
         // for example, when we specify a single clustering key (a single row) to insert/update
         if (restrictions.size() == 1 && !restrictions.hasIN())
@@ -198,9 +203,10 @@ final class ClusteringColumnRestrictions extends RestrictionSetWrapper
     }
 
     @Override
-    public void addToRowFilter(RowFilter filter,
+    public void addToRowFilter(RowFilter.Builder filter,
                                IndexRegistry indexRegistry,
-                               FunctionContext context,
+                               QueryOptions options,
+                               ANNOptions annOptions,
                                IndexHints indexHints) throws InvalidRequestException
     {
         int position = 0;
@@ -210,7 +216,7 @@ final class ClusteringColumnRestrictions extends RestrictionSetWrapper
             // We ignore all the clustering columns that can be handled by slices.
             if (handleInFilter(restriction, position) || restriction.hasSupportingIndex(indexRegistry, indexHints))
             {
-                restriction.addToRowFilter(filter, indexRegistry, context, indexHints);
+                restriction.addToRowFilter(filter, indexRegistry, options, annOptions, indexHints);
                 continue;
             }
 

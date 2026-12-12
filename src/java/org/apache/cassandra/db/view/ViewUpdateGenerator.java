@@ -106,7 +106,7 @@ public class ViewUpdateGenerator
         this.viewMetadata = Schema.instance.getTableMetadata(view.getDefinition().metadata.id);
 
         this.currentViewEntryPartitionKey = new ByteBuffer[viewMetadata.partitionKeyColumns().size()];
-        this.currentViewEntryBuilder = BTreeRow.sortedBuilder();
+        this.currentViewEntryBuilder = PartitionUpdate.rowBuilder(viewMetadata, false, true);
     }
 
     private static ByteBuffer[] extractKeyComponents(DecoratedKey partitionKey, AbstractType<?> type)
@@ -249,18 +249,7 @@ public class ViewUpdateGenerator
         startNewUpdate(baseRow);
         currentViewEntryBuilder.addPrimaryKeyLivenessInfo(computeLivenessInfoForEntry(baseRow));
         currentViewEntryBuilder.addRowDeletion(baseRow.deletion());
-
-        for (ColumnData data : baseRow)
-        {
-            ColumnMetadata viewColumn = view.getViewColumn(data.column());
-            // If that base table column is not denormalized in the view, we had nothing to do.
-            // Alose, if it's part of the view PK it's already been taken into account in the clustering.
-            if (viewColumn == null || viewColumn.isPrimaryKeyColumn())
-                continue;
-
-            addColumnData(viewColumn, data);
-        }
-
+        addAllCells(baseRow);
         submitUpdate();
     }
 
@@ -292,11 +281,38 @@ public class ViewUpdateGenerator
         // In theory, it may be the PK liveness and row deletion hasn't been change by the update
         // and we could condition the 2 additions below. In practice though, it's as fast (if not
         // faster) to compute those info than to check if they have changed so we keep it simple.
-        currentViewEntryBuilder.addPrimaryKeyLivenessInfo(computeLivenessInfoForEntry(mergedBaseRow));
+        LivenessInfo liveness = computeLivenessInfoForEntry(mergedBaseRow);
+        currentViewEntryBuilder.addPrimaryKeyLivenessInfo(liveness);
         currentViewEntryBuilder.addRowDeletion(mergedBaseRow.deletion());
 
-        addDifferentCells(existingBaseRow, mergedBaseRow);
+        // With strict liveness, a compaction that purges the expired liveness of the entry drops the cells it sees
+        // with it. A liveness that replaces an expiring one therefore carries all the cells, so none of them depends
+        // on an older liveness that another sstable supersedes.
+        if (view.enforceStrictLiveness() && replacesExpiringLiveness(existingBaseRow, liveness))
+            addAllCells(mergedBaseRow);
+        else
+            addDifferentCells(existingBaseRow, mergedBaseRow);
         submitUpdate();
+    }
+
+    private boolean replacesExpiringLiveness(Row existingBaseRow, LivenessInfo liveness)
+    {
+        LivenessInfo existingLiveness = computeLivenessInfoForEntry(existingBaseRow);
+        return existingLiveness.isExpiring() && !liveness.equals(existingLiveness);
+    }
+
+    private void addAllCells(Row baseRow)
+    {
+        for (ColumnData data : baseRow)
+        {
+            ColumnMetadata viewColumn = view.getViewColumn(data.column());
+            // If that base table column is not denormalized in the view, we had nothing to do.
+            // Alose, if it's part of the view PK it's already been taken into account in the clustering.
+            if (viewColumn == null || viewColumn.isPrimaryKeyColumn())
+                continue;
+
+            addColumnData(viewColumn, data);
+        }
     }
 
     private void addDifferentCells(Row existingBaseRow, Row mergedBaseRow)
@@ -575,14 +591,20 @@ public class ViewUpdateGenerator
             return;
 
         DecoratedKey partitionKey = makeCurrentPartitionKey();
+        PartitionUpdate.Builder update = updates.computeIfAbsent(partitionKey,
+                                                                 k -> builderFor(viewMetadata, partitionKey));
+        update.add(row);
+    }
+
+    private static PartitionUpdate.Builder builderFor(TableMetadata viewMetadata,
+                                                      DecoratedKey partitionKey)
+    {
         // We can't really know which columns of the view will be updated nor how many row will be updated for this key
         // so we rely on hopefully sane defaults.
-        PartitionUpdate.Builder update = updates.computeIfAbsent(partitionKey,
-                                                                 k -> new PartitionUpdate.Builder(viewMetadata,
-                                                                                                  partitionKey,
-                                                                                                  viewMetadata.regularAndStaticColumns(),
-                                                                                                  4));
-        update.add(row);
+        return viewMetadata.params.memtable.factory.partitionUpdateFactory().builder(viewMetadata,
+                                                                                     partitionKey,
+                                                                                     viewMetadata.regularAndStaticColumns(),
+                                                                                     4);
     }
 
     private DecoratedKey makeCurrentPartitionKey()

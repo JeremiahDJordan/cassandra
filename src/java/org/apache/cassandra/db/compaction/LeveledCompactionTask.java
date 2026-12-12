@@ -20,6 +20,8 @@ package org.apache.cassandra.db.compaction;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import javax.annotation.Nullable;
+
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
@@ -34,29 +36,36 @@ public class LeveledCompactionTask extends CompactionTask
     private final long maxSSTableBytes;
     private final boolean majorCompaction;
 
-    public LeveledCompactionTask(ColumnFamilyStore cfs, ILifecycleTransaction txn, int level, long gcBefore, long maxSSTableBytes, boolean majorCompaction)
+    public LeveledCompactionTask(LeveledCompactionStrategy strategy, ILifecycleTransaction txn, int level, long gcBefore, long maxSSTableBytes, boolean majorCompaction)
     {
-        super(cfs, txn, gcBefore);
+        super(strategy.realm, txn, gcBefore, false, strategy);
+        this.level = level;
+        this.maxSSTableBytes = maxSSTableBytes;
+        this.majorCompaction = majorCompaction;
+    }
+
+    public LeveledCompactionTask(ColumnFamilyStore cfs, ILifecycleTransaction txn, int level, long gcBefore, long maxSSTableBytes, boolean majorCompaction, @Nullable CompactionStrategy strategy) {
+        super(cfs, txn, gcBefore, false, strategy);
         this.level = level;
         this.maxSSTableBytes = maxSSTableBytes;
         this.majorCompaction = majorCompaction;
     }
 
     @Override
-    public CompactionAwareWriter getCompactionAwareWriter(ColumnFamilyStore cfs,
+    public CompactionAwareWriter getCompactionAwareWriter(CompactionRealm realm,
                                                           Directories directories,
-                                                          ILifecycleTransaction txn,
                                                           Set<SSTableReader> nonExpiredSSTables)
     {
         if (majorCompaction)
-            return new MajorLeveledCompactionWriter(cfs, directories, txn, nonExpiredSSTables, maxSSTableBytes, false);
-        return new MaxSSTableSizeWriter(cfs, directories, txn, nonExpiredSSTables, maxSSTableBytes, getLevel(), false);
+            return new MajorLeveledCompactionWriter(realm, directories, transaction, nonExpiredSSTables, maxSSTableBytes, false);
+        return new MaxSSTableSizeWriter(realm, directories, transaction, nonExpiredSSTables, maxSSTableBytes, getLevel(), false);
     }
 
     @Override
     protected boolean partialCompactionsAcceptable()
     {
-        return level == 0;
+        // LCS allows removing L0 sstable from L0/L1 compaction task for limited disk space. It's handled in #reduceScopeForLimitedSpace
+        return level <= 1;
     }
 
     protected int getLevel()
@@ -77,7 +86,7 @@ public class LeveledCompactionTask extends CompactionTask
                                    .stream()
                                    .map(sstable -> String.format("%s (level=%s, size=%s)", sstable, sstable.getSSTableLevel(), sstable.onDiskLength()))
                                    .collect(Collectors.joining(",")),
-                        transaction.opId());
+                        transaction.opIdString());
             // Note that we have removed files that are still marked as compacting.
             // This suboptimal but ok since the caller will unmark all the sstables at the end.
             int l0SSTableCount = 0;
@@ -94,11 +103,10 @@ public class LeveledCompactionTask extends CompactionTask
             // no point doing a L0 -> L{0,1} compaction if we have cancelled all L0 sstables
             if (largestL0SSTable != null && l0SSTableCount > 1)
             {
-                logger.info("Removing {} (level={}, size={}) from compaction {}",
+                logger.info("Removing {} (size={}) from compaction {}",
                             largestL0SSTable,
-                            largestL0SSTable.getSSTableLevel(),
                             largestL0SSTable.onDiskLength(),
-                            transaction.opId());
+                            transaction.opIdString());
                 transaction.cancel(largestL0SSTable);
                 nonExpiredSSTables.remove(largestL0SSTable);
                 return true;

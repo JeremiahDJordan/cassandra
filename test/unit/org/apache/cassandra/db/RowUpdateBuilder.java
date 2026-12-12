@@ -73,6 +73,17 @@ public class RowUpdateBuilder
         this.updateBuilder.nowInSec(localDeletionTime);
     }
 
+    public RowUpdateBuilder(TableMetadata metadata, DeletionTime partitionDeletion, long nowInSec, long timestamp, Object partitionKey)
+    {
+        this(PartitionUpdate.simpleBuilder(metadata, partitionKey));
+
+        this.updateBuilder.timestamp(partitionDeletion.markedForDeleteAt());
+        this.updateBuilder.nowInSec(partitionDeletion.localDeletionTime());
+        this.updateBuilder.delete();
+        this.updateBuilder.timestamp(timestamp);
+        this.updateBuilder.nowInSec(nowInSec);
+    }
+
     public RowUpdateBuilder timestamp(long ts)
     {
         updateBuilder.timestamp(ts);
@@ -137,7 +148,7 @@ public class RowUpdateBuilder
 
     public static Mutation deleteRowAt(TableMetadata metadata, long timestamp, long localDeletionTime, Object key, Object... clusteringValues)
     {
-        PartitionUpdate.Builder update = new PartitionUpdate.Builder(metadata, makeKey(metadata, key), metadata.regularAndStaticColumns(), 0);
+        PartitionUpdate.Builder update = PartitionUpdate.builder(metadata, makeKey(metadata, key), metadata.regularAndStaticColumns(), 1);
         deleteRow(update, timestamp, localDeletionTime, clusteringValues);
         return new Mutation.PartitionUpdateCollector(update.metadata().keyspace, update.partitionKey()).add(update.build()).build();
     }

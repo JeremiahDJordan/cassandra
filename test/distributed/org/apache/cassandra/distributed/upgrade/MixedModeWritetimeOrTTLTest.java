@@ -56,6 +56,7 @@ public class MixedModeWritetimeOrTTLTest extends UpgradeTestBase
         // all upgrades from v40 to current, excluding v50 -> v51
         .singleUpgradeToCurrentFrom(v40)
         .singleUpgradeToCurrentFrom(v41)
+        .withoutDataStax40()
         .withConfig(c -> c.with(Feature.GOSSIP))
         .setup(cluster -> {
             allowedErrors.clear();

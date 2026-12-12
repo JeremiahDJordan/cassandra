@@ -34,6 +34,7 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.exceptions.UnknownKeyspaceException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.service.StorageService;
 
@@ -94,11 +95,11 @@ public class SSTableRepairedAtTest extends CQLTester
         try
         {
             StorageService.instance.getTablesForKeyspace(missingKeyspace);
-            fail("Expected an AssertionError to be thrown");
+            fail("Expected an UnknownKeyspaceException to be thrown");
         }
-        catch (AssertionError e)
+        catch (UnknownKeyspaceException e)
         {
-            assertEquals("Unknown keyspace " + missingKeyspace, e.getMessage());
+            assertEquals(missingKeyspace, e.keyspaceName);
         }
     }
 
@@ -161,7 +162,7 @@ public class SSTableRepairedAtTest extends CQLTester
         table1.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
         SchemaLoader.insertData(TEST_KEYSPACE, table1.name, 0, 1);
         table1.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
-        table1.getCompactionStrategyManager().mutateRepaired(table1.getLiveSSTables(), 1, null, false);
+        table1.mutateRepairedWithLock(table1.getLiveSSTables(), 1, null, false);
         assertEquals(2, table1.getLiveSSTables().stream().filter(SSTableReader::isRepaired).count());
 
         List<String> result = StorageService.instance.mutateSSTableRepairedState(false, false, TEST_KEYSPACE, Arrays.asList(table1.name));

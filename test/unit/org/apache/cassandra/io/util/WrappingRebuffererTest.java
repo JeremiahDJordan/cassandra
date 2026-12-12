@@ -138,14 +138,19 @@ public class WrappingRebuffererTest
             released = true;
         }
 
-        public long adjustExternal(long position)
+        public long adjustPosition(long position)
         {
             return position;
         }
 
-        public long adjustInternal(long position)
+        public long positionForSkip(long currentPosition, int bytesToSkip)
         {
-            return position;
+            return currentPosition + bytesToSkip;
+        }
+
+        public long remainingBytes(long position)
+        {
+            return Math.max(0, fileLength() - position);
         }
 
         public void close()

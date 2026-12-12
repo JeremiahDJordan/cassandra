@@ -91,9 +91,9 @@ else
 fi
 
 # Artifact will only be used internally for build process and won't be found with snapshot suffix
-rm -rf ${DIST_DIR}/apache-cassandra-*.jar # realclean fails on permissions inside docker
+rm -rf ${DIST_DIR}/db-all-*.jar # realclean fails on permissions inside docker
 ant clean artifacts-with-docs -Drelease=true -Djavadoc.skip=true -Dcheck.skip=true
-cp ${DIST_DIR}/apache-cassandra-*-src.tar.gz ${RPM_BUILD_DIR}/SOURCES/
+cp ${DIST_DIR}/db-all-*-src.tar.gz ${RPM_BUILD_DIR}/SOURCES/
 
 # if CASSANDRA_VERSION is -alphaN, -betaN, -rcN, then rpmbuild fails on the '-' char; replace with '~'
 CASSANDRA_VERSION=${CASSANDRA_VERSION/-/\~}

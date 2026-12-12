@@ -18,54 +18,110 @@
 
 package org.apache.cassandra.index.sai.memory;
 
-import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Iterator;
-import java.util.function.Function;
+import java.util.List;
+import java.util.function.LongConsumer;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
-import org.apache.cassandra.index.sai.QueryContext;
-import org.apache.cassandra.index.sai.StorageAttachedIndex;
-import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
-import org.apache.cassandra.index.sai.disk.v1.segment.SegmentMetadata;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
-import org.apache.cassandra.index.sai.utils.IndexIdentifier;
+import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
-import org.apache.cassandra.index.sai.utils.PrimaryKeys;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
+import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
-public abstract class MemoryIndex implements MemtableOrdering
+public abstract class MemoryIndex
 {
-    protected final StorageAttachedIndex index;
+    protected final IndexContext indexContext;
 
-    protected MemoryIndex(StorageAttachedIndex index)
+    protected MemoryIndex(IndexContext indexContext)
     {
-        this.index = index;
+        this.indexContext = indexContext;
     }
 
-    public abstract long add(DecoratedKey key, Clustering<?> clustering, ByteBuffer value);
+    public void add(DecoratedKey key,
+                    Clustering clustering,
+                    ByteBuffer value,
+                    LongConsumer onHeapAllocationsTracker,
+                    LongConsumer offHeapAllocationsTracker)
+    {
+        add(key, clustering, value, onHeapAllocationsTracker, offHeapAllocationsTracker, null);
+    }
 
-    public abstract long update(DecoratedKey key, Clustering<?> clustering, ByteBuffer oldValue, ByteBuffer newValue);
+    /**
+     * Adds the value, warning the client if it isn't (fully) indexed and is live in the given row, the row it comes
+     * from (see {@link IndexContext#isLiveValue}). There's no warning without a row.
+     */
+    public abstract void add(DecoratedKey key,
+                             Clustering clustering,
+                             ByteBuffer value,
+                             LongConsumer onHeapAllocationsTracker,
+                             LongConsumer offHeapAllocationsTracker,
+                             @Nullable Row row);
 
-    public abstract KeyRangeIterator search(QueryContext queryContext, Expression expression, AbstractBounds<PartitionPosition> keyRange);
+    /**
+     * Update the index value for the given key and clustering by removing the old value and adding the new value.
+     * This is meant to be used when the indexed column is any type other than a non-frozen collection.
+     */
+    public abstract void update(DecoratedKey key,
+                                Clustering clustering,
+                                ByteBuffer oldValue,
+                                ByteBuffer newValue,
+                                LongConsumer onHeapAllocationsTracker,
+                                LongConsumer offHeapAllocationsTracker,
+                                @Nullable Row newRow);
 
-    public abstract boolean isEmpty();
+    /**
+     * Update the index value for the given key and clustering by removing the old values and adding the new values.
+     * This is meant to be used when the indexed column is a non-frozen collection.
+     */
+    public abstract void update(DecoratedKey key,
+                                Clustering clustering,
+                                Iterator<ByteBuffer> oldValues,
+                                Iterator<ByteBuffer> newValues,
+                                LongConsumer onHeapAllocationsTracker,
+                                LongConsumer offHeapAllocationsTracker,
+                                @Nullable Row newRow);
+
+    public abstract CloseableIterator<PrimaryKeyWithSortKey> orderBy(Orderer orderer, Expression slice);
+
+    public abstract KeyRangeIterator search(Expression expression, AbstractBounds<PartitionPosition> keyRange);
+
+    public abstract long estimateMatchingRowsCount(Expression expression);
 
     public abstract ByteBuffer getMinTerm();
 
     public abstract ByteBuffer getMaxTerm();
 
     /**
+     * @return num of rows in the memory index
+     */
+    public abstract int indexedRows();
+
+    /**
      * Iterate all Term->PrimaryKeys mappings in sorted order
      */
-    public abstract Iterator<Pair<ByteComparable, PrimaryKeys>> iterator();
+    public abstract Iterator<Pair<ByteComparable.Preencoded, List<PkWithFrequency>>> iterator();
 
-    public abstract SegmentMetadata.ComponentMetadataMap writeDirect(IndexDescriptor indexDescriptor,
-                                                                     IndexIdentifier indexIdentifier,
-                                                                     Function<PrimaryKey, Integer> postingTransformer) throws IOException;
+
+    public static class PkWithFrequency
+    {
+        public final PrimaryKey pk;
+        public final int frequency;
+
+        public PkWithFrequency(PrimaryKey pk, int frequency)
+        {
+            this.pk = pk;
+            this.frequency = frequency;
+        }
+    }
 }

@@ -104,6 +104,11 @@ public class EstimatedHistogram implements DoubleToLongFunction
 
     public static long[] newOffsets(int size, boolean considerZeroes)
     {
+        return newCassandraOffsets(size, considerZeroes);
+    }
+
+    public static long[] newCassandraOffsets(int size, boolean considerZeroes)
+    {
         long[] result = new long[size + (considerZeroes ? 1 : 0)];
         int i = 0;
         if (considerZeroes)

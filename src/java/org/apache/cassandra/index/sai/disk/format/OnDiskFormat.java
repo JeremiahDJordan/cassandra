@@ -20,135 +20,155 @@ package org.apache.cassandra.index.sai.disk.format;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Set;
 
-import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
+import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
-import org.apache.cassandra.index.sai.disk.PerColumnIndexWriter;
-import org.apache.cassandra.index.sai.disk.PerSSTableIndexWriter;
+import org.apache.cassandra.index.sai.disk.PerIndexWriter;
+import org.apache.cassandra.index.sai.disk.PerSSTableWriter;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
-import org.apache.cassandra.index.sai.disk.RowMapping;
-import org.apache.cassandra.index.sai.disk.SSTableIndex;
-import org.apache.cassandra.index.sai.utils.IndexIdentifier;
-import org.apache.cassandra.index.sai.utils.IndexTermType;
+import org.apache.cassandra.index.sai.disk.SearchableIndex;
+import org.apache.cassandra.index.sai.disk.v1.IndexSearcher;
+import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
+import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
+import org.apache.cassandra.index.sai.memory.RowMapping;
+import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
+import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /**
- * An interface to the on-disk format of an index. This provides format agnostic methods
+ * An interface to the on-disk format of an index. This provides format agnostics methods
  * to read and write an on-disk format.
- * <p>
+ *
  * The methods on this interface can be logically mapped into the following groups
  * based on their method parameters:
  * <ul>
  *     <li>Methods taking no parameters. These methods return static information about the
  *     format. This can include static information about the per-sstable components</li>
- *     <li>Methods taking an {@link IndexDescriptor}. These methods interact with the on-disk components, or
- *     return objects that will interact with the on-disk components, or return information about the on-disk
- *     components. If they take an {@link IndexTermType} and/or a {@link IndexIdentifier} as well they will be
- *     interacting with per-column index files; otherwise they will be interacting with per-sstable index files</li>
- *     <li>Methods taking an {@link IndexComponent}. These methods only interact with a single index component or
- *     set of index components</li>
+ *     <li>Methods taking just an {@link IndexContext}. These methods return static information
+ *     specific to the index. This can be information relating to the type of index being used</li>
+ *     <li>Methods taking an {@link IndexDescriptor}. These methods interact with the on-disk components or
+ *     return objects that will interact with the on-disk components or return information about the on-disk
+ *     components. If they take an {@link IndexContext} as well they will be interacting with per-index files
+ *     otherwise they will be interacting with per-sstable files</li>
+ *     <li>Methods taking an {@link IndexComponentType}. These methods only interact with a single component or
+ *     set of components</li>
  *
+ * To add a new version,
+ * (1) Create a new class, e.g. VXOnDiskFormat, that extends the previous version and overrides
+ *     methods relating to the new format and functionality
+ * (2) Wire it up in Version to its version string
  * </ul>
  */
 public interface OnDiskFormat
 {
     /**
+     * Returns the {@link IndexFeatureSet} for the on-disk format
+     *
+     * @return the index feature set
+     */
+    public IndexFeatureSet indexFeatureSet();
+
+    /**
+     * Returns the {@link PrimaryKey.Factory} for the on-disk format
+     *
+     * @return the primary key factory
+     */
+    public PrimaryKey.Factory newPrimaryKeyFactory(ClusteringComparator comparator);
+
+    /**
      * Returns a {@link PrimaryKeyMap.Factory} for the SSTable
      *
-     * @param indexDescriptor The {@link IndexDescriptor} for the SSTable
-     * @param sstable The {@link SSTableReader} associated with the {@link IndexDescriptor}
+     * @param perSSTableComponents The concrete sstable components to use for the factory
+     * @param primaryKeyFactory The {@link PrimaryKey.Factory} corresponding to the provided {@code perSSTableComponents}.
+     * @param sstable The {@link SSTableReader} associated with the per-sstable components
+     * @return a {@link PrimaryKeyMap.Factory} for the SSTable
      */
-    PrimaryKeyMap.Factory newPrimaryKeyMapFactory(IndexDescriptor indexDescriptor, SSTableReader sstable);
+    public PrimaryKeyMap.Factory newPrimaryKeyMapFactory(IndexComponents.ForRead perSSTableComponents, PrimaryKey.Factory primaryKeyFactory, SSTableReader sstable) throws IOException;
 
     /**
-     * Create a new {@link SSTableIndex} for an on-disk index.
+     * Create a new {@link SearchableIndex} for an on-disk index. This is held by the {@SSTableIndex}
+     * and shared between queries.
      *
      * @param sstableContext The {@link SSTableContext} holding the per-SSTable information for the index
-     * @param index The {@link StorageAttachedIndex}
-     * @return the new {@link SSTableIndex} for the on-disk index
+     * @param perIndexComponents The group of per-index sstable components to use/read for the returned index (which
+     *                           also link to the underlying {@link IndexContext} for the index).
+     * @return the created {@link SearchableIndex}.
      */
-    SSTableIndex newSSTableIndex(SSTableContext sstableContext, StorageAttachedIndex index);
+    public SearchableIndex newSearchableIndex(SSTableContext sstableContext, IndexComponents.ForRead perIndexComponents);
+
+    IndexSearcher newIndexSearcher(SSTableContext sstableContext,
+                                   IndexContext indexContext,
+                                   PerIndexFiles indexFiles,
+                                   SegmentMetadata segmentMetadata) throws IOException;
 
     /**
-     * Create a new {@link PerSSTableIndexWriter} to write the per-SSTable on-disk components of an index.
+     * Create a new writer for the per-SSTable on-disk components of an index.
      *
      * @param indexDescriptor The {@link IndexDescriptor} for the SSTable
-     * @throws IOException if the writer couldn't be created
+     * @return The {@link PerSSTableWriter} to write the per-SSTable on-disk components
      */
-    PerSSTableIndexWriter newPerSSTableIndexWriter(IndexDescriptor indexDescriptor) throws IOException;
+    public PerSSTableWriter newPerSSTableWriter(IndexDescriptor indexDescriptor) throws IOException;
 
     /**
-     * Create a new {@link PerColumnIndexWriter} to write the per-column on-disk components of an index. The {@link ILifecycleTransaction}
+     * Create a new writer for the per-index on-disk components of an index. The {@link LifecycleNewTracker}
      * is used to determine the type of index write about to happen this will either be an
-     * {@code OperationType.FLUSH} indicating that we are about to flush a {@link org.apache.cassandra.index.sai.memory.MemtableIndex}
+     * {@code OperationType.FLUSH} indicating that we are about to flush a {@link TrieMemtableIndex}
      * or one of the other operation types indicating that we will be writing from an existing SSTable
      *
-     * @param index The {@link StorageAttachedIndex} holding the current index build status
+     * @param index           The {@link StorageAttachedIndex} holding the current index build status
      * @param indexDescriptor The {@link IndexDescriptor} for the SSTable
-     * @param txn The {@link ILifecycleTransaction} for index build operation.
-     * @param rowMapping The {@link RowMapping} that is used to map rowID to {@code PrimaryKey} during the write operation
+     * @param tracker         The {@link LifecycleNewTracker} for index build operation.
+     * @param rowMapping      The {@link RowMapping} that is used to map rowID to {@code PrimaryKey} during the write
+     * @param keyCount
+     * @return The {@link PerIndexWriter} that will write the per-index on-disk components
      */
-    PerColumnIndexWriter newPerColumnIndexWriter(StorageAttachedIndex index,
-                                                 IndexDescriptor indexDescriptor,
-                                                 ILifecycleTransaction txn,
-                                                 RowMapping rowMapping);
+    public PerIndexWriter newPerIndexWriter(StorageAttachedIndex index,
+                                            IndexDescriptor indexDescriptor,
+                                            LifecycleNewTracker tracker,
+                                            RowMapping rowMapping, long keyCount);
 
     /**
-     * Returns true if the per-sstable index components have been built and are valid.
+     * Validate the provided on-disk components (that must be for this version).
      *
-     * @param indexDescriptor The {@link IndexDescriptor} for the SSTable SAI index
-     */
-    boolean isPerSSTableIndexBuildComplete(IndexDescriptor indexDescriptor);
-
-    /**
-     * Returns true if the per-column index components have been built and are valid.
-     *
-     * @param indexDescriptor The {@link IndexDescriptor} for the SSTable SAI index
-     * @param indexIdentifier The {@link IndexIdentifier} for the index
-     */
-    boolean isPerColumnIndexBuildComplete(IndexDescriptor indexDescriptor, IndexIdentifier indexIdentifier);
-
-    /**
-     * Validate all the per-SSTable on-disk components and throw if a component is not valid
-     *
-     * @param indexDescriptor The {@link IndexDescriptor} for the SSTable SAI index
+     * @param component The component to validate
      * @param checksum {@code true} if the checksum should be tested as part of the validation
      *
      * @throws UncheckedIOException if there is a problem validating any on-disk component
      */
-    void validatePerSSTableIndexComponents(IndexDescriptor indexDescriptor, boolean checksum);
+    void validateIndexComponent(IndexComponent.ForRead component, boolean checksum);
 
     /**
-     * Validate all the per-column on-disk components and throw if a component is not valid
-     *
-     * @param indexDescriptor The {@link IndexDescriptor} for the SSTable SAI index
-     * @param indexTermType The {@link IndexTermType} of the index
-     * @param indexIdentifier The {@link IndexIdentifier} for the index
-     * @param checksum {@code true} if the checksum should be tested as part of the validation
-     *
-     * @throws UncheckedIOException if there is a problem validating any on-disk component
-     */
-    void validatePerColumnIndexComponents(IndexDescriptor indexDescriptor, IndexTermType indexTermType, IndexIdentifier indexIdentifier, boolean checksum);
-
-    /**
-     * Returns the set of {@link IndexComponent} for the per-SSTable part of an index.
-     * This is a complete set of components that could exist on-disk. It does not imply that the
+     * Returns the set of {@link IndexComponentType} for the per-SSTable part of an index.
+     * This is a complete set of componentstypes that could exist on-disk. It does not imply that the
      * components currently exist on-disk.
-
+     *
      * @param hasClustering true if the SSTable forms part of a table using clustering columns
+     * @return The set of {@link IndexComponentType} for the per-SSTable index
      */
-    Set<IndexComponent> perSSTableIndexComponents(boolean hasClustering);
+    Set<IndexComponentType> perSSTableComponentTypes(boolean hasClustering);
 
     /**
-     * Returns the set of {@link IndexComponent} for the per-column part of an index.
-     * This is a complete set of components that could exist on-disk. It does not imply that the
+     * Returns the set of {@link IndexComponentType} for the per-index part of an index.
+     * This is a complete set of component types that could exist on-disk. It does not imply that the
      * components currently exist on-disk.
      *
-     * @param indexTermType the {@link IndexTermType} of the index
+     * @param indexContext The {@link IndexContext} for the index
+     * @return The set of {@link IndexComponentType} for the per-index index
      */
-    Set<IndexComponent> perColumnIndexComponents(IndexTermType indexTermType);
+    default public Set<IndexComponentType> perIndexComponentTypes(IndexContext indexContext)
+    {
+        return perIndexComponentTypes(indexContext.getValidator());
+    }
+
+    public Set<IndexComponentType> perIndexComponentTypes(AbstractType<?> validator);
 
     /**
      * Return the number of open per-SSTable files that can be open during a query.
@@ -156,13 +176,45 @@ public interface OnDiskFormat
      * for queries. It is not a dynamic calculation.
      *
      * @param hasClustering true if the SSTable forms part of a table using clustering columns
+     * @return The number of open per-SSTable files
      */
-    int openFilesPerSSTableIndex(boolean hasClustering);
+    int openFilesPerSSTable(boolean hasClustering);
 
     /**
-     * Return the number of open per-column index files that can be open during a query.
+     * Return the number of open per-index files that can be open during a query.
      * This is a static indication of the files that can be help open by an index
      * for queries. It is not a dynamic calculation.
+     *
+     * @param indexContext The {@link IndexContext} for the index
+     * @return The number of open per-index files
      */
-    int openFilesPerColumnIndex();
+    public int openFilesPerIndex(IndexContext indexContext);
+
+    /**
+     * Return the {@link ByteOrder} for the given {@link IndexComponentType} and {@link IndexContext}.
+     *
+     * @param component - The {@link IndexComponentType} for the index
+     * @param context   - The {@link IndexContext} for the index
+     * @return The {@link ByteOrder} for the file associated with the {@link IndexComponentType}
+     */
+    public ByteOrder byteOrderFor(IndexComponentType component, IndexContext context);
+
+    /**
+     * Encode the given {@link ByteBuffer} into a {@link ByteComparable} object based on the provided {@link AbstractType}
+     * for storage in the trie index. This is used for both in memory and on disk tries. This is valid for encoding
+     * terms to be inserted, search terms, and search bounds.
+     *
+     * @return The encoded {@link ByteComparable} object
+     */
+    ByteComparable encodeForTrie(ByteBuffer input, AbstractType<?> type);
+
+    /**
+     * Inverse of {@link #encodeForTrie(ByteBuffer, AbstractType)}
+     */
+    ByteBuffer decodeFromTrie(ByteComparable value, AbstractType<?> type);
+
+    /**
+     * @return the JVector file format version that this on-disk format uses.
+     */
+    int jvectorFileFormatVersion();
 }

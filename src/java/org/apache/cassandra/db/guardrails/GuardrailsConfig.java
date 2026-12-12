@@ -24,6 +24,7 @@ import java.util.Set;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.DataStorageSpec;
+import org.apache.cassandra.config.DataStorageSpec.IntBytesBound;
 import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.db.ConsistencyLevel;
 
@@ -91,6 +92,48 @@ public interface GuardrailsConfig
      * @return Whether creation of secondary indexes is allowed.
      */
     boolean getSecondaryIndexesEnabled();
+
+    void setSecondaryIndexesEnabled(boolean enabled);
+
+    /**
+     * @return The threshold to warn when creating more SASI indexes per table than threshold.
+     */
+    int getSasiIndexesPerTableWarnThreshold();
+
+    /**
+     * @return The threshold to fail when creating more SASI indexes per table than threshold.
+     */
+    int getSasiIndexesPerTableFailThreshold();
+
+    /**
+     * @return The threshold to warn when creating more SAI indexes per table than threshold.
+     */
+    int getStorageAttachedIndexesPerTableWarnThreshold();
+
+    /**
+     * @return The threshold to fail when creating more SAI indexes per table than threshold.
+     */
+    int getStorageAttachedIndexesPerTableFailThreshold();
+
+    /**
+     * @return The threshold to warn when creating more SAI indexes in total than threshold.
+     */
+    int getStorageAttachedIndexesTotalWarnThreshold();
+
+    /**
+     * @return The threshold to fail when creating more SAI indexes in total than threshold.
+     */
+    int getStorageAttachedIndexesTotalFailThreshold();
+
+    /**
+     * @return The threshold to warn when creating more trusted custom indexes per table than threshold.
+     */
+    int getTrustedIndexesPerTableWarnThreshold();
+
+    /**
+     * @return The threshold to fail when creating more trusted custom indexes per table than threshold.
+     */
+    int getTrustedIndexesPerTableFailThreshold();
 
     /**
      * @return The threshold to warn when creating more materialized views per table than threshold.
@@ -178,6 +221,13 @@ public interface GuardrailsConfig
     boolean getGroupByEnabled();
 
     /**
+     * Returns whether logged batches are allowed
+     *
+     * @return {@code true} if allowed, {@code false} otherwise.
+     */
+    boolean getLoggedBatchEnabled();
+
+    /**
      * Returns whether TRUNCATE or DROP table are allowed
      *
      * @return {@code true} if allowed, {@code false} otherwise.
@@ -221,6 +271,16 @@ public interface GuardrailsConfig
     DataStorageSpec.LongBytesBound getPageSizeInBytesFailThreshold();
 
     /**
+     * @return The threshold to warn when page size exceeds given size in bytes.
+     */
+    IntBytesBound getPageWeightWarnThreshold();
+
+    /**
+     * @return The threshold to fail when page size exceeds given size in bytes.
+     */
+    IntBytesBound getPageWeightFailThreshold();
+
+    /**
      * Returns whether list operations that require read before write are allowed.
      *
      * @return {@code true} if list operations that require read before write are allowed, {@code false} otherwise.
@@ -240,6 +300,13 @@ public interface GuardrailsConfig
      * @return {@code true} if SimpleStrategy is allowed, {@code false} otherwise.
      */
     boolean getSimpleStrategyEnabled();
+
+    /**
+     * Returns whether use of Counters is enabled
+     *
+     * @return {@code true} if Counters are allowed, {@code false} otherwise.
+     */
+    boolean getCounterEnabled();
 
     /**
      * @return The threshold to warn when an IN query creates a cartesian product with a size exceeding threshold.
@@ -435,6 +502,16 @@ public interface GuardrailsConfig
      * @return The threshold to fail when creating a vector with more dimensions than threshold.
      */
     int getVectorDimensionsFailThreshold();
+
+    /**
+     * @return The threshold to warn when creating a vector with more dimensions than threshold.
+     */
+    int getSaiAnnRerankKWarnThreshold();
+
+    /**
+     * @return The threshold to fail when creating a vector with more dimensions than threshold.
+     */
+    int getSaiAnnRerankKFailThreshold();
 
     /**
      * @return The threshold to warn when local disk usage percentage exceeds that threshold.
@@ -761,4 +838,62 @@ public interface GuardrailsConfig
      * @param fail value to set for fail threshold
      */
     void setZstdCompressionLevelThreshold(int warn, int fail);
+
+    /*
+     * @return The threshold to warn when a read scans more tombstones than threshold.
+     */
+    int getTombstoneWarnThreshold();
+
+    /**
+     * @return The threshold to fail when a read scans more tombstones than threshold.
+     */
+    int getTombstoneFailThreshold();
+
+    /**
+     * Sets warning and failure thresholds for the number of tombstones read by a query
+     *
+     * @param warn value to set for warn threshold
+     * @param fail value to set for fail threshold
+     */
+    void setTombstonesThreshold(int warn, int fail);
+
+    /**
+     * @return The threshold to warn when the number of batch mutations is more than threshold.
+     */
+    long getBatchSizeWarnThreshold();
+
+    /**
+     * @return The threshold to fail when the number of batch mutations is more than threshold.
+     */
+    long getBatchSizeFailThreshold();
+
+    /**
+     * @return The threshold to warn when the number of unlogged batch partitions is more than threshold.
+     */
+    long getUnloggedBatchAcrossPartitionsWarnThreshold();
+
+    /**
+     * @return The threshold to fail when the numner of unlogged batch partitions is more than threshold.
+     */
+    long getUnloggedBatchAcrossPartitionsFailThreshold();
+
+    /**
+     * @return the warning threshold for the offset rows used in SELECT queries
+     */
+    int getOffsetRowsWarnThreshold();
+
+    /**
+     * @return the failure threshold for the offset rows used in SELECT queries
+     */
+    int getOffsetRowsFailThreshold();
+
+    /**
+     * @return the warning threshold for the number of query filtering operations per SELECT query (after analysis)
+     */
+    int getQueryFiltersWarnThreshold();
+
+    /**
+     * @return the failure threshold for the number of query filtering operations per SELECT query (after analysis)
+     */
+    int getQueryFiltersFailThreshold();
 }

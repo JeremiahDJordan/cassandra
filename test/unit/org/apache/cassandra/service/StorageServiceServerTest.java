@@ -33,6 +33,7 @@ import java.util.UUID;
 import com.google.common.collect.Sets;
 
 import org.assertj.core.api.Assertions;
+import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -50,6 +51,7 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.WithPartitioner;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -69,6 +71,7 @@ import org.apache.cassandra.tcm.transformations.Startup;
 import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIP_DISABLE_THREAD_VALIDATION;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class StorageServiceServerTest
 {
@@ -123,6 +126,26 @@ public class StorageServiceServerTest
     {
         SnapshotManager.instance.clearAllSnapshots();
         ServerTestUtils.resetCMS();
+    }
+
+    @AfterClass
+    public static void tearDown()
+    {
+        // a proper test would be to call decommission here, but decommission() mixes both shutdown and datatransfer
+        // calls.  This test is only interested in the shutdown-related items which a properly handled by just
+        // stopping the client.
+        //StorageService.instance.decommission();
+        StorageService.instance.stopClient();
+    }
+
+    @Test
+    public void testRegularMode() throws ConfigurationException
+    {
+        for (File path : DatabaseDescriptor.getAllDataFileLocations())
+        {
+            // verify that storage directories are there.
+            assertTrue(path.exists());
+        }
     }
 
     @Test
@@ -536,13 +559,13 @@ public class StorageServiceServerTest
     {
         NodeId node2 = ClusterMetadata.current().directory.peerId(id2);
         NodeAddresses oldAddresses = ClusterMetadata.current().directory.getNodeAddresses(node2);
-        assertEquals("127.0.0.2:7012", StorageService.instance.getNativeaddress(id2, true));
+        assertEquals("127.0.0.2:7012", StorageService.instance.getNativeAddress(id2, true));
 
         String newNativeString = "127.1.1.2:19012";
         InetAddressAndPort newNativeAddress = InetAddressAndPort.getByName(newNativeString);
         NodeAddresses newAddresses = new NodeAddresses(UUID.randomUUID(), oldAddresses.broadcastAddress, oldAddresses.localAddress, newNativeAddress);
         ClusterMetadataService.instance().commit(new Startup(node2, newAddresses, NodeVersion.CURRENT));
-        assertEquals(newNativeString, StorageService.instance.getNativeaddress(id2, true));
+        assertEquals(newNativeString, StorageService.instance.getNativeAddress(id2, true));
     }
 
     @Test
@@ -552,15 +575,15 @@ public class StorageServiceServerTest
         // See https://issues.apache.org/jira/browse/CASSANDRA-17945 for more context.
         NodeId node2 = ClusterMetadata.current().directory.peerId(id2);
         NodeAddresses oldAddresses = ClusterMetadata.current().directory.getNodeAddresses(node2);
-        assertEquals("127.0.0.2:7012", StorageService.instance.getNativeaddress(id2, true));
+        assertEquals("127.0.0.2:7012", StorageService.instance.getNativeAddress(id2, true));
 
         String newNativeString = "[0:0:0:0:0:0:0:3]:666";
         InetAddressAndPort newNativeAddress = InetAddressAndPort.getByName(newNativeString);
         NodeAddresses newAddresses = new NodeAddresses(UUID.randomUUID(), oldAddresses.broadcastAddress, oldAddresses.localAddress, newNativeAddress);
         ClusterMetadataService.instance().commit(new Startup(node2, newAddresses, NodeVersion.CURRENT));
-        assertEquals(newNativeString, StorageService.instance.getNativeaddress(id2, true));
+        assertEquals(newNativeString, StorageService.instance.getNativeAddress(id2, true));
         //Default to using the provided address with the configured port
-        assertEquals(newNativeString, StorageService.instance.getNativeaddress(id2, true));
+        assertEquals(newNativeString, StorageService.instance.getNativeAddress(id2, true));
     }
 
     @Test

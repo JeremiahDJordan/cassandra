@@ -19,12 +19,14 @@ package org.apache.cassandra.index.internal.composites;
 
 import java.nio.ByteBuffer;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.CBuilder;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringPrefix;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CollectionType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.rows.Cell;
@@ -35,6 +37,7 @@ import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.index.internal.IndexEntry;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /**
  * Index the value of a collection cell.
@@ -61,21 +64,38 @@ public class CollectionValueIndex extends CassandraIndex
         return cellValue;
     }
 
-    public <T> CBuilder buildIndexClusteringPrefix(ByteBuffer partitionKey,
-                                                   ClusteringPrefix<T> prefix,
-                                                   CellPath path)
+    public <T> ClusteringBuilder buildIndexClusteringPrefix(ByteBuffer partitionKey,
+                                                            ClusteringPrefix<T> prefix,
+                                                            CellPath path)
     {
-        CBuilder builder = CBuilder.create(getIndexComparator());
+        ClusteringBuilder builder = ClusteringBuilder.create(getIndexComparator());
         builder.add(partitionKey);
         for (int i = 0; i < prefix.size(); i++)
             builder.add(prefix.get(i), prefix.accessor());
 
-        // When indexing a static column, prefix will be empty but only the
-        // partition key is needed at query time.
-        // In the non-static case, cell will be present during indexing but
-        // not when searching (CASSANDRA-7525).
-        if (prefix.size() == baseCfs.metadata().clusteringColumns().size() && path != null)
+        // The cell will be present during indexing but not when searching (CASSANDRA-7525).
+        // When indexing a static column, prefix will be empty and the clustering columns are left null. Its cell path
+        // is only added in storage compatibility mode NONE: the other modes keep one entry per partition and value, as
+        // earlier releases write it, since those return a partition once per entry.
+        if (path != null)
+        {
+            if (getIndexedColumn().isStatic())
+            {
+                if (!DatabaseDescriptor.getStorageCompatibilityMode().disabled())
+                    return builder;
+
+                for (int i = 0; i < baseCfs.metadata().clusteringColumns().size(); i++)
+                    builder.add((ByteBuffer) null);
+
+                // An empty key without a byte-comparable form, such as an empty int, keeps an entry without the cell
+                // path, as byte-comparable versions before OSS50 encode it like the missing path of older entries.
+                ByteBuffer key = path.get(0);
+                AbstractType<?> keyType = ((CollectionType<?>) getIndexedColumn().type).nameComparator();
+                if (!key.hasRemaining() && keyType.asComparableBytes(key, ByteComparable.Version.OSS41) == null)
+                    return builder;
+            }
             builder.add(path.get(0));
+        }
 
         return builder;
     }
@@ -88,7 +108,7 @@ public class CollectionValueIndex extends CassandraIndex
             indexedEntryClustering = Clustering.STATIC_CLUSTERING;
         else
         {
-            CBuilder builder = CBuilder.create(baseCfs.getComparator());
+            ClusteringBuilder builder = ClusteringBuilder.create(baseCfs.getComparator());
             for (int i = 0; i < baseCfs.getComparator().size(); i++)
                 builder.add(clustering, i + 1);
             indexedEntryClustering = builder.build();

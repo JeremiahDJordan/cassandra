@@ -22,6 +22,7 @@ import java.nio.ByteBuffer;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Consumer;
 
 import com.google.common.collect.ImmutableSet;
@@ -49,6 +50,10 @@ import org.apache.cassandra.io.sstable.indexsummary.IndexSummary;
 import org.apache.cassandra.io.sstable.indexsummary.IndexSummaryBuilder;
 import org.apache.cassandra.io.sstable.keycache.KeyCache;
 import org.apache.cassandra.io.sstable.keycache.KeyCacheSupport;
+import org.apache.cassandra.io.sstable.metadata.CompactionMetadata;
+import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
+import org.apache.cassandra.io.sstable.metadata.MetadataType;
+import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.DataPosition;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
@@ -145,7 +150,9 @@ public class BigTableWriter extends SortedTableWriter<BigFormatPartitionWriter, 
         try
         {
 
-            builder.setStatsMetadata(statsMetadata());
+            Map<MetadataType, MetadataComponent> finalMetadata = finalizeMetadata();
+            builder.setStatsMetadata((StatsMetadata) finalMetadata.get(MetadataType.STATS));
+            builder.setCompactionMetadata(Optional.ofNullable((CompactionMetadata) finalMetadata.get(MetadataType.COMPACTION)));
 
             EstimatedHistogram partitionSizeHistogram = builder.getStatsMetadata().estimatedPartitionSize;
             if (boundary != null)
@@ -244,6 +251,12 @@ public class BigTableWriter extends SortedTableWriter<BigFormatPartitionWriter, 
         indexWriter.last = key;
     }
 
+    @Override
+    public void openResult(@javax.annotation.Nullable org.apache.cassandra.io.sstable.StorageHandler storageHandler)
+    {
+        txnProxy.openResult(storageHandler);
+    }
+
     /**
      * Encapsulates writing the index and filter for an SSTable. The state of this object is not valid until it has been closed.
      */
@@ -263,7 +276,7 @@ public class BigTableWriter extends SortedTableWriter<BigFormatPartitionWriter, 
             super(b);
             this.rowIndexEntrySerializer = b.getRowIndexEntrySerializer();
             writer = new SequentialWriter(b.descriptor.fileFor(Components.PRIMARY_INDEX), b.getIOOptions().writerOptions);
-            builder = IndexComponent.fileBuilder(Components.PRIMARY_INDEX, b).withMmappedRegionsCache(b.getMmappedRegionsCache());
+            builder = IndexComponent.fileBuilder(Components.PRIMARY_INDEX, b, b.operationType).withMmappedRegionsCache(b.getMmappedRegionsCache());
             summary = new IndexSummaryBuilder(b.getKeyCount(), b.getTableMetadataRef().getLocal().params.minIndexInterval, Downsampling.BASE_SAMPLING_LEVEL);
             // register listeners to be alerted when the data files are flushed
             writer.setPostFlushListener(summary::markIndexSynced);
@@ -291,7 +304,7 @@ public class BigTableWriter extends SortedTableWriter<BigFormatPartitionWriter, 
             }
             catch (IOException e)
             {
-                throw new FSWriteError(e, writer.getPath());
+                throw new FSWriteError(e, writer.getFile());
             }
             long indexEnd = writer.position();
 
@@ -326,7 +339,7 @@ public class BigTableWriter extends SortedTableWriter<BigFormatPartitionWriter, 
             // truncate index file
             long position = writer.position();
             writer.prepareToCommit();
-            FileUtils.truncate(writer.getPath(), position);
+            FileUtils.truncate(writer.getFile(), position);
 
             // save summary
             summary.prepareToCommit();
@@ -396,6 +409,12 @@ public class BigTableWriter extends SortedTableWriter<BigFormatPartitionWriter, 
         }
 
         @Override
+        protected OperationType getOperationType()
+        {
+            return ensuringInBuildInternalContext(operationType);
+        }
+
+        @Override
         protected SequentialWriter openDataWriter()
         {
             checkState(!dataWriterOpened, "Data writer has been already opened.");
@@ -405,7 +424,6 @@ public class BigTableWriter extends SortedTableWriter<BigFormatPartitionWriter, 
                                                                     getIOOptions().writerOptions,
                                                                     getMetadataCollector(),
                                                                     ensuringInBuildInternalContext(operationType),
-                                                                    getIOOptions().flushCompression,
                                                                     getCompressionDictionaryManager());
             this.dataWriterOpened = true;
             return dataWriter;

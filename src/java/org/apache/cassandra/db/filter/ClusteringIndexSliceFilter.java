@@ -19,10 +19,13 @@ package org.apache.cassandra.db.filter;
 
 import java.io.IOException;
 
+import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.partitions.CachedPartition;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.rows.Row;
@@ -104,6 +107,17 @@ public class ClusteringIndexSliceFilter extends AbstractClusteringIndexFilter
         class FilterNotIndexed extends Transformation
         {
             @Override
+            protected RegularAndStaticColumns applyToPartitionColumns(RegularAndStaticColumns columns)
+            {
+                // The rows and the static row are filtered with the column filter below, so the columns advertised
+                // by the resulting iterator must be the fetched ones. Keeping the columns of the source iterator (for
+                // instance all the table columns when the source is a full partition read done to populate the row
+                // cache) would make the result claim columns the column filter does not fetch, which breaks the
+                // serialization of the read response (see Columns.Serializer#serializeSubset).
+                return columnFilter.fetchedColumns();
+            }
+
+            @Override
             public Row applyToRow(Row row)
             {
                 return tester.includes(row.clustering()) ? row.filter(columnFilter, iterator.metadata()) : null;
@@ -139,14 +153,12 @@ public class ClusteringIndexSliceFilter extends AbstractClusteringIndexFilter
     }
 
     @Override
-    public String toCQLString(TableMetadata metadata, RowFilter rowFilter)
+    public String toCQLString(TableMetadata metadata, RowFilter rowFilter, Redaction redaction)
     {
-        StringBuilder sb = new StringBuilder();
-
-        sb.append(slices.toCQLString(metadata, rowFilter));
-        appendOrderByToCQLString(metadata, sb);
-
-        return sb.toString();
+        CqlBuilder builder = new CqlBuilder();
+        builder.append(slices.toCQLString(metadata, rowFilter, redaction));
+        appendOrderByToCQLString(metadata, builder);
+        return builder.toString();
     }
 
     public Kind kind()

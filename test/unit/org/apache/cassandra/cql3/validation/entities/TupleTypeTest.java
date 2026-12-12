@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
@@ -29,6 +30,7 @@ import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
 
+import com.google.common.collect.ImmutableMap;
 import org.junit.Test;
 import org.quicktheories.core.Gen;
 import org.quicktheories.generators.SourceDSL;
@@ -36,17 +38,27 @@ import org.quicktheories.generators.SourceDSL;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.DurationType;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.ListType;
+import org.apache.cassandra.db.marshal.MapType;
+import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.TupleType;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.utils.AbstractTypeGenerators;
 import org.apache.cassandra.utils.AbstractTypeGenerators.TypeSupport;
 
+import static java.util.Arrays.asList;
+import static org.apache.cassandra.Util.makeUDT;
 import static org.apache.cassandra.db.SchemaCQLHelper.toCqlType;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.getTypeSupport;
 import static org.apache.cassandra.utils.AbstractTypeGenerators.tupleTypeGen;
+import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 import static org.apache.cassandra.utils.FailingConsumer.orFail;
 import static org.apache.cassandra.utils.Generators.filter;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.quicktheories.QuickTheory.qt;
 
 public class TupleTypeTest extends CQLTester
@@ -57,7 +69,7 @@ public class TupleTypeTest extends CQLTester
         String[] valueTypes = {"frozen<tuple<int, text, double>>", "tuple<int, text, double>"};
         for (String valueType : valueTypes)
         {
-            createTable("CREATE TABLE %s (k int PRIMARY KEY, t " + valueType + ")");
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, t " + valueType + ')');
 
             execute("INSERT INTO %s (k, t) VALUES (?, ?)", 0, tuple(3, "foo", 3.4));
             execute("INSERT INTO %s (k, t) VALUES (?, ?)", 1, tuple(8, "bar", 0.2));
@@ -102,6 +114,46 @@ public class TupleTypeTest extends CQLTester
     }
 
     @Test
+    public void testBoundTupleWithUnsortedSetField() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, t frozen<tuple<int, frozen<set<int>>>>, v frozen<tuple<int, frozen<set<int>>>>, PRIMARY KEY (k, t)) WITH CLUSTERING ORDER BY (t DESC)");
+
+        // {2, 1, 2}, not sorted and with a duplicate
+        ByteBuffer set = ListType.getInstance(Int32Type.instance, false).pack(Arrays.asList(bytes(2), bytes(1), bytes(2)));
+        ByteBuffer tuple = new TupleType(Arrays.asList(Int32Type.instance, SetType.getInstance(Int32Type.instance, false))).pack(bytes(0), set);
+        execute("INSERT INTO %s (k, t) VALUES (0, ?)", tuple);
+        execute("INSERT INTO %s (k, t) VALUES (0, (0, {1, 2}))");
+        assertRowCount(execute("SELECT * FROM %s"), 1);
+        assertRowCount(execute("SELECT * FROM %s WHERE k = 0 AND t IN ?", list(tuple)), 1);
+
+        executeNet("UPDATE %s SET v = ? WHERE k = 0 AND t = (0, {1, 2})", tuple);
+        assertRows(execute("SELECT k FROM %s WHERE v = (0, {1, 2}) ALLOW FILTERING"), row(0));
+    }
+
+    @Test
+    public void testBoundCollectionsWithUnsortedSetInTupleElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, l frozen<list<frozen<tuple<int, frozen<set<int>>>>>>, s set<frozen<tuple<int, frozen<set<int>>>>>, m map<frozen<tuple<int, frozen<set<int>>>>, frozen<tuple<int, frozen<set<int>>>>>, PRIMARY KEY (k, l))");
+
+        ListType<ByteBuffer> bytesList = ListType.getInstance(BytesType.instance, false);
+        MapType<ByteBuffer, ByteBuffer> bytesMap = MapType.getInstance(BytesType.instance, BytesType.instance, false);
+        TupleType tupleType = new TupleType(asList(Int32Type.instance, SetType.getInstance(Int32Type.instance, false)));
+        // {2, 1, 2}, not sorted and with a duplicate
+        ByteBuffer set = bytesList.pack(asList(bytes(2), bytes(1), bytes(2)));
+        ByteBuffer tuple = tupleType.pack(bytes(0), set);
+        ByteBuffer sortedTuple = tupleType.pack(bytes(0), bytesList.pack(asList(bytes(1), bytes(2))));
+        ByteBuffer elements = bytesList.pack(asList(tuple));
+        execute("INSERT INTO %s (k, l, s, m) VALUES (0, ?, ?, ?)", elements, elements, bytesMap.pack(asList(tuple, tuple)));
+        execute("INSERT INTO %s (k, l) VALUES (0, [(0, {1, 2})])");
+        assertRowCount(execute("SELECT * FROM %s"), 1);
+        assertRows(execute("SELECT m FROM %s"), row(bytesMap.pack(asList(sortedTuple, sortedTuple))));
+
+        execute("UPDATE %s SET s = s - {(0, {1, 2})} WHERE k = 0 AND l = [(0, {1, 2})]");
+        execute("DELETE m[(0, {1, 2})] FROM %s WHERE k = 0 AND l = [(0, {1, 2})]");
+        assertRows(execute("SELECT s, m FROM %s"), row(null, null));
+    }
+
+    @Test
     public void testTupleInClusteringKey() throws Throwable
     {
         createTable("CREATE TABLE %s (k int, t frozen<tuple<int, text>>, PRIMARY KEY (k, t))");
@@ -138,7 +190,7 @@ public class TupleTypeTest extends CQLTester
             row(0, 4, tuple(null, "1"))
         );
 
-        assertInvalidMessage("Invalid tuple literal: too many elements. Type frozen<tuple<int, text>> expects 2 but got 3",
+        assertInvalidMessage("Invalid tuple literal: too many elements. Type tuple<int, text> expects 2 but got 3",
                              "INSERT INTO %s(k, t) VALUES (1,'1:2:3')");
     }
 
@@ -149,7 +201,7 @@ public class TupleTypeTest extends CQLTester
 
         assertInvalidSyntax("INSERT INTO %s (k, t) VALUES (0, ())");
 
-        assertInvalidMessage("Invalid tuple literal for t: too many elements. Type frozen<tuple<int, text, double>> expects 3 but got 4",
+        assertInvalidMessage("Invalid tuple literal for t: too many elements. Type tuple<int, text, double> expects 3 but got 4",
                              "INSERT INTO %s (k, t) VALUES (0, (2, 'foo', 3.1, 'bar'))");
 
         createTable("CREATE TABLE %s (k int PRIMARY KEY, t frozen<tuple<int, tuple<int, text, double>>>)");
@@ -157,7 +209,7 @@ public class TupleTypeTest extends CQLTester
                              "INSERT INTO %s (k, t) VALUES (0, ?)",
                              tuple(1, tuple(1, "1", 1.0, 1)));
 
-        assertInvalidMessage("Invalid tuple literal for t: component 1 is not of type frozen<tuple<int, text, double>>",
+        assertInvalidMessage("Invalid tuple literal for t: component 1 is not of type tuple<int, text, double>",
                              "INSERT INTO %s (k, t) VALUES (0, (1, (1, '1', 1.0, 1)))");
 
         assertInvalidMessage("Invalid tuple type literal for k of type int",
@@ -323,6 +375,57 @@ public class TupleTypeTest extends CQLTester
         }));
     }
 
+    /**
+     * This test verifies if the tuple type is properly parsed from CQL. In particular, it checks that when a column is
+     * defined as a tuple, the tuple type is implicitly frozen, which applies also to all the nested tuples and UDTs.
+     * For dropped columns we chech that the top level type (and only it) is not automatically frozen.
+     */
+    @Test
+    public void testCreateTuples()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, t tuple<int, text>) " +
+                    "WITH DROPPED COLUMN RECORD dropped tuple<int, text> USING TIMESTAMP 1680702275400000 ");
+        assertThat(getColumn("t").type).isEqualTo(new TupleType(asList(Int32Type.instance, UTF8Type.instance), false));
+        assertThat(getDroppedColumn("dropped").type)
+                .isEqualTo(new TupleType(asList(Int32Type.instance, UTF8Type.instance), true));
+
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, t frozen<tuple<int, text>>) " +
+                    "WITH DROPPED COLUMN RECORD dropped frozen<tuple<int, text>> USING TIMESTAMP 1680702275400000");
+        assertThat(getColumn("t").type).isEqualTo(new TupleType(asList(Int32Type.instance, UTF8Type.instance), false));
+        assertThat(getDroppedColumn("dropped").type)
+                .isEqualTo(new TupleType(asList(Int32Type.instance, UTF8Type.instance), false));
+
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, t tuple<int, tuple<int, text>>) " +
+                    "WITH DROPPED COLUMN RECORD dropped tuple<int, tuple<int, text>> USING TIMESTAMP 1680702275400000");
+        assertThat(getColumn("t").type)
+                .isEqualTo(new TupleType(asList(Int32Type.instance, new TupleType(asList(Int32Type.instance, UTF8Type.instance), false)), false));
+        assertThat(getDroppedColumn("dropped").type)
+                .isEqualTo(new TupleType(asList(Int32Type.instance, new TupleType(asList(Int32Type.instance, UTF8Type.instance), false)), true));
+
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, t frozen<tuple<int, frozen<tuple<int, text>>>>) " +
+                    "WITH DROPPED COLUMN RECORD dropped frozen<tuple<int, frozen<tuple<int, text>>>> USING TIMESTAMP 1680702275400000");
+        assertThat(getColumn("t").type)
+                .isEqualTo(new TupleType(asList(Int32Type.instance, new TupleType(asList(Int32Type.instance, UTF8Type.instance), false)), false));
+        assertThat(getDroppedColumn("dropped").type)
+                .isEqualTo(new TupleType(asList(Int32Type.instance, new TupleType(asList(Int32Type.instance, UTF8Type.instance), false)), false));
+
+        String udt = createType("CREATE TYPE %s (a int, b text)");
+
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, t tuple<int, frozen<" + udt + ">>) " +
+                    "WITH DROPPED COLUMN RECORD dropped tuple<int, frozen<tuple<int, text>>> USING TIMESTAMP 1680702275400000");
+        assertThat(getColumn("t").type)
+                .isEqualTo(new TupleType(asList(Int32Type.instance, makeUDT(keyspace(), udt, ImmutableMap.of("a", Int32Type.instance, "b", UTF8Type.instance), false)), false));
+        assertThat(getDroppedColumn("dropped").type).
+                isEqualTo(new TupleType(asList(Int32Type.instance, new TupleType(asList(Int32Type.instance, UTF8Type.instance), false)), true));
+
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, t tuple<int, " + udt + ">) " +
+                    "WITH DROPPED COLUMN RECORD dropped tuple<int, tuple<int, text>> USING TIMESTAMP 1680702275400000");
+        assertThat(getColumn("t").type)
+                .isEqualTo(new TupleType(asList(Int32Type.instance, makeUDT(keyspace(), udt, ImmutableMap.of("a", Int32Type.instance, "b", UTF8Type.instance), false)), false));
+        assertThat(getDroppedColumn("dropped").type)
+                .isEqualTo(new TupleType(asList(Int32Type.instance, new TupleType(asList(Int32Type.instance, UTF8Type.instance), false)), true));
+    }
+
     private static final class TypeAndRows
     {
         TupleType type;
@@ -390,14 +493,6 @@ public class TupleTypeTest extends CQLTester
         };
 
         abstract <T> Comparator<T> apply(Comparator<T> c);
-    }
-
-    private static List<Object[]> toObjects(UntypedResultSet results)
-    {
-        List<Object[]> rows = new ArrayList<>(results.size());
-        for (UntypedResultSet.Row row : results)
-            rows.add(results.metadata().stream().map(c -> c.type.compose(row.getBlob(c.name.toString()))).toArray());
-        return rows;
     }
 }
 

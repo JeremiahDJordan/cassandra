@@ -20,7 +20,10 @@ package org.apache.cassandra.locator;
 import java.net.InetSocketAddress;
 import java.util.Comparator;
 import java.util.Set;
+import java.util.function.Predicate;
 
+import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Sortable;
 
@@ -112,5 +115,46 @@ public interface IEndpointSnitch
     default <C extends Sortable<? extends Endpoint, ? extends C>> Comparator<Endpoint> endpointComparator(InetAddressAndPort address, C addresses)
     {
         throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Get this endpoint address to advertise for connections to provided remote endpoint.
+     */
+    default InetAddressAndPort getPreferredAddress(InetAddressAndPort remoteEndpoint)
+    {
+        return FBUtilities.getBroadcastAddressAndPort();
+    }
+
+    /**
+     * Given the following {@code rf} and {@code rackCount}, returns true if nodes from the same rack should be accepted
+     * according to {@link AbstractReplicationStrategy#calculateNaturalReplicas(Token, ClusterMetadata)}
+     * implementations, false otherwise.
+     * <br/><br/>
+     * Always returns true by default.
+     */
+    default boolean acceptsNodesFromSameRack(int rf, int rackCount)
+    {
+        return true;
+    }
+
+    /**
+     * Filters the given {@code addresses} by affinity to the given keyspace for read requests.
+     * <br/><br/>
+     * Always returns true by default.
+     */
+    default Predicate<Replica> filterByAffinityForReads(String keyspace)
+    {
+        return replica -> true;
+    }
+
+
+    /**
+     * Filters the given {@code addresses} by affinity to the given keyspace for write requests.
+     * <br/><br/>
+     * Always returns true by default.
+     */
+    default Predicate<InetAddressAndPort> filterByAffinityForWrites(String keyspace)
+    {
+        return replica -> true;
     }
 }

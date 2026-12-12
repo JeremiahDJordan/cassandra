@@ -101,18 +101,13 @@ public class PreV5Handlers
         // Acts as a Dispatcher.FlushItemConverter
         private Flusher.FlushItem.Unframed toFlushItem(ChannelHandlerContext ctx, Channel channel, Message.Request request, Message.Response response)
         {
-            ProtocolVersion version = getConnectionVersion(ctx);
-            Envelope requestEnvelope = request.getSource();
-            Envelope responseEnvelope = response.encode(version, requestEnvelope.header.streamId);
-            return new Flusher.FlushItem.Unframed(channel, responseEnvelope, requestEnvelope, this::releaseItem);
+            return new Flusher.FlushItem.Unframed(channel, response, getConnectionVersion(ctx), request.getSource(), this::releaseItem);
         }
 
-        private void releaseItem(Flusher.FlushItem<Envelope> item)
+        private void releaseItem(Flusher.FlushItem<Message.Response> item)
         {
-            // Note: in contrast to the equivalent for V5 protocol, CQLMessageHandler::release(FlushItem item),
-            // this does not release the FlushItem's Message.Response. In V4, the buffers for the response's body
-            // and serialised header are emitted directly down the Netty pipeline from Envelope.Encoder, so
-            // releasing them is handled by the pipeline itself.
+            // Note: the buffers for the response's body and serialised header are emitted directly down the Netty
+            // pipeline from Envelope.Encoder, so releasing them is handled by the pipeline itself.
             long itemSize = item.requestEnvelope.header.bodySizeInBytes;
             item.requestEnvelope.release();
 
@@ -260,6 +255,7 @@ public class PreV5Handlers
             OverloadedException exception = CQLMessageHandler.buildOverloadedException(endpointPayloadTracker::toString,
                                                                                        GLOBAL_REQUEST_LIMITER,
                                                                                        overload);
+            request.getSource().release();
             throw ErrorMessage.wrap(exception, request.getSource().header.streamId);
         }
 

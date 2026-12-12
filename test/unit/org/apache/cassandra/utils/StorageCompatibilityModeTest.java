@@ -25,6 +25,9 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.net.MessagingService;
+
+import static org.junit.Assert.assertEquals;
 
 public class StorageCompatibilityModeTest
 {
@@ -38,6 +41,7 @@ public class StorageCompatibilityModeTest
         {
             switch (mode)
             {
+                case HCD_1:
                 case UPGRADING:
                 case NONE:
                 case CASSANDRA_5:
@@ -52,6 +56,44 @@ public class StorageCompatibilityModeTest
                     break;
                 default:
                     throw new AssertionError("Undefined behaviour for mode " + mode);
+            }
+        }
+    }
+
+    @Test
+    public void testStorageMessagingVersion()
+    {
+        // CASSANDRA_4 and HCD_1 should use VERSION_40 for storage compatibility
+        assertEquals(MessagingService.VERSION_40, StorageCompatibilityMode.CASSANDRA_4.storageMessagingVersion());
+        assertEquals(MessagingService.VERSION_40, StorageCompatibilityMode.HCD_1.storageMessagingVersion());
+
+        // UPGRADING and NONE should use the serialization version of the current messaging version
+        int current = MessagingService.serializationVersion(MessagingService.current_version);
+        assertEquals(current, StorageCompatibilityMode.UPGRADING.storageMessagingVersion());
+        assertEquals(current, StorageCompatibilityMode.NONE.storageMessagingVersion());
+    }
+
+    @Test
+    public void testStorageMessagingVersionForAllModes()
+    {
+        // Ensure all modes have defined behavior
+        for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
+        {
+            int version = mode.storageMessagingVersion();
+            switch (mode)
+            {
+                case CASSANDRA_4:
+                case HCD_1:
+                    assertEquals("Mode " + mode + " should use VERSION_40 for storage",
+                                 MessagingService.VERSION_40, version);
+                    break;
+                case UPGRADING:
+                case NONE:
+                    assertEquals("Mode " + mode + " should use the serialization version of current_version",
+                                 MessagingService.serializationVersion(MessagingService.current_version), version);
+                    break;
+                default:
+                    throw new AssertionError("Undefined storage messaging version behaviour for mode " + mode);
             }
         }
     }

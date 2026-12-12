@@ -31,7 +31,6 @@ import net.openhft.chronicle.core.util.ThrowingFunction;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.compress.BufferType;
-import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.SimpleCachedBufferPool;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -46,7 +45,7 @@ import sun.nio.ch.DirectBuffer;
 public class DirectIOSegment extends CommitLogSegment
 {
     private final int fsBlockSize;
-    private final int fsBlockRemainderMask;
+    private final ByteBuffer tailBlock;
 
     // Needed to track number of bytes written to disk in multiple of page size.
     long lastWritten = 0;
@@ -66,7 +65,7 @@ public class DirectIOSegment extends CommitLogSegment
         buffer.putInt(firstSync + 4, 0);
 
         this.fsBlockSize = fsBlockSize;
-        this.fsBlockRemainderMask = fsBlockSize - 1;
+        this.tailBlock = ByteBuffer.allocateDirect(2 * fsBlockSize - 1).alignedSlice(fsBlockSize);
     }
 
     @Override
@@ -104,15 +103,11 @@ public class DirectIOSegment extends CommitLogSegment
 
             // lastSyncedOffset is synced to disk. Align lastSyncedOffset to start of its block
             // and nextMarker to end of its block to avoid write errors.
-            int flushPosition = lastSyncedOffset;
+            int flushPosition = lastSyncedOffset & -fsBlockSize;
             ByteBuffer duplicate = buffer.duplicate();
 
-            // Aligned file position if not aligned to start of a block.
-            if ((flushPosition & fsBlockRemainderMask) != 0)
-            {
-                flushPosition = flushPosition & -fsBlockSize;
-                channel.position(flushPosition);
-            }
+            // A failed write may have moved the file position, so set it.
+            channel.position(flushPosition);
             duplicate.position(flushPosition);
 
             int flushLimit = nextMarker;
@@ -120,9 +115,24 @@ public class DirectIOSegment extends CommitLogSegment
             // Align last byte to end of block
             flushLimit = (flushLimit + fsBlockSize - 1) & -fsBlockSize;
 
-            duplicate.limit(flushLimit);
-
-            channel.write(duplicate);
+            // Mutations allocated after nextMarker may still be copying into the last block. Write that block
+            // from a private copy: filesystems that checksum the caller's buffer (ZFS) fail a direct write
+            // whose source changes while it is in flight.
+            int tailStart = nextMarker & -fsBlockSize;
+            if (tailStart == flushLimit)
+            {
+                duplicate.limit(flushLimit);
+                FileUtils.writeFully(channel, duplicate);
+            }
+            else
+            {
+                duplicate.limit(tailStart);
+                tailBlock.clear();
+                tailBlock.put(buffer.duplicate().limit(flushLimit).position(tailStart)).flip();
+                ByteBuffer[] buffers = { duplicate, tailBlock };
+                while (tailBlock.hasRemaining())
+                    channel.write(buffers);
+            }
 
             // Direct I/O always writes flushes in block size and writes more than the flush size.
             // File size on disk will always multiple of block size and taking this into account
@@ -152,6 +162,7 @@ public class DirectIOSegment extends CommitLogSegment
         {
             manager.getBufferPool().releaseBuffer(buffer);
             super.internalClose();
+            FileUtils.clean((ByteBuffer) ((DirectBuffer) tailBlock).attachment());
         }
         finally
         {
@@ -165,7 +176,7 @@ public class DirectIOSegment extends CommitLogSegment
 
         public DirectIOSegmentBuilder(AbstractCommitLogSegmentManager segmentManager)
         {
-            this(segmentManager, FileUtils.getBlockSize(new File(segmentManager.storageDirectory)));
+            this(segmentManager, FileUtils.getBlockSize(segmentManager.storageDirectory));
         }
 
         @VisibleForTesting

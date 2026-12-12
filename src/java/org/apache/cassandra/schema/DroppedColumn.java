@@ -22,13 +22,16 @@ import java.io.IOException;
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Objects;
 
+import org.apache.cassandra.cql3.CQL3Type;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.tcm.serialization.UDTAndFunctionsAwareMetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
 
+import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 import static org.apache.cassandra.db.TypeSizes.sizeof;
-
 
 public final class DroppedColumn
 {
@@ -37,10 +40,23 @@ public final class DroppedColumn
     public final ColumnMetadata column;
     public final long droppedTime; // drop timestamp, in microseconds, yet with millisecond granularity
 
+    /**
+     * Creates a new dropped column record.
+     *
+     * @param column the metadata for the dropped column. This <b>must</b> be a dropped metadata, that is we should
+     * have {@code column.isDropped() == true}.
+     * @param droppedTime the time at which the column was dropped, in microseconds.
+     */
     public DroppedColumn(ColumnMetadata column, long droppedTime)
     {
+        assert column.isDropped() : column.debugString() + " should be dropped";
         this.column = column;
         this.droppedTime = droppedTime;
+    }
+
+    public DroppedColumn withNewKeyspace(String newKeyspace, Types udts)
+    {
+        return new DroppedColumn(column.withNewKeyspace(newKeyspace, udts), droppedTime);
     }
 
     @Override
@@ -61,6 +77,15 @@ public final class DroppedColumn
     public int hashCode()
     {
         return Objects.hashCode(column, droppedTime);
+    }
+
+    public String toCQLString()
+    {
+        return String.format("DROPPED COLUMN RECORD %s %s%s USING TIMESTAMP %d",
+                             column.name.toCQLString(),
+                             column.type.asCQL3Type().toSchemaString(),
+                             column.isStatic() ? " static" : "",
+                             droppedTime);
     }
 
     @Override
@@ -88,6 +113,42 @@ public final class DroppedColumn
         {
             return sizeof(t.droppedTime)
                    + ColumnMetadata.serializer.serializedSize(t.column, version);
+        }
+    }
+
+    /**
+     * A parsed dropped column record (from CREATE TABLE ... WITH DROPPED COLUMN RECORD ...).
+     */
+    public static final class Raw
+    {
+        private final ColumnIdentifier name;
+        private final CQL3Type.Raw type;
+        private final boolean isStatic;
+        private final long timestamp;
+
+        public Raw(ColumnIdentifier name, CQL3Type.Raw type, boolean isStatic, long timestamp)
+        {
+            this.name = name;
+            this.type = type;
+            this.isStatic = isStatic;
+            this.timestamp = timestamp;
+        }
+
+        public DroppedColumn prepare(String keyspace, String table, Types types)
+        {
+            ColumnMetadata.Kind kind = isStatic ? ColumnMetadata.Kind.STATIC : ColumnMetadata.Kind.REGULAR;
+            AbstractType<?> parsedType = type.prepare(keyspace, types).getType();
+            if (parsedType.referencesUserTypes())
+                throw invalidRequest("Invalid type %s for DROPPED COLUMN RECORD on %s: dropped column types should "
+                                     + "not have user types", type, name);
+
+            ColumnMetadata droppedColumn = ColumnMetadata.droppedColumn(keyspace,
+                                                                        table,
+                                                                        name,
+                                                                        parsedType,
+                                                                        kind, 
+                                                                        null);
+            return new DroppedColumn(droppedColumn, timestamp);
         }
     }
 }

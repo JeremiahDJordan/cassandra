@@ -17,10 +17,12 @@
  */
 package org.apache.cassandra.repair;
 
+import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -33,6 +35,7 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 import com.codahale.metrics.Timer;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -40,6 +43,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
+import com.google.common.util.concurrent.SettableFuture;
 
 import org.apache.commons.lang3.time.DurationFormatUtils;
 import org.slf4j.Logger;
@@ -69,7 +73,6 @@ import org.apache.cassandra.repair.messages.RepairOption;
 import org.apache.cassandra.repair.state.CoordinatorState;
 import org.apache.cassandra.repair.state.ParticipateState;
 import org.apache.cassandra.schema.SchemaConstants;
-import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.ActiveRepairService.ParentRepairStatus;
@@ -81,6 +84,7 @@ import org.apache.cassandra.tracing.TraceState;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
@@ -99,6 +103,7 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
 {
     private static final Logger logger = LoggerFactory.getLogger(RepairCoordinator.class);
 
+    private final SettableFuture<?> result = SettableFuture.create();
     private static final AtomicInteger THREAD_COUNTER = new AtomicInteger(1);
 
     public final CoordinatorState state;
@@ -110,6 +115,17 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
     private final AtomicReference<Throwable> firstError = new AtomicReference<>(null);
     final SharedContext ctx;
     final Scheduler validationScheduler;
+
+    /**
+     * Appends " [entityId: &lt;id&gt;, repairType: &lt;type&gt;]" to the given message when entityId is set in options,
+     * or returns the message unchanged otherwise.
+     */
+    private String withEntityContext(String message)
+    {
+        if (state.options.getEntityId() == null)
+            return message;
+        return message + " [entityId: " + state.options.getEntityId() + ", repairType: " + state.options.getRepairType() + "]";
+    }
 
     private TraceState traceState;
 
@@ -167,19 +183,23 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
     public void notifyError(Throwable error)
     {
         // exception should be ignored
-        if (error instanceof SomeRepairFailedException)
+        if (Throwables.anyCauseMatches(error, t -> t instanceof SomeRepairFailedException))
             return;
 
+        // warn-level failures (e.g. remote validation failure, prepare phase aborted) are expected
+        // degraded-repair outcomes and should not be logged as errors
         if (Throwables.anyCauseMatches(error, RepairException::shouldWarn))
         {
-            logger.warn("Repair {} aborted: {}", state.id, error.getMessage());
-            if (logger.isDebugEnabled())
-                logger.debug("Repair {} aborted: ", state.id, error);
+            logger.warn(withEntityContext("Repair {} failed:"), state.id, error);
+            StorageMetrics.repairExceptions.inc();
+            String errorMessage = String.format("Repair command #%d failed with error %s", state.cmd, error.getMessage());
+            fireProgressEvent(jmxEvent(ProgressEventType.ERROR, errorMessage));
+            firstError.compareAndSet(null, error);
+            maybeStoreParentRepairFailure(error);
+            return;
         }
-        else
-        {
-            logger.error("Repair {} failed:", state.id, error);
-        }
+
+        logger.error(withEntityContext("Repair {} failed:"), state.id, error);
 
         StorageMetrics.repairExceptions.inc();
         String errorMessage = String.format("Repair command #%d failed with error %s", state.cmd, error.getMessage());
@@ -206,6 +226,8 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
 
     private void success(String msg)
     {
+        result.set(null);
+
         state.phase.success(msg);
         fireProgressEvent(jmxEvent(ProgressEventType.SUCCESS, msg));
         ctx.repair().recordRepairStatus(state.cmd, ActiveRepairService.ParentRepairStatus.COMPLETED,
@@ -220,6 +242,8 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
             Throwable error = firstError.get();
             reason = error != null ? error.toString() : "Some repair failed";
         }
+        result.setException(new RuntimeException(reason));
+
         state.phase.fail(reason);
         ParticipateState p = ctx.repair().participate(state.id);
         if (p != null)
@@ -252,7 +276,7 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
         }
 
         fireProgressEvent(jmxEvent(ProgressEventType.COMPLETE, msg));
-        logger.info(state.options.getPreviewKind().logPrefix(state.id) + msg);
+        logger.info("{}, {}", state.options.getPreviewKind().logPrefix(state.id), withEntityContext(msg));
 
         ctx.repair().removeParentRepairSession(state.id);
         TraceState localState = traceState;
@@ -271,6 +295,11 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
         }
 
         Keyspace.open(state.keyspace).metric.repairTime.update(durationMillis, TimeUnit.MILLISECONDS);
+    }
+
+    public java.util.concurrent.Future<?> getResult()
+    {
+        return result;
     }
 
     public void run()
@@ -371,7 +400,7 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
         for (ColumnFamilyStore cfs : columnFamilyStores)
             cfsb.append(", ").append(cfs.getKeyspaceName()).append(".").append(cfs.name);
 
-        TimeUUID sessionId = Tracing.instance.newSession(Tracing.TraceType.REPAIR);
+        TimeUUID sessionId = Tracing.instance.newSession(ClientState.forInternalCalls(), Tracing.TraceType.REPAIR);
         TraceState traceState = Tracing.instance.begin("repair", ImmutableMap.of("keyspace", state.keyspace, "columnFamilies",
                                                                                  cfsb.substring(2)));
         traceState.enableActivityNotification(tag);
@@ -384,8 +413,8 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
 
     private void notifyStarting()
     {
-        String message = String.format("Starting repair command #%d (%s), repairing keyspace %s with %s", state.cmd, state.id, state.keyspace,
-                                       state.options);
+        String message = withEntityContext(String.format("Starting repair command #%d (%s), repairing keyspace %s with %s",
+                                                         state.cmd, state.id, state.keyspace, state.options));
         logger.info(message);
         Tracing.traceRepair(message);
         fireProgressEvent(jmxEvent(ProgressEventType.START, message));
@@ -393,6 +422,10 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
 
     private NeighborsAndRanges getNeighborsAndRanges() throws RepairException
     {
+        // if it's offline service, don't check token metadata and storage service.
+        if (state.options.isOfflineService())
+            return createNeighbordAndRangesForOfflineService(state.options);
+
         Set<InetAddressAndPort> allNeighbors = new HashSet<>();
         Set<InetAddressAndPort> includeNeighbors = new HashSet<>();
         List<CommonRange> commonRanges = new ArrayList<>();
@@ -417,11 +450,13 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
                                                                              state.options.getDataCenters(),
                                                                              specificHosts);
 
+            // local RF = 1 or given range is not part of local range, neighbors would be empty.
             if (includeForRange.isEmpty())
             {
                 if (state.options.ignoreUnreplicatedKeyspaces())
                 {
-                    logger.info("{} Found no neighbors for range {} for {} - ignoring since repairing with --ignore-unreplicated-keyspaces", state.id, range, state.keyspace);
+                    logger.info(withEntityContext("{} Found no neighbors for range {} for {} - ignoring since repairing with --ignore-unreplicated-keyspaces"),
+                                state.id, range, state.keyspace);
                     continue;
                 }
                 else if (isMeta && !isCMS)
@@ -466,11 +501,41 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
         return new NeighborsAndRanges(shouldExcludeDeadParticipants, includeNeighbors.containsAll(allNeighbors), includeNeighbors, commonRanges);
     }
 
+    @VisibleForTesting
+    public static NeighborsAndRanges createNeighbordAndRangesForOfflineService(RepairOption options)
+    {
+        Preconditions.checkArgument(!options.getHosts().isEmpty(), "There should be at least 1 host when repairing via offline service");
+        Preconditions.checkArgument(!options.getRanges().isEmpty(), "Token ranges must be specified when repairing via offline service. " +
+                                                                    "Please specify at least one token range which all hosts have in common.");
+
+        Set<InetAddressAndPort> allNeighbors = new HashSet<>();
+        List<CommonRange> commonRanges = new ArrayList<>();
+
+        for (String host : options.getHosts())
+        {
+            try
+            {
+                InetAddressAndPort endpoint = InetAddressAndPort.getByName(host.trim());
+                if (!endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
+                    allNeighbors.add(endpoint);
+            }
+            catch (UnknownHostException e)
+            {
+                throw new IllegalArgumentException("Unknown host specified " + host, e);
+            }
+        }
+
+        Preconditions.checkArgument(!allNeighbors.isEmpty(), "There should be at least 1 neighbor when repairing via offline service");
+
+        commonRanges.add(new CommonRange(allNeighbors, Collections.emptySet(), options.getRanges()));
+        return new NeighborsAndRanges(false, allNeighbors, commonRanges);
+    }
+
     private void maybeStoreParentRepairStart(String[] cfnames)
     {
         if (!state.options.isPreview())
         {
-            SystemDistributedKeyspace.startParentRepair(state.id, state.keyspace, cfnames, state.options);
+            RepairProgressReporter.instance.onParentRepairStarted(state.id, state.keyspace, cfnames, state.options);
         }
     }
 
@@ -478,7 +543,7 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
     {
         if (!state.options.isPreview())
         {
-            SystemDistributedKeyspace.successfulParentRepair(state.id, successfulRanges);
+            RepairProgressReporter.instance.onParentRepairSucceeded(state.id, successfulRanges);
         }
     }
 
@@ -486,7 +551,7 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
     {
         if (!state.options.isPreview())
         {
-            SystemDistributedKeyspace.failParentRepair(state.id, error);
+            RepairProgressReporter.instance.onParentRepairFailed(state.id, error);
         }
     }
 

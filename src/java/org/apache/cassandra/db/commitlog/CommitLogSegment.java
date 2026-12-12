@@ -54,10 +54,10 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.IntegerInterval;
 import org.apache.cassandra.utils.SyncUtil;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.WaitQueue;
 
-import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.apache.cassandra.utils.FBUtilities.updateChecksumInt;
 import static org.apache.cassandra.utils.concurrent.WaitQueue.newWaitQueue;
 
@@ -68,8 +68,6 @@ import static org.apache.cassandra.utils.concurrent.WaitQueue.newWaitQueue;
  */
 public abstract class CommitLogSegment
 {
-    private final static long idBase;
-
     private volatile CDCState cdcState = CDCState.PERMITTED;
     public enum CDCState
     {
@@ -78,19 +76,6 @@ public abstract class CommitLogSegment
         CONTAINS
     }
     final Object cdcStateLock = new Object();
-
-    private final static AtomicInteger nextId = new AtomicInteger(1);
-    private static long replayLimitId;
-    static
-    {
-        long maxId = Long.MIN_VALUE;
-        for (File file : new File(DatabaseDescriptor.getCommitLogLocation()).tryList())
-        {
-            if (CommitLogDescriptor.isValid(file.name()))
-                maxId = Math.max(CommitLogDescriptor.fromFileName(file.name()).id, maxId);
-        }
-        replayLimitId = idBase = Math.max(currentTimeMillis(), maxId + 1);
-    }
 
     // The commit log entry overhead in bytes (int: length + int: head checksum + int: tail checksum)
     public static final int ENTRY_OVERHEAD_SIZE = 4 + 4 + 4;
@@ -120,6 +105,16 @@ public abstract class CommitLogSegment
     // No need to be volatile as writes are protected by appendOrder barrier.
     private int endOfBuffer;
 
+    // The end of a section whose write failed, or -1. The next sync writes that section first, so that the sync
+    // marker reserved for it is not left blank inside a later section.
+    private int unwrittenSectionEnd = -1;
+
+    // Set once sync has discarded the unused tail, so that a sync retried after a failure still closes the segment.
+    private boolean closing;
+
+    // Set once a flush has synced the directory, which holds the new segment file's entry.
+    private boolean directorySynced;
+
     // a signal for writers to wait on to confirm the log message they provided has been written to disk
     private final WaitQueue syncComplete = newWaitQueue();
 
@@ -141,11 +136,6 @@ public abstract class CommitLogSegment
 
     public final CommitLogDescriptor descriptor;
 
-    static long getNextId()
-    {
-        return idBase + nextId.getAndIncrement();
-    }
-
     /**
      * Constructs a new segment file.
      */
@@ -153,7 +143,7 @@ public abstract class CommitLogSegment
     {
         this.manager = manager;
 
-        id = getNextId();
+        id = manager.getNextId();
         descriptor = new CommitLogDescriptor(id,
                                              manager.getConfiguration().getCompressorClass(),
                                              manager.getConfiguration().getEncryptionContext());
@@ -168,8 +158,15 @@ public abstract class CommitLogSegment
             throw new FSWriteError(e, logFile);
         }
 
-        SyncUtil.trySyncDir(logFile.parent());
-        this.buffer = createBuffer();
+        try
+        {
+            this.buffer = createBuffer();
+        }
+        catch (Throwable t)
+        {
+            Throwables.perform(t, channel::close, () -> FileUtils.deleteWithConfirm(logFile));
+            throw t;
+        }
     }
 
     /**
@@ -224,20 +221,6 @@ public abstract class CommitLogSegment
             opGroup.close();
             throw t;
         }
-    }
-
-    static boolean shouldReplay(String name)
-    {
-        return CommitLogDescriptor.fromFileName(name).id < replayLimitId;
-    }
-
-    /**
-     * FOR TESTING PURPOSES.
-     */
-    @VisibleForTesting
-    public static void resetReplayLimit()
-    {
-        replayLimitId = getNextId();
     }
 
     // allocate bytes in the segment, or return -1 if not enough space
@@ -310,8 +293,14 @@ public abstract class CommitLogSegment
             throw new IllegalStateException("commit log header has not been written");
         assert lastMarkerOffset >= lastSyncedOffset : String.format("commit log segment positions are incorrect: last marked = %d, last synced = %d",
                                                                     lastMarkerOffset, lastSyncedOffset);
+        if (unwrittenSectionEnd >= 0)
+        {
+            write(lastMarkerOffset, unwrittenSectionEnd);
+            lastMarkerOffset = unwrittenSectionEnd;
+            unwrittenSectionEnd = -1;
+        }
         // check we have more work to do
-        final boolean needToMarkData = allocatePosition.get() > lastMarkerOffset + SYNC_MARKER_SIZE;
+        final boolean needToMarkData = !closing && allocatePosition.get() > lastMarkerOffset + SYNC_MARKER_SIZE;
         final boolean hasDataToFlush = lastSyncedOffset != lastMarkerOffset;
         if (!(needToMarkData || hasDataToFlush))
             return;
@@ -321,7 +310,6 @@ public abstract class CommitLogSegment
         // succeeded in the previous sync.
         assert buffer != null;  // Only close once.
 
-        boolean close = false;
         int startMarker = lastMarkerOffset;
         int nextMarker, sectionEnd;
         if (needToMarkData)
@@ -333,7 +321,7 @@ public abstract class CommitLogSegment
             {
                 // Ensure no more of this CLS is writeable, and mark ourselves for closing.
                 discardUnusedTail();
-                close = true;
+                closing = true;
 
                 // We use the buffer size as the synced position after a close instead of the end of the actual data
                 // to make sure we only close the buffer once.
@@ -342,33 +330,38 @@ public abstract class CommitLogSegment
             }
             // Wait for mutations to complete as well as endOfBuffer to have been written.
             waitForModifications();
-            sectionEnd = close ? endOfBuffer : nextMarker;
+            sectionEnd = closing ? endOfBuffer : nextMarker;
 
             // Possibly perform compression or encryption and update the chained markers
+            unwrittenSectionEnd = sectionEnd;
             write(startMarker, sectionEnd);
             lastMarkerOffset = sectionEnd;
+            unwrittenSectionEnd = -1;
         }
         else
         {
             // note: we don't need to waitForModifications() as, once we get to this block, we are only doing the flush
             // and any mutations have already been fully written into the segment (as we wait for it in the previous block).
-            nextMarker = lastMarkerOffset;
-            sectionEnd = nextMarker;
+            nextMarker = closing ? buffer.capacity() : lastMarkerOffset;
+            sectionEnd = lastMarkerOffset;
         }
 
 
-        if (flush || close)
+        if (flush || closing)
         {
+            // Here rather than when the segment is created, so that the allocation of segments does not wait for it.
+            if (!directorySynced)
+                directorySynced = SyncUtil.trySyncDir(logFile.parent());
             try (Timer.Context ignored = CommitLog.instance.metrics.waitingOnFlush.time())
             {
                 flush(startMarker, sectionEnd);
             }
             
             if (cdcState == CDCState.CONTAINS)
-                writeCDCIndexFile(descriptor, sectionEnd, close);
+                writeCDCIndexFile(descriptor, sectionEnd, closing);
             lastSyncedOffset = lastMarkerOffset = nextMarker;
 
-            if (close)
+            if (closing)
                 internalClose();
 
             syncComplete.signalAll();
@@ -437,6 +430,17 @@ public abstract class CommitLogSegment
         if (deleteFile)
             FileUtils.deleteWithConfirm(logFile);
         manager.addSize(-onDiskSize());
+    }
+
+    /**
+     * Closes and deletes a segment whose creation failed with {@code cause}, adding any failure to do so to it.
+     */
+    void abortCreation(Throwable cause)
+    {
+        Throwables.perform(cause,
+                           this::internalClose,
+                           () -> FileUtils.deleteWithConfirm(logFile),
+                           () -> manager.addSize(-onDiskSize()));
     }
 
     /**

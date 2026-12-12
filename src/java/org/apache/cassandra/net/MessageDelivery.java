@@ -122,7 +122,7 @@ public interface MessageDelivery
 
     public default void respondWithFailure(RequestFailure reason, Message<?> message)
     {
-        send(Message.failureResponse(message.id(), message.expiresAtNanos(), reason), message.respondTo());
+        send(Message.failureResponse(message.id(), message.expiresAtNanos(), reason, message.verb()), message.respondTo());
     }
 
     interface OnResult<T>

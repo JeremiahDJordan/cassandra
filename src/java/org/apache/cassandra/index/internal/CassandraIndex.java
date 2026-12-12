@@ -23,14 +23,17 @@ package org.apache.cassandra.index.internal;
 import java.nio.ByteBuffer;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.List;
+import java.util.HashSet;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
 import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -38,8 +41,8 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
-import org.apache.cassandra.db.CBuilder;
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringBuilder;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ClusteringPrefix;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -53,7 +56,9 @@ import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.db.marshal.AbstractType;
@@ -76,15 +81,22 @@ import org.apache.cassandra.index.internal.keys.KeysSearcher;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.ReducingKeyIterator;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.Refs;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.CESSATION_WAIT_SECONDS;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 /**
  * Index implementation which indexes the values for a single column in the base
@@ -102,10 +114,15 @@ public abstract class CassandraIndex implements Index
     protected ColumnMetadata indexedColumn;
     protected CassandraIndexFunctions functions;
 
+    private final RequestTracker requestTracker;
+    private final Context sensorContext;
+
     protected CassandraIndex(ColumnFamilyStore baseCfs, IndexMetadata indexDef)
     {
         this.baseCfs = baseCfs;
         setMetadata(indexDef);
+        this.requestTracker = RequestTracker.instance;
+        this.sensorContext = Context.from(baseCfs.metadata());
     }
 
     /**
@@ -129,9 +146,9 @@ public abstract class CassandraIndex implements Index
      * @param path from the base data being indexed
      * @return a clustering prefix to be used to insert into the index table
      */
-    protected abstract <T> CBuilder buildIndexClusteringPrefix(ByteBuffer partitionKey,
-                                                           ClusteringPrefix<T> prefix,
-                                                           CellPath path);
+    protected abstract <T> ClusteringBuilder buildIndexClusteringPrefix(ByteBuffer partitionKey,
+                                                                        ClusteringPrefix<T> prefix,
+                                                                        CellPath path);
 
     /**
      * Used at search time to convert a row in the index table into a simple struct containing the values required
@@ -239,7 +256,7 @@ public abstract class CassandraIndex implements Index
     @Override
     public void validate(ReadCommand command) throws InvalidRequestException
     {
-        Optional<RowFilter.Expression> target = getTargetExpression(command.rowFilter().getExpressions());
+        Optional<RowFilter.Expression> target = getTargetExpression(command.rowFilter());
 
         if (target.isPresent())
         {
@@ -294,23 +311,29 @@ public abstract class CassandraIndex implements Index
 
     public long getEstimatedResultRows()
     {
-        return indexCfs.getMeanRowCount();
+        return indexCfs.getMeanRowsPerPartition();
     }
 
     public RowFilter getPostIndexQueryFilter(RowFilter filter)
     {
-        return getTargetExpression(filter.getExpressions()).map(filter::without)
-                                                           .orElse(filter);
+        // This index doesn't support disjunctions, so if the query has any, we simply apply the entire filter.
+        return filter.containsDisjunctions() ? filter : getTargetExpression(filter).map(filter::without).orElse(filter);
     }
 
-    private Optional<RowFilter.Expression> getTargetExpression(List<RowFilter.Expression> expressions)
+    private Optional<RowFilter.Expression> getTargetExpression(RowFilter rowFilter)
     {
-        return expressions.stream().filter(this::supportsExpression).findFirst();
+        // This index doesn't support disjunctions, so we only consider the top-level AND expressions.
+        for (RowFilter.Expression expression : rowFilter.withoutDisjunctions().expressions())
+        {
+            if (supportsExpression(expression))
+                return Optional.of(expression);
+        }
+        return Optional.empty();
     }
 
     public Index.Searcher searcherFor(ReadCommand command)
     {
-        Optional<RowFilter.Expression> target = getTargetExpression(command.rowFilter().getExpressions());
+        Optional<RowFilter.Expression> target = getTargetExpression(command.rowFilter());
 
         if (target.isPresent())
         {
@@ -346,7 +369,7 @@ public abstract class CassandraIndex implements Index
                 break;
             case REGULAR:
                 if (update.columns().regulars.contains(indexedColumn))
-                    validateRows(update);
+                    validateRows(update.rows());
                 break;
             case STATIC:
                 if (update.columns().statics.contains(indexedColumn))
@@ -360,7 +383,7 @@ public abstract class CassandraIndex implements Index
                               final long nowInSec,
                               final WriteContext ctx,
                               final IndexTransaction.Type transactionType,
-                              Memtable memtable)
+                              final Memtable memtable)
     {
         /*
          * Indexes on regular and static columns (the non primary-key ones) only care about updates with live
@@ -465,6 +488,11 @@ public abstract class CassandraIndex implements Index
                        cell,
                        LivenessInfo.withExpirationTime(cell.timestamp(), cell.ttl(), cell.localDeletionTime()),
                        ctx);
+
+                RequestSensors sensors = requestTracker.get();
+                if (sensors != null)
+                    // estimate the size of the index entry as the data size of the cell before indexing
+                    sensors.incrementSensor(sensorContext, Type.INDEX_WRITE_BYTES, cell.dataSize());
             }
 
             private void removeCells(Clustering<?> clustering, Iterable<Cell<?>> cells)
@@ -497,8 +525,8 @@ public abstract class CassandraIndex implements Index
 
             private LivenessInfo getPrimaryKeyIndexLiveness(Row row)
             {
-                long timestamp = row.primaryKeyLivenessInfo().timestamp();
-                int ttl = row.primaryKeyLivenessInfo().ttl();
+                LivenessInfo liveness = row.primaryKeyLivenessInfo();
+                long timestamp = liveness.timestamp();
                 for (Cell<?> cell : row.cells())
                 {
                     long cellTimestamp = cell.timestamp();
@@ -508,7 +536,11 @@ public abstract class CassandraIndex implements Index
                             timestamp = cellTimestamp;
                     }
                 }
-                return LivenessInfo.create(timestamp, ttl, nowInSec);
+                LivenessInfo indexLiveness = LivenessInfo.create(timestamp, liveness.ttl(), nowInSec);
+                // the row's expiration can be later than the limit of this node, if a node with a later limit set it
+                return indexLiveness.isExpiring() && liveness.localExpirationTime() > indexLiveness.localExpirationTime()
+                       ? LivenessInfo.withExpirationTime(timestamp, liveness.ttl(), liveness.localExpirationTime())
+                       : indexLiveness;
             }
         };
     }
@@ -603,7 +635,7 @@ public abstract class CassandraIndex implements Index
     private void validateClusterings(PartitionUpdate update) throws InvalidRequestException
     {
         assert indexedColumn.isClusteringColumn();
-        for (Row row : update)
+        for (Row row : update.rows())
             validateIndexedValue(getIndexedValue(null, row.clustering(), null));
     }
 
@@ -676,12 +708,47 @@ public abstract class CassandraIndex implements Index
     {
         // interrupt in-progress compactions
         Collection<ColumnFamilyStore> cfss = Collections.singleton(indexCfs);
-        CompactionManager.instance.interruptCompactionForCFs(cfss, (sstable) -> true, true);
-        CompactionManager.instance.waitForCessation(cfss, (sstable) -> true);
+        CompactionManager.instance.interruptCompactionForCFs(cfss, (sstable) -> true, true, TableOperation.StopTrigger.INVALIDATE_INDEX);
+        CompactionManager.instance.waitForCessation(cfss, (sstable) -> true, true, TableOperation.StopTrigger.INVALIDATE_INDEX);
         Keyspace.writeOrder.awaitNewBarrier();
         indexCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_REMOVED);
         indexCfs.readOrdering.awaitNewBarrier();
         indexCfs.invalidate();
+        // stop the compactions scheduled or started since the first interruption (e.g. after the flush) and wait for
+        // their files to be deleted, so that an index re-created with the same name doesn't load them from the same
+        // directory
+        CompactionManager.instance.active.cancelScheduledTasksAffecting(cfss, (sstable) -> true, TableOperation.StopTrigger.INVALIDATE_INDEX);
+        CompactionManager.instance.interruptCompactionForCFs(cfss, (sstable) -> true, true, TableOperation.StopTrigger.INVALIDATE_INDEX);
+        waitForSSTablesDeleted();
+    }
+
+    /**
+     * Waits, at most for the cessation wait, for the transactions of the stopped compactions of the invalidated index
+     * table to drop and release its sstables, including the ones they wrote, which deletes their files, and then for the
+     * deletions queued so far. The transactions do that after they stop marking the sstables as compacting, and after
+     * the compactions stop counting as running.
+     */
+    private void waitForSSTablesDeleted()
+    {
+        long start = nanoTime();
+        long delay = TimeUnit.SECONDS.toNanos(CESSATION_WAIT_SECONDS.getInt(60));
+        // canonical, as in the sstable descriptors
+        Set<File> directories = new HashSet<>();
+        for (File directory : indexCfs.getDirectories().getCFDirectories())
+            directories.add(directory.toCanonical());
+        while (SSTableReader.hasGlobalReference(directories))
+        {
+            if (nanoTime() - start >= delay)
+            {
+                logger.warn("Timed out waiting for the sstables of {} to be released; an index created again with " +
+                            "the same name may load them", indexCfs.metadata);
+                return;
+            }
+            Uninterruptibles.sleepUninterruptibly(10, TimeUnit.MILLISECONDS);
+        }
+
+        if (!LifecycleTransaction.waitForDeletions(delay - (nanoTime() - start), TimeUnit.NANOSECONDS))
+            logger.warn("Timed out waiting for the deletions of the sstables of {}", indexCfs.metadata);
     }
 
     private boolean isBuilt()
@@ -761,7 +828,7 @@ public abstract class CassandraIndex implements Index
             TableMetadata.builder(baseCfsMetadata.keyspace, baseCfsMetadata.indexTableName(indexMetadata), baseCfsMetadata.id)
                          .kind(TableMetadata.Kind.INDEX)
                          .partitioner(new LocalPartitioner(indexedValueType))
-                         .addPartitionKeyColumn(indexedColumn.name, isCompatible ? indexedColumn.type : utils.getIndexedPartitionKeyType(indexedColumn))
+                         .addPartitionKeyColumn(indexedColumn.name, isCompatible ? indexedValueType : utils.getIndexedValueType(indexedColumn))
                          .addClusteringColumn("partition_key", isCompatible ? baseCfsMetadata.partitioner.partitionOrdering() : indexedTablePartitionKeyType);
 
         // Adding clustering columns, which depends on the index type.

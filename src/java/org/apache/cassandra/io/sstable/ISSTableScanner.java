@@ -40,8 +40,9 @@ public interface ISSTableScanner extends UnfilteredPartitionIterator
     public long getBytesScanned();
     public Set<SSTableReader> getBackingSSTables();
     public boolean isFullRange();
+    public int level();
 
-    public static void closeAllAndPropagate(Collection<ISSTableScanner> scanners, Throwable throwable)
+    static Throwable closeAllAndPropagate(Collection<ISSTableScanner> scanners, Throwable throwable)
     {
         for (ISSTableScanner scanner: scanners)
         {
@@ -68,6 +69,6 @@ public interface ISSTableScanner extends UnfilteredPartitionIterator
             Throwables.throwIfUnchecked(throwable);
             throw new RuntimeException(throwable);
         }
-
+        return null;
     }
 }

@@ -28,6 +28,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -42,8 +43,6 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.ParameterizedClass;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.Token;
-import org.apache.cassandra.gms.FailureDetector;
-import org.apache.cassandra.gms.IFailureDetector;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -51,7 +50,6 @@ import org.apache.cassandra.locator.ReplicaLayout;
 import org.apache.cassandra.metrics.HintedHandoffMetrics;
 import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.service.StorageProxy;
-import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.MBeanWrapper;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -121,11 +119,11 @@ public final class HintsService implements HintsServiceMBean
 
     private HintsService()
     {
-        this(FailureDetector.instance);
+        this(HintsEndpointProvider.instance::isAlive);
     }
 
     @VisibleForTesting
-    HintsService(IFailureDetector failureDetector)
+    HintsService(Predicate<UUID> isAlive)
     {
         File hintsDirectory = DatabaseDescriptor.getHintsDirectory();
         int maxDeliveryThreads = DatabaseDescriptor.getMaxHintsDeliveryThreads();
@@ -137,7 +135,7 @@ public final class HintsService implements HintsServiceMBean
         bufferPool = new HintsBufferPool(bufferSize, writeExecutor::flushBuffer);
 
         isDispatchPaused = new AtomicBoolean(true);
-        dispatchExecutor = new HintsDispatchExecutor(hintsDirectory, maxDeliveryThreads, isDispatchPaused, failureDetector::isAlive);
+        dispatchExecutor = new HintsDispatchExecutor(hintsDirectory, maxDeliveryThreads, isDispatchPaused, isAlive);
 
         // periodically empty the current content of the buffers
         int flushPeriod = DatabaseDescriptor.getHintsFlushPeriodInMS();
@@ -189,6 +187,9 @@ public final class HintsService implements HintsServiceMBean
         if (isShutDown)
             throw new IllegalStateException("HintsService is shut down and can't accept new hints");
 
+        if (hostIds.isEmpty())
+            return;
+
         // we have to make sure that the HintsStore instances get properly initialized - otherwise dispatch will not trigger
         catalog.maybeLoadStores(hostIds);
 
@@ -213,8 +214,8 @@ public final class HintsService implements HintsServiceMBean
      */
     void writeForAllReplicas(Hint hint)
     {
-        String keyspaceName = hint.mutation.getKeyspaceName();
-        Token token = hint.mutation.key().getToken();
+        String keyspaceName = hint.mutation().getKeyspaceName();
+        Token token = hint.mutation().key().getToken();
 
         EndpointsForToken replicas = ReplicaLayout.forTokenWriteLiveAndDown(Keyspace.open(keyspaceName), token).all();
 
@@ -222,7 +223,7 @@ public final class HintsService implements HintsServiceMBean
         // than performing filters / translations 2x extra via Iterables.filter/transform
         List<UUID> hostIds = replicas.stream()
                 .filter(replica -> StorageProxy.shouldHint(replica, false))
-                .map(replica -> StorageService.instance.getHostIdForEndpoint(replica.endpoint()))
+                .map(replica -> HintsEndpointProvider.instance.hostForEndpoint(replica.endpoint()))
                 .collect(Collectors.toList());
 
         write(hostIds, hint);
@@ -410,7 +411,7 @@ public final class HintsService implements HintsServiceMBean
      */
     public void deleteAllHintsForEndpoint(InetAddressAndPort target)
     {
-        UUID hostId = StorageService.instance.getHostIdForEndpoint(target);
+        UUID hostId = HintsEndpointProvider.instance.hostForEndpoint(target);
         if (hostId == null)
             throw new IllegalArgumentException("Can't delete hints for unknown address " + target);
         catalog.deleteAllHints(hostId);
@@ -466,20 +467,35 @@ public final class HintsService implements HintsServiceMBean
     /**
      * Transfer all local hints to the hostId supplied by hostIdSupplier
      *
-     * Flushes the buffer to make sure all hints are on disk and closes the hint writers
-     * so we don't leave any hint files around.
+     * Waits for the transfer already running, if any, and for the dispatches in progress, flushes the buffer to
+     * make sure all hints are on disk and closes the hint writers so we don't leave any hint files around.
      *
-     * After that, we serially dispatch all the hints in the HintsCatalog.
+     * After that, we serially dispatch all the hints in the HintsCatalog. Hints written meanwhile (this node keeps
+     * coordinating writes during a decommission) are left for a later transfer, see
+     * {@link HintsDispatchExecutor#transfer}.
      *
      * If we fail delivering all hints, we will ask the hostIdSupplier for a new target host
      * and retry delivering any remaining hints there, once, with a delay of 10 seconds before retrying.
      *
      * @param hostIdSupplier supplier of stream target host ids. This is generally
      *                       the closest one according to the DynamicSnitch
-     * @return When this future is done, it either has streamed all hints to remote nodes or has failed with a proper
-     *         log message
+     * @return When this future is done, it either has delivered every hint present when the transfer started (see
+     *         {@link HintsDispatchExecutor#transfer}, hints may keep being written for as long as this node
+     *         coordinates) or has failed with a proper log message
      */
     public Future transferHints(Supplier<UUID> hostIdSupplier)
+    {
+        // unpause dispatch, or else the transfer would stop at its first file
+        resumeDispatch();
+
+        return dispatchExecutor.transfer(catalog, hostIdSupplier, this::flushAndCloseAllWriters);
+    }
+
+    /**
+     * Flushes the buffered hints to disk and closes all the writers, so that every hint written so far is in a
+     * file that can be dispatched.
+     */
+    private void flushAndCloseAllWriters()
     {
         Future flushFuture = writeExecutor.flushBufferPool(bufferPool);
         Future closeFuture = writeExecutor.closeAllWriters();
@@ -496,14 +512,6 @@ public final class HintsService implements HintsServiceMBean
         {
             throw new RuntimeException(e);
         }
-
-        // unpause dispatch, or else transfer() will return immediately
-        resumeDispatch();
-
-        // wait for the current dispatch session to end
-        catalog.stores().forEach(dispatchExecutor::completeDispatchBlockingly);
-
-        return dispatchExecutor.transfer(catalog, hostIdSupplier);
     }
 
     /**
@@ -516,6 +524,31 @@ public final class HintsService implements HintsServiceMBean
     public long findOldestHintTimestamp(UUID hostId)
     {
         return catalog.get(hostId).findOldestHintTimestamp();
+    }
+    
+    /**
+     * Get the total size in bytes of all the hints files on disk.
+     * @return total file size, in bytes
+     */
+    public long getTotalHintsSize()
+    {
+        return catalog.stores().mapToLong(HintsStore::getTotalFileSize).sum();
+    }
+
+    /**
+     * @return the number of all hint files on disk, including corrupted files
+     */
+    public int getTotalFilesNum()
+    {
+        return catalog.stores().mapToInt(HintsStore::getTotalFilesNum).sum();
+    }
+
+    /**
+     * @return the number of corrupted hint files on disk.
+     */
+    public int getCorruptedFilesNum()
+    {
+        return catalog.stores().mapToInt(HintsStore::getCorruptedFilesNum).sum();
     }
 
     HintsCatalog getCatalog()
@@ -535,5 +568,29 @@ public final class HintsService implements HintsServiceMBean
     public boolean isDispatchPaused()
     {
         return isDispatchPaused.get();
+    }
+
+    @VisibleForTesting
+    public HintsDispatchExecutor dispatcherExecutor()
+    {
+        return dispatchExecutor;
+    }
+
+    // used by CNDB
+    public void updateDispatcherConcurrency(int concurrency)
+    {
+        dispatchExecutor.updateDispatcherConcurrency(concurrency);
+    }
+
+    // used by CNDB
+    public int getDispatcherCorePoolSize()
+    {
+        return dispatchExecutor.getDispatcherCorePoolSize();
+    }
+
+    // used by CNDB
+    public int getDispatcherMaxPoolSize()
+    {
+        return dispatchExecutor.getDispatcherMaxPoolSize();
     }
 }

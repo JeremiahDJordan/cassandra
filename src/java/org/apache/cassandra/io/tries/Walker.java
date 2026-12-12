@@ -20,7 +20,6 @@ package org.apache.cassandra.io.tries;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.ByteBuffer;
-import java.util.Arrays;
 
 import javax.annotation.concurrent.NotThreadSafe;
 
@@ -30,6 +29,7 @@ import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.Rebufferer.BufferHolder;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
@@ -46,13 +46,14 @@ import org.apache.cassandra.utils.bytecomparable.ByteSource;
 public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
 {
     /** Value used to indicate a branch (e.g. lesser/greaterBranch) does not exist. */
-    public static final int NONE = TrieNode.NONE;
+    public static final int NONE = -1;
 
-    private final Rebufferer source;
+    protected final Rebufferer source;
     protected final long root;
 
     // State relating to current node.
     private BufferHolder bh;    // from Rebufferer
+    private boolean closed;
     private int offset;         // offset of current node within buf
     protected TrieNode nodeType;  // type of current node
     protected ByteBuffer buf;   // buffer containing the data
@@ -62,16 +63,17 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
     protected long greaterBranch;
     protected long lesserBranch;
 
-    // Version of the byte comparable conversion to use
-    public static final ByteComparable.Version BYTE_COMPARABLE_VERSION = ByteComparable.Version.OSS50;
+    // Version of the byte comparable conversion to use -- trie-based indices use the 6.0 conversion
+    public final ByteComparable.Version byteComparableVersion;
 
     /**
      * Creates a walker. Rebufferer must be aligned and with a buffer size that is at least 4k.
      */
-    public Walker(Rebufferer source, long root)
+    public Walker(Rebufferer source, long root, ByteComparable.Version version)
     {
         this.source = source;
         this.root = root;
+        this.byteComparableVersion = version;
         try
         {
             bh = source.rebuffer(root);
@@ -85,10 +87,22 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
         }
     }
 
+    /**
+     * Releases the current buffer and the rebufferer. Idempotent: calling it again has no effect.
+     */
     public void close()
     {
-        bh.release();
-        source.closeReader();
+        if (closed)
+            return;
+        closed = true;
+        try
+        {
+            bh.release();
+        }
+        finally
+        {
+            source.closeReader();
+        }
     }
 
     protected final void go(long position)
@@ -97,7 +111,9 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
         if (curOffset < 0 || curOffset >= buf.limit())
         {
             bh.release();
-            bh = Rebufferer.EMPTY; // prevents double release if the call below fails
+            // if the call below fails, neither release the holder again nor read from its buffer, which may be reused
+            bh = Rebufferer.EMPTY;
+            buf = bh.buffer();
             bh = source.rebuffer(position);
             buf = bh.buffer();
             curOffset = position - bh.offset();
@@ -203,7 +219,7 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
      */
     public int follow(ByteComparable key)
     {
-        ByteSource stream = key.asComparableBytes(BYTE_COMPARABLE_VERSION);
+        ByteSource stream = key.asComparableBytes(byteComparableVersion);
         go(root);
         while (true)
         {
@@ -228,7 +244,7 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
     {
         greaterBranch = NONE;
 
-        ByteSource stream = key.asComparableBytes(BYTE_COMPARABLE_VERSION);
+        ByteSource stream = key.asComparableBytes(byteComparableVersion);
         go(root);
         while (true)
         {
@@ -254,7 +270,7 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
     {
         lesserBranch = NONE;
 
-        ByteSource stream = key.asComparableBytes(BYTE_COMPARABLE_VERSION);
+        ByteSource stream = key.asComparableBytes(byteComparableVersion);
         go(root);
         while (true)
         {
@@ -284,7 +300,7 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
     {
         RESULT payload = null;
 
-        ByteSource stream = key.asComparableBytes(BYTE_COMPARABLE_VERSION);
+        ByteSource stream = key.asComparableBytes(byteComparableVersion);
         go(root);
         while (true)
         {
@@ -323,7 +339,7 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
         greaterBranch = NONE;
         lesserBranch = NONE;
 
-        ByteSource stream = key.asComparableBytes(BYTE_COMPARABLE_VERSION);
+        ByteSource stream = key.asComparableBytes(byteComparableVersion);
         go(root);
         while (true)
         {
@@ -353,7 +369,7 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
 
     public ByteComparable getMaxTerm()
     {
-        TransitionBytesCollector collector = new TransitionBytesCollector();
+        TransitionBytesCollector collector = new TransitionBytesCollector(byteComparableVersion);
         go(root);
         while (true)
         {
@@ -370,7 +386,7 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
 
     public ByteComparable getMinTerm()
     {
-        TransitionBytesCollector collector = new TransitionBytesCollector();
+        TransitionBytesCollector collector = new TransitionBytesCollector(byteComparableVersion);
         go(root);
         while (true)
         {
@@ -436,8 +452,14 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
 
     public static class TransitionBytesCollector
     {
+        private final ByteComparable.Version byteComparableVersion;
         protected byte[] bytes = new byte[32];
         protected int pos = 0;
+
+        public TransitionBytesCollector(ByteComparable.Version byteComparableVersion)
+        {
+            this.byteComparableVersion = byteComparableVersion;
+        }
 
         public void add(int b)
         {
@@ -456,17 +478,17 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
 
         public ByteComparable toByteComparable()
         {
-            if (pos <= 0)
+            if (pos < 0)
                 return null;
             byte[] value = new byte[pos];
             System.arraycopy(bytes, 0, value, 0, pos);
-            return v -> ByteSource.fixedLength(value, 0, value.length);
+            return ByteComparable.preencoded(byteComparableVersion, value, 0, value.length);
         }
 
         @Override
         public String toString()
         {
-            return String.format("[Bytes %s, pos %d]", Arrays.toString(bytes), pos);
+            return ByteBufferUtil.bytesToHex(ByteBuffer.wrap(bytes, 0, pos));
         }
     }
 }

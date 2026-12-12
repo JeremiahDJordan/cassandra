@@ -23,7 +23,6 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
@@ -34,10 +33,13 @@ import com.google.common.collect.ImmutableMap;
 
 import org.github.jamm.Unmetered;
 
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.partitions.Partition;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -50,6 +52,7 @@ public abstract class AbstractMemtable implements Memtable
     private static final AtomicLong nextId = new AtomicLong();
 
     private final AtomicReference<LifecycleTransaction> flushTransaction = new AtomicReference<>(null);
+    protected final AtomicLong liveDataSize = new AtomicLong(0);
     protected final AtomicLong currentOperations = new AtomicLong(0);
     protected final ColumnsCollector columnsCollector;
     protected final StatsCollector statsCollector = new StatsCollector();
@@ -57,6 +60,8 @@ public abstract class AbstractMemtable implements Memtable
     protected AtomicLong minTimestamp = new AtomicLong(Long.MAX_VALUE);
     // The smallest local deletion time for all partitions in this memtable
     protected AtomicLong minLocalDeletionTime = new AtomicLong(Long.MAX_VALUE);
+    // Whether some data of this memtable has a TTL
+    protected volatile boolean hasExpiringData;
     private final long id = nextId.accumulateAndGet(nanoTime(), (a, b) -> a >= b ? a + 1 : b);
     private volatile Map<Object, BiConsumer<Long, TableMetadata>> onFlush = ImmutableMap.of();
     // Note: statsCollector has corresponding statistics to the two above, but starts with an epoch value which is not
@@ -86,11 +91,35 @@ public abstract class AbstractMemtable implements Memtable
     }
 
     @Override
+    public Cell<?> getCellForKey(DecoratedKey partitionKey, Clustering<?> clustering, ColumnMetadata column)
+    {
+        var partition = getPartition(partitionKey);
+        if (partition == null)
+            return null;
+        var row = partition.getRow(clustering);
+        if (row == null)
+            return null;
+        return row.getCell(column);
+    }
+
+    @Override
+    public long getLiveDataSize()
+    {
+        return liveDataSize.get();
+    }
+    @Override
     public long operationCount()
     {
         return currentOperations.get();
     }
 
+    /**
+     * Returns the minTS if one available, otherwise NO_MIN_TIMESTAMP.
+     * 
+     * EncodingStats uses a synthetic epoch TS at 2015. We don't want to leak that (CASSANDRA-18118) so we return NO_MIN_TIMESTAMP instead.
+     * 
+     * @return The minTS or NO_MIN_TIMESTAMP if none available
+     */
     @Override
     public long getMemtableId()
     {
@@ -109,23 +138,17 @@ public abstract class AbstractMemtable implements Memtable
         return minLocalDeletionTime.get();
     }
 
+    @Override
+    public boolean hasExpiringData()
+    {
+        return hasExpiringData;
+    }
+
     protected static void updateMin(AtomicLong minTracker, long newValue)
     {
         while (true)
         {
             long existing = minTracker.get();
-            if (existing <= newValue)
-                break;
-            if (minTracker.compareAndSet(existing, newValue))
-                break;
-        }
-    }
-
-    protected static void updateMin(AtomicInteger minTracker, int newValue)
-    {
-        while (true)
-        {
-            int existing = minTracker.get();
             if (existing <= newValue)
                 break;
             if (minTracker.compareAndSet(existing, newValue))

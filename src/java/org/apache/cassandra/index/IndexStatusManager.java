@@ -36,7 +36,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ExecutorPlus;
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.exceptions.ReadFailureException;
@@ -47,13 +46,9 @@ import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.Endpoints;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
-import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.StorageService;
-import org.apache.cassandra.tcm.ClusterMetadata;
-import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
-import org.apache.cassandra.utils.JsonUtils;
 
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
 
@@ -89,11 +84,10 @@ public class IndexStatusManager
      * @param keyspace to be queried
      * @param indexQueryPlan index query plan used in the read command
      * @param level consistency level of read command
+     * @param queryableNonSucceeded collects the queryable endpoints whose indexes are not all built
      */
-    public <E extends Endpoints<E>> E filterForQuery(E liveEndpoints, Keyspace keyspace, Index.QueryPlan indexQueryPlan, ConsistencyLevel level)
+    public <E extends Endpoints<E>> E filterForQuery(E liveEndpoints, Keyspace keyspace, Index.QueryPlan indexQueryPlan, ConsistencyLevel level, Set<Replica> queryableNonSucceeded)
     {
-        // UNKNOWN states are transient/rare; only a few replicas should have this state at any time. See CASSANDRA-19400
-        Set<Replica> queryableNonSucceeded = new HashSet<>(4);
         Map<InetAddressAndPort, Index.Status> indexStatusMap = new HashMap<>();
 
         E queryableEndpoints = liveEndpoints.filter(replica -> {
@@ -117,10 +111,6 @@ public class IndexStatusManager
 
             return true;
         });
-
-        // deprioritize replicas with queryable but non-succeeded indexes
-        if (!queryableNonSucceeded.isEmpty() && queryableNonSucceeded.size() != queryableEndpoints.size())
-            queryableEndpoints = queryableEndpoints.sorted(Comparator.comparingInt(e -> queryableNonSucceeded.contains(e) ? 1 : -1));
 
         int initial = liveEndpoints.size();
         int filtered = queryableEndpoints.size();
@@ -150,6 +140,22 @@ public class IndexStatusManager
     }
 
     /**
+     * Move the endpoints that {@link #filterForQuery} found queryable but not all built behind the others,
+     * keeping the order within each group.
+     *
+     * @param queryableEndpoints endpoints returned by {@link #filterForQuery}, in any order
+     * @param queryableNonSucceeded the endpoints {@link #filterForQuery} collected as not all built
+     */
+    public static <E extends Endpoints<E>> E prioritizeForQuery(E queryableEndpoints, Set<Replica> queryableNonSucceeded)
+    {
+        // deprioritize replicas with queryable but non-succeeded indexes
+        if (!queryableNonSucceeded.isEmpty() && queryableNonSucceeded.size() != queryableEndpoints.size())
+            return queryableEndpoints.sorted(Comparator.comparingInt(e -> queryableNonSucceeded.contains(e) ? 1 : -1));
+
+        return queryableEndpoints;
+    }
+
+    /**
      * Recieve a new index status map from a peer. This will include the status for all the indexes on the peer.
      *
      * @param endpoint the {@link InetAddressAndPort} the index status map is coming from
@@ -164,7 +170,7 @@ public class IndexStatusManager
             if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
                 return;
 
-            Map<String, Index.Status> indexStatusMap = statusMapFromString(versionedValue);
+            Map<String, Index.Status> indexStatusMap = IndexStatusFormat.fromSerializedFormat(versionedValue.value);
 
             Map<String, Index.Status> oldStatus = peerIndexStatus.put(endpoint, indexStatusMap);
             Map<String, Index.Status> updated = updatedIndexStatuses(oldStatus, indexStatusMap);
@@ -177,42 +183,6 @@ public class IndexStatusManager
         {
             logger.error("Unable to parse index status: {}", e.getMessage());
         }
-    }
-
-    private Map<String, Index.Status> statusMapFromString(VersionedValue versionedValue)
-    {
-        Map<String, Object> peerStatus = JsonUtils.fromJsonMap(versionedValue.value);
-        Map<String, Index.Status> indexStatusMap = new HashMap<>();
-
-        for (Map.Entry<String, Object> endpointStatus : peerStatus.entrySet())
-        {
-            String keyspaceOrIndex = endpointStatus.getKey();
-            Object keyspaceOrIndexStatus = endpointStatus.getValue();
-
-            if (keyspaceOrIndexStatus instanceof String)
-            {
-                // This is the legacy format: (fully qualified index name -> enum string)
-                Index.Status status = Index.Status.valueOf(keyspaceOrIndexStatus.toString());
-                indexStatusMap.put(keyspaceOrIndex, status);
-            }
-            else if (keyspaceOrIndexStatus instanceof Map)
-            {
-                // This is the new format. (keyspace -> (index -> numeric enum code)) 
-                @SuppressWarnings("unchecked") 
-                Map<String, Integer> keyspaceIndexStatusMap = (Map<String, Integer>) keyspaceOrIndexStatus;
-
-                for (Map.Entry<String, Integer> indexStatus : keyspaceIndexStatusMap.entrySet())
-                {
-                    Index.Status status = Index.Status.fromCode(indexStatus.getValue());
-                    indexStatusMap.put(identifier(keyspaceOrIndex, indexStatus.getKey()), status);
-                }
-            }
-            else
-            {
-                throw new MarshalException("Invalid index status format: " + endpointStatus);
-            }
-        }
-        return indexStatusMap;
     }
 
     /**
@@ -241,13 +211,7 @@ public class IndexStatusManager
             // logged and this causes a number of dtests to fail.
             if (Gossiper.instance.isEnabled())
             {
-                // Versions 5.0.0 through 5.0.2 use a much more bloated format that duplicates keyspace names
-                // and writes full status names instead of their numeric codes. If the minimum cluster version is
-                // unknown or one of those 3 versions, continue to propagate the old format.
-                CassandraVersion minVersion = ClusterMetadata.current().directory.clusterMinVersion.cassandraVersion;
-
-                String newSerializedStatusMap = shouldWriteLegacyStatusFormat(minVersion) ? JsonUtils.writeAsJsonString(statusMap) 
-                                                                                          : toSerializedFormat(statusMap);
+                String newSerializedStatusMap = IndexStatusFormat.toSerializedFormat(statusMap);
 
                 statusPropagationExecutor.submit(() -> {
                     // schedule gossiper update asynchronously to avoid potential deadlock when another thread is holding
@@ -261,47 +225,6 @@ public class IndexStatusManager
         {
             logger.warn("Unable to propagate index status: {}", e.getMessage());
         }
-    }
-
-    private static boolean shouldWriteLegacyStatusFormat(CassandraVersion minVersion)
-    {
-        if (DatabaseDescriptor.getForceOptimizedIndexStatusFormat())
-            return false;
-
-        return minVersion == null || (minVersion.major == 5 && minVersion.minor == 0 && minVersion.patch < 3);
-    }
-
-    /**
-     * Serializes as a JSON string the status of the indexes in the provided map.
-     * <p> 
-     * For example, the map...
-     * <pre>
-     * {
-     *     ks1.cf1_idx1=FULL_REBUILD_STARTED,
-     *     ks1.cf1_idx2=FULL_REBUILD_STARTED,
-     *     system.PaxosUncommittedIndex=BUILD_SUCCEEDED
-     * }
-     * </pre>
-     * ...will be converted to the string...
-     * <pre>
-     * {
-     *     "system": {"PaxosUncommittedIndex": 3},
-     *     "ks1": {"cf1_idx1": 1, "cf1_idx2": 1}
-     * }
-     * </pre>
-     */
-    public static String toSerializedFormat(Map<String, Index.Status> indexStatusMap)
-    {
-        Map<String, Map<String, Integer>> serialized = new HashMap<>();
-
-        for (Map.Entry<String, Index.Status> e : indexStatusMap.entrySet())
-        {
-            String[] keyspaceAndIndex = e.getKey().split("\\.");
-            serialized.computeIfAbsent(keyspaceAndIndex[0], ignore -> new HashMap<>())
-                      .put(keyspaceAndIndex[1], e.getValue().code);
-        }
-
-        return JsonUtils.writeAsJsonString(serialized);
     }
 
     @VisibleForTesting

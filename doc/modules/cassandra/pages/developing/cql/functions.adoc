@@ -521,6 +521,43 @@ cqlsh> select format_time(val, 's', 'h') from ks.tb;
                            34.28 h
 ----
 
+[[index-functions]]
+===== Index functions
+
+====== `sai_analyze`
+
+The `sai_analyze` functions returns the tokens that a SAI index will generate for a certain text value. The arguments
+are that text value and the JSON configuration of the SAI analyzer. This JSON configuration is the same as the one used
+to create the SAI index. For example, this function call:
+
+[source,cql]
+----
+sai_analyze('johnny apples seedlings',
+             '{
+                 "tokenizer": {"name": "whitespace"}
+              }')
+----
+Will return `['johnny', 'apples', 'seedlings']`
+
+This other function call:
+[source,cql]
+----
+sai_analyze('johnny apples seedlings',
+             '{
+                 "tokenizer": {"name": "whitespace"},
+                 "filters": [{"name": "porterstem"}]
+              }')
+----
+Will return `['johnni', 'appl', 'seedl']`
+
+
+[[vector-functions]]
+===== Vector functions
+
+A number of functions to operate with vectors of floats.
+
+include::cassandra:partial$vector-search/vector_functions.adoc[]
+
 [[user-defined-scalar-functions]]
 === User-defined functions
 
@@ -610,6 +647,16 @@ A `CREATE FUNCTION` without `OR REPLACE` fails if a function with the same signa
 If the optional `IF NOT EXISTS` keywords are used, the function will only be created only if another function with the same signature does not
 exist.
 `OR REPLACE` and `IF NOT EXISTS` cannot be used together.
+
+The optional `DETERMINISTIC` keyword specifies that the aggregate function is deterministic.
+This means that given a particular input, the function will always produce the same output.
+
+The optional `MONOTONIC` keyword specifies that the function is monotonic.
+This means that it is either entirely nonincreasing or nondecreasing.
+Even if the function is not monotonic on all its arguments, it is possible
+to specify that it is monotonic `ON` one of its arguments, meaning that
+partial applications of the function over that argument will be monotonic.
+Monotonicity is required to use the function in a `GROUP BY` clause.
 
 Behavior for `null` input values must be defined for each function:
 
@@ -772,6 +819,9 @@ signature.
 A `CREATE AGGREGATE` without `OR REPLACE` fails if an aggregate with the same signature already exists.
 The `CREATE AGGREGATE` command with the optional `IF NOT EXISTS` keywords creates an aggregate if it does not already exist.
 The `OR REPLACE` and `IF NOT EXISTS` phrases cannot be used together.
+
+The optional `DETERMINISTIC` keyword specifies that the aggregate function is deterministic.
+This means that given a particular input, the function will always produce the same output.
 
 The `STYPE` value defines the type of the state value and must be specified.
 The optional `INITCOND` defines the initial state value for the aggregate; the default value is `null`.

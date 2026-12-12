@@ -35,6 +35,7 @@ import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.transactions.UpdateTransaction;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
@@ -78,6 +79,14 @@ public abstract class AbstractAllocatorMemtable extends AbstractMemtableWithComm
 
     private final long creationNano = Clock.Global.nanoTime();
 
+    /**
+     * Keeps an estimate of the average row size in this memtable, computed from a small sample of rows.
+     * Because computing this estimate is potentially costly, as it requires iterating the rows,
+     * the estimate is updated only whenever the number of operations on the memtable increases significantly from the
+     * last update. This estimate is not very accurate but should be ok for planning or diagnostic purposes.
+     */
+    protected volatile MemtableAverageRowSize estimatedAverageRowSize;
+
     @VisibleForTesting
     static MemtablePool createMemtableAllocatorPool()
     {
@@ -115,13 +124,13 @@ public abstract class AbstractAllocatorMemtable extends AbstractMemtableWithComm
         }
     }
 
-    // only to be used by init(), to setup the very first memtable for the cfs
     public AbstractAllocatorMemtable(AtomicReference<CommitLogPosition> commitLogLowerBound, TableMetadataRef metadataRef, Owner owner)
     {
         super(metadataRef, commitLogLowerBound);
-        this.allocator = MEMORY_POOL.newAllocator(metadataRef.toString());
-        this.initialComparator = metadata.get().comparator;
-        this.initialFactory = metadata().params.memtable.factory();
+        TableMetadata tableMetadata = metadataRef.get();
+        this.allocator = MEMORY_POOL.newAllocator(tableMetadata.toString());
+        this.initialComparator = tableMetadata.comparator;
+        this.initialFactory = tableMetadata.params.memtable.factory();
         this.owner = owner;
         scheduleFlush();
     }
@@ -149,6 +158,23 @@ public abstract class AbstractAllocatorMemtable extends AbstractMemtableWithComm
     }
 
     @Override
+    public long getEstimatedAverageRowSize()
+    {
+        if (estimatedAverageRowSize == null || currentOperations.get() > estimatedAverageRowSize.operations * 1.5)
+            estimatedAverageRowSize = new MemtableAverageRowSize(this, this::rowDataSizeForEstimate);
+        return estimatedAverageRowSize.rowSize;
+    }
+
+    /**
+     * The size of a row read from this memtable, measured the same way as {@link #getLiveDataSize()}. Used for
+     * {@link #getEstimatedAverageRowSize()}, so that {@link Memtable#estimateRowCount} is not biased.
+     */
+    protected long rowDataSizeForEstimate(Row row)
+    {
+        return row.dataSize();
+    }
+
+    @Override
     public boolean shouldSwitch(ColumnFamilyStore.FlushReason reason, TableMetadata latest)
     {
         switch (reason)
@@ -161,6 +187,12 @@ public abstract class AbstractAllocatorMemtable extends AbstractMemtableWithComm
         default:
             return true;
         }
+    }
+
+    @Override
+    public OpOrder readOrdering()
+    {
+        return owner.readOrdering();
     }
 
     public void metadataUpdated()
@@ -203,6 +235,24 @@ public abstract class AbstractAllocatorMemtable extends AbstractMemtableWithComm
                              usage);
     }
 
+    /**
+     * For testing only. Give this memtable too big a size to make it always fail flushing.
+     */
+    @VisibleForTesting
+    public void makeUnflushable()
+    {
+        liveDataSize.addAndGet(1024L * 1024 * 1024 * 1024 * 1024);
+    }
+
+    /**
+     * For testing only. Overwrite every buffer that this memtable releases on discard.
+     */
+    @VisibleForTesting
+    public void overwriteAllData()
+    {
+        allocator.overwriteAllData();
+    }
+
     @Override
     public void addMemoryUsageTo(MemoryUsage stats)
     {
@@ -214,17 +264,25 @@ public abstract class AbstractAllocatorMemtable extends AbstractMemtableWithComm
 
     public void markExtraOnHeapUsed(long additionalSpace, OpOrder.Group opGroup)
     {
-        getAllocator().onHeap().allocate(additionalSpace, opGroup);
+        getAllocator().onHeap().adjust(additionalSpace, opGroup);
     }
 
     public void markExtraOffHeapUsed(long additionalSpace, OpOrder.Group opGroup)
     {
-        getAllocator().offHeap().allocate(additionalSpace, opGroup);
+        getAllocator().offHeap().adjust(additionalSpace, opGroup);
     }
+
+    @Override
+    @VisibleForTesting
+    public long unusedReservedOnHeapMemory()
+    {
+        return allocator.unusedReservedOnHeapMemory();
+    }
+
 
     void scheduleFlush()
     {
-        int period = metadata().params.memtableFlushPeriodInMs;
+        int period = owner.getMemtableFlushPeriodInMs();
         if (period > 0)
             scheduleFlush(owner, period);
     }
@@ -252,7 +310,7 @@ public abstract class AbstractAllocatorMemtable extends AbstractMemtableWithComm
 
     private void flushIfPeriodExpired()
     {
-        int period = metadata().params.memtableFlushPeriodInMs;
+        int period = owner.getMemtableFlushPeriodInMs();
         if (period > 0 && (Clock.Global.nanoTime() - creationNano >= TimeUnit.MILLISECONDS.toNanos(period)))
         {
             if (isClean())

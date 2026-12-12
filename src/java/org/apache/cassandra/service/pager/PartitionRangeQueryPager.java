@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.service.pager;
 
+import java.nio.ByteBuffer;
 import java.util.StringJoiner;
 
 import org.apache.cassandra.cql3.PageSize;
@@ -48,10 +49,26 @@ public class PartitionRangeQueryPager extends AbstractQueryPager<PartitionRangeR
 
         if (state != null)
         {
-            lastReturnedKey = query.metadata().partitioner.decorateKey(state.partitionKey);
+            lastReturnedKey = query.metadata().partitioner.decorateKey(partitionKey(query, state));
             lastReturnedRow = state.rowMark;
             restoreState(lastReturnedKey, state.remaining, state.remainingInPartition);
         }
+    }
+
+    /**
+     * Returns the key of the last partition returned in the given paging state. A paging state from a
+     * {@link SinglePartitionPager} has no partition key; on a range of a single partition it refers to that partition:
+     * the queries read as a range of their partition are single-partition reads at ONE and LOCAL_ONE.
+     */
+    private static ByteBuffer partitionKey(PartitionRangeReadQuery query, PagingState state)
+    {
+        if (state.partitionKey == null)
+        {
+            DataRange range = query.dataRange();
+            if (range.startKey() instanceof DecoratedKey && range.startKey().equals(range.stopKey()))
+                return ((DecoratedKey) range.startKey()).getKey();
+        }
+        return state.partitionKey;
     }
 
     public PartitionRangeQueryPager(PartitionRangeReadQuery query,
@@ -96,15 +113,16 @@ public class PartitionRangeQueryPager extends AbstractQueryPager<PartitionRangeR
             pageRange = fullRange;
             limits = limits.forPaging(pageSize);
         }
-        // if the last key was the one of the end of the range we know that we are done
-        else if (lastReturnedKey.equals(fullRange.keyRange().right) && remainingInPartition() == 0 && lastReturnedRow == null)
+        // If the last key is the (inclusive) end of the range, and we don't want more rows from it, we are done:
+        // the range of a single partition includes its last key, so going on would wrap around the whole ring.
+        else if (lastReturnedKey.equals(fullRange.keyRange().right) && !includeLastKey())
         {
             return null;
         }
         else
         {
             // We want to include the last returned key only if we haven't achieved our per-partition limit, otherwise, don't bother.
-            boolean includeLastKey = remainingInPartition() > 0 && lastReturnedRow != null;
+            boolean includeLastKey = includeLastKey();
             AbstractBounds<PartitionPosition> bounds = makeKeyBounds(lastReturnedKey, includeLastKey);
             if (includeLastKey)
             {
@@ -119,6 +137,11 @@ public class PartitionRangeQueryPager extends AbstractQueryPager<PartitionRangeR
         }
 
         return query.withUpdatedLimitsAndDataRange(limits, pageRange);
+    }
+
+    private boolean includeLastKey()
+    {
+        return remainingInPartition() > 0 && lastReturnedRow != null;
     }
 
     protected void recordLast(DecoratedKey key, Row last)

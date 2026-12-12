@@ -33,10 +33,15 @@ import net.bytebuddy.implementation.MethodDelegation;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
 
 import org.awaitility.Awaitility;
+import org.jboss.byteman.contrib.bmunit.BMRule;
+import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.runner.RunWith;
 
+import org.apache.cassandra.concurrent.DebuggableTask;
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.ReadCommand;
@@ -48,13 +53,18 @@ import org.apache.cassandra.distributed.api.Row;
 import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.utils.Throwables;
+import org.apache.cassandra.utils.concurrent.CountDownLatch;
 
 import static com.google.common.base.Preconditions.checkState;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
+@RunWith(BMUnitRunner.class)
 public class QueriesTableTest extends TestBaseImpl
 {
     private static Cluster SHARED_CLUSTER;
@@ -85,6 +95,10 @@ public class QueriesTableTest extends TestBaseImpl
     }
 
     @Test
+    @BMRule(name = "Make mutations slow",
+    targetClass = "Mutation",
+    targetMethod = "apply",
+    action = "Thread.sleep(100)")
     public void shouldExposeReadsAndWrites() throws Throwable
     {
         SHARED_CLUSTER.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (k int primary key, v int)");
@@ -233,6 +247,50 @@ public class QueriesTableTest extends TestBaseImpl
         assertTrue(coordinatorTxnVisible);
     }
 
+    @Test
+    public void shouldExposeImmediateTask() throws Throwable
+    {
+        // with a read work permit free, the read stage runs the task immediately
+        Awaitility.await().atMost(60, SECONDS).until(() -> SHARED_CLUSTER.get(1).callOnInstance(ImmediateTaskHelper::readStageIdle));
+        SHARED_CLUSTER.get(1).runOnInstance(ImmediateTaskHelper::start);
+        try
+        {
+            Awaitility.await()
+                      .atMost(60, SECONDS)
+                      .pollInterval(1, SECONDS)
+                      .dontCatchUncaughtExceptions()
+                      .untilAsserted(QueriesTableTest::assertImmediateTaskVisible);
+        }
+        finally
+        {
+            SHARED_CLUSTER.get(1).runOnInstance(ImmediateTaskHelper::release);
+        }
+
+        waitForQueriesToFinish();
+    }
+
+    private static void assertImmediateTaskVisible()
+    {
+        SimpleQueryResult result = SHARED_CLUSTER.get(1).executeInternalWithResult("SELECT * FROM system_views.queries");
+
+        String outerThreadId = null;
+        String immediateThreadId = null;
+
+        while (result.hasNext())
+        {
+            Row row = result.next();
+            String task = row.get("task").toString();
+
+            if (task.equals(ImmediateTaskHelper.OUTER))
+                outerThreadId = row.get("thread_id").toString();
+            else if (task.equals(ImmediateTaskHelper.IMMEDIATE))
+                immediateThreadId = row.get("thread_id").toString();
+        }
+
+        assertNotNull(outerThreadId);
+        assertEquals(outerThreadId + "(immediate)", immediateThreadId);
+    }
+
     private static void waitForQueriesToFinish() throws InterruptedException
     {
         // Continue to query the "queries" table until nothing is in progress...
@@ -241,6 +299,73 @@ public class QueriesTableTest extends TestBaseImpl
         {
             SECONDS.sleep(1);
             result = SHARED_CLUSTER.get(1).executeInternalWithResult("SELECT * FROM system_views.queries");
+        }
+    }
+
+    /**
+     * Runs a task on the mutation stage that runs another task on the read stage through
+     * {@link org.apache.cassandra.concurrent.SEPExecutor#maybeExecuteImmediately(Runnable)}, which runs it on the same worker
+     * when a read work permit is free.
+     */
+    public static class ImmediateTaskHelper
+    {
+        static final String OUTER = "QueriesTableTest outer task";
+        static final String IMMEDIATE = "QueriesTableTest immediate task";
+
+        private static final CountDownLatch release = CountDownLatch.newCountDownLatch(1);
+
+        static void start()
+        {
+            Stage.MUTATION.execute(new Task(OUTER, () -> Stage.READ.executor().maybeExecuteImmediately(new Task(IMMEDIATE, release::awaitUninterruptibly))));
+        }
+
+        static boolean readStageIdle()
+        {
+            return Stage.READ.executor().getActiveTaskCount() == 0 && Stage.READ.executor().getPendingTaskCount() == 0;
+        }
+
+        static void release()
+        {
+            release.decrement();
+        }
+
+        private static class Task implements DebuggableTask.RunnableDebuggableTask
+        {
+            private final long creationTimeNanos = nanoTime();
+            private final String description;
+            private final Runnable runnable;
+            private volatile long startTimeNanos;
+
+            Task(String description, Runnable runnable)
+            {
+                this.description = description;
+                this.runnable = runnable;
+            }
+
+            @Override
+            public void run()
+            {
+                startTimeNanos = nanoTime();
+                runnable.run();
+            }
+
+            @Override
+            public long creationTimeNanos()
+            {
+                return creationTimeNanos;
+            }
+
+            @Override
+            public long startTimeNanos()
+            {
+                return startTimeNanos;
+            }
+
+            @Override
+            public String description()
+            {
+                return description;
+            }
         }
     }
 

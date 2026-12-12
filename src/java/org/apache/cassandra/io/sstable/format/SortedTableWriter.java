@@ -26,6 +26,8 @@ import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
 import java.util.function.Supplier;
 
+import javax.annotation.concurrent.NotThreadSafe;
+
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 
@@ -35,6 +37,8 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionPurger;
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.compaction.writers.SSTableDataSink;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.guardrails.Threshold;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
@@ -58,10 +62,12 @@ import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
+import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.DataPosition;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.FBUtilities;
@@ -71,20 +77,24 @@ import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.Transactional;
 
 import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
+import static java.util.Objects.requireNonNull;
 
 /**
  * A generic implementation of a writer which assumes the existence of some partition index and bloom filter.
  */
-public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I extends SortedTableWriter.AbstractIndexWriter> extends SSTableWriter
+@NotThreadSafe
+public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I extends SortedTableWriter.AbstractIndexWriter> extends SSTableWriter implements SSTableDataSink
 {
     private final static Logger logger = LoggerFactory.getLogger(SortedTableWriter.class);
+    private final boolean isInternalKeyspace;
 
     // TODO dataWriter is not needed to be directly accessible - we can access everything we need for the dataWriter
     //   from a partition writer
     public final SequentialWriter dataWriter;
     public final I indexWriter;
     public final P partitionWriter;
-    private final FileHandle.Builder dataFileBuilder = new FileHandle.Builder(descriptor.fileFor(Components.DATA));
+    private final FileHandle.Builder dataFileBuilder = StorageProvider.instance.fileHandleBuilderFor(descriptor, Components.DATA);
     private DecoratedKey lastWrittenKey;
     private DataPosition dataMark;
     private long lastEarlyOpenLength;
@@ -94,6 +104,7 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
     private final boolean isPartitionTombstonesGuardEnabled;
     private final boolean areCollectionGuardsDisabled;
 
+    private Throwable failure = null;
 
     public SortedTableWriter(Builder<P, I, ?, ?> builder, ILifecycleTransaction txn, SSTable.Owner owner)
     {
@@ -118,16 +129,24 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
             this.dataWriter = dataWriter;
             this.indexWriter = indexWriter;
             this.partitionWriter = partitionWriter;
+            this.isInternalKeyspace = SchemaConstants.isInternalKeyspace(metadata.keyspace);
         }
         catch (RuntimeException | Error ex)
         {
             Throwables.closeNonNullAndAddSuppressed(ex, partitionWriter, indexWriter, dataWriter);
             handleConstructionFailure(ex);
+            failure = ex;
             throw ex;
         }
         isPartitionSizeGuardEnabled = Guardrails.partitionSize.enabled();
         isPartitionTombstonesGuardEnabled = Guardrails.partitionTombstones.enabled();
         areCollectionGuardsDisabled = !Guardrails.collectionSize.enabled() && !Guardrails.itemsPerCollection.enabled();
+    }
+
+    private void assertNotBroken()
+    {
+        if (failure != null)
+            throw new AssertionError("Cannot use a broken writer", failure);
     }
 
     /**
@@ -141,15 +160,15 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
     @Override
     public final AbstractRowIndexEntry append(UnfilteredRowIterator partition)
     {
+        assertNotBroken();
+
         if (partition.isEmpty())
             return null;
 
         try
         {
-            if (!verifyPartition(partition.partitionKey()))
+            if (!startPartition(partition.partitionKey(), partition.partitionLevelDeletion()))
                 return null;
-
-            startPartition(partition.partitionKey(), partition.partitionLevelDeletion());
 
             AbstractRowIndexEntry indexEntry;
             if (header.hasStatic())
@@ -176,11 +195,56 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
         }
         catch (BufferOverflowException boe)
         {
+            failure = boe;
             throw new PartitionSerializationException(partition, boe);
         }
         catch (IOException e)
         {
+            failure = e;
             throw new FSWriteError(e, getFilename());
+        }
+    }
+
+    @Override
+    public final void addUnfiltered(Unfiltered unfiltered)
+    {
+        assertNotBroken();
+
+        try
+        {
+            if (unfiltered.isRow())
+            {
+                Row row = (Row) unfiltered;
+                if (row.isStatic())
+                    addStaticRow(requireNonNull(partitionWriter.getLastKey()), row);
+                else
+                    addRow(requireNonNull(partitionWriter.getLastKey()), row);
+            }
+            else
+            {
+                addRangeTomstoneMarker((RangeTombstoneMarker) unfiltered);
+            }
+        }
+        catch (IOException | RuntimeException ex)
+        {
+            failure = ex;
+            throw new FSWriteError(ex, getFilename());
+        }
+    }
+
+    @Override
+    public final AbstractRowIndexEntry endPartition()
+    {
+        assertNotBroken();
+
+        try
+        {
+            return endPartition(requireNonNull(partitionWriter.getLastKey()), partitionWriter.getLastPartitionLevelDeletion());
+        }
+        catch (IOException | RuntimeException ex)
+        {
+            failure = ex;
+            throw new FSWriteError(ex, getFilename());
         }
     }
 
@@ -195,17 +259,33 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
         }
 
         if (lastWrittenKey != null && lastWrittenKey.compareTo(key) >= 0)
-            throw new RuntimeException(String.format("Last written key %s >= current key %s, writing into %s", lastWrittenKey, key, getFilename()));
+            throw new AssertionError("Last written key " + lastWrittenKey + " >= current key " + key + " writing into " + getDataFile());
 
         return true;
     }
 
-    private void startPartition(DecoratedKey key, DeletionTime partitionLevelDeletion) throws IOException
+    @Override
+    public boolean startPartition(DecoratedKey key, DeletionTime partitionLevelDeletion) throws IOException
     {
-        partitionWriter.start(key, partitionLevelDeletion);
-        metadataCollector.updatePartitionDeletion(partitionLevelDeletion);
+        assertNotBroken();
 
-        onStartPartition(key);
+        if (!verifyPartition(key))
+            return false;
+
+        try
+        {
+            partitionWriter.start(key, partitionLevelDeletion);
+            metadataCollector.updatePartitionDeletion(partitionLevelDeletion);
+
+            onStartPartition(key);
+        }
+        catch (IOException | RuntimeException ex)
+        {
+            failure = ex;
+            throw ex;
+        }
+
+        return true;
     }
 
     private void addStaticRow(DecoratedKey key, Row row) throws IOException
@@ -332,6 +412,14 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
     @Override
     public void resetAndTruncate()
     {
+        // Unlike the BTI index files (see BtiTableWriter.IndexWriter.resetAndTruncate), the data file needs no chunk
+        // cache invalidation here for the readers opened afterwards to see fresh content. A reader opened early only
+        // reads the data file below its length, which is the start of a partition written before the mark, so the
+        // only cached chunk that can hold content at or past the mark is the one containing the length of the latest
+        // early open, lastEarlyOpenLength (the mark is in it, or it was partial on disk when read). openDataFile
+        // invalidates exactly that chunk, by position, at the next open, early or final, before the new handle is
+        // used; the same holds after a truncation of an uncompressed file makes the following flushes unaligned, as
+        // early open lengths are partition boundaries, unaligned anyway.
         dataWriter.resetAndTruncate(dataMark);
         partitionWriter.reset();
         indexWriter.resetAndTruncate();
@@ -377,6 +465,30 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
         return dataWriter.getEstimatedOnDiskBytesWritten();
     }
 
+    @Override
+    protected CompressionParams dataCompressionParams()
+    {
+        return dataParams(dataWriter, compression);
+    }
+
+    /**
+     * @param dataWriter  the writer of the data file of an sstable
+     * @param compression whether the sstable is compressed, i.e. has a compression info file
+     * @return the compression parameters the data file is written with (the ones stored in its compression info
+     * file), or {@link CompressionParams#noCompression()} if it is not compressed
+     * @throws IllegalStateException if the sstable is compressed but its data file is not written by a
+     *                               {@link CompressedSequentialWriter}
+     */
+    protected static CompressionParams dataParams(SequentialWriter dataWriter, boolean compression)
+    {
+        if (!compression)
+            return CompressionParams.noCompression();
+        checkState(dataWriter instanceof CompressedSequentialWriter,
+                   "The data file of a compressed sstable must be written by a CompressedSequentialWriter, not by %s",
+                   dataWriter.getClass().getName());
+        return ((CompressedSequentialWriter) dataWriter).parameters();
+    }
+
     protected FileHandle openDataFile(long lengthOverride, StatsMetadata statsMetadata)
     {
         int dataBufferSize = ioOptions.diskOptimizationStrategy.bufferSize(statsMetadata.estimatedPartitionSize.percentile(ioOptions.diskOptimizationEstimatePercentile));
@@ -399,7 +511,7 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
             if (chunkCache != null)
             {
                 if (lastEarlyOpenLength != 0 && dataFile.dataLength() > lastEarlyOpenLength)
-                    chunkCache.invalidatePosition(dataFile, lastEarlyOpenLength);
+                    dataFile.rebuffererFactory().invalidateIfCached(lastEarlyOpenLength);
             }
             lastEarlyOpenLength = dataFile.dataLength();
         }
@@ -414,6 +526,9 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
 
     private void guardPartitionThreshold(Threshold guardrail, DecoratedKey key, long size)
     {
+        if (isInternalKeyspace)
+            return;
+
         if (guardrail.triggersOn(size, null))
         {
             String message = String.format("%s.%s:%s on sstable %s",
@@ -428,6 +543,9 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
     private void guardCollectionSize(DecoratedKey partitionKey, Row row)
     {
         if (areCollectionGuardsDisabled)
+            return;
+
+        if (isInternalKeyspace)
             return;
 
         if (!Guardrails.collectionSize.enabled() && !Guardrails.itemsPerCollection.enabled())
@@ -456,14 +574,20 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
                 !Guardrails.itemsPerCollection.triggersOn(cellsCount, null))
                 continue;
 
-            String keyString = metadata.getLocal().primaryKeyAsCQLLiteral(partitionKey.getKey(), row.clustering());
-            String msg = String.format("%s in row %s in table %s",
+            String msg = String.format("%s in table %s",
                                        column.name.toString(),
-                                       keyString,
                                        metadata);
-            Guardrails.collectionSize.guard(cellsSize, msg, true, null);
-            Guardrails.itemsPerCollection.guard(cellsCount, msg, true, null);
+            Guardrails.collectionSize.guard(cellsSize, msg, false, null);
+            Guardrails.itemsPerCollection.guard(cellsCount, msg, false, null);
         }
+    }
+
+    protected void invalidateCacheAtPreviousBoundary(FileHandle dfile, long newBoundary)
+    {
+        if (lastEarlyOpenLength != 0 && newBoundary > lastEarlyOpenLength)
+            dfile.rebuffererFactory().invalidateIfCached(lastEarlyOpenLength);
+
+        lastEarlyOpenLength = newBoundary;
     }
 
     public static abstract class AbstractIndexWriter extends AbstractTransactional implements Transactional
@@ -480,7 +604,7 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
             this.metadata = b.getTableMetadataRef();
             this.components = b.getComponents();
 
-            bf = FilterFactory.getFilter(b.getKeyCount(), b.getTableMetadataRef().getLocal().params.bloomFilterFpChance);
+            bf = FilterFactory.getFilterForWrite(b.getKeyCount(), b.getTableMetadataRef().getLocal().params.bloomFilterFpChance, b.getOperationType());
         }
 
         protected void flushBf()
@@ -543,6 +667,8 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
 
             return (B) this;
         }
+
+        protected abstract OperationType getOperationType();
 
         protected abstract SequentialWriter openDataWriter();
 

@@ -30,6 +30,8 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
+import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
 
@@ -59,6 +61,7 @@ import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.gms.FailureDetector;
+import org.apache.cassandra.gms.IFailureDetector;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexStatusManager;
 import org.apache.cassandra.schema.SchemaConstants;
@@ -90,10 +93,10 @@ public class ReplicaPlans
 {
     private static final Logger logger = LoggerFactory.getLogger(ReplicaPlans.class);
 
-    private static final Range<Token> FULL_TOKEN_RANGE = new Range<>(DatabaseDescriptor.getPartitioner().getMinimumToken(), DatabaseDescriptor.getPartitioner().getMinimumToken());
-
     private static final int REQUIRED_BATCHLOG_REPLICA_COUNT
             = Math.max(1, Math.min(2, CassandraRelevantProperties.REQUIRED_BATCHLOG_REPLICA_COUNT.getInt()));
+
+    private static final Range<Token> FULL_TOKEN_RANGE = new Range<>(DatabaseDescriptor.getPartitioner().getMinimumToken(), DatabaseDescriptor.getPartitioner().getMinimumToken());
 
     static
     {
@@ -135,7 +138,7 @@ public class ReplicaPlans
         }
     }
 
-    static void assureSufficientLiveReplicasForRead(Locator locator, AbstractReplicationStrategy replicationStrategy, ConsistencyLevel consistencyLevel, Endpoints<?> liveReplicas) throws UnavailableException
+    public static void assureSufficientLiveReplicasForRead(Locator locator, AbstractReplicationStrategy replicationStrategy, ConsistencyLevel consistencyLevel, Endpoints<?> liveReplicas) throws UnavailableException
     {
         assureSufficientLiveReplicas(locator, replicationStrategy, consistencyLevel, liveReplicas, consistencyLevel.blockFor(replicationStrategy), 1);
     }
@@ -244,6 +247,9 @@ public class ReplicaPlans
         // CASSANDRA-17411: filter out endpoints that are not alive
         replicas = replicas.filter(replica -> FailureDetector.instance.isAlive(replica.endpoint()));
 
+        // We have a keyspace, so filter by affinity too
+        replicas = replicas.filter(proximity.filterByAffinityForReads(keyspaceName));
+
         // TODO have a way to compute the consistency level
         if (replicas.isEmpty())
             throw UnavailableException.create(cl, cl.blockFor(replicationStrategy), 0);
@@ -292,17 +298,18 @@ public class ReplicaPlans
     }
 
     /**
-     * Requires that the provided endpoints are alive.  Converts them to their relevant system replicas.
-     * Note that the liveAndDown collection and live are equal to the provided endpoints.
+     * Returns endpoint for a batchlog write.
      *
      * @param isAny if batch consistency level is ANY, in which case a local node will be picked
+     * @param preferLocalRack if true, a random endpoint from the local rack will be preferred for batch storage
+     * @param keyspaceName the name of the keyspace used to compute batch storage endpoints
      */
-    public static ReplicaPlan.ForWrite forBatchlogWrite(boolean isAny) throws UnavailableException
+    public static ReplicaPlan.ForWrite forBatchlogWrite(boolean isAny, boolean preferLocalRack, String keyspaceName) throws UnavailableException
     {
-        return forBatchlogWrite(ClusterMetadata.current(), isAny);
+        return forBatchlogWrite(ClusterMetadata.current(), isAny, preferLocalRack, keyspaceName);
     }
 
-    private static ReplicaLayout.ForTokenWrite liveAndDownForBatchlogWrite(Token token, ClusterMetadata metadata, boolean isAny)
+    private static ReplicaLayout.ForTokenWrite liveAndDownForBatchlogWrite(Token token, ClusterMetadata metadata, boolean isAny, boolean preferLocalRack, @Nullable String keyspaceName)
     {
         Directory directory = metadata.directory;
         Location local = metadata.locator.local();
@@ -313,15 +320,18 @@ public class ReplicaPlans
         //  - replicas should be in the local datacenter
         //  - choose min(2, number of qualifying candiates above)
         //  - allow the local node to be the only replica only if it's a single-node DC
-        Collection<InetAddressAndPort> chosenEndpoints = filterBatchlogEndpoints(false,
+        Collection<InetAddressAndPort> chosenEndpoints = filterBatchlogEndpoints(preferLocalRack,
                                                                                  local.rack,
                                                                                  localEndpoints,
                                                                                  Collections::shuffle,
                                                                                  (r) -> FailureDetector.isEndpointAlive.test(r) && metadata.directory.peerState(r) == NodeState.JOINED,
                                                                                  ThreadLocalRandom.current()::nextInt);
 
-        // Batchlog is hosted by either one node or two nodes from different racks.
-        ConsistencyLevel consistencyLevel = chosenEndpoints.size() == 1 ? ConsistencyLevel.ONE : ConsistencyLevel.TWO;
+        if (keyspaceName != null)
+        {
+            Predicate<InetAddressAndPort> endpointPredicate = DatabaseDescriptor.getNodeProximity().filterByAffinityForWrites(keyspaceName);
+            chosenEndpoints = chosenEndpoints.stream().filter(endpointPredicate).collect(Collectors.toSet());
+        }
 
         if (chosenEndpoints.isEmpty())
         {
@@ -329,10 +339,10 @@ public class ReplicaPlans
                 chosenEndpoints = Collections.singleton(FBUtilities.getBroadcastAddressAndPort());
             else
                 // UnavailableException instead of letting the batchlog write unnecessarily timeout
-                throw new UnavailableException("Cannot achieve consistency level " + consistencyLevel
+                throw new UnavailableException("Cannot achieve consistency level " + ConsistencyLevel.TWO
                         + " for batchlog in local DC, required:" + REQUIRED_BATCHLOG_REPLICA_COUNT
                         + ", available:" + 0,
-                        consistencyLevel, REQUIRED_BATCHLOG_REPLICA_COUNT, 0);
+                        ConsistencyLevel.TWO, REQUIRED_BATCHLOG_REPLICA_COUNT, 0);
         }
 
         return ReplicaLayout.forTokenWrite(Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getReplicationStrategy(),
@@ -342,11 +352,16 @@ public class ReplicaPlans
 
     public static ReplicaPlan.ForWrite forBatchlogWrite(ClusterMetadata metadata, boolean isAny) throws UnavailableException
     {
+        return forBatchlogWrite(metadata, isAny, false, null);
+    }
+
+    private static ReplicaPlan.ForWrite forBatchlogWrite(ClusterMetadata metadata, boolean isAny, boolean preferLocalRack, @Nullable String keyspaceName) throws UnavailableException
+    {
         // A single case we write not for range or token, but multiple mutations to many tokens
         Token token = DatabaseDescriptor.getPartitioner().getMinimumToken();
         Keyspace systemKeyspace = Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME);
 
-        ReplicaLayout.ForTokenWrite liveAndDown = liveAndDownForBatchlogWrite(token, metadata, isAny);
+        ReplicaLayout.ForTokenWrite liveAndDown = liveAndDownForBatchlogWrite(token, metadata, isAny, preferLocalRack, keyspaceName);
         // Batchlog is hosted by either one node or two nodes from different racks.
         ConsistencyLevel consistencyLevel = liveAndDown.all().size() == 1 ? ConsistencyLevel.ONE : ConsistencyLevel.TWO;
 
@@ -360,7 +375,7 @@ public class ReplicaPlans
                                         liveAndDown.all(),
                                         liveAndDown.all().filter(FailureDetector.isReplicaAlive),
                                         contacts,
-                                        (newMetadata) -> forBatchlogWrite(newMetadata, isAny),
+                                        (newMetadata) -> forBatchlogWrite(newMetadata, isAny, preferLocalRack, keyspaceName),
                                         metadata.epoch) {
             @Override
             public boolean stillAppliesTo(ClusterMetadata newMetadata)
@@ -414,7 +429,7 @@ public class ReplicaPlans
         if (!(DatabaseDescriptor.getBatchlogEndpointStrategy().preferLocalRack || preferLocalRack)
                 && validated.size() - validated.get(localRack).size() >= REQUIRED_BATCHLOG_REPLICA_COUNT)
         {
-            // we have enough endpoints in other racks
+            // if the local rack should not be preferred and there are enough nodes in other racks, remove it:
             validated.removeAll(localRack);
         }
 
@@ -448,9 +463,9 @@ public class ReplicaPlans
         if (validated.keySet().size() == 1)
         {
             /*
-             * we have only 1 `other` rack to select replicas from (whether it be the local rack or a single non-local rack)
-             * pick two random nodes from there; we are guaranteed to have at least two nodes in the single remaining rack
-             * because of the preceding if block.
+             * if we have only 1 `other` rack to select replicas from (whether it be the local rack or a single non-local rack),
+             * pick two random nodes from there and return early;
+             * we are guaranteed to have at least two nodes in the single remaining rack because of the above if block.
              */
             List<InetAddressAndPort> otherRack = Lists.newArrayList(validated.values());
             shuffle.accept(otherRack);
@@ -458,6 +473,7 @@ public class ReplicaPlans
         }
 
         // randomize which racks we pick from if more than 2 remaining
+
         Collection<String> racks;
         if (validated.keySet().size() == REQUIRED_BATCHLOG_REPLICA_COUNT)
         {
@@ -595,6 +611,9 @@ public class ReplicaPlans
         ReplicaLayout.ForTokenWrite liveAndDown = liveAndDownSupplier.apply(metadata);
         ReplicaLayout.ForTokenWrite live = liveAndDown.filter(isAlive);
 
+        // used by CNDB to filter out write replicas
+        Predicate<InetAddressAndPort> writeEndpointFilter = DatabaseDescriptor.getNodeProximity().filterByAffinityForWrites(keyspace.getName());
+        live = live.filter(r -> writeEndpointFilter.test(r.endpoint()));
         AbstractReplicationStrategy replicationStrategy = liveAndDown.replicationStrategy();
         EndpointsForToken contacts = selector.select(consistencyLevel, liveAndDown, live);
         assureSufficientLiveReplicasForWrite(metadata.locator, replicationStrategy, consistencyLevel, live.all(), liveAndDown.pending());
@@ -607,6 +626,34 @@ public class ReplicaPlans
                                         live.all(),
                                         contacts,
                                         (newClusterMetadata) -> forWrite(newClusterMetadata, keyspace, consistencyLevel, liveAndDownSupplier, isAlive, selector),
+                                        metadata.epoch);
+    }
+
+    /**
+     * A write plan for a view update, without an availability check, so a down view replica is hinted instead of
+     * failing the base write.
+     */
+    public static ReplicaPlan.ForWrite forViewWrite(ClusterMetadata metadata,
+                                                    Keyspace keyspace,
+                                                    ConsistencyLevel consistencyLevel,
+                                                    Function<ClusterMetadata, ReplicaLayout.ForTokenWrite> liveAndDownSupplier)
+    {
+        ReplicaLayout.ForTokenWrite liveAndDown = liveAndDownSupplier.apply(metadata);
+        ReplicaLayout.ForTokenWrite live = liveAndDown.filter(FailureDetector.isReplicaAlive);
+
+        // used by CNDB to filter out write replicas
+        Predicate<InetAddressAndPort> writeEndpointFilter = DatabaseDescriptor.getNodeProximity().filterByAffinityForWrites(keyspace.getName());
+        live = live.filter(r -> writeEndpointFilter.test(r.endpoint()));
+
+        EndpointsForToken contacts = writeAll.select(consistencyLevel, liveAndDown, live);
+        return new ReplicaPlan.ForWrite(keyspace,
+                                        liveAndDown.replicationStrategy(),
+                                        consistencyLevel,
+                                        liveAndDown.pending(),
+                                        liveAndDown.all(),
+                                        live.all(),
+                                        contacts,
+                                        (newClusterMetadata) -> forViewWrite(newClusterMetadata, keyspace, consistencyLevel, liveAndDownSupplier),
                                         metadata.epoch);
     }
 
@@ -764,7 +811,7 @@ public class ReplicaPlans
             liveAndDown = liveAndDown.filter(InOurDc.replicas());
         }
 
-        ReplicaLayout.ForTokenWrite live = liveAndDown.filter(FailureDetector.isReplicaAlive);
+        ReplicaLayout.ForTokenWrite live = liveAndDown.filter(IFailureDetector.isReplicaAlive);
 
         // TODO: this should use assureSufficientReplicas
         int participants = liveAndDown.all().size();
@@ -796,14 +843,32 @@ public class ReplicaPlans
                                              metadata.epoch);
     }
 
-    private static <E extends Endpoints<E>> E candidatesForRead(Keyspace keyspace,
-                                                                @Nullable Index.QueryPlan indexQueryPlan,
-                                                                ConsistencyLevel consistencyLevel,
-                                                                E liveNaturalReplicas)
+    // the replicas a read at this consistency level can use, filtered before the snitch sorts them
+    private static Predicate<Replica> readableReplicas(ConsistencyLevel consistencyLevel)
     {
-        E replicas = consistencyLevel.isDatacenterLocal() ? liveNaturalReplicas.filter(InOurDc.replicas()) : liveNaturalReplicas;
+        return consistencyLevel.isDatacenterLocal() ? InOurDc.replicas() : replica -> true;
+    }
 
-        return indexQueryPlan != null ? IndexStatusManager.instance.filterForQuery(replicas, keyspace, indexQueryPlan, consistencyLevel) : replicas;
+    // UNKNOWN states are transient/rare; only a few replicas should have this state at any time. See CASSANDRA-19400
+    private static @Nullable Set<Replica> queryableNonSucceeded(@Nullable Index.QueryPlan indexQueryPlan)
+    {
+        return indexQueryPlan != null ? new HashSet<>(4) : null;
+    }
+
+    // the live readable replicas whose indexes the read can query, filtered before the snitch sorts them
+    private static <E extends Endpoints<E>> UnaryOperator<E> queryableReplicas(Keyspace keyspace,
+                                                                               @Nullable Index.QueryPlan indexQueryPlan,
+                                                                               ConsistencyLevel consistencyLevel,
+                                                                               @Nullable Set<Replica> queryableNonSucceeded)
+    {
+        return indexQueryPlan != null ? replicas -> IndexStatusManager.instance.filterForQuery(replicas, keyspace, indexQueryPlan, consistencyLevel, queryableNonSucceeded) : UnaryOperator.identity();
+    }
+
+    private static <E extends Endpoints<E>> E candidatesForRead(@Nullable Index.QueryPlan indexQueryPlan,
+                                                                @Nullable Set<Replica> queryableNonSucceeded,
+                                                                E sortedReplicas)
+    {
+        return indexQueryPlan != null ? IndexStatusManager.prioritizeForQuery(sortedReplicas, queryableNonSucceeded) : sortedReplicas;
     }
 
     private static <E extends Endpoints<E>> E contactForEachQuorumRead(Locator locator, NetworkTopologyStrategy replicationStrategy, E candidates)
@@ -927,9 +992,10 @@ public class ReplicaPlans
                                                     boolean throwOnInsufficientLiveReplicas)
     {
         AbstractReplicationStrategy replicationStrategy = keyspace.getReplicationStrategy();
-        ReplicaLayout.ForTokenRead forTokenReadLiveAndDown = ReplicaLayout.forTokenReadSorted(metadata, keyspace, replicationStrategy, tableId, token, coordinator);
-        ReplicaLayout.ForTokenRead forTokenReadLive = forTokenReadLiveAndDown.filter(FailureDetector.isReplicaAlive);
-        EndpointsForToken candidates = candidatesForRead(keyspace, indexQueryPlan, consistencyLevel, forTokenReadLive.all());
+        ReplicaLayout.ForTokenRead forTokenReadLiveAndDown = ReplicaLayout.forTokenRead(metadata, keyspace, replicationStrategy, tableId, token, coordinator);
+        Set<Replica> queryableNonSucceeded = queryableNonSucceeded(indexQueryPlan);
+        ReplicaLayout.ForTokenRead forTokenReadLive = ReplicaLayout.forTokenReadSorted(keyspace, forTokenReadLiveAndDown, readableReplicas(consistencyLevel), queryableReplicas(keyspace, indexQueryPlan, consistencyLevel, queryableNonSucceeded));
+        EndpointsForToken candidates = candidatesForRead(indexQueryPlan, queryableNonSucceeded, forTokenReadLive.all());
         EndpointsForToken contacts = contactForRead(metadata.locator, replicationStrategy, consistencyLevel, retry.equals(AlwaysSpeculativeRetryPolicy.INSTANCE), candidates);
 
         if (throwOnInsufficientLiveReplicas)
@@ -968,9 +1034,10 @@ public class ReplicaPlans
                                                         boolean throwOnInsufficientLiveReplicas)
     {
         AbstractReplicationStrategy replicationStrategy = keyspace.getReplicationStrategy();
-        ReplicaLayout.ForRangeRead forRangeReadLiveAndDown = ReplicaLayout.forRangeReadSorted(metadata, keyspace, replicationStrategy, range);
-        ReplicaLayout.ForRangeRead forRangeReadLive = forRangeReadLiveAndDown.filter(FailureDetector.isReplicaAlive);
-        EndpointsForRange candidates = candidatesForRead(keyspace, indexQueryPlan, consistencyLevel, forRangeReadLive.natural());
+        ReplicaLayout.ForRangeRead forRangeReadLiveAndDown = ReplicaLayout.forRangeRead(metadata, keyspace, replicationStrategy, range);
+        Set<Replica> queryableNonSucceeded = queryableNonSucceeded(indexQueryPlan);
+        ReplicaLayout.ForRangeRead forRangeReadLive = ReplicaLayout.forRangeReadSorted(keyspace, forRangeReadLiveAndDown, readableReplicas(consistencyLevel), queryableReplicas(keyspace, indexQueryPlan, consistencyLevel, queryableNonSucceeded));
+        EndpointsForRange candidates = candidatesForRead(indexQueryPlan, queryableNonSucceeded, forRangeReadLive.natural());
         EndpointsForRange contacts = contactForRead(metadata.locator, replicationStrategy, consistencyLevel, false, candidates);
 
         if (throwOnInsufficientLiveReplicas)

@@ -38,6 +38,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.io.util.DataOutputBufferFixed;
 import org.apache.cassandra.net.OutboundConnectionInitiator.Result.MessagingSuccess;
 import org.apache.cassandra.service.accord.debug.AccordRemoteTracing;
@@ -81,6 +82,7 @@ import static org.apache.cassandra.net.SocketFactory.isCausedByConnectionReset;
 import static org.apache.cassandra.net.SocketFactory.isConnectionReset;
 import static org.apache.cassandra.utils.FBUtilities.prettyPrintMemory;
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
+import static org.apache.cassandra.utils.Throwables.getCauseOfType;
 import static org.apache.cassandra.utils.Throwables.isCausedBy;
 import static org.apache.cassandra.utils.concurrent.CountDownLatch.newCountDownLatch;
 
@@ -506,7 +508,14 @@ public class OutboundConnection
      */
     private void onFailedSerialize(Message<?> message, int messagingVersion, int bytesWrittenToNetwork, Throwable t)
     {
-        logger.warn("{} dropping message of type {} due to error", id(), message.verb(), t);
+        IncompatibleMessagingVersionException incompatible =
+            getCauseOfType(t, IncompatibleMessagingVersionException.class).orElse(null);
+        // keyed by connection and reason, to log each kind of refusal once a minute
+        if (incompatible != null)
+            NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, id() + incompatible.getMessage(), 1, TimeUnit.MINUTES,
+                             "{} dropping message of type {}: {}", id(), message.verb(), incompatible.getMessage());
+        else
+            logger.warn("{} dropping message of type {} due to error", id(), message.verb(), t);
         JVMStabilityInspector.inspectThrowable(t);
         releaseCapacity(1, canonicalSize(message));
         errorCount += 1;
@@ -1138,6 +1147,8 @@ public class OutboundConnection
                         assert !state.isClosed();
 
                         MessagingSuccess success = result.success();
+                        messagingVersion = success.messagingVersion;
+                        settings.endpointToVersion.set(settings.to, messagingVersion);
                         debug.onConnect(success.messagingVersion, settings);
                         state.disconnected().maintenance.cancel(false);
 
@@ -1479,6 +1490,8 @@ public class OutboundConnection
 
                 try
                 {
+                    logger.debug("Closing connection {}", id());
+
                     // note that we never clear the queue, to ensure that an enqueue has the opportunity to remove itself
                     // if it raced with close, to potentially requeue the message on a replacement connection
 

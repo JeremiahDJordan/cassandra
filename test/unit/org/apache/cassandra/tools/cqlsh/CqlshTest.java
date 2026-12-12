@@ -29,12 +29,11 @@ import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
-import org.apache.cassandra.io.util.File;
-import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.tools.ToolRunner;
 import org.apache.cassandra.tools.ToolRunner.ToolResult;
 
 import static java.lang.String.format;
+import static org.apache.cassandra.config.CassandraRelevantProperties.VECTOR_FLOAT_ONLY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -44,6 +43,7 @@ public class CqlshTest extends CQLTester
     @BeforeClass
     public static void setUp()
     {
+        VECTOR_FLOAT_ONLY.setBoolean(false);
         requireNetwork();
     }
 
@@ -111,7 +111,7 @@ public class CqlshTest extends CQLTester
         assertTrue("table should be empty", execute("SELECT * FROM %s").isEmpty());
 
         // when running COPY FROM via cqlsh
-        ToolRunner.ToolResult copyFromResult = ToolRunner.invokeCqlsh(format("COPY %s.%s FROM '%s'", KEYSPACE, currentTable(), csv.toAbsolutePath()));
+        ToolRunner.ToolResult copyFromResult = copyFrom(csv);
 
         // then all rows should be imported
         copyFromResult.asserts().success();
@@ -135,10 +135,7 @@ public class CqlshTest extends CQLTester
         Path csv = prepareCSVFile(rows);
 
         // when running COPY via cqlsh
-        Path tmpDir = Files.createTempDirectory("CqlshTest");
-        File tempFile = FileUtils.createTempFile("testCopyOnlyThoseRowsThatMatchVectorTypeSize", "", new File(tmpDir));
-        // Since this test has failure, with ERRFILE option of COPY command, we can put the err file to tmp directory
-        ToolRunner.ToolResult result = ToolRunner.invokeCqlsh(format("COPY %s.%s FROM '%s' WITH ERRFILE = '%s'", KEYSPACE, currentTable(), csv.toAbsolutePath(), tempFile));
+        ToolRunner.ToolResult result = copyFrom(csv);
 
         // then only rows that match type size should be imported
         result.asserts().failure();
@@ -146,6 +143,14 @@ public class CqlshTest extends CQLTester
         UntypedResultSet importedRows = execute("SELECT * FROM %s");
         assertRowsIgnoringOrder(importedRows, row(1, vector(1, 2, 3, 4, 5, 6)),
                                 row(3, vector(1, 2, 3, 4, 6, 7)));
+    }
+
+    private ToolRunner.ToolResult copyFrom(Path csv)
+    {
+        Path errFile = csv.resolveSibling(csv.getFileName() + ".err");
+        errFile.toFile().deleteOnExit();
+        return ToolRunner.invokeCqlsh(format("COPY %s.%s FROM '%s' WITH ERRFILE = '%s'",
+                                             KEYSPACE, currentTable(), csv.toAbsolutePath(), errFile.toAbsolutePath()));
     }
 
     private static Path prepareCSVFile(Object[][] rows) throws IOException

@@ -26,9 +26,7 @@ public interface IFilter extends SharedCloseable
 {
     interface FilterKey
     {
-        /**
-         * Places the murmur3 hash of the key in the given long array of size at least two.
-         */
+        /** Places the murmur3 hash of the key in the first two elements of the given long array. */
         void filterHash(long[] dest);
 
         default short filterHashLowerBits()
@@ -61,4 +59,11 @@ public interface IFilter extends SharedCloseable
     long offHeapSize();
 
     boolean isInformative();
+
+    /**
+     * This is used to avoid creating empty file for filters that do not support serialization
+     *
+     * @return true if current filter supports serialization to disk
+     */
+    boolean isSerializable();
 }

@@ -29,8 +29,8 @@ import com.google.common.collect.Iterables;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.cql3.Constants;
 import org.apache.cassandra.cql3.QualifiedName;
-import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.StatementSource;
 import org.apache.cassandra.cql3.selection.RawSelector;
 import org.apache.cassandra.cql3.selection.Selectable;
@@ -158,7 +158,8 @@ public class View
     public boolean matchesViewFilter(DecoratedKey partitionKey, Row baseRow, long nowInSec)
     {
         return getReadQuery().selectsClustering(partitionKey, baseRow.clustering())
-            && getSelectStatement().rowFilterForInternalCalls().isSatisfiedBy(baseCfs.metadata(), partitionKey, baseRow, nowInSec);
+            && getSelectStatement().rowFilterForInternalCalls()
+                                   .isSatisfiedBy(baseCfs.metadata(), partitionKey, baseRow, nowInSec);
     }
 
     /**
@@ -183,12 +184,13 @@ public class View
                                                  definition.whereClause,
                                                  null,
                                                  null,
+                                                 null,
                                                  StatementSource.INTERNAL,
-						                         SelectOptions.EMPTY);
+                                                 SelectOptions.EMPTY);
 
             rawSelect.setBindVariables(Collections.emptyList());
 
-            select = rawSelect.prepare(ClientState.forInternalCalls(), true);
+            select = rawSelect.prepare(ClientState.forInternalCalls(), true, Constants.IDENTITY_STRING_MAPPER);
         }
 
         return select;
@@ -212,7 +214,7 @@ public class View
     ReadQuery getReadQuery()
     {
         if (query == null)
-            query = getSelectStatement().getQuery(QueryOptions.forInternalCalls(Collections.emptyList()), FBUtilities.nowInSeconds());
+            query = getSelectStatement().queryForView(FBUtilities.nowInSeconds());
 
         return query;
     }

@@ -43,6 +43,7 @@ public interface IMutation
     Collection<PartitionUpdate> getPartitionUpdates();
     boolean hasUpdateForTable(TableId tableId);
     Supplier<Mutation> hintOnFailure();
+    Keyspace getKeyspace();
 
     default void validateIndexedColumns(ClientState state)
     {

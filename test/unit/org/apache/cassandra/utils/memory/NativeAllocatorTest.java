@@ -157,6 +157,7 @@ public class NativeAllocatorTest
             exec.schedule(markBlocking, 10L, TimeUnit.MILLISECONDS);
             allocator.offHeap().awaitRoom(group);
             Assert.assertNotNull(barrier.get());
+            Assert.assertEquals(1, pool.blockedOnAllocatingCount.getCount());
             verifyUsedReclaiming(110, 110);
 
             // release everything

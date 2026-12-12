@@ -25,13 +25,13 @@ import java.util.Set;
 
 import com.carrotsearch.randomizedtesting.rules.TestRuleAdapter;
 
-import org.apache.lucene.store.IndexInput;
-
+import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
+import org.apache.cassandra.index.sai.disk.io.IndexInput;
 import org.apache.cassandra.index.sai.disk.io.TrackingIndexFileUtils;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.util.SequentialWriterOption;
-import org.apache.cassandra.schema.TableMetadata;
 
 import static org.junit.Assert.assertTrue;
 
@@ -39,11 +39,17 @@ public class IndexInputLeakDetector extends TestRuleAdapter
 {
     private final static Set<TrackingIndexFileUtils> trackedIndexFileUtils = Collections.synchronizedSet(new HashSet<>());
 
-    public IndexDescriptor newIndexDescriptor(Descriptor descriptor, TableMetadata tableMetadata, SequentialWriterOption sequentialWriterOption)
+    public IndexDescriptor newIndexDescriptor(Descriptor descriptor, SequentialWriterOption sequentialWriterOption)
+    {
+        return newIndexDescriptor(descriptor, sequentialWriterOption, new ClusteringComparator());
+    }
+
+    public IndexDescriptor newIndexDescriptor(Descriptor descriptor, SequentialWriterOption sequentialWriterOption, ClusteringComparator comparator)
     {
         TrackingIndexFileUtils trackingIndexFileUtils = new TrackingIndexFileUtils(sequentialWriterOption);
         trackedIndexFileUtils.add(trackingIndexFileUtils);
-        return IndexDescriptor.create(descriptor, tableMetadata.partitioner, tableMetadata.comparator);
+        IndexFileUtils.setOverrideInstance(trackingIndexFileUtils);
+        return IndexDescriptor.empty(descriptor, comparator);
     }
 
     @Override
@@ -60,5 +66,6 @@ public class IndexInputLeakDetector extends TestRuleAdapter
     protected void afterAlways(List<Throwable> errors)
     {
         trackedIndexFileUtils.clear();
+        IndexFileUtils.setOverrideInstance(null);
     }
 }

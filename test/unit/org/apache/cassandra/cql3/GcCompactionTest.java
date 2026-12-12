@@ -25,6 +25,7 @@ import java.util.Set;
 import java.util.function.ToIntFunction;
 
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Streams;
 
 import org.junit.Test;
 
@@ -54,13 +55,13 @@ public class GcCompactionTest extends CQLTester
     // Test needs synchronous table drop to avoid flushes causing flaky failures
 
     @Override
-    protected String createTable(String query)
+    public String createTable(String query)
     {
         return super.createTable(KEYSPACE_PER_TEST, query);
     }
 
     @Override
-    protected UntypedResultSet execute(String query, Object... values)
+    public UntypedResultSet execute(String query, Object... values)
     {
         return executeFormattedQuery(formatQuery(KEYSPACE_PER_TEST, query), values);
     }
@@ -209,7 +210,7 @@ public class GcCompactionTest extends CQLTester
                   "  PRIMARY KEY ((key), column)" +
                   ") WITH compaction = { 'class' : 'LeveledCompactionStrategy' };");
 
-      assertEquals("LeveledCompactionStrategy", getCurrentColumnFamilyStore().getCompactionStrategyManager().getName());
+      assertEquals("LeveledCompactionStrategy", getCurrentColumnFamilyStore().getCompactionStrategyContainer().getName());
 
       for (int i = 0; i < KEY_COUNT; ++i)
           for (int j = 0; j < CLUSTERING_COUNT; ++j)
@@ -256,6 +257,34 @@ public class GcCompactionTest extends CQLTester
       assertEquals(KEY_COUNT * CLUSTERING_COUNT, countRows(collected2));
 
       assertEquals(1, collected2.getSSTableLevel()); // garbagecollect should leave the LCS level where it was
+    }
+
+    @Test
+    public void testGarbageCollectSplitsAtUCSShards() throws Throwable
+    {
+        createTable("CREATE TABLE %s(" +
+                    "  key int," +
+                    "  column int," +
+                    "  data int," +
+                    "  PRIMARY KEY ((key), column)" +
+                    ") WITH compaction = { 'class' : 'SizeTieredCompactionStrategy' };");
+
+        for (int i = 0; i < 100; ++i)
+            execute("INSERT INTO %s (key, column, data) VALUES (?, ?, ?)", i, 0, i);
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        flush();
+        assertEquals(1, cfs.getLiveSSTables().size());
+
+        execute("ALTER TABLE %s WITH compaction = { 'class' : 'UnifiedCompactionStrategy', 'base_shard_count' : '4', 'min_sstable_size' : '0B' };");
+        cfs.disableAutoCompaction();
+
+        CompactionManager.AllSSTableOpStatus status = CompactionManager.instance.performGarbageCollection(cfs, TombstoneOption.ROW, 1);
+        assertEquals(CompactionManager.AllSSTableOpStatus.SUCCESSFUL, status);
+
+        assertEquals(4, cfs.getLiveSSTables().size());
+        assertEquals(100, cfs.getLiveSSTables().stream().mapToInt(this::countRows).sum());
     }
 
     @Test
@@ -535,7 +564,7 @@ public class GcCompactionTest extends CQLTester
 
     int countComplexCells(SSTableReader reader)
     {
-        return count(reader, x -> x.isRow() ? ((Row) x).columnData().stream().mapToInt(this::countComplex).sum() : 0, x -> 0);
+        return count(reader, x -> x.isRow() ? Streams.stream((Row) x).mapToInt(this::countComplex).sum() : 0, x -> 0);
     }
 
     int countComplex(ColumnData c)

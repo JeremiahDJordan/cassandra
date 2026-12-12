@@ -25,6 +25,7 @@ import org.objectweb.asm.FieldVisitor;
 import org.objectweb.asm.Handle;
 import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.TypePath;
 
@@ -168,10 +169,12 @@ public class ShadowingTransformer extends ClassTransformer
     class ShadowingMethodVisitor extends MethodVisitor
     {
         final boolean isConstructor;
-        public ShadowingMethodVisitor(int api, boolean isConstructor, MethodVisitor methodVisitor)
+        final boolean isHashCode;
+        public ShadowingMethodVisitor(int api, boolean isConstructor, boolean isHashCode, MethodVisitor methodVisitor)
         {
             super(api, methodVisitor);
             this.isConstructor = isConstructor;
+            this.isHashCode = isHashCode;
         }
 
         @Override
@@ -208,6 +211,13 @@ public class ShadowingTransformer extends ClassTransformer
         @Override
         public void visitMethodInsn(int opcode, String owner, String name, String descriptor, boolean isInterface)
         {
+            // bucket hashes only: the map's, views' and entries' own hashCode() must still agree with other maps
+            if (!isHashCode && opcode == Opcodes.INVOKEVIRTUAL && owner.equals("java/lang/Object") && name.equals("hashCode") && descriptor.equals("()I"))
+            {
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, "org/apache/cassandra/simulator/systems/InterceptorOfSystemMethods$Global", "hashCode", "(Ljava/lang/Object;)I", false);
+                return;
+            }
+
             // TODO (broader correctness): this is incorrect, but will do for ConcurrentHashMap (no general guarantee of same constructors)
             if (owner.equals(originalRootType)) descriptor = methodDescriptorToShadowInnerArgumentTypes(descriptor);
             else descriptor = methodDescriptorToShadowTypes(descriptor);
@@ -240,7 +250,33 @@ public class ShadowingTransformer extends ClassTransformer
     @Override
     public void visitInnerClass(String name, String outerName, String innerName, int access)
     {
-        super.visitInnerClass(name, toShadowType(outerName), innerName, access);
+        super.visitInnerClass(toShadowType(name), outerName != null ? toShadowType(outerName) : null, innerName, access);
+    }
+
+    @Override
+    public void visitOuterClass(String owner, String name, String descriptor)
+    {
+        super.visitOuterClass(toShadowType(owner), name, descriptor != null ? methodDescriptorToShadowTypes(descriptor) : null);
+    }
+
+    // toShadowType only renames types that match the originalRootType/originalOuterTypePrefix hierarchy.
+    // Nests and permitted subclasses in shadowed classes are shadowed together with the enclosing hierarchy.
+    @Override
+    public void visitNestHost(String nestHost)
+    {
+        super.visitNestHost(toShadowType(nestHost));
+    }
+
+    @Override
+    public void visitNestMember(String nestMember)
+    {
+        super.visitNestMember(toShadowType(nestMember));
+    }
+
+    @Override
+    public void visitPermittedSubclass(String permittedSubclass)
+    {
+        super.visitPermittedSubclass(toShadowType(permittedSubclass));
     }
 
     @Override
@@ -260,7 +296,8 @@ public class ShadowingTransformer extends ClassTransformer
     {
         if (originalType.equals(originalRootType)) descriptor = methodDescriptorToShadowInnerArgumentTypes(descriptor);
         else descriptor = methodDescriptorToShadowTypes(descriptor);
-        return new ShadowingMethodVisitor(api, name.equals("<init>"), super.visitMethod(access, name, descriptor, signature, exceptions));
+        boolean isHashCode = name.equals("hashCode") && descriptor.equals("()I");
+        return new ShadowingMethodVisitor(api, name.equals("<init>"), isHashCode, super.visitMethod(access, name, descriptor, signature, exceptions));
     }
 
     @Override

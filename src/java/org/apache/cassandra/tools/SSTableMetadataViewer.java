@@ -323,7 +323,7 @@ public class SSTableMetadataViewer
         CompactionMetadata compaction = statsComponent.compactionMetadata();
         SerializationHeader.Component header = statsComponent.serializationHeader();
         Class<? extends ICompressor> compressorClass = null;
-        try (CompressionMetadata compression = CompressionInfoComponent.loadIfExists(descriptor, null))
+        try (CompressionMetadata compression = CompressionInfoComponent.loadIfExists(descriptor, stats.zeroCopyMetadata, null))
         {
             compressorClass = compression != null ? compression.compressor().getClass() : null;
         }
@@ -489,7 +489,7 @@ public class SSTableMetadataViewer
         }
         else
         {
-            Pair<DecoratedKey, DecoratedKey> firstLast = descriptor.getFormat().getReaderFactory().readKeyRange(descriptor, partitioner);
+            Pair<DecoratedKey, DecoratedKey> firstLast = descriptor.getFormat().getReaderFactory().readKeyRange(descriptor, partitioner, statsMetadata.zeroCopyMetadata);
             if (firstLast == null)
                 return;
 

@@ -20,6 +20,7 @@ package org.apache.cassandra.io.sstable.format.big;
 import java.io.IOException;
 import java.util.Iterator;
 
+import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
@@ -60,8 +61,19 @@ public class BigTableScanner extends SSTableScanner<BigTableReader, RowIndexEntr
                             SSTableReadsListener listener)
     {
         super(sstable, columns, dataRange, rangeIterator, listener);
-        this.ifile = sstable.openIndexReader();
-        this.rowIndexEntrySerializer = new RowIndexEntry.Serializer(sstable.descriptor.version, sstable.header, sstable.owner().map(SSTable.Owner::getMetrics).orElse(null));
+
+        RandomAccessReader ifile = null;
+        try
+        {
+            ifile = sstable.openIndexReader(ReadPattern.SEQUENTIAL);
+            this.rowIndexEntrySerializer = new RowIndexEntry.Serializer(sstable.descriptor.version, sstable.header, sstable.owner().map(SSTable.Owner::getMetrics).orElse(null));
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(ifile);
+            throw t;
+        }
+        this.ifile = ifile;
     }
 
     private void seekToCurrentRangeStart()
@@ -104,6 +116,11 @@ public class BigTableScanner extends SSTableScanner<BigTableReader, RowIndexEntr
     protected BigScanningIterator doCreateIterator()
     {
         return new BigScanningIterator();
+    }
+
+    @Override
+    public int level() {
+        return sstable.getSSTableLevel();
     }
 
     protected class BigScanningIterator extends SSTableScanner<BigTableReader, RowIndexEntry, BigTableScanner.BigScanningIterator>.BaseKeyScanningIterator

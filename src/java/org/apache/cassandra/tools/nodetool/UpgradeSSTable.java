@@ -83,7 +83,7 @@ public class UpgradeSSTable extends AbstractCommand
                 catch (RuntimeException cie)
                 {
                     // Spin retry. See CASSANDRA-18635
-                    if (ExceptionUtils.indexOfThrowable(cie, CompactionInterruptedException.class) != -1 && retries == 4)
+                    if (ExceptionUtils.indexOfThrowable(cie, CompactionInterruptedException.class) == -1 || retries == 4)
                         throw (cie);
                 }
                 catch (Exception e)

@@ -18,11 +18,13 @@
 
 package org.apache.cassandra.service.pager;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
@@ -31,6 +33,7 @@ import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
@@ -69,16 +72,33 @@ public class BytePagingExpiredLivenessTest extends CQLTester
     }
 
     @Test
-    public void testLiveRowLivenessPagesThroughAllRows()
+    public void testExpiredRowLivenessDoesNotShortenAggregation()
     {
         createTable("CREATE TABLE %s (pk int, ck int, a int, b int, PRIMARY KEY (pk, ck))");
         for (int ck = 0; ck < ROWS; ck++)
         {
-            execute("INSERT INTO %s (pk, ck, a) VALUES (0, ?, 0)", ck);
+            execute("INSERT INTO %s (pk, ck, a) VALUES (0, ?, 0) USING TTL " + TTL, ck);
             execute("UPDATE %s SET b = ? WHERE pk = 0 AND ck = ?", ck, ck);
         }
 
-        assertPagesThroughAllRows();
+        PageSize subPageSize = DatabaseDescriptor.getAggregationSubPageSize();
+        DatabaseDescriptor.setAggregationSubPageSize(PageSize.inBytes(1024));
+        try
+        {
+            String cql = String.format("SELECT COUNT(*) FROM %s.%s WHERE pk = 0", KEYSPACE, currentTable());
+            SelectStatement statement = (SelectStatement) QueryProcessor.parseStatement(cql).prepare(ClientState.forInternalCalls());
+            QueryPager pager = statement.getPager(statement.getQuery(QueryOptions.DEFAULT, READ_NOW_IN_SEC), QueryOptions.DEFAULT);
+            try (ReadExecutionController controller = pager.executionController();
+                 PartitionIterator partitions = pager.fetchPageInternal(PageSize.NONE, controller))
+            {
+                List<List<byte[]>> rows = statement.process(partitions, READ_NOW_IN_SEC, true, ClientState.forInternalCalls()).rows;
+                assertThat(LongType.instance.compose(ByteBuffer.wrap(rows.get(0).get(0)))).isEqualTo((long) ROWS);
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setAggregationSubPageSize(subPageSize);
+        }
     }
 
     private void assertPagesThroughAllRows()

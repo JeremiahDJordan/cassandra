@@ -17,13 +17,23 @@
  */
 package org.apache.cassandra.db;
 
+import java.util.Collection;
+import java.util.Set;
+import java.util.stream.Collectors;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.net.Message;
-import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.SensorsFactory;
+import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.transport.Dispatcher;
 
@@ -38,6 +48,31 @@ public class CounterMutationVerbHandler extends AbstractMutationVerbHandler<Coun
         final CounterMutation cm = message.payload;
         logger.trace("Applying forwarded {}", cm);
 
+        RequestSensors requestSensors = SensorsFactory.instance.createRequestSensors(Set.of(message.payload.getKeyspaceName()));
+        RequestTracker.instance.set(requestSensors);
+
+        // Register sensors that need to exist before applyCounterMutationOnLeader constructs the
+        // WriteResponseHandler (which captures the RequestSensors reference at construction time).
+        // WRITE_EXECUTION_TIME is built up in two steps on the leader:
+        //   1. counterWriteTask increments it with the leader apply time before onResponse(null).
+        //   2. ResponseVerbHandler increments it with max(sub-replica times) via the accumulator
+        //      as sub-replica MUTATION_RSP ACKs arrive and the inner WriteResponseHandler reaches quorum.
+        // The combined value is then encoded into the COUNTER_MUTATION_RSP by CounterMutationCallback
+        // and picked up by the coordinator's ResponseVerbHandler accumulator (threshold=1).
+        // INTERNODE_BYTES is incremented in CounterMutationCallback once the response is ready to send.
+        Collection<TableMetadata> tables = message.payload.getPartitionUpdates().stream().map(PartitionUpdate::metadata).collect(Collectors.toSet());
+        for (TableMetadata tm : tables)
+        {
+            Context context = Context.from(tm);
+            requestSensors.registerSensor(context, Type.INTERNODE_BYTES);
+            if (!tm.isIndex())
+            {
+                requestSensors.registerSensor(context, Type.WRITE_BYTES);
+                requestSensors.registerSensor(context, Type.INDEX_WRITE_BYTES);
+                requestSensors.registerSensor(context, Type.WRITE_EXECUTION_TIME);
+            }
+        }
+
         String localDataCenter = DatabaseDescriptor.getLocator().local().datacenter;
         // We should not wait for the result of the write in this thread,
         // otherwise we could have a distributed deadlock between replicas
@@ -48,7 +83,7 @@ public class CounterMutationVerbHandler extends AbstractMutationVerbHandler<Coun
         // it's own in that case.
         StorageProxy.applyCounterMutationOnLeader(cm,
                                                   localDataCenter,
-                                                  () -> MessagingService.instance().send(message.emptyResponse(), respondToAddress),
+                                                  new CounterMutationCallback(message, message.from(), requestSensors),
                                                   Dispatcher.RequestTime.forImmediateExecution());
     }
 }

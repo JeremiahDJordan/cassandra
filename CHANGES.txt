@@ -81,6 +81,14 @@
  * Avoid megamorphic calls when serializing and deserializing fixed-length values (CASSANDRA-21536)
  * Avoid megamorphic calls for Cell.timestamp/ttl/path/localDeletionTimeAsUnsignedInt methods (CASSANDRA-21526)
 Merged from 5.0:
+ * Short read protection now covers GROUP BY queries, and replica filtering protection avoids unneeded short read protection requests (CNDB-20381)
+ * Stage.maybeExecuteImmediately queues every task when no task execution callback class is set, and inline tasks are not counted as completed (CNDB-20440)
+ * Fix bloom filter metrics counting the shared per-table BloomFilterTracker once per sstable and ignoring in-flight bloom filter memory of tables without live sstables (CNDB-9370)
+ * Add support for JDK 21 as a non-default JDK: build, startup scripts, ASM 9.7.1, CI and packaging (HCD-645)
+ * Bump netty-tcnative-boringssl-static to 2.0.84.Final (CVE-2026-116539) and netty to 4.1.139.Final (CNDB-19960)
+ * ADD IDENTITY should check inherited superuser status of the target role (CASSANDRA-21922)
+ * Repair open range tombstones when blocking read repair stops before their end (CASSANDRA-21914)
+ * Add configurable authentication timeout for native transport connections (CASSANDRA-21756)
  * Assorted fixes for SAI replica reconciliation with multi-cell collections and range tombstones (CASSANDRA-21897)
  * Harden client STARTUP options (CASSANDRA-21755)
  * Assorted fixes for post-filtering on collection elements and inet columns (CASSANDRA-21863)
@@ -109,10 +117,14 @@ Merged from 5.0:
  * Fix ThreadLocalReadAheadBuffer#fill() to throw a CorruptBlockException if chunk metadata and file size are out of sync (CASSANDRA-21519)
  * Fix memtable on-heap accounting drift in BTree.update and BTreeRow.merge (CASSANDRA-21472)
 Merged from 4.1:
+ * Update dtest-api to 0.0.19 to fix signer mismatch for classes from signed jars in simulator tests (CASSANDRA-21801)
+ * Count tasks SEPExecutor.maybeExecuteImmediately runs on the calling thread as completed (CASSANDRA-21927)
  * Do not count hard links in disk usage guardrail (CASSANDRA-21883)
  * Fix races deleting CDC files and commit log segments (CASSANDRA-19039)
  * PreV5Handlers.toFlushItem may leak memory on disconnected channel (CASSANDRA-21766)
 Merged from 4.0:
+ * Release error frame payload once in PostV5 exception handler (CASSANDRA-21929)
+ * Verify that the decompressed length matches the frame header in FrameDecoderLZ4 (CASSANDRA-21921)
  * Do not reset load time for hot reloaded certificates until they have been successfully loaded (CASSANDRA-21490)
  * Prepared statement metadata no longer reports slice bind markers on a partition key as partition key bind indexes (CASSANDRA-21740)
  * Delete SSTable files in order of last-updated timestamp (CASSANDRA-21649)
@@ -851,7 +863,6 @@ Merged from 3.0:
  * Add cqlsh autocompletion for the vector data type (CASSANDRA-18946)
  * Fix nodetool tablehistograms output to avoid printing repeated information and ensure at most two arguments (CASSANDRA-18955)
  * Change the checksum algorithm SAI-related files use from CRC32 to CRC32C (CASSANDRA-18836)
- * Correctly remove Index.Group from IndexRegistry (CASSANDRA-18905)
  * Fix vector type to support DDM's mask_default function (CASSANDRA-18889)
  * Remove unnecessary reporter-config3 dependency (CASSANDRA-18907)
  * Remove support for empty values on the vector data type (CASSANDRA-18876)
@@ -1185,6 +1196,8 @@ Merged from 3.0:
  * Do not remove SSTables when cause of FSReadError is OutOfMemoryError while using best_effort disk failure policy (CASSANDRA-18336)
  * Do not remove truncated_at entry in system.local while dropping an index (CASSANDRA-18105)
 
+4.0.14
+ * Fix memory leak in BTree.FastBuilder (CASSANDRA-19785)
 
 4.0.9
  * Update zstd-jni library to version 1.5.5 (CASSANDRA-18429)

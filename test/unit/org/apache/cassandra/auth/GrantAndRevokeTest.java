@@ -20,12 +20,15 @@ package org.apache.cassandra.auth;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Optional;
 import java.util.Set;
 
 import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.exceptions.InvalidQueryException;
 import com.google.common.collect.Iterables;
 
 import org.junit.After;
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -42,6 +45,7 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.CassandraDaemon;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.CassandraVersion;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.schema.SchemaConstants.LOCAL_SYSTEM_KEYSPACE_NAMES;
@@ -76,7 +80,7 @@ public class GrantAndRevokeTest extends CQLTester
     public void tearDown() throws Throwable
     {
         useSuperUser();
-        executeNet("DROP ROLE " + user);
+        executeNet("DROP ROLE IF EXISTS " + user);
     }
 
     @Test
@@ -235,6 +239,28 @@ public class GrantAndRevokeTest extends CQLTester
     }
 
     @Test
+    public void testGrantAndRevokeOnMissingFunction() throws Throwable
+    {
+        useSuperUser();
+        executeNet("CREATE ROLE " + user);
+        String function = createFunction(KEYSPACE, "int, int", "CREATE FUNCTION %s (s int, i int) RETURNS NULL ON NULL INPUT RETURNS int LANGUAGE java AS 'return s + i;'");
+        String aggregate = createAggregate(KEYSPACE, "int", "CREATE AGGREGATE %s (int) SFUNC " + shortFunctionName(function) + " STYPE int INITCOND 0");
+
+        executeNet(format("GRANT ALL PERMISSIONS ON FUNCTION %s(int, int) TO %s", function, user));
+        executeNet(format("GRANT ALL PERMISSIONS ON FUNCTION %s(int) TO %s", aggregate, user));
+        executeNet(format("REVOKE EXECUTE ON FUNCTION %s(int) FROM %s", aggregate, user));
+
+        for (String missing : Arrays.asList(KEYSPACE + ".nofunc()", function + "(int, text)", "nosuchks.nofunc()"))
+        {
+            String message = format("Resource <function %s> doesn't exist", missing);
+            for (String query : Arrays.asList(format("GRANT EXECUTE ON FUNCTION %s TO %s", missing, user),
+                                              format("GRANT ALL PERMISSIONS ON FUNCTION %s TO %s", missing, user),
+                                              format("REVOKE EXECUTE ON FUNCTION %s FROM %s", missing, user)))
+                assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT), message, InvalidQueryException.class, query);
+        }
+    }
+
+    @Test
     public void testGrantedAllTables() throws Throwable
     {
         useSuperUser();
@@ -388,6 +414,22 @@ public class GrantAndRevokeTest extends CQLTester
                                 "DROP MATERIALIZED VIEW " + mv);
         assertUnauthorizedQuery("User user has no ALTER permission on <table " + table + "> or any of its parents",
                                 "DROP INDEX " + index);
+    }
+
+    @Test
+    public void testDropTableAfterPartialRevoke() throws Throwable
+    {
+        useSuperUser();
+
+        executeNet(String.format("CREATE ROLE %s WITH LOGIN = TRUE AND password='%s'", user, pass));
+        String table = KEYSPACE_PER_TEST + '.' + createTable(KEYSPACE_PER_TEST, "CREATE TABLE %s (pk int PRIMARY KEY, val int)");
+        executeNet("GRANT SELECT, MODIFY ON TABLE " + table + " TO " + user);
+        executeNet("REVOKE MODIFY ON TABLE " + table + " FROM " + user);
+        assertRowsNet(executeNet("LIST ALL PERMISSIONS ON TABLE " + table + " OF " + user), row(user, user, "<table " + table + ">", "SELECT"));
+        executeNet("DROP TABLE " + table);
+
+        executeNet("CREATE TABLE " + table + " (pk int PRIMARY KEY, val int)");
+        assertRowsNet(executeNet("LIST ALL PERMISSIONS ON TABLE " + table + " OF " + user));
     }
 
     @Test
@@ -627,8 +669,27 @@ public class GrantAndRevokeTest extends CQLTester
     }
 
     @Test
+    public void testIdentitiesBeforeStorageCompatibilityMode5()
+    {
+        Assume.assumeTrue("Identities are refused before Cassandra 5.0",
+                          DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major));
+
+        useSuperUser();
+
+        String message = "Identities are not supported while storage_compatibility_mode is " + DatabaseDescriptor.getStorageCompatibilityMode();
+        for (String query : Arrays.asList("ADD IDENTITY 'id1' TO ROLE 'cassandra'",
+                                          "ADD IDENTITY IF NOT EXISTS 'id1' TO ROLE 'cassandra'",
+                                          "DROP IDENTITY 'id1'",
+                                          "DROP IDENTITY IF EXISTS 'id1'"))
+            assertInvalidThrowMessage(Optional.of(ProtocolVersion.CURRENT), message, InvalidQueryException.class, query);
+    }
+
+    @Test
     public void testAddIdentityPermissions() throws Throwable
     {
+        Assume.assumeFalse("ADD IDENTITY requires Cassandra 5.0+",
+                          DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major));
+
         useSuperUser();
 
         executeNet(String.format("CREATE ROLE %s WITH LOGIN = TRUE AND password='%s'", user, pass));
@@ -643,8 +704,62 @@ public class GrantAndRevokeTest extends CQLTester
     }
 
     @Test
+    public void testAddIdentityToRoleWithInheritedSuperuserStatus() throws Throwable
+    {
+        Assume.assumeFalse("ADD IDENTITY requires Cassandra 5.0+",
+                          DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major));
+
+        String baseSuper = "base_super";
+        String intermediate = "intermediate";
+        String inheritsSuper = "inherits_super";
+        String inheritsSuperTwoHops = "inherits_super_two_hops";
+        String regular = "regular_role";
+
+        useSuperUser();
+
+        try
+        {
+            executeNet(String.format("CREATE ROLE %s WITH LOGIN = TRUE AND password='%s'", user, pass));
+            executeNet(String.format("GRANT CREATE ON ALL ROLES TO %s", user));
+            executeNet(String.format("CREATE ROLE %s WITH SUPERUSER = true AND LOGIN = false", baseSuper));
+            executeNet(String.format("CREATE ROLE %s WITH LOGIN = false", intermediate));
+            executeNet(String.format("CREATE ROLE %s WITH LOGIN = true", inheritsSuper));
+            executeNet(String.format("CREATE ROLE %s WITH LOGIN = true", inheritsSuperTwoHops));
+            executeNet(String.format("CREATE ROLE %s WITH LOGIN = true", regular));
+            executeNet(String.format("GRANT %s TO %s", baseSuper, inheritsSuper));
+            executeNet(String.format("GRANT %s TO %s", baseSuper, intermediate));
+            executeNet(String.format("GRANT %s TO %s", intermediate, inheritsSuperTwoHops));
+
+            useUser(user, pass);
+            assertUnauthorizedQuery("Only superusers can bind identities to a role with superuser status",
+                                    String.format("ADD IDENTITY 'inheritedId' TO ROLE '%s'", inheritsSuper));
+            assertUnauthorizedQuery("Only superusers can bind identities to a role with superuser status",
+                                    String.format("ADD IDENTITY 'twoHopsId' TO ROLE '%s'", inheritsSuperTwoHops));
+            assertUnauthorizedQuery("Only superusers can bind identities to a role with superuser status",
+                                    String.format("ADD IDENTITY 'intermediateId' TO ROLE '%s'", intermediate));
+            // Roles without superuser status, directly or inherited, can still be bound
+            executeNet(String.format("ADD IDENTITY 'regularId' TO ROLE '%s'", regular));
+
+            useSuperUser();
+            // SuperUsers can still bind identities to roles with inherited superuser status
+            executeNet(String.format("ADD IDENTITY 'inheritedId' TO ROLE '%s'", inheritsSuper));
+        }
+        finally
+        {
+            useSuperUser();
+            for (String identity : Arrays.asList("inheritedId", "twoHopsId", "intermediateId", "regularId"))
+                executeNet(String.format("DROP IDENTITY IF EXISTS '%s'", identity));
+            for (String role : Arrays.asList(inheritsSuperTwoHops, inheritsSuper, intermediate, baseSuper, regular))
+                executeNet(String.format("DROP ROLE IF EXISTS %s", role));
+        }
+    }
+
+    @Test
     public void testRemoveIdentityPermissionsWithSpecificRolePermission() throws Throwable
     {
+        Assume.assumeFalse("DROP IDENTITY requires Cassandra 5.0+",
+                          DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major));
+
         useSuperUser();
 
         String simpleUser = "user_1";
@@ -667,6 +782,9 @@ public class GrantAndRevokeTest extends CQLTester
     @Test
     public void testRemoveIdentityPermissions()
     {
+        Assume.assumeFalse("DROP IDENTITY requires Cassandra 5.0+",
+                          DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major));
+
         useSuperUser();
 
         executeNet(String.format("CREATE ROLE %s WITH LOGIN = TRUE AND password='%s'", user, pass));

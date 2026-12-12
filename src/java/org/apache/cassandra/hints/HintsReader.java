@@ -24,6 +24,7 @@ import java.util.Iterator;
 
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.RateLimiter;
 
@@ -36,7 +37,6 @@ import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.metrics.HintsServiceMetrics;
 import org.apache.cassandra.schema.TableId;
-import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.AbstractIterator;
 
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
@@ -81,6 +81,8 @@ class HintsReader implements AutoCloseable, Iterable<HintsReader.Page>
         try
         {
             HintsDescriptor descriptor = HintsDescriptor.deserialize(reader);
+            descriptor.setDataSize(file.length());
+            descriptor.loadStatsComponent(file.toPath().getParent());
             if (descriptor.isCompressed())
             {
                 // since the hints descriptor is always uncompressed, it needs to be read with the normal ChecksummedDataInput.
@@ -98,6 +100,7 @@ class HintsReader implements AutoCloseable, Iterable<HintsReader.Page>
         }
     }
 
+    @VisibleForTesting
     static HintsReader open(File file)
     {
         return open(file, null);
@@ -245,7 +248,7 @@ class HintsReader implements AutoCloseable, Iterable<HintsReader.Page>
             {
                 TableId id = ((UnknownTableException) (e instanceof CoordinatorBehindException ? e.getCause() : e)).id;
                 logger.warn("Failed to read a hint for {}: {} - table with id {} is unknown in file {}",
-                            StorageService.instance.getEndpointForHostId(descriptor.hostId),
+                            HintsEndpointProvider.instance.endpointForHost(descriptor.hostId),
                             descriptor.hostId,
                             id,
                             descriptor.fileName());
@@ -259,7 +262,7 @@ class HintsReader implements AutoCloseable, Iterable<HintsReader.Page>
 
             // log a warning and skip the corrupted entry
             logger.warn("Failed to read a hint for {}: {} - digest mismatch for hint at position {} in file {}",
-                        StorageService.instance.getEndpointForHostId(descriptor.hostId),
+                        HintsEndpointProvider.instance.endpointForHost(descriptor.hostId),
                         descriptor.hostId,
                         input.getPosition() - size - 4,
                         descriptor.fileName());

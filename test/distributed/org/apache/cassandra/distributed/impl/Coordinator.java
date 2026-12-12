@@ -43,7 +43,9 @@ import org.apache.cassandra.distributed.api.QueryResult;
 import org.apache.cassandra.distributed.api.QueryResults;
 import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
@@ -94,7 +96,7 @@ public class Coordinator implements ICoordinator
         return instance.async(() -> {
             try
             {
-                Tracing.instance.newSession(TimeUUID.fromUuid(sessionId), Collections.emptyMap());
+                Tracing.instance.newSession(ClientState.forInternalCalls(), TimeUUID.fromUuid(sessionId), Collections.emptyMap());
                 return unsafeExecuteInternal(query, consistencyLevelOrigin, boundValues);
             }
             finally
@@ -195,7 +197,7 @@ public class Coordinator implements ICoordinator
                                                               selectStatement.keyspace());
 
 
-            ResultMessage.Rows initialRows = selectStatement.execute(queryState, initialOptions, requestTime);
+            ResultMessage.Rows initialRows = executePage(selectStatement, queryState, initialOptions, requestTime);
             Iterator<Object[]> iter = new Iterator<Object[]>() {
                 ResultMessage.Rows rows = initialRows;
                 Iterator<Object[]> iter = RowUtil.toIter(rows);
@@ -217,8 +219,8 @@ public class Coordinator implements ICoordinator
                                                                    ProtocolVersion.CURRENT,
                                                                    selectStatement.keyspace());
 
-                    rows = selectStatement.execute(queryState, nextOptions, requestTime);
-                    iter = Iterators.forArray(RowUtil.toObjects(initialRows.result.metadata.names, rows.result.rows));
+                    rows = executePage(selectStatement, queryState, nextOptions, requestTime);
+                    iter = Iterators.forArray(RowUtil.toObjects(initialRows.result.metadata.requestNames(), rows.result.rows));
 
                     return hasNext();
                 }
@@ -229,8 +231,36 @@ public class Coordinator implements ICoordinator
                 }
             };
 
-            return QueryResults.fromObjectArrayIterator(RowUtil.getColumnNames(initialRows.result.metadata.names), iter);
+            return QueryResults.fromObjectArrayIterator(RowUtil.getColumnNames(initialRows.result.metadata.requestNames()), iter);
         }).call();
     }
 
+    /**
+     * Executes one page, handling the replica warnings as {@link CoordinatorHelper} does for an unpaged query. Each page
+     * sets up and clears the warning state of its own thread, as the later pages are fetched while the result is iterated.
+     */
+    private static ResultMessage.Rows executePage(SelectStatement statement,
+                                                  QueryState queryState,
+                                                  QueryOptions options,
+                                                  Dispatcher.RequestTime requestTime)
+    {
+        ClientWarn.instance.captureWarnings();
+        CoordinatorWarnings.init();
+        try
+        {
+            ResultMessage.Rows rows = statement.execute(queryState, options, requestTime);
+            CoordinatorWarnings.done();
+            return rows;
+        }
+        catch (Exception | Error e)
+        {
+            CoordinatorWarnings.done();
+            throw e;
+        }
+        finally
+        {
+            CoordinatorWarnings.reset();
+            ClientWarn.instance.resetWarnings();
+        }
+    }
 }

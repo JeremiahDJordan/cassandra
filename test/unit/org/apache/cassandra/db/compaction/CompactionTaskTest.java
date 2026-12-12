@@ -27,10 +27,17 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.google.common.base.Predicates;
+import com.google.common.collect.ImmutableSet;
+
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mockito;
 
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.Util;
@@ -46,24 +53,37 @@ import org.apache.cassandra.db.compaction.writers.MaxSSTableSizeWriter;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
+import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.db.lifecycle.WrappedLifecycleTransaction;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.io.sstable.SSTableRewriter;
+import org.apache.cassandra.io.sstable.ScannerList;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NonThrowingCloseable;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Refs;
 import org.apache.cassandra.utils.concurrent.Transactional;
 
 import static java.lang.String.format;
+import static org.apache.cassandra.db.lifecycle.View.updateCompacting;
 import static org.apache.cassandra.service.ActiveRepairService.UNREPAIRED_SSTABLE;
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyCollection;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+@RunWith(Parameterized.class)
 public class CompactionTaskTest
 {
     private static TableMetadata cfm;
@@ -71,6 +91,19 @@ public class CompactionTaskTest
 
     private static TableMetadata gcGraceCfm;
     private static ColumnFamilyStore gcGraceCfs;
+
+    @Parameterized.Parameters(name = "useCursors={0}")
+    public static Iterable<Boolean> useCursorChoices()
+    {
+        return ImmutableSet.of(false, true);
+    }
+
+    private final CompactionStrategy mockStrategy;
+
+    public CompactionTaskTest(boolean useCursors)
+    {
+        this.mockStrategy = mockStrategy(cfs, useCursors);
+    }
 
     @BeforeClass
     public static void setUpClass() throws Exception
@@ -86,10 +119,10 @@ public class CompactionTaskTest
     @Before
     public void setUp() throws Exception
     {
-        cfs.getCompactionStrategyManager().enable();
+        cfs.getCompactionStrategyContainer().enable();
         cfs.truncateBlocking();
 
-        gcGraceCfs.getCompactionStrategyManager().enable();
+        gcGraceCfs.getCompactionStrategyContainer().enable();
         gcGraceCfs.truncateBlocking();
     }
 
@@ -110,7 +143,7 @@ public class CompactionTaskTest
         try (LifecycleTransaction txn = cfs.getTracker().tryModify(sstables, OperationType.COMPACTION))
         {
             id = txn.opId();
-            CompactionTask task = new CompactionTask(cfs, txn, 0);
+            CompactionTask task = new CompactionTask(cfs, txn, 0, false, null);
             task.execute(CompactionManager.instance.active);
         }
 
@@ -132,9 +165,9 @@ public class CompactionTaskTest
     }
 
     @Test
-    public void compactionInterruption() throws Exception
+    public void compactionCancelled() throws Exception
     {
-        cfs.getCompactionStrategyManager().disable();
+        cfs.getCompactionStrategyContainer().disable();
         QueryProcessor.executeInternal("INSERT INTO ks.tbl (k, v) VALUES (1, 1);");
         QueryProcessor.executeInternal("INSERT INTO ks.tbl (k, v) VALUES (2, 2);");
         Util.flush(cfs);
@@ -147,15 +180,23 @@ public class CompactionTaskTest
 
         LifecycleTransaction txn = cfs.getTracker().tryModify(sstables, OperationType.COMPACTION);
         Assert.assertNotNull(txn);
-        CompactionTask task = new CompactionTask(cfs, txn, 0);
+
+        AbstractCompactionTask task = new CompactionTask(cfs, txn, 0, false, mockStrategy)
+        {
+            @Override
+            public void cancelledOnStart()
+            {
+                throw new RuntimeException("Cancelled");
+            }
+        };
         Assert.assertNotNull(task);
-        cfs.getCompactionStrategyManager().pause();
+        task.cancelIfAffects(cfs, Predicates.alwaysTrue(), TableOperation.StopTrigger.UNIT_TESTS);
         try
         {
             task.execute(CompactionManager.instance.active);
-            Assert.fail("Expected CompactionInterruptedException");
+            Assert.fail("Expected to be cancelled");
         }
-        catch (CompactionInterruptedException e)
+        catch (RuntimeException e)
         {
             // expected
         }
@@ -172,7 +213,7 @@ public class CompactionTaskTest
     public void testFullyExpiredSSTablesAreNotReleasedPrematurely()
     {
         Assert.assertEquals(0, gcGraceCfs.getLiveSSTables().size());
-        gcGraceCfs.getCompactionStrategyManager().disable();
+        gcGraceCfs.getCompactionStrategyContainer().disable();
 
         // Use large SSTables (10+ MiB) so that switching to new output SSTables happens during
         // compaction. Without large enough SSTables, the output fits in one SSTable and no switch happens
@@ -279,22 +320,21 @@ public class CompactionTaskTest
 
             // Use MaxSSTableSizeWriter with a small max size (2 MiB) to force output sstable switches during compaction.
             long maxSSTableSize = 2L * 1024 * 1024; // 2 MiB
-            CompactionTask task = new CompactionTask(gcGraceCfs, txn, FBUtilities.nowInSeconds() + 2)
+            CompactionTask task = new CompactionTask(gcGraceCfs, txn, FBUtilities.nowInSeconds() + 2, false, null)
             {
                 @Override
-                public CompactionAwareWriter getCompactionAwareWriter(ColumnFamilyStore cfs,
+                public CompactionAwareWriter getCompactionAwareWriter(CompactionRealm realm,
                                                                       Directories directories,
-                                                                      ILifecycleTransaction transaction,
                                                                       Set<SSTableReader> nonExpiredSSTables)
                 {
-                    return new MaxSSTableSizeWriter(cfs, directories, transaction, nonExpiredSSTables,
+                    return new MaxSSTableSizeWriter(realm, directories, transaction, nonExpiredSSTables,
                                                     maxSSTableSize, 0);
                 }
             };
 
             try (CompactionController compactionController = task.getCompactionController(task.inputSSTables()))
             {
-                Set<SSTableReader> fullyExpiredSSTables = compactionController.getFullyExpiredSSTables();
+                Set<CompactionSSTable> fullyExpiredSSTables = compactionController.getFullyExpiredSSTables();
                 Assert.assertEquals(2, fullyExpiredSSTables.size());
                 task.execute(null);
             }
@@ -332,7 +372,42 @@ public class CompactionTaskTest
         Assert.assertTrue(checkpointCalledInSSTableRewriter);
     }
 
-    private static void mutateRepaired(SSTableReader sstable, long repairedAt, TimeUUID pendingRepair, boolean isTransient) throws IOException
+    @Test
+    public void compactionInterruption()
+    {
+        cfs.getCompactionStrategyContainer().disable();
+        Set<SSTableReader> sstables = generateData(2, 2);
+
+        LifecycleTransaction txn = cfs.getTracker().tryModify(sstables, OperationType.COMPACTION);
+        assertNotNull(txn);
+
+        AbstractCompactionTask task = new CompactionTask(cfs, txn, 0, false, mockStrategy);
+        assertNotNull(task);
+
+        TableOperationObserver obs = Mockito.mock(TableOperationObserver.class);
+        NonThrowingCloseable cls = Mockito.mock(NonThrowingCloseable.class);
+
+        when(obs.onOperationStart(any(TableOperation.class))).thenAnswer(invocation -> {
+            TableOperation op = invocation.getArgument(0);
+            op.stop(TableOperation.StopTrigger.UNIT_TESTS);
+            return cls;
+        });
+
+        try
+        {
+            task.execute(obs);
+            Assert.fail("Expected CompactionInterruptedException");
+        }
+        catch (CompactionInterruptedException e)
+        {
+            // pass
+        }
+
+        verify(cls, times(1)).close();
+        assertEquals(Transactional.AbstractTransactional.State.ABORTED, txn.state());
+    }
+
+    static void mutateRepaired(SSTableReader sstable, long repairedAt, TimeUUID pendingRepair, boolean isTransient) throws IOException
     {
         sstable.descriptor.getMetadataSerializer().mutateRepairMetadata(sstable.descriptor, repairedAt, pendingRepair, isTransient);
         sstable.reloadSSTableMetadata();
@@ -345,7 +420,7 @@ public class CompactionTaskTest
     @Test
     public void mixedSSTableFailure() throws Exception
     {
-        cfs.getCompactionStrategyManager().disable();
+        cfs.getCompactionStrategyContainer().disable();
         QueryProcessor.executeInternal("INSERT INTO ks.tbl (k, v) VALUES (1, 1);");
         Util.flush(cfs);
         QueryProcessor.executeInternal("INSERT INTO ks.tbl (k, v) VALUES (2, 2);");
@@ -367,34 +442,46 @@ public class CompactionTaskTest
         mutateRepaired(pending1, UNREPAIRED_SSTABLE, nextTimeUUID(), false);
         mutateRepaired(pending2, UNREPAIRED_SSTABLE, nextTimeUUID(), false);
 
-        LifecycleTransaction txn = null;
-        List<SSTableReader> toCompact = new ArrayList<>(sstables);
-        for (int i=0; i<sstables.size(); i++)
+        for (int mask = 1; mask < 16; ++mask) // test all combinations of two or more sstables with different repair marking
         {
-            try
+            if (Integer.bitCount(mask) <= 1)
+                continue;
+
+            List<SSTableReader> toCompact = new ArrayList<>(sstables);
+            for (int i = 3; i >= 0; i--)
             {
-                txn = cfs.getTracker().tryModify(sstables, OperationType.COMPACTION);
-                Assert.assertNotNull(txn);
-                CompactionTask task = new CompactionTask(cfs, txn, 0);
-                Assert.fail("Expected IllegalArgumentException");
+                if ((mask & (1<<i)) == 0)
+                    toCompact.remove(i);
             }
-            catch (IllegalArgumentException e)
+
+            LifecycleTransaction txn = null;
+            for (int order = 0; order < toCompact.size(); order++)
             {
-                // expected
+                try
+                {
+                    txn = cfs.getTracker().tryModify(toCompact, OperationType.COMPACTION);
+                    Assert.assertNotNull(txn);
+                    new CompactionTask(cfs, txn, 0, false, mockStrategy);
+                    Assert.fail("Expected IllegalArgumentException");
+                }
+                catch (IllegalArgumentException e)
+                {
+                    // expected
+                }
+                finally
+                {
+                    if (txn != null)
+                        txn.abort();
+                }
+                Collections.rotate(toCompact, 1);
             }
-            finally
-            {
-                if (txn != null)
-                    txn.abort();
-            }
-            Collections.rotate(toCompact, 1);
         }
     }
 
     @Test
     public void testOfflineCompaction()
     {
-        cfs.getCompactionStrategyManager().disable();
+        cfs.getCompactionStrategyContainer().disable();
         QueryProcessor.executeInternal("INSERT INTO ks.tbl (k, v) VALUES (1, 1);");
         Util.flush(cfs);
         QueryProcessor.executeInternal("INSERT INTO ks.tbl (k, v) VALUES (2, 2);");
@@ -407,15 +494,21 @@ public class CompactionTaskTest
         Set<SSTableReader> sstables = cfs.getLiveSSTables();
         Assert.assertEquals(4, sstables.size());
 
-        try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.COMPACTION, sstables))
+        Tracker tracker = Tracker.newDummyTracker(cfs.metadata);
+        tracker.addInitialSSTables(sstables);
+        tracker.apply(updateCompacting(Collections.emptySet(), sstables));
+        try (LifecycleTransaction txn = new LifecycleTransaction(tracker,
+                                                                 OperationType.COMPACTION,
+                                                                 sstables,
+                                                                 LifecycleTransaction.newId()))
         {
-            Assert.assertEquals(4, txn.tracker().getView().liveSSTables().size());
-            CompactionTask task = new CompactionTask(cfs, txn, 1000);
-            task.execute(null);
+            Assert.assertEquals(4, tracker.getView().liveSSTables().size());
+            CompactionTask task = new CompactionTask(cfs, txn, 1000, false, null);
+            task.execute(new ActiveOperations());
 
             // Check that new SSTable was not released
-            Assert.assertEquals(1, txn.tracker().getView().liveSSTables().size());
-            SSTableReader newSSTable = txn.tracker().getView().liveSSTables().iterator().next();
+            Assert.assertEquals(1, tracker.getView().liveSSTables().size());
+            SSTableReader newSSTable = tracker.getView().liveSSTables().iterator().next();
             Assert.assertNotNull(newSSTable.tryRef());
         }
         finally
@@ -428,8 +521,71 @@ public class CompactionTaskTest
     @Test
     public void testMajorCompactTask()
     {
-        //major compact without range/pk specified 
-        CompactionTasks compactionTasks = cfs.getCompactionStrategyManager().getMaximalTasks(Integer.MAX_VALUE, false, Integer.MAX_VALUE, OperationType.MAJOR_COMPACTION);
+        //major compact without range/pk specified
+        CompactionTasks compactionTasks = cfs.getCompactionStrategyContainer().getMaximalTasks(Integer.MAX_VALUE, false, 0);
         Assert.assertTrue(compactionTasks.stream().allMatch(task -> task.compactionType.equals(OperationType.MAJOR_COMPACTION)));
+    }
+
+    @Test
+    public void testCompactionReporting()
+    {
+        cfs.getCompactionStrategyContainer().disable();
+        Set<SSTableReader> sstables = generateData(2, 2);
+        LifecycleTransaction txn = cfs.getTracker().tryModify(sstables, OperationType.COMPACTION);
+        assertNotNull(txn);
+        TableOperationObserver operationObserver = Mockito.mock(TableOperationObserver.class);
+        CompactionObserver compObserver = Mockito.mock(CompactionObserver.class);
+        final ArgumentCaptor<TableOperation> tableOpCaptor = ArgumentCaptor.forClass(AbstractTableOperation.class);
+        final ArgumentCaptor<CompactionProgress> compactionCaptor = ArgumentCaptor.forClass(CompactionProgress.class);
+        AbstractCompactionTask task = new CompactionTask(cfs, txn, 0, false, mockStrategy);
+        task.addObserver(compObserver);
+        assertNotNull(task);
+        task.execute(operationObserver);
+
+        verify(operationObserver, times(1)).onOperationStart(tableOpCaptor.capture());
+        verify(compObserver, times(1)).onInProgress(compactionCaptor.capture());
+        verify(compObserver, times(1)).onCompleted(eq(txn.opId()), eq(null));
+    }
+
+    @Test
+    public void testFailCompactionTask()
+    {
+        Set<SSTableReader> sstables = generateData(2, 2);
+        LifecycleTransaction txn = cfs.getTracker().tryModify(sstables, OperationType.COMPACTION);
+        AbstractCompactionTask task = new CompactionTask(cfs, txn, 0, false, mockStrategy);
+        AbstractCompactionTask taskMock = Mockito.spy(task);
+        CompactionObserver compObserver = Mockito.mock(CompactionObserver.class);
+        taskMock.addObserver(compObserver);
+        Mockito.doThrow(new RuntimeException("Test throw")).when(taskMock).executeInternal();
+        Assert.assertThrows(RuntimeException.class, () ->  taskMock.execute());
+        Mockito.verify(compObserver, times(1)).onCompleted(any(TimeUUID.class), any(Throwable.class));
+    }
+
+    private Set<SSTableReader> generateData(int numSSTables, int numKeys)
+    {
+        for (int i = 0; i < numSSTables; i++)
+        {
+            for (int j = 0; j < numKeys; j++)
+                QueryProcessor.executeInternal("INSERT INTO ks.tbl (k, v) VALUES (?, ?);", j + i * numKeys, j + i * numKeys);
+
+            cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+        }
+
+        Set<SSTableReader> sstables = cfs.getLiveSSTables();
+        Assert.assertEquals(numSSTables, sstables.size());
+        return sstables;
+    }
+
+    static CompactionStrategy mockStrategy(ColumnFamilyStore cfs, boolean useCursors)
+    {
+        CompactionStrategy mock = Mockito.mock(CompactionStrategy.class);
+        CompactionLogger logger = new CompactionLogger(cfs.metadata());
+        Mockito.when(mock.supportsCursorCompaction()).thenReturn(useCursors);
+        Mockito.when(mock.getCompactionLogger()).thenReturn(logger);
+        Mockito.when(mock.getScanners(anyCollection()))
+               .thenAnswer(answ -> ScannerList.of(answ.getArgument(0), null));
+        Mockito.when(mock.getScanners(anyCollection(), any()))
+               .thenAnswer(answ -> ScannerList.of(answ.getArgument(0), answ.getArgument(1)));
+        return mock;
     }
 }

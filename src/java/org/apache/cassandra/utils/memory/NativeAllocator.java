@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.utils.memory;
 
+import java.nio.ByteOrder;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -31,6 +32,7 @@ import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.NativeCell;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.OpOrder.Group;
 import org.apache.cassandra.utils.concurrent.Semaphore;
@@ -85,7 +87,7 @@ public class NativeAllocator extends MemtableAllocator implements AddressBasedAl
         @Override
         public void newRow(Clustering<?> clustering)
         {
-            if (clustering != Clustering.STATIC_CLUSTERING)
+            if (clustering != Clustering.EMPTY && clustering != Clustering.STATIC_CLUSTERING)
                 clustering = new NativeClustering(allocator, writeOp, clustering);
             super.newRow(clustering);
         }
@@ -254,7 +256,7 @@ public class NativeAllocator extends MemtableAllocator implements AddressBasedAl
         if (currentRegion.compareAndSet(current, next))
             regions.add(next);
         else if (!raceAllocated.stash(next))
-            MemoryUtil.free(next.peer);
+            MemoryUtil.free(next.peer, next.capacity);
     }
 
     private long allocateOversize(int size)
@@ -274,9 +276,17 @@ public class NativeAllocator extends MemtableAllocator implements AddressBasedAl
     public void setDiscarded()
     {
         for (Region region : regions)
-            MemoryUtil.free(region.peer);
+            MemoryUtil.free(region.peer, region.capacity);
 
         super.setDiscarded();
+    }
+
+    @Override
+    public void overwriteAllData()
+    {
+        assert !isLive();
+        for (Region region : regions)
+            ByteBufferUtil.overwriteWithRandomBytes(MemoryUtil.getByteBuffer(region.peer, region.capacity, ByteOrder.BIG_ENDIAN));
     }
 
     // used to ensure we don't keep loads of race allocated regions around indefinitely. keeps the total bound on wasted memory low.

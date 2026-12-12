@@ -42,6 +42,7 @@ import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.CassandraVersion;
 
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
 
@@ -68,6 +69,7 @@ public class AlterRoleStatement extends AuthenticationStatement
         this.ifExists = ifExists;
     }
 
+    @Override
     public void validate(ClientState state) throws RequestValidationException
     {
         opts.validate();
@@ -157,7 +159,7 @@ public class AlterRoleStatement extends AuthenticationStatement
         if (dcPermissions != null)
             DatabaseDescriptor.getNetworkAuthorizer().setRoleDatacenters(role, dcPermissions);
 
-        if (cidrPermissions != null)
+        if (cidrPermissions != null && DatabaseDescriptor.getStorageCompatibilityMode().major >= CassandraVersion.CASSANDRA_5_0.major)
             DatabaseDescriptor.getCIDRAuthorizer().setCidrGroupsForRole(role, cidrPermissions);
 
         return resultMessage;

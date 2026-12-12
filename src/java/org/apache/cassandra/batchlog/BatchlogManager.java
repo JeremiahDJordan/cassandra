@@ -22,15 +22,20 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
 
@@ -53,6 +58,7 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.WriteOptions;
 import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
@@ -70,6 +76,7 @@ import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaLayout;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.Replicas;
+import org.apache.cassandra.metrics.StorageMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageFlag;
 import org.apache.cassandra.net.MessagingService;
@@ -88,10 +95,14 @@ import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MBeanWrapper;
+import org.apache.cassandra.utils.NoSpamLogger;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
@@ -116,6 +127,36 @@ public class BatchlogManager implements BatchlogManagerMBean
     private volatile long totalBatchesReplayed = 0; // no concurrency protection necessary as only written by replay thread.
     private volatile TimeUUID lastReplayedUuid = TimeUUID.minAtUnixMillis(0);
 
+    // Batches whose mutations have completed (applied locally, acknowledged by remote replicas, or
+    // hinted) in an earlier replay cycle but whose interceptor callback failed, mapped to the hosts
+    // hinted for them. On later cycles only the callback is retried, via a point read of the batch:
+    // the mutations are not re-sent and no new hints are written for them, and the hinted hosts are
+    // fsynced again before the batch is finally deleted. Only accessed by the replay thread. Lost
+    // on restart, in which case the batch (whose row sits behind lastReplayedUuid, itself reset by
+    // the restart) is replayed from scratch, which the at-least-once contract already tolerates.
+    private final Map<TimeUUID, Set<UUID>> batchesAwaitingInterceptor = new HashMap<>();
+
+    // Batches stored at a messaging version this node does not decode, kept in the batchlog and not replayed, as found
+    // by the replays and by checkNoKeptBatches. A replay requested by an operator or by a decommission fails while any
+    // remains, as a node that leaves the ring would take them with it. Only accessed by the replay thread.
+    private final Set<TimeUUID> keptBatches = new LinkedHashSet<>();
+
+    // How many kept batch ids an error message lists
+    private static final int KEPT_BATCHES_LISTED = 10;
+
+    // What an operator can do with a batch this node cannot replay
+    private static final String RECOVERY = "Deleting a batch drops its mutations, which may not have reached any " +
+                                           "replica. To keep them, save the row (SELECT id, mutations, version FROM " +
+                                           "system.batches WHERE id = <id>), insert it into system.batches of a node " +
+                                           "running the software version that wrote it and restart that node, whose " +
+                                           "first replay after a start replays it, before the smallest " +
+                                           "gc_grace_seconds of the tables of the batch has passed since it was " +
+                                           "written (a replay drops an older batch, and one naming a table that " +
+                                           "node does not have). Delete the row on this node (DELETE FROM " +
+                                           "system.batches WHERE id = <id>) only once its mutations are found on " +
+                                           "their replicas, or their loss is accepted: a repair restores only the " +
+                                           "mutations that reached at least one replica";
+
     // Single-thread executor service for scheduling and serializing log replay.
     private final ScheduledExecutorPlus batchlogTasks;
 
@@ -132,10 +173,28 @@ public class BatchlogManager implements BatchlogManagerMBean
     {
         MBeanWrapper.instance.registerMBean(this, MBEAN_NAME);
 
-        batchlogTasks.scheduleWithFixedDelay(this::replayFailedBatches,
+        // Resolve the interceptor eagerly: a misconfigured custom class fails the node at
+        // startup rather than at the first replay, and operators can see what is installed.
+        BatchlogManagerInterceptor interceptor = BatchlogManagerInterceptor.instance;
+        logger.info("Batchlog interceptor: {}", interceptor.getClass().getName());
+
+        batchlogTasks.scheduleWithFixedDelay(this::scheduledReplay,
                                              StorageService.RING_DELAY_MILLIS,
                                              CassandraRelevantProperties.BATCHLOG_REPLAY_INTERVAL_MS.getLong(),
                                              MILLISECONDS);
+    }
+
+    /** A replay of the schedule: a batch that keeps failing to decode is logged at most once a minute. */
+    private void scheduledReplay()
+    {
+        try
+        {
+            replayFailedBatches();
+        }
+        catch (UndecodableBatchException e)
+        {
+            NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, 1, TimeUnit.MINUTES, "Batchlog replay failed", e);
+        }
     }
 
     public void shutdownAndWait(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
@@ -154,11 +213,16 @@ public class BatchlogManager implements BatchlogManagerMBean
 
     public static void store(Batch batch)
     {
-        store(batch, true);
+        /**
+         * by default writes are durable, see
+         * {@link org.apache.cassandra.schema.KeyspaceParams#DEFAULT_DURABLE_WRITES}
+         */
+        store(batch, WriteOptions.DEFAULT);
     }
 
-    public static void store(Batch batch, boolean durableWrites)
+    public static void store(Batch batch, WriteOptions writeOptions)
     {
+        int storageVersion = StorageCompatibilityMode.current().storageMessagingVersion();
         List<ByteBuffer> mutations = new ArrayList<>(batch.encodedMutations.size() + batch.decodedMutations.size());
         mutations.addAll(batch.encodedMutations);
 
@@ -166,7 +230,7 @@ public class BatchlogManager implements BatchlogManagerMBean
         {
             try (DataOutputBuffer buffer = new DataOutputBuffer())
             {
-                Mutation.serializer.serialize(mutation, buffer, MessagingService.current_version);
+                Mutation.serializer.serialize(mutation, buffer, storageVersion);
                 mutations.add(buffer.buffer());
             }
             catch (IOException e)
@@ -179,10 +243,10 @@ public class BatchlogManager implements BatchlogManagerMBean
         PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(SystemKeyspace.Batches, batch.id);
         builder.row()
                .timestamp(batch.creationTime)
-               .add("version", MessagingService.current_version)
+               .add("version", storageVersion)
                .appendAll("mutations", mutations);
 
-        builder.buildAsMutation().apply(durableWrites);
+        builder.buildAsMutation().apply(writeOptions);
     }
 
     @VisibleForTesting
@@ -201,6 +265,28 @@ public class BatchlogManager implements BatchlogManagerMBean
         return totalBatchesReplayed;
     }
 
+    public long getHintedBatchesReplayed()
+    {
+        return StorageMetrics.hintedBatchlogReplays.getCount();
+    }
+
+    @VisibleForTesting
+    int countBatchesAwaitingInterceptor()
+    {
+        return batchesAwaitingInterceptor.size();
+    }
+
+    /**
+     * Simulates the effect of a replay cycle that aborted before advancing the scan lower bound:
+     * the next scan covers already-processed rows again, including those of batches awaiting their
+     * interceptor.
+     */
+    @VisibleForTesting
+    void resetLastReplayedUuid()
+    {
+        lastReplayedUuid = TimeUUID.minAtUnixMillis(0);
+    }
+
     public void forceBatchlogReplay() throws Exception
     {
         logger.debug("Forcing batchlog replay");
@@ -211,7 +297,82 @@ public class BatchlogManager implements BatchlogManagerMBean
     public Future<?> startBatchlogReplay()
     {
         // If a replay is already in progress this request will be executed after it completes.
-        return batchlogTasks.submit(this::replayFailedBatches);
+        return batchlogTasks.submit(() -> {
+            try
+            {
+                replayFailedBatches();
+            }
+            catch (UndecodableBatchException e)
+            {
+                // the kept batches are reported too
+                try
+                {
+                    IllegalStateException kept = keptBatchesFailure();
+                    if (kept != null)
+                        e.addSuppressed(kept);
+                }
+                catch (RuntimeException r)
+                {
+                    e.addSuppressed(r);
+                }
+                throw e;
+            }
+            return keptBatchesFailure();
+        }).flatMap(failure -> failure == null ? ImmediateFuture.success(null) : ImmediateFuture.failure(failure));
+    }
+
+    /**
+     * Fails, without replaying, while system.batches holds batches at a messaging version this node does not decode:
+     * a decommission checks this before the node starts leaving the ring.
+     */
+    public void checkNoKeptBatches() throws InterruptedException
+    {
+        IllegalStateException failure;
+        try
+        {
+            failure = batchlogTasks.submit(() -> {
+                String query = String.format("SELECT id, version FROM %s.%s",
+                                             SchemaConstants.SYSTEM_KEYSPACE_NAME, SystemKeyspace.BATCHES);
+                for (UntypedResultSet.Row row : executeInternalWithPaging(query, PageSize.inRows(DEFAULT_PAGE_SIZE)))
+                {
+                    int version = row.getInt("version");
+                    if (!isSupportedVersion(version))
+                        keep(row.getTimeUUID("id"), version);
+                }
+                return keptBatchesFailure();
+            }).get();
+        }
+        catch (ExecutionException e)
+        {
+            throw new RuntimeException(e.getCause());
+        }
+        if (failure != null)
+            throw failure;
+    }
+
+    /**
+     * The failure of a replay requested by an operator or by a decommission while batches are kept, or null. The kept
+     * batches whose rows are gone (deleted by an operator) are forgotten first.
+     */
+    private IllegalStateException keptBatchesFailure()
+    {
+        String query = String.format("SELECT id FROM %s.%s WHERE id = ?",
+                                     SchemaConstants.SYSTEM_KEYSPACE_NAME, SystemKeyspace.BATCHES);
+        keptBatches.removeIf(id -> executeInternal(query, id).isEmpty());
+        if (keptBatches.isEmpty())
+            return null;
+        int count = keptBatches.size();
+        String ids = keptBatches.stream()
+                                .limit(KEPT_BATCHES_LISTED)
+                                .map(Object::toString)
+                                .collect(Collectors.joining(", "));
+        if (count > KEPT_BATCHES_LISTED)
+            ids += " and " + (count - KEPT_BATCHES_LISTED) + " more";
+        return new IllegalStateException(String.format("%s of system.batches written by another version of the " +
+                                                       "software, at a messaging version this node does not decode, " +
+                                                       "%s kept and not replayed: %s. %s. Then retry",
+                                                       count == 1 ? "1 batch" : count + " batches",
+                                                       count == 1 ? "is" : "are", ids, RECOVERY));
     }
 
     public void pauseReplay()
@@ -248,16 +409,43 @@ public class BatchlogManager implements BatchlogManagerMBean
         TimeUUID limitUuid = TimeUUID.maxAtUnixMillis(currentTimeMillis() - getBatchlogTimeout());
         ColumnFamilyStore store = Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.BATCHES);
         int pageSize = calculatePageSize(store);
-        // There cannot be any live content where token(id) <= token(lastReplayedUuid) as every processed batch is
-        // deleted, but the tombstoned content may still be present in the tables. To avoid walking over it we specify
-        // token(id) > token(lastReplayedUuid) as part of the query.
+        // The only live content where token(id) <= token(lastReplayedUuid) are batches retained because
+        // their interceptor callback failed, which are retried through point reads, and batches kept because
+        // they cannot be decoded, which are not retried before the node restarts; every other processed batch
+        // is deleted, but the tombstoned content may still be present in the tables. To avoid walking over it
+        // we specify token(id) > token(lastReplayedUuid) as part of the query.
         String query = String.format("SELECT id, mutations, version FROM %s.%s WHERE token(id) > token(?) AND token(id) <= token(?)",
                                      SchemaConstants.SYSTEM_KEYSPACE_NAME,
                                      SystemKeyspace.BATCHES);
         UntypedResultSet batches = executeInternalWithPaging(query, PageSize.inRows(pageSize), lastReplayedUuid, limitUuid);
         processBatchlogEntries(batches, pageSize, rateLimiter);
         lastReplayedUuid = limitUuid;
+        if (!batchesAwaitingInterceptor.isEmpty())
+            NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, TimeUnit.MINUTES,
+                             "{} batches whose mutations were replayed are retained in the batchlog awaiting successful interceptor callbacks",
+                             batchesAwaitingInterceptor.size());
         logger.trace("Finished replayFailedBatches");
+    }
+
+    /** Keeps the batch in system.batches without replaying it, and logs that the first time. */
+    private void keep(TimeUUID id, int version)
+    {
+        if (keptBatches.add(id))
+            logger.error("Batch {} of system.batches was written by another version of the software, at messaging " +
+                         "version {} that this node does not decode; it is kept and not replayed. {}",
+                         id, version, RECOVERY.replace("<id>", id.toString()));
+    }
+
+    /** Whether the serializers of this node decode a mutation at {@code version}. */
+    @VisibleForTesting
+    static boolean isSupportedVersion(int version)
+    {
+        if (version < MessagingService.minimum_version)
+            return false;
+        for (MessagingService.Version v : MessagingService.Version.values())
+            if (v.value == version)
+                return true;
+        return false;
     }
 
     /**
@@ -300,15 +488,41 @@ public class BatchlogManager implements BatchlogManagerMBean
         Set<TimeUUID> replayedBatches = new HashSet<>();
         Exception caughtException = null;
         int skipped = 0;
+        UndecodableBatchException decodeFailure = null;
+
+        // Snapshot before the scan: only batches memoized by EARLIER cycles get their callbacks
+        // retried in this cycle. A callback failing during this cycle's scan is retried on the
+        // next cycle, per the interceptor contract, not immediately.
+        List<Map.Entry<TimeUUID, Set<UUID>>> awaitingInterceptorRetry = new ArrayList<>(batchesAwaitingInterceptor.entrySet());
 
         // Sending out batches for replay without waiting for them, so that one stuck batch doesn't affect others
         for (UntypedResultSet.Row row : batches)
         {
             TimeUUID id = row.getTimeUUID("id");
             int version = row.getInt("version");
+
+            // If a cycle aborts before advancing lastReplayedUuid, the next scan still covers the
+            // batches it left awaiting their interceptor; those are handled by
+            // retryBatchesAwaitingInterceptor later in this cycle, so don't replay them here.
+            if (batchesAwaitingInterceptor.containsKey(id))
+                continue;
+
+            // keep the row without decoding it: it may be the only complete copy of mutations that reached some
+            // replicas only
+            if (!isSupportedVersion(version))
+            {
+                keep(id, version);
+                continue;
+            }
+
             try
             {
                 dispatchBatch(rateLimiter, row, id, version, hintedNodes, unfinishedBatches);
+            }
+            catch (UndecodableBatchException e)
+            {
+                decodeFailure = e;
+                break;
             }
             catch (IOException e)
             {
@@ -333,30 +547,138 @@ public class BatchlogManager implements BatchlogManagerMBean
         else
             logger.trace("Had no batches to replay");
 
+        // Retry the callbacks of batches retained by earlier cycles. This runs after the scan, so
+        // replay of new content is not starved by retries, and before the hint fsync barrier below,
+        // which the deferred deletion of the retried batches must share.
+        retryBatchesAwaitingInterceptor(awaitingInterceptorRetry, rateLimiter, hintedNodes, replayedBatches);
+
         if (caughtException != null)
             logger.warn(String.format("Encountered %d unexpected exceptions while sending out batches", skipped), caughtException);
 
         // to preserve batch guarantees, we must ensure that hints (if any) have made it to disk, before deleting the batches
         HintsService.instance.flushAndFsyncBlockingly(hintedNodes);
 
-        // once all generated hints are fsynced, actually delete the batches
-        replayedBatches.forEach(BatchlogManager::remove);
+        // Once all generated hints are fsynced, actually delete the batches. A batch awaiting its
+        // interceptor is forgotten right when its row is deleted (and only counts as replayed now):
+        // had the cycle aborted before its deletion, the batch must go through the callback-only
+        // retry again — not through a full (mutation re-sending, hint re-writing) replay, and
+        // without being counted twice.
+        for (TimeUUID id : replayedBatches)
+        {
+            remove(id);
+            if (batchesAwaitingInterceptor.remove(id) != null)
+                ++totalBatchesReplayed;
+        }
+
+        // the scan bound does not advance: the next cycle starts again before the batch that failed to decode
+        if (decodeFailure != null)
+            throw decodeFailure;
+    }
+
+    /**
+     * Retries the interceptor callbacks of batches whose mutations completed in an earlier cycle.
+     * Batches are looked up individually — their rows sit behind {@code lastReplayedUuid}, outside
+     * the ranges scanned by {@link #replayFailedBatches} — and their mutations are not re-delivered:
+     * on callback success the batch joins {@code replayedBatches}, its previously hinted hosts join
+     * {@code hintedNodes} so the hints are fsynced (again) before the caller deletes the batch, and
+     * the memoized entry itself is dropped (and the batch counted as replayed) by the caller once
+     * the deletion has happened. Re-reads are throttled by the replay rate limiter.
+     */
+    private void retryBatchesAwaitingInterceptor(List<Map.Entry<TimeUUID, Set<UUID>>> awaitingRetry,
+                                                 RateLimiter rateLimiter,
+                                                 Set<UUID> hintedNodes,
+                                                 Set<TimeUUID> replayedBatches)
+    {
+        if (awaitingRetry.isEmpty())
+            return;
+
+        String query = String.format("SELECT id, mutations, version FROM %s.%s WHERE id = ?",
+                                     SchemaConstants.SYSTEM_KEYSPACE_NAME,
+                                     SystemKeyspace.BATCHES);
+        for (Map.Entry<TimeUUID, Set<UUID>> entry : awaitingRetry)
+        {
+            TimeUUID id = entry.getKey();
+            try
+            {
+                UntypedResultSet result = executeInternal(query, id);
+                if (result == null || result.isEmpty())
+                {
+                    // The batch was removed from the batchlog by another path (e.g. its coordinator
+                    // completing the batch): there is no row left to retry the callbacks from.
+                    logger.warn("Batch {} was removed from the batchlog before its interceptor callbacks completed; dropping them", id);
+                    batchesAwaitingInterceptor.remove(id);
+                    ++totalBatchesReplayed;
+                    continue;
+                }
+
+                UntypedResultSet.Row row = result.one();
+                ReplayingBatch batch = new ReplayingBatch(id, row.getInt("version"), row.getList("mutations", BytesType.instance), ClusterMetadata.current(), new HashSet<>());
+                rateLimiter.acquire(batch.replayedBytes);
+                if (tryNotifyInterceptor(batch))
+                {
+                    hintedNodes.addAll(entry.getValue());
+                    replayedBatches.add(id);
+                }
+            }
+            catch (IOException e)
+            {
+                logger.error("Batch {} was replayed but can no longer be deserialized; its remaining interceptor callbacks are dropped", id, e);
+                // let the deletion share the hint fsync barrier below, like any other replayed batch
+                hintedNodes.addAll(entry.getValue());
+                replayedBatches.add(id);
+            }
+            catch (Throwable t)
+            {
+                // Failing to read one batch back (e.g. a transient local read error) must wedge
+                // neither the other retries nor the scan of new batchlog content: keep the entry
+                // and let a later cycle retry the read. Deliberately, an error we cannot classify
+                // is never grounds for deleting the batch (a corrupt row that keeps failing with
+                // a RuntimeException is retried, and warned about, indefinitely).
+                JVMStabilityInspector.inspectThrowable(t);
+                NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, TimeUnit.MINUTES,
+                                 "Failed to read batch {} back for its interceptor retry; it will be retried", id, t);
+            }
+        }
     }
 
     private void dispatchBatch(RateLimiter rateLimiter, Row row, TimeUUID id, int version, Set<UUID> hintedNodes, ArrayList<ReplayingBatch> unfinishedBatches) throws IOException
     {
+        // kept across retries, so a retried batch keeps the hosts hinted by its failed attempts
+        Set<UUID> batchHintedNodes = new HashSet<>();
         while (true)
         {
             ClusterMetadata cm = ClusterMetadata.current();
             try
             {
-                ReplayingBatch batch = new ReplayingBatch(id, version, row.getList("mutations", BytesType.instance), cm);
-                if (batch.replay(rateLimiter, hintedNodes))
+                ReplayingBatch batch;
+                try
+                {
+                    batch = new ReplayingBatch(id, version, row.getList("mutations", BytesType.instance), cm, batchHintedNodes);
+                }
+                catch (RetryOnDifferentSystemException e)
+                {
+                    throw e;
+                }
+                catch (RuntimeException | AssertionError e)
+                {
+                    // the failure can go away: stop the scan at it and fail the cycle once what it sent is finished,
+                    // so that the next cycle decodes the batch again without sending the others again
+                    String message = String.format("Batch %s of system.batches (messaging version %d) cannot be " +
+                                                   "decoded; the replay stops at it and tries again at its next " +
+                                                   "run. If it keeps failing, check the schema agreement (nodetool " +
+                                                   "describecluster); if the schema agrees, the row is corrupt: " +
+                                                   "repair the keyspaces written by logged batches, then delete " +
+                                                   "the row on this node (DELETE FROM system.batches WHERE id = %s)",
+                                                   id, version, id);
+                    throw new UndecodableBatchException(message, e);
+                }
+                if (batch.replay(rateLimiter))
                 {
                     unfinishedBatches.add(batch);
                 }
                 else
                 {
+                    hintedNodes.addAll(batchHintedNodes);
                     remove(id); // no write mutations were sent (either expired or all CFs involved truncated).
                     ++totalBatchesReplayed;
                 }
@@ -377,17 +699,67 @@ public class BatchlogManager implements BatchlogManagerMBean
         // schedule hints for timed out deliveries
         for (ReplayingBatch batch : batches)
         {
-            batch.finish(hintedNodes);
-            replayedBatches.add(batch.id);
+            batch.finish();
+            Set<UUID> batchHintedNodes = batch.hintedNodes();
+            // Metered now, even if the interceptor fails below: the retry path re-sends no mutations and writes
+            // no hints, so the batch would otherwise never be accounted for.
+            if (batchHintedNodes.isEmpty())
+                StorageMetrics.batchlogReplays.mark();
+            else
+                StorageMetrics.hintedBatchlogReplays.mark();
+            hintedNodes.addAll(batchHintedNodes);
+            if (tryNotifyInterceptor(batch))
+            {
+                replayedBatches.add(batch.id);
+                ++totalBatchesReplayed;
+            }
+            else
+            {
+                // Don't mark the batch replayed: its batchlog row survives. Its mutations have
+                // completed though, so remember that (along with the hosts hinted for it) and let
+                // later cycles retry the callback alone instead of replaying the whole batch
+                // (and writing another round of hints).
+                batchesAwaitingInterceptor.put(batch.id, batchHintedNodes);
+            }
         }
 
-        totalBatchesReplayed += batches.size();
         batches.clear();
+    }
+
+    /**
+     * Invokes {@link BatchlogManagerInterceptor#instance} with the batch and all of its mutations.
+     *
+     * @return true if the callback completed, false if the interceptor threw and the batch must be
+     *         retained in the batchlog so the callback is retried on the next replay cycle
+     */
+    private static boolean tryNotifyInterceptor(ReplayingBatch batch)
+    {
+        try
+        {
+            batch.notifyInterceptor();
+            return true;
+        }
+        catch (Throwable t)
+        {
+            JVMStabilityInspector.inspectThrowable(t);
+            NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, TimeUnit.MINUTES,
+                             "Batchlog interceptor failed for batch {}; the callback will be retried", batch.id, t);
+            return false;
+        }
     }
 
     public static long getBatchlogTimeout()
     {
         return BATCHLOG_REPLAY_TIMEOUT; // enough time for the actual write + BM removal mutation
+    }
+
+    /** A batch at a messaging version this node decodes failed to decode: the replay cycle fails at it. */
+    private static class UndecodableBatchException extends IllegalStateException
+    {
+        UndecodableBatchException(String message, Throwable cause)
+        {
+            super(message, cause);
+        }
     }
 
     private static class ReplayingBatch
@@ -399,15 +771,18 @@ public class BatchlogManager implements BatchlogManagerMBean
         private final List<Mutation> accordMutations;
         private final int replayedBytes;
         private final ClusterMetadata cm;
+        private final List<Mutation> mutations;
+        private final Set<UUID> hintedNodes;
 
         private List<ReplayWriteResponseHandler<Mutation>> replayHandlers = ImmutableList.of();
         private IAccordResult<TxnResult> accordResult;
         @Nullable
         private Dispatcher.RequestTime accordTxnStart;
 
-        ReplayingBatch(TimeUUID id, int version, List<ByteBuffer> serializedMutations, ClusterMetadata cm) throws IOException
+        ReplayingBatch(TimeUUID id, int version, List<ByteBuffer> serializedMutations, ClusterMetadata cm, Set<UUID> hintedNodes) throws IOException
         {
             this.id = id;
+            this.hintedNodes = hintedNodes;
             this.writtenAt = id.unix(MILLISECONDS);
             List<Mutation> unsplitMutations = new ArrayList<>(serializedMutations.size());
             this.replayedBytes = addMutations(unsplitMutations, writtenAt, version, serializedMutations);
@@ -419,9 +794,19 @@ public class BatchlogManager implements BatchlogManagerMBean
             if (accordMutations != null)
                 accordTxnStart = new Dispatcher.RequestTime(Clock.Global.nanoTime());
             this.cm = cm;
+            this.mutations = unsplitMutations;
         }
 
-        public boolean replay(RateLimiter rateLimiter, Set<UUID> hintedNodes) throws IOException
+        /**
+         * @return the hosts hinted while replaying this batch, both for replicas that were down when
+         *         the mutations were sent and for replicas that did not acknowledge them in time
+         */
+        Set<UUID> hintedNodes()
+        {
+            return hintedNodes;
+        }
+
+        public boolean replay(RateLimiter rateLimiter) throws IOException
         {
             logger.trace("Replaying batch {}", id);
 
@@ -445,7 +830,7 @@ public class BatchlogManager implements BatchlogManagerMBean
             return replayHandlers.size() > 0 || accordMutations != null;
         }
 
-        public void finish(Set<UUID> hintedNodes)
+        public void finish()
         {
             Throwable failure = null;
             // Check if the Accord mutations succeeded asynchronously
@@ -462,7 +847,7 @@ public class BatchlogManager implements BatchlogManagerMBean
             {
                 logger.trace("Failed replaying a batched mutation on Accord, will write a hint");
                 logger.trace("Failure was : {}", e.getMessage());
-                writeHintsForUndeliveredAccordTxns(hintedNodes);
+                writeHintsForUndeliveredAccordTxns();
             }
             catch (Exception e)
             {
@@ -483,7 +868,7 @@ public class BatchlogManager implements BatchlogManagerMBean
                         logger.trace("Failed replaying a batched mutation to a node, will write a hint");
                         logger.trace("Failure was : {}", e.getMessage());
                         // writing hints for the rest to hints, starting from i
-                        writeHintsForUndeliveredEndpoints(i, hintedNodes);
+                        writeHintsForUndeliveredEndpoints(i);
                         break;
                     }
                 }
@@ -496,6 +881,16 @@ public class BatchlogManager implements BatchlogManagerMBean
 
             if (failure != null)
                 throw Throwables.unchecked(failure);
+        }
+
+        /**
+         * Notifies {@link BatchlogManagerInterceptor#instance} of the replayed batch, with all of
+         * its mutations. Exceptions propagate to the caller, which keeps the batch in the batchlog
+         * so its recovery is retried.
+         */
+        void notifyInterceptor()
+        {
+            BatchlogManagerInterceptor.instance.onReplayedBatch(id, writtenAt, Collections.unmodifiableList(mutations));
         }
 
         private static int addMutations(List<Mutation> unsplitMutations, long writtenAt, int version, List<ByteBuffer> serializedMutations) throws IOException
@@ -529,7 +924,7 @@ public class BatchlogManager implements BatchlogManagerMBean
         // Write the hint assuming that when it is replayed it will probably be replayed
         // as an Accord transaction so no reason to record per endpoint hints for all the endpoints
         // Hints will still have to split and re-route on replay
-        private void writeHintsForUndeliveredAccordTxns(Set<UUID> hintedNodes)
+        private void writeHintsForUndeliveredAccordTxns()
         {
             if (accordMutations == null)
                 return;
@@ -545,7 +940,7 @@ public class BatchlogManager implements BatchlogManagerMBean
             hintedNodes.add(RETRY_ON_DIFFERENT_SYSTEM_UUID);
         }
 
-        private void writeHintsForUndeliveredEndpoints(int startFrom, Set<UUID> hintedNodes)
+        private void writeHintsForUndeliveredEndpoints(int startFrom)
         {
             if (normalMutations == null)
                 return;
@@ -615,7 +1010,7 @@ public class BatchlogManager implements BatchlogManagerMBean
 
             Replica selfReplica = allReplias.all().selfIfPresent();
             if (selfReplica != null)
-                mutation.apply();
+                mutation.apply(WriteOptions.FOR_BATCH_REPLAY);
 
             for (Replica replica : allReplias.all())
             {
@@ -674,7 +1069,7 @@ public class BatchlogManager implements BatchlogManagerMBean
             }
 
             @Override
-            protected int blockFor()
+            public int blockFor()
             {
                 return this.replicaPlan.contacts().size();
             }

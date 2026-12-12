@@ -130,6 +130,13 @@ ENV ANT_HOME=/usr/share/ant
 
 FROM base AS builder
 
+# The prepopulation runs each branch's build.xml with the default java. Make it openjdk-17: openjdk-21,
+# also installed, would otherwise be the default and is rejected by the 5.0 build.xml.
+# sudo doesn't work on cross-platform builds
+USER root
+RUN update-alternatives --set java /usr/lib/jvm/java-17-openjdk-$(dpkg --print-architecture)/bin/java
+USER cassandra-tmp
+
 # Prepopulate Maven repository with dependencies from all branches. see _create_user.sh
 COPY docker/_prepopulate_maven_deps.sh /tmp/_prepopulate_maven_deps.sh
 RUN bash /tmp/_prepopulate_maven_deps.sh /home/image-cache/.m2/repository

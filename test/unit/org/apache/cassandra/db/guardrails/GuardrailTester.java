@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -39,6 +40,7 @@ import javax.annotation.Nullable;
 import com.google.common.collect.ImmutableSet;
 
 import org.assertj.core.api.Assertions;
+import org.awaitility.Awaitility;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -52,12 +54,12 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.guardrails.GuardrailEvent.GuardrailEventType;
 import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.diag.DiagnosticEventService;
 import org.apache.cassandra.exceptions.InvalidRequestException;
-import org.apache.cassandra.index.sasi.SASIIndex;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
@@ -143,6 +145,14 @@ public abstract class GuardrailTester extends CQLTester
         useSuperUser();
         executeNet(format("CREATE USER IF NOT EXISTS %s WITH PASSWORD '%s'", USERNAME, PASSWORD));
         executeNet(format("GRANT ALL ON KEYSPACE %s TO %s", KEYSPACE, USERNAME));
+
+        // Make sure keyspace permissions have been applied
+        Awaitility.await()
+                  .atMost(10, TimeUnit.SECONDS)
+                  .with()
+                  .pollInterval(500, TimeUnit.MILLISECONDS)
+                  .until(() -> !executeNet("LIST ALL OF " + USERNAME).all().isEmpty());
+
         useUser(USERNAME, PASSWORD);
 
         String useKeyspaceQuery = "USE " + keyspace();
@@ -157,6 +167,7 @@ public abstract class GuardrailTester extends CQLTester
     public void afterGuardrailTest() throws Throwable
     {
         DiagnosticEventService.instance().unsubscribe(listener);
+        closeClientCluster(USERNAME, PASSWORD);
     }
 
     static Guardrails guardrails()
@@ -516,7 +527,8 @@ public abstract class GuardrailTester extends CQLTester
         return warnings == null
                ? Collections.emptyList()
                : warnings.stream()
-                         .filter(w -> !w.equals(View.USAGE_WARNING) && !w.equals(SASIIndex.USAGE_WARNING))
+                         .filter(w -> !w.equals(View.USAGE_WARNING) 
+                                 && !w.startsWith(SelectStatement.USAGE_WARNING_PAGE_WEIGHT))
                          .collect(Collectors.toList());
     }
 

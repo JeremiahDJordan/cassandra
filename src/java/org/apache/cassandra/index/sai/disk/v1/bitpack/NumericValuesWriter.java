@@ -20,64 +20,64 @@ package org.apache.cassandra.index.sai.disk.v1.bitpack;
 import java.io.Closeable;
 import java.io.IOException;
 
-import javax.annotation.concurrent.NotThreadSafe;
-
-import org.apache.lucene.store.IndexOutput;
-
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
-import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.io.IndexOutput;
 import org.apache.cassandra.index.sai.disk.v1.MetadataWriter;
-import org.apache.cassandra.index.sai.disk.v1.SAICodecUtils;
+import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 
-@NotThreadSafe
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_NUMERIC_VALUES_BLOCK_SIZE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_NUMERIC_VALUES_MONOTONIC_BLOCK_SIZE;
+
+
 public class NumericValuesWriter implements Closeable
 {
-    public static final int MONOTONIC_BLOCK_SIZE = 16384;
-    public static final int BLOCK_SIZE = 128;
+    public static final int MONOTONIC_BLOCK_SIZE = SAI_NUMERIC_VALUES_MONOTONIC_BLOCK_SIZE.getInt();
+    public static final int BLOCK_SIZE = SAI_NUMERIC_VALUES_BLOCK_SIZE.getInt();
 
-    private final IndexOutput indexOutput;
+    private final IndexComponent.ForWrite components;
+    private final IndexOutput output;
     private final AbstractBlockPackedWriter writer;
     private final MetadataWriter metadataWriter;
-    private final String componentName;
     private final int blockSize;
     private long count = 0;
 
-    public NumericValuesWriter(IndexDescriptor indexDescriptor,
-                               IndexComponent indexComponent,
+    public NumericValuesWriter(IndexComponent.ForWrite components,
                                MetadataWriter metadataWriter,
                                boolean monotonic) throws IOException
     {
-        this(indexDescriptor, indexComponent, metadataWriter, monotonic, monotonic ? MONOTONIC_BLOCK_SIZE : BLOCK_SIZE);
+        this(components, metadataWriter, monotonic, monotonic ? MONOTONIC_BLOCK_SIZE : BLOCK_SIZE);
     }
 
-    public NumericValuesWriter(IndexDescriptor indexDescriptor,
-                               IndexComponent indexComponent,
+    public NumericValuesWriter(IndexComponent.ForWrite components,
                                MetadataWriter metadataWriter,
                                boolean monotonic,
                                int blockSize) throws IOException
     {
-        this.componentName = indexDescriptor.componentName(indexComponent);
-        this.indexOutput = indexDescriptor.openPerSSTableOutput(indexComponent);
-        SAICodecUtils.writeHeader(indexOutput);
-        this.writer = monotonic ? new MonotonicBlockPackedWriter(indexOutput, blockSize)
-                                : new BlockPackedWriter(indexOutput, blockSize);
+        this.components = components;
+        this.output = components.openOutput();
+        SAICodecUtils.writeHeader(output);
+
+        this.writer = monotonic ? new MonotonicBlockPackedWriter(output, blockSize)
+                                : new BlockPackedWriter(output, blockSize);
         this.metadataWriter = metadataWriter;
         this.blockSize = blockSize;
+
     }
 
     @Override
     public void close() throws IOException
     {
-        try (IndexOutput o = metadataWriter.builder(componentName))
+        try (IndexOutput o = metadataWriter.builder(components.fileNamePart()))
         {
-            long fp = writer.finish();
-            SAICodecUtils.writeFooter(indexOutput);
+            final long fp = writer.finish();
+            SAICodecUtils.writeFooter(output);
 
-            NumericValuesMeta.write(o, count, blockSize, fp);
+            NumericValuesMeta meta = new NumericValuesMeta(count, blockSize, fp);
+            meta.write(o);
         }
         finally
         {
-            indexOutput.close();
+            output.close();
         }
     }
 

@@ -23,8 +23,6 @@ import java.nio.channels.ClosedChannelException;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Set;
-import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableList;
 
@@ -38,6 +36,7 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.SequentialWriter;
@@ -46,7 +45,6 @@ import org.apache.cassandra.net.AsyncStreamingInputPlus;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
-import static java.lang.String.format;
 import static org.apache.cassandra.utils.FBUtilities.prettyPrintMemory;
 
 public class SSTableZeroCopyWriter extends SSTable implements SSTableMultiWriter
@@ -54,24 +52,21 @@ public class SSTableZeroCopyWriter extends SSTable implements SSTableMultiWriter
     private static final Logger logger = LoggerFactory.getLogger(SSTableZeroCopyWriter.class);
 
     private volatile SSTableReader finalReader;
-    private final Map<String, ZeroCopySequentialWriter> componentWriters; // indexed by component name
+    private final Map<Component, ZeroCopySequentialWriter> componentWriters;
+    private final ILifecycleTransaction txn;
 
     public SSTableZeroCopyWriter(Builder<?, ?> builder,
                                  ILifecycleTransaction txn,
                                  SSTable.Owner owner)
     {
         super(builder, owner);
+        this.txn = txn;
+
         txn.trackNew(this);
         this.componentWriters = new HashMap<>();
 
-        Set<Component> unsupported = components.stream()
-                                               .filter(c -> !c.type.streamable)
-                                               .collect(Collectors.toSet());
-        if (!unsupported.isEmpty())
-            throw new AssertionError(format("Unsupported streaming components detected: %s", unsupported));
-
-        for (Component c : components)
-            componentWriters.put(c.name, makeWriter(descriptor, c));
+        for (Component c : components())
+            componentWriters.put(c, makeWriter(descriptor, c));
     }
 
     @Override
@@ -127,13 +122,13 @@ public class SSTableZeroCopyWriter extends SSTable implements SSTableMultiWriter
     }
 
     @Override
-    public Collection<SSTableReader> finish(boolean openResult)
+    public Collection<SSTableReader> finish(boolean openResult, StorageHandler storageHandler)
     {
-        setOpenResult(openResult);
-
         for (ZeroCopySequentialWriter writer : componentWriters.values())
             writer.finish();
 
+        TOCComponent.updateTOC(descriptor, components());
+        txn.trackNewWritten(this);
         return finished();
     }
 
@@ -141,20 +136,20 @@ public class SSTableZeroCopyWriter extends SSTable implements SSTableMultiWriter
     public Collection<SSTableReader> finished()
     {
         if (finalReader == null)
-            finalReader = SSTableReader.open(owner().orElse(null), descriptor, components, metadata);
+            finalReader = SSTableReader.open(owner().orElse(null), descriptor, components(), metadata);
 
         return ImmutableList.of(finalReader);
     }
 
     @Override
-    public SSTableMultiWriter setOpenResult(boolean openResult)
+    public void openResult(StorageHandler storageHandler)
     {
-        return null;
     }
 
     @Override
     public long getBytesWritten()
     {
+        // TODO: these two may need fixing.
         return 0;
     }
 
@@ -168,6 +163,12 @@ public class SSTableZeroCopyWriter extends SSTable implements SSTableMultiWriter
     public long getTotalRows()
     {
         return 0;
+    }
+
+    @Override
+    public int getSegmentCount()
+    {
+        return 1;
     }
 
     @Override
@@ -197,6 +198,8 @@ public class SSTableZeroCopyWriter extends SSTable implements SSTableMultiWriter
     {
         for (ZeroCopySequentialWriter writer : componentWriters.values())
             writer.prepareToCommit();
+
+        txn.trackNewWritten(this);
     }
 
     @Override
@@ -208,8 +211,8 @@ public class SSTableZeroCopyWriter extends SSTable implements SSTableMultiWriter
 
     public void writeComponent(Component component, DataInputPlus in, long size) throws ClosedChannelException
     {
-        ZeroCopySequentialWriter writer = componentWriters.get(component.name);
-        logger.info("Writing component {} to {} length {}", component, writer.getPath(), prettyPrintMemory(size));
+        ZeroCopySequentialWriter writer = componentWriters.get(component);
+        logger.info("Writing component {} to {} length {}", component, writer.getFile(), prettyPrintMemory(size));
 
         if (in instanceof AsyncStreamingInputPlus)
             write((AsyncStreamingInputPlus) in, size, writer);
@@ -220,7 +223,7 @@ public class SSTableZeroCopyWriter extends SSTable implements SSTableMultiWriter
 
     private void write(AsyncStreamingInputPlus in, long size, ZeroCopySequentialWriter writer) throws ClosedChannelException
     {
-        logger.info("Block Writing component to {} length {}", writer.getPath(), prettyPrintMemory(size));
+        logger.info("Block Writing component to {} length {}", writer.getFile(), prettyPrintMemory(size));
 
         try
         {
@@ -240,7 +243,7 @@ public class SSTableZeroCopyWriter extends SSTable implements SSTableMultiWriter
         }
         catch (IOException e)
         {
-            throw new FSWriteError(e, writer.getPath());
+            throw new FSWriteError(e, writer.getFile());
         }
     }
 

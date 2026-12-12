@@ -1,13 +1,11 @@
 /*
- * Licensed to the Apache Software Foundation (ASF) under one
- * or more contributor license agreements.  See the NOTICE file
- * distributed with this work for additional information
- * regarding copyright ownership.  The ASF licenses this file
- * to you under the Apache License, Version 2.0 (the
- * "License"); you may not use this file except in compliance
- * with the License.  You may obtain a copy of the License at
+ * Copyright DataStax, Inc.
  *
- *     http://www.apache.org/licenses/LICENSE-2.0
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
  *
  * Unless required by applicable law or agreed to in writing, software
  * distributed under the License is distributed on an "AS IS" BASIS,
@@ -18,78 +16,177 @@
 
 package org.apache.cassandra.db.compaction.unified;
 
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Random;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
+import javax.annotation.Nullable;
+
+import com.codahale.metrics.Gauge;
+import com.google.common.annotations.VisibleForTesting;
+
+import org.json.simple.JSONArray;
+import org.json.simple.JSONObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.db.ColumnFamilyStore;
-import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.compaction.CompactionAggregate;
+import org.apache.cassandra.db.compaction.CompactionPick;
+import org.apache.cassandra.db.compaction.CompactionRealm;
+import org.apache.cassandra.db.compaction.CompactionSSTable;
+import org.apache.cassandra.db.compaction.CompactionStrategy;
+import org.apache.cassandra.db.compaction.ShardManager;
 import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy;
+import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.io.FSError;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileWriter;
+import org.apache.cassandra.metrics.DefaultNameFactory;
+import org.apache.cassandra.metrics.MetricNameFactory;
+import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MonotonicClock;
 import org.apache.cassandra.utils.Overlaps;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.*;
 import static org.apache.cassandra.utils.LocalizeString.toUpperCaseLocalized;
+
 /**
 * The controller provides compaction parameters to the unified compaction strategy
 */
-public class Controller
+// TODO there is a lot to be done with configuration - conversions, parsing, defaulting of configuration options should
+//   moved to some configuration utilities or use the existing ones. Also, maybe we should consider moving the config
+//   part out from this class into a dedicated compaction configuration class.
+public abstract class Controller
 {
     protected static final Logger logger = LoggerFactory.getLogger(Controller.class);
+    private static final ConcurrentMap<TableMetadata, Controller.Metrics> allMetrics = new ConcurrentHashMap<>();
 
     /**
-     * The scaling parameters W, one per bucket index and separated by a comma.
-     * Higher indexes will use the value of the last index with a W specified.
+     * The data size in GB, it will be assumed that the node will have on disk roughly this size of data when it
+     * reaches equilibrium. The default is calculated by looking at the free space on all data directories, adjusting
+     * for ones belonging to the same drive.
      */
-    public final static String SCALING_PARAMETERS_OPTION = "scaling_parameters";
-    private final static String DEFAULT_SCALING_PARAMETERS =
-        CassandraRelevantProperties.UCS_SCALING_PARAMETER.getString();
+    public static final String DATASET_SIZE_OPTION = "dataset_size";
+    /** @deprecated See STAR-1878 */
+    @Deprecated(since = "CC 4.0")
+    public static final String DATASET_SIZE_OPTION_GB = "dataset_size_in_gb";
+    static final long DEFAULT_DATASET_SIZE = UCS_DATASET_SIZE.getSizeInBytesWithLegacyFallback(DatabaseDescriptor.getDataFileDirectoriesMinTotalSpaceInGB() << 30);
+
+    /**
+     * The number of shards. This is the main configuration option for UCS V1 (i.e. before the density/overlap
+     * improvements). If the value is set, the strategy will switch to V1 mode which entails:
+     * <ul>
+     * <li>base_shard_count = num_shards
+     * <li>sstable_growth = 1 (i.e. always use the same number of shards)
+     * <li>min_sstable_size = auto (i.e. set from the size of first flush)
+     * <li>reserved_threads_per_level = max
+     * </ul>
+     * The option is undefined by default to engage the density version of UCS.
+     */
+    /** @deprecated See STAR-1878 */
+    @Deprecated(since = "CC 4.0")
+    static final String NUM_SHARDS_OPTION = "num_shards";
+
+    /**
+     * The default number of shards defined via system property, see {@link #NUM_SHARDS_OPTION}.
+     * The property exists for backward compatibility, and is deprecated. It allows for configuring compactors, writers
+     * and replayers in CNDB without having to change the schema for each tenant.
+     */
+    /** @deprecated See STAR-1898 */
+    @Deprecated(since = "CC 4.0")
+    static final Optional<Integer> DEFAULT_NUM_SHARDS = Optional.ofNullable(UCS_NUM_SHARDS.getStringWithLegacyFallback()).map(Integer::valueOf);
 
     /**
      * The minimum sstable size. Sharded writers split sstables over shard only if they are at least as large as the
      * minimum size.
+     * <p>
+     * This is mainly present to support UCS V1 mode, which relies heavily on minimal SSTable
+     * size, and defaults to 0 which provides minimal parallelism on all levels of the hierarchy.
+     * In UCS V1 mode (engaged by using "num_shards" above) the default 'auto'.
      */
     public static final String MIN_SSTABLE_SIZE_OPTION = "min_sstable_size";
+    /** @deprecated See STAR-1878 */
+    @Deprecated(since = "CC 4.0")
+    static final String MIN_SSTABLE_SIZE_OPTION_MB = "min_sstable_size_in_mb";
+    static final String MIN_SSTABLE_SIZE_OPTION_AUTO = "auto";
 
-    private static final String DEFAULT_MIN_SSTABLE_SIZE = CassandraRelevantProperties.UCS_MIN_SSTABLE_SIZE.getString();
+    static final long DEFAULT_MIN_SSTABLE_SIZE = UCS_MIN_SSTABLE_SIZE.getSizeInBytesWithLegacyFallback();
+    static final long DEFAULT_VECTOR_MIN_SSTABLE_SIZE = UCS_VECTOR_MIN_SSTABLE_SIZE.getSizeInBytesWithLegacyFallback();
+    /**
+     * Value to use to set the min sstable size from the flush size.
+     */
+    static final long MIN_SSTABLE_SIZE_AUTO = -1;
 
     /**
      * Override for the flush size in MB. The database should be able to calculate this from executing flushes, this
      * should only be necessary in rare cases.
      */
     public static final String FLUSH_SIZE_OVERRIDE_OPTION = "flush_size_override";
+    /** @deprecated See STAR-1878 */
+    @Deprecated(since = "CC 4.0")
+    static final String FLUSH_SIZE_OVERRIDE_OPTION_MB = "flush_size_override_mb";
+
+    /**
+     * The maximum tolerable compaction-induced space amplification, as fraction of the dataset size. The idea behind
+     * this property is to be able to tune how much to limit concurrent "oversized" compactions in different shards.
+     * On one hand allowing such compactions concurrently running in all shards allows for STCS-like space
+     * amplification, where at some point you might need free space double the size of your working set to do a (top
+     * tier) compaction, while on the other hand limiting such compactions too much might lead to compaction lagging
+     * behind, higher read amplification, and other problems of that nature.
+     */
+    public static final String MAX_SPACE_OVERHEAD_OPTION = "max_space_overhead";
+    static final double DEFAULT_MAX_SPACE_OVERHEAD = UCS_MAX_SPACE_OVERHEAD.getDoubleWithLegacyFallback();
+    static final double MAX_SPACE_OVERHEAD_LOWER_BOUND = 0.01;
+    static final double MAX_SPACE_OVERHEAD_UPPER_BOUND = 1.0;
 
     public static final String BASE_SHARD_COUNT_OPTION = "base_shard_count";
     /**
-     * Default base shard count, used when a base count is not explicitly supplied. This value applies as long as the
-     * table is not a system one, and directories are not defined.
+     * Default base shard count, used when a base count is not explicitly supplied. This value applies to all tables as
+     * long as they are larger than the minimum sstable size.
      *
      * For others a base count of 1 is used as system tables are usually small and do not need as much compaction
      * parallelism, while having directories defined provides for parallelism in a different way.
      */
-    public static final int DEFAULT_BASE_SHARD_COUNT =
-        CassandraRelevantProperties.UCS_BASE_SHARD_COUNT.getInt();
-
-    public static final String TARGET_SSTABLE_SIZE_OPTION = "target_sstable_size";
-    public static final long DEFAULT_TARGET_SSTABLE_SIZE =
-        CassandraRelevantProperties.UCS_TARGET_SSTABLE_SIZE.getSizeInBytes();
-    public static final long MIN_TARGET_SSTABLE_SIZE = 1L << 20;
+    public static final int DEFAULT_BASE_SHARD_COUNT = UCS_BASE_SHARD_COUNT.getIntWithLegacyFalback();
+    public static final int DEFAULT_VECTOR_BASE_SHARD_COUNT = UCS_VECTOR_BASE_SHARD_COUNT.getIntWithLegacyFalback();
 
     /**
-     * Provision for growth of the constructed SSTables as the size of the data grows. By default, the target SSTable
-     * size is fixed for all levels. In some scenarios it may be better to reduce the overall number of SSTables when
+     * The target SSTable size. This is the size of the SSTables that the controller will try to create.
+     */
+    public static final String TARGET_SSTABLE_SIZE_OPTION = "target_sstable_size";
+    public static final long DEFAULT_TARGET_SSTABLE_SIZE = UCS_TARGET_SSTABLE_SIZE.getSizeInBytesWithLegacyFallback();
+    public static final long DEFAULT_VECTOR_TARGET_SSTABLE_SIZE = UCS_VECTOR_TARGET_SSTABLE_SIZE.getSizeInBytesWithLegacyFallback();
+    public static final long MIN_TARGET_SSTABLE_SIZE = 1L << 20;
+
+    static final String IS_REPLICA_AWARE_OPTION = "is_replica_aware";
+    public static final boolean DEFAULT_IS_REPLICA_AWARE = UCS_IS_REPLICA_AWARE.getBoolean();
+
+    /**
+     * Provision for growth of the constructed SSTables as the size of the data grows. By default the target SSTable
+     * size is fixed for all levels. In some scenarios is may be better to reduce the overall number of SSTables when
      * the data size becomes larger to avoid using too much memory and processing for the corresponding structures.
      * The setting enables such control and determines how much we reduce the growth of the number of split points as
-     * the data size grows. The number specifies the SSTable growth part, and the difference from 1 is the shard count
+     * the data size grows. The number specifies the sstable growth part, and the difference from 1 is the shard count
      * growth component, which is a multiplier applied to the logarithm of the data size, before it is rounded and
      * applied as an exponent in the number of split points. In other words, the given value applies as a negative
      * exponent in the calculation of the number of split points.
@@ -98,7 +195,7 @@ public class Controller
      * target size. Setting this number to 1 will make UCS never split beyong the base shard count. Using 0.5 will
      * make the number of split points a square root of the required number for the target SSTable size, making
      * the number of split points and the size of SSTables grow in lockstep as the density grows. Using
-     * 0.333 (the default) makes the sstable growth the cubic root of the density growth, i.e. the SSTable size
+     * 0.333 (the default) makes the sstable growth the cubic root of the density growth, i.e. the sstable size
      * grows with the square root of the growth of the shard count.
      * <p>
      * For example, given a data size of 1TiB on the top density level and 1GiB target size with base shard count of 1,
@@ -110,37 +207,107 @@ public class Controller
      * a growth value of 0.333, and 64 (~16GiB each) for a growth value of 0.5.
      */
     public static final String SSTABLE_GROWTH_OPTION = "sstable_growth";
-    private static final double DEFAULT_SSTABLE_GROWTH = CassandraRelevantProperties.UCS_SSTABLE_GROWTH.getDouble();
+    static final double DEFAULT_SSTABLE_GROWTH = UCS_SSTABLE_GROWTH.getPercentageWithLegacyFallback();
+    static final double DEFAULT_VECTOR_SSTABLE_GROWTH = UCS_VECTOR_SSTABLE_GROWTH.getPercentageWithLegacyFallback();
+
+    /**
+     * Number of reserved threads to keep for each compaction level. This is used to ensure that there are always
+     * threads ready to start processing a level when new data arrives. This is most valuable to prevent large
+     * compactions from keeping all threads busy for a long time; with smaller target sizes the overlap-driven
+     * preference mechanism should achieve better results.
+     * <p>
+     * If the number is greater than the number of compaction threads divided by the number of levels rounded down, the
+     * latter will apply. Specifying "max" reserves as many threads as possible for each level.
+     * <p>
+     * The default value is max, all compaction threads are distributed among the levels.
+     */
+    static final String RESERVED_THREADS_OPTION = "reserved_threads";
+    public static final int DEFAULT_RESERVED_THREADS = FBUtilities.parseIntAllowingMax(UCS_RESERVED_THREADS.getStringWithLegacyFallback("max"));
+    public static final int DEFAULT_VECTOR_RESERVED_THREADS = FBUtilities.parseIntAllowingMax(UCS_VECTOR_RESERVED_THREADS.getStringWithLegacyFallback("max"));
+
+    /**
+     * Reservation type, defining whether reservations can be used by lower levels. If set to `per_level`, the
+     * reservations are only used by the specific level. If set to `level_or_below`, the reservations can be used by
+     * the specific level as well as any one below it.
+     * <p>
+     * The default value is `level_or_below`.
+     */
+    static final String RESERVATIONS_TYPE_OPTION = "reservations_type";
+    public static final Reservations.Type DEFAULT_RESERVED_THREADS_TYPE = UCS_RESERVATIONS_TYPE_OPTION.getEnumWithLegacyFallback(true, Reservations.Type.class);
 
     /**
      * This parameter is intended to modify the shape of the LSM by taking into account the survival ratio of data, for now it is fixed to one.
      */
-    static final double DEFAULT_SURVIVAL_FACTOR =
-        CassandraRelevantProperties.UCS_SURVIVAL_FACTOR.getDouble();
-    static final double[] DEFAULT_SURVIVAL_FACTORS = new double[] { DEFAULT_SURVIVAL_FACTOR };
+    static final double DEFAULT_SURVIVAL_FACTOR = UCS_SURVIVAL_FACTOR.getDoubleWithLegacyFallback();
+    final static double[] DEFAULT_SURVIVAL_FACTORS = new double[] { DEFAULT_SURVIVAL_FACTOR };
+
+    /**
+     * Either true or false. This parameter determines which controller will be used.
+     */
+    static final String ADAPTIVE_OPTION = "adaptive";
+    static final boolean DEFAULT_ADAPTIVE = UCS_ADAPTIVE_ENABLED.getBooleanWithLegacyFallback();
 
     /**
      * The maximum number of sstables to compact in one operation.
      *
-     * The default is 32, which aims to keep the length of operations under control and prevent accummulation of
-     * sstables while compactions are taking place.
+     * This is expected to be large and never be reached, but compaction going very very late may cause the accumulation
+     * of thousands and even tens of thousands of sstables which may cause problems if compacted in one long operation.
+     * The default is chosen to be half of the maximum permitted space overhead when the source sstables are of the
+     * minimum sstable size.
      *
      * If the fanout factor is larger than the maximum number of sstables, the strategy will ignore the latter.
      */
     public static final String MAX_SSTABLES_TO_COMPACT_OPTION = "max_sstables_to_compact";
 
     static final String ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_OPTION = "unsafe_aggressive_sstable_expiration";
-    static final boolean ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION =
-        CassandraRelevantProperties.ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION.getBoolean();
+    static final String ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_PROPERTY = Config.PROPERTY_PREFIX + "allow_unsafe_aggressive_sstable_expiration";
+    static final boolean ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION = CassandraRelevantProperties.ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION.getBoolean();
     static final boolean DEFAULT_ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION = false;
+
+    /**
+     * System property to control writing scaling parameters to JSON configuration file.
+     * When set to true (default), the controller will persist scaling parameters and flush size to disk.
+     * When set to false, persistence is disabled.
+     */
+    public static final String SCALING_PARAMETER_PERSISTENCE_PROPERTY = UCS_SCALING_PARAMETER_PERSISTENCE.getKey();
+
+    public static boolean isScalingParameterPersistenceEnabled()
+    {
+        return UCS_SCALING_PARAMETER_PERSISTENCE.getBooleanWithLegacyFallback();
+    }
+
+    /**
+     * This property allows seperate defaults for vector and non-vector tables.  If this property is set to true
+     * and the table has a {@link VectorType}, the "vector" defaults are used over the regular defaults.  For instance,
+     * "-Dunified_compaction.vector_sstable_growth" will be used over "-Dunified_compaction.sstable_growth".
+     */
+    static final boolean OVERRIDE_UCS_CONFIG_FOR_VECTOR_TABLES = UCS_OVERRIDE_UCS_CONFIG_FOR_VECTOR_TABLES.getBoolean(false);
 
     static final int DEFAULT_EXPIRED_SSTABLE_CHECK_FREQUENCY_SECONDS = 60 * 10;
     static final String EXPIRED_SSTABLE_CHECK_FREQUENCY_SECONDS_OPTION = "expired_sstable_check_frequency_seconds";
+
+    /**
+     * Either true or false. This parameter determines whether L0 will use
+     * shards or not. If L0 does not use shards then:
+     * - all flushed sstables use an ordinary writer, not a sharded writer
+     * - the arena selector disregards the first token of L0 sstables, placing
+     *   them all in a unique shard.
+     */
+    static final String L0_SHARDS_ENABLED_OPTION = "l0_shards_enabled";
+    final static boolean DEFAULT_L0_SHARDS_ENABLED = UCS_L0_SHARDS_ENABLED.getBoolean();
+
+    /**
+     * True if L0 data may be coming from different replicas.
+     */
+    public static final String SHARED_STORAGE = "shared_storage";
 
     /** The maximum exponent for shard splitting. The maximum number of shards is this number the base count shifted this many times left. */
     static final int MAX_SHARD_SHIFT = 20;
     /** The maximum splitting factor for shards. The maximum number of shards is this number multiplied by the base count. */
     static final double MAX_SHARD_SPLIT = Math.scalb(1, MAX_SHARD_SHIFT);
+
+    private static final double INVERSE_LOG_2 = 1.0 / Math.log(2);
+    private static final double INVERSE_SQRT_2 = Math.sqrt(0.5);
 
     /**
      * Overlap inclusion method. NONE for participating sstables only (not recommended), SINGLE to only include sstables
@@ -149,168 +316,378 @@ public class Controller
      */
     public static final String OVERLAP_INCLUSION_METHOD_OPTION = "overlap_inclusion_method";
     static final Overlaps.InclusionMethod DEFAULT_OVERLAP_INCLUSION_METHOD =
-        CassandraRelevantProperties.UCS_OVERLAP_INCLUSION_METHOD.getEnum(Overlaps.InclusionMethod.TRANSITIVE);
+        Overlaps.InclusionMethod.valueOf(UCS_OVERLAP_INCLUSION_METHOD.getStringWithLegacyFallback(Overlaps.InclusionMethod.TRANSITIVE.toString()).toUpperCase());
 
     /**
      * Whether to create subtask for the output shards of individual compactions and execute them in parallel.
      * Defaults to true for improved parallelization and efficiency.
      */
     static final String PARALLELIZE_OUTPUT_SHARDS_OPTION = "parallelize_output_shards";
-    static final boolean DEFAULT_PARALLELIZE_OUTPUT_SHARDS =
-            CassandraRelevantProperties.UCS_PARALLELIZE_OUTPUT_SHARDS.getBoolean(true);
+    static final boolean DEFAULT_PARALLELIZE_OUTPUT_SHARDS = UCS_PARALLELIZE_OUTPUT_SHARDS.getBooleanWithLegacyFallback();
 
     /**
-     * Limit on the number of sstables per shard, as a multiple of the level's fanout. When a level has no overlap
-     * bucket to compact and one of its shards holds more sstables than this, all sstables in that shard (and in any
-     * shard sharing an sstable with it) are compacted together. Small sstables that never overlap with enough
-     * others, e.g. those produced by frequent small flushes or repair streams, would otherwise never be compacted.
-     * A value of 0 disables the check.
+     * The scaling parameters W, one per bucket index and separated by a comma.
+     * Higher indexes will use the value of the last index with a W specified.
+     *
+     * <p>Optionally, time-driven level definitions may be appended after a {@code ;} separator:
+     * <ul>
+     *   <li>{@code T4 until 2w; L1000000} — T4 for recent data, aggressive leveling for data older than 2 weeks</li>
+     *   <li>{@code T6, T2 every 1d} — separate time-window arena per day, using T6/T2 scaling within each</li>
+     * </ul>
+     * See {@link TimeBucket} for the full syntax description.
      */
-    static final String MAX_SSTABLES_PER_SHARD_FACTOR_OPTION = "max_sstables_per_shard_factor";
-    static final double DEFAULT_MAX_SSTABLES_PER_SHARD_FACTOR =
-        CassandraRelevantProperties.UCS_MAX_SSTABLES_PER_SHARD_FACTOR.getDouble();
+    public static final String SCALING_PARAMETERS_OPTION = "scaling_parameters";
+    /** @deprecated See STAR-1898 */
+    @Deprecated(since = "CC 4.0")
+    static final String STATIC_SCALING_FACTORS_OPTION = "static_scaling_factors";
 
-    protected final ColumnFamilyStore cfs;
-    protected final MonotonicClock clock;
-    private final int[] scalingParameters;
+    static final String MAX_SSTABLES_PER_SHARD_FACTOR_OPTION = "max_sstables_per_shard_factor";
+    static final double DEFAULT_MAX_SSTABLES_PER_SHARD_FACTOR = UCS_MAX_SSTABLES_PER_SHARD_FACTOR.getDoubleWithLegacyFallback();
+
+    static final boolean USE_FACTORIZATION_SHARD_COUNT_GROWTH = CassandraRelevantProperties.USE_FACTORIZATION_SHARD_COUNT_GROWTH.getBoolean();
+
+    public final MonotonicClock clock;
+    protected final Environment env;
     protected final double[] survivalFactors;
+    protected final long dataSetSize;
     protected volatile long minSSTableSize;
+    protected final double maxSpaceOverhead;
     protected final long flushSizeOverride;
     protected volatile long currentFlushSize;
     protected final int maxSSTablesToCompact;
     protected final long expiredSSTableCheckFrequency;
     protected final boolean ignoreOverlapsInExpirationCheck;
+    protected final boolean parallelizeOutputShards;
+    protected final TableMetadata metadata;
 
     protected final int baseShardCount;
+    private final Optional<int[]> factorizedShardSequence;
 
-    protected final double targetSSTableSize;
+    private final boolean isReplicaAware;
 
+    protected final long targetSSTableSize;
     protected final double sstableGrowthModifier;
 
-    static final double INVERSE_SQRT_2 = Math.sqrt(0.5);
+    protected final int reservedThreads;
+    protected final Reservations.Type reservationsType;
 
-    private static final double INVERSE_LOG_2 = 1.0 / Math.log(2);
+    @Nullable protected volatile CostsCalculator calculator;
+    @Nullable private volatile Metrics metrics;
 
     protected final Overlaps.InclusionMethod overlapInclusionMethod;
-    protected final boolean parallelizeOutputShards;
 
-    protected final double maxSstablesPerShardFactor;
+    final boolean l0ShardsEnabled;
+    final boolean hasVectorType;
 
-    Controller(ColumnFamilyStore cfs,
-               MonotonicClock clock,
-               int[] scalingParameters,
+    final double maxSstablesPerShardFactor;
+
+    Controller(MonotonicClock clock,
+               Environment env,
                double[] survivalFactors,
+               long dataSetSize,
                long minSSTableSize,
                long flushSizeOverride,
+               long currentFlushSize,
+               double maxSpaceOverhead,
                int maxSSTablesToCompact,
                long expiredSSTableCheckFrequency,
                boolean ignoreOverlapsInExpirationCheck,
                int baseShardCount,
-               double targetSStableSize,
+               boolean isReplicaAware,
+               long targetSStableSize,
                double sstableGrowthModifier,
+               int reservedThreads,
+               Reservations.Type reservationsType,
                Overlaps.InclusionMethod overlapInclusionMethod,
                boolean parallelizeOutputShards,
-               double maxSstablesPerShardFactor)
+               boolean hasVectorType,
+               double maxSstablesPerShardFactor,
+               TableMetadata metadata)
     {
-        this.cfs = cfs;
         this.clock = clock;
-        this.scalingParameters = scalingParameters;
+        this.env = env;
         this.survivalFactors = survivalFactors;
+        this.dataSetSize = dataSetSize;
         this.minSSTableSize = minSSTableSize;
         this.flushSizeOverride = flushSizeOverride;
-        this.currentFlushSize = flushSizeOverride;
+        this.currentFlushSize = currentFlushSize;
         this.expiredSSTableCheckFrequency = TimeUnit.MILLISECONDS.convert(expiredSSTableCheckFrequency, TimeUnit.SECONDS);
         this.baseShardCount = baseShardCount;
+        this.isReplicaAware = isReplicaAware;
         this.targetSSTableSize = targetSStableSize;
         this.overlapInclusionMethod = overlapInclusionMethod;
         this.sstableGrowthModifier = sstableGrowthModifier;
+        this.reservedThreads = reservedThreads;
+        this.reservationsType = reservationsType;
+        this.maxSpaceOverhead = maxSpaceOverhead;
+        this.l0ShardsEnabled = UCS_L0_SHARDS_ENABLED.getBooleanWithLegacyFallback(false); // FIXME VECTOR-23
         this.parallelizeOutputShards = parallelizeOutputShards;
+        this.hasVectorType = hasVectorType;
         this.maxSstablesPerShardFactor = maxSstablesPerShardFactor;
+        this.metadata = metadata;
 
-        if (maxSSTablesToCompact <= 0)
-            maxSSTablesToCompact = Integer.MAX_VALUE;
+        if (maxSSTablesToCompact <= 0)  // use half the maximum permitted compaction size as upper bound by default
+            maxSSTablesToCompact = (int) (dataSetSize * this.maxSpaceOverhead * 0.5 / getMinSstableSizeBytes());
 
         this.maxSSTablesToCompact = maxSSTablesToCompact;
 
         if (ignoreOverlapsInExpirationCheck && !ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION)
         {
-            logger.warn("Not enabling aggressive SSTable expiration, as the system property '" +
-                        CassandraRelevantProperties.ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION.name() +
-                        "' is set to 'false'. " +
-                        "Set it to 'true' to enable aggressive SSTable expiration.");
+            logger.warn("Not enabling aggressive SSTable expiration, as the system property '" + ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_PROPERTY + "' is set to 'false'. " +
+                    "Set it to 'true' to enable aggressive SSTable expiration.");
         }
         this.ignoreOverlapsInExpirationCheck = ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION && ignoreOverlapsInExpirationCheck;
+
+        this.factorizedShardSequence = useFactorizationShardCountGrowth() ? Optional.of(factorizedSmoothShardSequence(baseShardCount)) : Optional.empty();
+    }
+
+    public static File getControllerConfigPath(TableMetadata metadata)
+    {
+        String suffix = "-controller-config.JSON";
+        String fileName = metadata.keyspace + '.' + metadata.name + suffix;
+        if (fileName.length() > 255)
+        {
+            int spaceLeft = 255 - suffix.length() - 36 - 2; // 36 is the length of a UUID, 2 - for two separators
+            String keyspaceAbbrev = metadata.keyspace.substring(0, Math.min(metadata.keyspace.length(), spaceLeft / 2));
+            spaceLeft -= keyspaceAbbrev.length();
+            String tableAbbrev = metadata.name.substring(0, Math.min(metadata.name.length(), spaceLeft));
+            fileName = String.format("%s.%s.%s%s", keyspaceAbbrev, tableAbbrev, metadata.id.toHexString(), suffix);
+        }
+        return new File(DatabaseDescriptor.getMetadataDirectory(), fileName);
+    }
+
+    public static void storeOptions(TableMetadata metadata, int[] scalingParameters, long flushSizeBytes)
+    {
+        if (!isScalingParameterPersistenceEnabled())
+        {
+            logger.debug("Scaling parameter persistence is disabled via {}. Skipping write to disk.", SCALING_PARAMETER_PERSISTENCE_PROPERTY);
+            return;
+        }
+
+        if (SchemaConstants.isSystemKeyspace(metadata.keyspace))
+            return;
+        File f = getControllerConfigPath(metadata);
+        try(FileWriter fileWriter = new FileWriter(f, File.WriteMode.OVERWRITE);)
+        {
+            JSONArray jsonArray = new JSONArray();
+            JSONObject jsonObject = new JSONObject();
+            for (int i = 0; i < scalingParameters.length; i++)
+            {
+                jsonArray.add(scalingParameters[i]);
+            }
+            jsonObject.put("scaling_parameters", jsonArray);
+            jsonObject.put("current_flush_size", flushSizeBytes);
+            fileWriter.write(jsonObject.toString());
+            fileWriter.flush();
+
+            logger.debug(String.format("Writing current scaling parameters and flush size to file %s: %s", f.toPath().toString(), jsonObject));
+        }
+        catch (IOException | FSError e)
+        {
+            logger.warn("Unable to save current scaling parameters and flush size. Current controller configuration will be lost if a node restarts: ", e);
+        }
+        catch (Throwable e)
+        {
+            logger.warn("Unable to save current scaling parameters and flush size. Current controller configuration will be lost if a node restarts: ", e);
+            JVMStabilityInspector.inspectThrowable(e);
+        }
+    }
+
+    public abstract void storeControllerConfig();
+
+    @VisibleForTesting
+    public Environment getEnv()
+    {
+        return env;
     }
 
     /**
      * @return the scaling parameter W
      * @param index
      */
-    public int getScalingParameter(int index)
-    {
-        if (index < 0)
-            throw new IllegalArgumentException("Index should be >= 0: " + index);
+    public abstract int getScalingParameter(int index);
 
-        return index < scalingParameters.length ? scalingParameters[index] : scalingParameters[scalingParameters.length - 1];
-    }
+    public abstract int getPreviousScalingParameter(int index);
 
-    @Override
-    public String toString()
-    {
-        return String.format("Controller, m: %s, o: %s, Ws: %s",
-                             FBUtilities.prettyPrintBinary(targetSSTableSize, "B", ""),
-                             Arrays.toString(survivalFactors),
-                             printScalingParameters(scalingParameters));
-    }
+    /**
+     * Returns the list of {@link TimeBucket} definitions that drive time-based arena splitting.
+     *
+     * <p>When the list is non-empty, incoming SSTables are additionally partitioned by their minimum timestamp
+     * into time-based arenas, each using its own scaling parameters. The list is ordered such that
+     * {@link TimeBucket.Mode#UNTIL} buckets appear first (sorted from youngest to oldest duration),
+     * followed by the {@link TimeBucket.Mode#EVERY} bucket (if any) at the end.
+     *
+     * @return an unmodifiable list of {@link TimeBucket} definitions; empty when no time-driven levels are
+     *         configured (the common case, for full backward compatibility)
+     */
+    public abstract java.util.List<TimeBucket> getTimeBuckets();
+
+    public abstract int getMaxRecentAdaptiveCompactions();
+    public abstract boolean isRecentAdaptive(CompactionPick pick);
 
     public int getFanout(int index) {
-        int W = getScalingParameter(index);
-        return UnifiedCompactionStrategy.fanoutFromScalingParameter(W);
+        return UnifiedCompactionStrategy.fanoutFromScalingParameter(getScalingParameter(index));
     }
 
     public int getThreshold(int index) {
-        int W = getScalingParameter(index);
-        return UnifiedCompactionStrategy.thresholdFromScalingParameter(W);
+        return UnifiedCompactionStrategy.thresholdFromScalingParameter(getScalingParameter(index));
+    }
+
+    public int getScalingParameter(int index, @Nullable TimeBucket bucket)
+    {
+        if (bucket != null)
+        {
+            int[] params = bucket.scalingParameters;
+            return params[Math.min(index, params.length - 1)];
+        }
+        return getScalingParameter(index);
+    }
+
+    public int getPreviousScalingParameter(int index, @Nullable TimeBucket bucket)
+    {
+        if (bucket != null)
+        {
+            int[] params = bucket.scalingParameters;
+            return params[Math.min(index, params.length - 1)];
+        }
+        return getPreviousScalingParameter(index);
+    }
+
+    public int getFanout(int index, @Nullable TimeBucket bucket)
+    {
+        return UnifiedCompactionStrategy.fanoutFromScalingParameter(getScalingParameter(index, bucket));
+    }
+
+    public int getThreshold(int index, @Nullable TimeBucket bucket)
+    {
+        return UnifiedCompactionStrategy.thresholdFromScalingParameter(getScalingParameter(index, bucket));
+    }
+
+    public int getPreviousFanout(int index, @Nullable TimeBucket bucket)
+    {
+        return UnifiedCompactionStrategy.fanoutFromScalingParameter(getPreviousScalingParameter(index, bucket));
+    }
+
+    public int getPreviousThreshold(int index, @Nullable TimeBucket bucket)
+    {
+        return UnifiedCompactionStrategy.thresholdFromScalingParameter(getPreviousScalingParameter(index, bucket));
     }
 
     /**
-     * Calculate the number of shards to split the local token space in for the given SSTable density.
-     * This is calculated as a power-of-two multiple of baseShardCount, so that the expected size of resulting SSTables
+     * Determines which {@link TimeBucket} is applicable for a given SSTable.
+     *
+     * <p>Iterates through the configured time buckets (which are ordered such that
+     * {@link TimeBucket.Mode#UNTIL} transient young buckets are evaluated first in ascending duration order, and
+     * {@link TimeBucket.Mode#EVERY} repeating window buckets are checked last).
+     *
+     * @param sstable the SSTable being evaluated
+     * @param nowUs the current wall-clock epoch timestamp in microseconds
+     * @return the matching {@link TimeBucket}, or {@code null} if no time buckets are configured
+     *         or if the SSTable does not fall into any transient young bucket (and no repeating
+     *         window bucket is present).
+     */
+    public @Nullable TimeBucket getTimeBucketForSSTable(CompactionSSTable sstable, long nowUs)
+    {
+        List<TimeBucket> buckets = getTimeBuckets();
+        if (buckets.isEmpty())
+            return null;
+
+        long minTimestampUs = sstable.getMinTimestamp();
+        for (TimeBucket bucket : buckets)
+        {
+            if (bucket.mode == TimeBucket.Mode.UNTIL)
+            {
+                if ((nowUs - minTimestampUs) < bucket.durationUs)
+                    return bucket;
+            }
+            else if (bucket.mode == TimeBucket.Mode.EVERY)
+            {
+                return bucket;
+            }
+        }
+        return null;
+    }
+
+    public int getPreviousFanout(int index) {
+        return UnifiedCompactionStrategy.fanoutFromScalingParameter(getPreviousScalingParameter(index));
+    }
+
+    public int getPreviousThreshold(int index) {
+        return UnifiedCompactionStrategy.thresholdFromScalingParameter(getPreviousScalingParameter(index));
+    }
+
+    /**
+     * Calculate the number of shards to split flushed sstables into. This is the result of {@link #getNumShards} if
+     * L0 shards are enabled, and 1 otherwise.
+     *
+     * @param shardSetDensity the expected density of the flushed data, normalized to the shard set as described in
+     *                        {@link #getNumShards}. Because a flush covers the whole local token space, this is the
+     *                        flush size multiplied by the fraction of the local token space that a shard set covers.
+     */
+    public int getFlushShards(double shardSetDensity)
+    {
+        return areL0ShardsEnabled() ? getNumShards(shardSetDensity) : 1;
+    }
+
+    /**
+     * Calculate the number of shards to split a shard set into for data of the given density. The shard set is the
+     * token space that is split into shards: the locally-owned token space, or the token space of a data directory if
+     * multiple are defined (see {@link ShardManager#shardSetCoverage()}).
+     * This is calculated as a power-of-two multiple of baseShardCount, so that the expected size of resulting sstables
      * is between sqrt(0.5) and sqrt(2) times the target size, which is calculated from targetSSTableSize to grow
      * at the given sstableGrowthModifier of the exponential growth of the density.
      * <p>
-     * Additionally, if a minimum SSTable size is set, we can go below the baseShardCount when that would result in
-     * SSTables smaller than that minimum. Note that in the case of a non-power-of-two base count, we will only
-     * split to divisors of baseShardCount.
+     * Additionally, if a minimum sstable size is set, we can go below the baseShardCount when that would result in
+     * sstables smaller than that minimum. Note that in the case of a non-power-of-two base count this will cause
+     * smaller sstables to not be aligned with the ones whose size is enough for the base count.
      * <p>
-     * Note that to get the SSTables resulting from this splitting within the bounds, the density argument must be
-     * normalized to the span that is being split. In other words, if no disks are defined, the density should be
-     * scaled by the token coverage of the locally-owned ranges. If multiple data directories are defined, the density
-     * should be scaled by the token coverage of the respective data directory. That is, localDensity = size / span,
-     * where the span is normalized so that span = 1 when the data covers the range that is being split.
+     * To get the sstables resulting from this splitting within the bounds, the density argument must be normalized
+     * to the shard set, i.e. it must be the size the data would have if it covered the whole shard set at the same
+     * density. This is {@code size / span}, where the span is measured as a fraction of the shard set's coverage (so
+     * that span = 1, and the density is equal to the size, when the data covers the whole shard set).
+     * <p>
+     * Note that this is different from the density calculated by {@link ShardManager#density}, which is used to assign
+     * sstables to levels and is normalized to the whole token ring. That density must be multiplied by
+     * {@link ShardManager#shardSetCoverage()} before it is passed to this method, which
+     * {@link UnifiedCompactionStrategy#numShardsForDensity} does. For example, if a node owns a quarter of the token
+     * ring and has a single data directory, a flush of size {@code m}, which covers the whole locally-owned token
+     * space, has a density of {@code 4m} for the purposes of assigning it to a level, but its shard set density, which
+     * is to be passed to this method, is {@code m}.
+     *
+     * @param shardSetDensity the density of the data, normalized to the shard set
+     * @return the number of shards to split each shard set into
      */
-    public int getNumShards(double localDensity)
+    public int getNumShards(double shardSetDensity)
     {
         int shards;
         // Check the minimum size first.
-        if (minSSTableSize > 0)
+        long minSize = getMinSstableSizeBytes();
+        if (minSize > 0)
         {
-            double count = localDensity / minSSTableSize;
+            double count = shardSetDensity / minSize;
             // Minimum size only applies if the base count would result in smaller sstables.
             // We also want to use the min size if we don't yet know the flush size (density is NaN).
             // Note: the minimum size cannot be larger than the target size's minimum.
             if (!(count >= baseShardCount)) // also true for count == NaN
             {
-                // Make it a power of two, rounding down so that sstables are greater in size than the min.
-                // Setting the bottom bit to 1 ensures the result is at least 1.
-                // If baseShardCount is not a power of 2, split only to powers of two that are divisors of baseShardCount so boundaries match higher levels
-                shards = Math.min(Integer.highestOneBit((int) count | 1), baseShardCount & -baseShardCount);
+                // Use factorization-based growth for smoother progression if it's not power of 2
+                if (factorizedShardSequence.isPresent())
+                {
+                    shards = getLargestFactorizedShardCount(count);
+                }
+                else
+                {
+                    // Make it a power of two, rounding down so that sstables are greater in size than the min.
+                    // Setting the bottom bit to 1 ensures the result is at least 1.
+                    // If baseShardCount is not a power of 2, split only to powers of two that are divisors of baseShardCount so boundaries match higher levels
+                    shards = Math.min(Integer.highestOneBit((int) count | 1), baseShardCount & -baseShardCount);
+                }
                 if (logger.isDebugEnabled())
-                    logger.debug("Shard count {} for density {}, {} times min size {}",
+                    logger.debug("Shard count {} for shard set density {}, {} times min size {}",
                                  shards,
-                                 FBUtilities.prettyPrintBinary(localDensity, "B", " "),
-                                 localDensity / minSSTableSize,
-                                 FBUtilities.prettyPrintBinary(minSSTableSize, "B", " "));
+                                 FBUtilities.prettyPrintBinary(shardSetDensity, "B", " "),
+                                 shardSetDensity / minSize,
+                                 FBUtilities.prettyPrintBinary(minSize, "B", " "));
 
                 return shards;
             }
@@ -319,9 +696,10 @@ public class Controller
         if (sstableGrowthModifier == 1)
         {
             shards = baseShardCount;
-            logger.debug("Shard count {} for density {} in fixed shards mode",
+            logger.debug("Shard count {} for shard set density {} in fixed shards mode. SStableGrowthModifier {}",
                          shards,
-                         FBUtilities.prettyPrintBinary(localDensity, "B", " "));
+                         FBUtilities.prettyPrintBinary(shardSetDensity, "B", " "),
+                         sstableGrowthModifier);
             return shards;
         }
         else if (sstableGrowthModifier == 0)
@@ -329,7 +707,7 @@ public class Controller
             // How many we would have to aim for the target size. Divided by the base shard count, so that we can ensure
             // the result is a multiple of it by multiplying back below. Adjusted by sqrt(0.5) to calculate the split
             // points needed for the minimum size.
-            double count = localDensity / (targetSSTableSize * INVERSE_SQRT_2 * baseShardCount);
+            double count = shardSetDensity / (targetSSTableSize * INVERSE_SQRT_2 * baseShardCount);
             if (count > MAX_SHARD_SPLIT)
                 count = MAX_SHARD_SPLIT;
             assert !(count < 0);    // Must be positive, 0 or NaN, which should translate to baseShardCount
@@ -341,24 +719,25 @@ public class Controller
             shards = baseShardCount * Integer.highestOneBit((int) count | 1);
 
             if (logger.isDebugEnabled())
-                logger.debug("Shard count {} for density {}, {} times target {}",
+                logger.debug("Shard count {} for shard set density {}, {} times target {}. SStableGrowthModifier {}",
                              shards,
-                             FBUtilities.prettyPrintBinary(localDensity, "B", " "),
-                             localDensity / targetSSTableSize,
-                             FBUtilities.prettyPrintBinary(targetSSTableSize, "B", " "));
+                             FBUtilities.prettyPrintBinary(shardSetDensity, "B", " "),
+                             shardSetDensity / targetSSTableSize,
+                             FBUtilities.prettyPrintBinary(targetSSTableSize, "B", " "),
+                             sstableGrowthModifier);
             return shards;
         }
         else
         {
             // How many we would have to aim for the target size. Divided by the base shard count, so that we can ensure
             // the result is a multiple of it by multiplying back below.
-            double count = localDensity / (targetSSTableSize * baseShardCount);
+            double count = shardSetDensity / (targetSSTableSize * baseShardCount);
             // Take a logarithm of the count (in base 2), and adjust it by the given growth modifier.
             // Adjust by 0.5 to round the exponent so that the result falls between targetSSTableSize * sqrt(0.5) and
             // targetSSTableSize * sqrt(2). Finally, make sure the exponent is at least 0 and not greater than the
             // fixed maximum.
             // Note: This code also works correctly for the special cases of sstableGrowthModifier == 0 and 1,
-            //       but the above code avoids the imprecise floating point arithmetic for these common cases.
+            //       but the above code avoids the floating point arithmetic for these common cases.
             // Note: We use log instead of getExponent because we also need the non-integer part of the logarithm
             //       in order to apply the growth modifier correctly.
             final double countLog = Math.log(count);
@@ -373,11 +752,12 @@ public class Controller
             if (logger.isDebugEnabled())
             {
                 long targetSize = (long) (targetSSTableSize * Math.exp(countLog * sstableGrowthModifier));
-                logger.debug("Shard count {} for density {}, {} times target {}",
+                logger.debug("Shard count {} for shard set density {}, {} times target {}. SStableGrowthModifier {}",
                              shards,
-                             FBUtilities.prettyPrintBinary(localDensity, "B", " "),
-                             localDensity / targetSize,
-                             FBUtilities.prettyPrintBinary(targetSize, "B", " "));
+                             FBUtilities.prettyPrintBinary(shardSetDensity, "B", " "),
+                             shardSetDensity / targetSize,
+                             FBUtilities.prettyPrintBinary(targetSize, "B", " "),
+                             sstableGrowthModifier);
             }
             return shards;
         }
@@ -386,6 +766,19 @@ public class Controller
     public boolean parallelizeOutputShards()
     {
         return parallelizeOutputShards;
+    }
+
+    public boolean isReplicaAware()
+    {
+        return isReplicaAware;
+    }
+
+    /**
+     * @return whether L0 should use shards
+     */
+    public boolean areL0ShardsEnabled()
+    {
+        return l0ShardsEnabled;
     }
 
     /**
@@ -398,6 +791,57 @@ public class Controller
             throw new IllegalArgumentException("Index should be >= 0: " + index);
 
         return index < survivalFactors.length ? survivalFactors[index] : survivalFactors[survivalFactors.length - 1];
+    }
+
+    /**
+     * The user specified dataset size.
+     *
+     * @return the target size of the entire data set, in bytes.
+     */
+    public long getDataSetSizeBytes()
+    {
+        return dataSetSize;
+    }
+
+    public long getTargetSSTableSize()
+    {
+        return targetSSTableSize;
+    }
+
+    /**
+     * Return the sstable size in bytes.
+     *
+     * This is either set by the user in the options or calculated by rounding up the first flush size to 50 MB.
+     *
+     * @return the minimum sstable size in bytes.
+     */
+    public long getMinSstableSizeBytes()
+    {
+        if (minSSTableSize >= 0)
+            return minSSTableSize;
+
+        synchronized (this)
+        {
+            if (minSSTableSize >= 0)
+                return minSSTableSize;
+
+            // round the avg flush size to the nearest byte
+            long envFlushSize = Math.round(env.flushSize());
+            long fiftyMB = 50 << 20;
+
+            // round up to 50 MB
+            long flushSize = ((Math.max(1, envFlushSize) + fiftyMB - 1) / fiftyMB) * fiftyMB;
+
+            // If the env flush size is positive, then we've flushed at least once and we use this value permanently
+            if (envFlushSize > 0)
+            {
+                // When a target size is specified, the minimum cannot be higher than the lower bound for that target size.
+                flushSize = Math.min(flushSize, (long) (targetSSTableSize * INVERSE_SQRT_2));
+                minSSTableSize = flushSize;
+            }
+
+            return flushSize;
+        }
     }
 
     /**
@@ -414,7 +858,7 @@ public class Controller
         if (flushSizeOverride > 0)
             return flushSizeOverride;
 
-        double envFlushSize = cfs.metric.flushSizeOnDisk.get();
+        double envFlushSize = env.flushSize();
         if (currentFlushSize == 0 || Math.abs(1 - (currentFlushSize / envFlushSize)) > 0.5)
         {
             // The current size is not initialized, or it differs by over 50% from the observed.
@@ -422,6 +866,36 @@ public class Controller
             currentFlushSize = ((long) (Math.ceil(Math.scalb(envFlushSize, -20)))) << 20;
         }
         return currentFlushSize;
+    }
+
+    /**
+     * Returns the maximum tolerable compaction-induced space amplification, as a fraction of the dataset size.
+     * Currently this is not a strict limit for which compaction gives an ironclad guarantee never to exceed it, but
+     * the main input in a simple heuristic that is designed to limit UCS' space amplification in exchange of some
+     * delay in top bucket compactions.
+     *
+     * @return a {@code double} value between 0.01 and 1.0, representing the fraction of the expected uncompacted
+     * dataset size that should be additionally available for compaction's space amplification overhead.
+     */
+    public double getMaxSpaceOverhead()
+    {
+        return maxSpaceOverhead;
+    }
+
+    /**
+     * Returns the number of reserved threads per level. If the size of SSTables is small, this can be 0 as operations
+     * finish quickly and the prioritization will do a good job of assigning threads to the levels. If the size of
+     * SSTables can grow large, threads must be reserved to ensure that compactions, esp. on level 0, do not have to
+     * wait for long operations to complete.
+     */
+    public int getReservedThreads()
+    {
+        return reservedThreads;
+    }
+
+    public Reservations.Type getReservationsType()
+    {
+        return reservationsType;
     }
 
     /**
@@ -438,18 +912,200 @@ public class Controller
         return expiredSSTableCheckFrequency;
     }
 
+    /**
+     * Perform any initialization that requires the strategy.
+     */
+    public void startup(UnifiedCompactionStrategy strategy, ScheduledExecutorService executorService)
+    {
+        if (calculator != null)
+            throw new IllegalStateException("Already started");
+
+        startup(strategy, new CostsCalculator(env, strategy, executorService));
+    }
+
+    @VisibleForTesting
+    void startup(UnifiedCompactionStrategy strategy, CostsCalculator calculator)
+    {
+        this.calculator = calculator;
+        metrics = allMetrics.computeIfAbsent(strategy.getMetadata(), Controller.Metrics::new);
+        metrics.setController(this);
+        logger.debug("Started compaction {}", this);
+    }
+
+    /**
+     * Signals that the strategy is about to be deleted or stopped.
+     */
+    public void shutdown()
+    {
+        if (calculator == null)
+            return;
+
+        calculator.close();
+        calculator = null;
+
+        if (metrics != null)
+        {
+            metrics.release();
+            metrics.removeController();
+            metrics = null;
+        }
+
+        logger.debug("Stopped compaction controller {}", this);
+    }
+
+    public boolean hasVectorType()
+    {
+        return hasVectorType;
+    }
+
     public double getMaxSstablesPerShardFactor()
     {
         return maxSstablesPerShardFactor;
     }
 
-    public static Controller fromOptions(ColumnFamilyStore cfs, Map<String, String> options)
+    /**
+     * @return true if the controller is running
+     */
+    public boolean isRunning()
     {
-        int[] Ws = parseScalingParameters(options.getOrDefault(SCALING_PARAMETERS_OPTION, DEFAULT_SCALING_PARAMETERS));
+        return calculator != null;
+    }
 
-        long flushSizeOverride = FBUtilities.parseHumanReadableBytes(options.getOrDefault(FLUSH_SIZE_OVERRIDE_OPTION,
-                                                                                          "0MiB"));
-        int maxSSTablesToCompact = Integer.parseInt(options.getOrDefault(MAX_SSTABLES_TO_COMPACT_OPTION, "0"));
+    /**
+     * @return the cost calculator, will be null until {@link this#startup(UnifiedCompactionStrategy, ScheduledExecutorService)} is called.
+     */
+    @Nullable
+    @VisibleForTesting
+    public CostsCalculator getCalculator()
+    {
+        return calculator;
+    }
+
+    /**
+     * The strategy will call this method each time {@link CompactionStrategy#getNextBackgroundTasks(long)} is called.
+     */
+    public void onStrategyBackgroundTaskRequest()
+    {
+    }
+
+    /**
+     * Calculate the read amplification assuming a single scaling parameter W and a given total
+     * length of data on disk.
+     *
+     * @param length the total length on disk
+     * @param scalingParameter the scaling parameter to use for the calculation
+     *
+     * @return the read amplification of all the buckets needed to cover the total length
+     */
+    public int readAmplification(long length, int scalingParameter)
+    {
+        double o = getSurvivalFactor(0);
+        long m = getFlushSizeBytes();
+
+        int F = UnifiedCompactionStrategy.fanoutFromScalingParameter(scalingParameter);
+        int T = UnifiedCompactionStrategy.thresholdFromScalingParameter(scalingParameter);
+        int maxIndex = maxBucketIndex(length, F);
+
+        int ret = 0;
+        for (int i = 0; i < maxIndex; i++)
+            ret += T - 1;
+
+        if (scalingParameter >= 0)
+            ret += Math.max(0, Math.ceil(length / (m * Math.pow(o * F, maxIndex))) - 1);
+        else
+            ret += 1;
+
+        return ret;
+    }
+
+    /**
+     * Calculate the write amplification assuming a single scaling parameter W and a given total
+     * length of data on disk.
+     *
+     * @param length the total length on disk
+     * @param scalingParameter the scaling parameter to use for the calculation
+     *
+     * @return the write amplification of all the buckets needed to cover the total length
+     */
+    public int writeAmplification(long length, int scalingParameter)
+    {
+        double o = getSurvivalFactor(0);
+        long m = getFlushSizeBytes();
+
+        int F = UnifiedCompactionStrategy.fanoutFromScalingParameter(scalingParameter);
+        int maxIndex = maxBucketIndex(length, F);
+
+        int ret = 0;
+
+        if (scalingParameter >= 0)
+        {   // for tiered, at each level the WA is 1. We start at level 0 and end up at level maxIndex so that's a WA of maxIndex.
+            ret += maxIndex + 1;
+        }
+        else
+        {   // for leveled, at each level the WA is F - 1 except for the last one, where it's (size / size of previous level) - 1
+            // or (size / (m*(o*F)^maxIndex)) - 1
+            for (int i = 0; i < maxIndex; i++)
+                ret += F - 1;
+
+            ret += Math.max(0, Math.ceil(length / (m * Math.pow(o * F, maxIndex))));
+        }
+
+        return ret;
+    }
+
+    /**
+     * Returns a maximum bucket index for the given data size and fanout.
+     */
+    private int maxBucketIndex(long totalLength, int fanout)
+    {
+        double o = getSurvivalFactor(0);
+        long m = getFlushSizeBytes();
+        return Math.max(0, (int) Math.floor((Math.log(totalLength) - Math.log(m)) / (Math.log(fanout) - Math.log(o))));
+    }
+
+    private double getReadIOCost()
+    {
+        if (calculator == null)
+            return 0;
+
+        int scalingParameter = getScalingParameter(0);
+        long length = (long) Math.ceil(calculator.spaceUsed());
+        return calculator.getReadCostForQueries(readAmplification(length, scalingParameter));
+    }
+
+    private double getWriteIOCost()
+    {
+        if (calculator == null)
+            return 0;
+
+        int scalingParameter = getScalingParameter(0);
+        long length = (long) Math.ceil(calculator.spaceUsed());
+        return calculator.getWriteCostForQueries(writeAmplification(length, scalingParameter));
+    }
+
+    public static Controller fromOptions(CompactionRealm realm, Map<String, String> options)
+    {
+        // Note: These options have been validated, but the defaults are configured with -D options that may be
+        // different. We thus may end up with configurations combinations that do not make sense.
+        // We will attempt to correct such combinations and issue warnings where possible.
+
+        boolean hasVectorType = realm.metadata().hasVectorType();
+        boolean vectorOverride = OVERRIDE_UCS_CONFIG_FOR_VECTOR_TABLES;
+        boolean useVectorOptions = hasVectorType && vectorOverride;
+        if (logger.isTraceEnabled())
+        {
+            if (useVectorOptions)
+                logger.trace("Using UCS configuration optimized for vector for {}.{}", realm.getKeyspaceName(), realm.getTableName());
+            else
+                logger.trace("Using non-vector UCS configuration for {}.{}", realm.getKeyspaceName(), realm.getTableName());
+        }
+        boolean adaptive = options.containsKey(ADAPTIVE_OPTION) ? Boolean.parseBoolean(options.get(ADAPTIVE_OPTION)) : DEFAULT_ADAPTIVE;
+        long dataSetSize = getSizeWithAlt(options, DATASET_SIZE_OPTION, DATASET_SIZE_OPTION_GB, 30, DEFAULT_DATASET_SIZE);
+        long flushSizeOverride = getSizeWithAlt(options, FLUSH_SIZE_OVERRIDE_OPTION, FLUSH_SIZE_OVERRIDE_OPTION_MB, 20, 0);
+        double maxSpaceOverhead = options.containsKey(MAX_SPACE_OVERHEAD_OPTION)
+                ? FBUtilities.parsePercent(options.get(MAX_SPACE_OVERHEAD_OPTION))
+                : DEFAULT_MAX_SPACE_OVERHEAD;
+        int maxSSTablesToCompact = Integer.parseInt(options.getOrDefault(MAX_SSTABLES_TO_COMPACT_OPTION, "32"));
         long expiredSSTableCheckFrequency = options.containsKey(EXPIRED_SSTABLE_CHECK_FREQUENCY_SECONDS_OPTION)
                 ? Long.parseLong(options.get(EXPIRED_SSTABLE_CHECK_FREQUENCY_SECONDS_OPTION))
                 : DEFAULT_EXPIRED_SSTABLE_CHECK_FREQUENCY_SECONDS;
@@ -464,132 +1120,198 @@ public class Controller
         }
         else
         {
-            baseShardCount = DEFAULT_BASE_SHARD_COUNT;
+            baseShardCount = useVectorOptions ? DEFAULT_VECTOR_BASE_SHARD_COUNT : DEFAULT_BASE_SHARD_COUNT;
         }
 
+        boolean isReplicaAware = options.containsKey(IS_REPLICA_AWARE_OPTION)
+                                 ? Boolean.parseBoolean(options.get(IS_REPLICA_AWARE_OPTION))
+                                 : DEFAULT_IS_REPLICA_AWARE;
+
         long targetSStableSize = options.containsKey(TARGET_SSTABLE_SIZE_OPTION)
-                ? FBUtilities.parseHumanReadableBytes(options.get(TARGET_SSTABLE_SIZE_OPTION))
-                : DEFAULT_TARGET_SSTABLE_SIZE;
+                                 ? FBUtilities.parseHumanReadableBytes(options.get(TARGET_SSTABLE_SIZE_OPTION))
+                                 : useVectorOptions ? DEFAULT_VECTOR_TARGET_SSTABLE_SIZE : DEFAULT_TARGET_SSTABLE_SIZE;
 
-        long minSSTableSize = options.containsKey(MIN_SSTABLE_SIZE_OPTION)
-                ? FBUtilities.parseHumanReadableBytes(options.get(MIN_SSTABLE_SIZE_OPTION))
-                : FBUtilities.parseHumanReadableBytes(DEFAULT_MIN_SSTABLE_SIZE);
+        long minSSTableSize;
+        if (MIN_SSTABLE_SIZE_OPTION_AUTO.equalsIgnoreCase(options.get(MIN_SSTABLE_SIZE_OPTION)))
+            minSSTableSize = MIN_SSTABLE_SIZE_AUTO;
+        else
+            minSSTableSize = getSizeWithAlt(options,
+                                            MIN_SSTABLE_SIZE_OPTION,
+                                            MIN_SSTABLE_SIZE_OPTION_MB,
+                                            20,
+                                            useVectorOptions ? DEFAULT_VECTOR_MIN_SSTABLE_SIZE : DEFAULT_MIN_SSTABLE_SIZE);
 
-        double sstableGrowthModifier = DEFAULT_SSTABLE_GROWTH;
+        double sstableGrowthModifier = useVectorOptions ? DEFAULT_VECTOR_SSTABLE_GROWTH : DEFAULT_SSTABLE_GROWTH;
         if (options.containsKey(SSTABLE_GROWTH_OPTION))
             sstableGrowthModifier = FBUtilities.parsePercent(options.get(SSTABLE_GROWTH_OPTION));
 
-        Overlaps.InclusionMethod inclusionMethod = options.containsKey(OVERLAP_INCLUSION_METHOD_OPTION)
-                ? Overlaps.InclusionMethod.valueOf(toUpperCaseLocalized(options.get(OVERLAP_INCLUSION_METHOD_OPTION)))
-                : DEFAULT_OVERLAP_INCLUSION_METHOD;
+        int reservedThreadsPerLevel = options.containsKey(RESERVED_THREADS_OPTION)
+                                      ? FBUtilities.parseIntAllowingMax(options.get(RESERVED_THREADS_OPTION))
+                                      : useVectorOptions ? DEFAULT_VECTOR_RESERVED_THREADS : DEFAULT_RESERVED_THREADS;
+        Reservations.Type reservationsType = options.containsKey(RESERVATIONS_TYPE_OPTION)
+                                                  ? Reservations.Type.valueOf(options.get(RESERVATIONS_TYPE_OPTION).toUpperCase())
+                                                  : DEFAULT_RESERVED_THREADS_TYPE;
+
+        if (options.containsKey(NUM_SHARDS_OPTION) || DEFAULT_NUM_SHARDS.isPresent())
+        {
+            // Legacy V1 mode is enabled when the number of shards is defined and has a positive value.
+            // Table property takes precendence over system property.
+            int numShards = options.containsKey(NUM_SHARDS_OPTION)
+                            ? Integer.parseInt(options.get(NUM_SHARDS_OPTION))
+                            : DEFAULT_NUM_SHARDS.get();
+
+            if (numShards > 0)
+            {
+                if (!options.containsKey(MIN_SSTABLE_SIZE_OPTION))
+                    minSSTableSize = MIN_SSTABLE_SIZE_AUTO;
+                baseShardCount = numShards;
+                sstableGrowthModifier = 1.0;
+                targetSStableSize = Long.MAX_VALUE; // this no longer plays a part, the result of getNumShards before
+                // accounting for minimum size is always baseShardCount
+
+                double maxSpaceOverheadLowerBound = 1.0d / numShards;
+                if (maxSpaceOverhead < maxSpaceOverheadLowerBound)
+                {
+                    logger.warn("{} shards are not enough to maintain the required maximum space overhead of {}!\n" +
+                                "Falling back to {}={} instead. If this limit needs to be satisfied, please increase the number" +
+                                " of shards.",
+                                numShards,
+                                maxSpaceOverhead,
+                                MAX_SPACE_OVERHEAD_OPTION,
+                                String.format("%.3f", maxSpaceOverheadLowerBound));
+                    maxSpaceOverhead = maxSpaceOverheadLowerBound;
+                }
+            }
+        }
+
+        if (baseShardCount > 1 && sstableGrowthModifier != 1.0 && minSSTableSize != MIN_SSTABLE_SIZE_AUTO && minSSTableSize > targetSStableSize * INVERSE_SQRT_2)
+        {
+            // Note: not checked for baseShardCount == 1 as min size is irrelevant when the base count is 1.
+            // Note: not checked for sstableGrowthModifier = 1.0 as target size is irrelevant when the growth is 1.
+            long newTargetSize = (long) (minSSTableSize / INVERSE_SQRT_2);
+            logger.warn("Minimum sstable size {} is larger than target sstable size's minimum bound {}. Adjusting target size to {}.",
+                        FBUtilities.prettyPrintMemory(minSSTableSize),
+                        FBUtilities.prettyPrintMemory((long) (targetSStableSize * INVERSE_SQRT_2)),
+                        FBUtilities.prettyPrintMemory(newTargetSize));
+            targetSStableSize = newTargetSize;
+        }
+
+        Environment env = realm.makeUCSEnvironment();
+
+        // For remote storage, the sstables on L0 are created by the different replicas, and therefore it is likely
+        // that there are RF identical copies, so here we adjust the survival factor for L0
+        double[] survivalFactors = !UCS_SHARED_STORAGE.getBooleanWithLegacyFallback()
+                                   ? DEFAULT_SURVIVAL_FACTORS
+                                   : new double[] { DEFAULT_SURVIVAL_FACTOR / realm.getKeyspaceReplicationStrategy().getReplicationFactor().allReplicas, DEFAULT_SURVIVAL_FACTOR };
+
+        Overlaps.InclusionMethod overlapInclusionMethod = options.containsKey(OVERLAP_INCLUSION_METHOD_OPTION)
+                                                          ? Overlaps.InclusionMethod.valueOf(toUpperCaseLocalized(options.get(OVERLAP_INCLUSION_METHOD_OPTION)))
+                                                          : DEFAULT_OVERLAP_INCLUSION_METHOD;
 
         boolean parallelizeOutputShards = options.containsKey(PARALLELIZE_OUTPUT_SHARDS_OPTION)
-                ? Boolean.parseBoolean(options.get(PARALLELIZE_OUTPUT_SHARDS_OPTION))
-                : DEFAULT_PARALLELIZE_OUTPUT_SHARDS;
+                                          ? Boolean.parseBoolean(options.get(PARALLELIZE_OUTPUT_SHARDS_OPTION))
+                                          : DEFAULT_PARALLELIZE_OUTPUT_SHARDS;
 
         double maxSstablesPerShardFactor = options.containsKey(MAX_SSTABLES_PER_SHARD_FACTOR_OPTION)
-                                           ? Double.parseDouble(options.get(MAX_SSTABLES_PER_SHARD_FACTOR_OPTION))
-                                           : validateMaxSstablesPerShardFactor(DEFAULT_MAX_SSTABLES_PER_SHARD_FACTOR,
-                                                                               CassandraRelevantProperties.UCS_MAX_SSTABLES_PER_SHARD_FACTOR.getKey());
+                                       ? Double.parseDouble(options.get(MAX_SSTABLES_PER_SHARD_FACTOR_OPTION))
+                                       : validateMaxSstablesPerShardFactor(DEFAULT_MAX_SSTABLES_PER_SHARD_FACTOR,
+                                                                           UCS_MAX_SSTABLES_PER_SHARD_FACTOR.getKey());
 
-        return new Controller(cfs,
-                              MonotonicClock.Global.preciseTime,
-                              Ws,
-                              DEFAULT_SURVIVAL_FACTORS,
-                              minSSTableSize,
-                              flushSizeOverride,
-                              maxSSTablesToCompact,
-                              expiredSSTableCheckFrequency,
-                              ignoreOverlapsInExpirationCheck,
-                              baseShardCount,
-                              targetSStableSize,
-                              sstableGrowthModifier,
-                              inclusionMethod,
-                              parallelizeOutputShards,
-                              maxSstablesPerShardFactor);
+        return adaptive
+               ? AdaptiveController.fromOptions(env,
+                                                survivalFactors,
+                                                dataSetSize,
+                                                minSSTableSize,
+                                                flushSizeOverride,
+                                                maxSpaceOverhead,
+                                                maxSSTablesToCompact,
+                                                expiredSSTableCheckFrequency,
+                                                ignoreOverlapsInExpirationCheck,
+                                                baseShardCount,
+                                                isReplicaAware,
+                                                targetSStableSize,
+                                                sstableGrowthModifier,
+                                                reservedThreadsPerLevel,
+                                                reservationsType,
+                                                overlapInclusionMethod,
+                                                parallelizeOutputShards,
+                                                hasVectorType,
+                                                maxSstablesPerShardFactor,
+                                                realm.metadata(),
+                                                options)
+               : StaticController.fromOptions(env,
+                                              survivalFactors,
+                                              dataSetSize,
+                                              minSSTableSize,
+                                              flushSizeOverride,
+                                              maxSpaceOverhead,
+                                              maxSSTablesToCompact,
+                                              expiredSSTableCheckFrequency,
+                                              ignoreOverlapsInExpirationCheck,
+                                              baseShardCount,
+                                              isReplicaAware,
+                                              targetSStableSize,
+                                              sstableGrowthModifier,
+                                              reservedThreadsPerLevel,
+                                              reservationsType,
+                                              overlapInclusionMethod,
+                                              parallelizeOutputShards,
+                                              hasVectorType,
+                                              maxSstablesPerShardFactor,
+                                              realm.metadata(),
+                                              options,
+                                              useVectorOptions);
     }
 
     public static Map<String, String> validateOptions(Map<String, String> options) throws ConfigurationException
     {
+        // Note: Validation must ignore the defaults set with -D options, because this node may be getting a configuration
+        // applied via a different coordinator which had different -D settings. If we abort because of such differences,
+        // we may cause schema mismatches between nodes which can quickly become a serious problem.
+
+        String nonPositiveErr = "Invalid configuration, %s should be positive: %d";
+        String intParseErr = "%s is not a parsable int (base10) for %s";
+        String longParseErr = "%s is not a parsable long (base10) for %s";
+        String floatParseErr = "%s is not a parsable float for %s";
         options = new HashMap<>(options);
         String s;
+        long minSSTableSize = -1;
+        long targetSSTableSize = -1;
 
-        s = options.remove(SCALING_PARAMETERS_OPTION);
-        if (s != null)
-            parseScalingParameters(s);
-
-        s = options.remove(BASE_SHARD_COUNT_OPTION);
+        s = options.remove(NUM_SHARDS_OPTION);
         if (s != null)
         {
             try
             {
                 int numShards = Integer.parseInt(s);
-                if (numShards <= 0)
-                    throw new ConfigurationException(String.format("Invalid configuration, %s should be positive: %d",
-                                                                   BASE_SHARD_COUNT_OPTION,
+                if (numShards <= 0 && numShards != -1)
+                    throw new ConfigurationException(String.format("Invalid configuration, %s=%d should be positive, or -1 " +
+                                                                   "to explicitly disable static sharding for this table.",
+                                                                   NUM_SHARDS_OPTION,
                                                                    numShards));
-            }
-            catch (NumberFormatException e)
-            {
-                throw new ConfigurationException(String.format("%s is not a parsable int (base10) for %s",
-                                                               s,
-                                                               BASE_SHARD_COUNT_OPTION), e);
-            }
-        }
-
-        // preserve the configuration for later use during min_sstable_size.
-        long targetSSTableSize = DEFAULT_TARGET_SSTABLE_SIZE;
-        s = options.remove(TARGET_SSTABLE_SIZE_OPTION);
-        if (s != null)
-        {
-            try
-            {
-                double targetSize = FBUtilities.parseHumanReadable(s, null, "B");
-                if (targetSize >= Long.MAX_VALUE) {
-                    throw new ConfigurationException(String.format("%s %s is out of range of Long.",
-                                                                    TARGET_SSTABLE_SIZE_OPTION,
-                                                                    s));
-                }
-                if (targetSize < MIN_TARGET_SSTABLE_SIZE)
+                if (numShards != -1)
                 {
-                    throw new ConfigurationException(String.format("%s %s is not acceptable, size must be at least %s",
-                                                                   TARGET_SSTABLE_SIZE_OPTION,
-                                                                   s,
-                                                                   FBUtilities.prettyPrintMemory(MIN_TARGET_SSTABLE_SIZE)));
+                    List<String> incompatibleOptions = List.of(TARGET_SSTABLE_SIZE_OPTION, SSTABLE_GROWTH_OPTION, BASE_SHARD_COUNT_OPTION);
+                    if (incompatibleOptions.stream().anyMatch(options::containsKey))
+                    {
+                        throw new ConfigurationException(String.format("Option %s cannot be used in combination with %s",
+                                                                       NUM_SHARDS_OPTION,
+                                                                       incompatibleOptions.stream().filter(options::containsKey).collect(Collectors.joining(", "))));
+                    }
                 }
-                targetSSTableSize = (long) Math.ceil(targetSize);
             }
             catch (NumberFormatException e)
             {
-                throw new ConfigurationException(String.format("%s %s is not a valid size in bytes: %s",
-                                                               TARGET_SSTABLE_SIZE_OPTION,
-                                                               s,
-                                                               e.getMessage()),
-                                                 e);
+                throw new ConfigurationException(String.format(intParseErr, s, NUM_SHARDS_OPTION), e);
             }
         }
 
-        s = options.remove(FLUSH_SIZE_OVERRIDE_OPTION);
-        if (s != null)
-        {
-            try
-            {
-                long flushSize = FBUtilities.parseHumanReadableBytes(s);
-                if (flushSize < MIN_TARGET_SSTABLE_SIZE)
-                    throw new ConfigurationException(String.format("%s %s is not acceptable, size must be at least %s",
-                                                                   FLUSH_SIZE_OVERRIDE_OPTION,
-                                                                   s,
-                                                                   FBUtilities.prettyPrintMemory(MIN_TARGET_SSTABLE_SIZE)));
-            }
-            catch (NumberFormatException e)
-            {
-                throw new ConfigurationException(String.format("%s %s is not a valid size in bytes: %s",
-                                                               FLUSH_SIZE_OVERRIDE_OPTION,
-                                                               s,
-                                                               e.getMessage()),
-                                                 e);
-            }
-        }
+        boolean adaptive = validateBoolean(options, ADAPTIVE_OPTION, DEFAULT_ADAPTIVE);
+        validateBoolean(options, IS_REPLICA_AWARE_OPTION, DEFAULT_IS_REPLICA_AWARE);
+        validateBoolean(options, PARALLELIZE_OUTPUT_SHARDS_OPTION, DEFAULT_PARALLELIZE_OUTPUT_SHARDS);
+
+        validateSizeWithAlt(options, FLUSH_SIZE_OVERRIDE_OPTION, FLUSH_SIZE_OVERRIDE_OPTION_MB, 20);
+        validateSizeWithAlt(options, DATASET_SIZE_OPTION, DATASET_SIZE_OPTION_GB, 30);
 
         s = options.remove(MAX_SSTABLES_TO_COMPACT_OPTION);
         if (s != null)
@@ -600,7 +1322,7 @@ public class Controller
              }
              catch (NumberFormatException e)
              {
-                 throw new ConfigurationException(String.format("%s is not a parsable int (base10) for %s",
+                 throw new ConfigurationException(String.format(intParseErr,
                                                                 s,
                                                                 MAX_SSTABLES_TO_COMPACT_OPTION),
                                                   e);
@@ -613,21 +1335,142 @@ public class Controller
             {
                 long expiredSSTableCheckFrequency = Long.parseLong(s);
                 if (expiredSSTableCheckFrequency <= 0)
-                    throw new ConfigurationException(String.format("Invalid configuration, %s should be positive: %d",
+                    throw new ConfigurationException(String.format(nonPositiveErr,
                                                                    EXPIRED_SSTABLE_CHECK_FREQUENCY_SECONDS_OPTION,
                                                                    expiredSSTableCheckFrequency));
             }
             catch (NumberFormatException e)
             {
-                throw new ConfigurationException(String.format("%s is not a parsable long (base10) for %s",
+                throw new ConfigurationException(String.format(longParseErr,
                                                                s,
                                                                EXPIRED_SSTABLE_CHECK_FREQUENCY_SECONDS_OPTION),
                                                  e);
             }
         }
 
-        validateBoolean(options, ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_OPTION);
-        validateBoolean(options, PARALLELIZE_OUTPUT_SHARDS_OPTION);
+        s = options.remove(MAX_SPACE_OVERHEAD_OPTION);
+        if (s != null)
+        {
+            try
+            {
+                double maxSpaceOverhead = FBUtilities.parsePercent(s);
+                if (maxSpaceOverhead < MAX_SPACE_OVERHEAD_LOWER_BOUND || maxSpaceOverhead > MAX_SPACE_OVERHEAD_UPPER_BOUND)
+                    throw new ConfigurationException(String.format("Invalid configuration, %s must be between %f and %f: %s",
+                                                                   MAX_SPACE_OVERHEAD_OPTION,
+                                                                   MAX_SPACE_OVERHEAD_LOWER_BOUND,
+                                                                   MAX_SPACE_OVERHEAD_UPPER_BOUND,
+                                                                   s));
+            }
+            catch (NumberFormatException e)
+            {
+                throw new ConfigurationException(String.format(floatParseErr,
+                                                               s,
+                                                               MAX_SPACE_OVERHEAD_OPTION),
+                                                 e);
+            }
+        }
+
+        validateBoolean(options, ALLOW_UNSAFE_AGGRESSIVE_SSTABLE_EXPIRATION_OPTION, false);
+
+        s = options.remove(SSTABLE_GROWTH_OPTION);
+        if (s != null)
+        {
+            try
+            {
+                double ssTableGrowthModifier = FBUtilities.parsePercent(s);
+                if (ssTableGrowthModifier < 0 || ssTableGrowthModifier > 1)
+                    throw new ConfigurationException(String.format("%s %s must be between 0 and 1",
+                                                                   SSTABLE_GROWTH_OPTION,
+                                                                   s));
+            }
+            catch (NumberFormatException e)
+            {
+                throw new ConfigurationException(String.format("%s is not a valid number between 0 and 1: %s",
+                                                               SSTABLE_GROWTH_OPTION,
+                                                               e.getMessage()),
+                                                 e);
+            }
+        }
+
+        s = options.remove(BASE_SHARD_COUNT_OPTION);
+        if (s != null)
+        {
+            try
+            {
+                int baseShardCount = Integer.parseInt(s);
+                if (baseShardCount <= 0)
+                    throw new ConfigurationException(String.format(nonPositiveErr,
+                                                                   BASE_SHARD_COUNT_OPTION,
+                                                                   baseShardCount));
+            }
+            catch (NumberFormatException e)
+            {
+                throw new ConfigurationException(String.format(intParseErr, s, BASE_SHARD_COUNT_OPTION), e);
+            }
+        }
+
+        s = options.remove(TARGET_SSTABLE_SIZE_OPTION);
+        if (s != null)
+        {
+            try
+            {
+                targetSSTableSize = FBUtilities.parseHumanReadableBytes(s);
+                if (targetSSTableSize < MIN_TARGET_SSTABLE_SIZE)
+                    throw new ConfigurationException(String.format("%s %s is not acceptable, size must be at least %s",
+                                                                   TARGET_SSTABLE_SIZE_OPTION,
+                                                                   s,
+                                                                   FBUtilities.prettyPrintMemory(MIN_TARGET_SSTABLE_SIZE)));
+            }
+            catch (NumberFormatException e)
+            {
+                throw new ConfigurationException(String.format("%s is not a valid size in bytes: %s",
+                                                               TARGET_SSTABLE_SIZE_OPTION,
+                                                               e.getMessage()),
+                                                 e);
+            }
+        }
+
+        minSSTableSize = validateSizeWithAlt(options, MIN_SSTABLE_SIZE_OPTION, MIN_SSTABLE_SIZE_OPTION_MB, 20, MIN_SSTABLE_SIZE_OPTION_AUTO, -1, -1);
+        // If both target and min sstable size are defined, check that they are compatible.
+        if (minSSTableSize > 0 && targetSSTableSize > 0 && minSSTableSize > targetSSTableSize * INVERSE_SQRT_2)
+            throw new ConfigurationException(String.format("The minimum sstable size %s cannot be larger than the target size's lower bound %s.",
+                                                           FBUtilities.prettyPrintMemory(minSSTableSize),
+                                                           FBUtilities.prettyPrintMemory((long) (targetSSTableSize * INVERSE_SQRT_2))));
+
+        s = options.remove(RESERVED_THREADS_OPTION);
+        if (s != null)
+        {
+            try
+            {
+                int reservedThreads = FBUtilities.parseIntAllowingMax(s);
+                if (reservedThreads < 0)
+                    throw new ConfigurationException(String.format("%s %s must be an integer >= 0 or \"max\"",
+                                                                   RESERVED_THREADS_OPTION,
+                                                                   s));
+            }
+            catch (NumberFormatException e)
+            {
+                throw new ConfigurationException(String.format("%s is not a valid integer >= 0 or \"max\": %s",
+                                                               RESERVED_THREADS_OPTION,
+                                                               e.getMessage()),
+                                                 e);
+            }
+        }
+
+        s = options.remove(RESERVATIONS_TYPE_OPTION);
+        if (s != null)
+        {
+            try
+            {
+                Reservations.Type.valueOf(s.toUpperCase());
+            }
+            catch (IllegalArgumentException e)
+            {
+                throw new ConfigurationException(String.format("Invalid reserved threads type %s. The valid options are %s.",
+                                                               s,
+                                                               Arrays.toString(Reservations.Type.values())));
+            }
+        }
 
         s = options.remove(OVERLAP_INCLUSION_METHOD_OPTION);
         if (s != null)
@@ -641,54 +1484,6 @@ public class Controller
                 throw new ConfigurationException(String.format("Invalid overlap inclusion method %s. The valid options are %s.",
                                                                s,
                                                                Arrays.toString(Overlaps.InclusionMethod.values())));
-            }
-        }
-
-        s = options.remove(MIN_SSTABLE_SIZE_OPTION);
-        if (s != null)
-        {
-            try
-            {
-                long sizeInBytes = FBUtilities.parseHumanReadableBytes(s);
-                // zero is a valid option to disable feature
-                if (sizeInBytes < 0)
-                    throw new ConfigurationException(String.format("Invalid configuration, %s should be greater than or equal to 0 (zero)",
-                                                                   MIN_SSTABLE_SIZE_OPTION));
-                long limit = (long) Math.ceil(targetSSTableSize * INVERSE_SQRT_2);
-                if (sizeInBytes >= limit)
-                    throw new ConfigurationException(String.format("Invalid configuration, %s (%s) should be less than 70%% of the targetSSTableSize (%s)",
-                                                                   MIN_SSTABLE_SIZE_OPTION,
-                                                                   FBUtilities.prettyPrintMemory(sizeInBytes),
-                                                                   FBUtilities.prettyPrintMemory(targetSSTableSize)));
-            }
-            catch (NumberFormatException e)
-            {
-                throw new ConfigurationException(String.format("%s is not a valid size in bytes for %s",
-                                                               s,
-                                                               MIN_SSTABLE_SIZE_OPTION),
-                                                 e);
-            }
-        }
-
-        s = options.remove(SSTABLE_GROWTH_OPTION);
-        if (s != null)
-        {
-            try
-            {
-                double targetSSTableGrowth  = FBUtilities.parsePercent(s);
-                if (targetSSTableGrowth < 0 || targetSSTableGrowth > 1)
-                {
-                    throw new ConfigurationException(String.format("%s %s must be between 0 and 1",
-                                                                   SSTABLE_GROWTH_OPTION,
-                                                                   s));
-                }
-            }
-            catch (NumberFormatException e)
-            {
-                throw new ConfigurationException(String.format("%s is not a valid number between 0 and 1: %s",
-                                                               SSTABLE_GROWTH_OPTION,
-                                                               e.getMessage()),
-                                                 e);
             }
         }
 
@@ -708,21 +1503,12 @@ public class Controller
             }
         }
 
-        return options;
-    }
-
-    private static void validateBoolean(Map<String, String> options, String option)
-    {
-        String s;
-        s = options.remove(option);
-        if (s != null && !s.equalsIgnoreCase("true") && !s.equalsIgnoreCase("false")) {
-            throw new ConfigurationException(String.format("%s should either be 'true' or 'false', not %s",
-                    option, s));
-        }
+        return adaptive ? AdaptiveController.validateOptions(options) : StaticController.validateOptions(options);
     }
 
     /**
      * Checks a max_sstables_per_shard_factor value: 0 (check disabled) or at least 1.
+     *
      * @param value the factor to check
      * @param name the table option or system property the value came from, for the error message
      * @return value
@@ -736,6 +1522,91 @@ public class Controller
                                                            name,
                                                            value));
         return value;
+    }
+
+    private static long getSizeWithAlt(Map<String, String> options, String optionHumanReadable, String optionAlt, int altShift, long defaultValue)
+    {
+        if (options.containsKey(optionHumanReadable))
+            return FBUtilities.parseHumanReadableBytes(options.get(optionHumanReadable));
+        else if (options.containsKey(optionAlt))
+            return Long.parseLong(options.get(optionAlt)) << altShift;
+        else
+            return defaultValue;
+    }
+
+    private static boolean validateBoolean(Map<String, String> options, String option, boolean defaultValue) throws ConfigurationException
+    {
+        var s = options.remove(option);
+        if (s != null)
+        {
+            if (!s.equalsIgnoreCase("true") && !s.equalsIgnoreCase("false"))
+                throw new ConfigurationException(String.format("%s should either be 'true' or 'false', not %s", option, s));
+            return Boolean.parseBoolean(s);
+        }
+        return defaultValue;
+    }
+
+    private static void validateSizeWithAlt(Map<String, String> options, String optionHumanReadable, String optionAlt, int altShift)
+    {
+        validateSizeWithAlt(options, optionHumanReadable, optionAlt, altShift, null, 0, 0);
+    }
+
+    private static long validateSizeWithAlt(Map<String, String> options, String optionHumanReadable, String optionAlt, int altShift, String specialText, long specialValue, long defaultValue)
+    {
+        validateOneOf(options, optionHumanReadable, optionAlt);
+        long sizeInBytes;
+        String s = null;
+        String opt = optionHumanReadable;
+        try
+        {
+            s = options.remove(opt);
+            if (s != null)
+            {
+                if (s.equalsIgnoreCase(specialText))
+                    return specialValue; // all good
+                sizeInBytes = FBUtilities.parseHumanReadableBytes(s);
+            }
+            else
+            {
+                opt = optionAlt;
+                s = options.remove(opt);
+                if (s != null)
+                    sizeInBytes = Long.parseLong(s) << altShift;
+                else
+                    return defaultValue;
+            }
+
+        }
+        catch (NumberFormatException e)
+        {
+            if (specialText != null)
+                throw new ConfigurationException(String.format("%s must be a valid size in bytes or %s for %s",
+                                                               s,
+                                                               specialText,
+                                                               opt),
+                                                 e);
+            else
+                throw new ConfigurationException(String.format("%s is not a valid size in bytes for %s",
+                                                               s,
+                                                               opt),
+                                                 e);
+        }
+
+        if (sizeInBytes < 0)
+            throw new ConfigurationException(String.format("Invalid configuration, %s should be positive: %s",
+                                                           opt,
+                                                           s));
+        return sizeInBytes;
+    }
+
+    private static void validateOneOf(Map<String, String> options, String option1, String option2)
+    {
+        if (options.containsKey(option1) && options.containsKey(option2))
+        {
+            throw new ConfigurationException(String.format("Cannot specify both %s and %s",
+                                                           option1,
+                                                           option2));
+        }
     }
 
     // The methods below are implemented here (rather than directly in UCS) to aid testability.
@@ -758,17 +1629,32 @@ public class Controller
         return Math.floor(minSize * getFanout(index) * getSurvivalFactor(index));
     }
 
+    public double getMaxLevelDensity(int index, double minSize, @Nullable TimeBucket bucket)
+    {
+        return Math.floor(minSize * getFanout(index, bucket) * getSurvivalFactor(index));
+    }
+
     public double maxThroughput()
     {
-        double compactionThroughputMbPerSec = DatabaseDescriptor.getCompactionThroughputMebibytesPerSec();
-        if (compactionThroughputMbPerSec <= 0)
-            return Double.MAX_VALUE;
-        return Math.scalb(compactionThroughputMbPerSec, 20);
+        return env.maxThroughput();
+    }
+
+    public long getOverheadSizeInBytes(Iterable<? extends CompactionSSTable> sstables, long totalDataSize)
+    {
+        return env.getOverheadSizeInBytes(sstables, totalDataSize);
     }
 
     public int maxConcurrentCompactions()
     {
-        return CompactionManager.instance.getMaximumCompactorThreads();
+        return env.maxConcurrentCompactions();
+    }
+
+    public long maxCompactionSpaceBytes()
+    {
+        // Note: Compaction will not proceed with operations larger than this size (i.e. it will compact on the lower
+        // levels but will accumulate sstables on the top until the space on the drive fills up). This sounds risky but
+        // is less of a problem than running out of space during compaction.
+        return (long) (getDataSetSizeBytes() * getMaxSpaceOverhead());
     }
 
     public int maxSSTablesToCompact()
@@ -805,18 +1691,56 @@ public class Controller
         return overlapInclusionMethod;
     }
 
+    /**
+     * Parses a scaling-parameters string and returns only the W values (the base scaling parameters),
+     *     * stripping any time-bucket clauses ({@code until <duration>}, {@code every <duration>}) that may be
+     *     * present in the string.
+     *     *
+     *     * <p>This method is called from the hot path and must remain backward-compatible: if no time-bucket
+     *     * clauses are present the string is parsed exactly as before. When time-bucket clauses are present,
+     *     * the W values from the first (base) segment are returned, allowing the controller to fall back to
+     *     * purely density-based compaction for contexts that do not yet understand time bucketing.
+     *     *
+     *     * <p>For full parsing of time-bucket clauses use {@link TimeBucket#parseScalingParameterGroups(String)}.
+     *     *
+     *     * @param str the raw value of the {@code scaling_parameters} option
+     *     * @return the base W values as an {@code int[]}
+     *     * @throws ConfigurationException on parse errors
+     *     */
     public static int[] parseScalingParameters(String str)
     {
-        String[] vals = str.split(",");
-        int[] ret = new int[vals.length];
-        for (int i = 0; i < vals.length; i++)
+        // Fast path: if no ';' present there are no time-bucket clauses.
+        if (!str.contains(";") && !str.toLowerCase().contains(" until ") && !str.toLowerCase().contains(" every "))
         {
-            String value = vals[i].trim();
-            int W = UnifiedCompactionStrategy.parseScalingParameter(value);
-            ret[i] = W;
+            String[] vals = str.split(",");
+            int[] ret = new int[vals.length];
+            for (int i = 0; i < vals.length; i++)
+            {
+                String value = vals[i].trim();
+                ret[i] = UnifiedCompactionStrategy.parseScalingParameter(value);
+            }
+            return ret;
         }
+        // Delegate to the full parser and return only the base parameters.
+        return TimeBucket.parseScalingParameterGroups(str).baseScalingParameters;
+    }
 
-        return ret;
+    /**
+     * Parses the full structured representation of a {@code scaling_parameters} value, including any
+     * time-bucket definitions ({@code until <duration>} and {@code every <duration>} clauses).
+     *
+     * <p>Returns a {@link TimeBucket.ParseResult} that bundles the base scaling parameters together with
+     * the ordered list of time bucket definitions. Controllers that need time-bucket awareness call this
+     * method during construction; controllers that do not (e.g. {@link AdaptiveController}) continue to
+     * call {@link #parseScalingParameters(String)} for simplicity.
+     *
+     * @param str the raw value of the {@code scaling_parameters} option
+     * @return the structured parse result
+     * @throws ConfigurationException on any parse or semantic error
+     */
+    public static TimeBucket.ParseResult parseScalingParameterGroups(String str)
+    {
+        return TimeBucket.parseScalingParameterGroups(str);
     }
 
     public static String printScalingParameters(int[] parameters)
@@ -830,5 +1754,203 @@ public class Controller
         }
         builder.append(UnifiedCompactionStrategy.printScalingParameter(parameters[i]));
         return builder.toString();
+    }
+
+    /**
+     * Prioritize the given aggregates. Because overlap is the primary measure we aim to control, reducing the max
+     * overlap of the aggregates is the primary goal. We do this by sorting the aggregates by max overlap, so that
+     * the ones with the highest overlap are chosen first.
+     * Among choices with matching overlap, we order randomly to give each level and bucket a good chance to run.
+     */
+    public List<CompactionAggregate.UnifiedAggregate> prioritize(List<CompactionAggregate.UnifiedAggregate> aggregates)
+    {
+        // Randomize the list.
+        Collections.shuffle(aggregates, random());
+        // Sort the array so that aggregates with the highest overlap come first. On ties, prefer lower levels.
+        // Because this is a stable sort, entries with the same overlap and level will remain randomly ordered.
+        aggregates.sort((a1, a2) -> {
+            int cmp = Long.compare(a2.maxOverlap(), a1.maxOverlap());
+            if (cmp != 0)
+                return cmp;
+            else
+                return Integer.compare(a1.bucketIndex(), a2.bucketIndex());
+        });
+        return aggregates;
+    }
+
+    /**
+     * Check if factorization-based growth is enabled and base shard count is not power of 2.
+     */
+    @VisibleForTesting
+    boolean useFactorizationShardCountGrowth()
+    {
+        return USE_FACTORIZATION_SHARD_COUNT_GROWTH && baseShardCount > 0 && Integer.bitCount(baseShardCount) != 1;
+    }
+
+    /**
+     * Compute a smooth shard count sequence based on prime factorization and find the largest shard count that is not larger
+     * than current shard count based on density or first shard if current count is NaN or negative
+     *
+     * For num_shards=1000 (5^3 * 2^3), returns the appropriate shard count
+     * based on current density to achieve smooth growth: 1, 5, 25, 125, 250, 500, 1000
+     *
+     * @param currentCountBasedOnDensity the current count based on density
+     * @return the largest shard count for the current density
+     */
+    @VisibleForTesting
+    int getLargestFactorizedShardCount(double currentCountBasedOnDensity)
+    {
+        int[] sequence = factorizedShardSequence.get();
+        if (Double.isNaN(currentCountBasedOnDensity))
+            return sequence[0];
+
+        int searchKey = (int) Math.floor(currentCountBasedOnDensity);
+        int idx = Arrays.binarySearch(sequence, searchKey);
+        // exact match
+        if (idx >= 0)
+            return sequence[idx];
+
+        // insertion point
+        int insertionPoint = -idx - 1;
+        // we need the value before insertion point or 0 if insertion point is 0
+        int candidateIndex = Math.max(0, insertionPoint - 1);
+        return sequence[candidateIndex];
+    }
+
+    /**
+     * Generate a factorized shard sequence for smooth shard count growth.
+     * Uses prime factorization with largest factors first to create a cumulative sequence.
+     *
+     * For example: 1000 (5³×2³) → [1, 5, 25, 125, 250, 500, 1000]
+     * This provides much smoother growth than power-of-2 jumps.
+     */
+    @VisibleForTesting
+    static int[] factorizedSmoothShardSequence(int target)
+    {
+        if (target <= 0) throw new IllegalArgumentException("target must be positive");
+        if (target == 1) return new int[]{ 1 };
+
+        // 1) Factorize targeShards into list of prime factors in ascending order
+        List<Integer> primesAscending = primeFactors(target);
+
+        // 2) Cumulative product to form the chain by using largest prime first.
+        int[] divisors = new int[primesAscending.size() + 1];
+        int cur = 1;
+        divisors[0] = cur;
+        for (int i = 0; i < primesAscending.size(); i++)
+        {
+            cur *= primesAscending.get(primesAscending.size() - 1 - i);
+            divisors[i + 1] = cur;
+        }
+        return divisors;
+    }
+
+    /**
+     * Prime factorization for shard count (usually small) to produce a list of prime factors in ascending order
+     * For example: 1000 -> [2, 2, 2, 5, 5, 5]
+     */
+    @VisibleForTesting
+    static List<Integer> primeFactors(int num)
+    {
+        if (num <= 1)
+            throw new IllegalArgumentException("num must be greater than 1, got: " + num);
+
+        List<Integer> result = new ArrayList<>();
+
+        // Factor out 2 using more readable modulo check
+        while (num % 2 == 0)
+        {
+            result.add(2);
+            num /= 2;
+        }
+
+        for (int factor = 3; (long) factor * factor <= num; factor += 2)
+        {
+            while (num % factor == 0)
+            {
+                result.add(factor);
+                num /= factor;
+            }
+        }
+
+        // If num is still > 1, then it's a prime factor
+        if (num > 1)
+            result.add(num);
+
+        return result;
+    }
+
+    static final class Metrics
+    {
+        private final MetricNameFactory factory;
+        private final AtomicReference<Controller> controllerRef;
+        private final Gauge<Double> totWAGauge;
+        private final Gauge<Double> readIOCostGauge;
+        private final Gauge<Double> writeIOCostGauge;
+        private final Gauge<Double> totIOCostGauge;
+
+        Metrics(TableMetadata metadata)
+        {
+            this.factory = new DefaultNameFactory("CompactionCosts",
+                                                  String.format("%s.%s", metadata.keyspace, metadata.name));
+            this.controllerRef = new AtomicReference<>();
+            this.totWAGauge = org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics.register(factory.createMetricName("WA"), this::getMeasuredWA);
+            this.readIOCostGauge = org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics.register(factory.createMetricName("ReadIOCost"), this::getReadIOCost);
+            this.writeIOCostGauge = org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics.register(factory.createMetricName("WriteIOCost"), this::getWriteIOCost);
+            this.totIOCostGauge = org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics.register(factory.createMetricName("TotIOCost"), this::getTotalIOCost);
+        }
+
+        void setController(Controller controller)
+        {
+            this.controllerRef.set(controller);
+        }
+
+        void removeController()
+        {
+           this.controllerRef.set(null);
+        }
+
+        void release()
+        {
+            org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics.remove(factory.createMetricName("WA"));
+            org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics.remove(factory.createMetricName("ReadIOCost"));
+            org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics.remove(factory.createMetricName("WriteIOCost"));
+            org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics.remove(factory.createMetricName("TotIOCost"));
+        }
+
+        double getMeasuredWA()
+        {
+            double ret = 0;
+            Controller controller = controllerRef.get();
+            if (controller != null)
+                ret = controller.env.WA();
+
+            return ret;
+        }
+
+        double getReadIOCost()
+        {
+            double ret = 0;
+            Controller controller = controllerRef.get();
+            if (controller != null)
+                ret = controller.getReadIOCost();
+
+            return ret;
+        }
+
+        double getWriteIOCost()
+        {
+            double ret = 0;
+            Controller controller = controllerRef.get();
+            if (controller != null)
+                ret = controller.getWriteIOCost();
+
+            return ret;
+        }
+
+        double getTotalIOCost()
+        {
+            return getReadIOCost() + getWriteIOCost();
+        }
     }
 }

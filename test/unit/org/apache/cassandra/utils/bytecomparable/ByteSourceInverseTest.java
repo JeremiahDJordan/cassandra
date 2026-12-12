@@ -57,7 +57,8 @@ public class ByteSourceInverseTest
     @Parameterized.Parameters(name = "version={0}")
     public static Iterable<ByteComparable.Version> versions()
     {
-        return ImmutableList.of(ByteComparable.Version.OSS50);
+        return ImmutableList.of(ByteComparable.Version.OSS41,
+                                ByteComparable.Version.OSS50);
     }
 
     private final ByteComparable.Version version;
@@ -168,14 +169,14 @@ public class ByteSourceInverseTest
     }
 
     @Test
-    public void testBadByteSourceForFixedLengthNumbers()
+    public void testBadByteSourceForPreencodedNumbers()
     {
         byte[] bytes = new byte[8];
         new Random().nextBytes(bytes);
         for (Map.Entry<String, Integer> entries : ImmutableMap.of("getSignedInt", 4,
-                  "getSignedLong", 8,
-                  "getSignedByte", 1,
-                  "getSignedShort", 2).entrySet())
+                                                                  "getSignedLong", 8,
+                                                                  "getSignedByte", 1,
+                                                                  "getSignedShort", 2).entrySet())
         {
             String methodName = entries.getKey();
             int length = entries.getValue();
@@ -186,7 +187,7 @@ public class ByteSourceInverseTest
                 sources.add(null);
                 sources.add(ByteSource.EMPTY);
                 for (int i = 0; i < length; ++i)
-                    sources.add(ByteSource.fixedLength(bytes, 0, i));
+                    sources.add(ByteSource.preencoded(bytes, 0, i));
                 // Note: not testing invalid bytes (e.g. using the construction below) as they signify a programming
                 // error (throwing AssertionError) rather than something that could happen due to e.g. bad files.
                 //      ByteSource.withTerminatorLegacy(257, ByteSource.fixedLength(bytes, 0, length - 1));
@@ -312,7 +313,7 @@ public class ByteSourceInverseTest
                 }
                 finally
                 {
-                    MemoryUtil.free(address);
+                    MemoryUtil.free(address, initialBytes.length);
                 }
             }
             ))
@@ -346,6 +347,36 @@ public class ByteSourceInverseTest
             {
                 random = newRandomAlphanumeric(prng, stringLength);
                 byteArrayConsumer.accept(random.getBytes(StandardCharsets.UTF_8));
+            }
+        }
+    }
+
+    @Test
+    public void testGetUnescapedBytesFromArray()
+    {
+        List<byte[]> values = Arrays.asList(new byte[0], new byte[]{ 1, 2, 3 }, new byte[]{ 0 }, new byte[]{ 1, 0, 2 },
+                                            new byte[]{ 0, 0, 3 }, new byte[]{ 1, 2, 0 }, new byte[]{ -1, -2 });
+        List<byte[]> suffixes = Arrays.asList(new byte[0], new byte[]{ ByteSource.NEXT_COMPONENT, 5 }, new byte[]{ ByteSource.TERMINATOR },
+                                              new byte[]{ (byte) ByteSource.MAX_SEPARATOR, 7 });
+        for (byte[] value : values)
+        {
+            byte[] encoded = ByteSourceInverse.readBytes(ByteSource.of(value, version));
+            for (byte[] suffix : suffixes)
+            {
+                // The sequence starts after a byte that is read first and ends before the end of the array.
+                byte[] bytes = new byte[encoded.length + suffix.length + 2];
+                bytes[0] = 5;
+                System.arraycopy(encoded, 0, bytes, 1, encoded.length);
+                System.arraycopy(suffix, 0, bytes, 1 + encoded.length, suffix.length);
+                bytes[bytes.length - 1] = (byte) ByteSource.ESCAPED_0_DONE;
+                ByteSource.Peekable fromArray = ByteSource.preencoded(bytes, 0, bytes.length - 1);
+                ByteSource.Peekable wrapped = new ByteSource.PeekableImpl(ByteSource.preencoded(bytes, 0, bytes.length - 1));
+                Assert.assertEquals(5, fromArray.next());
+                Assert.assertEquals(5, wrapped.next());
+                Assert.assertArrayEquals(value, ByteSourceInverse.getUnescapedBytes(fromArray));
+                Assert.assertArrayEquals(value, ByteSourceInverse.getUnescapedBytes(wrapped));
+                // Both leave the rest of the sequence unread.
+                Assert.assertArrayEquals(ByteSourceInverse.readBytes(wrapped), ByteSourceInverse.readBytes(fromArray));
             }
         }
     }
@@ -400,7 +431,7 @@ public class ByteSourceInverseTest
             // The best way to test the read bytes seems to be to assert that just directly using them as a
             // ByteSource (using ByteSource.fixedLength(byte[])) they compare as equal to another ByteSource obtained
             // from the same original value.
-            int compare = ByteComparable.compare(v -> originalSourceCopy, v -> ByteSource.fixedLength(bytes), version);
+            int compare = ByteComparable.compare(v -> originalSourceCopy, v -> ByteSource.preencoded(bytes), version);
             Assert.assertEquals(0, compare);
         }
     }

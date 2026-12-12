@@ -27,9 +27,7 @@ import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
 import java.lang.reflect.Method;
 import java.net.URL;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -39,10 +37,7 @@ import java.util.stream.Collectors;
 
 import org.junit.Test;
 
-import org.apache.cassandra.utils.Pair;
-
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.fail;
+import org.assertj.core.api.SoftAssertions;
 
 /**
  * Verifies that {@link DatabaseDescriptor#clientInitialization()} and a couple of <i>apply</i> methods
@@ -57,19 +52,16 @@ public class DatabaseDescriptorRefTest
     static final String[] validClasses = {
     "org.apache.cassandra.ConsoleAppender",
     "org.apache.cassandra.ConsoleAppender$1",
-    "org.apache.cassandra.ConsoleAppenderBeanInfo",
-    "org.apache.cassandra.ConsoleAppenderCustomizer",
+    "org.apache.cassandra.ForbiddenLogEntriesFilter",
     "org.apache.cassandra.LogbackStatusListener",
     "org.apache.cassandra.LogbackStatusListener$ToLoggerOutputStream",
     "org.apache.cassandra.LogbackStatusListener$WrappedPrintStream",
     "org.apache.cassandra.TeeingAppender",
     "org.apache.cassandra.audit.AuditLogOptions",
     "org.apache.cassandra.audit.BinAuditLogger",
-    "org.apache.cassandra.audit.BinLogAuditLogger",
     "org.apache.cassandra.audit.IAuditLogger",
     "org.apache.cassandra.auth.AllowAllInternodeAuthenticator",
     "org.apache.cassandra.auth.AuthCache$BulkLoader",
-    "org.apache.cassandra.auth.Cacheable",
     "org.apache.cassandra.auth.IAuthenticator",
     "org.apache.cassandra.auth.IAuthorizer",
     "org.apache.cassandra.auth.ICIDRAuthorizer",
@@ -110,6 +102,7 @@ public class DatabaseDescriptorRefTest
     "org.apache.cassandra.config.Config$LWTStrategy",
     "org.apache.cassandra.config.Config$NonSerialWriteStrategy",
     "org.apache.cassandra.config.Config$MemtableAllocationType",
+    "org.apache.cassandra.config.Config$NewFeaturePeerVersionCheck",
     "org.apache.cassandra.config.Config$PaxosOnLinearizabilityViolation",
     "org.apache.cassandra.config.Config$PaxosStatePurging",
     "org.apache.cassandra.config.Config$PaxosVariant",
@@ -118,8 +111,6 @@ public class DatabaseDescriptorRefTest
     "org.apache.cassandra.config.Config$TransactionalRangeMigration",
     "org.apache.cassandra.config.Config$TriggersPolicy",
     "org.apache.cassandra.config.Config$UserFunctionTimeoutPolicy",
-    "org.apache.cassandra.config.ConfigBeanInfo",
-    "org.apache.cassandra.config.ConfigCustomizer",
     "org.apache.cassandra.config.ConfigurationLoader",
     "org.apache.cassandra.config.Config$CorruptedTombstoneStrategy",
     "org.apache.cassandra.config.Config$BatchlogEndpointStrategy",
@@ -158,24 +149,18 @@ public class DatabaseDescriptorRefTest
     "org.apache.cassandra.config.DataStorageSpec$LongBytesBound",
     "org.apache.cassandra.config.DataStorageSpec$LongMebibytesBound",
     "org.apache.cassandra.config.DatabaseDescriptor",
-    "org.apache.cassandra.config.DatabaseDescriptor$ByteUnit",
     "org.apache.cassandra.config.DurationSpec",
     "org.apache.cassandra.config.DurationSpec$IntMillisecondsBound",
     "org.apache.cassandra.config.DurationSpec$IntMinutesBound",
     "org.apache.cassandra.config.DurationSpec$IntSecondsBound",
     "org.apache.cassandra.config.DurationSpec$LongMicrosecondsBound",
     "org.apache.cassandra.config.DurationSpec$LongMillisecondsBound",
+    "org.apache.cassandra.config.DurationSpec$LongMillisecondsBound",
     "org.apache.cassandra.config.DurationSpec$LongNanosecondsBound",
     "org.apache.cassandra.config.DurationSpec$LongSecondsBound",
     "org.apache.cassandra.config.EncryptionOptions",
-    "org.apache.cassandra.config.EncryptionOptions$ClientEncryptionOptions",
     "org.apache.cassandra.config.EncryptionOptions$ServerEncryptionOptions",
     "org.apache.cassandra.config.EncryptionOptions$ServerEncryptionOptions$InternodeEncryption",
-    "org.apache.cassandra.config.EncryptionOptions$ServerEncryptionOptions$OutgoingEncryptedPortSource",
-    "org.apache.cassandra.config.EncryptionOptions$ServerEncryptionOptionsBeanInfo",
-    "org.apache.cassandra.config.EncryptionOptions$ServerEncryptionOptionsCustomizer",
-    "org.apache.cassandra.config.EncryptionOptionsBeanInfo",
-    "org.apache.cassandra.config.EncryptionOptionsCustomizer",
     "org.apache.cassandra.config.GuardrailsOptions",
     "org.apache.cassandra.config.GuardrailsOptions$Config",
     "org.apache.cassandra.config.GuardrailsOptions$ConsistencyLevels",
@@ -193,6 +178,9 @@ public class DatabaseDescriptorRefTest
     "org.apache.cassandra.config.StorageAttachedIndexOptions",
     "org.apache.cassandra.config.StringRetryStrategy",
     "org.apache.cassandra.config.SubnetGroups",
+    "org.apache.cassandra.config.StartupChecksOptions",
+    "org.apache.cassandra.config.StorageAttachedIndexOptions",
+    "org.apache.cassandra.config.StorageFlagsConfig",
     "org.apache.cassandra.config.SubnetGroups",
     "org.apache.cassandra.config.TrackWarnings",
     "org.apache.cassandra.config.TrackWarnings",
@@ -203,21 +191,18 @@ public class DatabaseDescriptorRefTest
     "org.apache.cassandra.config.YamlConfigurationLoader$CustomConstructor",
     "org.apache.cassandra.config.YamlConfigurationLoader$PropertiesChecker",
     "org.apache.cassandra.config.YamlConfigurationLoader$PropertiesChecker$1",
+    "org.apache.cassandra.config.TransparentDataEncryptionOptions",
+    "org.apache.cassandra.cql3.PageSize",
     "org.apache.cassandra.db.ConsistencyLevel",
     "org.apache.cassandra.db.commitlog.AbstractCommitLogSegmentManager",
     "org.apache.cassandra.db.commitlog.CommitLog",
     "org.apache.cassandra.db.commitlog.CommitLogMBean",
     "org.apache.cassandra.db.commitlog.CommitLogSegmentManagerCDC",
-    "org.apache.cassandra.db.commitlog.CommitLogSegmentManagerFactory",
     "org.apache.cassandra.db.commitlog.CommitLogSegmentManagerStandard",
     "org.apache.cassandra.db.commitlog.DefaultCommitLogSegmentMgrFactory",
     "org.apache.cassandra.db.guardrails.CustomGuardrailConfig",
+    "org.apache.cassandra.db.compaction.unified.Reservations$Type",
     "org.apache.cassandra.db.guardrails.GuardrailsConfig",
-    "org.apache.cassandra.db.guardrails.GuardrailsConfig$ConsistencyLevels",
-    "org.apache.cassandra.db.guardrails.GuardrailsConfig$TableProperties",
-    "org.apache.cassandra.db.guardrails.GuardrailsConfigMBean",
-    "org.apache.cassandra.db.guardrails.Values$Config",
-    "org.apache.cassandra.db.rows.UnfilteredSource",
     "org.apache.cassandra.dht.IPartitioner",
     "org.apache.cassandra.dht.RingPosition",
     "org.apache.cassandra.distributed.api.IInstance",
@@ -242,7 +227,6 @@ public class DatabaseDescriptorRefTest
     "org.apache.cassandra.exceptions.InvalidRequestException",
     "org.apache.cassandra.exceptions.RequestValidationException",
     "org.apache.cassandra.exceptions.TransportException",
-    "org.apache.cassandra.fql.FullQueryLogger",
     "org.apache.cassandra.fql.FullQueryLoggerOptions",
     "org.apache.cassandra.gms.IEndpointStateChangeSubscriber",
     "org.apache.cassandra.gms.IFailureDetector",
@@ -256,7 +240,6 @@ public class DatabaseDescriptorRefTest
     "org.apache.cassandra.io.sstable.Component$Type",
     "org.apache.cassandra.io.sstable.IScrubber",
     "org.apache.cassandra.io.sstable.MetricsProviders",
-    "org.apache.cassandra.io.sstable.SSTable",
     "org.apache.cassandra.io.sstable.SSTable$Builder",
     "org.apache.cassandra.io.sstable.format.AbstractSSTableFormat",
     "org.apache.cassandra.io.sstable.format.SSTableFormat",
@@ -266,46 +249,34 @@ public class DatabaseDescriptorRefTest
     "org.apache.cassandra.io.sstable.format.SSTableFormat$KeyCacheValueSerializer",
     "org.apache.cassandra.io.sstable.format.SSTableFormat$SSTableReaderFactory",
     "org.apache.cassandra.io.sstable.format.SSTableFormat$SSTableWriterFactory",
-    "org.apache.cassandra.io.sstable.format.SSTableFormat$Type",
-    "org.apache.cassandra.io.sstable.format.SSTableReader",
     "org.apache.cassandra.io.sstable.format.SSTableReader$Builder",
     "org.apache.cassandra.io.sstable.format.SSTableReaderLoadingBuilder",
-    "org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter",
     "org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter$Builder",
     "org.apache.cassandra.io.sstable.format.SSTableWriter",
     "org.apache.cassandra.io.sstable.format.SSTableWriter$Builder",
     "org.apache.cassandra.io.sstable.format.SortedTableReaderLoadingBuilder",
     "org.apache.cassandra.io.sstable.format.SortedTableWriter",
+    "org.apache.cassandra.io.sstable.format.SortedTableReaderLoadingBuilder",
     "org.apache.cassandra.io.sstable.format.SortedTableWriter$Builder",
     "org.apache.cassandra.io.sstable.format.Version",
-    "org.apache.cassandra.io.sstable.format.big.BigFormat",
-    "org.apache.cassandra.io.sstable.format.big.BigFormat$BigFormatFactory",
-    "org.apache.cassandra.io.sstable.format.big.BigFormat$BigTableReaderFactory",
-    "org.apache.cassandra.io.sstable.format.big.BigFormat$BigTableWriterFactory",
-    "org.apache.cassandra.io.sstable.format.big.BigFormat$BigVersion",
-    "org.apache.cassandra.io.sstable.format.big.BigFormat$Components",
-    "org.apache.cassandra.io.sstable.format.big.BigFormat$Components$Types",
-    "org.apache.cassandra.io.sstable.format.big.BigSSTableReaderLoadingBuilder",
-    "org.apache.cassandra.io.sstable.format.big.BigTableReader",
-    "org.apache.cassandra.io.sstable.format.big.BigTableReader$Builder",
-    "org.apache.cassandra.io.sstable.format.big.BigTableWriter",
-    "org.apache.cassandra.io.sstable.format.big.BigTableWriter$Builder",
-    "org.apache.cassandra.io.sstable.indexsummary.IndexSummarySupport",
-    "org.apache.cassandra.io.sstable.keycache.KeyCacheSupport",
-    "org.apache.cassandra.io.sstable.metadata.MetadataType",
+    "org.apache.cassandra.io.sstable.format.bti.BtiFormat",
+    "org.apache.cassandra.io.sstable.format.bti.BtiFormat$BtiFormatFactory",
+    "org.apache.cassandra.io.sstable.format.bti.BtiFormat$BtiTableReaderFactory",
+    "org.apache.cassandra.io.sstable.format.bti.BtiFormat$BtiTableWriterFactory",
+    "org.apache.cassandra.io.sstable.format.bti.BtiFormat$BtiVersion",
+    "org.apache.cassandra.io.sstable.format.bti.BtiFormat$Components",
+    "org.apache.cassandra.io.sstable.format.bti.BtiFormat$Components$Types",
+    "org.apache.cassandra.io.sstable.format.bti.BtiTableReaderLoadingBuilder",
+    "org.apache.cassandra.io.sstable.format.bti.BtiTableReader$Builder",
+    "org.apache.cassandra.io.sstable.format.bti.BtiTableWriter$Builder",
     "org.apache.cassandra.io.util.BufferedDataOutputStreamPlus",
-    "org.apache.cassandra.io.util.DataInputPlus",
-    "org.apache.cassandra.io.util.DataInputPlus$DataInputStreamPlus",
     "org.apache.cassandra.io.util.DataOutputBuffer",
     "org.apache.cassandra.io.util.DataOutputBufferFixed",
     "org.apache.cassandra.io.util.DataOutputPlus",
     "org.apache.cassandra.io.util.DataOutputStreamPlus",
     "org.apache.cassandra.io.util.DiskOptimizationStrategy",
     "org.apache.cassandra.io.util.File",
-    "org.apache.cassandra.io.util.FileInputStreamPlus",
-    "org.apache.cassandra.io.util.FileOutputStreamPlus",
     "org.apache.cassandra.io.util.PathUtils$IOToLongFunction",
-    "org.apache.cassandra.io.util.RebufferingInputStream",
     "org.apache.cassandra.io.util.SpinningDiskOptimizationStrategy",
     "org.apache.cassandra.journal.Params",
     "org.apache.cassandra.journal.Params$FailurePolicy",
@@ -319,11 +290,14 @@ public class DatabaseDescriptorRefTest
     "org.apache.cassandra.locator.NodeProximity",
     "org.apache.cassandra.locator.InitialLocationProvider",
     "org.apache.cassandra.locator.Replica",
-    "org.apache.cassandra.locator.ReplicaCollection",
     "org.apache.cassandra.locator.SeedProvider",
     "org.apache.cassandra.locator.SimpleSeedProvider",
     "org.apache.cassandra.locator.SnitchAdapter",
     "org.apache.cassandra.net.MessagingService$Version",
+    "org.apache.cassandra.security.AbstractCryptoProvider",
+    "org.apache.cassandra.metrics.TableMetrics$MetricsAggregation",
+    "org.apache.cassandra.schema.CompressionParams$Selector",
+    "org.apache.cassandra.schema.DefaultCompressionSelector",
     "org.apache.cassandra.security.AbstractCryptoProvider",
     "org.apache.cassandra.security.EncryptionContext",
     "org.apache.cassandra.security.ISslContextFactory",
@@ -354,16 +328,21 @@ public class DatabaseDescriptorRefTest
     "org.apache.cassandra.transport.ProtocolException",
     "org.apache.cassandra.utils.Closeable",
     "org.apache.cassandra.utils.CloseableIterator",
+    "org.apache.cassandra.utils.Clock",
+    "org.apache.cassandra.utils.Clock$Global",
     "org.apache.cassandra.utils.FBUtilities",
     "org.apache.cassandra.utils.FBUtilities$1",
     "org.apache.cassandra.utils.LocalizeString",
     "org.apache.cassandra.utils.SystemInfo",
+    "org.apache.cassandra.utils.NoSpamLogger",
+    "org.apache.cassandra.utils.NoSpamLogger$Clock",
+    "org.apache.cassandra.utils.NoSpamLogger$StatementExpiry",
     "org.apache.cassandra.utils.Pair",
     "org.apache.cassandra.utils.StorageCompatibilityMode",
     "org.apache.cassandra.utils.binlog.BinLogOptions",
+    "org.apache.cassandra.utils.bytecomparable.ByteComparable$Version",
+    "org.apache.cassandra.utils.concurrent.Ref",
     "org.apache.cassandra.utils.concurrent.RefCounted",
-    "org.apache.cassandra.utils.concurrent.SelfRefCounted",
-    "org.apache.cassandra.utils.concurrent.Transactional",
     "org.apache.cassandra.utils.progress.ProgressListener",
     "org.apache.cassandra.utils.concurrent.UncheckedInterruptedException",
     };
@@ -383,7 +362,8 @@ public class DatabaseDescriptorRefTest
 
         ClassLoader delegate = Thread.currentThread().getContextClassLoader();
 
-        List<Pair<String, Exception>> violations = Collections.synchronizedList(new ArrayList<>());
+        SoftAssertions violations = new SoftAssertions();
+        // List<Pair<String, Exception>> violations = Collections.synchronizedList(new ArrayList<>());
 
         ClassLoader cl = new ClassLoader(null)
         {
@@ -412,46 +392,49 @@ public class DatabaseDescriptorRefTest
                 if (cls != null)
                     return cls;
 
-                if (name.startsWith("org.apache.cassandra."))
-                {
-                    // out.println(name);
-
-                    if (!checkedClasses.contains(name))
-                        violations.add(Pair.create(name, new Exception()));
-                }
-
                 URL url = delegate.getResource(name.replace('.', '/') + ".class");
-                if (url == null)
+                try
                 {
-                    // For Java 11: system class files are not readable via getResource(), so
-                    // try it this way
-                    cls = Class.forName(name, false, delegate);
-                    classMap.put(name, cls);
-                    return cls;
-                }
+                    if (url == null)
+                    {
+                        // For Java 11: system class files are not readable via getResource(), so
+                        // try it this way
+                        cls = Class.forName(name, false, delegate);
+                        classMap.put(name, cls);
+                        return cls;
+                    }
 
-                // Java8 way + all non-system class files
-                try (InputStream in = url.openConnection().getInputStream())
-                {
-                    ByteArrayOutputStream os = new ByteArrayOutputStream();
-                    int c;
-                    while ((c = in.read()) != -1)
-                        os.write(c);
-                    byte[] data = os.toByteArray();
-                    cls = defineClass(name, data, 0, data.length);
-                    classMap.put(name, cls);
-                    return cls;
+                    // Java8 way + all non-system class files
+                    try (InputStream in = url.openConnection().getInputStream())
+                    {
+                        ByteArrayOutputStream os = new ByteArrayOutputStream();
+                        int c;
+                        while ((c = in.read()) != -1)
+                            os.write(c);
+                        byte[] data = os.toByteArray();
+                        cls = defineClass(name, data, 0, data.length);
+                        classMap.put(name, cls);
+                        return cls;
+                    }
+                    catch (IOException e)
+                    {
+                        throw new ClassNotFoundException(name, e);
+                    }
                 }
-                catch (IOException e)
+                finally
                 {
-                    throw new ClassNotFoundException(name, e);
+                    if (name.startsWith("org.apache.cassandra."))
+                    {
+                        violations.assertThat(checkedClasses.contains(name)).describedAs(name).isTrue();
+                        out.println("\"" + name + "\",");
+                    }
                 }
             }
         };
 
         Thread.currentThread().setContextClassLoader(cl);
 
-        assertEquals("thread started", threadCount, threads.getThreadCount());
+        violations.assertThat(threads.getThreadCount()).describedAs("thread started").isEqualTo(threadCount);
 
         Class<?> databaseDescriptorClass = Class.forName("org.apache.cassandra.config.DatabaseDescriptor", true, cl);
 
@@ -498,26 +481,10 @@ public class DatabaseDescriptorRefTest
             {
                 for (ThreadInfo threadInfo : threads.getThreadInfo(threads.getAllThreadIds()))
                     out.println("Thread #" + threadInfo.getThreadId() + ": " + threadInfo.getThreadName());
-                assertEquals("thread started in " + methodName, threadCount, ManagementFactory.getThreadMXBean().getThreadCount());
+                violations.assertThat(ManagementFactory.getThreadMXBean().getThreadCount()).describedAs("thread started in " + methodName).isEqualTo(threadCount);
             }
 
-            checkViolations(err, violations);
-        }
-    }
-
-    private void checkViolations(PrintStream err, List<Pair<String, Exception>> violations)
-    {
-        if (!violations.isEmpty())
-        {
-            StringBuilder sb = new StringBuilder();
-            for (Pair<String, Exception> violation : new ArrayList<>(violations))
-                sb.append("\n\n")
-                  .append("VIOLATION: ").append(violation.left); //.append('\n')
-                  //.append(Throwables.getStackTraceAsString(violation.right));
-            String msg = sb.toString();
-            err.println(msg);
-
-            fail(msg);
+            violations.assertAll();
         }
     }
 }

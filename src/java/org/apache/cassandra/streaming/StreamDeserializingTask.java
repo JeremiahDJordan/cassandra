@@ -90,6 +90,8 @@ public class StreamDeserializingTask implements Runnable
                 {
                     receiveMessage(message);
                 }
+                // a delivered stream belongs to its receiver
+                message = null;
             }
         }
         catch (Throwable t)

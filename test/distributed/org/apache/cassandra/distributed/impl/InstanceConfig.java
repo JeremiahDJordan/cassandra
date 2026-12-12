@@ -28,6 +28,14 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.stream.Collectors;
+
+import com.google.common.base.Splitter;
+import com.google.common.net.HostAndPort;
+
+import org.apache.commons.lang3.ObjectUtils;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import com.vdurmont.semver4j.Semver;
 
@@ -46,6 +54,8 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_ACCO
 
 public class InstanceConfig implements IInstanceConfig
 {
+    private static final Logger logger = LoggerFactory.getLogger(InstanceConfig.class);
+
     public final int num;
     private final int jmxPort;
 
@@ -77,6 +87,7 @@ public class InstanceConfig implements IInstanceConfig
                            String commitlog_directory,
                            String hints_directory,
                            String cdc_raw_directory,
+                           String metadata_directory,
                            AccordConfig accord,
                            Collection<String> initial_token,
                            int storage_port,
@@ -98,6 +109,7 @@ public class InstanceConfig implements IInstanceConfig
                 .set("commitlog_directory", commitlog_directory)
                 .set("hints_directory", hints_directory)
                 .set("cdc_raw_directory", cdc_raw_directory)
+                .set("metadata_directory", metadata_directory)
                 .set("accord.enabled", accord.enabled)
                 .set("accord.journal_directory", accord.journal_directory)
                 .set("accord.queue_shard_count", accord.queue_shard_count.toString())
@@ -182,7 +194,8 @@ public class InstanceConfig implements IInstanceConfig
                 .set("default_secondary_index", "sai")
                 .set("default_secondary_index_enabled", "true")
 
-                .set("storage_compatibility_mode", "NONE");
+                // Respect TEST_STORAGE_COMPATIBILITY_MODE system property (defaults to HCD_1 in tests)
+                .set("storage_compatibility_mode", CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getString());
         }
         this.featureFlags = EnumSet.noneOf(Feature.class);
         this.jmxPort = jmx_port;
@@ -351,6 +364,7 @@ public class InstanceConfig implements IInstanceConfig
                                   String.format("%s/node%d/commitlog", root, nodeNum),
                                   String.format("%s/node%d/hints", root, nodeNum),
                                   String.format("%s/node%d/cdc", root, nodeNum),
+                                  String.format("%s/node%d/metadata", root, nodeNum),
                                   accordConfig,
                                   tokens,
                                   provisionStrategy.storagePort(nodeNum),
@@ -369,6 +383,8 @@ public class InstanceConfig implements IInstanceConfig
 
     public InstanceConfig forVersion(Semver version)
     {
+        ParameterizedClass seedProviderConfig = (ParameterizedClass) params.get("seed_provider");
+
         // Versions before 4.0 need to set 'seed_provider' without specifying the port
         // Versions before 5.0 need to set 'endpoint_snitch', not initial_location_provider + node_proximity
         if (version.compareTo(UpgradeTestBase.v60) >= 0)
@@ -380,12 +396,25 @@ public class InstanceConfig implements IInstanceConfig
         config.set("endpoint_snitch", "org.apache.cassandra.distributed.impl.DistributedTestSnitch");
 
         // 4.0+ has seed_provider without port
-        if (version.compareTo(UpgradeTestBase.v40) >= 0)
+        // the extra comparison to strict version is due to a bug in Semver (see STAR-871)
+        if (version.isGreaterThanOrEqualTo(UpgradeTestBase.v40) || version.isGreaterThanOrEqualTo(UpgradeTestBase.v40.toStrict()) || seedProviderConfig == null)
             return config;
 
-        config.set("seed_provider", new ParameterizedClass(SimpleSeedProvider.class.getName(),
-                                                           Collections.singletonMap("seeds", "127.0.0.1")));
-        return config;
+        assert ObjectUtils.equals(seedProviderConfig.class_name, SimpleSeedProvider.class.getName());
+        String seedsStr = seedProviderConfig.parameters.get("seeds");
+        assert seedsStr != null;
+        seedsStr = Splitter.on(',')
+                           .omitEmptyStrings()
+                           .trimResults()
+                           .splitToList(seedsStr)
+                           .stream()
+                           .map(str -> HostAndPort.fromString(str).getHost())
+                           .collect(Collectors.joining(","));
+
+        seedProviderConfig = new ParameterizedClass(seedProviderConfig.class_name, Collections.singletonMap("seeds", seedsStr));
+
+        logger.warn("Stripping ports from seed addresses because the version {} is < {}, new seeds list is: {}", version, UpgradeTestBase.v40, seedsStr);
+        return config.set("seed_provider", seedProviderConfig);
     }
 
     public String toString()

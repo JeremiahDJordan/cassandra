@@ -17,12 +17,12 @@
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <modelVersion>4.0.0</modelVersion>
   <parent>
-    <groupId>org.apache.cassandra</groupId>
-    <artifactId>cassandra-parent</artifactId>
+    <groupId>com.datastax.dse</groupId>
+    <artifactId>dse-db-parent</artifactId>
     <version>@version@</version>
     <relativePath>@final.name@-parent.pom</relativePath>
   </parent>
-  <artifactId>cassandra-all</artifactId>
+  <artifactId>dse-db-all</artifactId>
   <version>@version@</version>
   <name>Apache Cassandra</name>
   <description>The Apache Cassandra Project develops a highly scalable second-generation distributed database, bringing together Dynamo's fully distributed design and Bigtable's ColumnFamily-based data model.</description>
@@ -35,9 +35,9 @@
     </license>
   </licenses>
   <scm>
-    <connection>scm:https://gitbox.apache.org/repos/asf/cassandra.git</connection>
-    <developerConnection>scm:https://gitbox.apache.org/repos/asf/cassandra.git</developerConnection>
-    <url>https://gitbox.apache.org/repos/asf?p=cassandra.git</url>
+    <connection>scm:git:ssh://git@github.com:datastax/cassandra.git</connection>
+    <developerConnection>scm:git:ssh://git@github.com:datastax/cassandra.git</developerConnection>
+    <url>scm:git:ssh://git@github.com:datastax/cassandra.git</url>
   </scm>
   <dependencies>
     <dependency>
@@ -105,6 +105,14 @@
       <artifactId>jackson-datatype-jsr310</artifactId>
     </dependency>
     <dependency>
+      <groupId>org.msgpack</groupId>
+      <artifactId>jackson-dataformat-msgpack</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.googlecode.json-simple</groupId>
+      <artifactId>json-simple</artifactId>
+    </dependency>
+    <dependency>
       <groupId>com.boundary</groupId>
       <artifactId>high-scale-lib</artifactId>
     </dependency>
@@ -139,6 +147,10 @@
     <dependency>
       <groupId>com.clearspring.analytics</groupId>
       <artifactId>stream</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.esri.geometry</groupId>
+      <artifactId>esri-geometry-api</artifactId>
     </dependency>
     <dependency>
       <groupId>ch.qos.logback</groupId>
@@ -208,6 +220,10 @@
     <dependency>
       <groupId>net.openhft</groupId>
       <artifactId>chronicle-threads</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>net.openhft</groupId>
+      <artifactId>chronicle-map</artifactId>
     </dependency>
     <dependency>
       <!-- transitive to chronicle-core -->
@@ -345,6 +361,10 @@
       <artifactId>HdrHistogram</artifactId>
     </dependency>
     <dependency>
+      <groupId>com.dynatrace.hash4j</groupId>
+      <artifactId>hash4j</artifactId>
+    </dependency>
+    <dependency>
       <groupId>com.googlecode.concurrent-trees</groupId>
       <artifactId>concurrent-trees</artifactId>
     </dependency>
@@ -393,6 +413,10 @@
       <artifactId>lucene-analysis-common</artifactId>
     </dependency>
     <dependency>
+      <groupId>org.apache.lucene</groupId>
+      <artifactId>lucene-backward-codecs</artifactId>
+    </dependency>
+    <dependency>
       <groupId>io.github.jbellis</groupId>
       <artifactId>jvector</artifactId>
     </dependency>
@@ -403,6 +427,14 @@
     <dependency>
       <groupId>org.passay</groupId>
       <artifactId>passay</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.micrometer</groupId>
+      <artifactId>micrometer-core</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>de.huxhorn.sulky</groupId>
+      <artifactId>de.huxhorn.sulky.ulid</artifactId>
     </dependency>
   </dependencies>
 </project>

@@ -23,9 +23,6 @@ package org.apache.cassandra.index.internal;
 import java.nio.ByteBuffer;
 import java.util.SortedSet;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import org.apache.cassandra.db.BufferClusteringBound;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringBound;
@@ -44,9 +41,12 @@ import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.RangeTombstoneMarker;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
+import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.internal.composites.CollectionValueIndex;
@@ -55,7 +55,6 @@ import org.apache.cassandra.utils.btree.BTreeSet;
 
 public abstract class CassandraIndexSearcher implements Index.Searcher
 {
-    private static final Logger logger = LoggerFactory.getLogger(CassandraIndexSearcher.class);
 
     private final RowFilter.Expression expression;
     protected final CassandraIndex index;
@@ -84,13 +83,39 @@ public abstract class CassandraIndexSearcher implements Index.Searcher
         UnfilteredRowIterator indexIter = queryIndex(indexKey, command, executionController);
         try
         {
-            return queryDataFromIndex(indexKey, UnfilteredRowIterators.filter(indexIter, command.nowInSec()), command, executionController);
+            UnfilteredRowIterator checkedIndexIter = withCancellationCheck(indexIter, executionController);
+            return queryDataFromIndex(indexKey, UnfilteredRowIterators.filter(checkedIndexIter, command.nowInSec()), command, executionController);
         }
         catch (RuntimeException | Error e)
         {
             indexIter.close();
             throw e;
         }
+    }
+
+    /**
+     * Index entries that turn out to be stale, and entries that have been deleted, produce no results, so a read going
+     * through many of them never reaches the cancellation check in {@link ReadCommand#executeLocally}. Check on every
+     * entry, before the filtering drops the deleted ones.
+     */
+    private static UnfilteredRowIterator withCancellationCheck(UnfilteredRowIterator indexIter, ReadExecutionController executionController)
+    {
+        return Transformation.apply(indexIter, new Transformation<UnfilteredRowIterator>()
+        {
+            @Override
+            protected Row applyToRow(Row row)
+            {
+                executionController.checkForCancellation();
+                return row;
+            }
+
+            @Override
+            protected RangeTombstoneMarker applyToMarker(RangeTombstoneMarker marker)
+            {
+                executionController.checkForCancellation();
+                return marker;
+            }
+        });
     }
 
     private UnfilteredRowIterator queryIndex(DecoratedKey indexKey, ReadCommand command, ReadExecutionController executionController)
@@ -109,6 +134,16 @@ public abstract class CassandraIndexSearcher implements Index.Searcher
             SinglePartitionReadCommand sprc = (SinglePartitionReadCommand)command;
             ByteBuffer pk = sprc.partitionKey().getKey();
             ClusteringIndexFilter filter = sprc.clusteringIndexFilter();
+
+            // The entries of an index on a static column hold no clustering of the base table, so they can't be
+            // restricted by the clustering filter of the command. That filter is applied when reading the base
+            // partition of the entries instead.
+            if (index.indexedColumn.isStatic())
+            {
+                Slice slice = Slice.make(makeIndexBound(pk, BufferClusteringBound.BOTTOM),
+                                         makeIndexBound(pk, BufferClusteringBound.TOP));
+                return new ClusteringIndexSliceFilter(Slices.with(index.getIndexComparator(), slice), false);
+            }
 
             if (filter instanceof ClusteringIndexNamesFilter)
             {

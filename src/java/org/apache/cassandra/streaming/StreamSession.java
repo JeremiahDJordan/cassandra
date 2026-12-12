@@ -55,7 +55,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.compaction.CompactionManager;
-import org.apache.cassandra.db.compaction.CompactionStrategyManager;
+import org.apache.cassandra.db.compaction.CompactionStrategyContainer;
 import org.apache.cassandra.db.lifecycle.TransactionAlreadyCompletedException;
 import org.apache.cassandra.dht.OwnedRanges;
 import org.apache.cassandra.dht.Range;
@@ -87,7 +87,7 @@ import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
 
 import io.netty.channel.Channel;
-import io.netty.util.concurrent.Future; // checkstyle: permit this import
+import io.netty.util.concurrent.Future; //checkstyle: permit this import
 
 import static com.google.common.collect.Iterables.all;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CASSANDRA_STREAMING_DEBUG_STACKTRACE_LIMIT;
@@ -456,7 +456,7 @@ public class StreamSession
     {
         failIfFinished();
         Collection<ColumnFamilyStore> stores = getColumnFamilyStores(keyspace, columnFamilies);
-        if (flushTables)
+        if (flushTables && DatabaseDescriptor.supportsFlushBeforeStreaming())
             flushSSTables(stores);
 
         //Was it safe to remove this normalize, sorting seems not to matter, merging? Maybe we should have?
@@ -695,6 +695,16 @@ public class StreamSession
      */
     public void onInitializationComplete()
     {
+        try
+        {
+            checkTransfersCanBeSent();
+        }
+        catch (RuntimeException e)
+        {
+            onError(e);
+            return;
+        }
+
         // send prepare message
         state(State.PREPARING);
         PrepareSynMessage prepare = new PrepareSynMessage();
@@ -817,6 +827,7 @@ public class StreamSession
         if (StreamOperation.REPAIR == streamOperation())
             checkAvailableDiskSpaceAndCompactions(summaries);
         processStreamRequests(requests);
+        checkTransfersCanBeSent();
         for (StreamSummary summary : summaries)
             prepareReceiving(summary);
 
@@ -839,6 +850,16 @@ public class StreamSession
             completePreview();
         else
             maybeCompleted();
+    }
+
+    // fails the session before anything is sent if a stream can't be sent to the peer; previews send nothing
+    private void checkTransfersCanBeSent()
+    {
+        if (isPreview())
+            return;
+        for (StreamTransferTask task : transfers.values())
+            for (OutgoingStreamMessage message : task.getFileMessages())
+                message.stream.checkCanSend();
     }
 
     private void prepareSynAck(PrepareSynAckMessage msg)
@@ -953,13 +974,22 @@ public class StreamSession
                                   TimeUUID planId,
                                   Function<File, FileStore> fileStoreMapper)
     {
+        return checkDiskSpace(perTableIdIncomingBytes, planId, fileStoreMapper, ColumnFamilyStore::getIfExists);
+    }
+
+    @VisibleForTesting
+    static boolean checkDiskSpace(Map<TableId, Long> perTableIdIncomingBytes,
+                                  TimeUUID planId,
+                                  Function<File, FileStore> fileStoreMapper,
+                                  Function<TableId, ColumnFamilyStore> cfsGetter)
+    {
         Map<FileStore, Long> newStreamBytesToWritePerFileStore = new HashMap<>();
         Set<FileStore> allFileStores = new HashSet<>();
         // Sum up the incoming bytes per file store - we assume that the stream is evenly distributed over the writable
         // file stores for the table.
         for (Map.Entry<TableId, Long> entry : perTableIdIncomingBytes.entrySet())
         {
-            ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(entry.getKey());
+            ColumnFamilyStore cfs = cfsGetter.apply(entry.getKey());
             if (cfs == null || perTableIdIncomingBytes.get(entry.getKey()) == 0)
                 continue;
 
@@ -990,7 +1020,7 @@ public class StreamSession
                          planId,
                          newStreamBytesToWritePerFileStore,
                          perTableIdIncomingBytes.keySet().stream()
-                                                .map(ColumnFamilyStore::getIfExists).filter(Objects::nonNull)
+                                                .map(cfsGetter).filter(Objects::nonNull)
                                                 .map(cfs -> cfs.getKeyspaceName() + '.' + cfs.name)
                                                 .collect(Collectors.joining(",")),
                          totalStreamRemaining,
@@ -1019,7 +1049,7 @@ public class StreamSession
                                                                                 .collect(Collectors.toMap(ks::getColumnFamilyStore, Function.identity()));
             for (ColumnFamilyStore cfs : ks.getColumnFamilyStores())
             {
-                CompactionStrategyManager csm = cfs.getCompactionStrategyManager();
+                CompactionStrategyContainer csm = cfs.getCompactionStrategyContainer();
                 int tasksOther = csm.getEstimatedRemainingTasks();
                 int tasksStreamed = tasksOther;
                 if (cfStreamed.containsKey(cfs))

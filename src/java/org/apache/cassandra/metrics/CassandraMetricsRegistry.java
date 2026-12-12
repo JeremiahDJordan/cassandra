@@ -685,6 +685,8 @@ public class CassandraMetricsRegistry extends MetricRegistry
         long[] rawBuckets(int count);
 
         long[] rawValues();
+
+        default void clear() {}
     }
 
     private static class JmxHistogram extends AbstractBean implements JmxHistogramMBean
@@ -811,6 +813,13 @@ public class CassandraMetricsRegistry extends MetricRegistry
         public long[] rawValues()
         {
             return metric.getSnapshot().getValues();
+        }
+
+        @Override
+        public void clear()
+        {
+            if (metric instanceof ClearableHistogram)
+                ((ClearableHistogram) metric).clear();
         }
     }
 
@@ -1222,11 +1231,6 @@ public class CassandraMetricsRegistry extends MetricRegistry
             if (name == null)
             {
                 throw new IllegalArgumentException("Name needs to be specified");
-            }
-            if (scope != null && scope.contains(name))
-            {
-                throw new IllegalArgumentException("Scope cannot contain name, this is not neccessary and will cause performance issues. " +
-                                                   "Scope: " + scope + " Name: " + name);
             }
             this.group = group;
             this.type = type;

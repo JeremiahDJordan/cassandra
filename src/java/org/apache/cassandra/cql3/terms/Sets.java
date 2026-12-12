@@ -20,9 +20,9 @@ package org.apache.cassandra.cql3.terms;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
@@ -126,16 +126,16 @@ public final class Sets
     public static <T> SetType<?> getExactSetTypeIfKnown(List<T> items,
                                                         java.util.function.Function<T, AbstractType<?>> mapper)
     {
-        Optional<AbstractType<?>> type = items.stream().map(mapper).filter(Objects::nonNull).findFirst();
-        return type.isPresent() ? SetType.getInstance(type.get(), false) : null;
+        AbstractType<?> type = Lists.getElementType(items, mapper);
+        return type != null ? SetType.getInstance(type.freeze(), false) : null;
     }
 
     public static <T> SetType<?> getPreferredCompatibleType(List<T> items,
                                                             java.util.function.Function<T, AbstractType<?>> mapper)
     {
-        Set<AbstractType<?>> types = items.stream().map(mapper).filter(Objects::nonNull).collect(Collectors.toSet());
+        Set<AbstractType<?>> types = items.stream().map(mapper).filter(Objects::nonNull).collect(Collectors.toCollection(LinkedHashSet::new));
         AbstractType<?> type = AssignmentTestable.getCompatibleTypeIfKnown(types);
-        return type == null ? null : SetType.getInstance(type, false);
+        return type == null ? null : SetType.getInstance(type.freeze(), false);
     }
 
     public static class Literal extends Term.Raw
@@ -153,8 +153,8 @@ public final class Sets
 
             // We've parsed empty maps as a set literal to break the ambiguity so
             // handle that case now
-            if (receiver.type instanceof MapType && elements.isEmpty())
-                return new MultiElements.Value(((MapType<?, ?>) receiver.type), Collections.emptyList());
+            if (receiver.type.unwrap() instanceof MapType && elements.isEmpty())
+                return new MultiElements.Value(((MapType<?, ?>) receiver.type.unwrap()), Collections.emptyList());
 
             ColumnSpecification valueSpec = Sets.valueSpecOf(receiver);
             List<Term> values = new ArrayList<>(elements.size());

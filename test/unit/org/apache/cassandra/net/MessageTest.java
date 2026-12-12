@@ -39,6 +39,7 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService.Version;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.tracing.Tracing.TraceType;
@@ -207,13 +208,30 @@ public class MessageTest
         Throwable root = new Throwable(cause);
         Throwable suppressed = new Throwable();
         root.addSuppressed(suppressed);
-        Message<RequestFailure> msg = Message.failureResponse(1, expiresAt, new RequestFailure(RequestFailureReason.INCOMPATIBLE_SCHEMA, root));
+        Message<RequestFailure> msg = Message.failureResponse(1, expiresAt, new RequestFailure(RequestFailureReason.INCOMPATIBLE_SCHEMA, root), Verb.MUTATION_REQ);
 
         assertEquals(1, msg.id());
         assertEquals(Verb.FAILURE_RSP, msg.verb());
         assertEquals(expiresAt, msg.expiresAtNanos());
         assertEquals(RequestFailureReason.INCOMPATIBLE_SCHEMA, msg.payload.reason);
         assertEquals(getStackTraceAsString(root), getStackTraceAsString(msg.payload.failure));
+        assertEquals(Verb.MUTATION_REQ.name(), msg.header.params().get(ParamType.REQUEST_VERB_NAME));
+        assertTrue(msg.isFailureResponse());
+
+        testCycle(msg);
+    }
+
+    @Test
+    public void testNonStaticFailureResponse() throws IOException
+    {
+        Message<String> incomingMessage = Message.builder(Verb.MUTATION_REQ, "some-payload").withId(1).build();
+        Message<RequestFailure> msg = incomingMessage.failureResponse(RequestFailureReason.INCOMPATIBLE_SCHEMA);
+
+        assertEquals(1, msg.id());
+        assertEquals(Verb.FAILURE_RSP, msg.verb());
+        assertEquals(incomingMessage.expiresAtNanos(), msg.expiresAtNanos());
+        assertEquals(RequestFailureReason.INCOMPATIBLE_SCHEMA, msg.payload.reason);
+        assertEquals(Verb.MUTATION_REQ.name(), msg.header.params().get(ParamType.REQUEST_VERB_NAME));
         assertTrue(msg.isFailureResponse());
 
         testCycle(msg);
@@ -273,11 +291,59 @@ public class MessageTest
         assertEquals("custom2value", new String(msg.header.customParams().get("custom2"), StandardCharsets.UTF_8));
     }
 
+    @Test
+    public void testResponseWithCustomParams()
+    {
+        long id = 1;
+        InetAddressAndPort from = FBUtilities.getLocalAddressAndPort();
+
+        Message<NoPayload> msg =
+                Message.builder(Verb.READ_REQ, noPayload)
+                        .withId(1)
+                        .from(from)
+                        .build();
+
+        Message reply = msg.responseWithBuilder(msg)
+                           .withCustomParam("custom1", "custom1value".getBytes(StandardCharsets.UTF_8))
+                           .withCustomParam("custom2", "custom2value".getBytes(StandardCharsets.UTF_8))
+                           .build();
+
+        assertEquals(id, reply.id());
+        assertEquals(from, reply.from());
+        assertEquals(2, reply.header.customParams().size());
+        assertEquals("custom1value", new String(reply.header.customParams().get("custom1"), StandardCharsets.UTF_8));
+        assertEquals("custom2value", new String(reply.header.customParams().get("custom2"), StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void testEmptyResponseBuilderWithCustomParams()
+    {
+        long id = 1;
+        InetAddressAndPort from = FBUtilities.getLocalAddressAndPort();
+
+        Message<NoPayload> msg =
+        Message.builder(Verb.READ_REQ, noPayload)
+               .withId(1)
+               .from(from)
+               .build();
+
+        Message reply = msg.emptyResponseBuilder()
+                           .withCustomParam("custom1", "custom1value".getBytes(StandardCharsets.UTF_8))
+                           .withCustomParam("custom2", "custom2value".getBytes(StandardCharsets.UTF_8))
+                           .build();
+
+        assertEquals(id, reply.id());
+        assertEquals(from, reply.from());
+        assertEquals(2, reply.header.customParams().size());
+        assertEquals("custom1value", new String(reply.header.customParams().get("custom1"), StandardCharsets.UTF_8));
+        assertEquals("custom2value", new String(reply.header.customParams().get("custom2"), StandardCharsets.UTF_8));
+    }
+
     private void testAddTraceHeaderWithType(TraceType traceType)
     {
         try
         {
-            TimeUUID sessionId = Tracing.instance.newSession(traceType);
+            TimeUUID sessionId = Tracing.instance.newSession(ClientState.forInternalCalls(), traceType);
             Message<NoPayload> msg = Message.builder(Verb._TEST_1, noPayload).withEpoch(Epoch.FIRST).withTracingParams().build();
             assertEquals(sessionId, msg.header.traceSession());
             assertEquals(traceType, msg.header.traceType());

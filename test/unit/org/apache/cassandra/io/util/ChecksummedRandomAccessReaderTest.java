@@ -31,6 +31,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class ChecksummedRandomAccessReaderTest
 {
@@ -49,7 +50,7 @@ public class ChecksummedRandomAccessReaderTest
         final byte[] expected = new byte[70 * 1024];   // bit more than crc chunk size, so we can test rebuffering.
         ThreadLocalRandom.current().nextBytes(expected);
 
-        try (SequentialWriter writer = new ChecksummedSequentialWriter(data, crc, null, SequentialWriterOption.DEFAULT))
+        try (SequentialWriter writer = new ChecksummedSequentialWriter(data, crc, SequentialWriterOption.DEFAULT))
         {
             writer.write(expected);
             writer.finish();
@@ -77,7 +78,7 @@ public class ChecksummedRandomAccessReaderTest
         final byte[] dataBytes = new byte[70 * 1024];   // bit more than crc chunk size
         ThreadLocalRandom.current().nextBytes(dataBytes);
 
-        try (SequentialWriter writer = new ChecksummedSequentialWriter(data, crc, null, SequentialWriterOption.DEFAULT))
+        try (SequentialWriter writer = new ChecksummedSequentialWriter(data, crc, SequentialWriterOption.DEFAULT))
         {
             writer.write(dataBytes);
             writer.finish();
@@ -102,6 +103,50 @@ public class ChecksummedRandomAccessReaderTest
         }
     }
 
+    @Test
+    public void retryAfterRepairedCorruption() throws IOException
+    {
+        final File data = FileUtils.createTempFile("retryAfterRepairedCorruption", "data");
+        final File crc = FileUtils.createTempFile("retryAfterRepairedCorruption", "crc");
+
+        final byte[] expected = new byte[5 * 1024];   // a single crc chunk
+        ThreadLocalRandom.current().nextBytes(expected);
+
+        try (SequentialWriter writer = new ChecksummedSequentialWriter(data, crc, SequentialWriterOption.DEFAULT))
+        {
+            writer.write(expected);
+            writer.finish();
+        }
+
+        try (RandomAccessReader reader = ChecksummedRandomAccessReader.open(data, crc))
+        {
+            try (FileChannel dataFile = data.newReadWriteChannel())
+            {
+                dataFile.position(1024);
+                dataFile.write(ByteBuffer.wrap(new byte[] {(byte) ~expected[1024]}));
+            }
+            try
+            {
+                reader.readByte();
+                fail("Expected CorruptFileException");
+            }
+            catch (CorruptFileException e)
+            {
+                // expected
+            }
+
+            // the next read loads and validates the first chunk again
+            try (FileChannel dataFile = data.newReadWriteChannel())
+            {
+                dataFile.position(1024);
+                dataFile.write(ByteBuffer.wrap(new byte[] {expected[1024]}));
+            }
+            byte[] b = new byte[expected.length];
+            reader.readFully(b);
+            assertArrayEquals(expected, b);
+        }
+    }
+
     @Test(expected = CorruptFileException.class)
     public void corruptionDetection() throws IOException
     {
@@ -111,7 +156,7 @@ public class ChecksummedRandomAccessReaderTest
         final byte[] expected = new byte[5 * 1024];
         Arrays.fill(expected, (byte) 0);
 
-        try (SequentialWriter writer = new ChecksummedSequentialWriter(data, crc, null, SequentialWriterOption.DEFAULT))
+        try (SequentialWriter writer = new ChecksummedSequentialWriter(data, crc, SequentialWriterOption.DEFAULT))
         {
             writer.write(expected);
             writer.finish();

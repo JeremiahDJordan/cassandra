@@ -21,24 +21,28 @@ package org.apache.cassandra.index.sai.view;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+
+import com.google.common.annotations.VisibleForTesting;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.index.sai.IndexValidation;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SSTableContext;
-import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
-import org.apache.cassandra.index.sai.disk.SSTableIndex;
+import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.Pair;
 
 /**
- * Maintain an atomic view for read requests, so that requests can read all data during concurrent compactions.
- * <p>
+ * Maintain a atomic view for read requests, so that requests can read all data during concurrent compactions.
+ *
  * All per-column {@link SSTableIndex} updates should be proxied by {@link StorageAttachedIndexGroup} to make
  * sure per-sstable {@link SSTableContext} are in-sync.
  */
@@ -46,18 +50,24 @@ public class IndexViewManager
 {
     private static final Logger logger = LoggerFactory.getLogger(IndexViewManager.class);
     
-    private final StorageAttachedIndex index;
-    private final AtomicReference<View> view = new AtomicReference<>();
+    private final IndexContext context;
+    private final AtomicReference<View> viewRef = new AtomicReference<>();
 
-    public IndexViewManager(StorageAttachedIndex index)
+    public IndexViewManager(IndexContext context)
     {
-        this.index = index;
-        this.view.set(new View(index.termType(), Collections.emptySet()));
+        this(context, Collections.emptySet());
     }
 
-    public View view()
+    @VisibleForTesting
+    IndexViewManager(IndexContext context, Collection<SSTableIndex> indices)
     {
-        return view.get();
+        this.context = context;
+        this.viewRef.set(new View(context, indices));
+    }
+
+    public View getView()
+    {
+        return viewRef.get();
     }
 
     /**
@@ -65,149 +75,139 @@ public class IndexViewManager
      *
      * @param oldSSTables A set of SSTables to remove.
      * @param newSSTableContexts A set of SSTableContexts to add to tracker.
-     * @param validation Controls how indexes should be validated
+     * @param validate if true, per-column index files' header and footer will be validated.
      *
      * @return A set of SSTables which have attached to them invalid index components.
      */
-    public Collection<SSTableContext> update(Collection<SSTableReader> oldSSTables, Collection<SSTableContext> newSSTableContexts, IndexValidation validation)
+    public Set<SSTableContext> update(Collection<SSTableReader> oldSSTables,
+                                      Collection<SSTableContext> newSSTableContexts,
+                                      boolean validate)
     {
         // Valid indexes on the left and invalid SSTable contexts on the right...
-        Pair<Collection<SSTableIndex>, Collection<SSTableContext>> indexes = getBuiltIndexes(newSSTableContexts, validation);
+        // The valid indexes are referenced as a part of object initialization.
+        Pair<Set<SSTableIndex>, Set<SSTableContext>> indexes = context.getBuiltIndexes(newSSTableContexts, validate);
 
-        View currentView, newView;
-        Collection<SSTableIndex> newViewIndexes = new HashSet<>();
-        Collection<SSTableIndex> releasableIndexes = new ArrayList<>();
+        View currentView, newView = null;
+        Map<Descriptor, SSTableIndex> newViewIndexes = new HashMap<>();
+        Collection<SSTableIndex> referencedSSTableIndexes = new ArrayList<>();
+        Collection<SSTableReader> toRemove = new HashSet<>(oldSSTables);
 
+        int iterations = 0;
+        outer:
         do
         {
-            currentView = view.get();
+            currentView = viewRef.get();
+            referencedSSTableIndexes.forEach(SSTableIndex::release);
+            referencedSSTableIndexes.clear();
             newViewIndexes.clear();
-            releasableIndexes.clear();
+
+            // Throw after releasing already referenced indexes
+            if (iterations++ > 1000)
+                throw new IllegalStateException("Failed to update index view after 1000 iterations");
 
             for (SSTableIndex sstableIndex : currentView)
             {
                 // When aborting early open transaction, toRemove may have the same sstable files as newSSTableContexts,
                 // but different SSTableReader java objects with different start positions. So we need to release them
-                // from existing view.
+                // from existing view.  see DSP-19677
                 SSTableReader sstable = sstableIndex.getSSTable();
-                if (oldSSTables.contains(sstable) || newViewIndexes.contains(sstableIndex))
-                    releasableIndexes.add(sstableIndex);
-                else
-                    newViewIndexes.add(sstableIndex);
+                if (!toRemove.contains(sstable))
+                    addOrUpdateSSTableIndex(sstableIndex, newViewIndexes);
             }
 
             for (SSTableIndex sstableIndex : indexes.left)
+                addOrUpdateSSTableIndex(sstableIndex, newViewIndexes);
+
+            // Reference all the new indexes before publishing the new view. Becuase addOrUpdateSSTableIndex
+            // can overwrite entries, it is simpler to just reference all the ones we know we need here instead of
+            // tracking state across multiple iterations. By doing it the naive way, we reduce the complexity of this
+            // method quite a bit.
+            for (var sstableIndex : newViewIndexes.values())
             {
-                if (newViewIndexes.contains(sstableIndex))
-                    releasableIndexes.add(sstableIndex);
-                else
-                    newViewIndexes.add(sstableIndex);
+                if (!sstableIndex.reference())
+                    continue outer;
+                referencedSSTableIndexes.add(sstableIndex);
             }
 
-            newView = new View(index.termType(), newViewIndexes);
+            newView = new View(context, referencedSSTableIndexes);
         }
-        while (!view.compareAndSet(currentView, newView));
+        while (newView == null || !viewRef.compareAndSet(currentView, newView));
 
-        releasableIndexes.forEach(SSTableIndex::release);
+        // These were referenced when created and then the ones we are keeping were re-referenced if they made it into
+        // the newViewIndexes.
+        indexes.left.forEach(SSTableIndex::release);
+
+        // Release the old view now that the new view is in place and we have successfully renewed the indexes
+        // that were transferred from the old view to the new view.
+        currentView.release();
 
         if (logger.isTraceEnabled())
-            logger.trace(index.identifier().logMessage("There are now {} active SSTable indexes."), view.get().getIndexes().size());
+            logger.trace(context.logMessage("There are now {} active SSTable indexes."), viewRef.get().getIndexes().size());
 
         return indexes.right;
     }
 
-    public void drop(Collection<SSTableReader> sstablesToRebuild)
+    private static void addOrUpdateSSTableIndex(SSTableIndex ssTableIndex, Map<Descriptor, SSTableIndex> addTo)
     {
-        View currentView = view.get();
-
-        Set<SSTableReader> toRemove = new HashSet<>(sstablesToRebuild);
-        for (SSTableIndex index : currentView)
+        var descriptor = ssTableIndex.getSSTable().descriptor;
+        SSTableIndex previous = addTo.get(descriptor);
+        if (previous != null)
         {
-            SSTableReader sstable = index.getSSTable();
-            if (!toRemove.contains(sstable))
-                continue;
-
-            index.markObsolete();
+            // If the new index use the same files that the exiting one (and the previous one is still complete, meaning
+            // that the files weren't corrupted), then keep the old one (no point in changing for the same thing).
+            if (previous.usedPerIndexComponents().isComplete() && ssTableIndex.usedPerIndexComponents().buildId().equals(previous.usedPerIndexComponents().buildId()))
+                return;
         }
+        addTo.put(descriptor, ssTableIndex);
+    }
 
-        update(toRemove, Collections.emptyList(), IndexValidation.NONE);
+    public void prepareSSTablesForRebuild(Collection<SSTableReader> sstablesToRebuild)
+    {
+        Set<SSTableReader> toRemove = new HashSet<>(sstablesToRebuild);
+        View oldView, newView = null;
+        Collection<SSTableIndex> newIndexes = new ArrayList<>();
+
+        int iterations = 0;
+        outer:
+        do
+        {
+            oldView = viewRef.get();
+            newIndexes.forEach(SSTableIndex::release);
+            newIndexes.clear();
+
+            if (iterations++ > 1000)
+                throw new IllegalStateException("Failed to prepare index view after 1000 iterations");
+
+            for (var index : oldView.getIndexes())
+            {
+                if (!toRemove.contains(index.getSSTable()))
+                {
+                    if (!index.reference())
+                        continue outer;
+                    newIndexes.add(index);
+                }
+            }
+
+            newView = new View(context, newIndexes);
+        }
+        while (newView == null || !viewRef.compareAndSet(oldView, newView));
+        oldView.release();
     }
 
     /**
      * Called when index is dropped. Mark all {@link SSTableIndex} as released and per-column index files
-     * will be removed when in-flight queries are completed.
+     * will be removed when in-flight queries completed and {@code obsolete} is true.
+     *
+     * @param indexWasDropped true if the index is invalidated because it was dropped; false if the index is simply
+     *                        being unloaded.
      */
-    public void invalidate()
+    public void invalidate(boolean indexWasDropped)
     {
-        View previousView = view.getAndSet(new View(index.termType(), Collections.emptyList()));
-
-        for (SSTableIndex index : previousView)
-        {
-            index.markObsolete();
-        }
-    }
-
-    /**
-     * @return the indexes that are built on the given SSTables on the left and corrupted indexes'
-     * corresponding contexts on the right
-     */
-    private Pair<Collection<SSTableIndex>, Collection<SSTableContext>> getBuiltIndexes(Collection<SSTableContext> sstableContexts, IndexValidation validation)
-    {
-        Set<SSTableIndex> valid = new HashSet<>(sstableContexts.size());
-        Set<SSTableContext> invalid = new HashSet<>();
-
-        for (SSTableContext sstableContext : sstableContexts)
-        {
-            if (sstableContext.sstable.isMarkedCompacted())
-                continue;
-
-            if (!sstableContext.indexDescriptor.isPerColumnIndexBuildComplete(index.identifier()))
-            {
-                logger.debug(index.identifier().logMessage("An on-disk index build for SSTable {} has not completed."), sstableContext.descriptor());
-                continue;
-            }
-
-            try
-            {
-                if (validation != IndexValidation.NONE)
-                {
-                    if (!sstableContext.indexDescriptor.validatePerIndexComponents(index.termType(), index.identifier(), validation, true, false))
-                    {
-                        invalid.add(sstableContext);
-                        continue;
-                    }
-                }
-
-                SSTableIndex ssTableIndex = sstableContext.newSSTableIndex(index);
-                // We used to skip these empty indexes. However, that leads to logically incomplete views of the table,
-                // so we keep them in the view now. For example, vector indexes use the view to materialize rows, and
-                // without a complete view, an sstable with no indexable vectors might still have valid data or
-                // tombstones necessary to ensure proper row materialization.
-                if (ssTableIndex.getRowCount() == 0)
-                {
-                    logger.debug(index.identifier().logMessage("No on-disk index was built for SSTable {} because the SSTable " +
-                                                               "had no indexable rows for the index."), sstableContext.descriptor());
-                }
-                else
-                {
-                    logger.debug(index.identifier().logMessage("Successfully created index for SSTable {}."), sstableContext.descriptor());
-                }
-
-                // Try to add new index to the set, if set already has such index, we'll simply release and move on.
-                // This covers situation when SSTable collection has the same SSTable multiple
-                // times because we don't know what kind of collection it actually is.
-                if (!valid.add(ssTableIndex))
-                {
-                    ssTableIndex.release();
-                }
-            }
-            catch (Throwable e)
-            {
-                logger.warn(index.identifier().logMessage("Failed to update per-column components for SSTable {}"), sstableContext.descriptor(), e);
-                invalid.add(sstableContext);
-            }
-        }
-
-        return Pair.create(valid, invalid);
+        // No need to loop here because we don't use the old view when building the new view.
+        var oldView = viewRef.getAndSet(new View(context, Collections.emptySet()));
+        if (indexWasDropped)
+            oldView.markIndexWasDropped();
+        else
+            oldView.release();
     }
 }

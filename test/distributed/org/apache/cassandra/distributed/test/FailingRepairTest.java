@@ -65,6 +65,7 @@ import org.apache.cassandra.distributed.api.ICluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor.SerializableRunnable;
 import org.apache.cassandra.distributed.impl.InstanceKiller;
+import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
@@ -85,12 +86,12 @@ public class FailingRepairTest extends TestBaseImpl implements Serializable
 {
     private static ICluster<IInvokableInstance> CLUSTER;
 
-    private final Verb messageType;
+    private final int messageType;
     private final RepairParallelism parallelism;
     private final boolean withTracing;
     private final SerializableRunnable setup;
 
-    public FailingRepairTest(Verb messageType, RepairParallelism parallelism, boolean withTracing, SerializableRunnable setup)
+    public FailingRepairTest(int messageType, RepairParallelism parallelism, boolean withTracing, SerializableRunnable setup)
     {
         this.messageType = messageType;
         this.parallelism = parallelism;
@@ -106,15 +107,16 @@ public class FailingRepairTest extends TestBaseImpl implements Serializable
         {
             for (Boolean withTracing : Arrays.asList(Boolean.TRUE, Boolean.FALSE))
             {
-                tests.add(new Object[]{ Verb.VALIDATION_REQ, parallelism, withTracing, failingReaders(Verb.VALIDATION_REQ, parallelism, withTracing) });
+                tests.add(new Object[]{ Verb.VALIDATION_REQ.id, parallelism, withTracing, failingReaders(Verb.VALIDATION_REQ.id, parallelism, withTracing) });
             }
         }
         return tests;
     }
 
-    private static SerializableRunnable failingReaders(Verb type, RepairParallelism parallelism, boolean withTracing)
+    private static SerializableRunnable failingReaders(int typeId, RepairParallelism parallelism, boolean withTracing)
     {
         return () -> {
+            Verb type = Verb.fromId(typeId);
             String cfName = getCfName(type, parallelism, withTracing);
             ColumnFamilyStore cf = Keyspace.open(KEYSPACE).getColumnFamilyStore(cfName);
             Util.flush(cf);
@@ -152,7 +154,11 @@ public class FailingRepairTest extends TestBaseImpl implements Serializable
                               .start());
         CLUSTER.setUncaughtExceptionsFilter((throwable) -> {
             if (throwable.getClass().toString().contains("InstanceShutdown") || // can't check instanceof as it is thrown by a different classloader
-                throwable.getMessage() != null && throwable.getMessage().contains("Parent repair session with id"))
+                (throwable.getMessage() != null && throwable.getMessage().contains("Parent repair session with id")) ||
+                (throwable.getClass().toString().contains("RepairException") &&
+                 throwable.getMessage() != null &&
+                 throwable.getMessage().contains("Validation failed"))
+                )
                 return true;
             return false;
         });
@@ -173,7 +179,14 @@ public class FailingRepairTest extends TestBaseImpl implements Serializable
             IInvokableInstance inst = CLUSTER.get(i);
             if (inst.isShutdown())
                 inst.startup();
-            inst.runOnInstance(InstanceKiller::clear);
+            inst.runOnInstance(() -> {
+                InstanceKiller.clear();
+                if (!StorageService.instance.isGossipActive())
+                {
+                    StorageService.instance.startGossiping();
+                    Gossiper.waitToSettle();
+                }
+            });
         }
     }
 
@@ -182,7 +195,7 @@ public class FailingRepairTest extends TestBaseImpl implements Serializable
     {
         final int replica = 1;
         final int coordinator = 2;
-        String tableName = getCfName(messageType, parallelism, withTracing);
+        String tableName = getCfName(Verb.fromId(messageType), parallelism, withTracing);
         String fqtn = KEYSPACE + "." + tableName;
 
         CLUSTER.schemaChange("CREATE TABLE " + fqtn + " (k INT, PRIMARY KEY (k))");
@@ -354,6 +367,11 @@ public class FailingRepairTest extends TestBaseImpl implements Serializable
         public boolean isFullRange()
         {
             return false;
+        }
+
+        public int level()
+        {
+            return 0;
         }
 
         public TableMetadata metadata()

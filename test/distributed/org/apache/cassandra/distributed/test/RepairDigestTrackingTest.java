@@ -25,6 +25,8 @@ import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -47,7 +49,6 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
-import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
@@ -57,18 +58,15 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.StatsComponent;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
-import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaLayout;
 import org.apache.cassandra.locator.ReplicaUtils;
-import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.StorageProxy.LocalReadRunnable;
-import org.apache.cassandra.service.reads.ReadCoordinator;
 import org.apache.cassandra.service.snapshot.SnapshotManager;
-import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.utils.DiagnosticSnapshotService;
 import org.apache.cassandra.utils.Throwables;
 
@@ -443,7 +441,7 @@ public class RepairDigestTrackingTest extends TestBaseImpl
                                .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
 
                 new ByteBuddy().rebase(ReplicaLayout.class)
-                               .method(named("forTokenReadSorted").and(takesArguments(ClusterMetadata.class, Keyspace.class, AbstractReplicationStrategy.class, TableId.class, Token.class, ReadCoordinator.class)))
+                               .method(named("forTokenReadSorted").and(takesArguments(Keyspace.class, ReplicaLayout.ForTokenRead.class, Predicate.class, UnaryOperator.class)))
                                .intercept(MethodDelegation.to(BBHelper.class))
                                .make()
                                .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
@@ -478,15 +476,15 @@ public class RepairDigestTrackingTest extends TestBaseImpl
         }
 
         @SuppressWarnings({ "unused" })
-        public static ReplicaLayout.ForTokenRead forTokenReadSorted(ClusterMetadata metadata, Keyspace keyspace, AbstractReplicationStrategy replicationStrategy, TableId tableId, Token token, org.apache.cassandra.service.reads.ReadCoordinator coordinator)
+        public static ReplicaLayout.ForTokenRead forTokenReadSorted(Keyspace keyspace, ReplicaLayout.ForTokenRead liveAndDown, Predicate<Replica> readable, UnaryOperator<EndpointsForToken> queryable)
         {
             try
             {
-                EndpointsForToken.Builder builder = EndpointsForToken.builder(token, 3);
+                EndpointsForToken.Builder builder = EndpointsForToken.builder(liveAndDown.token(), 3);
                 builder.add(ReplicaUtils.full(InetAddressAndPort.getByName("127.0.0.3")));
                 builder.add(ReplicaUtils.full(InetAddressAndPort.getByName("127.0.0.2")));
                 builder.add(ReplicaUtils.full(InetAddressAndPort.getByName("127.0.0.1")));
-                return new ReplicaLayout.ForTokenRead(replicationStrategy, builder.build());
+                return new ReplicaLayout.ForTokenRead(liveAndDown.replicationStrategy(), builder.build());
             }
             catch (Exception e)
             {
@@ -617,7 +615,7 @@ public class RepairDigestTrackingTest extends TestBaseImpl
                                                      .getColumnFamilyStore(TABLE)
                                              .metric
                                              .confirmedRepairedInconsistencies
-                                             .table
+                                             .tableOrKeyspaceMeter()
                                              .getCount());
     }
 

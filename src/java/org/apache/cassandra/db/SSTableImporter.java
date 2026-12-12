@@ -26,17 +26,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.locks.Lock;
 
 import com.google.common.annotations.VisibleForTesting;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
-import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
-import org.apache.cassandra.index.sai.utils.IndexIdentifier;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.IVerifier;
@@ -80,6 +82,15 @@ public class SSTableImporter
         UUID importID = UUID.randomUUID();
         logger.info("[{}] Loading new SSTables for {}/{}: {}", importID, cfs.getKeyspaceName(), cfs.getTableName(), options);
 
+        try
+        {
+            abortIfDraining();
+        }
+        catch (InterruptedException e)
+        {
+            throw new RuntimeException(e);
+        }
+
         List<Pair<Directories.SSTableLister, String>> listers = getSSTableListers(options.srcPaths);
 
         Set<Descriptor> currentDescriptors = new HashSet<>();
@@ -105,32 +116,9 @@ public class SSTableImporter
 
                             if (options.failOnMissingIndex)
                             {
-                                Index.Group saiIndexGroup = cfs.indexManager.getIndexGroup(StorageAttachedIndexGroup.GROUP_KEY);
-                                if (saiIndexGroup != null)
-                                {
-                                    IndexDescriptor indexDescriptor = IndexDescriptor.create(descriptor,
-                                                                                             cfs.getPartitioner(),
-                                                                                             cfs.metadata().comparator);
-
-                                    String keyspace = cfs.getKeyspaceName();
-                                    String table = cfs.getTableName();
-
-                                    if (!indexDescriptor.isPerSSTableIndexBuildComplete())
-                                        throw new IllegalStateException(String.format("Missing SAI index to import for SSTable %s on %s.%s",
-                                                                                      indexDescriptor.sstableDescriptor.toString(),
-                                                                                      keyspace,
-                                                                                      table));
-
-                                    for (Index index : saiIndexGroup.getIndexes())
-                                    {
-                                        IndexIdentifier indexIdentifier = new IndexIdentifier(keyspace, table, index.getIndexMetadata().name);
-                                        if (!indexDescriptor.isPerColumnIndexBuildComplete(indexIdentifier))
-                                            throw new IllegalStateException(String.format("Missing SAI index to import for index %s on %s.%s",
-                                                                                          index.getIndexMetadata().name,
-                                                                                          keyspace,
-                                                                                          table));
-                                    }
-                                }
+                                StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+                                if (group != null)
+                                    checkSAIComponentsComplete(descriptor, group);
                             }
 
                             if (options.verifySSTables || options.verifyTokens)
@@ -225,10 +213,17 @@ public class SSTableImporter
             abortIfDraining();
 
             // Validate existing SSTable-attached indexes, and then build any that are missing:
-            if (!cfs.indexManager.validateSSTableAttachedIndexes(newSSTables, false, options.validateIndexChecksum))
-                cfs.indexManager.buildSSTableAttachedIndexesBlocking(newSSTables);
-
-            cfs.getTracker().addSSTables(newSSTables);
+            Lock addLock = cfs.indexManager.buildSSTableAttachedIndexesBeforeAdding(newSSTables, Collections.emptySet(), false, options.validateIndexChecksum);
+            try
+            {
+                cfs.getTracker().addSSTables(newSSTables, OperationType.UNKNOWN);
+            }
+            finally
+            {
+                addLock.unlock();
+            }
+            // An SSTable-attached index created since they were validated or built doesn't cover them.
+            cfs.indexManager.checkSSTableAttachedIndexesAfterAdding(newSSTables);
             for (SSTableReader reader : newSSTables)
             {
                 if (options.invalidateCaches && cfs.isRowCacheEnabled())
@@ -303,7 +298,7 @@ public class SSTableImporter
             if (sstable != null)
                 sstable.selfRef().release();
         }
-        return targetDirectory == null ? cfs.getDirectories().getWriteableLocationToLoadFile(descriptor.baseFile()) : targetDirectory;
+        return targetDirectory == null ? cfs.getDirectories().getWriteableLocationToLoadFile(new File(descriptor.baseFileUri())) : targetDirectory;
     }
 
     /**
@@ -324,7 +319,7 @@ public class SSTableImporter
                 {
                     throw new RuntimeException(String.format("Directory %s does not exist", path));
                 }
-                if (!Directories.verifyFullPermissions(dir, path))
+                if (!Directories.verifyFullPermissions(dir))
                 {
                     throw new RuntimeException("Insufficient permissions on directory " + path);
                 }
@@ -397,7 +392,7 @@ public class SSTableImporter
     @VisibleForTesting
     void invalidateCachesForSSTable(SSTableReader reader)
     {
-        try (KeyIterator iter = reader.keyIterator())
+        try (KeyIterator iter = reader.keyIteratorForScan())
         {
             while (iter.hasNext())
             {
@@ -408,6 +403,35 @@ public class SSTableImporter
         catch (IOException ex)
         {
             throw new RuntimeException("Failed to import sstable " + reader.getFilename(), ex);
+        }
+    }
+
+    /**
+     * Checks that the SSTable to import has complete SAI components for every SAI index of the table.
+     * <p>
+     * This works from the descriptor alone, without opening the SSTable or caching anything in the index group, as
+     * the SSTable isn't part of the table yet.
+     */
+    private void checkSAIComponentsComplete(Descriptor descriptor, StorageAttachedIndexGroup group)
+    {
+        Set<IndexContext> contexts = new HashSet<>();
+        for (StorageAttachedIndex index : group.getIndexes())
+            contexts.add(index.getIndexContext());
+
+        IndexDescriptor indexDescriptor = IndexDescriptor.load(descriptor, cfs.metadata(), contexts);
+        if (!indexDescriptor.perSSTableComponents().isComplete())
+            throw new IllegalStateException(String.format("Missing SAI index to import for SSTable %s on %s.%s",
+                                                          descriptor,
+                                                          cfs.getKeyspaceName(),
+                                                          cfs.getTableName()));
+
+        for (IndexContext context : contexts)
+        {
+            if (!indexDescriptor.perIndexComponents(context).isComplete())
+                throw new IllegalStateException(String.format("Missing SAI index to import for index %s on %s.%s",
+                                                              context.getIndexName(),
+                                                              cfs.getKeyspaceName(),
+                                                              cfs.getTableName()));
         }
     }
 

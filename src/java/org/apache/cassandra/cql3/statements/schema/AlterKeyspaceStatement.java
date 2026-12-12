@@ -18,7 +18,9 @@
 package org.apache.cassandra.cql3.statements.schema;
 
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
@@ -28,7 +30,8 @@ import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.cql3.CQLStatement;
+import org.apache.cassandra.cql3.statements.RawKeyspaceAwareStatement;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
@@ -53,7 +56,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_ALTER_RF_DURING_RANGE_MOVEMENT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_UNSAFE_TRANSIENT_CHANGES;
 
-public final class AlterKeyspaceStatement extends AlterSchemaStatement
+public final class AlterKeyspaceStatement extends AlterSchemaStatement implements AlterSchemaStatement.WithKeyspaceAttributes
 {
     private static final Logger logger = LoggerFactory.getLogger(AlterKeyspaceStatement.class);
 
@@ -63,11 +66,28 @@ public final class AlterKeyspaceStatement extends AlterSchemaStatement
     private final KeyspaceAttributes attrs;
     private final boolean ifExists;
 
-    public AlterKeyspaceStatement(String keyspaceName, KeyspaceAttributes attrs, boolean ifExists)
+    public AlterKeyspaceStatement(String queryString, String keyspaceName, KeyspaceAttributes attrs, boolean ifExists)
     {
-        super(keyspaceName);
+        super(queryString, keyspaceName);
         this.attrs = attrs;
         this.ifExists = ifExists;
+    }
+
+    public Object getAttribute(String key)
+    {
+        return attrs.getProperty(key);
+    }
+
+    public void overrideAttribute(String oldKey, String newKey, String newValue)
+    {
+        attrs.removeProperty(oldKey);
+        attrs.addProperty(newKey, newValue);
+    }
+
+    public void overrideAttribute(String oldKey, String newKey, Map<String, String> newValue)
+    {
+        attrs.removeProperty(oldKey);
+        attrs.addProperty(newKey, newValue);
     }
 
     @Override
@@ -100,7 +120,7 @@ public final class AlterKeyspaceStatement extends AlterSchemaStatement
         if (newKeyspace.params.replication.klass.equals(LocalStrategy.class))
             throw ire("Unable to use given strategy class: LocalStrategy is reserved for internal use.");
 
-        newKeyspace.params.validate(keyspaceName, state, metadata);
+        newKeyspace.validate(metadata, state, keyspace);
         newKeyspace.replicationStrategy.validate(metadata);
 
         validateNoRangeMovements();
@@ -237,7 +257,7 @@ public final class AlterKeyspaceStatement extends AlterSchemaStatement
         return String.format("%s (%s)", getClass().getSimpleName(), keyspaceName);
     }
 
-    public static final class Raw extends CQLStatement.Raw
+    public static final class Raw extends RawKeyspaceAwareStatement<AlterKeyspaceStatement>
     {
         private final String keyspaceName;
         private final KeyspaceAttributes attrs;
@@ -250,9 +270,10 @@ public final class AlterKeyspaceStatement extends AlterSchemaStatement
             this.ifExists = ifExists;
         }
 
-        public AlterKeyspaceStatement prepare(ClientState state)
+        @Override
+        public AlterKeyspaceStatement prepare(ClientState state, UnaryOperator<String> keyspaceMapper)
         {
-            return new AlterKeyspaceStatement(keyspaceName, attrs, ifExists);
+            return new AlterKeyspaceStatement(rawCQLStatement, keyspaceMapper.apply(keyspaceName), attrs, ifExists);
         }
     }
 }

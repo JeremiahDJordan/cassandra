@@ -20,74 +20,45 @@ package org.apache.cassandra.index.sai.disk.io;
 
 import java.io.IOException;
 
-import javax.annotation.concurrent.NotThreadSafe;
-
+import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.store.DataInput;
-import org.apache.lucene.store.IndexInput;
 
+import org.apache.cassandra.io.compress.CorruptBlockException;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.RandomAccessReader;
 
-/**
- * This is a wrapper over a Cassandra {@link RandomAccessReader} that provides an {@link IndexInput}
- * interface for Lucene classes that need {@link IndexInput}. This is an optimisation because the
- * Lucene {@link DataInput} reads bytes one at a time whereas the {@link RandomAccessReader} is
- * optimized to read multibyte objects faster.
- */
-@NotThreadSafe
 public class IndexInputReader extends IndexInput
 {
-    public static final Runnable NO_OP_ON_CLOSE = () -> {};
+    protected final RandomAccessReader input;
+    protected final Runnable doOnClose;
 
-    /**
-     * the byte order of `input`'s native readX operations doesn't matter,
-     * because we only use `readFully` and `readByte` methods. IndexInput calls these
-     * (via DataInput) with methods that enforce LittleEndian-ness.
-    */
-    private final RandomAccessReader input;
-    private final Runnable doOnClose;
-
-    /** Absolute offset in the underlying file that this input's position 0 refers to. */
-    private final long offset;
-
-    /** Bounded length of this input, in bytes. */
-    private final long length;
-
-    private IndexInputReader(RandomAccessReader input, Runnable doOnClose, long offset, long length)
+    protected IndexInputReader(RandomAccessReader input, Runnable doOnClose)
     {
-        super(input.getPath());
+        super(input.getFile().toString(), input.order());
         this.input = input;
         this.doOnClose = doOnClose;
-        this.offset = offset;
-        this.length = length;
     }
 
     public static IndexInputReader create(RandomAccessReader input)
     {
-        // Top-level inputs own the underlying reader; folding its close into doOnClose lets us
-        // avoid a separate ownership flag on the class.
-        return new IndexInputReader(input, input::close, 0L, input.length());
+        return new IndexInputReader(input, () -> {});
     }
 
     public static IndexInputReader create(RandomAccessReader input, Runnable doOnClose)
     {
-        Runnable close = () -> {
-            try
-            {
-                input.close();
-            }
-            finally
-            {
-                doOnClose.run();
-            }
-        };
-        return new IndexInputReader(input, close, 0L, input.length());
+        return new IndexInputReader(input, doOnClose);
     }
 
+    @SuppressWarnings("resource")
     public static IndexInputReader create(FileHandle handle)
     {
         RandomAccessReader reader = handle.createReader();
-        return new IndexInputReader(reader, reader::close, 0L, reader.length());
+        return new IndexInputReader(reader, () -> {});
+    }
+
+    public RandomAccessReader reader()
+    {
+        return input;
     }
 
     @Override
@@ -99,48 +70,125 @@ public class IndexInputReader extends IndexInput
     @Override
     public void readBytes(byte[] bytes, int off, int len) throws IOException
     {
-        input.readFully(bytes, off, len);
+        try
+        {
+            input.readFully(bytes, off, len);
+        }
+        catch (CorruptBlockException ex)
+        {
+            throw new CorruptIndexException(input.getFile().toString(), "Corrupted block", ex);
+        }
+    }
+
+    /**
+     * Using {@link RandomAccessReader#readShort()} directly is faster than {@link DataInput#readShort()} which calls
+     * {@link DataInput#readByte()} one by one
+     */
+    @Override
+    public short readShort() throws IOException
+    {
+        try
+        {
+            return input.readShort();
+        }
+        catch (CorruptBlockException ex)
+        {
+            throw new CorruptIndexException(input.getFile().toString(), "Corrupted block", ex);
+        }
+    }
+
+    /**
+     * Using {@link RandomAccessReader#readInt()} directly is faster than {@link DataInput#readInt()} which
+     * calls {@link DataInput#readByte()} one by one
+     */
+    @Override
+    public int readInt() throws IOException
+    {
+        try
+        {
+            return input.readInt();
+        }
+        catch (CorruptBlockException ex)
+        {
+            throw new CorruptIndexException(input.getFile().toString(), "Corrupted block", ex);
+        }
+    }
+
+    /**
+     * Using {@link RandomAccessReader#readLong()} directly is faster than {@link DataInput#readLong()} which
+     * calls {@link DataInput#readByte()} one by one
+     */
+    @Override
+    public long readLong() throws IOException
+    {
+        try
+        {
+            return input.readLong();
+        }
+        catch (CorruptBlockException ex)
+        {
+            throw new CorruptIndexException(input.getFile().toString(), "Corrupted block", ex);
+        }
     }
 
     @Override
     public void close()
     {
-        doOnClose.run();
+        try
+        {
+            input.close();
+        }
+        finally
+        {
+            doOnClose.run();
+        }
     }
 
     @Override
     public long getFilePointer()
     {
-        return input.getFilePointer() - offset;
+        return input.getFilePointer();
     }
 
     @Override
     public void seek(long position)
     {
-        if (position > length)
-            throw new IllegalArgumentException("Cannot seek to position " + position + " past length of " + length);
-
-        input.seek(offset + position);
+        input.seek(position);
     }
 
     @Override
     public long length()
     {
-        return length;
+        return input.length();
     }
 
     @Override
-    public IndexInput slice(String sliceDescription, long offset, long length)
+    public IndexInput slice(String sliceDescription, long offset, long length) throws CorruptIndexException
     {
-        if (offset < 0 || length < 0 || offset + length > this.length)
-            throw new IllegalArgumentException("Invalid slice: offset=" + offset + ", length=" + length + ", parent length=" + this.length + " for " + sliceDescription);
+        if (offset < 0 || length < 0 || offset + length > input.length())
+        {
+            throw new CorruptIndexException("Invalid slice! Offset: " + offset + ", Length: " + length + ", Input Length: " + input.length(), this);
+        }
 
-        // Slices share the underlying reader with their parent; the no-op close keeps the parent's lifecycle intact.
-        IndexInputReader slice = new IndexInputReader(input, NO_OP_ON_CLOSE, this.offset + offset, length);
+        return new IndexInputReader(input, doOnClose)
+        {
+            @Override
+            public void seek(long position)
+            {
+                input.seek(position + offset);
+            }
 
-        // Seek to the beginning of the slice...
-        slice.seek(0);
+            @Override
+            public long getFilePointer()
+            {
+                return input.getFilePointer() - offset;
+            }
 
-        return slice;
+            @Override
+            public long length()
+            {
+                return length;
+            }
+        };
     }
 }
