@@ -539,7 +539,13 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
             states.put(Gossiper.STATES[key], value);
         }
 
-        return new EndpointState(hbState, dseOrdinals(version) ? DseGossipStates.fromDse(states) : states);
+        Map<ApplicationState, VersionedValue> received = dseOrdinals(version) ? DseGossipStates.fromDse(states) : states;
+        // a bare port relayed by a DataStax 4.0 node that stored a port state of a node before 4.0 as an address
+        if (isPortOnly(received.get(ApplicationState.NATIVE_ADDRESS_AND_PORT)))
+            received.remove(ApplicationState.NATIVE_ADDRESS_AND_PORT);
+        if (isPortOnly(received.get(ApplicationState.INTERNAL_ADDRESS_AND_PORT)))
+            received.remove(ApplicationState.INTERNAL_ADDRESS_AND_PORT);
+        return new EndpointState(hbState, received);
     }
 
     public long serializedSize(EndpointState epState, int version)
@@ -648,5 +654,10 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
             return filteredStates;
         }
         return states;
+    }
+
+    private static boolean isPortOnly(VersionedValue vv)
+    {
+        return vv != null && vv.value.indexOf(':') < 0;
     }
 }
