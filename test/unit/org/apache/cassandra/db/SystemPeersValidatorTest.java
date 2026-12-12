@@ -234,6 +234,20 @@ public class SystemPeersValidatorTest
     }
 
     @Test
+    public void testStoredBarePortPreferredAddressIsRepaired() throws UnknownHostException
+    {
+        SystemPeersValidator.validateAndRepair(ClusterMetadata.current());
+        // the storage port of a node before 4.0 that DataStax 4.0 stored as the preferred IP
+        InetAddressAndPort storagePort = InetAddressAndPort.getByName("7000");
+        Nodes.peers().update(peerEndpoint, info -> info.setPreferredAddressAndPort(storagePort), true, true);
+
+        SystemPeersValidator.validateAndRepair(ClusterMetadata.current());
+
+        assertPeersV2RowMatchesMetadata(peerEndpoint);
+        assertPeersRowMatchesMetadata(peerEndpoint);
+    }
+
+    @Test
     public void testStalePortKeepsTheLivePeerAtItsAddress()
     {
         InetAddressAndPort stale = InetAddressAndPort.getByAddressOverrideDefaults(peerEndpoint.getAddress(), peerEndpoint.getPort() + 1);

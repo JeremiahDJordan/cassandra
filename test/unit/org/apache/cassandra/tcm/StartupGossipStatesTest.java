@@ -214,6 +214,22 @@ public class StartupGossipStatesTest
         }
     }
 
+    @Test
+    public void testStoredPreferredIPs() throws Exception
+    {
+        InetAddressAndPort preferred = InetAddressAndPort.getByName("127.0.0.60");
+        Nodes.peers().update(restarted, peer -> peer.setHostId(UUID.randomUUID()).setTokens(Collections.singleton(DatabaseDescriptor.getPartitioner().getRandomToken())).setDataCenter("dc1").setRack("rack1")
+                                                    .setPreferredAddressAndPort(preferred), true);
+        // the storage port of a node before 4.0 that DataStax 4.0 stored as the preferred IP
+        InetAddressAndPort storagePort = InetAddressAndPort.getByName("7000");
+        Nodes.peers().update(leaving, peer -> peer.setHostId(UUID.randomUUID()).setTokens(Collections.singleton(DatabaseDescriptor.getPartitioner().getRandomToken())).setDataCenter("dc1").setRack("rack1")
+                                                  .setPreferredAddressAndPort(storagePort), true);
+
+        ClusterMetadata initial = GossipHelper.fromEndpointStates(GossipHelper.storedEpstate(1), DatabaseDescriptor.getPartitioner(), new DistributedSchema(Keyspaces.NONE));
+        assertEquals(preferred, initial.directory.getNodeAddresses(initial.directory.peerId(restarted)).localAddress);
+        assertEquals(leaving, initial.directory.getNodeAddresses(initial.directory.peerId(leaving)).localAddress);
+    }
+
     private static EndpointState state(UUID hostId, Token token, VersionedValue status)
     {
         return state(hostId, token, status, 1);

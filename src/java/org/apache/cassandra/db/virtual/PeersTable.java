@@ -35,6 +35,7 @@ import org.apache.cassandra.dht.LocalPartitioner;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.nodes.Nodes;
+import org.apache.cassandra.nodes.PeerInfo;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
@@ -150,9 +151,10 @@ public class PeersTable extends AbstractVirtualTable
             UUID schemaVersion = next.schema.getVersion();
             List<Token> tokens = next.tokenMap.tokens(nodeId);
             // Nodes saves whole rows, so the peer's rows are written through it, not with CQL. A preferred address a
-            // reconnecting snitch chose stays. No sync: the rows only need to be readable once this returns.
+            // reconnecting snitch chose stays, a bare port doesn't. No sync: the rows only need to be readable once
+            // this returns.
             Nodes.peers().updateAndAwaitPersistence(addresses.broadcastAddress, info -> {
-                if (info.getPreferredAddressAndPort() == null)
+                if (info.getPreferredAddressAndPort() == null || PeerInfo.isBarePort(info.getPreferredAddressAndPort()))
                     info.setPreferredAddressAndPort(addresses.broadcastAddress);
                 return info.setNativeTransportAddressAndPort(addresses.nativeAddress)
                            .setDataCenter(location.datacenter)

@@ -2149,7 +2149,7 @@ public final class SystemKeyspace
     /**
      * The gossip states of the stored peers, for a start in gossip mode whose peers can't be asked. A peer without a
      * host id, datacenter or rack, which the gossip-mode metadata can't place, is left out; a peer without tokens gets
-     * no status, as a node that hasn't joined the ring.
+     * no status, as a node that hasn't joined the ring. A preferred IP in 0.0.0.0/16, a bare port, is left out.
      */
     public static Map<InetAddressAndPort, EndpointState> peerEndpointStates()
     {
@@ -2173,7 +2173,7 @@ public final class SystemKeyspace
                 epstate.addApplicationState(STATUS_WITH_PORT, vf.normal(tokens));
                 epstate.addApplicationState(TOKENS, vf.tokens(tokens));
             }
-            if (peer.getPreferredAddressAndPort() != null)
+            if (peer.getPreferredAddressAndPort() != null && !PeerInfo.isBarePort(peer.getPreferredAddressAndPort()))
                 epstate.addApplicationState(INTERNAL_ADDRESS_AND_PORT, vf.internalAddressAndPort(peer.getPreferredAddressAndPort()));
             if (peer.getNativeTransportAddressAndPort() != null)
                 epstate.addApplicationState(NATIVE_ADDRESS_AND_PORT, vf.nativeaddressAndPort(peer.getNativeTransportAddressAndPort()));
