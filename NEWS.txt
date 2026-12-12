@@ -874,6 +874,12 @@ Upgrading
       a refused partition, delete it, run nodetool flush and nodetool garbagecollect on the table (on a table with
       only_purge_repaired_tombstones, garbagecollect only collects repaired sstables), write its rows again, and run
       the rewrite again.
+    - In storage_compatibility_mode HCD_1, CREATE TABLE, ALTER TABLE, CREATE MATERIALIZED VIEW and ALTER MATERIALIZED
+      VIEW refuse allow_auto_snapshot = false and incremental_backups = false: HCD 1.2 has neither column in
+      system_schema.tables and system_schema.views and can't load a schema that has them, and the schema has them only
+      for false. A table or view that already has either option false, set in HCD_1 by an earlier build, can't go back
+      to HCD 1.2: setting it to true removes it from the schema row, but the schema sstables still name the column. Set
+      the options once every node runs in UPGRADING or NONE.
 
 5.0.9
 =====
