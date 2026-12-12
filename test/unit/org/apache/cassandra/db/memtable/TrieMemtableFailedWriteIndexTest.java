@@ -102,7 +102,7 @@ public class TrieMemtableFailedWriteIndexTest extends CQLTester
     }
 
     /// The memtables that apply updates atomically, which must not deliver the index events of a failed write.
-    private static final ImmutableList<String> ATOMIC_MEMTABLES = ImmutableList.of("trie", "trie_stage1", "trie_stage2", "trie_stage3");
+    private static final List<String> ATOMIC_MEMTABLES = writableMemtables("trie", "trie_stage1", "trie_stage2", "trie_stage3");
 
     private static final String FAILURE_MESSAGE = "Injected memtable failure";
     private static final String FIVE_ROWS_BATCH = "BEGIN UNLOGGED BATCH USING TIMESTAMP 20 " +

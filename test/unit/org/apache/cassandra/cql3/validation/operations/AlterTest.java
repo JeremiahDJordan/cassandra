@@ -35,6 +35,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.memtable.SkipListMemtable;
 import org.apache.cassandra.db.memtable.TestMemtable;
+import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -708,8 +709,7 @@ public class AlterTest extends CQLTester
         {
             assertMemtableOptionVersion4(null, null);
             testMemtableConfigVersion4("skiplist", map("class", "SkipListMemtable"), SkipListMemtable.FACTORY, SkipListMemtable.class);
-            testMemtableConfigVersion4("test_fullname", map("class", "TestMemtable"), TestMemtable.FACTORY, SkipListMemtable.class);
-            testMemtableConfigVersion4("test_shortname", map("class", "TestMemtable", "skiplist", "true"), SkipListMemtable.FACTORY, SkipListMemtable.class);
+            testMemtableConfigVersion4("trie", map("class", "TrieMemtable"), MemtableParams.get("trie").factory(), TrieMemtable.class);
         }
         else
         {
@@ -725,7 +725,7 @@ public class AlterTest extends CQLTester
 
         if (mode == StorageCompatibilityMode.HCD_1)
         {
-            assertMemtableOptionVersion4("test_shortname", map("class", "TestMemtable", "skiplist", "true"));
+            assertMemtableOptionVersion4("trie", map("class", "TrieMemtable"));
             testMemtableConfigVersion4("default", null, MemtableParams.DEFAULT.factory(), defaultMemtableClass);
         }
         else
