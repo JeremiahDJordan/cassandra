@@ -497,7 +497,13 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
 
     private static String[] splitAddressAndPort(VersionedValue vv)
     {
-        return vv.value.split(":");
+        int separator = vv.value.lastIndexOf(':');
+        if (separator < 0)
+            return new String[]{ vv.value };
+        String address = vv.value.substring(0, separator);
+        if (address.startsWith("[") && address.endsWith("]"))
+            address = address.substring(1, address.length() - 1);
+        return new String[]{ address, vv.value.substring(separator + 1) };
     }
 
     @VisibleForTesting
