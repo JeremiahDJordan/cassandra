@@ -26,7 +26,10 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -40,6 +43,7 @@ import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.Constants;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
@@ -69,6 +73,7 @@ import org.awaitility.core.ConditionFactory;
 
 import static java.time.Duration.ofMillis;
 import static java.time.Duration.ofSeconds;
+import static org.apache.cassandra.distributed.shared.FutureUtils.waitOn;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -226,6 +231,44 @@ public class SchemaTest extends TestBaseImpl
     public void unknownIndexClassFromPeer() throws Throwable
     {
         assertChangeFromPeerRefused(true, "Unable to find Index class");
+    }
+
+    @Test
+    public void dseViewsRefusedAtStartup() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withConfig(config -> config.set("enable_materialized_views", true)
+                                                                       // shut down by close() after the refused start
+                                                                       .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false))
+                                           .start()))
+        {
+            IInvokableInstance node = cluster.get(1);
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int PRIMARY KEY, v int)");
+            for (String view : Arrays.asList("created", "legacy", "dse1", "dse2"))
+                cluster.schemaChange("CREATE MATERIALIZED VIEW " + KEYSPACE + '.' + view + " AS SELECT * FROM " + KEYSPACE + ".tbl " +
+                                     "WHERE v IS NOT NULL AND pk IS NOT NULL PRIMARY KEY (v, pk)");
+            String setVersion = "UPDATE system_schema.views SET version = ? WHERE keyspace_name = '" + KEYSPACE + "' AND view_name = ?";
+
+            // DSE writes version 0 for a view in the format of DSE 6.0 and earlier, this release none
+            node.executeInternal(setVersion, 0, "legacy");
+            node.flush(SchemaConstants.SCHEMA_KEYSPACE_NAME);
+            waitOn(node.shutdown());
+            node.startup();
+
+            // and version 1 for a view in the format of DSE 6.7 and later
+            node.executeInternal(setVersion, 1, "dse1");
+            node.executeInternal(setVersion, 1, "dse2");
+            node.flush(SchemaConstants.SCHEMA_KEYSPACE_NAME);
+            waitOn(node.shutdown());
+            String refusal = "This node doesn't start with materialized views created on DSE 6.7 or later, whose hidden columns this " +
+                             "release doesn't read; drop them before the upgrade, on DSE or the earlier release, and create them again " +
+                             "once every node runs this release: ";
+            Throwable thrown = Assertions.catchThrowable(node::startup);
+            Assertions.assertThat(thrown).hasStackTraceContaining(refusal);
+            Matcher views = Pattern.compile(Pattern.quote(refusal) + "(.*)").matcher(Throwables.getStackTraceAsString(thrown));
+            assertTrue(views.find());
+            Assertions.assertThat(views.group(1).split(", ")).containsExactlyInAnyOrder(KEYSPACE + ".dse1", KEYSPACE + ".dse2");
+        }
     }
 
     @Test
