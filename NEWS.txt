@@ -122,6 +122,10 @@ Upgrading
       ALTER MATERIALIZED VIEW refuse the allow_auto_snapshot and incremental_backups options: HCD 1.2 and Cassandra 4.x
       have neither column in system_schema.tables and system_schema.views and can't load a schema that has them. Set
       the options once every node runs in UPGRADING or NONE.
+    - SELECT queries with a function in GROUP BY, such as GROUP BY k, floor(c, 1h), are rejected with an
+      InvalidRequestException while the query can contact a node that announced a messaging version before 5.0: the
+      nodes of this node's datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, every node of the keyspace
+      otherwise. DataStax 4.0 (HCD 1.x) replicas can't read such a query and failed it.
 
 5.0.7
 ======
