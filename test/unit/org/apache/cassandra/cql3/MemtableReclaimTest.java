@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.cql3;
 
+import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
@@ -28,7 +30,6 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
-import org.apache.cassandra.db.memtable.AbstractAllocatorMemtable;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.OpOrder;
@@ -76,6 +77,8 @@ public class MemtableReclaimTest extends CQLTester
         Memtable.MemoryUsage usage1 = Memtable.newMemoryUsage();
         Memtable.MemoryUsage usage2 = null;
         long usedOnHeap = 0, usedOffHeap = 0;
+        // every memtable of the two tables, including the flushed ones the read group keeps from being released
+        Set<Memtable> memtables = new HashSet<>();
         int discardsBeforeRelease;
 
         try (OpOrder.Group stopReclaim = memtable1.readOrdering().start())
@@ -96,8 +99,9 @@ public class MemtableReclaimTest extends CQLTester
                 memtable1.addMemoryUsageTo(usage1);
                 Memtable memtable2 = getColumnFamilyStore(keyspace, table2).getCurrentMemtable();
                 usage2 = Memtable.getMemoryUsage(memtable2);
-                usedOnHeap = AbstractAllocatorMemtable.MEMORY_POOL.onHeap.used();
-                usedOffHeap = AbstractAllocatorMemtable.MEMORY_POOL.offHeap.used();
+                Memtable.MemoryUsage used = memoryUsage(memtables, keyspace, table1, table2);
+                usedOnHeap = used.ownsOnHeap;
+                usedOffHeap = used.ownsOffHeap;
                 System.out.println(table1 + "\n" + usage1);
                 System.out.println(table2 + "\n" + usage2);
                 System.out.println("Total on " + FBUtilities.prettyPrintMemory(usedOnHeap) + " off " + FBUtilities.prettyPrintMemory(usedOffHeap));
@@ -109,8 +113,9 @@ public class MemtableReclaimTest extends CQLTester
                 assertTrue("Memtable from independent table should have been discarded", waitUntil(() -> discards.get() > prevDiscards, 2000));
                 System.out.println("discards: " + discards.get());
 
-                long usedOnHeapAfter = AbstractAllocatorMemtable.MEMORY_POOL.onHeap.used();
-                long usedOffHeapAfter = AbstractAllocatorMemtable.MEMORY_POOL.offHeap.used();
+                Memtable.MemoryUsage usedAfter = memoryUsage(memtables, keyspace, table1, table2);
+                long usedOnHeapAfter = usedAfter.ownsOnHeap;
+                long usedOffHeapAfter = usedAfter.ownsOffHeap;
                 System.out.println("Total on " + FBUtilities.prettyPrintMemory(usedOnHeapAfter) + " off " + FBUtilities.prettyPrintMemory(usedOffHeapAfter));
                 assertEquals(usedOffHeap - usage2.ownsOffHeap, usedOffHeapAfter, 100000.0);
                 assertEquals(usedOnHeap - usage2.ownsOnHeap, usedOnHeapAfter, 100000.0);
@@ -122,11 +127,22 @@ public class MemtableReclaimTest extends CQLTester
         assertTrue("Memtables should have been discarded after opOrder release", waitUntil(() -> discards.get() >= discardsBeforeRelease + REPS, 2000));
         System.out.println("discards: " + discards.get());
 
-        long usedOnHeapAfter = AbstractAllocatorMemtable.MEMORY_POOL.onHeap.used();
-        long usedOffHeapAfter = AbstractAllocatorMemtable.MEMORY_POOL.offHeap.used();
+        Memtable.MemoryUsage usedAfter = memoryUsage(memtables, keyspace, table1, table2);
+        long usedOnHeapAfter = usedAfter.ownsOnHeap;
+        long usedOffHeapAfter = usedAfter.ownsOffHeap;
         System.out.println("Total on " + FBUtilities.prettyPrintMemory(usedOnHeapAfter) + " off " + FBUtilities.prettyPrintMemory(usedOffHeapAfter));
         assertEquals(usedOffHeap - usage1.ownsOffHeap, usedOffHeapAfter, 100000.0);
         assertEquals(usedOnHeap - usage1.ownsOnHeap, usedOnHeapAfter, 100000.0);
+    }
+
+    private Memtable.MemoryUsage memoryUsage(Set<Memtable> memtables, String keyspace, String... tables)
+    {
+        for (String table : tables)
+            getColumnFamilyStore(keyspace, table).getAllMemtables().forEach(memtables::add);
+        Memtable.MemoryUsage usage = Memtable.newMemoryUsage();
+        for (Memtable memtable : memtables)
+            memtable.addMemoryUsageTo(usage);
+        return usage;
     }
 
     private boolean waitUntil(BooleanSupplier check, long millis) throws InterruptedException
