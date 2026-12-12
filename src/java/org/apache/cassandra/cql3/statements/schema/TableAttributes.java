@@ -93,6 +93,14 @@ public final class TableAttributes extends PropertyDefinitions
                                                  + "; set storage_compatibility_mode to UPGRADING or NONE");
         }
 
+        for (Option option : new Option[]{ ALLOW_AUTO_SNAPSHOT, INCREMENTAL_BACKUPS })
+        {
+            if (hasOption(option) && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1)
+                throw new ConfigurationException(option + " option is not supported while storage_compatibility_mode is "
+                                                 + DatabaseDescriptor.getStorageCompatibilityMode()
+                                                 + "; set storage_compatibility_mode to UPGRADING or NONE");
+        }
+
         build(TableParams.builder(keyspace)).validate();
     }
 
