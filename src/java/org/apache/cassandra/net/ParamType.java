@@ -112,4 +112,42 @@ public enum ParamType
         return id < idToTypeMap.length ? idToTypeMap[id] : null;
     }
 
+    /**
+     * DataStax 4.0 ({@link MessagingService#VERSION_DS_10} to {@link MessagingService#VERSION_DS_12}) has
+     * {@link #TRACE_KEYSPACE} and {@link #REQUEST_VERB_NAME} at ids 8 and 9, the ids of {@link #TOMBSTONE_FAIL} and
+     * {@link #TOMBSTONE_WARNING} here, which it doesn't know.
+     */
+    static boolean isDataStax40(int version)
+    {
+        return version >= MessagingService.VERSION_DS_10 && version < MessagingService.VERSION_DS_20;
+    }
+
+    /**
+     * The id of this param at the given messaging version.
+     */
+    int id(int version)
+    {
+        if (isDataStax40(version))
+        {
+            if (this == TRACE_KEYSPACE)
+                return TOMBSTONE_FAIL.id;
+            if (this == REQUEST_VERB_NAME)
+                return TOMBSTONE_WARNING.id;
+        }
+        return id;
+    }
+
+    @Nullable
+    static ParamType lookUpById(int id, int version)
+    {
+        if (isDataStax40(version))
+        {
+            if (id == TOMBSTONE_FAIL.id)
+                return TRACE_KEYSPACE;
+            if (id == TOMBSTONE_WARNING.id)
+                return REQUEST_VERB_NAME;
+        }
+        return lookUpById(id);
+    }
+
 }
