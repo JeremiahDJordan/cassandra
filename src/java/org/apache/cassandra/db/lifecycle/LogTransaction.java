@@ -420,7 +420,8 @@ final class LogTransaction extends AbstractLogTransaction
         @Override
         public void commit()
         {
-            if (onlineTxn && DatabaseDescriptor.supportsSSTableReadMeter())
+            // drain closes the system keyspace to mutations after stopping the read meter writes
+            if (onlineTxn && DatabaseDescriptor.supportsSSTableReadMeter() && !SSTableReader.isReadMeterSyncStopped())
                 SystemKeyspace.clearSSTableReadMeter(desc.ksname, desc.cfname, desc.id);
 
             synchronized (lock)

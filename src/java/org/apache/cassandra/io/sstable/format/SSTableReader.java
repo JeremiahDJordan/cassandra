@@ -33,6 +33,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -48,6 +49,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Iterables;
 import com.google.common.util.concurrent.RateLimiter;
+import com.google.common.util.concurrent.Runnables;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -191,6 +193,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     }
 
     private static final RateLimiter meterSyncThrottle = RateLimiter.create(100.0);
+    private static volatile boolean meterSyncStopped;
 
     public static final Comparator<SSTableReader> maxTimestampAscending = Comparator.comparingLong(SSTableReader::getMaxTimestamp);
     public static final Comparator<SSTableReader> maxTimestampDescending = maxTimestampAscending.reversed();
@@ -2036,7 +2039,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
 
         void maybePersistSSTableReadMeter()
         {
-            if (obsoletion == null && DatabaseDescriptor.getSStableReadRatePersistenceEnabled())
+            if (obsoletion == null && !meterSyncStopped && DatabaseDescriptor.getSStableReadRatePersistenceEnabled())
             {
                 meterSyncThrottle.acquire();
                 SystemKeyspace.persistSSTableReadMeter(desc.ksname, desc.cfname, desc.id, readMeter);
@@ -2326,6 +2329,33 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
             throw new RuntimeException(newDescriptor + " is corrupt, can't import", t);
         }
         return reader;
+    }
+
+    /**
+     * Stops the writes of the read meters to system.sstable_activity: no sync or removal of an obsolete sstable's row
+     * starts afterwards. Waits for a sync already running on the sync executor.
+     */
+    public static void stopReadMeterSync(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
+    {
+        meterSyncStopped = true;
+        if (syncExecutor == null)
+            return;
+        try
+        {
+            syncExecutor.submit(Runnables.doNothing()).get(timeout, unit);
+        }
+        catch (ExecutionException e)
+        {
+            throw new AssertionError(e);
+        }
+    }
+
+    /**
+     * Whether the read meters are no longer written to system.sstable_activity, see {@link #stopReadMeterSync}.
+     */
+    public static boolean isReadMeterSyncStopped()
+    {
+        return meterSyncStopped;
     }
 
     public static void shutdownBlocking(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
