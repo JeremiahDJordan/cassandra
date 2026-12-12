@@ -120,6 +120,42 @@ Cassandra 4.0.21.
     - Move every node to NONE before upgrading to DataStax 5.0. cassandra.yaml leaves storage_compatibility_mode
       unset; if it sets NONE, set HCD_1 for the first start on DataStax 5.0.
 
+UPGRADING FROM DSE 5.1, 6.8 AND 6.9
+===================================
+
+    - Before the first node is upgraded, in one rolling restart of the DSE nodes: turn NodeSync off on DSE 6.8 and 6.9
+      (`nodesync: {enabled: false}` in cassandra.yaml), as it sends DSE's own messages to the other nodes, and with
+      internode encryption set enable_legacy_ssl_storage_port: true in server_encryption_options on DSE 6.9 nodes.
+      DSE 5.1 and 6.8 take encrypted connections only on ssl_storage_port, so set it on every upgraded node too.
+    - Before the first node is upgraded, save the definitions (`DESCRIBE MATERIALIZED VIEW`) of the materialized views
+      created on DSE 6.7 or later (version 1 in system_schema.views) and drop them; create no views on DSE nodes until
+      every node runs this release, then create them again with enable_materialized_views: true in cassandra.yaml. A
+      node doesn't start while its schema has such a view, including a node of an earlier DataStax 4.0 release
+      upgraded from DSE. Recreated views need IS NOT NULL on every primary key column, and a view with more than one
+      column outside the base table's primary key in its primary key, or restricting such columns other than with IS
+      NOT NULL, needs another design. Views created on DSE 5.1 or 6.0, or with
+      -Dcassandra.mv.create_legacy_schema=true, are not affected.
+    - Stop each DSE node for its upgrade with `nodetool disablebinary` and `nodetool replaybatchlog`, wait until
+      `nodetool listendpointspendinghints` lists no hints (a DSE 5.1 node keeps its hints for upgraded nodes, see
+      below), then `nodetool drain`, stop it, and move the files in its commit log directory elsewhere: this release
+      doesn't replay DSE's commit log segments, and after the drain they hold nothing that isn't in sstables.
+    - Keep each node's data center and rack: a node doesn't start with another data center or rack than it ran with.
+      This release has no DSE snitch (DseSimpleSnitch, DseDelegateSnitch): move a node on one to
+      GossipingPropertyFileSnitch, with dc and rack in cassandra-rackdc.properties set to those `nodetool info` shows
+      on DSE, for example Cassandra and rack1 for a Cassandra-only node under DseSimpleSnitch.
+    - Start from this release's cassandra.yaml and carry over the cluster's settings (cluster name, directories,
+      num_tokens or initial_token, seeds, encryption), leaving out DSE-only keys such as nodesync, continuous_paging,
+      tpc_cores and aggregated_request_timeout_in_ms, and DSE classes such as DseAuthenticator, DseAuthorizer and
+      DseRoleManager: a node doesn't start with a key it doesn't know ("Invalid yaml. Please remove properties [...]
+      from your cassandra.yaml") or a class this release doesn't have.
+    - While DSE 6.9 and upgraded nodes run together, the DSE 6.9 nodes log an ERROR from OutboundHandshakeHandler
+      when they connect to an upgraded node:
+          Peer /10.0.0.2:7000 has a version (102) that is incompatible with the version this node can handle (1536)
+      It is harmless: the nodes go on to connect on a version they share.
+    - Once every node runs this release, turn enable_legacy_ssl_storage_port off on each node. After upgrading from
+      DSE 5.1, also run `nodetool repair -full -pr` on every node, one at a time: a DSE 5.1 node delivers hints only to
+      nodes that gossip its schema version, so it holds the hints for upgraded nodes until it is upgraded itself.
+
 4.0.22
 ======
 
