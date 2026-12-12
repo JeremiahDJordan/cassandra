@@ -447,9 +447,7 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
         switch (state.getKey())
         {
             case INTERNAL_ADDRESS_AND_PORT:
-                // DSE sends only out this value as a storage port thus it doesn't contain the address part
-                // If such a state has been saved into the gossip state we cannot read the address out of it
-                // instead we map it to STORAGE_PORT
+                // a value without an address part maps to STORAGE_PORT alone
                 values = splitAddressAndPort(vv);
                 if (values.length > 1)
                     return Map.of(ApplicationState.values()[7], VersionedValue.unsafeMakeVersionedValue(values[0], vv.version),
@@ -457,9 +455,7 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
                 else
                     return Map.of(ApplicationState.values()[17], VersionedValue.unsafeMakeVersionedValue(vv.value, vv.version));
             case NATIVE_ADDRESS_AND_PORT:
-                // DSE sends only out this value as a native transport port thus it doesn't contain the address part
-                // If such a state has been saved into the gossip state we cannot read the address out of it
-                // instead we map it to NATIVE_TRANSPORT_PORT
+                // a value without an address part
                 values = splitAddressAndPort(vv);
                 if (values.length > 1)
                     return Map.of(ApplicationState.values()[15], VersionedValue.unsafeMakeVersionedValue(values[1], vv.version));
@@ -517,14 +513,9 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
                     logger.trace("Storing the key to state {}({}) with value of {}", state.getKey(), state.getKey().ordinal(), vv);
                 switch (state.getKey().ordinal())
                 {
-                    case 15: // NATIVE_TRANSPORT_PORT --> NATIVE_ADDRESS_AND_PORT
-                        filteredStates.put(ApplicationState.NATIVE_ADDRESS_AND_PORT, vv);
-                        break;
+                    case 15: // NATIVE_TRANSPORT_PORT, a bare port: the address comes from RPC_ADDRESS
                     case 16: // NATIVE_TRANSPORT_PORT_SSL
-                        break;
-                    case 17: // STORAGE_PORT --> INTERNAL_ADDRESS_AND_PORT
-                        filteredStates.put(ApplicationState.INTERNAL_ADDRESS_AND_PORT, vv);
-                        break;
+                    case 17: // STORAGE_PORT, a bare port: the address comes from INTERNAL_IP
                     case 18: // STORAGE_PORT_SSL
                     case 19: // JMX_PORT
                     case 20: // SCHEMA_COMPATIBILITY_VERSION
@@ -547,8 +538,23 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
                 if (localState != null)
                     filteredStates.put(localState, state.getValue());
             }
-            return filteredStates;
+            states = filteredStates;
         }
-        return states;
+        // a bare port relayed by a 4.0 node that stored a legacy port state as an address
+        boolean nativePortOnly = isPortOnly(states.get(ApplicationState.NATIVE_ADDRESS_AND_PORT));
+        boolean internalPortOnly = isPortOnly(states.get(ApplicationState.INTERNAL_ADDRESS_AND_PORT));
+        if (!nativePortOnly && !internalPortOnly)
+            return states;
+        Map<ApplicationState, VersionedValue> filteredStates = new EnumMap<>(states);
+        if (nativePortOnly)
+            filteredStates.remove(ApplicationState.NATIVE_ADDRESS_AND_PORT);
+        if (internalPortOnly)
+            filteredStates.remove(ApplicationState.INTERNAL_ADDRESS_AND_PORT);
+        return filteredStates;
+    }
+
+    private static boolean isPortOnly(VersionedValue vv)
+    {
+        return vv != null && vv.value.indexOf(':') < 0;
     }
 }

@@ -323,6 +323,8 @@ public class EndpointStateTest
     public void testFilterIncomingStates_30()
     {
         Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(DSE__INTERNAL_IP, VersionedValue.unsafeMakeVersionedValue("10.0.0.1", 1));
+        states.put(ApplicationState.RPC_ADDRESS, VersionedValue.unsafeMakeVersionedValue("127.0.0.3", 1));
         states.put(DSE__NATIVE_TRANSPORT_PORT, VersionedValue.unsafeMakeVersionedValue("9042", 1));
         states.put(DSE__STORAGE_PORT, VersionedValue.unsafeMakeVersionedValue("7000", 1));
         states.put(DSE__DISK_USAGE, VersionedValue.unsafeMakeVersionedValue("u:0.5", 1));
@@ -331,10 +333,25 @@ public class EndpointStateTest
 
         Map<ApplicationState, VersionedValue> filtered = EndpointStateSerializer.filterIncomingStates(states, MessagingService.VERSION_30);
 
-        assertEquals("9042", filtered.get(ApplicationState.NATIVE_ADDRESS_AND_PORT).value);
-        assertEquals("7000", filtered.get(ApplicationState.INTERNAL_ADDRESS_AND_PORT).value);
+        assertEquals("10.0.0.1", filtered.get(ApplicationState.INTERNAL_IP).value);
+        assertEquals("127.0.0.3", filtered.get(ApplicationState.RPC_ADDRESS).value);
         assertEquals("u:0.5", filtered.get(ApplicationState.DISK_USAGE).value);
+        assertFalse(filtered.containsKey(ApplicationState.NATIVE_ADDRESS_AND_PORT));
+        assertFalse(filtered.containsKey(ApplicationState.INTERNAL_ADDRESS_AND_PORT));
         assertEquals(3, filtered.size());
+    }
+
+    @Test
+    public void testFilterIncomingPortOnlyStates()
+    {
+        VersionedValue dc = valueFactory.datacenter("datacenter1");
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.DC, dc);
+        states.put(ApplicationState.NATIVE_ADDRESS_AND_PORT, VersionedValue.unsafeMakeVersionedValue("9042", 1));
+        states.put(ApplicationState.INTERNAL_ADDRESS_AND_PORT, VersionedValue.unsafeMakeVersionedValue("7000", 1));
+
+        assertEquals(Map.of(ApplicationState.DC, dc), EndpointStateSerializer.filterIncomingStates(states, MessagingService.VERSION_DS_12));
+        assertEquals(Map.of(ApplicationState.DC, dc), EndpointStateSerializer.filterIncomingStates(states, MessagingService.VERSION_40));
     }
 
     @Test
