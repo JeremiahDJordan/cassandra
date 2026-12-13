@@ -33,7 +33,10 @@ import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.IMutation;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.WriteType;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
@@ -112,6 +115,7 @@ public class WriteResponseHandlerTest
         SchemaLoader.createKeyspace("Foo", KeyspaceParams.nts("datacenter1", 3, "datacenter2", 3), SchemaLoader.standardCFMD("Foo", "Bar"));
         ks = Keyspace.open("Foo");
         cfs = ks.getColumnFamilyStore("Bar");
+        SchemaLoader.createKeyspace("Foo2", KeyspaceParams.nts("datacenter2", 3), SchemaLoader.standardCFMD("Foo2", "Bar"));
     }
 
     @Before
@@ -296,6 +300,53 @@ public class WriteResponseHandlerTest
         assertEquals(startingCountForIdealCLWriteLatency, ks.metric.idealCLWriteLatency.totalLatency.getCount());
     }
 
+    /**
+     * Validate that a hint written for a CL.ANY write doesn't count towards the ideal CL, with no replicas in the
+     * coordinator's datacenter
+     */
+    @Test
+    public void idealCLDoesNotCountHintForAnyWrite() throws Throwable
+    {
+        Keyspace remoteKs = Keyspace.open("Foo2");
+        long startingCount = remoteKs.metric.idealCLWriteLatency.latency.getCount();
+        long startingFailures = remoteKs.metric.writeFailedIdealCL.getCount();
+        EndpointsForToken remoteTargets = EndpointsForToken.of(targets.token(), targets.get(3), targets.get(4), targets.get(5));
+        AbstractWriteResponseHandler<IMutation> awr = remoteKs.getReplicationStrategy().getWriteResponseHandler(ReplicaPlans.forWrite(remoteKs, ConsistencyLevel.ANY, (cm) -> remoteTargets, (cm) -> pending, Epoch.FIRST, Predicates.alwaysTrue(), ReplicaPlans.writeAll),
+                                                                                                             null, WriteType.SIMPLE, null, Dispatcher.RequestTime.forImmediateExecution(), ConsistencyLevel.EACH_QUORUM);
+
+        //The first replica is down and gets a hint
+        awr.expired();
+        Mutation mutation = new RowUpdateBuilder(remoteKs.getColumnFamilyStore("Bar").metadata(), 0, "key").clustering("c").add("val", "v").build();
+        StorageProxy.submitHint(mutation, remoteTargets.get(0), awr).get();
+        awr.get();
+
+        awr.onResponse(createDummyMessage(4));
+        awr.onResponse(createDummyMessage(5));
+
+        assertEquals(startingFailures, remoteKs.metric.writeFailedIdealCL.getCount());
+        assertEquals(startingCount + 1, remoteKs.metric.idealCLWriteLatency.latency.getCount());
+    }
+
+    /**
+     * Validate that a replica known to be down when a logged batch is written counts towards the ideal CL
+     */
+    @Test
+    public void failedIdealCLIncrementsStatForBatchWithDownReplica()
+    {
+        Keyspace remoteKs = Keyspace.open("Foo2");
+        long startingFailures = remoteKs.metric.writeFailedIdealCL.getCount();
+        EndpointsForToken remoteTargets = EndpointsForToken.of(targets.token(), targets.get(3), targets.get(4), targets.get(5));
+        AbstractWriteResponseHandler<?> wrapped = remoteKs.getReplicationStrategy().getWriteResponseHandler(ReplicaPlans.forWrite(remoteKs, ConsistencyLevel.ONE, (cm) -> remoteTargets, (cm) -> pending, Epoch.FIRST, Predicates.alwaysTrue(), ReplicaPlans.writeAll),
+                                                                                                         null, WriteType.BATCH, null, Dispatcher.RequestTime.forImmediateExecution(), ConsistencyLevel.EACH_QUORUM);
+        AbstractWriteResponseHandler awr = new BatchlogResponseHandler<>(wrapped, 1, new BatchlogResponseHandler.BatchlogCleanup(1, () -> {}), Dispatcher.RequestTime.forImmediateExecution());
+
+        //The first replica is down
+        awr.expired();
+        awr.onResponse(createDummyMessage(4));
+        awr.onFailure(targets.get(5).endpoint(), RequestFailure.TIMEOUT);
+
+        assertEquals(startingFailures + 1, remoteKs.metric.writeFailedIdealCL.getCount());
+    }
 
     private static AbstractWriteResponseHandler createWriteResponseHandler(ConsistencyLevel cl, ConsistencyLevel ideal)
     {
