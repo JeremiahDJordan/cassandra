@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.cql3.validation.entities;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -1518,5 +1519,19 @@ public class FrozenCollectionsTest extends CQLTester
         flush();
 
         assertRows(execute("SELECT s FROM %s WHERE k = 0"), row(set(largeText, "v1", "v2")));
+    }
+
+    @Test
+    public void testLiteralWithRepeatedOrEqualElements() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, m frozen<map<text, text>>, d frozen<map<decimal, text>>, s frozen<set<decimal>>)");
+
+        // A repeated map key keeps its last value; equal keys and elements keep their first form.
+        for (int k = 0; k < 20; k++)
+        {
+            execute("INSERT INTO %s (k, m, d, s) VALUES (" + k + ", {'a': 'x', 'a': 'y'}, {1.1: 'x', 1.10: 'y'}, {1.1, 1.10})");
+            assertRows(execute("SELECT m, d, s FROM %s WHERE k = ?", k),
+                       row(map("a", "y"), map(new BigDecimal("1.1"), "y"), set(new BigDecimal("1.1"))));
+        }
     }
 }
