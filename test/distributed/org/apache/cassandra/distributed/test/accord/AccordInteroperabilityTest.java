@@ -19,6 +19,7 @@
 package org.apache.cassandra.distributed.test.accord;
 
 import java.io.IOException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 import org.assertj.core.api.Assertions;
@@ -35,6 +36,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.service.accord.IAccordService;
 import org.apache.cassandra.utils.AssertionUtils;
 
+import static org.apache.cassandra.Util.spinAssertEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.fail;
 
@@ -80,7 +82,7 @@ public class AccordInteroperabilityTest extends AccordTestBase
     {
         int startingReadCount = getAccordReadCount(coordinatorIndex);
         Object[][] result = query.apply(key);
-        assertEquals("Accord reads", expectedAccordReadCount, getAccordReadCount(coordinatorIndex) - startingReadCount);
+        spinAssertEquals("Accord reads", expectedAccordReadCount, () -> getAccordReadCount(coordinatorIndex) - startingReadCount, 10, TimeUnit.SECONDS);
         return result;
     }
 
@@ -88,7 +90,7 @@ public class AccordInteroperabilityTest extends AccordTestBase
     {
         int startingWriteCount = getAccordWriteCount(coordinatorIndex);
         Object[][] result = query.apply(key);
-        assertEquals("Accord writes", expectedAccordWriteCount, getAccordWriteCount(coordinatorIndex) - startingWriteCount);
+        spinAssertEquals("Accord writes", expectedAccordWriteCount, () -> getAccordWriteCount(coordinatorIndex) - startingWriteCount, 10, TimeUnit.SECONDS);
         return result;
     }
 

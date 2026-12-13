@@ -117,9 +117,9 @@ public class AccordTimestampPreservationTest extends AccordTestBase
     public void testMutationPreservesTimestamp() throws Exception
     {
         test(createTables(ACCORD_TABLE_FMT, qualifiedAccordTableName), cluster -> {
-            long startCount = getAccordCoordinateCount();
+            int startCount = getAccordWriteCount();
             coordinator.executeWithResult(insertCQL(qualifiedAccordTableName, PKEY1, VALUE), ALL);
-            assertEquals(startCount + 1, getAccordWriteCount());
+            spinAssertEquals(startCount + 1, () -> getAccordWriteCount());
             int id = 1;
             for (IInvokableInstance instance : cluster)
             {
