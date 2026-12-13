@@ -182,6 +182,10 @@ public class AccordCoordinatorMetrics
         fastPathToTotal = new RatioGaugeSet(fastPaths, RatioGaugeSet.sum(ephemeral, fastPaths, mediumPaths, slowPaths), coordinator, FAST_PATH_TO_TOTAL + ".%s");
     }
 
+    public static void touch()
+    {
+    }
+
     @Override
     public String toString()
     {
