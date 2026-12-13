@@ -138,7 +138,7 @@ public enum ParamType
         if (MessagingService.isVersion60OrLater(version))
             return this == SNAPSHOT_RANGES ? -1 : id;
 
-        boolean dataStax40 = isDataStax40(version);
+        boolean dataStax40 = MessagingService.isDataStax40(version);
         switch (this)
         {
             case TRACE_KEYSPACE:
@@ -172,7 +172,7 @@ public enum ParamType
             count--;
         if (params.containsKey(WRITE_TOMBSTONE_WARN))
             count--;
-        if (isDataStax40(version))
+        if (MessagingService.isDataStax40(version))
         {
             if (params.containsKey(TOMBSTONE_FAIL))
                 count--;
@@ -189,9 +189,12 @@ public enum ParamType
     @Nullable
     static ParamType lookUpById(int id, int version)
     {
+        if (id < 0)
+            throw new IllegalArgumentException("ParamType id must be non-negative (got " + id + ')');
+
         if (!MessagingService.isVersion60OrLater(version))
         {
-            boolean dataStax40 = isDataStax40(version);
+            boolean dataStax40 = MessagingService.isDataStax40(version);
             if (id == (dataStax40 ? DS_40_TRACE_KEYSPACE_ID : DS_50_TRACE_KEYSPACE_ID))
                 return TRACE_KEYSPACE;
             if (id == (dataStax40 ? DS_40_REQUEST_VERB_NAME_ID : DS_50_REQUEST_VERB_NAME_ID))
@@ -201,24 +204,6 @@ public enum ParamType
         {
             return null;
         }
-        return lookUpById(id);
-    }
-
-    /**
-     * Whether the given messaging version is DataStax 4.0's ({@link MessagingService#VERSION_DS_10} to
-     * {@link MessagingService#VERSION_DS_12}).
-     */
-    private static boolean isDataStax40(int version)
-    {
-        return version >= MessagingService.VERSION_DS_10 && version < MessagingService.VERSION_DS_20;
-    }
-
-    @Nullable
-    static ParamType lookUpById(int id)
-    {
-        if (id < 0)
-            throw new IllegalArgumentException("ParamType id must be non-negative (got " + id + ')');
-
         return id < idToTypeMap.length ? idToTypeMap[id] : null;
     }
 

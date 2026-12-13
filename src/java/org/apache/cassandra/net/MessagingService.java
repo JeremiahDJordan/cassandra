@@ -360,7 +360,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     {
         if (version < VERSION_50)
             return false;
-        if (version >= VERSION_DS_10 && version < VERSION_DS_20)
+        if (isDataStax40(version))
             return false;
         return version != VERSION_DSE_68;
     }
@@ -389,7 +389,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
      */
     public static boolean supportsPaxosV2(int version)
     {
-        return version >= VERSION_40 && !(version >= VERSION_DS_10 && version < VERSION_DS_20) && version != VERSION_DSE_68;
+        return version >= VERSION_40 && !isDataStax40(version) && version != VERSION_DSE_68;
     }
 
     /**
@@ -462,6 +462,14 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public static boolean isDataStax(int version)
     {
         return version >= VERSION_DS_10 && version != VERSION_DSE_68;
+    }
+
+    /**
+     * @return {@code true} if {@code version} is {@link #VERSION_DS_10}, {@link #VERSION_DS_11} or {@link #VERSION_DS_12}
+     */
+    public static boolean isDataStax40(int version)
+    {
+        return version >= VERSION_DS_10 && version < VERSION_DS_20;
     }
 
     /**

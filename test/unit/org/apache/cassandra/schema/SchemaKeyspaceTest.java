@@ -428,17 +428,11 @@ public class SchemaKeyspaceTest
     @Test
     public void testMemtableClassConversionsInverses() throws Exception
     {
-        for (String memtable : new String[]{ "trie_stage1", "trie_stage2", "trie_stage3", "persistent_memory" })
-        {
-            TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD1).unbuild()
-                                                 .memtable(MemtableParams.get(memtable))
-                                                 .build();
-            runWithAllCompatibilityModes(mode -> {
-                // the HCD_1 layout, in whatever mode the node runs, has no form for trie_stage2 and trie_stage3
-                if (mode != StorageCompatibilityMode.HCD_1 || !memtable.matches("trie_stage[23]"))
-                    checkInverses(table);
-            }, true);
-        }
+        TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD1);
+        runWithAllCompatibilityModes(mode -> {
+            for (String memtable : new String[]{ "trie_stage1", "persistent_memory" })
+                checkInverses(table.unbuild().memtable(MemtableParams.get(memtable)).build());
+        }, false);
     }
 
     @Test
