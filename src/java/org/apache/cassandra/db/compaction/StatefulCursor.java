@@ -39,7 +39,6 @@ import static org.apache.cassandra.db.rows.Cell.INVALID_DELETION_TIME;
 import static org.apache.cassandra.db.rows.Cell.NO_DELETION_TIME;
 import static org.apache.cassandra.db.rows.Cell.NO_TTL;
 import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.CELL_END;
-import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.CELL_HEADER_START;
 import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.CELL_VALUE_START;
 import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.UNFILTERED_END;
 import static org.apache.cassandra.io.sstable.SSTableCursorReader.State.isState;
@@ -161,28 +160,6 @@ class StatefulCursor extends SSTableCursorReader
         PartitionDescriptor temp = currPartition;
         currPartition = prevPartition;
         prevPartition = temp;
-    }
-
-    public int skipUnfiltered()
-    {
-        if (isState(state(), CELL_HEADER_START | CELL_VALUE_START | CELL_END))
-            return super.skipRowCells(unfiltered().dataStart(), unfiltered().size(), false);
-
-        return super.skipUnfiltered(false);
-    }
-
-    public int skipStaticRow()
-    {
-        if (isState(state(), CELL_HEADER_START | CELL_VALUE_START | CELL_END))
-            return super.skipRowCells(unfiltered().dataStart(), unfiltered().size(), false);
-
-        return super.skipStaticRow(false);
-    }
-
-    /** @see SSTableCursorReader#rewindRowCells(UnfilteredDescriptor, boolean) */
-    public int rewindRowCells(boolean isStatic)
-    {
-        return super.rewindRowCells(unfiltered, isStatic);
     }
 
     @Override
