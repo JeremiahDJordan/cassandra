@@ -201,7 +201,7 @@ public class LogbackLoggingSupport implements LoggingSupport
 
         protected boolean changeDetected(long now)
         {
-            if (SecurityThreadGroup.isSecuredThread())
+            if (SecurityThreadGroup.initializeSecuredThread())
                 return false;
             return super.changeDetected(now);
         }
