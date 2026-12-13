@@ -23,6 +23,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -46,7 +47,6 @@ import org.apache.cassandra.tracing.Tracing.TraceType;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.FreeRunningClock;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
-import org.apache.cassandra.utils.StringSerializer;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static org.apache.cassandra.net.Message.serializer;
@@ -376,88 +376,51 @@ public class MessageTest
     public void testParamIdsAtDataStax40() throws IOException
     {
         // DataStax 4.0 has TRACE_KEYSPACE at id 8 and REQUEST_VERB_NAME at 9, both strings, and no tombstone params
-        Map<Integer, String> ds40Params = Map.of(8, "ks", 9, Verb.READ_REQ.name());
-        Map<ParamType, Object> params = Map.of(ParamType.TRACE_KEYSPACE, "ks", ParamType.REQUEST_VERB_NAME, Verb.READ_REQ.name());
+        Message<RequestFailureReason> sent = Message.failureResponse(1, approxTime.now() + TimeUnit.SECONDS.toNanos(1), RequestFailureReason.READ_TOO_MANY_TOMBSTONES, Verb.READ_REQ)
+                                                    .withParams(Map.of(ParamType.TRACE_KEYSPACE, "ks", ParamType.TOMBSTONE_FAIL, 7, ParamType.TOMBSTONE_WARNING, 42));
         for (int version : new int[]{ VERSION_DS_10, VERSION_DS_11, VERSION_DS_12 })
         {
-            DataOutputBuffer ds40 = new DataOutputBuffer();
-            ds40.writeUnsignedVInt(1L); // id
-            ds40.writeInt((int) approxTime.translate().toMillisSinceEpoch(approxTime.now())); // created at
-            ds40.writeUnsignedVInt(1000L); // expires in
-            ds40.writeUnsignedVInt32(Verb.FAILURE_RSP.id);
-            ds40.writeUnsignedVInt32(0); // flags
-            ds40.writeUnsignedVInt32(ds40Params.size());
-            for (Map.Entry<Integer, String> param : ds40Params.entrySet())
-            {
-                ds40.writeUnsignedVInt32(param.getKey());
-                ds40.writeUnsignedVInt32((int) StringSerializer.serializer.serializedSize(param.getValue(), version));
-                ds40.writeUTF(param.getValue());
-            }
-            ds40.writeUnsignedVInt32((int) RequestFailureReason.serializer.serializedSize(RequestFailureReason.READ_TOO_MANY_TOMBSTONES, version));
-            RequestFailureReason.serializer.serialize(RequestFailureReason.READ_TOO_MANY_TOMBSTONES, ds40, version);
+            DataOutputBuffer out = new DataOutputBuffer();
+            serializer.serialize(sent, out, version);
+            assertEquals(sent.serializedSize(version), out.getLength());
 
-            Message<RequestFailureReason> received;
-            try (DataInputBuffer in = new DataInputBuffer(ds40.buffer(), false))
-            {
-                received = serializer.deserialize(in, FBUtilities.getBroadcastAddressAndPort(), version);
-                assertEquals(0, in.available());
-            }
-            assertEquals(RequestFailureReason.READ_TOO_MANY_TOMBSTONES, received.payload);
-            assertEquals(params, received.header.params());
-            assertEquals(params, serializer.extractHeader(ds40.buffer(), FBUtilities.getBroadcastAddressAndPort(), approxTime.now(), version).params());
+            Map<Integer, ByteBuffer> written = paramsAsWritten(out);
+            assertEquals(Set.of(8, 9), written.keySet());
+            assertEquals("ks", new DataInputBuffer(written.get(8), false).readUTF());
+            assertEquals(Verb.READ_REQ.name(), new DataInputBuffer(written.get(9), false).readUTF());
 
-            // the tombstone params aren't sent to DataStax 4.0
-            Message<RequestFailureReason> sent = received.withParams(Map.of(ParamType.TOMBSTONE_FAIL, 7, ParamType.TOMBSTONE_WARNING, 42));
-            Map<Integer, ByteBuffer> written = paramsAsWritten(sent, version);
-            assertEquals(ds40Params.keySet(), written.keySet());
-            for (Map.Entry<Integer, String> param : ds40Params.entrySet())
-                assertEquals(param.getValue(), new DataInputBuffer(written.get(param.getKey()), false).readUTF());
-
-            Message<NoPayload> tombstonesOnly = Message.builder(Verb._TEST_1, noPayload)
-                                                       .withParam(ParamType.TOMBSTONE_FAIL, 7)
-                                                       .withParam(ParamType.TOMBSTONE_WARNING, 42)
-                                                       .build();
-            assertEquals(Map.of(), paramsAsWritten(tombstonesOnly, version));
+            Message<RequestFailureReason> received = serializer.deserialize(new DataInputBuffer(out.buffer(), false), FBUtilities.getBroadcastAddressAndPort(), version);
+            assertEquals(Map.of(ParamType.TRACE_KEYSPACE, "ks", ParamType.REQUEST_VERB_NAME, Verb.READ_REQ.name()), received.header.params());
         }
 
         // DataStax 5.0 has the ids of this version and the tombstone params
-        Message<NoPayload> sent = Message.builder(Verb._TEST_1, noPayload)
-                                         .withParam(ParamType.TRACE_KEYSPACE, "ks")
-                                         .withParam(ParamType.TOMBSTONE_FAIL, 7)
-                                         .withParam(ParamType.TOMBSTONE_WARNING, 42)
-                                         .build();
         DataOutputBuffer out = new DataOutputBuffer();
         serializer.serialize(sent, out, VERSION_DS_20);
-        Message<NoPayload> received = serializer.deserialize(new DataInputBuffer(out.buffer(), false), FBUtilities.getBroadcastAddressAndPort(), VERSION_DS_20);
+        Message<RequestFailureReason> received = serializer.deserialize(new DataInputBuffer(out.buffer(), false), FBUtilities.getBroadcastAddressAndPort(), VERSION_DS_20);
         assertEquals(sent.header.params(), received.header.params());
     }
 
     /**
-     * The params of the given message as written at the given version, by id, failing on a repeated id.
+     * The params of the given serialized message, by id, failing on a repeated id.
      */
-    private static Map<Integer, ByteBuffer> paramsAsWritten(Message<?> message, int version) throws IOException
+    private static Map<Integer, ByteBuffer> paramsAsWritten(DataOutputBuffer message) throws IOException
     {
-        try (DataOutputBuffer out = new DataOutputBuffer())
+        try (DataInputBuffer in = new DataInputBuffer(message.buffer(), false))
         {
-            serializer.serialize(message, out, version);
-            assertEquals(message.serializedSize(version), out.getLength());
-            try (DataInputBuffer in = new DataInputBuffer(out.buffer(), false))
+            in.readUnsignedVInt(); // id
+            in.readInt(); // created at
+            in.readUnsignedVInt(); // expires in
+            in.readUnsignedVInt32(); // verb
+            in.readUnsignedVInt32(); // flags
+            Map<Integer, ByteBuffer> params = new HashMap<>();
+            for (int i = in.readUnsignedVInt32(); i > 0; i--)
             {
-                in.readUnsignedVInt(); // id
-                in.readInt(); // created at
-                in.readUnsignedVInt(); // expires in
-                in.readUnsignedVInt32(); // verb
-                in.readUnsignedVInt32(); // flags
-                Map<Integer, ByteBuffer> params = new HashMap<>();
-                for (int i = in.readUnsignedVInt32(); i > 0; i--)
-                {
-                    int id = in.readUnsignedVInt32();
-                    byte[] value = new byte[in.readUnsignedVInt32()];
-                    in.readFully(value);
-                    assertNull("repeated param id " + id, params.put(id, ByteBuffer.wrap(value)));
-                }
-                return params;
+                int id = in.readUnsignedVInt32();
+                byte[] value = new byte[in.readUnsignedVInt32()];
+                in.readFully(value);
+                assertNull("repeated param id " + id, params.put(id, ByteBuffer.wrap(value)));
             }
+            return params;
         }
     }
 

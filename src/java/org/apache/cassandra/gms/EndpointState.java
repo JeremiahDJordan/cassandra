@@ -555,7 +555,7 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
         size += TypeSizes.sizeof(states.size());
         for (Map.Entry<ApplicationState, VersionedValue> state : states)
         {
-            size += TypeSizes.sizeof(onWire(state.getKey(), version).ordinal());
+            size += TypeSizes.sizeof(state.getKey().ordinal());
             size += VersionedValue.serializer.serializedSize(state.getValue(), version);
         }
         return size;
@@ -568,7 +568,7 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
      */
     private static ApplicationState onWire(ApplicationState state, int version)
     {
-        if (version < MessagingService.VERSION_DS_10 || version >= MessagingService.VERSION_DS_20)
+        if (!MessagingService.isDataStax40(version))
             return state;
         switch (state)
         {
