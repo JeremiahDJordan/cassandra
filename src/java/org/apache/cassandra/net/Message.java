@@ -1033,7 +1033,7 @@ public class Message<T>
          */
         private static Map<ParamType, Object> paramsAt(Map<ParamType, Object> params, int version)
         {
-            if (!ParamType.isDataStax40(version)
+            if (!MessagingService.isDataStax40(version)
                 || !(params.containsKey(ParamType.TOMBSTONE_FAIL) || params.containsKey(ParamType.TOMBSTONE_WARNING)))
                 return params;
 
