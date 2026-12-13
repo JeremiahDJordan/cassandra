@@ -335,6 +335,10 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
     private int failures; // failed either on initial request or on refresh
     private int retryDifferentSystemFailures;
     private boolean hasProposalStability = true; // no successful modifying proposal could have raced with us and not been seen
+    // as hasProposalStability, if every empty proposal in emptyProposalsToConfirm was accepted by a quorum
+    private boolean hasProposalStabilityIfEmptyDecided = true;
+    private @Nullable List<Ballot> emptyProposalsToConfirm;
+    private @Nullable List<Ballot> emptyProposalsAccepted; // the saved empty proposals the responses report as latest accepted
     private boolean hasOnlyPromises = true;
     private long maxLowBound;
 
@@ -354,6 +358,27 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
         this.withLatest = new ArrayList<>(participants.sizeOfConsensusQuorum);
         this.latestAccepted = this.latestCommitted = Committed.none(request.partitionKey, request.table);
         this.onDone = onDone;
+    }
+
+    /**
+     * An empty proposal accepted by a replica fences older proposals only once it has been accepted by a quorum,
+     * which a replica can't know, so its stability on that basis counts only if a quorum report the same empty proposal
+     */
+    private boolean hasProposalStability()
+    {
+        if (hasProposalStability)
+            return true;
+        if (!hasProposalStabilityIfEmptyDecided)
+            return false;
+        for (Ballot ballot : emptyProposalsToConfirm)
+        {
+            int accepted = 0;
+            for (Ballot b : emptyProposalsAccepted)
+                accepted += b.equals(ballot) ? 1 : 0;
+            if (accepted < participants.sizeOfConsensusQuorum)
+                return false;
+        }
+        return true;
     }
 
     private boolean hasInProgressProposal()
@@ -626,9 +651,23 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
             if (isAfter(permitted.latestAcceptedButNotCommitted, latestAccepted))
                 latestAccepted = permitted.latestAcceptedButNotCommitted;
 
+            if (permitted.hadProposalStabilityIfEmptyDecided)
+            {
+                if (emptyProposalsAccepted == null)
+                    emptyProposalsAccepted = new ArrayList<>(participants.sizeOfPoll());
+                emptyProposalsAccepted.add(permitted.latestAcceptedButNotCommitted.ballot);
+            }
+
             if (permitted.readResponse != null)
             {
                 hasProposalStability &= permitted.hadProposalStability;
+                hasProposalStabilityIfEmptyDecided &= permitted.hadProposalStability || permitted.hadProposalStabilityIfEmptyDecided;
+                if (!permitted.hadProposalStability && permitted.hadProposalStabilityIfEmptyDecided)
+                {
+                    if (emptyProposalsToConfirm == null)
+                        emptyProposalsToConfirm = new ArrayList<>(participants.sizeOfReadQuorum);
+                    emptyProposalsToConfirm.add(permitted.latestAcceptedButNotCommitted.ballot);
+                }
                 addReadResponse(permitted.readResponse, from);
             }
         }
@@ -661,7 +700,7 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
             if (request.read != null && readResponses.size() < participants.sizeOfReadQuorum)
                 throw new IllegalStateException("Insufficient read responses: " + readResponses + "; need " + participants.sizeOfReadQuorum);
 
-            if (!hasOnlyPromises && !hasProposalStability)
+            if (!hasOnlyPromises && !hasProposalStability())
                 signalDone(SUPERSEDED);
 
             // We must be certain to have witnessed a quorum of responses before completing any in-progress proposal
@@ -685,7 +724,7 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
                 refreshStaleParticipants();
                 // if an optimistic read is possible, and we are performing a read,
                 // we can safely answer immediately without waiting for the refresh
-                if (hasProposalStability && acceptEarlyReadPermission)
+                if (hasProposalStability() && acceptEarlyReadPermission)
                     signalDone(Outcome.READ_PERMITTED);
             }
 
@@ -901,9 +940,9 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
             case FOUND_INCOMPLETE_COMMITTED:
                 return new FoundIncompleteCommitted(request.ballot, participants, latestCommitted);
             case PROMISED:
-                return Success.readOrWrite(request.ballot, participants, readResponses, hasProposalStability);
+                return Success.readOrWrite(request.ballot, participants, readResponses, hasProposalStability());
             case READ_PERMITTED:
-                if (!hasProposalStability)
+                if (!hasProposalStability())
                     throw new IllegalStateException();
                 return Success.read(request.ballot, participants, readResponses, supersededBy);
             case MAYBE_FAILURE:
@@ -946,7 +985,7 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
         if (isSupersededBy != null)
         {
             supersededBy = isSupersededBy;
-            if (hasProposalStability) signalDone(Outcome.READ_PERMITTED);
+            if (hasProposalStability()) signalDone(Outcome.READ_PERMITTED);
             else signalDone(SUPERSEDED);
         }
         else
@@ -1052,18 +1091,21 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
         @Nullable final ReadResponse readResponse;
         // latestAcceptedButNotCommitted and latestCommitted were the same before and after the read occurred, and no incomplete promise was witnessed
         final boolean hadProposalStability;
+        // latestAcceptedButNotCommitted is a saved empty proposal, and proposal stability holds if a quorum accepted it
+        final boolean hadProposalStabilityIfEmptyDecided;
         // it would be great if we could get rid of this, but probably we need to preserve for migration purposes
         final Map<InetAddressAndPort, EndpointState> gossipInfo;
         @Nullable final Ballot supersededBy;
         final Epoch electorateEpoch;
 
-        Permitted(MaybePromise.Outcome outcome, long lowBound, @Nullable Accepted latestAcceptedButNotCommitted, Committed latestCommitted, @Nullable ReadResponse readResponse, boolean hadProposalStability, Map<InetAddressAndPort, EndpointState> gossipInfo, Epoch electorateEpoch, @Nullable Ballot supersededBy)
+        Permitted(MaybePromise.Outcome outcome, long lowBound, @Nullable Accepted latestAcceptedButNotCommitted, Committed latestCommitted, @Nullable ReadResponse readResponse, boolean hadProposalStability, boolean hadProposalStabilityIfEmptyDecided, Map<InetAddressAndPort, EndpointState> gossipInfo, Epoch electorateEpoch, @Nullable Ballot supersededBy)
         {
             super(outcome);
             this.lowBound = lowBound;
             this.latestAcceptedButNotCommitted = latestAcceptedButNotCommitted;
             this.latestCommitted = latestCommitted;
             this.hadProposalStability = hadProposalStability;
+            this.hadProposalStabilityIfEmptyDecided = hadProposalStabilityIfEmptyDecided;
             this.readResponse = readResponse;
             this.gossipInfo = gossipInfo;
             this.electorateEpoch = electorateEpoch;
@@ -1073,7 +1115,7 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
         @Override
         public String toString()
         {
-            return "Promise(" + latestAcceptedButNotCommitted + ", " + latestCommitted + ", " + hadProposalStability + ", " + gossipInfo + ", " + electorateEpoch.getEpoch() + ')';
+            return "Promise(" + latestAcceptedButNotCommitted + ", " + latestCommitted + ", " + hadProposalStability + ", " + hadProposalStabilityIfEmptyDecided + ", " + gossipInfo + ", " + electorateEpoch.getEpoch() + ')';
         }
     }
 
@@ -1177,13 +1219,19 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
                     // during execution; otherwise if the most recent commit we witnessed wasn't witnessed by a read response
                     // we will abort and retry, and we must witness it by the above argument.
 
-                    Ballot mostRecentCommit = result.before.accepted != null
-                                              && result.before.accepted.ballot.compareTo(result.before.committed.ballot) > 0
-                                              && result.before.accepted.update.isEmpty()
-                                              ? result.before.accepted.ballot : result.before.committed.ballot;
-
-                    boolean hasProposalStability = mostRecentCommit.equals(result.before.promisedWrite)
-                                                   || mostRecentCommit.compareTo(result.before.promisedWrite) > 0;
+                    // An empty proposal accepted after the latest commit fences older proposals too, but only once a
+                    // quorum have saved it, which only the coordinator can tell, so we report it separately, and only
+                    // once we have saved it
+                    Ballot committedBallot = result.before.committed.ballot;
+                    Accepted acceptedBefore = result.before.accepted;
+                    boolean hasProposalStability = committedBallot.equals(result.before.promisedWrite)
+                                                   || committedBallot.compareTo(result.before.promisedWrite) > 0;
+                    boolean hasProposalStabilityIfEmptyDecided = acceptedBefore != null
+                                                                 && acceptedBefore.ballot.compareTo(committedBallot) > 0
+                                                                 && acceptedBefore.update.isEmpty()
+                                                                 && (acceptedBefore.ballot.equals(result.before.promisedWrite)
+                                                                     || acceptedBefore.ballot.compareTo(result.before.promisedWrite) > 0)
+                                                                 && !state.hasUnsavedAccept();
 
                     if (request.read != null)
                     {
@@ -1197,12 +1245,13 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
                             readResponse = readCommand.createResponse(iterator, executionController.getRepairedDataInfo());
                         }
 
-                        if (hasProposalStability)
+                        if (hasProposalStability || hasProposalStabilityIfEmptyDecided)
                         {
                             Snapshot now = state.current(request.ballot);
-                            hasProposalStability = now.promisedWrite == result.after.promisedWrite
-                                    && now.committed == result.after.committed
-                                    && now.accepted == result.after.accepted;
+                            if (now.promisedWrite != result.after.promisedWrite
+                                || now.committed != result.after.committed
+                                || now.accepted != result.after.accepted)
+                                hasProposalStability = hasProposalStabilityIfEmptyDecided = false;
                         }
                     }
 
@@ -1212,7 +1261,7 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
 
                     ColumnFamilyStore cfs = Schema.instance.getColumnFamilyStoreInstance(request.table.id);
                     long lowBound = cfs.getPaxosRepairLowBound(request.partitionKey).uuidTimestamp();
-                    return new Permitted(result.outcome, lowBound, acceptedButNotCommitted, committed, readResponse, hasProposalStability, gossipInfo, electorateEpoch, supersededBy);
+                    return new Permitted(result.outcome, lowBound, acceptedButNotCommitted, committed, readResponse, hasProposalStability, hasProposalStabilityIfEmptyDecided, gossipInfo, electorateEpoch, supersededBy);
 
                 case REJECT:
                     return new Rejected(result.supersededBy());
@@ -1323,6 +1372,7 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
                         | (promised.readResponse != null                  ? 4  : 0)
                         | (promised.hadProposalStability                  ? 8  : 0)
                         | (promised.outcome == PERMIT_READ ? 16 : 0)
+                        | (promised.hadProposalStabilityIfEmptyDecided    ? 32 : 0)
                 );
                 out.writeUnsignedVInt(promised.lowBound);
                 if (promised.latestAcceptedButNotCommitted != null)
@@ -1356,10 +1406,11 @@ public class PaxosPrepare extends PaxosRequestCallback<PaxosPrepare.Response> im
                 Epoch electorateEpoch = version >= MessagingService.VERSION_60 ? Epoch.messageSerializer.deserialize(in, version) : Epoch.EMPTY;
                 MaybePromise.Outcome outcome = (flags & 16) != 0 ? PERMIT_READ : PROMISE;
                 boolean hasProposalStability = (flags & 8) != 0;
+                boolean hasProposalStabilityIfEmptyDecided = (flags & 32) != 0;
                 Ballot supersededBy = null;
                 if (outcome == PERMIT_READ)
                     supersededBy = Ballot.deserialize(in);
-                return new Permitted(outcome, lowBound, acceptedNotCommitted, committed, readResponse, hasProposalStability, gossipInfo, electorateEpoch, supersededBy);
+                return new Permitted(outcome, lowBound, acceptedNotCommitted, committed, readResponse, hasProposalStability, hasProposalStabilityIfEmptyDecided, gossipInfo, electorateEpoch, supersededBy);
             }
         }
 
