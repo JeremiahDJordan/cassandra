@@ -904,7 +904,10 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                                nonIntersectingSSTables, view.sstables.size(), includedDueToTombstones);
 
             if (inputCollector.isEmpty())
+            {
+                cfs.metric.updateSSTableIterated(metricsCollector.getMergedSSTables());
                 return EmptyIterators.unfilteredRow(cfs.metadata(), partitionKey(), filter.isReversed());
+            }
 
             StorageHook.instance.reportRead(cfs.metadata().id, partitionKey());
 
