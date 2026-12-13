@@ -24,6 +24,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.IntFunction;
 
 import org.junit.Before;
@@ -128,6 +129,31 @@ public class TrieMemoryIndexTest
         assertEquals(Map.of("x", 2, "y", 2), termFrequencies(index));
         update(index, key, "y y x x", "w y");
         assertEquals(Map.of("w", 1, "y", 1), termFrequencies(index));
+    }
+
+    /**
+     * A row's document length is charged to the heap when the row gets a value to index, once whatever the updates of
+     * that value, and credited back when the row loses it.
+     */
+    @Test
+    public void testDocumentLengthHeap()
+    {
+        // Values without terms, so that only the document length uses heap
+        TrieMemoryIndex index = new TrieMemoryIndex(newIndexContext(UTF8Type.instance, UTF8Type.instance, Map.of("index_analyzer", "standard")));
+        DecoratedKey key = makeKey(table, "0");
+        LongAdder onHeap = new LongAdder();
+        index.add(key, Clustering.EMPTY, UTF8Type.instance.decompose(""), onHeap::add, allocatedBytes -> {});
+        long documentLength = onHeap.sum();
+        assertTrue(documentLength > 0);
+
+        index.update(key, Clustering.EMPTY, UTF8Type.instance.decompose(""), UTF8Type.instance.decompose(" "), onHeap::add, allocatedBytes -> {});
+        assertEquals(documentLength, onHeap.sum());
+
+        index.update(key, Clustering.EMPTY, UTF8Type.instance.decompose(" "), null, onHeap::add, allocatedBytes -> {});
+        assertEquals(0, onHeap.sum());
+
+        index.update(key, Clustering.EMPTY, null, UTF8Type.instance.decompose(""), onHeap::add, allocatedBytes -> {});
+        assertEquals(documentLength, onHeap.sum());
     }
 
     private static void update(TrieMemoryIndex index, DecoratedKey key, String oldValue, String newValue)
