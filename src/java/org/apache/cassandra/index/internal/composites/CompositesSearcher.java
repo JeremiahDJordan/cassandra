@@ -119,11 +119,18 @@ public class CompositesSearcher extends CassandraIndexSearcher
                     List<IndexEntry> entries = new ArrayList<>();
                     if (isStaticColumn())
                     {
-                        // The index hit may not match the commad key constraint
-                        if (!isMatchingEntry(partitionKey, nextEntry, command)) {
+                        // An index on the values of a static list or map has an entry per element holding the value.
+                        while (nextEntry != null && partitionKey.getKey().equals(nextEntry.indexedKey))
+                        {
+                            // The index hit may not match the command key constraint
+                            if (isMatchingEntry(partitionKey, nextEntry, command))
+                                entries.add(nextEntry);
+
                             nextEntry = indexHits.hasNext() ? index.decodeEntry(indexKey, indexHits.next()) : null;
-                            continue;
                         }
+
+                        if (entries.isEmpty())
+                            continue;
 
                         // If the index is on a static column, we just need to do a full read on the partition.
                         // Note that we want to re-use the command.columnFilter() in case of future change.
@@ -134,8 +141,6 @@ public class CompositesSearcher extends CassandraIndexSearcher
                                                                     DataLimits.NONE,
                                                                     partitionKey,
                                                                     command.clusteringIndexFilter(partitionKey));
-                        entries.add(nextEntry);
-                        nextEntry = indexHits.hasNext() ? index.decodeEntry(indexKey, indexHits.next()) : null;
                     }
                     else
                     {
@@ -240,9 +245,6 @@ public class CompositesSearcher extends CassandraIndexSearcher
         UnfilteredRowIterator iteratorToReturn = null;
         if (isStaticColumn())
         {
-            if (entries.size() != 1)
-                throw new AssertionError("A partition should have at most one index within a static column index");
-
             iteratorToReturn = dataIter;
             if (index.isStale(dataIter.staticRow(), indexValue, nowInSec))
             {
