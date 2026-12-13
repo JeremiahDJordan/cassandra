@@ -137,15 +137,6 @@ public enum ParamType
         aliasToTypeMap = aliasMap;
     }
 
-    @Nullable
-    static ParamType lookUpById(int id)
-    {
-        if (id < 0)
-            throw new IllegalArgumentException("ParamType id must be non-negative (got " + id + ')');
-
-        return id < idToTypeMap.length ? idToTypeMap[id] : null;
-    }
-
     /** True for the params that exist only in the pre-4.0 dialect: the message flags and the failure responses of 3.0. */
     boolean isPre40Only()
     {
@@ -160,21 +151,13 @@ public enum ParamType
     }
 
     /**
-     * DataStax 4.0 ({@link MessagingService#VERSION_DS_10} to {@link MessagingService#VERSION_DS_12}) has
-     * {@link #TRACE_KEYSPACE} and {@link #REQUEST_VERB_NAME} at ids 8 and 9, the ids of {@link #TOMBSTONE_FAIL} and
-     * {@link #TOMBSTONE_WARNING} here, which it doesn't know.
-     */
-    static boolean isDataStax40(int version)
-    {
-        return version >= MessagingService.VERSION_DS_10 && version < MessagingService.VERSION_DS_20;
-    }
-
-    /**
-     * The id of this param at the given messaging version.
+     * The id of this param at the given messaging version. DataStax 4.0 has {@link #TRACE_KEYSPACE} and
+     * {@link #REQUEST_VERB_NAME} at ids 8 and 9, the ids of {@link #TOMBSTONE_FAIL} and {@link #TOMBSTONE_WARNING}
+     * here, which it doesn't know.
      */
     int id(int version)
     {
-        if (isDataStax40(version))
+        if (MessagingService.isDataStax40(version))
         {
             if (this == TRACE_KEYSPACE)
                 return TOMBSTONE_FAIL.id;
@@ -187,13 +170,16 @@ public enum ParamType
     @Nullable
     static ParamType lookUpById(int id, int version)
     {
-        if (isDataStax40(version))
+        if (id < 0)
+            throw new IllegalArgumentException("ParamType id must be non-negative (got " + id + ')');
+
+        if (MessagingService.isDataStax40(version))
         {
             if (id == TOMBSTONE_FAIL.id)
                 return TRACE_KEYSPACE;
             if (id == TOMBSTONE_WARNING.id)
                 return REQUEST_VERB_NAME;
         }
-        return lookUpById(id);
+        return id < idToTypeMap.length ? idToTypeMap[id] : null;
     }
 }
