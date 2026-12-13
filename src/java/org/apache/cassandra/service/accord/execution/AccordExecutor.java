@@ -617,7 +617,17 @@ public abstract class AccordExecutor implements CacheSize, LoadExecutor<SafeTask
         SafeTask<?>.RangeTxnScanner scanner = task.rangeScanner();
         if (scanner == null && fail == null) fail = new CancellationException();
         if (fail != null) task.tryFailAndCompleteUnexecutedExclusive(fail, FAILED);
-        else scanner.scannedExclusive();
+        else
+        {
+            // as when a submitted task fails its setup: a key the scan found may be unsafe to read
+            try { scanner.scannedExclusive(); }
+            catch (Throwable t)
+            {
+                task.tryFailAndCompleteUnexecutedExclusive(t, FAILED);
+                if (!(t instanceof InconsistentEntryException))
+                    task.unhandledException(t);
+            }
+        }
     }
 
     <K, V> void onSavedExclusive(AccordCacheEntry<K, V, ?> state, Object identity, Throwable fail)
