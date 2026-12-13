@@ -214,7 +214,8 @@ public class RouteJournalIndex implements Index, INotificationConsumer
             // stop in-progress compaction tasks to prevent compacted sstable not being indexed.
             CompactionManager.instance.interruptCompactionFor(Collections.singleton(baseCfs.metadata()),
                                                               ssTableReader -> true,
-                                                              true);
+                                                              true,
+                                                              false);
             // Force another flush to make sure on disk index is generated for memtable data before marking it queryable.
             // In the case of offline scrub, there are no live memtables.
             if (!baseCfs.getTracker().getView().liveMemtables.isEmpty())
