@@ -429,7 +429,7 @@ public class CQLConnectionTest
         assertTrue("channel must not close before the error frame is flushed", channel.isOpen());
 
         // Once the write completes, the deferred close fires.
-        stall.writePromise.setSuccess();
+        stall.completeWrite();
         assertFalse("channel should close after the error frame is flushed", channel.isOpen());
     }
 
@@ -461,6 +461,7 @@ public class CQLConnectionTest
         assertThat(payload).as("expected the handler to encode an error frame payload").isNotNull();
         assertThat(stall.writePromise).as("expected the handler to write the error frame").isNotNull();
         Mockito.verify(payload, Mockito.never()).release();
+        stall.completeWrite();
     }
 
     @Test
@@ -840,14 +841,22 @@ public class CQLConnectionTest
 
     private static class StallingOutboundHandler extends ChannelOutboundHandlerAdapter
     {
+        volatile FrameEncoder.Payload payload;
         volatile ChannelPromise writePromise;
 
         @Override
         public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise)
         {
             // Capture the write but neither complete nor forward it: simulates a socket that cannot drain
-            // synchronously. The handler's own finally releases the payload, so we don't touch msg.
+            // synchronously.
+            payload = (FrameEncoder.Payload) msg;
             writePromise = promise;
+        }
+
+        void completeWrite()
+        {
+            payload.release();
+            writePromise.setSuccess();
         }
     }
 
