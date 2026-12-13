@@ -170,6 +170,7 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
             writer.switchWriter(CompactionManager.createWriter(cfs, destination, expectedBloomFilterSize, metadata.repairedAt, metadata.pendingRepair, metadata.isTransient, sstable, transaction));
 
             scrubInternal(writer);
+            scrubInfo.updatePositionToEnd();
 
             if (!outOfOrder.isEmpty())
                 finished.add(writeOutOfOrderPartitions(metadata));
@@ -343,13 +344,32 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         private final SSTableReader sstable;
         private final TimeUUID scrubCompactionId;
         private final Lock fileReadLock;
+        private volatile long position;
 
         public ScrubInfo(RandomAccessReader dataFile, SSTableReader sstable, Lock fileReadLock)
         {
             this.dataFile = dataFile;
             this.sstable = sstable;
             this.fileReadLock = fileReadLock;
+            this.position = dataFile.getFilePointer();
             scrubCompactionId = nextTimeUUID();
+        }
+
+        /**
+         * Publishes the position of the data file for {@link #getCompactionInfo()}. Call only from the scrubbing
+         * thread, as the reader isn't thread-safe.
+         */
+        public void updatePosition()
+        {
+            position = dataFile.getFilePointer();
+        }
+
+        /**
+         * Publishes the end of the data file for {@link #getCompactionInfo()}, once the scrub has stopped reading it.
+         */
+        public void updatePositionToEnd()
+        {
+            position = dataFile.length();
         }
 
         public CompactionInfo getCompactionInfo()
@@ -359,7 +379,7 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
             {
                 return new CompactionInfo(sstable.metadata(),
                                           OperationType.SCRUB,
-                                          dataFile.getFilePointer(),
+                                          position,
                                           dataFile.length(),
                                           sstable.onDiskLength(),
                                           scrubCompactionId,
