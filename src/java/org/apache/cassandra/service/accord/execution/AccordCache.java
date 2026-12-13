@@ -726,13 +726,19 @@ public class AccordCache
                 notifyListeners(typeListeners, notify, node);
             }
 
+            @SuppressWarnings("unchecked")
             final void notifyListeners(List<Listener<K, V>> listeners, BiConsumer<Listener<K, V>, AccordCacheEntry<K, V, ?>> notify, AccordCacheEntry<K, V, ?> node)
             {
                 if (listeners != null)
                 {
-                    for (int i = 0, size = listeners.size() ; i < size ; ++i)
-                        notify.accept(listeners.get(i), node);
-
+                    // a listener may unregister listeners when notified, for example a range task that fails, so notify
+                    // those registered when we started that are still registered
+                    Object[] notifying = listeners.toArray();
+                    for (Object listener : notifying)
+                    {
+                        if (listeners.contains(listener))
+                            notify.accept((Listener<K, V>) listener, node);
+                    }
                 }
             }
 

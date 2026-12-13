@@ -40,6 +40,7 @@ import static accord.utils.Invariants.illegalState;
 import static accord.utils.Invariants.nonNull;
 import static accord.utils.Invariants.testParanoia;
 import static org.apache.cassandra.service.accord.debug.DebugExecution.DEBUG_EXECUTION;
+import static org.apache.cassandra.service.accord.execution.Task.RunState.RUN_FAILED;
 import static org.apache.cassandra.service.accord.execution.Task.State.REGISTERED;
 
 public class AccordExecutorSignalLoop extends AbstractLoop
@@ -423,7 +424,14 @@ public class AccordExecutorSignalLoop extends AbstractLoop
 
         private Task completeAndMaybeGetWork(TaskRunner self, @Nonnull Task complete)
         {
-            if (lock.tryAcquireAsyncWork())
+            if (cancelsConsequences(complete))
+            {
+                // another thread may cancel one of the consequences, so they are cancelled with the lock held
+                lock(self);
+                if (!completeAndFetchWorkExclusiveAndUnlock(self, complete))
+                    return null;
+            }
+            else if (lock.tryAcquireAsyncWork())
                 pushCompleted(complete); // we have a permit; fall-through
             else if (!tryLock(self))
                 return pushCompletedAndReturn(complete, null);
@@ -461,7 +469,6 @@ public class AccordExecutorSignalLoop extends AbstractLoop
             {
                 Task cur = wrapped.next;
                 wrapped.next = null;
-                Task.prepareConsequences(wrapped, cur);
 
                 // every consequence is submitted before the parent completes (see Task.completeExclusiveNoExcept), so
                 // they all belong in the tail, as the list is reversed when consumed
@@ -474,6 +481,12 @@ public class AccordExecutorSignalLoop extends AbstractLoop
 
             if (push(head, tail) == null)
                 lock.signalLockWork();
+        }
+
+        private boolean cancelsConsequences(Task complete)
+        {
+            Task wrapped = complete.unwrap();
+            return wrapped.next != null && wrapped.is(RUN_FAILED);
         }
 
         final boolean tryLock(TaskRunner self)

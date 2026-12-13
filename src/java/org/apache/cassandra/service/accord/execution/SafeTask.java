@@ -1081,6 +1081,9 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
 
     private void waitOnTxnsExclusive()
     {
+        if (!isContinuation() && failIfUnsafeToReadExclusive())
+            return;
+
         waitingAt = Math.max(createdAt, nanoTime());
         ExclusiveExecutor exclusiveExecutor = commandStore.exclusiveExecutor();
         executor().runnable.incrementArrivals(this);
@@ -1140,6 +1143,31 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
             setStateExclusive(WAITING_ON_TXN);
             executor().waiting.enqueue(this);
         }
+    }
+
+    /**
+     * An entry we took a reference to when set up may have been marked unsafe to read since, before we joined its queue,
+     * so we were not told with the tasks queued on it. As setup does, we fail.
+     *
+     * @return true if this task has failed
+     */
+    private boolean failIfUnsafeToReadExclusive()
+    {
+        AccordCacheEntry<?, ?, ?> unsafeToRead = null;
+        for (SafeState<?> safeState : refs.values())
+        {
+            if (!safeState.isAbandoned() && global(safeState).isUnsafeToRead())
+            {
+                unsafeToRead = global(safeState);
+                break;
+            }
+        }
+
+        if (unsafeToRead == null)
+            return false;
+
+        tryFailAndCompleteUnexecutedExclusive(new InconsistentEntryException(unsafeToRead.key()), FAILED);
+        return true;
     }
 
     private void queueOnKeysExclusive()
@@ -1973,7 +2001,7 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
             ranges = null;
 
             refs.forEach((key, safeState) -> {
-                if (optional != null && SaferState.global(safeState).isUnsafeToRead() && !context.abandonPartialSuccess())
+                if (optional != null && SaferState.global(safeState).isUnsafeToRead() && !context.abandonPartialSuccess() && retainsUnsafeToRead())
                     optional.ensureRetry().add(safeState);
                 else
                     SaferState.postExecute(safeState, this);
@@ -1991,6 +2019,13 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
         }
     }
 
+    // only a continuation or an incremental task that has started may stay queued once failed (see
+    // AccordCacheEntryQueue.requireNotFailed), so only it keeps an entry unsafe to read as a claim for a retry
+    private boolean retainsUnsafeToRead()
+    {
+        return isContinuation() || hasIncrementalStarted();
+    }
+
     private void releaseResourcesSlowExclusiveNoExcept(Throwable suppressedBy)
     {
         if (refs == null)
@@ -2003,7 +2038,7 @@ public final class SafeTask<R> extends Task implements Cancellable, DebuggableTa
                 {
                     try
                     {
-                        if (optional != null && SaferState.global(safeState).isUnsafeToRead() && !context.abandonPartialSuccess())
+                        if (optional != null && SaferState.global(safeState).isUnsafeToRead() && !context.abandonPartialSuccess() && retainsUnsafeToRead())
                             optional.ensureRetry().add(safeState);
                         else
                             SaferState.postExecute(safeState, this);
