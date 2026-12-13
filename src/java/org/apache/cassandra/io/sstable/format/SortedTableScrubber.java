@@ -40,6 +40,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.compaction.CompactionInfo;
 import org.apache.cassandra.db.compaction.CompactionManager;
@@ -58,6 +59,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.IScrubber;
 import org.apache.cassandra.io.sstable.SSTableIdentityIterator;
 import org.apache.cassandra.io.sstable.SSTableRewriter;
@@ -69,6 +71,7 @@ import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.OutputHandler;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Refs;
 import org.apache.cassandra.utils.memory.HeapCloner;
@@ -101,6 +104,7 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
     protected int goodPartitions;
     protected int badPartitions;
     protected int emptyPartitions;
+    private DecoratedKey lastWrittenKey;
 
 
     protected SortedTableScrubber(ColumnFamilyStore cfs,
@@ -276,10 +280,19 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
                 return false;
             }
 
-            if (writer.tryAppend(iterator) == null)
+            // the writer takes an empty partition but refuses the key it has just written: skip it as corrupt input
+            if (key.equals(lastWrittenKey) && !iterator.isEmpty())
+                throw new IOError(new IOException("Duplicate partition " + keyString(key)));
+
+            if (append(writer, iterator) == null)
+            {
                 emptyPartitions++;
+            }
             else
+            {
                 goodPartitions++;
+                lastWrittenKey = key;
+            }
 
             if (sstableIterator.hasRowsOutOfOrder())
             {
@@ -320,6 +333,120 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
     {
         if (th instanceof Error && !(th instanceof AssertionError || th instanceof IOError))
             throw (Error) th;
+        if (th instanceof OutputException)
+            throw (OutputException) th;
+    }
+
+    /**
+     * Appends the partition to the output. A failure to read the partition is thrown as it is, for the caller to skip
+     * the partition; any other failure is the output's, and fails the scrub.
+     */
+    private static AbstractRowIndexEntry append(SSTableRewriter writer, UnfilteredRowIterator partition)
+    {
+        try
+        {
+            return writer.tryAppend(new InputReader(partition));
+        }
+        catch (Throwable t)
+        {
+            for (Throwable cause = t; cause != null; cause = cause.getCause())
+            {
+                if (cause instanceof InputFailure)
+                    throw Throwables.throwAsUncheckedException(cause.getCause());
+            }
+            throwIfFatal(t);
+            throw new OutputException(t);
+        }
+    }
+
+    /**
+     * Reads the partition for the output writer, wrapping what reading it throws in an {@link InputFailure}.
+     */
+    private static class InputReader implements WrappingUnfilteredRowIterator
+    {
+        private final UnfilteredRowIterator wrapped;
+
+        InputReader(UnfilteredRowIterator wrapped)
+        {
+            this.wrapped = wrapped;
+        }
+
+        @Override
+        public UnfilteredRowIterator wrapped()
+        {
+            return wrapped;
+        }
+
+        @Override
+        public DeletionTime partitionLevelDeletion()
+        {
+            try
+            {
+                return wrapped.partitionLevelDeletion();
+            }
+            catch (Throwable t)
+            {
+                throw new InputFailure(t);
+            }
+        }
+
+        @Override
+        public Row staticRow()
+        {
+            try
+            {
+                return wrapped.staticRow();
+            }
+            catch (Throwable t)
+            {
+                throw new InputFailure(t);
+            }
+        }
+
+        @Override
+        public boolean hasNext()
+        {
+            try
+            {
+                return wrapped.hasNext();
+            }
+            catch (Throwable t)
+            {
+                throw new InputFailure(t);
+            }
+        }
+
+        @Override
+        public Unfiltered next()
+        {
+            try
+            {
+                return wrapped.next();
+            }
+            catch (Throwable t)
+            {
+                throw new InputFailure(t);
+            }
+        }
+    }
+
+    private static class InputFailure extends RuntimeException
+    {
+        InputFailure(Throwable cause)
+        {
+            super(cause);
+        }
+    }
+
+    /**
+     * A failure to write the output, which fails the scrub.
+     */
+    private static class OutputException extends RuntimeException
+    {
+        OutputException(Throwable cause)
+        {
+            super(cause);
+        }
     }
 
     protected void throwIfCannotContinue(DecoratedKey key, Throwable th)

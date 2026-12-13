@@ -467,7 +467,11 @@ public class ScrubTest
     }
 
     @Test
-    @BMRule(name = "skip partition order verification", targetClass = "SortedTableWriter", targetMethod = "verifyPartition", action = "return true")
+    @BMRule(name = "skip partition order verification when writing the input",
+            targetClass = "SortedTableWriter",
+            targetMethod = "verifyPartition",
+            condition = "!callerMatches(\"SSTableRewriter.tryAppend\", true, 1, 10)",
+            action = "return true")
     public void testScrubOutOfOrder()
     {
         // Run only for Big Table format because Big Table Format does not complain if partitions are given in invalid
@@ -490,7 +494,7 @@ public class ScrubTest
             CompactionManager.instance.disableAutoCompaction();
             ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF);
 
-            List<String> keys = Arrays.asList("t", "a", "b", "z", "c", "y", "d");
+            List<String> keys = Arrays.asList("t", "a", "b", "z", "z", "c", "y", "d");
             Descriptor desc = cfs.newSSTableDescriptor(tempDataDir);
 
             try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE);
