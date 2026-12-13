@@ -35,6 +35,7 @@ import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.compaction.CompactionTask;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -69,6 +70,8 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
     private final List<PartitionPosition> diskBoundaries;
     private int locationIndex;
     protected Directories.DataDirectory currentDirectory;
+    /** The header of a scrub's output, see {@link #forScrub}. */
+    private SerializationHeader scrubHeader;
 
     public CompactionAwareWriter(ColumnFamilyStore cfs,
                                  Directories directories,
@@ -159,11 +162,32 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
     }
 
     /**
+     * Appends the partition to the current sstable, and if that fails, truncates the sstable to where it was before.
+     * Call {@link #maybeSwitchWriter} with the partition's key first.
+     */
+    public AbstractRowIndexEntry tryAppend(UnfilteredRowIterator partition)
+    {
+        return sstableWriter.tryAppend(partition);
+    }
+
+    /**
+     * Makes this writer write the output of a scrub: with the scrubbed sstable's header, without the input's commit log
+     * intervals, so that replay can restore partitions the scrub drops, and without opening the output early, which
+     * would hide the partitions scrub writes to another sstable at the end. Call before the first append.
+     */
+    public CompactionAwareWriter forScrub(SerializationHeader header)
+    {
+        this.scrubHeader = header;
+        sstableWriter.disableEarlyOpening();
+        return this;
+    }
+
+    /**
      * Switches the writer if necessary, i.e. if the new key should be placed in a different data directory, or if the
      * specific strategy has decided a new sstable is needed.
      * Guaranteed to be called before the first call to realAppend.
      */
-    protected void maybeSwitchWriter(DecoratedKey key)
+    public void maybeSwitchWriter(DecoratedKey key)
     {
         if (maybeSwitchLocation(key))
             return;
@@ -226,9 +250,14 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
     protected SSTableWriter sstableWriter(Directories.DataDirectory directory, DecoratedKey nextKey)
     {
         Descriptor descriptor = cfs.newSSTableDescriptor(getDirectories().getLocationForDisk(directory));
-        MetadataCollector collector = new MetadataCollector(txn.originals(), cfs.metadata().comparator)
-                                      .sstableLevel(sstableLevel());
-        SerializationHeader header = SerializationHeader.make(cfs.metadata(), nonExpiredSSTables);
+        // a scrub's output doesn't take the input's commit log intervals: replay can restore partitions it drops
+        MetadataCollector collector = scrubHeader != null
+                                      ? new MetadataCollector(cfs.metadata().comparator)
+                                      : new MetadataCollector(txn.originals(), cfs.metadata().comparator);
+        collector.sstableLevel(sstableLevel());
+        SerializationHeader header = scrubHeader != null
+                                     ? scrubHeader
+                                     : SerializationHeader.make(cfs.metadata(), nonExpiredSSTables);
 
         return newWriterBuilder(descriptor).setMetadataCollector(collector)
                                            .setSerializationHeader(header)
