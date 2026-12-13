@@ -95,6 +95,7 @@ public class RangeAwareSSTableWriter implements SSTableMultiWriter
         {
             if (currentWriter != null)
                 finishedWriters.add(currentWriter);
+            currentWriter = null;
 
             Descriptor desc = cfs.newSSTableDescriptor(cfs.getDirectories().getLocationForDisk(directories.get(currentIndex)), format);
             currentWriter = cfs.createSSTableMultiWriter(desc, estimatedKeys, repairedAt, pendingRepair, isTransient, null, sstableLevel, header, lifecycleNewTracker);
