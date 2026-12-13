@@ -18,10 +18,15 @@
 
 package org.apache.cassandra.cql3;
 
+import java.util.stream.Collectors;
+
 import org.junit.Test;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -187,6 +192,40 @@ public class ViewComplexTTLTest extends ViewAbstractParameterizedTest
         assertRowsIgnoringOrder(executeView("SELECT * from %s WHERE c = ? AND p = ?", 1, 1), row(1, 1));
 
     } 
+
+    @Test
+    public void testRefreshedViewKeyKeepsCellsThroughPartialCompaction() throws Throwable
+    {
+        // the cells of a view row survive a compaction without the sstable that refreshes its expiring marker
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, c int)");
+
+        Keyspace ks = Keyspace.open(keyspace());
+
+        createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
+                   "WHERE k IS NOT NULL AND a IS NOT NULL PRIMARY KEY (a, k) WITH gc_grace_seconds = 0");
+        ColumnFamilyStore cfs = ks.getColumnFamilyStore(currentView());
+        cfs.disableAutoCompaction();
+
+        updateView("INSERT INTO %s (k, a) VALUES (1, 1) USING TTL 3 AND TIMESTAMP 10");
+        Util.flush(cfs);
+        updateView("UPDATE %s USING TIMESTAMP 20 SET c = 1 WHERE k = 1");
+        Util.flush(cfs);
+        updateView("UPDATE %s USING TIMESTAMP 30 SET a = 1 WHERE k = 1");
+        Util.flush(cfs);
+        assertEquals(3, cfs.getLiveSSTables().size());
+
+        Thread.sleep(4000);
+
+        String olderDataFiles = cfs.getLiveSSTables()
+                                   .stream()
+                                   .filter(sstable -> sstable.getMaxTimestamp() < 30)
+                                   .map(SSTableReader::getFilename)
+                                   .collect(Collectors.joining(","));
+        CompactionManager.instance.forceUserDefinedCompaction(olderDataFiles);
+
+        assertRows(execute("SELECT * FROM %s"), row(1, 1, 1));
+        assertRows(executeView("SELECT * FROM %s"), row(1, 1, 1));
+    }
 
     @Test
     public void testBaseTTLWithSameTimestampTest() throws Throwable
