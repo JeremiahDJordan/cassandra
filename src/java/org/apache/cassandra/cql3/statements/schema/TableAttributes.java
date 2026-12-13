@@ -43,6 +43,8 @@ import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.schema.TableParams.Option;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
+import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.schema.TableParams.Option.*;
@@ -78,6 +80,19 @@ public final class TableAttributes extends PropertyDefinitions
     public void validate(String keyspace)
     {
         validate(validKeywords, obsoleteKeywords);
+
+        StorageCompatibilityMode mode = StorageCompatibilityMode.current();
+        if (mode.isBefore(CassandraVersion.CASSANDRA_5_0.major))
+        {
+            for (Option option : new Option[]{ ALLOW_AUTO_SNAPSHOT, INCREMENTAL_BACKUPS })
+            {
+                if (hasOption(option))
+                    throw new ConfigurationException(option + " option is not supported while storage_compatibility_mode is "
+                                                     + mode
+                                                     + "; set storage_compatibility_mode to UPGRADING or NONE");
+            }
+        }
+
         build(TableParams.builder(keyspace)).validate();
     }
 
