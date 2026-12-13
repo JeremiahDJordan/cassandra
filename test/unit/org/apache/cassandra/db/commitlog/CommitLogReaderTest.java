@@ -340,6 +340,28 @@ public class CommitLogReaderTest extends CQLTester
         return result;
     }
 
+    @Test
+    public void testSegmentWithOnlyItsHeaderIsSkipped() throws IOException
+    {
+        ByteBuffer header = ByteBuffer.allocate(DatabaseDescriptor.getCommitLogSegmentSize());
+        CommitLogDescriptor descriptor = new CommitLogDescriptor(CORRUPTED_COMMIT_LOG_FILE_ID, null, EncryptionContextGenerator.createDisabledContext());
+        CommitLogDescriptor.writeHeader(header, descriptor);
+        File file = new File(DatabaseDescriptor.getCommitLogLocation(), descriptor.fileName());
+        try (FileOutputStream fos = new FileOutputStream(file.toJavaIOFile()))
+        {
+            fos.write(header.array(), 0, header.position());
+        }
+
+        try
+        {
+            Assertions.assertThat(CommitLogReader.filterCommitLogFiles(new File[]{ file })).isEmpty();
+        }
+        finally
+        {
+            file.delete();
+        }
+    }
+
     private static File createAndWriteCorruptedCommitLogFile() throws IOException
     {
         final ByteBuffer corruptedSegmentByteBuffer =
