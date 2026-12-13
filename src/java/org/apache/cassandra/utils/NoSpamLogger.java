@@ -333,7 +333,7 @@ public class NoSpamLogger
 
         private static long shallowExceptionId(Throwable throwable, Set<Throwable> visited)
         {
-            long id = throwable.getClass().hashCode();
+            long id = throwable.getClass().getName().hashCode();
             for (StackTraceElement ste : throwable.getStackTrace())
             {
                 id *= 31;
