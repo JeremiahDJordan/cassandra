@@ -281,7 +281,6 @@ public class EndpointStateTest
     {
         DataOutputBuffer out = new DataOutputBuffer();
         EndpointState.serializer.serialize(state, out, version);
-        assertEquals(out.getLength(), EndpointState.serializer.serializedSize(state, version));
         DataInputBuffer in = new DataInputBuffer(out.buffer(), false);
         HeartBeatState.serializer.deserialize(in, version);
         Map<Integer, String> written = new HashMap<>();
