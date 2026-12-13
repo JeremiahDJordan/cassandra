@@ -86,7 +86,7 @@ public interface LogReader
                 if (entries.isContinuous() && (snapshotEpochs.isEmpty() || !snapshotEpochs.get(0).isAfter(entries.latestEpoch())))
                     return new LogState(null, entries.immutable());
                 else if (!allowSnapshots)
-                    throw new IllegalStateException("Can't construct a continuous log since " + startEpoch + " and inclusion of snapshots is disallowed");
+                    throw new NonContinuousLogException("Can't construct a continuous log since " + startEpoch + " and inclusion of snapshots is disallowed");
                 // Gaps in a persisted log are never expected, but we have not been able to construct a continuous
                 // sequence of all entries between startEpoch and the current epoch, so fall back to the general case.
             }
@@ -120,6 +120,14 @@ public interface LogReader
         catch (IOException e)
         {
             throw new RuntimeException(e);
+        }
+    }
+
+    class NonContinuousLogException extends IllegalStateException
+    {
+        public NonContinuousLogException(String message)
+        {
+            super(message);
         }
     }
 
