@@ -85,6 +85,12 @@ Upgrading
       that validates the whole table definition, such as ALTER TABLE ... ADD, it rejects the change for any table
       that sets the option. Before downgrading, remove the option from those tables with ALTER TABLE ... WITH
       compaction = {...} listing the other options only. (CASSANDRA-21615)
+    - Legacy secondary indexes on the values of a static list or map keep an index entry per element holding the value
+      in storage_compatibility_mode NONE, as for a list or map that isn't static. The other modes keep one entry per
+      partition and value, as earlier releases write and read it: removing any of the elements holding the value can
+      delete the entry, and the partition is then missing from index queries for the value. Once every node runs in
+      NONE, rebuild such indexes on each node (nodetool rebuild_index), also when queries still look right: an entry
+      written before NONE stays shared, and can expire while another element still holds the value. (CASSANDRA-XXXXX)
 
 5.0.9
 =====
