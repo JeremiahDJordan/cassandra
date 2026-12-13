@@ -409,8 +409,10 @@ public class SimulationRunner
             logger().error("Seed 0x{}", Long.toHexString(seed));
             logger().info("Cassandra {} / {}", FBUtilities.getReleaseVersionString(), FBUtilities.getGitSHA());
 
+            boolean created = false;
             try (ClusterSimulation<?> cluster = builder.create(seed))
             {
+                created = true;
                 try (Simulation simulation = cluster.simulation())
                 {
                     simulation.run();
@@ -423,8 +425,7 @@ public class SimulationRunner
             }
             catch (Throwable t)
             {
-                if (t instanceof SimulationException) throw t;
-                throw new SimulationException(seed, "Failure creating the simulation", t);
+                throw failure(seed, created, t);
             }
         }
     }
@@ -503,6 +504,20 @@ public class SimulationRunner
         if (values == null || values.isEmpty())
             return;
         values.forEach(v -> checkArgumentAllowed(v, allowed));
+    }
+
+    /**
+     * @return the exception to report for a seed whose simulation failed, given whether its cluster was created;
+     * a failure running the simulation is expected to be a SimulationException already, so any other failure after
+     * the cluster was created happened while closing it
+     */
+    public static SimulationException failure(long seed, boolean created, Throwable t)
+    {
+        if (t instanceof SimulationException)
+            return (SimulationException) t;
+        if (!created)
+            return new SimulationException(seed, "Failure creating the simulation", t);
+        return new SimulationException(seed, "Failure closing the simulation", t);
     }
 
     public static Optional<Long> parseHex(Optional<String> value)
