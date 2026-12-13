@@ -253,6 +253,7 @@ public class CompositesSearcher extends CassandraIndexSearcher
                                                                          Rows.EMPTY_STATIC_ROW,
                                                                          dataIter.partitionLevelDeletion(),
                                                                          dataIter.isReverseOrder());
+                dataIter.close();
             }
             deleteAllEntries(staleEntries, ctx, nowInSec);
         }
