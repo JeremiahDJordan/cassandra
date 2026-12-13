@@ -77,6 +77,9 @@ import static org.apache.cassandra.simulator.systems.SimulatedAction.Kind.THREAD
 
 public class InterceptingExecutorFactory implements ExecutorFactory, Closeable
 {
+    // in the name of the thread that allocates the segments of a journal, which Journal names <journal>-allocator
+    private static final String JOURNAL_ALLOCATOR = "Journal-allocator";
+
     static class StandardSyncTaskFactory extends TaskFactory.Standard implements InterceptingTaskFactory, Serializable
     {
         @Override
@@ -384,10 +387,13 @@ public class InterceptingExecutorFactory implements ExecutorFactory, Closeable
     {
         isClosed = true;
         forEach(threadGroup, thread -> {
-            thread.trapInterrupts(false);
-            thread.interrupt();
+            if (thread instanceof InterceptibleThread)
+                ((InterceptibleThread) thread).trapInterrupts(false);
+            // a journal's allocator fails its journal when interrupted other than by Journal.stop, which the node's
+            // shutdown runs
+            if (!thread.getName().contains(JOURNAL_ALLOCATOR))
+                thread.interrupt();
         });
-        threadGroup.interrupt();
     }
 
     public void interrupt()
@@ -395,7 +401,7 @@ public class InterceptingExecutorFactory implements ExecutorFactory, Closeable
         threadGroup.interrupt();
     }
 
-    private static void forEach(ThreadGroup threadGroup, Consumer<InterceptibleThread> consumer)
+    private static void forEach(ThreadGroup threadGroup, Consumer<Thread> consumer)
     {
         Thread[] threads;
         ThreadGroup[] groups;
@@ -408,8 +414,8 @@ public class InterceptingExecutorFactory implements ExecutorFactory, Closeable
         }
         for (Thread thread : threads)
         {
-            if (thread instanceof InterceptibleThread)
-                consumer.accept((InterceptibleThread) thread);
+            if (thread != null)
+                consumer.accept(thread);
         }
         for (ThreadGroup group : groups) forEach(group, consumer);
     }
