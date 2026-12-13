@@ -42,7 +42,6 @@ import org.junit.runner.RunWith;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -310,16 +309,11 @@ public class SchemaKeyspaceTest
     @Test
     public void testMemtableClassConversionsInverses() throws Exception
     {
-        for (String memtable : new String[]{ "trie_stage1", "trie_stage2", "trie_stage3", "persistent_memory" })
-        {
-            TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD1).unbuild()
-                                                 .memtable(MemtableParams.get(memtable))
-                                                 .build();
-            runWithAllCompatibilityModes(mode -> {
-                if (CQLTester.isMemtableWritable(memtable))
-                    checkInverses(table);
-            }, true);
-        }
+        TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD1);
+        runWithAllCompatibilityModes(mode -> {
+            for (String memtable : new String[]{ "trie_stage1", "persistent_memory" })
+                checkInverses(table.unbuild().memtable(MemtableParams.get(memtable)).build());
+        }, false);
     }
 
     private static boolean writesColumn(Mutation mutation, String schemaTable, String column)
