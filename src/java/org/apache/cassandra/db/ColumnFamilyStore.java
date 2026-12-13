@@ -1930,7 +1930,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                 return session != null && sessions.contains(session);
             };
             CleanupSummary summary = runWithCompactionsDisabled(() -> compactionStrategyManager.releaseRepairData(sessions),
-                                                                predicate, OperationType.STREAM, false, true, true);
+                                                                predicate, OperationType.STREAM, false, false, true);
             if (summary == null)
             {
                 logger.warn("Unable to cancel in-progress compactions for {}.{}, could not force release repair data for sessions {}",
@@ -2914,7 +2914,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      * @param callable what to do when compactions are paused
      * @param sstablesPredicate which sstables should we cancel compactions for
      * @param interruptValidation if we should interrupt validation compactions
-     * @param interruptViews if we should interrupt view compactions
+     * @param interruptViews if we should interrupt view compactions and view builds
      * @param interruptIndexes if we should interrupt compactions on indexes. NOTE: if you set this to true your sstablePredicate
      *                         must be able to handle LocalPartitioner sstables!
      */
@@ -2939,7 +2939,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                  CompactionManager.CompactionPauser pausedStrategies = pauseCompactionStrategies(toInterruptFor))
             {
                 List<CompactionInfo.Holder> uninterruptibleTasks = CompactionManager.instance.getCompactionsMatching(toInterruptForMetadata,
-                                                                                                                     (info) -> info.getTaskType().priority <= operationType.priority);
+                                                                                                                     (info) -> info.getTaskType().priority <= operationType.priority
+                                                                                                                              && (interruptViews || info.getTaskType() != OperationType.VIEW_BUILD));
                 if (!uninterruptibleTasks.isEmpty())
                 {
                     logger.info("Unable to cancel in-progress compactions, since they're running with higher or same priority: {}. You can abort these operations using `nodetool stop`.",
@@ -2952,7 +2953,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                 }
 
                 // interrupt in-progress compactions
-                CompactionManager.instance.interruptCompactionForCFs(toInterruptFor, sstablesPredicate, interruptValidation);
+                CompactionManager.instance.interruptCompactionForCFs(toInterruptFor, sstablesPredicate, interruptValidation, interruptViews);
                 CompactionManager.instance.waitForCessation(toInterruptFor, sstablesPredicate);
 
                 // doublecheck that we finished, instead of timing out
