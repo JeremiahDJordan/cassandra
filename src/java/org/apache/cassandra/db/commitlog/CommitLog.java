@@ -79,6 +79,18 @@ public class CommitLog implements CommitLogMBean
 
     public static final CommitLog instance = CommitLog.construct();
 
+    static final String UNFLUSHED_REPLAY_DIRECTORY = "unflushed_replay";
+    private static final String UNFLUSHED_REPLAY_ADVICE = "Data in them that was not flushed is lost at the next restart unless it is recovered. Once the data directories " +
+                                                          "are healthy, replay them as soon as possible: with the node stopped, copy them into the commit log directory under " +
+                                                          "their original names, without replacing an existing file, keeping the saved copies in unflushed_replay, and start the node. " +
+                                                          "Replaying them after a deletion of the same data may have been purged, gc_grace_seconds after that deletion, can " +
+                                                          "bring deleted rows back; if that may be the case, repair the affected tables instead, which can't recover data " +
+                                                          "that only this node holds. A numeric suffix means either that two segments had the same id or that an interrupted " +
+                                                          "move left the same segment under two names (same size and contents, or the same inode). Restore different " +
+                                                          "segments of the same name one at a time, restarting in between, and also repair the affected tables, as replay " +
+                                                          "can skip rows of one that a flush recorded as persisted for the other. Remove the saved segments only once their " +
+                                                          "data is verified recovered.";
+
     private static final BiPredicate<File, String> unmanagedFilesFilter = (dir, name) -> CommitLogDescriptor.isValid(name) && CommitLogSegment.shouldReplay(name);
 
     final public AbstractCommitLogSegmentManager segmentManager;
@@ -175,13 +187,21 @@ public class CommitLog implements CommitLogMBean
     }
 
     /**
-     * Perform recovery on commit logs located in the directory specified by the config file.
+     * Perform recovery on commit logs located in the directory specified by the config file. The replayed segments
+     * are deleted afterwards, or moved into {@link #UNFLUSHED_REPLAY_DIRECTORY} if a flush of a replayed keyspace
+     * failed during the replay.
      *
      * @return the number of mutations replayed
      * @throws IOException
      */
     public int recoverSegmentsOnDisk() throws IOException
     {
+        File unflushedDirectory = new File(segmentManager.storageDirectory, UNFLUSHED_REPLAY_DIRECTORY);
+        File[] unflushed = unflushedDirectory.tryList();
+        if (unflushed != null && unflushed.length > 0)
+            logger.warn("{} holds commit log segments moved there after a memtable flush failed during an earlier replay. {}",
+                        unflushedDirectory, UNFLUSHED_REPLAY_ADVICE);
+
         // submit all files for this segment manager for archiving prior to recovery - CASSANDRA-6904
         // The files may have already been archived by normal CommitLog operation. This may cause errors in this
         // archiving pass, which we should not treat as serious.
@@ -206,13 +226,31 @@ public class CommitLog implements CommitLogMBean
             Arrays.sort(files, new CommitLogSegment.CommitLogSegmentFileComparator());
             logger.info("Replaying {}", StringUtils.join(files, ", "));
             long startTime = nanoTime();
-            replayed = recoverFiles(files);
+            CommitLogReplayer replayer = CommitLogReplayer.construct(this, getLocalHostId());
+            replayer.replayFiles(files);
+            replayed = replayer.blockForWrites();
             long endTime = nanoTime();
             logger.info("Log replay complete, {} replayed mutations in {} ms", replayed,
                         TimeUnit.NANOSECONDS.toMillis(endTime - startTime));
 
-            for (File f : files)
-                segmentManager.handleReplayedSegment(f);
+            // the replay's final flush doesn't report an earlier failed flush of replayed data
+            boolean flushFailed = replayer.flushFailed();
+            List<File> moved = new ArrayList<>();
+            try
+            {
+                for (File f : files)
+                {
+                    File movedTo = segmentManager.handleReplayedSegment(f, flushFailed);
+                    if (movedTo != null)
+                        moved.add(movedTo);
+                }
+            }
+            finally
+            {
+                if (!moved.isEmpty())
+                    logger.warn("A memtable flush failed during commit log replay. Moved the replayed segments to {} instead of deleting them. {}",
+                                moved, UNFLUSHED_REPLAY_ADVICE);
+            }
         }
 
         return replayed;
