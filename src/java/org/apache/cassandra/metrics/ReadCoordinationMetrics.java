@@ -43,6 +43,10 @@ public final class ReadCoordinationMetrics
     public static final Counter speculativeRetriesOverBudget = Metrics.counter(factory.createMetricName("SpeculativeRetriesOverBudget"));
     /** Speculative retries sent above the budget because most in flight wait for the same replica */
     public static final Counter speculativeRetriesAroundSlowReplica = Metrics.counter(factory.createMetricName("SpeculativeRetriesAroundSlowReplica"));
+    /** Single-partition reads whose replicas read_replica_load_balancing_enabled put in another order than the snitch */
+    public static final Counter replicaLoadReordered = Metrics.counter(factory.createMetricName("ReplicaLoadReordered"));
+    /** Speculative retries read_replica_load_balancing_enabled sent to another replica than the next in plan order */
+    public static final Counter replicaLoadBackupRedirected = Metrics.counter(factory.createMetricName("ReplicaLoadBackupRedirected"));
 
     private static final ConcurrentMap<InetAddressAndPort, Histogram> replicaLatencies = new ConcurrentHashMap<>();
 

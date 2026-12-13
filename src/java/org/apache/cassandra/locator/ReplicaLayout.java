@@ -28,6 +28,7 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.gms.IFailureDetector;
+import org.apache.cassandra.service.reads.ReplicaLoad;
 import org.apache.cassandra.utils.FBUtilities;
 
 import java.util.Set;
@@ -333,6 +334,8 @@ public abstract class ReplicaLayout<E extends Endpoints<E>>
         EndpointsForToken replicas = replicationStrategy.getNaturalReplicasForToken(token);
         replicas = DatabaseDescriptor.getEndpointSnitch().sortedByProximity(FBUtilities.getBroadcastAddressAndPort(), replicas);
         replicas = replicas.filter(IFailureDetector.isReplicaAlive);
+        if (DatabaseDescriptor.getReadReplicaLoadBalancingEnabled() && !replicationStrategy.hasTransientReplicas())
+            replicas = ReplicaLoad.instance.sorted(replicas);
         return new ReplicaLayout.ForTokenRead(replicationStrategy, replicas);
     }
 
