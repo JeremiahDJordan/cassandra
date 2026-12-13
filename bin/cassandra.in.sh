@@ -123,7 +123,8 @@ JAVA_VERSION=$(echo "$java_ver_output" \
                | cut -d '"' -f2 | sed -e 's/^1\.//' -e 's/[^0-9].*$//')
 case "$JAVA_VERSION" in
   ''|*[!0-9]*)
-    echo "Unable to determine the Java version of $JAVA" >&2
+    echo "Unable to determine the Java version of $JAVA from the output of $JAVA -version:" >&2
+    echo "$java_ver_output" >&2
     exit 1
     ;;
 esac

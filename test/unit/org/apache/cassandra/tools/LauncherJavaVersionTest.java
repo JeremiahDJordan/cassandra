@@ -24,7 +24,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -44,7 +43,7 @@ import static org.junit.Assert.assertTrue;
 
 /**
  * Sources the launcher includes with fake {@code java} executables and checks the JVM options they assemble. Java 24
- * and later refuse to start with {@code -Djava.security.manager=allow}, which an operator may add to the options files.
+ * and later refuse to start with {@code -Djava.security.manager=allow}, which the jvm17 options contain.
  */
 public class LauncherJavaVersionTest
 {
@@ -53,6 +52,8 @@ public class LauncherJavaVersionTest
     private static final String UNSUPPORTED = "Cassandra 5.0 requires Java 11 or Java 17";
     private static final List<String> INCLUDES = Arrays.asList("bin/cassandra.in.sh", "tools/bin/cassandra.in.sh",
                                                                "redhat/cassandra.in.sh");
+    // the launch scripts are #!/bin/sh, which is not bash on every system
+    private static final List<String> SHELLS = Arrays.asList("sh", "bash");
 
     @Rule
     public TemporaryFolder folder = new TemporaryFolder();
@@ -70,7 +71,6 @@ public class LauncherJavaVersionTest
             for (Path file : files)
                 Files.copy(file, conf.resolve(file.getFileName().toString()));
         }
-        Files.write(conf.resolve("jvm-server.options"), (SM_ALLOW + '\n').getBytes(StandardCharsets.UTF_8), StandardOpenOption.APPEND);
     }
 
     @Test
@@ -90,7 +90,7 @@ public class LauncherJavaVersionTest
 
             Result jdk11 = source(include, "11.0.31", null);
             assertEquals(include, "11", jdk11.javaVersion);
-            assertTrue(include, jdk11.jvmOpts.contains(SM_ALLOW));
+            assertFalse(include, jdk11.jvmOpts.contains(SM_ALLOW));
             assertTrue(include, jdk11.jvmOpts.contains(JVM11_ONLY));
         }
     }
@@ -119,6 +119,7 @@ public class LauncherJavaVersionTest
             Result garbage = sourceBanner(include, "no version here");
             assertEquals(include, 1, garbage.exitCode);
             assertTrue(garbage.output, garbage.output.contains("Unable to determine the Java version of"));
+            assertTrue(garbage.output, garbage.output.contains("no version here"));
         }
     }
 
@@ -177,15 +178,29 @@ public class LauncherJavaVersionTest
         env.put("jvmoptions_variant", "-server");
         for (String unset : new String[]{ "CLASSPATH", "EXTRA_CLASSPATH", "JAVA", "JAVA_AGENT", "JAVA_OPTS", "JVM_OPTS" })
             env.put(unset, "");
-        // empty stdin: the tools include does not exit on an unsupported Java version, and then greps an unset file name
-        try (ToolRunner.ObservableTool tool = ToolRunner.invokeAsync(env, new ByteArrayInputStream(new byte[0]),
-                                                                     Arrays.asList("bash", "-c",
-                                                                                   ". \"" + script + "\"; printf 'VERSION=%s\nOPTS=%s\n' \"$JAVA_VERSION\" \"$JVM_OPTS\"")))
+        Result first = null;
+        for (String shell : SHELLS)
         {
-            await().atMost(60, TimeUnit.SECONDS).until(tool::isDone);
-            ToolRunner.ToolResult result = tool.waitComplete();
-            return new Result(result.getExitCode(), result.getStdout() + result.getStderr());
+            // empty stdin: the tools include does not exit on an unsupported Java version, and then greps an unset file name
+            try (ToolRunner.ObservableTool tool = ToolRunner.invokeAsync(env, new ByteArrayInputStream(new byte[0]),
+                                                                         Arrays.asList(shell, "-c",
+                                                                                       ". \"" + script + "\"; printf 'VERSION=%s\nOPTS=%s\n' \"$JAVA_VERSION\" \"$JVM_OPTS\"")))
+            {
+                await().atMost(60, TimeUnit.SECONDS).until(tool::isDone);
+                ToolRunner.ToolResult result = tool.waitComplete();
+                Result current = new Result(result.getExitCode(), result.getStdout() + result.getStderr());
+                if (first == null)
+                {
+                    first = current;
+                }
+                else
+                {
+                    assertEquals(include + ' ' + shell, first.exitCode, current.exitCode);
+                    assertEquals(include + ' ' + shell, first.output, current.output);
+                }
+            }
         }
+        return first;
     }
 
     private Path fakeJdk(String name, String... banner) throws IOException
