@@ -22,6 +22,8 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.schema.AlterKeyspaceStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.memtable.Memtable;
@@ -35,6 +37,8 @@ import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.schema.MemtableParams;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspaceTables;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.ClusterMetadata;
 
 import static java.lang.String.format;
 import static org.junit.Assert.assertEquals;
@@ -525,6 +529,21 @@ public class AlterTest extends CQLTester
                                         "",
                                         "ALTER KEYSPACE %s WITH replication = {'class' : 'NetworkTopologyStrategy', '" + DATA_CENTER + "' : 2, '" + DATA_CENTER + "' : 3 }");
         alterKeyspace("ALTER KEYSPACE %s WITH replication = {'class' : 'NetworkTopologyStrategy', '" + DATA_CENTER + "' : 3}");
+    }
+
+    @Test
+    public void testAlterKeyspaceToMetaStrategy() throws Throwable
+    {
+        createKeyspace("CREATE KEYSPACE %s WITH replication = {'class' : 'SimpleStrategy', 'replication_factor' : 1}");
+        assertAlterKeyspaceThrowsException(InvalidRequestException.class,
+                                           "Can not alter a keyspace to use MetaReplicationStrategy",
+                                           "ALTER KEYSPACE %s WITH replication = {'class' : 'MetaStrategy'}");
+        alterKeyspace("ALTER KEYSPACE %s WITH replication = {'class' : 'SimpleStrategy', 'replication_factor' : 2}");
+
+        // a committed ALTER is rebuilt from the metadata log without a client state
+        String alterToMeta = format("ALTER KEYSPACE %s WITH replication = {'class' : 'MetaStrategy'}", currentKeyspace());
+        AlterKeyspaceStatement replayed = (AlterKeyspaceStatement) QueryProcessor.getStatement(alterToMeta, ClientState.forInternalCalls());
+        assertTrue(replayed.apply(ClusterMetadata.current()).getNullable(currentKeyspace()).params.replication.isMeta());
     }
 
     /**
