@@ -20,6 +20,7 @@ package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
 import java.util.Collections;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
@@ -41,6 +42,7 @@ import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.CasWriteTimeoutException;
+import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.SimpleSeedProvider;
 import org.apache.cassandra.net.Verb;
@@ -212,6 +214,93 @@ public class CASTest extends CASCommonTestCases
 
         drop(THREE_NODES, 1, to(2), to(), to());
         assertRows(THREE_NODES.coordinator(1).execute("SELECT * FROM " + fullTableName + " WHERE pk = 1", SERIAL));
+    }
+
+    /**
+     * A read that skips its proposal must not miss a write that can still be completed:
+     *  - A Promised by {1, 2}, Accepted by {1}
+     *  - Read B Promised by {2, 3}, proposes empty, Accepted by {2}
+     *  - Read C Promised by {2, 3} -> witnesses B on 2 only, not A
+     *  - Read D Promised by {1, 3} -> must not witness A
+     */
+    @Test
+    public void testReadAfterMinorityEmptyProposalSeesNoOlderWrite() throws Throwable
+    {
+        String fullTableName = KEYSPACE + "." + tableName();
+        THREE_NODES.schemaChange("CREATE TABLE " + fullTableName + " (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+
+        try (AutoCloseable drop = drop(THREE_NODES, 1, to(3), to(2, 3), to()))
+        {
+            THREE_NODES.coordinator(1).execute("INSERT INTO " + fullTableName + " (pk, ck, v) VALUES (1, 1, 1) IF NOT EXISTS", QUORUM);
+            fail();
+        }
+        catch (Throwable t)
+        {
+            if (!t.getClass().getName().equals(CasWriteTimeoutException.class.getName()))
+                throw t;
+        }
+
+        try (AutoCloseable drop = drop(THREE_NODES, 2, to(1), to(1, 3), to()))
+        {
+            THREE_NODES.coordinator(2).execute("SELECT * FROM " + fullTableName + " WHERE pk = 1", SERIAL);
+            fail();
+        }
+        catch (Throwable t)
+        {
+            if (!t.getClass().getName().equals(ReadTimeoutException.class.getName()))
+                throw t;
+        }
+
+        try (AutoCloseable drop = drop(THREE_NODES, 3, to(1), to(), to()))
+        {
+            assertRows(THREE_NODES.coordinator(3).execute("SELECT * FROM " + fullTableName + " WHERE pk = 1", SERIAL));
+        }
+
+        try (AutoCloseable drop = drop(THREE_NODES, 1, to(2), to(), to()))
+        {
+            assertRows(THREE_NODES.coordinator(1).execute("SELECT * FROM " + fullTableName + " WHERE pk = 1", SERIAL));
+        }
+    }
+
+    /**
+     * A read whose prepare quorum all accepted the same empty proposal skips its own proposal:
+     *  - A Promised by {1, 2, 3}, Accepted by none
+     *  - Read B Promised by {1, 2, 3}, proposes empty, Accepted by {1, 2}
+     *  - Read C Promised by {1, 2} -> proposes nothing
+     */
+    @Test
+    public void testReadAfterQuorumEmptyProposalSkipsProposal() throws Throwable
+    {
+        String fullTableName = KEYSPACE + "." + tableName();
+        THREE_NODES.schemaChange("CREATE TABLE " + fullTableName + " (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+
+        try (AutoCloseable drop = drop(THREE_NODES, 1, to(), to(1, 2, 3), to()))
+        {
+            THREE_NODES.coordinator(1).execute("INSERT INTO " + fullTableName + " (pk, ck, v) VALUES (1, 1, 1) IF NOT EXISTS", QUORUM);
+            fail();
+        }
+        catch (Throwable t)
+        {
+            if (!t.getClass().getName().equals(CasWriteTimeoutException.class.getName()))
+                throw t;
+        }
+
+        try (AutoCloseable drop = drop(THREE_NODES, 2, to(), to(3), to()))
+        {
+            assertRows(THREE_NODES.coordinator(2).execute("SELECT * FROM " + fullTableName + " WHERE pk = 1", SERIAL));
+        }
+
+        AtomicInteger proposals = new AtomicInteger();
+        IMessageFilters.Filter countProposals = THREE_NODES.filters().verbs(PAXOS2_PROPOSE_REQ.id).messagesMatching((from, to, message) -> {
+            proposals.incrementAndGet();
+            return false;
+        }).drop();
+        try (AutoCloseable drop = drop(THREE_NODES, 3, to(3), to(), to()))
+        {
+            assertRows(THREE_NODES.coordinator(3).execute("SELECT * FROM " + fullTableName + " WHERE pk = 1", SERIAL));
+        }
+        countProposals.off();
+        Assert.assertEquals(0, proposals.get());
     }
 
     private static int[] paxosAndReadVerbs()
