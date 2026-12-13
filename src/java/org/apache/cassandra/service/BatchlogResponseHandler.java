@@ -55,6 +55,20 @@ public class BatchlogResponseHandler<T> extends AbstractWriteResponseHandler<T>
             cleanup.ackMutation();
     }
 
+    @Override
+    public void onHintWritten()
+    {
+        wrapped.onHintWritten();
+        if (requiredBeforeFinishUpdater.decrementAndGet(this) == 0)
+            cleanup.ackMutation();
+    }
+
+    @Override
+    public void expired()
+    {
+        wrapped.expired();
+    }
+
     public void onFailure(InetAddressAndPort from, RequestFailureReason failureReason)
     {
         wrapped.onFailure(from, failureReason);
