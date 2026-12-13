@@ -161,8 +161,7 @@ public class PrefetchingRebufferer implements Rebufferer
     public BufferHolder rebuffer(long position)
     {
         // Only now do we know it is safe to reuse the rebufferer from the previous call to this method.
-        if (lastReturnedRebufferer != null)
-            unusedRebufferers.add(lastReturnedRebufferer);
+        releaseLastReturnedRebufferer();
 
         if (position >= fileLength())
         {
@@ -191,9 +190,7 @@ public class PrefetchingRebufferer implements Rebufferer
             if (!entry.isReady())
                 metrics.notReady.mark();
 
-            BufferHolder holder = entry.get();
-            lastReturnedRebufferer = entry.forReuse();
-            return holder;
+            return get(entry);
         }
 
         // We get here in 2 cases:
@@ -235,9 +232,23 @@ public class PrefetchingRebufferer implements Rebufferer
         // Note that we don't increment the `notReady` metric here, because we just triggered the read, so we know
         // it's not going to be ready (unless we're extremely lucky) and if this is due to prior seek, we're already
         // recorded it (and if it's just the first call to `rebuffer`, it's normal, we don't need to track it).
-        BufferHolder holder = entry.get();
-        lastReturnedRebufferer = entry.forReuse();
+        return get(entry);
+    }
 
+    private BufferHolder get(PrefetchedEntry entry)
+    {
+        BufferHolder holder;
+        try
+        {
+            holder = entry.get();
+        }
+        catch (Throwable t)
+        {
+            // No buffer is returned, so the rebufferer can be reused (or closed) right away
+            unusedRebufferers.add(entry.forReuse());
+            throw t;
+        }
+        lastReturnedRebufferer = entry.forReuse();
         return holder;
     }
 
@@ -351,7 +362,9 @@ public class PrefetchingRebufferer implements Rebufferer
     @Override
     public void closeReader()
     {
-        // First, release any inflight prefetch (moving the rebuffer to `unusedRebufferers` temporarily)
+        releaseLastReturnedRebufferer();
+
+        // Release any inflight prefetch (moving the rebuffer to `unusedRebufferers` temporarily)
         queue.forEach(entry -> unusedRebufferers.add(entry.release()));
         queue.clear();
 
@@ -371,6 +384,15 @@ public class PrefetchingRebufferer implements Rebufferer
             r.rebufferer.closeReader();
         });
         unusedRebufferers.clear();
+    }
+
+    private void releaseLastReturnedRebufferer()
+    {
+        if (lastReturnedRebufferer != null)
+        {
+            unusedRebufferers.add(lastReturnedRebufferer);
+            lastReturnedRebufferer = null;
+        }
     }
 
     @Override
@@ -411,8 +433,8 @@ public class PrefetchingRebufferer implements Rebufferer
             }
         }
 
-        /// Must only be called after a successfull [#get] (when the prefetched entry has been consumed and the
-        /// buffer returned); returns a [ReusedRebufferer] ready for reuse.
+        /// Must only be called after [#get] (when the prefetched entry has been consumed, and the buffer returned or
+        /// the read failed); returns a [ReusedRebufferer] ready for reuse.
         ReusedRebufferer forReuse()
         {
             assert !reused;
