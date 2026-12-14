@@ -77,6 +77,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import org.apache.cassandra.repair.consistent.admin.CleanupSummary;
+import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.CompactionParams.TombstoneOption;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
@@ -463,8 +464,8 @@ public class CancelCompactionsTest extends CQLTester
 
             // forceCompaction should fail at the null runWithCompactionsDisabled result
             Assertions.assertThatThrownBy(() -> cfs.forceCompactionForTokenRange(Collections.singleton(allData)))
-                      .as("Unable to cancel in-progress compactions. Usually retrying will work")
-                      .isInstanceOf(RuntimeException.class);
+                      .isInstanceOf(RuntimeException.class)
+                      .hasMessageContaining("Unable to cancel in-progress compactions");
         }
         finally
         {
@@ -525,7 +526,7 @@ public class CancelCompactionsTest extends CQLTester
     @Test
     public void testSubmitMaximalNoOpsWhenCompactionsCannotBeDisabled() throws Exception
     {
-        ColumnFamilyStore cfs = MockSchema.newCFS();
+        ColumnFamilyStore cfs = MockSchema.newCFS(builder -> builder.compaction(CompactionParams.stcs(Collections.emptyMap())));
         List<SSTableReader> sstables = createSSTables(cfs, 3, 0);
 
         LifecycleTransaction txn = blockCompactions(cfs, sstables);
