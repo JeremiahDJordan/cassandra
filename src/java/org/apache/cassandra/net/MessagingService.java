@@ -840,8 +840,9 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
-     * Returns the endpoints of the given keyspace, only those of this node's datacenter if {@code localDatacenter},
-     * that announced a messaging version {@code accepted} doesn't accept.
+     * Returns the endpoints of the given keyspace's ring, replicas or not, only those of this node's datacenter if
+     * {@code localDatacenter}, that announced a messaging version {@code accepted} doesn't accept. Endpoints whose version isn't known yet, as
+     * after a restart before the first connection, aren't returned.
      */
     public Set<InetAddressAndPort> endpointsOnVersionNotMatching(String keyspace, boolean localDatacenter, IntPredicate accepted)
     {

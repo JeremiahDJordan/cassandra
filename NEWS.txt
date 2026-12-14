@@ -135,9 +135,10 @@ Upgrading
       HCD 1.2's memtables don't take, such as TrieMemtable's shards. Use these configurations once every node runs in
       UPGRADING or NONE.
     - SELECT queries with a function in GROUP BY, such as GROUP BY k, floor(c, 1h), are rejected with an
-      InvalidRequestException while the query can contact a node that announced a messaging version before 5.0: the
-      nodes of this node's datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, every node of the keyspace
-      otherwise. DataStax 4.0 (HCD 1.x) replicas can't read such a query and failed it.
+      InvalidRequestException while the query can contact a node that announced a messaging version before 5.0: only
+      this node at NODE_LOCAL, the nodes of this node's datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, every
+      node in the ring otherwise, whether or not it is a replica of the keyspace. DataStax 4.0 (HCD 1.x) replicas
+      can't read such a query and failed it.
 
 5.0.7
 ======

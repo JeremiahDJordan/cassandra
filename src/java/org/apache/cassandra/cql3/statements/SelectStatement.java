@@ -23,6 +23,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -629,9 +630,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             && !table.isVirtual()
             && !SchemaConstants.isLocalSystemKeyspace(table.keyspace))
         {
-            Set<InetAddressAndPort> unsupported = MessagingService.instance().endpointsOnVersionNotMatching(table.keyspace,
-                                                                                                           options.getConsistency().isDatacenterLocal(),
-                                                                                                           MessagingService::isVersion50OrLater);
+            ConsistencyLevel cl = options.getConsistency();
+            // NODE_LOCAL reads only this node
+            Set<InetAddressAndPort> unsupported = cl == ConsistencyLevel.NODE_LOCAL
+                                                  ? new HashSet<>()
+                                                  : MessagingService.instance().endpointsOnVersionNotMatching(table.keyspace,
+                                                                                                              cl.isDatacenterLocal(),
+                                                                                                              MessagingService::isVersion50OrLater);
             if (!MessagingService.isVersion50OrLater(MessagingService.current_version))
                 unsupported.add(FBUtilities.getBroadcastAddressAndPort());
             if (!unsupported.isEmpty())
