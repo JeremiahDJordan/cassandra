@@ -880,16 +880,18 @@ public class ViewSchemaTest extends ViewAbstractTest
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_1);
             for (String option : new String[]{ "allow_auto_snapshot", "incremental_backups" })
             {
-                String message = option + " option is not supported while storage_compatibility_mode is HCD_1";
+                String message = option + " = false is not supported while storage_compatibility_mode is HCD_1";
                 assertInvalidThrowMessage(message, ConfigurationException.class,
                                           "CREATE TABLE " + KEYSPACE + ".refused (k int PRIMARY KEY) WITH " + option + " = false");
                 assertInvalidThrowMessage(message, ConfigurationException.class,
-                                          "ALTER TABLE %s WITH " + option + " = true");
+                                          "ALTER TABLE %s WITH " + option + " = false");
                 assertInvalidThrowMessage(message, ConfigurationException.class,
                                           "CREATE MATERIALIZED VIEW " + KEYSPACE + ".refused AS SELECT * FROM %s " +
                                           "WHERE k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (c, k) WITH " + option + " = false");
                 assertInvalidThrowMessage(message, ConfigurationException.class,
                                           "ALTER MATERIALIZED VIEW " + KEYSPACE + '.' + view + " WITH " + option + " = false");
+                execute("ALTER TABLE %s WITH " + option + " = true");
+                execute("ALTER MATERIALIZED VIEW " + KEYSPACE + '.' + view + " WITH " + option + " = true");
             }
         }
         finally
