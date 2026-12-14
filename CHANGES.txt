@@ -5,6 +5,7 @@
    non-literal indexes, DESC inet, varint and decimal clustering columns, true booleans other than 0x01 and zero-byte
    values of DESC clustering columns (CNDB-20803)
  * Remove stale cassandra-driver-internal-only-3.29.0.zip, which was shipped alongside 3.29.3 (CNDB-20787)
+ * Charge an SAI memtable row's document length to the heap when it is added, not when it is replaced (CNDB-20611)
  * Fix missing SAI results and wrong BM25 term frequencies and document lengths after updates to empty values and shared terms in memtables (CNDB-20611)
  * Fix live rows missing from SAI results after a TTL refresh, by indexing expired cells in memtable writes (CNDB-20611)
  * Fix ClassCastException in a generic ORDER BY executed as filter-then-sort over rows covered by a range tombstone (CNDB-20611)
