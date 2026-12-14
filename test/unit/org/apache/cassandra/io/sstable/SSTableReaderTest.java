@@ -48,7 +48,6 @@ import java.util.stream.Stream;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Sets;
-import com.google.common.util.concurrent.Uninterruptibles;
 import org.apache.cassandra.io.sstable.format.*;
 import org.apache.cassandra.utils.*;
 import org.junit.After;
@@ -62,6 +61,7 @@ import org.junit.rules.ExpectedException;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.ServerTestUtils;
 import org.apache.cassandra.Util;
+import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -123,6 +123,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.FilterFactory;
 import org.apache.cassandra.utils.IFilter;
+import org.apache.cassandra.utils.concurrent.CountDownLatch;
 import org.apache.cassandra.utils.concurrent.Ref;
 import org.apache.cassandra.utils.concurrent.SelfRefCounted;
 import org.mockito.Mockito;
@@ -130,6 +131,7 @@ import org.mockito.Mockito;
 import static java.lang.String.format;
 import static org.apache.cassandra.config.CassandraRelevantProperties.BF_FP_CHANCE_TOLERANCE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.BF_IGNORE_MEMORY_LIMIT_ON_FLUSH;
+import static org.apache.cassandra.config.CassandraRelevantProperties.BF_MAX_MEMORY_MB;
 import static org.apache.cassandra.config.CassandraRelevantProperties.BF_RECREATE_ON_FP_CHANCE_CHANGE;
 import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
 import static org.apache.cassandra.db.ColumnFamilyStore.FlushReason.UNIT_TESTS;
@@ -169,6 +171,8 @@ public class SSTableReaderTest
     @BeforeClass
     public static void defineSchema() throws Exception
     {
+        // a finite bloom filter memory limit, so that the memory limit tests don't overflow it
+        BF_MAX_MEMORY_MB.setLong(128 << 10);
         SchemaLoader.prepareServer();
         SchemaLoader.createKeyspace(KEYSPACE1,
                                     KeyspaceParams.simple(1),
@@ -1919,11 +1923,14 @@ public class SSTableReaderTest
         final ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_STANDARD);
 
         SSTableReader sstable;
+        Runnable resumeTidying = holdSSTableTidying();
         long bfSpace = BloomFilter.memoryLimiter.maxMemory - BloomFilter.memoryLimiter.memoryAllocated() - 100;
+        boolean incremented = false;
         try
         {
             BF_IGNORE_MEMORY_LIMIT_ON_FLUSH.setBoolean(ignoreMemoryLimitOnFlush);
             BloomFilter.memoryLimiter.increment(bfSpace, true);
+            incremented = true;
             sstable = getNewSSTable(cfs, numKeys, 1);
             if (ignoreMemoryLimitOnFlush)
             {
@@ -1938,8 +1945,10 @@ public class SSTableReaderTest
         }
         finally
         {
+            resumeTidying.run();
             // reset
-            BloomFilter.memoryLimiter.decrement(bfSpace);
+            if (incremented)
+                BloomFilter.memoryLimiter.decrement(bfSpace);
         }
     }
 
@@ -1951,20 +1960,41 @@ public class SSTableReaderTest
         final ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_STANDARD);
 
         SSTableReader sstable;
+        Runnable resumeTidying = holdSSTableTidying();
         long bfSpace = BloomFilter.memoryLimiter.maxMemory - BloomFilter.memoryLimiter.memoryAllocated() - 100;
+        boolean incremented = false;
         try
         {
             BF_IGNORE_MEMORY_LIMIT_ON_FLUSH.setBoolean(true);
             BloomFilter.memoryLimiter.increment(bfSpace, true);
+            incremented = true;
             sstable = trackReleaseableRef(() -> getNewSSTable(cfs, numKeys, 1, OperationType.WRITE));
             Assert.assertFalse(PathUtils.exists(sstable.descriptor.pathFor(Components.FILTER)));
             Assert.assertSame(FilterFactory.AlwaysPresent, getFilter(sstable));
         }
         finally
         {
+            resumeTidying.run();
             // reset
-            BloomFilter.memoryLimiter.decrement(bfSpace);
+            if (incremented)
+                BloomFilter.memoryLimiter.decrement(bfSpace);
         }
+    }
+
+    /**
+     * Holds back the tidying of sstable readers, which runs on {@link ScheduledExecutors#nonPeriodicTasks}, until the
+     * returned task runs: a leaked reader tidied meanwhile would free its bloom filter from the memory limiter.
+     */
+    private static Runnable holdSSTableTidying()
+    {
+        CountDownLatch started = CountDownLatch.newCountDownLatch(1);
+        CountDownLatch resume = CountDownLatch.newCountDownLatch(1);
+        ScheduledExecutors.nonPeriodicTasks.execute(() -> {
+            started.decrement();
+            resume.awaitUninterruptibly();
+        });
+        started.awaitUninterruptibly();
+        return resume::decrement;
     }
 
     private void checkSSTableOpenedWithGivenFPChance(ColumnFamilyStore cfs, SSTableReader sstable, double fpChance, boolean bfShouldExist, int numKeys, boolean expectRecreated) throws IOException
@@ -1978,10 +2008,10 @@ public class SSTableReaderTest
         SSTableReader target = null;
         try
         {
+            // backdate the filter so that a rewrite gives a newer mtime whatever the file system's timestamp granularity
+            if (bfFile.exists())
+                Files.setLastModifiedTime(bfFile.toPath(), FileTime.from(Instant.EPOCH));
             FileTime bf0Time = bfFile.exists() ? Files.getLastModifiedTime(bfFile.toPath()) : FileTime.from(Instant.MIN);
-
-            // make sure we wait enough - some JDK implementations use seconds granularity and we need to wait a bit to actually see the change
-            Uninterruptibles.sleepUninterruptibly(1, Util.supportedMTimeGranularity);
 
             target = SSTableReader.open(cfs,
                                         desc,
@@ -2013,10 +2043,9 @@ public class SSTableReaderTest
             }
             else
             {
-                Assert.assertEquals(FilterFactory.AlwaysPresent, getFilter(sstable));
-                Assert.assertTrue(getFilterSize(sstable) == 0);
+                Assert.assertEquals(FilterFactory.AlwaysPresent, bloomFilter);
+                Assert.assertTrue(getFilterSize(target) == 0);
                 Assert.assertEquals(prevValidationMetadata.bloomFilterFPChance, validationMetadata.bloomFilterFPChance, BF_FP_CHANCE_TOLERANCE.getDouble());
-                Assert.assertEquals(bfFile.exists(), bfFile.exists());
             }
 
             // verify all keys are present according to the BF
