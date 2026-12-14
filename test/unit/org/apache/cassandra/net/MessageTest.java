@@ -51,6 +51,7 @@ import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.apache.cassandra.net.NoPayload.noPayload;
 import static org.apache.cassandra.net.ParamType.RESPOND_TO;
 import static org.apache.cassandra.net.ParamType.TRACE_SESSION;
@@ -242,6 +243,12 @@ public class MessageTest
             Message<RequestFailureReason> received = serializer.deserialize(new DataInputBuffer(out.buffer(), false), FBUtilities.getBroadcastAddressAndPort(), version);
             assertEquals(Map.of(ParamType.TRACE_KEYSPACE, "ks", ParamType.REQUEST_VERB_NAME, Verb.READ_REQ.name()), received.header.params());
         }
+
+        // DataStax 5.0 has the ids of this version and the tombstone params
+        DataOutputBuffer out = new DataOutputBuffer();
+        serializer.serialize(sent, out, VERSION_DS_20);
+        Message<RequestFailureReason> received = serializer.deserialize(new DataInputBuffer(out.buffer(), false), FBUtilities.getBroadcastAddressAndPort(), VERSION_DS_20);
+        assertEquals(sent.header.params(), received.header.params());
     }
 
     /**
