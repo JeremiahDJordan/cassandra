@@ -61,7 +61,10 @@ import org.apache.cassandra.db.partitions.TriePartitionUpdaterLegacyIndex;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.db.rows.ColumnData;
+import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -304,6 +307,36 @@ public class TrieMemtable extends AbstractShardedMemtable
         for (MemtableShard shard : shards)
             total += shard.liveDataSize();
         return total;
+    }
+
+    /// The size of a row measured the way [TriePartitionUpdater] adds to [#getLiveDataSize]: the primary key liveness
+    /// (unless it is [LivenessInfo#EMPTY], which the updater does not count), the deletions and the cells without their
+    /// paths. Keys (clustering, cell paths) are part of the trie and are not counted. Rows are read back as `BTreeRow`s
+    /// (CNDB-19778), whose [Row#dataSize] also counts the clustering, the cell paths and a live row deletion
+    /// (13 bytes); using it would make [Memtable#estimateRowCount] underestimate.
+    @Override
+    protected long rowDataSizeForEstimate(Row row)
+    {
+        LivenessInfo liveness = row.primaryKeyLivenessInfo();
+        long size = liveness.isEmpty() ? 0 : liveness.dataSize();
+        if (!row.deletion().isLive())
+            size += row.deletion().time().dataSize();
+        for (ColumnData cd : row)
+        {
+            if (cd.column().isSimple())
+            {
+                size += ((Cell<?>) cd).dataSizeWithoutPath();
+            }
+            else
+            {
+                ComplexColumnData complex = (ComplexColumnData) cd;
+                if (!complex.complexDeletion().isLive())
+                    size += complex.complexDeletion().dataSize();
+                for (Cell<?> cell : complex)
+                    size += cell.dataSizeWithoutPath();
+            }
+        }
+        return size;
     }
 
     @Override
