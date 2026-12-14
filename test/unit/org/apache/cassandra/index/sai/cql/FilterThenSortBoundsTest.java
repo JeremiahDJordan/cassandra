@@ -37,7 +37,6 @@ import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.io.TrackingIndexFileUtils;
 import org.apache.cassandra.index.sai.disk.v1.DocLengthsReader;
 import org.apache.cassandra.index.sai.disk.v1.IndexSearcher;
-import org.apache.cassandra.index.sai.disk.v1.InvertedIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.disk.v1.postings.PostingsReader;
 import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
@@ -315,7 +314,7 @@ public class FilterThenSortBoundsTest extends SAITester
     public void testBm25DocumentReadsStopAtTimeout() throws Throwable
     {
         insertDocumentRows();
-        Injections.Counter documents = timeOutAt(newInvokePoint().onClass(InvertedIndexSearcher.class).onMethod("readColumn"));
+        Injections.Counter documents = timeOutAt(newInvokePoint().onClass(IndexSearcher.class).onMethod("readColumn"));
 
         // 5 matching keys in each SSTable
         assertTimesOut("SELECT pk FROM %s WHERE val = 0 ORDER BY doc BM25 OF 'apple' LIMIT 3" + FILTER_THEN_SORT);
