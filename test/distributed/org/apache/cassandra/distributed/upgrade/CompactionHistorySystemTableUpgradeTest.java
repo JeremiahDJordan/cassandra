@@ -37,6 +37,7 @@ import java.util.ArrayList;
 import static org.apache.cassandra.db.compaction.CompactionHistoryTabularData.COMPACTION_TYPE_PROPERTY;
 import static org.apache.cassandra.tools.ToolRunner.invokeNodetoolJvmDtest;
 import static org.apache.cassandra.tools.nodetool.CompactionHistoryTest.assertCompactionHistoryOutPut;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
 
 @RunWith(Parameterized.class)
 public class CompactionHistorySystemTableUpgradeTest extends UpgradeTestBase
@@ -56,7 +57,7 @@ public class CompactionHistorySystemTableUpgradeTest extends UpgradeTestBase
         new TestCase()
         .nodes(1)
         .nodesToUpgrade(1)
-        .upgradesToCurrentFrom(version)
+        .singleUpgradeToCurrentFrom(version)
         .setup((cluster) -> {
             //create table
             cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tb (" +
@@ -75,11 +76,18 @@ public class CompactionHistorySystemTableUpgradeTest extends UpgradeTestBase
             // force compact
             cluster.stream().forEach(node -> node.forceCompact(KEYSPACE, "tb"));
         }).runAfterClusterUpgrade((cluster) -> {
-            // disable auto compaction at start up
-            cluster.stream().forEach(node -> node.nodetool("disableautocompaction"));
             ToolRunner.ToolResult toolHistory = invokeNodetoolJvmDtest(cluster.get(1), "compactionhistory");
             toolHistory.assertOnCleanExit();
             // upgraded system.compaction_history data verify
+            assertCompactionHistoryOutPut(toolHistory, KEYSPACE, "tb", ImmutableMap.of());
+
+            // compaction properties are recorded from UPGRADING on
+            cluster.get(1).shutdown().get();
+            cluster.get(1).config().set("storage_compatibility_mode", UPGRADING.toString());
+            cluster.get(1).startup();
+            cluster.stream().forEach(node -> node.nodetool("disableautocompaction"));
+            toolHistory = invokeNodetoolJvmDtest(cluster.get(1), "compactionhistory");
+            toolHistory.assertOnCleanExit();
             assertCompactionHistoryOutPut(toolHistory, KEYSPACE, "tb", ImmutableMap.of());
 
             // force compact
