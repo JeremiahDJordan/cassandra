@@ -67,7 +67,8 @@ import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
  */
 public class AbortedQueryLoggerTest extends TestBaseImpl
 {
-    private static final long QUERY_TIMEOUT_MS = 100;
+    // long enough for a busy replica to start reading before the query times out
+    private static final long QUERY_TIMEOUT_MS = 500;
     private static final AtomicInteger SEQ = new AtomicInteger();
 
     private static Cluster cluster;
@@ -154,7 +155,7 @@ public class AbortedQueryLoggerTest extends TestBaseImpl
         setReadRowsBeforeDelay(2);
 
         cluster.schemaChange(format("CREATE TABLE %s.%s (k int, c int, v int, l int, s int, PRIMARY KEY (k, c))"));
-        cluster.schemaChange(format("CREATE INDEX legacy_idx ON %s.%s (l)"));
+        cluster.schemaChange(format("CREATE INDEX legacy_idx ON %s.%s (l) USING 'legacy_local_table'"));
         cluster.schemaChange(format("CREATE CUSTOM INDEX sai_idx ON %s.%s (s) USING 'StorageAttachedIndex'"));
         int numPartitions = 10;
         int numClusterings = 10;
