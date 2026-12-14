@@ -849,7 +849,7 @@ public class LegacySSTableTest
                 alterTableAddColumn(legacyVersion, "val frozen<tuple<set<int>,set<text>>>");
                 alterTableAddColumn(legacyVersion, "val2 tuple<set<int>,set<text>>");
                 alterTableAddColumn(legacyVersion, String.format("val3 frozen<legacy_%s_tuple_udt>", legacyVersion));
-                alterTableAddColumn(legacyVersion, String.format("val4 legacy_%s_tuple_udt", legacyVersion));
+                alterTableAddColumn(legacyVersion, String.format(legacyVersion.startsWith("m") ? "val4 frozen<legacy_%s_tuple_udt>" : "val4 legacy_%s_tuple_udt", legacyVersion));
             }
         }
     }
