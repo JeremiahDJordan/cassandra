@@ -97,7 +97,6 @@
     <!-- Use build/test/cassandra for temp files if not otherwise specified. Because Ant properties are immutable, this has no effect if
          the user specifies the tmp.dir property -->
     <property name="tmp.dir" value="${build.test.dir}/cassandra"/>
-    <property name="test.logback.configurationFile" value="${test.conf}/logback-test.xml"/>
     <property name="doc.dir" value="${basedir}/doc"/>
     <property name="repetition" value=""/>
 
@@ -143,6 +142,13 @@
     <property name="cassandra.test.messagingService.nonGracefulShutdown" value="true"/>
 
     <property name="cassandra.test.fail_on_forbidden_log_entries" value="false"/>
+    <!-- logback-dtest.xml has no ForbiddenLogEntriesFilter -->
+    <condition property="test.logback.configurationFile" value="${test.conf}/logback-dtest.xml" else="${test.conf}/logback-test.xml">
+        <and>
+            <equals arg1="${test.classlistprefix}" arg2="distributed"/>
+            <isfalse value="${cassandra.test.fail_on_forbidden_log_entries}"/>
+        </and>
+    </condition>
 
     <property name="test.noverify" value="false"/>
 
