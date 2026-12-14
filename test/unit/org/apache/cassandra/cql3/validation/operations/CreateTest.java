@@ -729,7 +729,8 @@ public class CreateTest extends CQLTester
             {
                 DatabaseDescriptor.setStorageCompatibilityMode(cc4Mode);
                 createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) WITH memtable = 'trie_stage1'");
-                String message = "Memtable configuration 'trie_stage2' is not compatible with CC4, which has no memtable class TrieMemtableStage2";
+                String message = "Memtable configuration 'trie_stage2' is not compatible with CC4, which has no memtable class TrieMemtableStage2. " +
+                                 "Please use 'skiplist' or 'trie' when storage_compatibility_mode is " + cc4Mode;
                 assertInvalidThrowMessage(message, ConfigurationException.class,
                                           "CREATE TABLE " + KEYSPACE + ".refused (k int PRIMARY KEY, v int) WITH memtable = 'trie_stage2'");
                 assertInvalidThrowMessage(message, ConfigurationException.class, "ALTER TABLE %s WITH memtable = 'trie_stage2'");

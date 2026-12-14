@@ -486,7 +486,7 @@ public final class MemtableParams
 
         // Validate and map the configuration key to CC4 class name
         // This also validates CC4 compatibility (rejects classes CC4 doesn't have, unknown configs)
-        String className = mapCC5KeyToCC4ClassName(configurationKey);
+        String className = mapCC5KeyToCC4ClassName(configurationKey, mode);
 
         // Get the configuration definition to access parameters
         ParameterizedClass definition = CONFIGURATION_DEFINITIONS.get(configurationKey);
@@ -533,10 +533,11 @@ public final class MemtableParams
      * This method combines validation and mapping for use in CC4 compatibility mode.
      *
      * @param configKey The CC5 configuration key (e.g., "trie", "skiplist")
+     * @param mode The storage compatibility mode the schema is written in
      * @return The corresponding CC4 class name (e.g., "TrieMemtable")
      * @throws ConfigurationException if the configuration is not compatible with CC4
      */
-    private static String mapCC5KeyToCC4ClassName(String configKey)
+    private static String mapCC5KeyToCC4ClassName(String configKey, StorageCompatibilityMode mode)
     {
         if (configKey == null || configKey.isEmpty())
             throw new ConfigurationException("Configuration key cannot be null or empty");
@@ -575,8 +576,8 @@ public final class MemtableParams
         {
             throw new ConfigurationException(
                 String.format("Memtable configuration '%s' is not compatible with CC4, which has no memtable class %s. " +
-                             "Please use 'skiplist' or 'trie' when storage_compatibility_mode is HCD_1 or CASSANDRA_4.",
-                             configKey, className));
+                             "Please use 'skiplist' or 'trie' when storage_compatibility_mode is %s.",
+                             configKey, className, mode));
         }
 
         return className;
