@@ -223,6 +223,13 @@ public class EndpointStateTest
 
             assertEquals(ds40States, statesAsWritten(received, version));
         }
+
+        // DataStax 5.0 has the ordinals of this version
+        EndpointState state = new EndpointState(new HeartBeatState(0));
+        state.addApplicationState(ApplicationState.DISK_USAGE, VersionedValue.unsafeMakeVersionedValue("FULL", 1));
+        state.addApplicationState(ApplicationState.SSTABLE_VERSIONS, VersionedValue.unsafeMakeVersionedValue("big-nb", 1));
+        assertEquals(Map.of(ApplicationState.DISK_USAGE.ordinal(), "FULL", ApplicationState.SSTABLE_VERSIONS.ordinal(), "big-nb"),
+                     statesAsWritten(state, MessagingService.VERSION_DS_20));
     }
 
     /**
