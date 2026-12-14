@@ -107,6 +107,7 @@ public class SelectGroupByPeerVersionTest extends CQLTester
         assertRefused(GROUP_BY_FUNCTION, ConsistencyLevel.ONE, localPeer);
         assertRefused(GROUP_BY_FUNCTION, ConsistencyLevel.LOCAL_ONE, localPeer);
         assertRefused(GROUP_BY_FUNCTION, ConsistencyLevel.LOCAL_QUORUM, localPeer);
+        assertAccepted(GROUP_BY_FUNCTION, ConsistencyLevel.NODE_LOCAL);
         assertAccepted(GROUP_BY_COLUMNS, ConsistencyLevel.QUORUM);
         assertAccepted(GROUP_BY_COLUMNS, ConsistencyLevel.LOCAL_ONE);
     }
