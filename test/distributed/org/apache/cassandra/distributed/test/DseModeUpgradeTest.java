@@ -19,17 +19,14 @@ package org.apache.cassandra.distributed.test;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.Consumer;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import com.google.common.collect.ImmutableMap;
@@ -49,8 +46,6 @@ import org.apache.cassandra.auth.CassandraAuthorizer;
 import org.apache.cassandra.auth.DataResource;
 import org.apache.cassandra.auth.RoleResource;
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.db.ColumnFamilyStore;
-import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.distributed.Cluster;
@@ -67,7 +62,6 @@ import org.apache.cassandra.distributed.util.SingleHostLoadBalancingPolicy;
 import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.dsecompat.DseFixtures.DseNode;
 import org.apache.cassandra.gms.Gossiper;
-import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.nodes.Nodes;
@@ -76,7 +70,6 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.msgpack.jackson.dataformat.MessagePackFactory;
 
@@ -110,17 +103,6 @@ public class DseModeUpgradeTest extends TestBaseImpl
     }
 
     /**
-     * As {@link #testDse68()}, on the files a DSE 5.1.51 node left, its system.local included, with its secondary index,
-     * legacy views and grants: the views are maintained, and the node fills in NONE the reverse index of grants it owed
-     * since DSE_5_1.
-     */
-    @Test
-    public void testDse51() throws Throwable
-    {
-        testUpgrade(DseNode.DSE_5_1_51, "DSE_5_1");
-    }
-
-    /**
      * Two nodes in DSE_6_8 restart one at a time to UPGRADING, then to NONE, and agree on the schema version after each
      * restart: a node in UPGRADING computes it as DSE does while the other runs in DSE_6_8, and the auth tables a node
      * in NONE adds reach the other. Both start without DSE files, which the fixtures hold for single nodes only. Schema
@@ -132,16 +114,7 @@ public class DseModeUpgradeTest extends TestBaseImpl
         testRollingRestarts("DSE_6_8", "DSE 6.8");
     }
 
-    /**
-     * As {@link #testRollingRestarts()}, from DSE_5_1.
-     */
-    @Test
-    public void testRollingRestartsDse51() throws Throwable
-    {
-        testRollingRestarts("DSE_5_1", "DSE 5.1");
-    }
-
-    private static void testRollingRestarts(String mode, String release) throws Throwable
+    static void testRollingRestarts(String mode, String release) throws Throwable
     {
         try (Cluster cluster = Cluster.build(2).withConfig(config -> config.with(NETWORK, GOSSIP)
                                                                          .set("storage_compatibility_mode", mode)
@@ -413,7 +386,7 @@ public class DseModeUpgradeTest extends TestBaseImpl
         return new ObjectMapper(new MessagePackFactory()).readTree(nodes.resolve("local").toFile()); // checkstyle: permit this instantiation
     }
 
-    private static void restart(IInvokableInstance node, String mode) throws Exception
+    static void restart(IInvokableInstance node, String mode) throws Exception
     {
         node.shutdown().get();
         node.config().set("storage_compatibility_mode", mode);
@@ -488,60 +461,12 @@ public class DseModeUpgradeTest extends TestBaseImpl
         }
     }
 
-    /**
-     * A node starts in DSE_5_1 with dse_table_features_enabled on the files of a DSE 5.1.51 node that ran Analytics and
-     * Graph, whose CFS sblocks tables are on DSE's CFSCompactionStrategy. It compacts them as size-tiered, keeps DSE's
-     * class and options, and moves to UPGRADING and NONE.
-     */
-    @Test
-    public void testDse51Cfs() throws Throwable
-    {
-        DseNode dse = DseNode.DSE_5_1_51_FEATURES;
-        try (Cluster cluster = cluster(dse, "DSE_5_1", c -> c.set("sstable", ImmutableMap.of("selected_format", "big"))
-                                                             .set("cluster_name", "Test Cluster")
-                                                             .set("dse_table_features_enabled", true)))
-        {
-            IInvokableInstance node = cluster.get(1);
-            node.startup();
-            assertThat(node.callOnInstance(() -> Schema.instance.getVersion())).isEqualTo(dse.schemaVersion);
-            assertCfs(node, "me");
-            node.executeInternal("INSERT INTO cfs.sblocks (key, column1, value) VALUES (0x01, 0x01, 0x01)");
-            node.flush("cfs");
-            node.forceCompact("cfs", "sblocks");
-            assertCfs(node, "me");
-
-            restart(node, "UPGRADING");
-            assertCfs(node, "me");
-            restart(node, "NONE");
-            node.forceCompact("cfs", "sblocks");
-            assertCfs(node, node.callOnInstance(() -> BigFormat.getInstance().getLatestVersion().version));
-        }
-    }
-
-    /**
-     * Asserts that cfs.sblocks has the block of the file CFS wrote and one sstable of {@code version}, and runs on DSE's
-     * CFSCompactionStrategy with DSE's options.
-     */
-    private static void assertCfs(IInvokableInstance node, String version)
-    {
-        // the start of the block of /etc/hosts, which CFS compressed
-        assertThat(Arrays.stream(node.executeInternal("SELECT value FROM cfs.sblocks")).map(row -> ByteBufferUtil.bytesToHex((ByteBuffer) row[0])))
-        .anyMatch(value -> value.startsWith("8802543132372e302e302e31"));
-        assertThat(node.callOnInstance(() -> {
-            ColumnFamilyStore cfs = Keyspace.open("cfs").getColumnFamilyStore("sblocks");
-            return cfs.getLiveSSTables().stream().map(sstable -> sstable.descriptor.version.version).collect(Collectors.toList())
-                   + " " + cfs.getCompactionStrategyContainer().getStrategies().get(0).getClass().getName()
-                   + " " + new TreeMap<>(cfs.metadata().params.compaction.asMap());
-        })).isEqualTo("[" + version + "] com.datastax.bdp.hadoop.cfs.compaction.CFSCompactionStrategy " +
-                      "{class=com.datastax.bdp.hadoop.cfs.compaction.CFSCompactionStrategy, max_threshold=64, min_threshold=2}");
-    }
-
     private static boolean isDse51FillOwed(IInvokableInstance node)
     {
         return node.callOnInstance(() -> new File(DatabaseDescriptor.getMetadataDirectory(), CassandraAuthorizer.DSE_51_INDEX_FILL_OWED).exists());
     }
 
-    private static void testUpgrade(DseNode dse, String mode) throws Throwable
+    static void testUpgrade(DseNode dse, String mode) throws Throwable
     {
         boolean dse51 = dse == DseNode.DSE_5_1_51;
         Consumer<IInstanceConfig> auth = config -> config.set("authenticator", "PasswordAuthenticator")
@@ -589,7 +514,7 @@ public class DseModeUpgradeTest extends TestBaseImpl
     /**
      * A one-node cluster in {@code mode} whose node, not started, has the files of {@code dse}.
      */
-    private static Cluster cluster(DseNode dse, String mode, Consumer<IInstanceConfig> config) throws IOException
+    static Cluster cluster(DseNode dse, String mode, Consumer<IInstanceConfig> config) throws IOException
     {
         Cluster cluster = Cluster.build(1)
                                  .withTokenSupplier((TokenSupplier) nodeId -> Collections.singletonList(dse.token))
