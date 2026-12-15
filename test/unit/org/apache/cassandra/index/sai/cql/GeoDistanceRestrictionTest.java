@@ -179,6 +179,8 @@ public class GeoDistanceRestrictionTest extends VectorTester
 
         assertRows(execute("SELECT c FROM %s WHERE GEO_DISTANCE(point, [0, 0]) < 100000 ORDER BY v ANN OF [0.5, -0.05] LIMIT 1"),
                    row(c + 1));
+        assertRows(execute("SELECT c FROM %s WHERE GEO_DISTANCE(point, [0, 0]) < ? ORDER BY v ANN OF [0.5, -0.05] LIMIT 1", Float.MAX_VALUE),
+                   row(c + 1));
     }
 
     // Two compressed segments have points within the distance: all of the first segment's, and some of the
