@@ -6532,8 +6532,7 @@ public class DatabaseDescriptor
     /**
      * @return the storage compatibility mode that decides the sstable versions written by default and their expiration
      * limit. Clients run in {@link StorageCompatibilityMode#NONE}, as in Apache Cassandra, unless their configuration
-     * sets {@link StorageCompatibilityMode#HCD_1}, {@link StorageCompatibilityMode#HCD_2} or
-     * {@link StorageCompatibilityMode#CASSANDRA_5}, when they write for that mode. Without a configured mode they
+     * sets HCD_1, HCD_2, CASSANDRA_5 or CASSANDRA_6, when they write for that mode. Without a configured mode they
      * write for the mode a node runs in by default.
      */
     public static StorageCompatibilityMode getStorageCompatibilityModeForWrites()
@@ -6543,7 +6542,8 @@ public class DatabaseDescriptor
         StorageCompatibilityMode configured = configuredStorageCompatibilityMode == null
                                               ? CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getEnum(true, StorageCompatibilityMode.class)
                                               : configuredStorageCompatibilityMode;
-        return configured == StorageCompatibilityMode.HCD_1 || configured == StorageCompatibilityMode.HCD_2 || configured == StorageCompatibilityMode.CASSANDRA_5
+        return configured == StorageCompatibilityMode.HCD_1 || configured == StorageCompatibilityMode.HCD_2
+               || configured == StorageCompatibilityMode.CASSANDRA_5 || configured == StorageCompatibilityMode.CASSANDRA_6
                ? configured
                : StorageCompatibilityMode.NONE;
     }

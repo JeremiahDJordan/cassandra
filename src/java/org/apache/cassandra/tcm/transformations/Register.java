@@ -122,13 +122,13 @@ public class Register implements Transformation
     @VisibleForTesting
     public static NodeId register(NodeAddresses nodeAddresses)
     {
-        return register(nodeAddresses, NodeVersion.CURRENT);
+        return register(nodeAddresses, NodeVersion.current());
     }
 
     @VisibleForTesting
     public static NodeId register(NodeAddresses nodeAddresses, Location location)
     {
-        return register(nodeAddresses, location, NodeVersion.CURRENT);
+        return register(nodeAddresses, location, NodeVersion.current());
     }
 
     @VisibleForTesting

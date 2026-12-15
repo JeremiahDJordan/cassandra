@@ -537,6 +537,22 @@ public final class SchemaKeyspace
               + "replication frozen<map<text, text>>,"
               + "PRIMARY KEY ((keyspace_name)))");
 
+    private static final TableMetadata KeyspacesApache6 = apache6Layout(Keyspaces, "graph_engine");
+    private static final TableMetadata TablesApache6 = apache6Layout(Tables, "nodesync");
+    private static final TableMetadata ViewsApache6 = apache6Layout(Views, "nodesync", "version");
+
+    private static TableMetadata apache6Layout(TableMetadata table, String... omitted)
+    {
+        TableMetadata.Builder builder = table.unbuild();
+        for (String name : omitted)
+        {
+            // Retain the column ID and skip cells from another layout, as for recordDeprecatedSystemColumn.
+            ColumnIdentifier id = ColumnIdentifier.getInterned(name, true);
+            builder.removeRegularOrStaticColumn(id).recordColumnDrop(table.getColumn(id), Long.MAX_VALUE);
+        }
+        return builder.build();
+    }
+
     private static final TableMetadata TablesApache =
         parse(TABLES, "table definitions", tablesApacheCql(true, AUTOREPAIR_ENABLE.getBoolean()));
 
@@ -567,8 +583,7 @@ public final class SchemaKeyspace
         parse(VIEWS, "view definitions", viewsApacheCql(false, false));
 
 
-    // Cassandra 4.x and 5.0 schema, without the deterministic and monotonic columns
-    // Used in the layouts of CASSANDRA_4 and CASSANDRA_5 to support downgrade to Cassandra. The
+    // Apache schema, without the deterministic and monotonic columns. The
     // columns are recorded as dropped, so cells written in other modes are ignored instead of failing deserialization
     private static final TableMetadata FunctionsCassandra4 =
         builder(FUNCTIONS,
@@ -625,7 +640,8 @@ public final class SchemaKeyspace
     /*
      * The schema tables of each storage compatibility mode have the layouts of the versions it upgrades from: Cassandra
      * 4.1's in CASSANDRA_4 (whose other schema tables are the same in 5.0), Cassandra 5.0's in CASSANDRA_5, DataStax
-     * 5.0's in HCD_1 (CC4's, with allow_auto_snapshot and incremental_backups) and HCD_2, the 6.0 layouts otherwise.
+     * 5.0's in HCD_1 (CC4's, with allow_auto_snapshot and incremental_backups) and HCD_2, Apache 6.0's in CASSANDRA_6
+     * and the DataStax 6.0 layouts otherwise.
      * CASSANDRA_4 also keeps the column_masks table, which Cassandra 4.1 doesn't have; new masks are refused there.
      * A node with an UpgradeSourceRecord keeps the layouts of the recorded mode, whatever mode it starts in.
      */
@@ -639,6 +655,8 @@ public final class SchemaKeyspace
     private static TableMetadata keyspacesTableMetadata()
     {
         StorageCompatibilityMode mode = layoutMode();
+        if (mode == StorageCompatibilityMode.CASSANDRA_6)
+            return KeyspacesApache6;
         if (isApacheCompatibilityMode(mode))
             return KeyspacesApache;
         return mode.isBefore(6) ? KeyspacesLegacy : Keyspaces;
@@ -651,6 +669,8 @@ public final class SchemaKeyspace
             return TablesCassandra4;
         if (mode == StorageCompatibilityMode.CASSANDRA_5)
             return TablesApache;
+        if (mode == StorageCompatibilityMode.CASSANDRA_6)
+            return TablesApache6;
         if (mode == StorageCompatibilityMode.HCD_1)
             return TablesLegacy;
         return mode.isBefore(6) ? TablesCC5 : Tables;
@@ -668,6 +688,8 @@ public final class SchemaKeyspace
             return ViewsCassandra4;
         if (mode == StorageCompatibilityMode.CASSANDRA_5)
             return ViewsApache;
+        if (mode == StorageCompatibilityMode.CASSANDRA_6)
+            return ViewsApache6;
         if (mode == StorageCompatibilityMode.HCD_1)
             return ViewsLegacy;
         return mode.isBefore(6) ? ViewsCC5 : Views;
@@ -685,7 +707,7 @@ public final class SchemaKeyspace
 
     private static boolean isApacheCompatibilityMode(StorageCompatibilityMode mode)
     {
-        return mode == StorageCompatibilityMode.CASSANDRA_4 || mode == StorageCompatibilityMode.CASSANDRA_5;
+        return mode == StorageCompatibilityMode.CASSANDRA_4 || mode == StorageCompatibilityMode.CASSANDRA_5 || mode == StorageCompatibilityMode.CASSANDRA_6;
     }
 
     /**

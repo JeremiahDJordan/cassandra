@@ -19,7 +19,6 @@
 package org.apache.cassandra.tcm.serialization;
 
 import org.apache.cassandra.io.IVersionedSerializer;
-import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Commit;
 import org.apache.cassandra.tcm.log.LogState;
 import org.apache.cassandra.tcm.membership.NodeVersion;
@@ -41,41 +40,37 @@ public class MessageSerializers
 {
     public static IVersionedSerializer<LogState> logStateSerializer()
     {
-        ClusterMetadata metadata = ClusterMetadata.currentNullable();
-        if (metadata == null || metadata.directory.commonSerializationVersion.asInt() == NodeVersion.CURRENT.serializationVersion)
+        Version version = Version.minCommonSerializationVersion();
+        if (version == NodeVersion.CURRENT_METADATA_VERSION)
             return LogState.defaultMessageSerializer;
 
-        assert !metadata.directory.commonSerializationVersion.equals(NodeVersion.CURRENT.serializationVersion());
-        return LogState.messageSerializer(metadata.directory.commonSerializationVersion);
+        return LogState.messageSerializer(version);
     }
 
     public static IVersionedSerializer<Commit.Result> commitResultSerializer()
     {
-        ClusterMetadata metadata = ClusterMetadata.currentNullable();
-        if (metadata == null || metadata.directory.commonSerializationVersion.asInt() == NodeVersion.CURRENT.serializationVersion)
+        Version version = Version.minCommonSerializationVersion();
+        if (version == NodeVersion.CURRENT_METADATA_VERSION)
             return Commit.Result.defaultMessageSerializer;
 
-        assert !metadata.directory.commonSerializationVersion.equals(NodeVersion.CURRENT.serializationVersion());
-        return Commit.Result.messageSerializer(metadata.directory.commonSerializationVersion);
+        return Commit.Result.messageSerializer(version);
     }
 
     public static IVersionedSerializer<Commit> commitSerializer()
     {
-        ClusterMetadata metadata = ClusterMetadata.currentNullable();
-        if (metadata == null || metadata.directory.commonSerializationVersion.asInt() == NodeVersion.CURRENT.serializationVersion)
+        Version version = Version.minCommonSerializationVersion();
+        if (version == NodeVersion.CURRENT_METADATA_VERSION)
             return Commit.defaultMessageSerializer;
 
-        assert !metadata.directory.commonSerializationVersion.equals(NodeVersion.CURRENT.serializationVersion());
-        return Commit.messageSerializer(metadata.directory.commonSerializationVersion);
+        return Commit.messageSerializer(version);
     }
 
     public static IVersionedSerializer<CMSInitializationRequest> initRequestSerializer()
     {
-        ClusterMetadata metadata = ClusterMetadata.currentNullable();
-        if (metadata == null || metadata.directory.commonSerializationVersion.asInt() == NodeVersion.CURRENT.serializationVersion)
+        Version version = Version.minCommonSerializationVersion();
+        if (version == NodeVersion.CURRENT_METADATA_VERSION)
             return CMSInitializationRequest.defaultMessageSerializer;
 
-        assert !metadata.directory.commonSerializationVersion.equals(NodeVersion.CURRENT.serializationVersion());
-        return CMSInitializationRequest.messageSerializer(metadata.directory.commonSerializationVersion);
+        return CMSInitializationRequest.messageSerializer(version);
     }
 }

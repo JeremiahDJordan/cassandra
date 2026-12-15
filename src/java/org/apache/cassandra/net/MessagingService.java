@@ -339,8 +339,14 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     // configuration, and in-JVM clusters can run daemons in different modes in the same process.
     private static Version currentVersion()
     {
-        if (DatabaseDescriptor.isDaemonInitialized() && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_5)
-            return Version.VERSION_50;
+        if (DatabaseDescriptor.isDaemonInitialized())
+        {
+            StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+            if (mode == StorageCompatibilityMode.CASSANDRA_5)
+                return Version.VERSION_50;
+            if (mode == StorageCompatibilityMode.CASSANDRA_6)
+                return Version.VERSION_60;
+        }
 
         int version = CassandraRelevantProperties.DS_CURRENT_MESSAGING_VERSION.getInt();
         for (Version v : Version.values())

@@ -42,7 +42,7 @@ import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Literal indexes and per-sstable components written in storage_compatibility_mode CASSANDRA_5, in Apache Cassandra 5.0's format, read back.
+ * Read back literal indexes and per-sstable components written in the Apache format.
  */
 public class ApacheLiteralIndexWriterTest extends Cassandra5ModeIndexTester
 {
@@ -72,13 +72,12 @@ public class ApacheLiteralIndexWriterTest extends Cassandra5ModeIndexTester
     @Test
     public void testFrozenCollectionElements() throws Throwable
     {
-        // The Apache 5.0 schema gate refuses these indexes. Exercise the Apache writer with a 6.0 schema.
-        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        // Apache 5.0 cannot index individual elements of frozen collections.
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_6);
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, l frozen<list<int>>, m frozen<map<int, int>>)");
         String values = createIndex("CREATE INDEX ON %s(VALUES(l)) USING 'sai'");
         String keys = createIndex("CREATE INDEX ON %s(KEYS(m)) USING 'sai'");
         String entries = createIndex("CREATE INDEX ON %s(ENTRIES(m)) USING 'sai'");
-        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_5);
         execute("INSERT INTO %s (pk, l, m) VALUES (1, [-7, 42], {2: 3})");
         execute("INSERT INTO %s (pk, l, m) VALUES (2, [7, 0], {-2: 3})");
         flush();

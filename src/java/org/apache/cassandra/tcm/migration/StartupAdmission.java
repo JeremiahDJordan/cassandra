@@ -40,6 +40,7 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_5;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_6;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
 
@@ -92,6 +93,7 @@ public class StartupAdmission
         INITIALIZATION_IN_PROGRESS,
         PRE_6_MODE_WITH_CMS,
         APACHE_GOSSIP_MODE,
+        APACHE_6_WITHOUT_CMS,
         OLDER_PEERS,
         UNKNOWN_EVIDENCE,
         FRESH_INTO_GOSSIP_RING,
@@ -261,12 +263,16 @@ public class StartupAdmission
         {
             if (isSourceMode(mode))
                 return Decision.refused(Refusal.PRE_6_MODE_WITH_LOG,
-                                        "This node has a cluster metadata log, so it can't start with storage_compatibility_mode: %s; set it to NONE",
+                                        "This node has a cluster metadata log, so it can't start with storage_compatibility_mode: %s; set it to NONE or, when upgrading from Apache Cassandra 6.0, CASSANDRA_6",
                                         mode);
             return Decision.of(Outcome.NORMAL);
         }
         if (local.bootedBefore())
         {
+            if (mode == CASSANDRA_6)
+                return Decision.refused(Refusal.APACHE_6_WITHOUT_CMS,
+                                        "This node has no cluster metadata log. Initialize the cluster metadata service on Apache Cassandra 6.0 " +
+                                        "with nodetool cms initialize before upgrading in CASSANDRA_6");
             if (local.sourceMode == null && !isSourceMode(mode))
                 return Decision.refused(Refusal.NO_SOURCE_RECORD,
                                         "This node has no record of the release it upgrades from and no cluster metadata log, so it " +
@@ -311,7 +317,7 @@ public class StartupAdmission
             if (isSourceMode(mode))
                 return Decision.refused(Refusal.PRE_6_MODE_WITH_CMS,
                                         "The cluster metadata service is initialized (seen on %s), so this node can't start with " +
-                                        "storage_compatibility_mode: %s; set it to NONE",
+                                        "storage_compatibility_mode: %s; set it to NONE or, when upgrading from Apache Cassandra 6.0, CASSANDRA_6",
                                         cms, mode);
             return Decision.of(local.bootedBefore() ? Outcome.CATCH_UP : Outcome.JOIN_CMS);
         }
@@ -323,6 +329,15 @@ public class StartupAdmission
                                     "this node can't start next to them until the cluster metadata service is initialized on them " +
                                     "(nodetool cms initialize)",
                                     describe(apache));
+
+        if (mode == CASSANDRA_6)
+        {
+            if (!evidence.covered())
+                return Decision.of(Outcome.WAIT);
+            return Decision.refused(Refusal.APACHE_6_WITHOUT_CMS,
+                                    "A new node in CASSANDRA_6 must join an initialized Apache Cassandra 6.0 cluster. " +
+                                    "Check that the metadata service is initialized and reachable");
+        }
 
         Map<InetAddressAndPort, EndpointState> gossipMode = members.get(PeerKind.GOSSIP_MODE);
         Map<InetAddressAndPort, EndpointState> ring = gossipMode.entrySet()

@@ -48,16 +48,17 @@ import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 /**
  * Admits a starting node: the decisions of {@link StartupAdmission} on the local state, then on the answers of the
- * shadow round, of the discovery for a new node in {@code NONE} and on the stored peers.
+ * shadow round, of the discovery for a new node in {@code NONE} or {@code CASSANDRA_6} and on the stored peers.
  */
 public final class Admission
 {
     private static final Logger logger = LoggerFactory.getLogger(Admission.class);
 
+    public static final String APACHE_6_ROLLBACK = " Before returning to Apache Cassandra 6.0, start once in CASSANDRA_6 " +
+                                                    "to replay and remove this start's commit log segments, then run nodetool drain.";
+
     /** The refusals of a node started in a mode it can't start in, after which its commit log needs a start in another. */
-    private static final Set<StartupAdmission.Refusal> WRONG_MODE = EnumSet.of(StartupAdmission.Refusal.PRE_6_MODE_WITH_LOG,
-                                                                               StartupAdmission.Refusal.PRE_6_MODE_WITH_CMS,
-                                                                               StartupAdmission.Refusal.NO_SOURCE_RECORD,
+    private static final Set<StartupAdmission.Refusal> WRONG_MODE = EnumSet.of(StartupAdmission.Refusal.NO_SOURCE_RECORD,
                                                                                StartupAdmission.Refusal.OTHER_SOURCE_MODE,
                                                                                StartupAdmission.Refusal.OLDER_PEERS);
 
@@ -152,12 +153,13 @@ public final class Admission
     }
 
     /**
-     * Runs the shadow round, and the discovery for a new node in {@code NONE}, until the classifier decides, and
+     * Runs the shadow round, and the discovery for a new node in {@code NONE} or {@code CASSANDRA_6}, until the classifier decides, and
      * refuses the start it refuses.
      */
     public static Admitted admit(StartupAdmission admission, StartupAdmission.LocalState local) throws StartupException
     {
-        boolean discovery = !local.bootedBefore() && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.NONE;
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        boolean discovery = !local.bootedBefore() && (mode == StorageCompatibilityMode.NONE || mode == StorageCompatibilityMode.CASSANDRA_6);
         Set<InetAddressAndPort> seeds = new HashSet<>(DatabaseDescriptor.getSeeds());
         seeds.remove(FBUtilities.getBroadcastAddressAndPort());
         Set<InetAddressAndPort> peers = NewGossiper.shadowRoundPeers();
@@ -261,10 +263,12 @@ public final class Admission
     static StartupException refusal(StartupAdmission.Decision decision, StartupAdmission.LocalState local)
     {
         String message = decision.message;
-        // a node next to a metadata log or service can't roll back, and its start in NONE replays this start's segments
-        boolean rollback = local.bootedBefore() && WRONG_MODE.contains(decision.refusal)
-                           && decision.refusal != StartupAdmission.Refusal.PRE_6_MODE_WITH_LOG
-                           && decision.refusal != StartupAdmission.Refusal.PRE_6_MODE_WITH_CMS;
+        // An initialized service may belong to an Apache Cassandra 6.0 cluster.
+        if (local.bootedBefore() && (decision.refusal == StartupAdmission.Refusal.PRE_6_MODE_WITH_LOG ||
+                                     decision.refusal == StartupAdmission.Refusal.PRE_6_MODE_WITH_CMS))
+            return new StartupException(StartupException.ERR_WRONG_CONFIG, message + "." + APACHE_6_ROLLBACK);
+
+        boolean rollback = local.bootedBefore() && WRONG_MODE.contains(decision.refusal);
         @Nullable StorageCompatibilityMode source = local.sourceMode;
         // the formats of a later major version, which the Apache Cassandra release and its mode don't read
         if (rollback && (source == StorageCompatibilityMode.CASSANDRA_4 || source == StorageCompatibilityMode.CASSANDRA_5)

@@ -317,7 +317,7 @@ public class GossipHelper
         if (messagingVersion == MessagingService.VERSION_60)
             return new NodeVersion(cassandraVersion, Version.V10);
         return new NodeVersion(cassandraVersion, MessagingService.isVersion60OrLater(messagingVersion)
-                                                 ? NodeVersion.CURRENT_METADATA_VERSION
+                                                 ? NodeVersion.current().serializationVersion()
                                                  : Version.OLD);
     }
 

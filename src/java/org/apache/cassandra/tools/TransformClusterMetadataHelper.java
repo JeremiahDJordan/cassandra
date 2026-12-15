@@ -42,7 +42,7 @@ public class TransformClusterMetadataHelper
         if (args.length < 2)
             System.exit(1);
         String sourceFile = args[0];
-        Version serializationVersion = NodeVersion.CURRENT.serializationVersion();
+        Version serializationVersion = NodeVersion.current().serializationVersion();
         if (args.length > 2)
             serializationVersion = Version.valueOf(args[2]);
 

@@ -29,6 +29,7 @@ import org.apache.cassandra.tcm.serialization.MetadataSerializer;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.db.TypeSizes.sizeof;
 import static org.apache.cassandra.db.TypeSizes.sizeofUnsignedVInt;
@@ -36,8 +37,10 @@ import static org.apache.cassandra.db.TypeSizes.sizeofUnsignedVInt;
 public class NodeVersion implements Comparable<NodeVersion>
 {
     public static final Serializer serializer = new Serializer();
+    /** The native version of this release. Use current() for the version this node advertises. */
     public static final Version CURRENT_METADATA_VERSION = Version.DS_1;
     public static final NodeVersion CURRENT = new NodeVersion(new CassandraVersion(FBUtilities.getReleaseVersionString()), CURRENT_METADATA_VERSION);
+    private static final NodeVersion APACHE_6 = new NodeVersion(CURRENT.cassandraVersion, Version.V10);
     private static final CassandraVersion SINCE_VERSION = CassandraVersion.CASSANDRA_5_1;
 
     public final CassandraVersion cassandraVersion;
@@ -87,13 +90,19 @@ public class NodeVersion implements Comparable<NodeVersion>
         return cassandraVersion.compareTo(o.cassandraVersion);
     }
 
+    /** NodeVersion can load before the storage compatibility mode has been configured. */
+    public static NodeVersion current()
+    {
+        return StorageCompatibilityMode.current() == StorageCompatibilityMode.CASSANDRA_6 ? APACHE_6 : CURRENT;
+    }
+
     public static NodeVersion fromCassandraVersion(CassandraVersion cv)
     {
         if (cv == null)
-            return CURRENT;
+            return current();
         Version version = Version.OLD;
         if (cv.compareTo(SINCE_VERSION, true) >= 0)
-            version = CURRENT_METADATA_VERSION;
+            version = current().serializationVersion();
         return new NodeVersion(cv, version);
     }
 

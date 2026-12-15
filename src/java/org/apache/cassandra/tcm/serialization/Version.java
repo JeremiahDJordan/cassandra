@@ -125,9 +125,9 @@ public enum Version
     public static Version minCommonSerializationVersion()
     {
         ClusterMetadata metadata = ClusterMetadata.currentNullable();
-        return metadata != null
+        return metadata != null && !metadata.directory.versions.isEmpty()
                ? metadata.directory.commonSerializationVersion
-               : NodeVersion.CURRENT.serializationVersion();
+               : NodeVersion.current().serializationVersion();
     }
 
     public int asInt()

@@ -211,7 +211,7 @@ public class CMSOfflineTool implements Runnable
             }
 
             // Step 3: Current binary version must be able to handle the finalized version
-            Version currentVersion = NodeVersion.CURRENT.serializationVersion();
+            Version currentVersion = NodeVersion.current().serializationVersion();
             if (currentVersion.isBefore(finalVersion))
             {
                 throw new IllegalArgumentException("Current version " + currentVersion +

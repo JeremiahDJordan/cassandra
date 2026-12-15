@@ -554,7 +554,7 @@ public class OfflineClusterMetadataDump implements Runnable
             // NOTE: Serializing to an older version may lose data if the metadata contains features added in newer versions.
             Version version = serializationVersion != null
                               ? Version.fromInt(serializationVersion)
-                              : NodeVersion.CURRENT.serializationVersion();
+                              : NodeVersion.current().serializationVersion();
             try (FileOutputStreamPlus out = new FileOutputStreamPlus(outputPath))
             {
                 VerboseMetadataSerializer.serialize(ClusterMetadata.serializer, metadata, out, version);

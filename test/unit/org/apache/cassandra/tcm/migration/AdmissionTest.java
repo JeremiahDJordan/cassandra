@@ -259,14 +259,20 @@ public class AdmissionTest
         for (StartupAdmission.LocalState local : new StartupAdmission.LocalState[]{ fresh(), booted(HCD_2) })
         {
             StartupAdmission.Decision decision = admission(HCD_2, false).decide(local, evidence);
-            assertThat(Admission.refusal(decision, local)).hasMessageContaining("The cluster metadata service is initialized (seen on [" + peer + "])")
-                                                          .hasMessageEndingWith("set it to NONE");
-            assertThat(Admission.refusal(decision, local)).hasMessageEndingWith("set it to NONE");
+            StartupException refusal = Admission.refusal(decision, local);
+            assertThat(refusal).hasMessageContaining("The cluster metadata service is initialized (seen on [" + peer + "])")
+                               .hasMessageContaining("set it to NONE or, when upgrading from Apache Cassandra 6.0, CASSANDRA_6");
+            if (local.bootedBefore())
+                assertThat(refusal).hasMessageContaining("start once in CASSANDRA_6").hasMessageEndingWith("then run nodetool drain.");
+            else
+                assertThat(refusal).hasMessageNotContaining("nodetool drain");
         }
         StartupAdmission.LocalState withLog = new StartupAdmission.LocalState(StartupAdmission.LocalLog.COMPLETE, LOCAL_HOST_ID, false, null);
         assertThatThrownBy(() -> Admission.checkLocal(admission(HCD_2, false), withLog)).isInstanceOf(StartupException.class)
                                                                                          .hasMessageContaining("This node has a cluster metadata log")
-                                                                                         .hasMessageEndingWith("set it to NONE");
+                                                                                         .hasMessageContaining("set it to NONE or, when upgrading from Apache Cassandra 6.0, CASSANDRA_6")
+                                                                                         .hasMessageContaining("start once in CASSANDRA_6")
+                                                                                         .hasMessageEndingWith("then run nodetool drain.");
         assertEquals(StartupAdmission.Outcome.CATCH_UP, admission(UPGRADING, false).decide(booted(HCD_2), evidence).outcome);
     }
 

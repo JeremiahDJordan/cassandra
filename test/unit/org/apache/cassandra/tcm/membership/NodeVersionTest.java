@@ -23,14 +23,36 @@ import java.nio.ByteBuffer;
 
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.tcm.serialization.Version;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
 
 public class NodeVersionTest
 {
+    @Test
+    public void modeConfiguredAfterNodeVersionLoads()
+    {
+        StorageCompatibilityMode previous = StorageCompatibilityMode.current();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+            assertEquals(Version.DS_1, NodeVersion.fromCassandraVersion(null).serializationVersion());
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_6);
+            assertEquals(Version.V10, NodeVersion.fromCassandraVersion(null).serializationVersion());
+            assertEquals(Version.V10, new Directory().commonSerializationVersion);
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
+            assertEquals(Version.DS_1, new Directory().commonSerializationVersion);
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(previous);
+        }
+    }
+
     @Test
     public void futureNodeVersionTest() throws IOException
     {

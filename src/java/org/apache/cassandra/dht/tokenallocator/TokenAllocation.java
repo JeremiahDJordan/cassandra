@@ -110,7 +110,7 @@ public class TokenAllocation
     void addNodeToMetadata(InetAddressAndPort endpoint, Location location)
     {
         metadata = metadata.transformer()
-                           .register(new NodeAddresses(endpoint), location, NodeVersion.CURRENT)
+                           .register(new NodeAddresses(endpoint), location, NodeVersion.current())
                            .build().metadata;
     }
 

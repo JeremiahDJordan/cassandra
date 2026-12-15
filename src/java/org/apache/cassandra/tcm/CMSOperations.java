@@ -303,7 +303,7 @@ public class CMSOperations implements CMSOperationsMBean
     {
         return dumpClusterMetadata(Epoch.EMPTY.getEpoch(),
                                    ClusterMetadata.current().epoch.getEpoch() + 1000,
-                                   NodeVersion.CURRENT.serializationVersion().toString());
+                                   NodeVersion.current().serializationVersion().toString());
     }
 
     @Override

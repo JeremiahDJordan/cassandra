@@ -73,6 +73,7 @@ import org.apache.cassandra.tcm.discovery.SurveyRequest;
 import org.apache.cassandra.tcm.discovery.SurveyResponse;
 import org.apache.cassandra.tcm.log.LocalLog;
 import org.apache.cassandra.tcm.log.LogStorage;
+import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
@@ -141,6 +142,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                 // note: if this node was a member of the CMS, log replay will put it back into that state
                 initializeAsNonCmsNode(wrapProcessor);
                 UUID localHostId = SystemKeyspace.getLocalHostId();
+                checkMetadataMode(ClusterMetadata.current().directory, DatabaseDescriptor.getStorageCompatibilityMode(), localHostId != null);
                 // If null, this node has not yet registered so there will be more nothing to do here
                 if (localHostId == null)
                 {
@@ -154,7 +156,6 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                     InetAddressAndPort newAddress = FBUtilities.getBroadcastAddressAndPort();
                     if (!newAddress.equals(oldAddress) && replayed.directory.commonSerializationVersion.isAtLeast(Version.V9))
                     {
-                        org.apache.cassandra.tcm.transformations.Startup.checkApacheMetadataVersions(replayed.directory);
                         // Build temporary mappings for addressing CMS nodes who's addresses have been
                         // changed but not yet committed via the CMS or not yet been enacted locally.
                         ClusterMetadataService.instance().log().pause();
@@ -166,7 +167,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                         logger.info("Detected change in local node addresses, committing update to Cluster Metadata Service");
                         Transformation transform = new org.apache.cassandra.tcm.transformations.Startup(nodeId,
                                                                                                         NodeAddresses.current(),
-                                                                                                        NodeVersion.CURRENT);
+                                                                                                        NodeVersion.current());
                         replayed = ClusterMetadataService.instance().commit(transform);
                         logger.info("Committed local node address changes, current epoch is {}", replayed.epoch.getEpoch());
                         if (replayed.cmsLookup.isActive())
@@ -250,7 +251,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         cms.log().bootstrap(addresses.broadcastAddress, location.datacenter, cms.logBootstrapCallback());
         ClusterMetadata metadata =  ClusterMetadata.current().forceInitializedState(addresses.broadcastAddress.hashCode(),
                                                                                     addresses,
-                                                                                    NodeVersion.CURRENT,
+                                                                                    NodeVersion.current(),
                                                                                     location);
         assert ClusterMetadataService.state(metadata) == LOCAL : String.format("Can't initialize as node hasn't transitioned to CMS state. State: %s.\n%s", ClusterMetadataService.state(),  metadata);
         Initialize initialize = new Initialize(metadata);
@@ -296,6 +297,26 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                                            "This node was removed from the ring. Bootstrap a new node with empty data directories");
         }
         checkLocalHostId(metadata);
+    }
+
+    /**
+     * Check the committed directory before registering or updating the local version. The advertised minimum
+     * can be higher than the version this node would write, which is capped by its own compatibility mode.
+     */
+    @VisibleForTesting
+    public static void checkMetadataMode(Directory directory, StorageCompatibilityMode mode, boolean bootedBefore)
+    {
+        org.apache.cassandra.tcm.transformations.Startup.checkApacheMetadataVersions(directory);
+        int minimum = directory.minSerializationVersion();
+        if (mode == StorageCompatibilityMode.CASSANDRA_6 && Version.isAtLeast(minimum, Version.DS_1.asInt()))
+            throw new IllegalStateException("The cluster has left CASSANDRA_6 and requires metadata serialization version " +
+                                            minimum + ". Start in UPGRADING or NONE");
+        if (mode == StorageCompatibilityMode.NONE && !Version.isAtLeast(minimum, Version.DS_1.asInt()))
+            throw new IllegalStateException("The cluster still uses Apache Cassandra 6.0 metadata. Start in CASSANDRA_6 " +
+                                            "until every node runs DataStax 6.0, then restart all nodes in UPGRADING before NONE. " +
+                                            "If every node already runs in UPGRADING or NONE and only this node's log is behind, " +
+                                            "restart in UPGRADING to catch up before NONE." +
+                                            (bootedBefore ? Admission.APACHE_6_ROLLBACK : ""));
     }
 
     /**
@@ -583,6 +604,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         }
 
         assert ClusterMetadata.current().epoch.isAfter(Epoch.FIRST);
+        checkMetadataMode(ClusterMetadata.current().directory, DatabaseDescriptor.getStorageCompatibilityMode(), SystemKeyspace.getLocalHostId() != null);
         Election.instance.migrated();
     }
 

@@ -126,11 +126,11 @@ public class Startup implements Transformation
             return;
 
         if (!Objects.equals(directory.addresses.get(localNodeId), NodeAddresses.current()) ||
-            !Objects.equals(directory.versions.get(localNodeId), NodeVersion.CURRENT))
+            !Objects.equals(directory.versions.get(localNodeId), NodeVersion.current()))
         {
             logger.info("Detected change in node addresses or version, committing updates to Cluster Metadata Service");
             ClusterMetadataService.instance()
-                                  .commit(new Startup(localNodeId, NodeAddresses.current(), NodeVersion.CURRENT));
+                                  .commit(new Startup(localNodeId, NodeAddresses.current(), NodeVersion.current()));
         }
     }
 
@@ -141,7 +141,7 @@ public class Startup implements Transformation
      */
     public static void checkApacheMetadataVersions(Directory directory)
     {
-        int baseline = Version.apacheBaseline(NodeVersion.CURRENT_METADATA_VERSION.asInt());
+        int baseline = Version.apacheBaseline(NodeVersion.current().serializationVersion);
         for (NodeId peer : directory.peerIds())
         {
             int version = directory.version(peer).serializationVersion;

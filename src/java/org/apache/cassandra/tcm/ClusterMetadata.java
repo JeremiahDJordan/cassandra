@@ -145,7 +145,8 @@ public class ClusterMetadata
 
     public ClusterMetadata(IPartitioner partitioner)
     {
-        this(partitioner, Directory.EMPTY);
+        // Directory.EMPTY may have been constructed before the storage compatibility mode was configured.
+        this(partitioner, new Directory());
     }
 
     @VisibleForTesting

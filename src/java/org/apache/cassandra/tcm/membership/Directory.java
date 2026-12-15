@@ -58,8 +58,6 @@ import org.apache.cassandra.utils.btree.BTreeMap;
 import org.apache.cassandra.utils.btree.BTreeMultimap;
 
 import static org.apache.cassandra.db.TypeSizes.sizeof;
-import static org.apache.cassandra.tcm.membership.NodeVersion.CURRENT;
-import static org.apache.cassandra.tcm.membership.NodeVersion.CURRENT_METADATA_VERSION;
 
 public class Directory implements MetadataValue<Directory>, EndpointLookup, NodeIdLookup
 {
@@ -235,7 +233,7 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
     @VisibleForTesting
     public Directory with(NodeAddresses addresses, Location location)
     {
-        return with(addresses, location, CURRENT);
+        return with(addresses, location, NodeVersion.current());
     }
 
     @VisibleForTesting
@@ -903,7 +901,10 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
             }
         }
         if (minVersion == null)
-            return new ClusterVersions(CURRENT, CURRENT, CURRENT_METADATA_VERSION);
+        {
+            NodeVersion local = NodeVersion.current();
+            return new ClusterVersions(local, local, local.serializationVersion());
+        }
 
         return new ClusterVersions(minVersion, maxVersion, commonSerializationVersion(level, baseline));
     }
@@ -915,8 +916,9 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
      */
     private static Version commonSerializationVersion(int level, int baseline)
     {
-        level = Math.min(level, Version.dataStaxLevel(CURRENT_METADATA_VERSION.asInt()));
-        baseline = Math.min(baseline, Version.apacheBaseline(CURRENT_METADATA_VERSION.asInt()));
+        int local = NodeVersion.current().serializationVersion;
+        level = Math.min(level, Version.dataStaxLevel(local));
+        baseline = Math.min(baseline, Version.apacheBaseline(local));
         Version common = Version.fromIntOrUnknown(1000 * level + baseline);
         return common != Version.UNKNOWN ? common : Version.fromInt(baseline);
     }
@@ -934,7 +936,7 @@ public class Directory implements MetadataValue<Directory>, EndpointLookup, Node
             if (entry.getValue() != NodeState.LEFT && version.serializationVersion > Version.OLD.asInt())
                 minVersion = Math.min(minVersion, version.serializationVersion);
         }
-        return minVersion == Integer.MAX_VALUE ? CURRENT_METADATA_VERSION.asInt() : minVersion;
+        return minVersion == Integer.MAX_VALUE ? NodeVersion.current().serializationVersion : minVersion;
     }
 
     @Override

@@ -78,6 +78,12 @@ public enum StorageCompatibilityMode
     HCD_2(5),
 
     /**
+     * Join an initialized Apache Cassandra 6.0 cluster, writing its metadata, messages and on-disk formats.
+     * The cluster continues to use the same metadata service throughout the upgrade.
+     */
+    CASSANDRA_6(6),
+
+    /**
      * Use the storage formats of the current version, but disabling features that are not compatible with any
      * not-upgraded nodes in the cluster. Use this during rolling upgrades to a new major Cassandra version. Once all
      * nodes have been upgraded, you can set the compatibility to {@link #NONE}.
@@ -144,6 +150,8 @@ public enum StorageCompatibilityMode
                 return MessagingService.VERSION_40;
             case CASSANDRA_5:
                 return MessagingService.VERSION_50;
+            case CASSANDRA_6:
+                return MessagingService.VERSION_60;
             case HCD_2:
                 return MessagingService.serializationVersion(MessagingService.VERSION_DS_21);
             case UPGRADING:

@@ -894,7 +894,13 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (!GossipTopologyDriver.routes())
             Gossiper.waitToSettle();
 
-        Startup.checkApacheMetadataVersions(ClusterMetadata.current().directory);
+        // The local log may have advanced since the check on replay.
+        ClusterMetadata beforeJoin = ClusterMetadata.current();
+        if (beforeJoin.epoch.isAfter(Epoch.FIRST))
+            org.apache.cassandra.tcm.Startup.checkMetadataMode(beforeJoin.directory, DatabaseDescriptor.getStorageCompatibilityMode(),
+                                                               SystemKeyspace.getLocalHostId() != null);
+        else
+            Startup.checkApacheMetadataVersions(beforeJoin.directory);
         if (!joinRing && GossipTopologyDriver.routes() && SystemKeyspace.getLocalHostId() == null)
             throw new ConfigurationException("A new node can't start with -D" + JOIN_RING.getKey() + "=false before the cluster metadata service is initialized");
         NodeId self = Register.maybeRegister();

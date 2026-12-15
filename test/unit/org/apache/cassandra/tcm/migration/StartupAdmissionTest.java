@@ -51,6 +51,7 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_5;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_6;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_1;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_2;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
@@ -348,12 +349,23 @@ public class StartupAdmissionTest
     }
 
     @Test
+    public void testApache60RequiresInitializedMetadataService()
+    {
+        StartupAdmission admission = admission(CASSANDRA_6);
+        assertEquals(Outcome.NORMAL, admission.checkLocal(local(LocalLog.COMPLETE, LOCAL_HOST_ID, null)).outcome);
+        assertRefused(Refusal.APACHE_6_WITHOUT_CMS, admission.checkLocal(booted(null)));
+        assertRefused(Refusal.APACHE_6_WITHOUT_CMS, admission.decide(fresh(), evidence().seed(seed1).answered(seed1).build()));
+        assertEquals(Outcome.JOIN_CMS, admission.decide(fresh(), evidence().state(seed1, cms(5)).build()).outcome);
+    }
+
+    @Test
     public void testApacheGossipMode()
     {
         Evidence apache = evidence().seed(seed1).answered(seed1).state(seed1, apache60()).build();
         for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
         {
-            assertRefused(Refusal.APACHE_GOSSIP_MODE, admission(mode).decide(booted(mode.isBefore(6) ? null : HCD_2), apache));
+            assertRefused(mode == CASSANDRA_6 ? Refusal.APACHE_6_WITHOUT_CMS : Refusal.APACHE_GOSSIP_MODE,
+                          admission(mode).decide(booted(mode.isBefore(6) ? null : HCD_2), apache));
             assertRefused(Refusal.APACHE_GOSSIP_MODE, admission(mode).decide(fresh(), apache));
         }
         // before a gossip-mode ring
