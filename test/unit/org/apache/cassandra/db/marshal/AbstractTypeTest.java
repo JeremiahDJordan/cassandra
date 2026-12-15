@@ -58,6 +58,10 @@ import org.junit.runners.Parameterized;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.core.StreamReadConstraints;
 import net.minidev.json.JSONObject;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -408,6 +412,8 @@ public class AbstractTypeTest
                 {
                     ByteBuffer bb = type.decompose(example);
                     String json = type.toJSONString(bb, ProtocolVersion.CURRENT);
+                    if (exceedsJsonNameLimit(json))
+                        continue;
                     ColumnMetadata column = fake(type);
                     String cqlJson = "{\"" + column.name + "\": " + json + "}";
                     try
@@ -425,6 +431,31 @@ public class AbstractTypeTest
                     }
                 }
             });
+        }
+    }
+
+    /**
+     * Whether {@code json} has an object name, which a map key renders to, over the length Jackson accepts when
+     * reading it back.
+     */
+    private static boolean exceedsJsonNameLimit(String json)
+    {
+        int limit = StreamReadConstraints.defaults().getMaxNameLength();
+        if (json.length() <= limit)
+            return false;
+        JsonFactory factory = JsonFactory.builder().streamReadConstraints(StreamReadConstraints.builder().maxNameLength(Integer.MAX_VALUE).build()).build();
+        try (JsonParser parser = factory.createParser(json))
+        {
+            for (JsonToken token = parser.nextToken(); token != null; token = parser.nextToken())
+            {
+                if (token == JsonToken.FIELD_NAME && parser.currentName().length() > limit)
+                    return true;
+            }
+            return false;
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
         }
     }
 
