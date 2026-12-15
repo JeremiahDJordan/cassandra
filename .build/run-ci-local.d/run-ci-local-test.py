@@ -578,6 +578,78 @@ class TestResults(unittest.TestCase):
         self.assertIn("failed cells: 1\n  test jdk11 2/2", text)
         self.assertEqual(text, (out / "summary.txt").read_text())
 
+    def test_result_tools_read_only_the_recorded_attempt(self):
+        for label, suffix in (("baseline", ""), ("change", ".xz")):
+            out = self.tmp / label
+            attempt = out / "cells/c/attempt1/output"
+            attempt.mkdir(parents=True)
+            (attempt / "TEST-c.xml").write_text(JUNIT)
+            current = out / "cells/c/attempt2/output"
+            current.mkdir(parents=True)
+            with (lzma.open if suffix else open)(current / ("TEST-c.xml" + suffix), "wt") as handle:
+                handle.write(JUNIT if suffix else '<testsuite><testcase classname="org.apache.cassandra.FooTest" '
+                                                  'name="testB"/></testsuite>')
+            entry = dict(name="test jdk11", kind="test", status="done", attempt=2, rc=0, junit=1)
+            (out / "state.json").write_text(json.dumps({"cells": {"c": entry}}))
+
+        def output(script, *args):
+            return subprocess.check_output([JOB_SH.parent.parent / "tools" / script, "--results-dir",
+                                            self.tmp, *args], text=True)
+        self.assertEqual("", output("failing_classes.py", "baseline"))
+        self.assertEqual("test /FooTest.java\n", output("failing_classes.py", "change"))
+        self.assertIn("test\torg.apache.cassandra.FooTest\ttestB\tpass", output("compare.py", "change", "baseline"))
+
+    def test_failing_classes_of_the_steps_that_select_classes(self):
+        out = self.tmp / "label"
+        entries = {}
+        cells = [("sim", "simulator-dtest jdk11",
+                  '<testsuite name="org.apache.cassandra.SimTest-_jdk11_x86_64" tests="2" failures="1"/>'),
+                 ("py", "dtest jdk11 1/64", '<testsuite name="Python"><testcase classname="dtest.cql_test.TestCQL" '
+                                           'name="test_select"><failure/></testcase></testsuite>')]
+        # the testtag of each unit test variant in build.xml
+        for step, tag in (("test", ""), ("test-latest", "latest"), ("test-cdc", "cdc"),
+                          ("test-compression", "compression"), ("test-oa", "oa"),
+                          ("test-system-keyspace-directory", "system_keyspace_directory")):
+            cells.append((step, f"{step} jdk11 1/20",
+                          f'<testsuite name="org.apache.cassandra.FooTest-{tag}_jdk11_x86_64" tests="1" errors="1"/>'))
+        for cell_id, name, text in cells:
+            attempt = out / "cells" / cell_id / "attempt1/output"
+            attempt.mkdir(parents=True)
+            with lzma.open(attempt / "TEST-x.xml.xz", "wt") as handle:
+                handle.write(text)
+            entries[cell_id] = dict(name=name, kind="test", status="done", attempt=1, rc=1, junit=1)
+        (out / "state.json").write_text(json.dumps({"cells": entries}))
+        result = subprocess.run([JOB_SH.parent.parent / "tools/failing_classes.py", "--results-dir", self.tmp, "label"],
+                                capture_output=True, text=True, check=True)
+        self.assertEqual("simulator-dtest /SimTest.java\ntest /FooTest.java\ntest-cdc /FooTest.java\n"
+                         "test-compression /FooTest.java\ntest-latest /FooTest.java\ntest-oa /FooTest.java\n"
+                         "test-system-keyspace-directory /FooTest.java\n", result.stdout)
+        self.assertIn("dtest: failures left out", result.stderr)
+
+    def test_usage_of_finished_cells(self):
+        out = self.tmp / "label"
+        cell_id = "test_jdk11_python_3.8_no_amd64_1_1"
+        attempt = out / "cells" / cell_id / "attempt1"
+        (attempt / "output").mkdir(parents=True)
+        (attempt / "output/TEST-a.xml").write_text(JUNIT)
+        (attempt / "usage").write_text("wall_s=600\nhost_cpu_s=1300\ncontainers=1\nunits=3\ncpus=3\ncpu_s=1200\n"
+                                       "cores=2.00\ncores_max=2.50\nmem_peak_mb=2048\nanon_peak_mb=1024\n")
+        (out / "state.json").write_text(json.dumps({"cells": {cell_id: dict(
+            name="test jdk11 1/1", kind="test", status="done", attempt=1, rc=0, junit=1, host="alpha")}}))
+        summarise(out)
+        output = subprocess.check_output([JOB_SH.parent.parent / "tools/container_usage.py", "--results-dir", self.tmp,
+                                          "--labels", "label", "--by-jdk", "--cells"], text=True)
+        self.assertRegex(output, r"alpha\s+label\s+test_jdk11_python_3\.8_no_amd64_1_1\s+10\.0m cores\s+2\.00")
+        self.assertRegex(output, r"test\s+11\s+1\s+2.00")
+
+    def test_sample_summary(self):
+        sample = self.tmp / "sample.tsv"
+        sample.write_text("time\thost\tlabel\tjob\tname\tstart\tusage_usec\tmem_peak\tanon\tcpus\n"
+                          "400\thost\trun\ttest_jdk11_1\tcid\t100\t600000000\t1048576\t1000\t3\n")
+        output = subprocess.check_output([JOB_SH.parent.parent / "tools/container_usage.py", "--samples", sample,
+                                          "--by-jdk"], text=True)
+        self.assertRegex(output, r"test\s+11\s+1\s+2.00")
+
     def test_report_heap_failure_and_suite_without_cases(self):
         attempt = self.tmp / "cells/c/attempt1"
         (attempt / "output").mkdir(parents=True)
@@ -1554,6 +1626,32 @@ fi
                 return self.run_ci_local("wait", "-l", label, "--timeout", "0")[1]
             time.sleep(0.05)
         self.fail(f"{label} did not finish")
+
+    def test_soak_and_sampling_tools(self):
+        tools = JOB_SH.parent.parent / "tools"
+        options = ["--hosts", str(self.hosts), "--remote-home", self.remote_home, "--results-dir", str(self.results)]
+        selectors = self.tmp / "selectors"
+        write_executable(self.src / ".build/docker/run-tests.sh", f"""#!/bin/bash
+echo "$6" >> "{selectors}"
+mkdir -p build/test/output/$2
+echo '<testsuite><testcase classname="org.apache.cassandra.FooTest" name="t"/></testsuite>' \\
+  > build/test/output/$2/TEST-org.apache.cassandra.FooTest.xml
+""")
+        self.commit("tests that name their selector")
+        soak = [tools / "soak.py", *options, "--submit", "--src", self.src, "--label", "soak", "--jdk", "11",
+                "--repeat", "3"]
+        refused = subprocess.run(soak + ["stress-test", "/StressTest.java"], capture_output=True, text=True,
+                                 check=False)
+        self.assertEqual(2, refused.returncode)
+        self.assertIn("stress-test runs the whole step", refused.stderr)
+        subprocess.run(soak + ["test", "/FooTest.java"], check=True)
+        self.assertEqual(0, self.dispatch(run_ci_local.Scheduler(self.results), "soak"))
+        self.assertEqual(["/FooTest.java"] * 3, selectors.read_text().splitlines())
+        output = subprocess.check_output([tools / "sample.py", *options], text=True)
+        self.assertIn("\tlocalhost\t", output)
+        output = subprocess.check_output([tools / "sample.py", *options, "--containers"], text=True)
+        self.assertEqual(1, len(output.splitlines()))
+        self.assertIn("usage_usec", output)
 
     def test_queue_lanes_status_and_wait_codes(self):
         self.assertEqual(4, self.run_ci_local("wait", "-l", "unknown")[1])

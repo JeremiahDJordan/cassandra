@@ -7,6 +7,7 @@
 - [Usage](#usage)
 - [Scheduler](#scheduler)
 - [Results](#results)
+- [Tools](#tools)
 - [Resuming a label](#resuming-a-label)
 - [Cleaning up](#cleaning-up)
 - [Known limitations](#known-limitations)
@@ -356,6 +357,40 @@ attempts, with container CPU seconds, average and peak cores, peak memory and th
 of anonymous memory in MiB.  A blank measurement means no sample was available.
 
 Test cells raise a smaller `test.timeout` in their copy of build.xml to 900 seconds per unit test class.
+
+## Tools
+
+The tools read the driver's config.  Use `--config` or `--results-dir` to select another one.
+Compare failures with one or more baselines or write a test map of the failing Java classes.
+Both commands look at the recorded attempt of each planned cell.  The map leaves out, with a
+warning, the failures of steps that do not select Java classes, such as the python dtests.
+
+    tools=.build/run-ci-local.d/tools
+    "$tools/compare.py" my-change baseline
+    "$tools/failing_classes.py" my-change 'test|jvm-dtest' > failures.map
+    .build/run-ci-local submit -l again -p pre-commit --test-map failures.map
+
+Run a test repeatedly in separate cells.  `soak.py` takes a step and test expression and runs
+ten repetitions by default.  It accepts `--src`, `--hosts`, `--remote-home` and `--jdk` as
+the driver does.  Add `--submit` to queue the cells and return, and `cancel` to stop them.
+It takes the steps whose `-t` selects classes or python dtests, not those that always run whole.
+
+    "$tools/soak.py" --submit --label repeated --repeat 20 --jdk 11 test /FooTest.java
+    .build/run-ci-local cancel -l repeated
+
+Sample CPU and memory once or over a period on the configured hosts.  The first host CPU
+percentage is since boot.  Later ones are since the previous sample.  `--containers` reads the
+cgroups of running cells.  Both modes accept `--hosts` and `--remote-home`.
+
+    "$tools/sample.py" --seconds 600 --interval 30 > hosts.tsv
+    "$tools/sample.py" --containers --seconds 600 --interval 10 > containers.tsv
+    "$tools/container_usage.py" --samples containers.tsv --min-minutes 1 --by-cpus
+    "$tools/container_usage.py" --labels my-change baseline --by-jdk --cells
+
+`container_usage.py` groups samples or finished cells by step, optionally also by JDK or CPU
+limit.  It excludes containers sampled for less than five minutes by default.  `--cells` also
+prints each measurement.  Memory is in GiB.  The suggested units round up the 90th percentile
+of average cores times 1.25.
 
 ## Resuming a label
 
