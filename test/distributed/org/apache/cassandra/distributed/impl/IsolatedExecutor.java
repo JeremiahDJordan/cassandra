@@ -126,20 +126,34 @@ public class IsolatedExecutor implements IIsolatedExecutor
 
     public Future<Void> shutdown()
     {
+        return shutdown(() -> {});
+    }
+
+    /**
+     * Shuts down as {@link #shutdown()}, running {@code onTermination} once the executor has terminated.
+     */
+    protected Future<Void> shutdown(Runnable onTermination)
+    {
         isolatedExecutor.shutdownNow();
         return shutdownExecutor.shutdown(name, classLoader, isolatedExecutor, () -> {
+            try
+            {
+                onTermination.run();
+            }
+            finally
+            {
+                // Shutdown logging last - this is not ideal as the logging subsystem is initialized
+                // outsize of this class, however doing it this way provides access to the full
+                // logging system while termination is taking place.
+                LoggerContext loggerContext = (LoggerContext) LoggerFactory.getILoggerFactory();
+                loggerContext.stop();
 
-            // Shutdown logging last - this is not ideal as the logging subsystem is initialized
-            // outsize of this class, however doing it this way provides access to the full
-            // logging system while termination is taking place.
-            LoggerContext loggerContext = (LoggerContext) LoggerFactory.getILoggerFactory();
-            loggerContext.stop();
+                FastThreadLocal.destroy();
 
-            FastThreadLocal.destroy();
-
-            // Close the instance class loader after shutting down the isolatedExecutor and logging
-            // in case error handling triggers loading additional classes
-            ((URLClassLoader) classLoader).close();
+                // Close the instance class loader after shutting down the isolatedExecutor and logging
+                // in case error handling triggers loading additional classes
+                ((URLClassLoader) classLoader).close();
+            }
             return null;
         });
     }

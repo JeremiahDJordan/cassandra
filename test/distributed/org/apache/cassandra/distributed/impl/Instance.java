@@ -40,6 +40,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.management.ListenerNotFoundException;
 import javax.management.Notification;
@@ -988,15 +989,28 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             }
             finally
             {
-                super.shutdown();
+                super.shutdown(this::releaseBufferPools);
                 startedAt.set(0L);
-
-                // when the instance is eventually stopped, we need to release buffer pools manually
-                // they are assumed to gone along with JVM, but this is not the case in dtests
-                BufferPools.forNetworking().unsafeReset(true);
-                BufferPools.forChunkCache().unsafeReset(true);
             }
         });
+    }
+
+    /**
+     * The buffer pools outlive the instance in dtests: free their memory once no thread of the instance can use it.
+     */
+    private void releaseBufferPools()
+    {
+        List<String> alive = Thread.getAllStackTraces().keySet().stream()
+                                   .filter(t -> t != Thread.currentThread() && t.getContextClassLoader() == classLoader)
+                                   .map(Thread::getName)
+                                   .collect(Collectors.toList());
+        if (!alive.isEmpty())
+        {
+            LoggerFactory.getLogger(Instance.class).debug("Not releasing the buffer pools, instance threads still alive: {}", alive);
+            return;
+        }
+        BufferPools.forNetworking().unsafeReset(true);
+        BufferPools.forChunkCache().unsafeReset(true);
     }
 
     @Override
