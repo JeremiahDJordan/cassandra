@@ -31,6 +31,7 @@ public class Undead
 {
     public static void install(ClassLoader cl)
     {
+        State.enabled = true;
         new ByteBuddy().rebase(EndpointState.class)
                        .method(named("markDead")).intercept(MethodDelegation.to(BB.class))
                        .make()
