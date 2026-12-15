@@ -335,6 +335,11 @@ public class SerializationHeader
         return stats;
     }
 
+    public SerializationHeader withStats(EncodingStats stats)
+    {
+        return new SerializationHeader(isForSSTable, keyType, clusteringTypes, columns, stats, typeMap, columnsMayChanged);
+    }
+
     public AbstractType<?> keyType()
     {
         return keyType;

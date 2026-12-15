@@ -221,7 +221,7 @@ public final class SchemaCompatibility
      * The reasons Apache Cassandra 5.0 doesn't accept {@code compression} as the compression of {@code element}; empty
      * if none.
      */
-    static List<String> compressionIncompatibilities(String element, CompressionParams compression)
+    public static List<String> compressionIncompatibilities(String element, CompressionParams compression)
     {
         List<String> incompatibilities = new ArrayList<>();
         checkCompression(element, compression, incompatibilities);

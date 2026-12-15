@@ -34,7 +34,6 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
-import javax.annotation.Nullable;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -928,8 +927,7 @@ public class LegacySSTableTest
     }
 
     /**
-     * A bti "da" sstable is streamed entire, by partitions or not at all, depending on the messaging version of the
-     * peer.
+     * A peer whose version or schema is unknown receives partitions.
      */
     @Test
     public void testBtiDaStreamPerPeerMessagingVersion() throws Exception
@@ -939,27 +937,21 @@ public class LegacySSTableTest
         SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
         InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
         EndpointMessagingVersions versions = MessagingService.instance().versions;
-        // an sstable of a version newer than the one written goes by partitions to every peer
         boolean entire = sstable.descriptor.version.version.compareTo(BtiFormat.getInstance().getLatestVersion().version) <= 0;
         try
         {
-            assertOutgoingStream(cfs, FBUtilities.getBroadcastAddressAndPort(), entire, null);
-            for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_21 })
+            assertOutgoingStream(cfs, FBUtilities.getBroadcastAddressAndPort(), entire);
+            versions.set(peer, MessagingService.VERSION_DS_21);
+            assertOutgoingStream(cfs, peer, entire);
+            for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_20,
+                                          MessagingService.VERSION_DS_12, MessagingService.VERSION_DSE_68 })
             {
                 versions.set(peer, version);
-                assertOutgoingStream(cfs, peer, entire, null);
-            }
-            versions.set(peer, MessagingService.VERSION_DS_20);
-            assertOutgoingStream(cfs, peer, false, null);
-            for (int version : new int[]{ MessagingService.VERSION_DS_12, MessagingService.VERSION_DSE_68 })
-            {
-                versions.set(peer, version);
-                assertOutgoingStream(cfs, peer, false, "Cannot stream " + sstable.descriptor + " to " + peer + ", whose messaging version " + version + " doesn't read it");
+                assertOutgoingStream(cfs, peer, false);
             }
             versions.reset(peer);
-            assertOutgoingStream(cfs, peer, false, "Cannot stream " + sstable.descriptor + " to " + peer + ", whose messaging version isn't known yet");
-            InetAddressAndPort scoped = InetAddressAndPort.getByName("fe80::1%1");
-            assertOutgoingStream(cfs, scoped, false, "Cannot stream " + sstable.descriptor + " to " + scoped + ", whose messaging version isn't known yet");
+            assertOutgoingStream(cfs, peer, false);
+            assertOutgoingStream(cfs, InetAddressAndPort.getByName("fe80::1%1"), false);
         }
         finally
         {
@@ -967,7 +959,7 @@ public class LegacySSTableTest
         }
     }
 
-    private static void assertOutgoingStream(ColumnFamilyStore cfs, InetAddressAndPort peer, boolean entire, @Nullable String refusal)
+    private static void assertOutgoingStream(ColumnFamilyStore cfs, InetAddressAndPort peer, boolean entire)
     {
         IPartitioner p = cfs.getPartitioner();
         List<Range<Token>> ranges = Collections.singletonList(new Range<>(p.getMinimumToken(), p.getMinimumToken()));
@@ -980,12 +972,6 @@ public class LegacySSTableTest
             assertThat(streams).hasSize(1);
             CassandraOutgoingFile stream = (CassandraOutgoingFile) streams.iterator().next();
             assertThat(stream.computeShouldStreamEntireSSTables()).describedAs(peer.toString()).isEqualTo(entire);
-            if (refusal == null)
-                stream.checkCanSend();
-            else
-                assertThatThrownBy(stream::checkCanSend).isInstanceOf(IllegalStateException.class)
-                                                        .hasMessageContaining(refusal)
-                                                        .hasMessageContaining("make the sending node write bti cc");
         }
         finally
         {

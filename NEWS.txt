@@ -764,16 +764,21 @@ Upgrading
       A cluster that runs an earlier release in HCD_1 stays in HCD_1 during the upgrade, and sets UPGRADING only once
       every node runs this release. In the other modes an upgraded node writes bti "da" (in CASSANDRA_4, for the bti
       tables it receives by partitions). The nodes of earlier DataStax 5.0 releases accept an entire "da" sstable but
-      don't read it, so a node streams its "da" sstables by partitions to them (messaging version DS 20). The DataStax
-      nodes before 5.0 (HCD 1.x, DSE 6.8) can't decode them even by partitions, so a stream of a "da" sstable to them,
-      or to a node whose messaging version isn't known yet, fails, naming the sstable to rewrite as "cc" first: a
-      cluster that still has such nodes must neither import "da" sstables nor set
-      -Dcassandra.trie_index_format_version=da. Apache Cassandra nodes, DataStax 5.0 nodes from 5.0.10 on (messaging
-      version DS 21) and the nodes of this release receive "da" sstables entire, as before. Starting each
-      upgraded node with -Dcassandra.trie_index_format_version=cc until every node runs this release avoids writing
-      "da" at all, so that a rollback needs no rewrite; set -Dcassandra.trie_index_format_version=da only once every
-      node runs this release. Nodes in UPGRADING and NONE stream "da" sstables entire to nodes of this release in
-      HCD_1, which read them with the warning described in the entry about the sstable versions read. In UPGRADING and
+      don't read it, so a node streams its "da" sstables by partitions to them (messaging version DS 20).
+      A peer that cannot read the sstable format receives partitions in a format it understands. For example,
+      Apache Cassandra 5.0 receives the partitions of big "pa" in big "oa". DataStax 4.0 receives those of bti "da"
+      in big "nb". The sender reads the data twice when the deletion time encoding changes, first to calculate
+      the stream size. A stream to a node before 5.0 fails if a requested partition has an expiration or
+      deletion time after 2038-01-19T03:14:06Z. Upgrade the receiver to 5.0 or later before retrying.
+      At DS 20 the partition header keeps bti "da" so the receiver writes bti. From DS 21 (DataStax 5.0.10)
+      it can receive "da" entire, including DataStax indexes. DataStax peers keep their compressed chunks
+      when they support the compressor. Otherwise the sender decompresses and recompresses the data.
+      A node plans an entire transfer to Apache Cassandra only with schema agreement, compatible checksums and
+      compressors, and complete Apache SAI components for the table's indexes. Otherwise the node receives partitions.
+      Starting each upgraded node with -Dcassandra.trie_index_format_version=cc until every node runs this release
+      avoids writing "da" at all, so that a rollback needs no rewrite. Set -Dcassandra.trie_index_format_version=da
+      only once every node runs this release. Nodes in UPGRADING and NONE stream "da" sstables entire to nodes of
+      this release in HCD_1, which read them with the warning described in the entry about versions read. In UPGRADING and
       NONE, flushes and compactions write "da", and nodetool upgradesstables, or automatic_sstable_upgrade if enabled,
       rewrites the "cc" sstables as "da".
       The offline tools that write sstables, such as sstableupgrade, sstablescrub and sstablesplit, now run in the
@@ -784,9 +789,10 @@ Upgrading
       the versions of HCD_2.
       sstableloader takes storage_compatibility_mode from its --conf-path file. In CASSANDRA_5 it streams
       big "pa" sstables by partitions. The file sets stream_entire_sstables in HCD_1 and HCD_2. In CASSANDRA_4,
-      CASSANDRA_5, UPGRADING or NONE, the file doesn't set its stream_entire_sstables, as in Apache Cassandra. It
-      doesn't know the messaging versions of the nodes it loads into, so it always streams bti "da" sstables and big
-      sstables after "o" by partitions; don't load bti "da" sstables into DataStax nodes before 5.0.
+      CASSANDRA_5, UPGRADING or NONE, the file doesn't set its stream_entire_sstables, as in Apache Cassandra.
+      Before connecting, the loader can plan entire transfers through big "oa" ("nb" in HCD_1) and bti "cc".
+      In CASSANDRA_5 only big sstables without indexes qualify. The loader checks each node's messaging
+      version when it connects and selects the encoding for partition transfers then.
       A rollback to DataStax 5.0 or 4.0 is possible only in step 1 of the upgrade from them, until a node of this
       release first starts in UPGRADING or NONE (see its entry). To roll back to an earlier release that ran in HCD_2,
       first rewrite the big sstables after "o" that each upgraded node has, such as imported ones, with nodetool
@@ -939,9 +945,10 @@ Upgrading
       version. A big sstable after "o" goes entire only to nodes of a 6.0 messaging version, by partitions to the
       others, and a node refuses an entire sstable of a version it doesn't read, such as big "pa" in CASSANDRA_5, which
       fails the stream before anything is written. A stream planned to send an entire sstable to a node that has since
-      restarted on a messaging version that doesn't read it fails before sending it; the operation can be retried. One
-      planned to send the partitions of a bti "da" sstable to a node that has since restarted on a DataStax version
-      before 5.0 fails before sending them, with the error a stream planned for that version gets.
+      restarted on a messaging version that doesn't read it fails before sending it; the operation can be retried.
+      A change to the table's indexes that makes the components incompatible with Apache Cassandra can also
+      fail an entire transfer. Retry the operation to plan the transfer again. A partition stream uses a
+      format the receiver can read at the negotiated messaging version.
       In HCD_1, the DataStax 4.0 mode, a node reads the sstables of a major version later than the releases of that mode
       read (big after "n", bti after "c"), such as those it imports or receives as entire sstables by streaming from
       nodes in UPGRADING or NONE, but those releases can't, so the node logs a warning that a downgrade isn't possible

@@ -367,10 +367,14 @@ public class StreamReaderTest
 
     public static StreamSession setupStreamingSessionForTest()
     {
+        return setupStreamingSessionForTest(FBUtilities.getBroadcastAddressAndPort());
+    }
+
+    public static StreamSession setupStreamingSessionForTest(InetAddressAndPort peer)
+    {
         StreamCoordinator streamCoordinator = new StreamCoordinator(StreamOperation.REPAIR, 1, channelFactory, false, false, null, PreviewKind.NONE);
         StreamResultFuture future = StreamResultFuture.createInitiator(nextTimeUUID(), StreamOperation.REPAIR, Collections.<StreamEventHandler>emptyList(), streamCoordinator);
 
-        InetAddressAndPort peer = FBUtilities.getBroadcastAddressAndPort();
         streamCoordinator.addSessionInfo(new SessionInfo(peer, 0, peer, emptyList(), emptyList(), StreamSession.State.INITIALIZED, ""));
 
         StreamSession session = streamCoordinator.getOrCreateOutboundSession(peer);

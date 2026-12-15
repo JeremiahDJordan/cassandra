@@ -130,7 +130,7 @@ public class EntireSSTableStreamingCorrectFilesCountTest
 
         for (OutgoingStream outgoingStream : outgoingStreams)
         {
-            outgoingStream.write(session, out, MessagingService.VERSION_40);
+            outgoingStream.write(session, out, MessagingService.current_version);
             // verify hardlinks are removed after streaming
             Descriptor descriptor = ((CassandraOutgoingFile) outgoingStream).getRef().get().descriptor;
             assertTrue(descriptor.getTemporaryFiles().isEmpty());

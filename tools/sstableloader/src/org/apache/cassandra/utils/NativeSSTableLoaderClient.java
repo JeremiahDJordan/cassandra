@@ -124,6 +124,12 @@ public class NativeSSTableLoaderClient extends SSTableLoader.Client
             Types types = fetchTypes(keyspace, session);
 
             tables.putAll(fetchTables(keyspace, session, partitioner, types));
+            // The offline TableMetadata below includes columns but no index definitions.
+            String indexes = String.format("SELECT table_name FROM %s.%s WHERE keyspace_name = ?",
+                                           SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.INDEXES);
+            indexedTables.clear();
+            for (Row row : session.execute(indexes, keyspace))
+                indexedTables.add(row.getString("table_name"));
             // We only need the TableMetadata for the views, so we only load that.
             tables.putAll(fetchViews(keyspace, session, partitioner, types));
         }

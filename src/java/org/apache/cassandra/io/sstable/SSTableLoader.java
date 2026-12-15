@@ -171,8 +171,8 @@ public class SSTableLoader implements StreamEventHandler
                                                   Ref<SSTableReader> ref = sstable.ref();
                                                   // sstableloader doesn't know the messaging versions of its targets, a node loading sstables does
                                                   CassandraOutgoingFile.Receiver receiver = DatabaseDescriptor.isClientInitialized()
-                                                                                            ? CassandraOutgoingFile.Receiver.PARTITIONS
-                                                                                            : CassandraOutgoingFile.Receiver.of(endpoint);
+                                                      ? CassandraOutgoingFile.Receiver.forLoader(client.indexedTables.contains(desc.cfname))
+                                                      : CassandraOutgoingFile.Receiver.of(endpoint);
                                                   CassandraOutgoingFile stream = new CassandraOutgoingFile(StreamOperation.BULK_LOAD, ref, sstableSections, tokenRanges, estimatedKeys, receiver);
                                                   streamingDetails.put(endpoint, stream);
                                               }
@@ -282,6 +282,7 @@ public class SSTableLoader implements StreamEventHandler
     public static abstract class Client
     {
         private final Map<InetAddressAndPort, Collection<Range<Token>>> endpointToRanges = new HashMap<>();
+        protected final Set<String> indexedTables = new HashSet<>();
 
         /**
          * Initialize the client.

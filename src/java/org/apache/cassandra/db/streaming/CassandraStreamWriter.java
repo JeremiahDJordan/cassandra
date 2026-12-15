@@ -48,7 +48,7 @@ import static org.apache.cassandra.net.MessagingService.current_version;
  */
 public class CassandraStreamWriter
 {
-    private static final int DEFAULT_CHUNK_SIZE = 64 * 1024;
+    static final int DEFAULT_CHUNK_SIZE = 64 * 1024;
 
     private static final Logger logger = LoggerFactory.getLogger(CassandraStreamWriter.class);
 
