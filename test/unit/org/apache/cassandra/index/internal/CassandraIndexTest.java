@@ -68,6 +68,7 @@ import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.accord.AccordKeyspace;
+import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -590,11 +591,14 @@ public class CassandraIndexTest extends CQLTester
                                                          .getBackingTable()
                                                          .orElseThrow(throwAssert("No index found"));
 
-        // a row written by a node in NONE to a node in UPGRADING, which limits the expirations it computes to 2038
+        // A node in NONE writes to a node in UPGRADING from HCD_1, which still limits new expirations to 2038.
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
         try
         {
+            UpgradeSourceRecord.record(StorageCompatibilityMode.HCD_1);
+            UpgradeSourceRecord.resetForTesting();
+            assertEquals(CellData.MAX_DELETION_TIME_2038_LEGACY_CAP, CellData.getVersionedMaxDeletiontionTime());
             long expiration = CellData.MAX_DELETION_TIME_2038_LEGACY_CAP + 3600L;
             Row.Builder builder = BTreeRow.unsortedBuilder();
             builder.newRow(Clustering.make(ByteBufferUtil.bytes(2)));
@@ -607,6 +611,8 @@ public class CassandraIndexTest extends CQLTester
         finally
         {
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            UpgradeSourceRecord.remove();
+            UpgradeSourceRecord.resetForTesting();
         }
     }
 

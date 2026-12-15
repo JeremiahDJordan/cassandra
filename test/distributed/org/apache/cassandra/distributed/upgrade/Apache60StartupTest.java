@@ -80,9 +80,10 @@ public class Apache60StartupTest extends UpgradeTestBase
             cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (1, 10)"), ALL);
             IInstanceConfig config = cluster.newInstanceConfig();
             config.set("auto_bootstrap", true);
-            config.set("storage_compatibility_mode", "CASSANDRA_6");
+            useUpgradeMode(config, apache.version);
             IUpgradeableInstance node = cluster.bootstrap(config, CURRENT_VERSION);
             node.startup(cluster);
+            assertUpgradeMode(node, apache.version);
             cluster.forEach(ClusterUtils::awaitRingHealthy);
             assertVersions(cluster, 10, 10, 10);
             assertRows(cluster.coordinator(3).execute(withKeyspace("SELECT v FROM %s.tbl WHERE k = 1"), ALL), row(10));

@@ -100,7 +100,9 @@ public class UpgradeSourceRecordTest
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
         try
         {
-            assertEquals(CellData.MAX_DELETION_TIME_2038_LEGACY_CAP, CellData.getVersionedMaxDeletiontionTime());
+            // An initialized service with no remaining upgrade source record.
+            assertNull(UpgradeSourceRecord.atStartup());
+            assertEquals(CellData.MAX_DELETION_TIME, CellData.getVersionedMaxDeletiontionTime());
             for (StorageCompatibilityMode source : new StorageCompatibilityMode[]{ StorageCompatibilityMode.CASSANDRA_4, StorageCompatibilityMode.HCD_1,
                                                                                    StorageCompatibilityMode.CASSANDRA_5, StorageCompatibilityMode.HCD_2 })
             {

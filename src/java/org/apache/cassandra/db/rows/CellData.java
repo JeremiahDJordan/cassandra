@@ -27,6 +27,8 @@ import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.marshal.ValueAccessor;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 import org.apache.cassandra.utils.CassandraUInt;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -59,9 +61,7 @@ public interface CellData<V, C extends CellData<?, ?>> extends IDataSize
     public static long getVersionedMaxDeletiontionTime()
     {
         // Nodes of this release in HCD_1 and CASSANDRA_4 advertise the messaging version of UPGRADING, so in UPGRADING
-        // only a node that comes from CASSANDRA_5 or HCD_2, whose peers store expirations past 2038, can go by the
-        // cluster version. The upgrade source record decides, as read at startup; initializing the metadata service
-        // removes the record for later starts.
+        // the cluster version alone cannot tell whether all replicas store expirations past 2038.
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityModeForWrites();
         if (mode.isBefore(5) || (mode == StorageCompatibilityMode.UPGRADING && !upgradesFromExtendedDeletionTimes()))
             return MAX_DELETION_TIME_2038_LEGACY_CAP;
@@ -77,8 +77,16 @@ public interface CellData<V, C extends CellData<?, ?>> extends IDataSize
 
     private static boolean upgradesFromExtendedDeletionTimes()
     {
+        // A node reads the source before building local keyspaces and keeps it for this run. Initialization
+        // removes the record for later starts. Apache 6.0 already has an initialized service and no record.
         StorageCompatibilityMode source = UpgradeSourceRecord.atStartup();
-        return source != null && !source.isBefore(5);
+        if (source != null)
+            return !source.isBefore(5);
+        // Offline tools can have local metadata but cannot establish that the cluster has initialized.
+        if (!DatabaseDescriptor.isDaemonInitialized())
+            return false;
+        ClusterMetadata metadata = ClusterMetadata.currentNullable();
+        return metadata != null && metadata.epoch.isAfter(Epoch.FIRST);
     }
 
     /**

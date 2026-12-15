@@ -671,8 +671,8 @@ public class UpgradeTestBase extends DistributedTestBase
 
     /**
      * Gives the config of a node moved from the given Apache release to this release the storage compatibility mode
-     * the upgrade procedure uses, CASSANDRA_4 or CASSANDRA_5. CASSANDRA_4 doesn't accept the bti sstable format, the
-     * default, so the node also writes big sstables.
+     * the upgrade procedure uses, CASSANDRA_4, CASSANDRA_5 or CASSANDRA_6. CASSANDRA_4 doesn't accept the
+     * default bti sstable format, so the node also writes big sstables.
      */
     protected static void useUpgradeMode(IInstanceConfig config, Semver from)
     {
@@ -701,12 +701,11 @@ public class UpgradeTestBase extends DistributedTestBase
     }
 
     /**
-     * Whether this release has a storage compatibility mode for the upgrade from the given Apache release; there is
-     * none for Apache Cassandra 6.0 yet.
+     * Whether this release has a storage compatibility mode for the upgrade from the given Apache release.
      */
     protected static boolean hasUpgradeMode(Semver from)
     {
-        return from.getMajor() < 6;
+        return from.getMajor() <= 6;
     }
 
     private static String upgradeMode(Semver from)
@@ -715,6 +714,7 @@ public class UpgradeTestBase extends DistributedTestBase
         {
             case 4: return "CASSANDRA_4";
             case 5: return "CASSANDRA_5";
+            case 6: return "CASSANDRA_6";
             default: throw new IllegalArgumentException("No upgrade from Apache " + from + " to this release");
         }
     }
