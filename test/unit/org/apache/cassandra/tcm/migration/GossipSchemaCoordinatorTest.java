@@ -981,6 +981,12 @@ public class GossipSchemaCoordinatorTest
         // once followed, its version changes are reported by gossip, not again when it comes alive
         following.onAlive(datastax60, state);
         assertThat(pulls.interceptNoMsg(500, TimeUnit.MILLISECONDS).get(1, TimeUnit.SECONDS)).isTrue();
+
+        // A live peer at a removed address may already have joined when we first see it.
+        following.onRemove(datastax60);
+        state.addApplicationState(ApplicationState.SCHEMA, vvf.schema(UUID.randomUUID()));
+        following.onAlive(datastax60, state);
+        pulls.captureMessageOut().get(10, TimeUnit.SECONDS);
     }
 
     @Test

@@ -2646,9 +2646,10 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (state.isAlive())
             onDead(endpoint, state);
 
-        // Then, the node may have been upgraded and changed its messaging protocol version. If so, we
-        // want to update that before we mark the node live again to avoid problems like CASSANDRA-11128.
-        VersionedValue netVersion = state.getApplicationState(ApplicationState.NET_VERSION);
+        // onRestart receives the previous state. Use the current generation's messaging version before
+        // marking the node live (CASSANDRA-11128), even if a different node has taken over the address.
+        EndpointState current = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
+        VersionedValue netVersion = current == null ? null : current.getApplicationState(ApplicationState.NET_VERSION);
         if (netVersion != null)
             updateNetVersion(endpoint, netVersion);
     }

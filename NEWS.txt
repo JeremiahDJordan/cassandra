@@ -493,12 +493,21 @@ Upgrading
       nodes and push their own changes to them. A returning Apache node that missed a change gets the whole
       schema. Wait for a single schema version in `nodetool describecluster` before using a change or starting
       a bootstrap or replacement. Keep a donor with the agreed schema up while the new node joins.
+      If no Apache 5.0 node remains, the first fresh Apache 5.0 node cannot pull schema from this release.
+      A push can give it the right schema while it still waits for a pull. Before metadata service initialization,
+      a node upgraded from Apache 5.0 can supply the schema in CASSANDRA_5, UPGRADING or NONE.
+      Pause schema changes and record the agreed schema UUID. Start the fresh Apache 5.0 node in NONE with
+      -Dcassandra.join_ring=false and -Dcassandra.skip_schema_check_for_versions=<agreed UUID>. This excludes
+      only that version from the Apache node's wait for a pull. On that node, check that `nodetool describecluster`
+      lists its own address and all donors under that UUID. If any are missing or disagree, do not join.
+      Run `nodetool join` on the new node. Wait until every node shows it as Up and Normal in `nodetool status`
+      and schema still agrees before decommissioning the old node. Remove both settings for subsequent starts.
       While a keyspace uses transient replication, nodes of this release refuse to bootstrap, replace, decommission,
       move or start a removal, as they follow pending transient replicas as full replicas until then; don't make these
       changes from DataStax 5.0 nodes either. Complete a removal in progress with `nodetool removenode --force
       <host id>`, with the host id of the node being removed, on a node that sees that removal in progress: as DataStax
       5.0's `removenode force` does, it completes every removal that node sees in progress without waiting for the
-      remaining confirmations. Complete a move interrupted by a restart by running the same `nodetool move` again. A
+      remaining confirmations. To resume a move after a restart, repeat the same `nodetool move`. On this release a
       node started with -Dcassandra.join_ring=false can't join with `nodetool join` until then.
       In HCD_1 and HCD_2, the query features of this release listed next are refused ("... is not available while
       storage_compatibility_mode is HCD_2: it needs UPGRADING or NONE on the coordinator and every node at a 6.0

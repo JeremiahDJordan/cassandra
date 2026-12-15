@@ -18,6 +18,7 @@ package org.apache.cassandra.distributed.upgrade;
 
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -29,13 +30,17 @@ import org.apache.cassandra.distributed.impl.AbstractCluster;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.Versions.Version;
+import org.apache.cassandra.distributed.shared.WithProperties;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORED_SCHEMA_CHECK_VERSIONS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.JOIN_RING;
 import static org.apache.cassandra.config.CassandraRelevantProperties.MIGRATION_DELAY;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_APACHE_DTEST_JAR_DIR;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.awaitility.Awaitility.await;
+import static org.junit.Assert.assertEquals;
 
 /**
  * Base for tests of clusters that mix nodes of this build with Apache Cassandra nodes, connected by real internode
@@ -106,6 +111,27 @@ public abstract class ApacheMixedClusterTestBase extends UpgradeTestBase
         ClusterUtils.recordOwnMessagingVersions(cluster);
         checkMode(instance, version);
         return instance;
+    }
+
+    /**
+     * Apache 5.0 can hear a schema version in gossip before it receives the push. It then waits for a pull from
+     * that version even after applying the push, but won't pull from 6.0. Load the schema before bootstrapping.
+     */
+    protected static IUpgradeableInstance bootstrapFirstApache50Node(UpgradeableCluster cluster)
+    {
+        ClusterUtils.awaitGossipSchemaMatch(cluster);
+        UUID agreed = cluster.get(1).schemaVersion();
+        try (WithProperties properties = new WithProperties().set(JOIN_RING, false)
+                                                              .set(IGNORED_SCHEMA_CHECK_VERSIONS, agreed.toString()))
+        {
+            IUpgradeableInstance replacement = bootstrapNode(cluster, apacheVersion());
+            await().atMost(1, TimeUnit.MINUTES).until(() -> agreed.equals(replacement.schemaVersion()));
+            replacement.nodetoolResult("join").asserts().success();
+            cluster.forEach(node -> ClusterUtils.awaitRingJoin(node, replacement));
+            ClusterUtils.awaitGossipSchemaMatch(cluster);
+            assertEquals(agreed, replacement.schemaVersion());
+            return replacement;
+        }
     }
 
     /**

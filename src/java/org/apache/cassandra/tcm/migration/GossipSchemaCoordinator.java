@@ -232,6 +232,7 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
     private final Map<InetAddressAndPort, Pair<UUID, UUID>> fullPushes = new HashMap<>();
     private final Set<UUID> ignoredVersions = getIgnoredVersions();
     private final Set<InetAddressAndPort> ignoredEndpoints = getIgnoredEndpoints();
+    private final Set<InetAddressAndPort> removedEndpoints = new HashSet<>();
     private final Set<InetAddressAndPort> lastPullFailures = new HashSet<>();
     private final AtomicReference<ScheduledFuture<?>> periodicPullTask = new AtomicReference<>();
     private final MessageDelivery messaging;
@@ -687,13 +688,19 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
         if (state != ApplicationState.SCHEMA || endpoint.equals(FBUtilities.getBroadcastAddressAndPort()) || !isGossipMode(ClusterMetadata.current()))
             return;
         EndpointState epState = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
-        if (epState != null && !Gossiper.instance.isDeadState(epState) && ClusterMetadata.current().directory.peerId(endpoint) != null)
+        if (epState == null || Gossiper.instance.isDeadState(epState))
+            return;
+        if (ClusterMetadata.current().directory.peerId(endpoint) != null || isJoiningApacheNode(endpoint))
             reportEndpointVersion(endpoint, UUID.fromString(value.value));
     }
 
     @Override
     public void onAlive(InetAddressAndPort endpoint, EndpointState state)
     {
+        synchronized (this)
+        {
+            removedEndpoints.remove(endpoint);
+        }
         reportAgain(endpoint, state);
     }
 
@@ -732,8 +739,17 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
         reportEndpointVersion(endpoint, UUID.fromString(schema.value));
     }
 
+    // A fresh Apache 5.0 node started with join_ring=false can already have system_auth. It cannot pull
+    // from 6.0 and isn't a source for us to pull from until it joins the ring.
+    private static boolean isJoiningApacheNode(InetAddressAndPort endpoint)
+    {
+        return SchemaKeyspace.layoutMode() == StorageCompatibilityMode.CASSANDRA_5
+               && Objects.equals(MessagingService.instance().versions.getRawIfKnown(endpoint), MessagingService.VERSION_50)
+               && Gossiper.instance.isGossipOnlyMember(endpoint);
+    }
+
     /**
-     * Pulls the versions not received yet.
+     * Pulls the versions not received yet and retries a missed push to a joining Apache node.
      */
     @VisibleForTesting
     void checkPeers()
@@ -741,6 +757,17 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
         if (!isGossipMode(ClusterMetadata.current()))
             return;
         pullUnreceivedSchemaVersions();
+        if (SchemaKeyspace.layoutMode() == StorageCompatibilityMode.CASSANDRA_5)
+        {
+            for (InetAddressAndPort endpoint : Gossiper.instance.getLiveMembers())
+            {
+                if (!isJoiningApacheNode(endpoint))
+                    continue;
+                EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
+                if (state != null)
+                    reportAgain(endpoint, state);
+            }
+        }
     }
 
     @VisibleForTesting
@@ -839,10 +866,19 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
     {
         if (ignoredEndpoints.contains(endpoint) || ignoredVersions.contains(version))
         {
-            endpointVersions.remove(endpoint);
-            removeEndpointFromVersion(endpoint, null);
+            removeEndpointFromVersion(endpoint, endpointVersions.remove(endpoint));
             return FINISHED_FUTURE;
         }
+
+        if (isJoiningApacheNode(endpoint))
+        {
+            // The first Apache node may reuse an address after removenode.
+            removedEndpoints.remove(endpoint);
+            maybePushFullSchema(endpoint, version);
+            return FINISHED_FUTURE;
+        }
+        if (removedEndpoints.contains(endpoint))
+            return FINISHED_FUTURE;
 
         UUID current = endpointVersions.put(endpoint, version);
         if (current != null && current.equals(version))
@@ -900,7 +936,8 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
 
     synchronized void removeAndIgnoreEndpoint(InetAddressAndPort endpoint)
     {
-        ignoredEndpoints.add(endpoint);
+        removedEndpoints.add(endpoint);
+        endpointVersions.remove(endpoint);
         for (UUID version : ImmutableSet.copyOf(versionInfo.keySet()))
             removeEndpointFromVersion(endpoint, version);
         fullPushes.remove(endpoint);
