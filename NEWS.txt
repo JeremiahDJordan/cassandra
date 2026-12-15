@@ -118,6 +118,8 @@ Upgrading
       every node ran 5.0, although the nodes still in HCD_1 or CASSANDRA_4 stored such expirations in formats that read
       them back as invalid, expiring on 2106-02-07. Clients such as CQLSSTableWriter and the offline tools run as in
       NONE in every mode and accept them.
+    - nodetool rebuild_index always flushes the table first, so that it also indexes writes still in the memtable that
+      an index missed because its indexer failed.
 
 5.0.7
 ======
