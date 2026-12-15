@@ -857,6 +857,20 @@ if [ "${KIND}" == "test" ]; then
   )
   cp -a build/test/output "${jd}/out/output" 2>/dev/null
   mkdir -p "${jd}/out/logs"
+  for f in hs_err_pid*.log replay_pid*.log; do
+    [ -f "${f}" ] && xz -T1 -c "${f}" > "${jd}/out/logs/${f}.xz"
+  done
+  # A timeout can interrupt run-python-dtests.sh before it saves the node logs.
+  if [ "${rc}" == 124 ] || [ "${rc}" == 137 ]; then
+    (
+      cd build || exit 0
+      shopt -s nullglob
+      logs=(run-python-dtest.*/*/test/*/logs)
+      if [ ${#logs[@]} -gt 0 ]; then
+        tar -cf - "${logs[@]}" | xz -T1 -c > "${jd}/out/logs/ccm_logs_timeout.tar.xz"
+      fi
+    )
+  fi
   find build/test/logs -maxdepth 1 -type f \( -name 'docker_attach_*' -o -name 'memory_events_*' \) \
     -exec cp {} "${jd}/out/logs/" \; 2>/dev/null
   # test logs, up to 2 GiB of them

@@ -220,6 +220,11 @@ Run the driver detached to have it survive the terminal:
   summary, the report and the JMH results take each cell's recorded attempt.
 - `previous/<n>-<version>/`: the results of the inputs the label ran before `--allow-sha-change`.
 
+Test logs include compressed JVM crash and replay files and, after a python dtest timeout,
+`ccm_logs_timeout.tar.xz` when node logs remain.  The summary counts a testsuite that lists no
+testcases, as some simulator classes write, from the counts it reports.
+It marks a JUnit report step that ran out of heap after the tests and keeps the cell's exit code.
+
 The host compresses the stage log and JUnit XML with one xz thread per file before copying the
 results back.  The summary also reads uncompressed results.
 

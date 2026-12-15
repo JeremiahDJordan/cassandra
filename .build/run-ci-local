@@ -809,6 +809,31 @@ def testcases(path):
         except ValueError:
             seconds = 0.0
         yield (case.get("classname") or "", case.get("name") or "", seconds, outcome)
+    for suite in root.iter("testsuite"):
+        if suite.find("testcase") is None and suite.find("testsuite") is None:
+            yield from suite_counts(suite)
+
+
+def suite_counts(suite):
+    """
+    Testcases for a testsuite that lists none but reports its counts, as the simulator classes outside
+    org.apache.cassandra.simulator.test do: one per counted test, the first with the suite's time
+    """
+    def count(attribute):
+        try:
+            return max(0, int(suite.get(attribute) or 0))
+        except ValueError:
+            return 0
+    try:
+        seconds = float(suite.get("time") or 0)
+    except ValueError:
+        seconds = 0.0
+    failures, errors, skipped = count("failures"), count("errors"), count("skipped")
+    outcomes = ["failure"] * failures + ["error"] * errors + ["skipped"] * skipped
+    outcomes += ["pass"] * max(0, count("tests") - len(outcomes))
+    name = suite.get("name") or ""
+    for i, outcome in enumerate(outcomes):
+        yield (name, f"(test {i + 1} of the suite's count)", seconds if i == 0 else 0.0, outcome)
 
 
 def cell_times(cell, duration_ms, outcome, output_dir):
@@ -1727,6 +1752,8 @@ class Run:
             except HostError as e:
                 log(f"cleaning up {cell.name} on {host}: {e}")
         note = " no test results" if fetched and cell.kind == "test" and not junit else ""
+        if rc and junit and report_step_oom(self.out / "cells" / cell.cell_id / f"attempt{attempt}"):
+            note = " (JUnit report step out of heap)"
         if cell.kind == "report" and not report_made(self.out):
             note = " no report"
         log(f"FINISHED {cell.name} on {host}: rc={rc} {status}{note} in {duration // 60}m{duration % 60:02d}s")
@@ -2256,6 +2283,27 @@ def read_usage(attempt):
     return dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
 
 
+def report_step_oom(attempt):
+    """The last JUnit report ran out of heap, and no build had failed before it since the last that succeeded"""
+    path = attempt / "stage.log.xz"
+    # failed: a BUILD FAILED since the last BUILD SUCCESSFUL
+    seen = oom = failed_before = failed = False
+    try:
+        with open_result(path if path.exists() else attempt / "stage.log") as handle:
+            for line in handle:
+                if b"Generating Test Summary" in line:
+                    seen, oom, failed_before = True, False, failed
+                    continue
+                oom = oom or (seen and b"java.lang.OutOfMemoryError" in line)
+                if b"BUILD SUCCESSFUL" in line:
+                    failed = False
+                if b"BUILD FAILED" in line:
+                    failed = True
+    except (OSError, EOFError, lzma.LZMAError):
+        return False
+    return seen and oom and not failed_before
+
+
 def summarise(out):
     """
     A plain text summary of a label's cells and failing tests, also written to summary.txt, and the result:
@@ -2286,7 +2334,9 @@ def summarise(out):
             totals[key] += value
         if not cell_succeeded(entry, entry.get("kind")):
             failed_cells.append(entry.get("name"))
-        lines.append(f"{entry.get('name')}: {entry.get('status')} rc={entry.get('rc')} host={entry.get('host')} "
+        note = " (JUnit report step out of heap)" if (
+            attempt and entry.get("rc") and sum(counts.values()) and report_step_oom(attempt)) else ""
+        lines.append(f"{entry.get('name')}: {entry.get('status')} rc={entry.get('rc')}{note} host={entry.get('host')} "
                      f"attempts={entry.get('attempt')} {(entry.get('duration_s') or 0) // 60}m "
                      f"tests={sum(counts.values())} failing={counts['failure'] + counts['error']}")
     result = "FAILURE" if failed_cells else "UNSTABLE" if failing else "SUCCESS"

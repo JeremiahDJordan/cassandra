@@ -577,6 +577,29 @@ class TestResults(unittest.TestCase):
         self.assertIn("failed cells: 1\n  test jdk11 2/2", text)
         self.assertEqual(text, (out / "summary.txt").read_text())
 
+    def test_report_heap_failure_and_suite_without_cases(self):
+        attempt = self.tmp / "cells/c/attempt1"
+        (attempt / "output").mkdir(parents=True)
+        (attempt / "output/a.xml").write_text(JUNIT)
+        (attempt / "output/b.xml").write_text('<testsuite name="Sim" tests="6" failures="1" skipped="1"/>')
+        entry = dict(name="test", status="done", kind="test", rc=1, attempt=1, junit=2)
+        (self.tmp / "state.json").write_text(json.dumps({"cells": {"c": entry}}))
+        report, oom = "Generating Test Summary\n", "java.lang.OutOfMemoryError\n"
+        for log, marked in ((report + oom + "BUILD FAILED\n", True),
+                            ("BUILD FAILED\n" + report + oom + "BUILD FAILED\n", False),
+                            ("BUILD FAILED\nBUILD SUCCESSFUL\n" + report + oom + "BUILD FAILED\n", True),
+                            # a later report that did not run out of heap
+                            (report + oom + "BUILD FAILED\n" + report + "BUILD FAILED\n", False),
+                            # a report that failed before the last one
+                            (report + "BUILD FAILED\n" + report + oom + "BUILD FAILED\n", False)):
+            with self.subTest(log=log):
+                with lzma.open(attempt / "stage.log.xz", "wt") as handle:
+                    handle.write(log)
+                text, outcome = summarise(self.tmp)
+                self.assertEqual("FAILURE", outcome)
+                self.assertEqual(marked, "report step out of heap" in text)
+                self.assertIn("passed 5 | failed 2 | skipped 2", text)
+
     def test_a_cell_not_done_adds_no_results(self):
         out = self.tmp / "label"
         attempt = out / "cells/test_jdk11_python_3.8_no_amd64_1_1/attempt1/output"
@@ -817,6 +840,18 @@ docker stop id
         self.assertIn("cpu_s=12.5", result["out/usage"])
         self.assertIn("anon_peak_mb=1", result["out/usage"])
         self.assertIn("mem_peak_mb=2", result["out/stage.log.xz"])
+
+    def test_crash_and_timeout_logs(self):
+        tree = self.tmp / "tree"
+        write_executable(tree / ".build/docker/run-tests.sh", """#!/bin/bash
+echo crash > hs_err_pid7.log
+mkdir -p build/run-python-dtest.ab/x/test/node1/logs
+echo node > build/run-python-dtest.ab/x/test/node1/logs/system.log
+exit 124
+""")
+        result = self.start_cell(StubRuntime(self.tmp / "bin"), None, kind="test", tree=tree, step="dtest", rc="124")
+        self.assertEqual("crash\n", result["out/logs/hs_err_pid7.log.xz"])
+        self.assertIn("system.log", result["out/logs/ccm_logs_timeout.tar.xz"])
 
     def test_build_cell_on_docker(self):
         runtime = StubRuntime(self.tmp / "bin")
