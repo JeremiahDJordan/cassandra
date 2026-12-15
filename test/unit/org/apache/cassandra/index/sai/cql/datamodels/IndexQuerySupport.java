@@ -1026,7 +1026,7 @@ public class IndexQuerySupport
                 assertThat("Expected calls to " + StorageAttachedIndexSearcher.class, tester.getCounter(), Matchers.greaterThanOrEqualTo(1L));
 
                 Pattern regex = likeRegex(pattern);
-                List<Object> expected = model.executeNonIndexed(tester, String.format("SELECT %s FROM %%s", column), fetchSize)
+                List<Object> expected = model.executeNonIndexed(tester, String.format("SELECT %s FROM %%s", column), Integer.MAX_VALUE)
                                              .stream()
                                              .filter(value -> value != null && regex.matcher((String) value).matches())
                                              .limit(limit)
