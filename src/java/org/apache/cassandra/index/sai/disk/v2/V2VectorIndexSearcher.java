@@ -641,9 +641,4 @@ public class V2VectorIndexSearcher extends IndexSearcher
     {
         graph.close();
     }
-
-    public boolean containsUnitVectors()
-    {
-        return graph.containsUnitVectors();
-    }
 }
