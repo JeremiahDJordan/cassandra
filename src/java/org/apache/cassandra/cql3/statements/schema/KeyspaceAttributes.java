@@ -48,6 +48,16 @@ public final class KeyspaceAttributes extends PropertyDefinitions
         requiredKeywords = ImmutableSet.of(Option.REPLICATION.toString());
     }
 
+    boolean hasObsoleteOptions()
+    {
+        for (String keyword : obsoleteKeywords)
+        {
+            if (hasProperty(keyword))
+                return true;
+        }
+        return false;
+    }
+
     public void validate()
     {
         validate(validKeywords, obsoleteKeywords);

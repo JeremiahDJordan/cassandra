@@ -1590,14 +1590,28 @@ public class TableMetadata implements SchemaElement
             return recordColumnDrop(new DroppedColumn(column.asDropped(), timeMicros));
         }
 
+        public Builder recordColumnDrop(ColumnMetadata column, long timeMicros, Version version)
+        {
+            // Apache retains constraints, comments and security labels on a dropped column. A V10 snapshot
+            // must contain the same record regardless of which member applied the DROP statement.
+            if (!version.isAtLeast(Version.DS_1))
+            {
+                // Apache replaces an earlier record even when USING TIMESTAMP goes backwards.
+                ColumnMetadata dropped = column.withNewType(column.type.expandUserTypes()).markDropped();
+                droppedColumns.put(column.name.bytes, new DroppedColumn(dropped, timeMicros));
+                return this;
+            }
+            return recordColumnDrop(column, timeMicros);
+        }
+
         public Builder recordColumnDrop(DroppedColumn dropped)
         {
             DroppedColumn previous = droppedColumns.get(dropped.column.name.bytes);
             if (previous != null && previous.droppedTime > dropped.droppedTime)
                 throw new ConfigurationException(String.format("Invalid dropped column record for column %s in %s at "
                                                                + "%d: pre-existing record at %d is newer",
-                                                               dropped.column.name, this.name, previous.droppedTime,
-                                                               dropped.droppedTime));
+                                                               dropped.column.name, this.name, dropped.droppedTime,
+                                                               previous.droppedTime));
 
             droppedColumns.put(dropped.column.name.bytes, dropped);
             return this;

@@ -167,7 +167,8 @@ public final class CreateTableStatement extends AlterSchemaStatement
     @Override
     public boolean compatibleWith(ClusterMetadata metadata)
     {
-        return metadata.directory.commonSerializationVersion.isAtLeast(Version.V0);
+        Version version = metadata.directory.commonSerializationVersion;
+        return version.isAtLeast(Version.V0) && (attrs.droppedColumnRecords().isEmpty() || version.isAtLeast(Version.DS_1));
     }
 
     public Keyspaces apply(ClusterMetadata metadata)

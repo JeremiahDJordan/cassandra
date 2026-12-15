@@ -490,7 +490,6 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
      * {@code ALTER TABLE [IF EXISTS] <table> DROP [IF EXISTS] <column>}
      * {@code ALTER TABLE [IF EXISTS] <table> DROP [IF EXISTS] ( <column>, <column1>, ... <columnn>)}
      */
-    // TODO: swap UDT refs with expanded tuples on drop
     private static class DropColumns extends AlterTableStatement
     {
         private final Set<ColumnIdentifier> removedColumns;
@@ -509,7 +508,8 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
         {
             Guardrails.alterTableEnabled.ensureEnabled("ALTER TABLE changing columns", state);
             TableMetadata.Builder builder = table.unbuild();
-            removedColumns.forEach(c -> dropColumn(keyspace, table, c, ifColumnExists, builder));
+            Version version = metadata.directory.commonSerializationVersion;
+            removedColumns.forEach(c -> dropColumn(keyspace, table, c, ifColumnExists, builder, version));
             return keyspace.withSwapped(keyspace.tables.withSwapped(builder.build()));
         }
 
@@ -519,7 +519,7 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
             return metadata.directory.commonSerializationVersion.isAtLeast(Version.V0);
         }
 
-        private void dropColumn(KeyspaceMetadata keyspace, TableMetadata table, ColumnIdentifier column, boolean ifExists, TableMetadata.Builder builder)
+        private void dropColumn(KeyspaceMetadata keyspace, TableMetadata table, ColumnIdentifier column, boolean ifExists, TableMetadata.Builder builder, Version version)
         {
             ColumnMetadata currentColumn = table.getColumn(column);
             if (null == currentColumn) {
@@ -538,7 +538,7 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
                 throw ire("Cannot drop column %s on base table %s with materialized views", currentColumn, table.name);
 
             builder.removeRegularOrStaticColumn(column);
-            builder.recordColumnDrop(currentColumn, getTimestamp());
+            builder.recordColumnDrop(currentColumn, getTimestamp(), version);
         }
 
         /**
@@ -666,7 +666,7 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
         @Override
         public String cql()
         {
-            String options = hasMemtableMap || hasIgnoredOptions ? attrs.toCqlWithMemtableKey() : null;
+            String options = hasMemtableMap || hasIgnoredOptions || attrs.hasObsoleteOptions() ? attrs.toCqlWithMemtableKey() : null;
             if (options == null || options.isEmpty())
                 return super.cql();
             return format("ALTER TABLE %s%s.%s WITH %s",

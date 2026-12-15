@@ -169,7 +169,7 @@ public final class AlterKeyspaceStatement extends AlterSchemaStatement implement
     @Override
     public String cql()
     {
-        String options = hasIgnoredOptions ? attrs.toCql() : null;
+        String options = hasIgnoredOptions || attrs.hasObsoleteOptions() ? attrs.toCql() : null;
         if (options == null || options.isEmpty())
             return super.cql();
         return String.format("ALTER KEYSPACE %s%s WITH %s",

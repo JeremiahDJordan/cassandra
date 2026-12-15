@@ -26,6 +26,8 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.exceptions.ExceptionCode;
 import org.apache.cassandra.metrics.TCMMetrics;
+import org.apache.cassandra.schema.Keyspaces;
+import org.apache.cassandra.schema.SchemaCompatibility;
 import org.apache.cassandra.tcm.log.Entry;
 import org.apache.cassandra.tcm.log.LocalLog;
 import org.apache.cassandra.tcm.log.LogState;
@@ -287,7 +289,16 @@ public abstract class AbstractLocalProcessor implements Processor
     {
         try
         {
-            return transformation.execute(metadata);
+            Transformation.Result result = transformation.execute(metadata);
+            if (result.isSuccess() && transformation.kind() == Transformation.Kind.SCHEMA_CHANGE &&
+                !metadata.directory.commonSerializationVersion.isAtLeast(Version.DS_1))
+            {
+                Keyspaces.KeyspacesDiff diff = Keyspaces.diff(metadata.schema.getKeyspaces(), result.success().metadata.schema.getKeyspaces());
+                String refusal = SchemaCompatibility.refusalAtCommit(metadata, diff);
+                if (refusal != null)
+                    return new Transformation.Rejected(INVALID, refusal);
+            }
+            return result;
         }
         catch (Transformation.RejectedTransformationException e)
         {

@@ -252,7 +252,8 @@ public class SchemaCQLHelperTest extends CQLTester
         ColumnMetadata st1 = builder.getColumn(ByteBufferUtil.bytes("st1"));
         builder.removeRegularOrStaticColumn(st1.name);
 
-        String expectedMessage = String.format("Invalid dropped column record for column st1 in %s at 5000: pre-existing record at 1000 is newer", table);
+        String expectedMessage = String.format("Invalid dropped column record for column st1 in %s at 1000: " +
+                                               "pre-existing record at 5000 is newer", table);
         try
         {
             builder.recordColumnDrop(st1, 5000)

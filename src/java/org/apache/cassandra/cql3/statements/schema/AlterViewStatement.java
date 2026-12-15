@@ -65,7 +65,7 @@ public final class AlterViewStatement extends AlterSchemaStatement
     @Override
     public String cql()
     {
-        String options = hasMemtableMap || hasIgnoredOptions ? attrs.toCqlWithMemtableKey() : null;
+        String options = hasMemtableMap || hasIgnoredOptions || attrs.hasObsoleteOptions() ? attrs.toCqlWithMemtableKey() : null;
         if (options == null || options.isEmpty())
             return super.cql();
         return String.format("ALTER MATERIALIZED VIEW %s%s.%s WITH %s",

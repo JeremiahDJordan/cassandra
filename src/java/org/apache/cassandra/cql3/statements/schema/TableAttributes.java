@@ -52,6 +52,8 @@ import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.consensus.migration.TransactionalMigrationFromMode;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
@@ -102,6 +104,16 @@ public final class TableAttributes extends PropertyDefinitions
 
     private final Map<ColumnIdentifier, DroppedColumn.Raw> droppedColumnRecords = new HashMap<>();
 
+    boolean hasObsoleteOptions()
+    {
+        for (String keyword : obsoleteKeywords)
+        {
+            if (hasProperty(keyword))
+                return true;
+        }
+        return false;
+    }
+
     public void validate(String keyspace)
     {
         validate(validKeywords, obsoleteKeywords);
@@ -114,6 +126,15 @@ public final class TableAttributes extends PropertyDefinitions
      */
     public void validateStorageCompatibility()
     {
+        Version version = ClusterMetadata.current().directory.commonSerializationVersion;
+        if (!version.isAtLeast(Version.DS_1))
+        {
+            if (!droppedColumnRecords.isEmpty())
+                throw new InvalidRequestException("Apache Cassandra 6.0 cannot replay DROPPED COLUMN RECORD while the cluster uses metadata version " + version);
+            if (hasUnsupportedDseCompaction())
+                throw new InvalidRequestException("Apache Cassandra 6.0 cannot replay compaction strategy " +
+                                                  getMap(Option.COMPACTION).get(CompactionParams.Option.CLASS.toString()));
+        }
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
         // the default, which schema tables without the column stand for, is accepted, as DESCRIBE writes it
         if (hasOption(Option.AUTO_REPAIR)

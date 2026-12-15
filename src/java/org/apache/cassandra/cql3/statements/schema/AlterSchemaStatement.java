@@ -43,6 +43,7 @@ import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaCompatibility;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaTransformation;
 import org.apache.cassandra.schema.TableParams;
@@ -215,6 +216,10 @@ public abstract class AlterSchemaStatement implements CQLStatement.SingleKeyspac
             clientWarnings(localDiff).forEach(ClientWarn.instance::warn);
             return new ResultMessage.Void();
         }
+
+        String refusal = SchemaCompatibility.refusal(metadata, localDiff);
+        if (refusal != null)
+            throw new InvalidRequestException(refusal);
 
         ClusterMetadata result = commit(metadata);
 

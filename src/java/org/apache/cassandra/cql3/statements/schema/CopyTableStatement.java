@@ -108,7 +108,7 @@ public final class CopyTableStatement extends AlterSchemaStatement
     @Override
     public String cql()
     {
-        String options = hasIgnoredOptions ? attrs.toCqlWithMemtableKey() : null;
+        String options = hasIgnoredOptions || attrs.hasObsoleteOptions() ? attrs.toCqlWithMemtableKey() : null;
         if (options == null)
             return super.cql();
 

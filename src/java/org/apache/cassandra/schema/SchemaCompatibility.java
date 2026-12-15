@@ -53,15 +53,17 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.KeyspaceMetadata.KeyspaceDiff;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 
 import static org.apache.cassandra.utils.LocalizeString.toUpperCaseLocalized;
 
 /**
- * Checks that Apache Cassandra 5.0 can load local schema changes and still alter the affected tables.
- * Apache validates the whole table on ALTER, so gossip schema changes must pass the checks for all columns,
- * indexes and options of each changed table.
+ * Checks local schema changes for compatibility with Apache Cassandra. Apache 5.0 revalidates the whole
+ * table on ALTER, so the gossip checks cover all columns, indexes and options of a changed table. For the
+ * Apache 6.0 metadata log, check only what the entry changes so that existing definitions can be replayed.
  * <p>
  * The checks assume that operators install the same custom classes and carry over memtable configuration keys,
  * the target SSTable size, custom vector index settings and the number of data directories.
@@ -88,14 +90,14 @@ public final class SchemaCompatibility
                                                                           "unchecked_tombstone_compaction",
                                                                           "log_all");
 
-    // SizeTieredCompactionStrategyOptions (cassandra-5.0.9)
+    // SizeTieredCompactionStrategyOptions in Apache Cassandra 5.0.9 and 6.0
     private static final Set<String> SIZE_TIERED_OPTIONS = ImmutableSet.of("min_sstable_size", "bucket_low", "bucket_high");
 
     private static final Set<String> THRESHOLD_OPTIONS = ImmutableSet.of("min_threshold", "max_threshold");
 
-    // the validateOptions methods of each strategy (cassandra-5.0.9 SizeTieredCompactionStrategy,
-    // LeveledCompactionStrategy, TimeWindowCompactionStrategy and unified/Controller)
-    private static final Map<String, Set<String>> COMPACTION_STRATEGY_OPTIONS =
+    // The three legacy strategies have the same options in Apache Cassandra 5.0.9 and 6.0 (243566b968a).
+    // Each unified/Controller has its own set of options.
+    private static final Map<String, Set<String>> LEGACY_STRATEGIES =
         ImmutableMap.of("org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy",
                         Sets.union(THRESHOLD_OPTIONS, SIZE_TIERED_OPTIONS),
                         "org.apache.cassandra.db.compaction.LeveledCompactionStrategy",
@@ -111,22 +113,23 @@ public final class SchemaCompatibility
                                                            "unsafe_aggressive_sstable_expiration")
                                                       .addAll(THRESHOLD_OPTIONS)
                                                       .addAll(SIZE_TIERED_OPTIONS)
-                                                      .build(),
-                        "org.apache.cassandra.db.compaction.UnifiedCompactionStrategy",
-                        ImmutableSet.of("scaling_parameters",
-                                        "min_sstable_size",
-                                        "flush_size_override",
-                                        "base_shard_count",
-                                        "target_sstable_size",
-                                        "sstable_growth",
-                                        "max_sstables_to_compact",
-                                        "unsafe_aggressive_sstable_expiration",
-                                        "expired_sstable_check_frequency_seconds",
-                                        "overlap_inclusion_method"));
+                                                      .build());
 
     private static final String UNIFIED_COMPACTION_STRATEGY = "org.apache.cassandra.db.compaction.UnifiedCompactionStrategy";
+    private static final Set<String> UCS_50 = ImmutableSet.of("scaling_parameters",
+                                                             "min_sstable_size",
+                                                             "flush_size_override",
+                                                             "base_shard_count",
+                                                             "target_sstable_size",
+                                                             "sstable_growth",
+                                                             "max_sstables_to_compact",
+                                                             "unsafe_aggressive_sstable_expiration",
+                                                             "expired_sstable_check_frequency_seconds",
+                                                             "overlap_inclusion_method");
 
-    // unified/Controller (cassandra-5.0.9)
+    private static final Set<String> UCS_60 = Sets.union(UCS_50, ImmutableSet.of("parallelize_output_shards", "max_sstables_per_shard_factor"));
+
+    // unified/Controller in both releases
     private static final long UNIFIED_MIN_FLUSH_SIZE = 1L << 20;
 
     // UnifiedCompactionStrategy#parseScalingParameter (cassandra-5.0.9)
@@ -143,7 +146,18 @@ public final class SchemaCompatibility
                         "org.apache.cassandra.io.compress.ZstdCompressor", ImmutableSet.of("compression_level"),
                         "org.apache.cassandra.io.compress.NoopCompressor", ImmutableSet.of());
 
-    // index implementations (cassandra-5.0.9)
+    // ZstdDictionaryCompressor in Apache Cassandra 6.0
+    private static final String ZSTD_DICTIONARY = "org.apache.cassandra.io.compress.ZstdDictionaryCompressor";
+    private static final Set<String> DICTIONARY_OPTIONS = ImmutableSet.of("compression_level", "training_max_dictionary_size",
+                                                                         "training_max_total_sample_size", "training_min_frequency");
+
+    // db/memtable in both releases
+    private static final Set<String> MEMTABLE_CLASSES = ImmutableSet.of("org.apache.cassandra.db.memtable.SkipListMemtable",
+                                                                        "org.apache.cassandra.db.memtable.SkipListMemtableFactory",
+                                                                        "org.apache.cassandra.db.memtable.ShardedSkipListMemtable",
+                                                                        "org.apache.cassandra.db.memtable.TrieMemtable");
+
+    // index implementations in both releases
     private static final Set<String> INDEX_CLASSES = ImmutableSet.of("org.apache.cassandra.index.sai.StorageAttachedIndex",
                                                                      "org.apache.cassandra.index.sasi.SASIIndex");
 
@@ -160,20 +174,75 @@ public final class SchemaCompatibility
                                                                                       OPTIMIZE_FOR)
                                                                                  .addAll(ANALYSIS_OPTIONS)
                                                                                  .build();
-    // index/sai/disk/v1/vector/OptimizeFor (cassandra-5.0.9)
+    // StorageAttachedIndex.VALID_OPTIONS in Apache Cassandra 6.0
+    private static final Set<String> SAI_OPTIONS_60 = Sets.union(SAI_OPTIONS, ImmutableSet.of("shards"));
+
+    // index/sai/disk/v1/vector/OptimizeFor in both releases
     private static final Set<String> OPTIMIZE_FOR_VALUES = ImmutableSet.of("LATENCY", "RECALL");
 
     // Apache Cassandra 5.0 parses the stored view predicate and prepares it as a SELECT on base table writes.
     private static final Set<Operator> VIEW_OPERATORS = ImmutableSet.of(Operator.EQ, Operator.LT, Operator.LTE, Operator.GT,
                                                                         Operator.GTE, Operator.IN, Operator.IS_NOT, Operator.CONTAINS,
                                                                         Operator.CONTAINS_KEY, Operator.LIKE);
+    private static final Set<Operator> APACHE_6_VIEW_OPERATORS = ImmutableSet.of(Operator.NEQ, Operator.BETWEEN, Operator.NOT_IN,
+                                                                                Operator.NOT_CONTAINS, Operator.NOT_CONTAINS_KEY);
 
-    private SchemaCompatibility()
+    private static final SchemaCompatibility APACHE_5 = new SchemaCompatibility(false, true);
+    private static final SchemaCompatibility APACHE_6 = new SchemaCompatibility(true, true);
+    private static final SchemaCompatibility APACHE_6_LOG = new SchemaCompatibility(true, false);
+
+    private final boolean apache6;
+    private final boolean checkLocalSettings;
+    private final Map<String, Set<String>> strategies;
+    private final Map<String, Set<String>> compressors;
+
+    private SchemaCompatibility(boolean apache6, boolean checkLocalSettings)
     {
+        this.apache6 = apache6;
+        this.checkLocalSettings = checkLocalSettings;
+        strategies = ImmutableMap.<String, Set<String>>builder().putAll(LEGACY_STRATEGIES)
+                                                               .put(UNIFIED_COMPACTION_STRATEGY, apache6 ? UCS_60 : UCS_50)
+                                                               .build();
+        compressors = apache6 ? ImmutableMap.<String, Set<String>>builder().putAll(COMPRESSOR_OPTIONS)
+                                                                         .put(ZSTD_DICTIONARY, DICTIONARY_OPTIONS)
+                                                                         .build()
+                              : COMPRESSOR_OPTIONS;
+    }
+
+    /**
+     * Validate the change at submission and before committing it to the shared log. The coordinator and the
+     * metadata service may run in different modes. Neither may add an entry that an Apache node cannot replay.
+     * A committed transformation is never subject to this check.
+     */
+    public static String refusal(ClusterMetadata metadata, KeyspacesDiff diff)
+    {
+        return APACHE_6.checkLogChange(metadata, diff);
+    }
+
+    /** A CMS member cannot use its own configuration to refuse a change validated by the coordinator. */
+    public static String refusalAtCommit(ClusterMetadata metadata, KeyspacesDiff diff)
+    {
+        return APACHE_6_LOG.checkLogChange(metadata, diff);
+    }
+
+    private String checkLogChange(ClusterMetadata metadata, KeyspacesDiff diff)
+    {
+        Version version = metadata.directory.commonSerializationVersion;
+        if (version.isAtLeast(Version.DS_1))
+            return null;
+
+        List<String> reasons = check(diff);
+        return reasons.isEmpty() ? null : "Apache Cassandra 6.0 cannot apply this schema change while the cluster uses metadata version " +
+                                          version + ": " + String.join("; ", reasons);
     }
 
     /** The elements of the change that Apache Cassandra 5.0 doesn't read or accept. */
     public static List<String> incompatibilities(KeyspacesDiff diff)
+    {
+        return APACHE_5.check(diff);
+    }
+
+    private List<String> check(KeyspacesDiff diff)
     {
         List<String> incompatibilities = new ArrayList<>();
 
@@ -181,8 +250,8 @@ public final class SchemaCompatibility
         {
             checkKeyspace(keyspace, incompatibilities);
             keyspace.types.forEach(type -> checkType(type, incompatibilities));
-            keyspace.tables.forEach(table -> checkTable(table, incompatibilities));
-            keyspace.views.forEach(view -> checkView(view, incompatibilities));
+            keyspace.tables.forEach(table -> checkTable(null, table, incompatibilities));
+            keyspace.views.forEach(view -> checkView(null, view, incompatibilities));
             keyspace.userFunctions.udfs().forEach(function -> checkFunction(function, incompatibilities));
             keyspace.userFunctions.udas().forEach(aggregate -> checkAggregate(aggregate, incompatibilities));
         }
@@ -193,10 +262,10 @@ public final class SchemaCompatibility
                 checkKeyspace(keyspaceDiff.after, incompatibilities);
             keyspaceDiff.types.created.forEach(type -> checkType(type, incompatibilities));
             keyspaceDiff.types.altered.forEach(altered -> checkType(altered.after, incompatibilities));
-            keyspaceDiff.tables.created.forEach(table -> checkTable(table, incompatibilities));
-            keyspaceDiff.tables.altered.forEach(altered -> checkTable(altered.after, incompatibilities));
-            keyspaceDiff.views.created.forEach(view -> checkView(view, incompatibilities));
-            keyspaceDiff.views.altered.forEach(altered -> checkView(altered.after, incompatibilities));
+            keyspaceDiff.tables.created.forEach(table -> checkTable(null, table, incompatibilities));
+            keyspaceDiff.tables.altered.forEach(altered -> checkTable(apache6 ? altered.before : null, altered.after, incompatibilities));
+            keyspaceDiff.views.created.forEach(view -> checkView(null, view, incompatibilities));
+            keyspaceDiff.views.altered.forEach(altered -> checkView(apache6 ? altered.before : null, altered.after, incompatibilities));
             keyspaceDiff.udfs.created.udfs().forEach(function -> checkFunction(function, incompatibilities));
             keyspaceDiff.udfs.altered.forEach(altered -> checkFunction(altered.after, incompatibilities));
             keyspaceDiff.udas.created.udas().forEach(aggregate -> checkAggregate(aggregate, incompatibilities));
@@ -213,7 +282,7 @@ public final class SchemaCompatibility
     public static List<String> compactionIncompatibilities(String element, CompactionParams compaction)
     {
         List<String> incompatibilities = new ArrayList<>();
-        checkCompaction(element, compaction, incompatibilities);
+        APACHE_5.checkCompaction(element, compaction, incompatibilities);
         return incompatibilities;
     }
 
@@ -224,7 +293,7 @@ public final class SchemaCompatibility
     public static List<String> compressionIncompatibilities(String element, CompressionParams compression)
     {
         List<String> incompatibilities = new ArrayList<>();
-        checkCompression(element, compression, incompatibilities);
+        APACHE_5.checkCompression(element, compression, incompatibilities);
         return incompatibilities;
     }
 
@@ -257,29 +326,37 @@ public final class SchemaCompatibility
         return incompatibilities;
     }
 
-    private static void checkKeyspace(KeyspaceMetadata keyspace, List<String> incompatibilities)
+    private void checkKeyspace(KeyspaceMetadata keyspace, List<String> incompatibilities)
     {
         String element = "keyspace " + keyspace.name;
         if (keyspace.name.length() > NAME_LENGTH)
             incompatibilities.add(String.format("%s: name longer than %d characters", element, NAME_LENGTH));
+        if (apache6 && keyspace.params.replication.isMeta())
+            return;
         checkClass(element, "replication strategy", keyspace.params.replication.klass.getName(), REPLICATION_CLASSES, incompatibilities);
     }
 
-    private static void checkType(UserType type, List<String> incompatibilities)
+    private void checkType(UserType type, List<String> incompatibilities)
     {
         String element = "type " + type.keyspace + '.' + type.getNameAsString();
-        type.fieldTypes().forEach(fieldType -> checkDataType(element, fieldType, incompatibilities));
+        for (AbstractType<?> field : type.fieldTypes())
+        {
+            if (apache6 && field.isUDT() && field.isMultiCell())
+                incompatibilities.add(element + ": non-frozen UDT field " + field.asCQL3Type());
+            checkDataType(element, field, incompatibilities);
+        }
     }
 
-    private static void checkView(ViewMetadata view, List<String> incompatibilities)
+    private void checkView(ViewMetadata before, ViewMetadata view, List<String> incompatibilities)
     {
-        checkTable(view.metadata, incompatibilities);
-        // Apache 5.0 parses the stored WHERE clause each time it loads the view.
-        checkWhereClause("view " + view.metadata, view.whereClause.root(), true, incompatibilities);
+        checkTable(before == null ? null : before.metadata, view.metadata, incompatibilities);
+        // Both Apache releases parse the stored WHERE clause when loading a view.
+        if (before == null || !before.whereClause.equals(view.whereClause))
+            checkWhereClause("view " + view.metadata, view.whereClause.root(), true, incompatibilities);
     }
 
-    private static void checkWhereClause(String element, WhereClause.ExpressionElement expression, boolean root,
-                                         List<String> incompatibilities)
+    private void checkWhereClause(String element, WhereClause.ExpressionElement expression, boolean root,
+                                  List<String> incompatibilities)
     {
         if (expression.isDisjunction())
             incompatibilities.add(element + ": OR in WHERE clause");
@@ -289,22 +366,26 @@ public final class SchemaCompatibility
         for (Relation relation : expression.relations())
         {
             Operator operator = relation.operator();
-            if (!VIEW_OPERATORS.contains(operator))
+            if (!VIEW_OPERATORS.contains(operator) && !(apache6 && APACHE_6_VIEW_OPERATORS.contains(operator)))
                 incompatibilities.add(element + ": " + (operator == Operator.BOUNDED_ANN ? "GEO_DISTANCE" : operator) + " in WHERE clause");
         }
         for (WhereClause.ExpressionElement child : expression.operations())
             checkWhereClause(element, child, false, incompatibilities);
     }
 
-    private static void checkTable(TableMetadata table, List<String> incompatibilities)
+    // A gossip peer loads the whole changed table. A log entry needs only the new and changed elements.
+    private void checkTable(TableMetadata before, TableMetadata table, List<String> incompatibilities)
     {
         String element = (table.isView() ? "view " : "table ") + table.keyspace + '.' + table.name;
 
         for (ColumnMetadata column : table.columns())
-            checkDataType(element, column.type, incompatibilities);
+            if (before == null || !column.equals(before.getColumn(column.name)))
+                checkDataType(element, column.type, incompatibilities);
 
         for (DroppedColumn dropped : table.droppedColumns.values())
         {
+            if (before != null && dropped.equals(before.droppedColumns.get(dropped.column.name.bytes)))
+                continue;
             // Apache reads a dropped multi-cell UDT as a frozen tuple and cannot decode its existing cells.
             if (dropped.column.type.isTuple() && dropped.column.type.isMultiCell())
                 incompatibilities.add(element + ": cannot drop non-frozen user type column " + dropped.column.name);
@@ -312,20 +393,32 @@ public final class SchemaCompatibility
                 checkDataType(element, dropped.column.type, incompatibilities);
         }
 
-        checkCompaction(element, table.params.compaction, incompatibilities);
-        checkCompression(element, table.params.compression, incompatibilities);
+        if (before == null || !before.params.compaction.equals(table.params.compaction))
+            checkCompaction(element, table.params.compaction, incompatibilities);
+        if (before == null || !before.params.compression.equals(table.params.compression))
+            checkCompression(element, table.params.compression, incompatibilities);
 
-        if (table.params.memtable != MemtableParams.DEFAULT)
+        if (checkLocalSettings && table.params.memtable != MemtableParams.DEFAULT &&
+            (before == null || !before.params.memtable.equals(table.params.memtable)))
         {
             String key = table.params.memtable.configurationKey();
             if (!MemtableParams.knownDefinitions().contains(key))
                 incompatibilities.add(String.format("%s: memtable configuration '%s' isn't defined in this node's memtable configurations", element, key));
+            else if (apache6)
+            {
+                String className = MemtableParams.configurationClassName(key);
+                if (className == null)
+                    incompatibilities.add(String.format("%s: memtable configuration '%s' has no class", element, key));
+                else
+                    checkClass(element, "memtable configuration '" + key + "' of", className, MEMTABLE_CLASSES, incompatibilities);
+            }
         }
 
         Set<Pair<ColumnMetadata, IndexTarget.Type>> storageAttachedTargets = new HashSet<>();
         for (IndexMetadata index : table.indexes)
         {
-            checkIndex(element, table, index, incompatibilities);
+            if (before == null || !index.equals(before.indexes.get(index.name).orElse(null)))
+                checkIndex(element, table, index, incompatibilities);
 
             // cassandra-5.0.9 StorageAttachedIndex#validateOptions allows one storage-attached index per target
             Pair<ColumnMetadata, IndexTarget.Type> target = target(table, index);
@@ -334,15 +427,15 @@ public final class SchemaCompatibility
         }
     }
 
-    private static void checkCompaction(String element, CompactionParams compaction, List<String> incompatibilities)
+    private void checkCompaction(String element, CompactionParams compaction, List<String> incompatibilities)
     {
         Map<String, String> options = compaction.asMap();
         String strategy = compaction.klass().getName();
-        if (!checkClass(element, "compaction strategy", strategy, COMPACTION_STRATEGY_OPTIONS.keySet(), incompatibilities)
+        if (!checkClass(element, "compaction strategy", strategy, strategies.keySet(), incompatibilities)
             || !strategy.startsWith(APACHE_PACKAGE))
             return;
 
-        Set<String> strategyOptions = COMPACTION_STRATEGY_OPTIONS.get(strategy);
+        Set<String> strategyOptions = strategies.get(strategy);
         for (String option : options.keySet())
         {
             if (!COMPACTION_OPTIONS.contains(option) && !strategyOptions.contains(option))
@@ -389,13 +482,15 @@ public final class SchemaCompatibility
     }
 
     // Additional bounds in cassandra-5.0.9 unified/Controller#validateOptions.
-    private static void validateUnifiedCompactionOptions(Map<String, String> options)
+    private void validateUnifiedCompactionOptions(Map<String, String> options)
     {
         String flush = options.get("flush_size_override");
         if (flush != null && FBUtilities.parseHumanReadableBytes(flush) < UNIFIED_MIN_FLUSH_SIZE)
             throw new ConfigurationException("flush_size_override " + flush + " is below 1MiB");
 
         String target = options.get("target_sstable_size");
+        if (!checkLocalSettings && target == null)
+            return;
         long targetSize;
         if (target == null)
             targetSize = CassandraRelevantProperties.UCS_TARGET_SSTABLE_SIZE.getSizeInBytes();
@@ -416,17 +511,17 @@ public final class SchemaCompatibility
         }
     }
 
-    private static void checkCompression(String element, CompressionParams compression, List<String> incompatibilities)
+    private void checkCompression(String element, CompressionParams compression, List<String> incompatibilities)
     {
         if (!compression.isEnabled())
             return;
 
         String compressor = compression.klass().getName();
-        if (!checkClass(element, "compressor", compressor, COMPRESSOR_OPTIONS.keySet(), incompatibilities)
+        if (!checkClass(element, "compressor", compressor, compressors.keySet(), incompatibilities)
             || !compressor.startsWith(APACHE_PACKAGE))
             return;
 
-        Set<String> compressorOptions = COMPRESSOR_OPTIONS.get(compressor);
+        Set<String> compressorOptions = compressors.get(compressor);
         for (String option : compression.asMap().keySet())
         {
             if (!COMPRESSION_OPTIONS.contains(option) && !compressorOptions.contains(option))
@@ -434,7 +529,7 @@ public final class SchemaCompatibility
         }
     }
 
-    private static void checkIndex(String tableElement, TableMetadata table, IndexMetadata index, List<String> incompatibilities)
+    private void checkIndex(String tableElement, TableMetadata table, IndexMetadata index, List<String> incompatibilities)
     {
         String element = tableElement + " index " + index.name;
         if (!index.isCustom())
@@ -462,11 +557,11 @@ public final class SchemaCompatibility
 
         for (String option : index.options.keySet())
         {
-            if (!SAI_OPTIONS.contains(option))
+            if (!(apache6 ? SAI_OPTIONS_60 : SAI_OPTIONS).contains(option))
                 incompatibilities.add(String.format("%s: option '%s'", element, option));
         }
 
-        if (!CassandraRelevantProperties.SAI_VECTOR_ALLOW_CUSTOM_PARAMETERS.getBoolean())
+        if (checkLocalSettings && !CassandraRelevantProperties.SAI_VECTOR_ALLOW_CUSTOM_PARAMETERS.getBoolean())
         {
             for (String option : new String[]{ MAXIMUM_NODE_CONNECTIONS, CONSTRUCTION_BEAM_WIDTH })
             {
@@ -492,14 +587,14 @@ public final class SchemaCompatibility
         if (analyzed && (target.left.isPrimaryKeyColumn() || !(indexedType instanceof UTF8Type || indexedType instanceof AsciiType)))
             incompatibilities.add(String.format("%s: analysis options on column %s", element, target.left.name));
 
-        if (StorageAttachedIndex.indexesBlobTerms(indexedType))
+        if (!apache6 && StorageAttachedIndex.indexesBlobTerms(indexedType))
             incompatibilities.add(String.format("%s: index on blob values of column %s", element, target.left.name));
 
         if (indexedType instanceof VectorType)
         {
             if (!(((VectorType<?>) indexedType).elementType instanceof FloatType))
                 incompatibilities.add(String.format("%s: vector index on non-float vector column %s", element, target.left.name));
-            if (DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations().length > 1)
+            if (checkLocalSettings && DatabaseDescriptor.getNonLocalSystemKeyspacesDataFileLocations().length > 1)
                 incompatibilities.add(String.format("%s: vector index with more than one data directory", element));
         }
     }
@@ -513,7 +608,7 @@ public final class SchemaCompatibility
         return target == null ? null : TargetParser.parse(table, target);
     }
 
-    private static void checkFunction(UDFunction function, List<String> incompatibilities)
+    private void checkFunction(UDFunction function, List<String> incompatibilities)
     {
         String element = "function " + function.name();
         if (function.isDeterministic() || function.isMonotonic() || !function.monotonicOn().isEmpty())
@@ -522,7 +617,7 @@ public final class SchemaCompatibility
         checkDataType(element, function.returnType(), incompatibilities);
     }
 
-    private static void checkAggregate(UDAggregate aggregate, List<String> incompatibilities)
+    private void checkAggregate(UDAggregate aggregate, List<String> incompatibilities)
     {
         String element = "aggregate " + aggregate.name();
         if (aggregate.isDeterministic())
@@ -532,10 +627,11 @@ public final class SchemaCompatibility
         checkDataType(element, aggregate.returnType(), incompatibilities);
     }
 
-    private static void checkDataType(String element, AbstractType<?> type, List<String> incompatibilities)
+    private void checkDataType(String element, AbstractType<?> type, List<String> incompatibilities)
     {
         AbstractType<?> unwrapped = type.unwrap();
-        if (unwrapped instanceof AbstractGeometricType || unwrapped instanceof DateRangeType)
+        if (unwrapped instanceof AbstractGeometricType || unwrapped instanceof DateRangeType ||
+            (apache6 && unwrapped.isTuple() && unwrapped.isMultiCell()))
         {
             incompatibilities.add(String.format("%s: type %s", element, unwrapped.asCQL3Type()));
             return;

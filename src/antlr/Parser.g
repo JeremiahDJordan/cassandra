@@ -2085,7 +2085,6 @@ allowedFunctionName returns [String s]
     | f=QUOTED_NAME                 { $s = $f.text; }
     | u=unreserved_function_keyword { $s = u; }
     | K_TOKEN                       { $s = "token"; }
-    | K_GEO_DISTANCE                { $s = "GEO_DISTANCE"; }
     | K_COUNT                       { $s = "count"; }
     ;
 
@@ -2575,4 +2574,5 @@ basic_unreserved_keyword returns [String str]
         | K_DETERMINISTIC
         | K_MONOTONIC
         ) { $str = $k.text; }
+    | K_GEO_DISTANCE { $str = "geo_distance"; }
     ;

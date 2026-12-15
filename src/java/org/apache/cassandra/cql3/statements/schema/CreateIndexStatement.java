@@ -251,6 +251,13 @@ public final class CreateIndexStatement extends AlterSchemaStatement
 
         Map<String, String> options = attrs.isCustom ? attrs.getOptions() : Collections.emptyMap();
 
+        // Apache can replay its built-in aliases, but does not have this node's trusted index aliases.
+        if (attrs.isCustom && !metadata.directory.commonSerializationVersion.isAtLeast(Version.DS_1))
+        {
+            String alias = options.get(IndexTarget.CUSTOM_INDEX_OPTION_NAME);
+            if (!alias.contains(".") && !alias.equalsIgnoreCase("sai") && !alias.equalsIgnoreCase("StorageAttachedIndex"))
+                options.put(IndexTarget.CUSTOM_INDEX_OPTION_NAME, IndexMetadata.expandAliases(alias));
+        }
         IndexMetadata index = IndexMetadata.fromIndexTargets(indexTargets, name, kind, options);
 
         String className = index.getIndexClassName();
