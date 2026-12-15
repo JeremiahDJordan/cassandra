@@ -42,6 +42,8 @@ import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.Version;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.Schema;
@@ -53,6 +55,19 @@ import static org.junit.Assert.assertEquals;
 
 public class SSTableUtils
 {
+    /** Select a version of the registered BTI format for flushes and compactions in tests. */
+    public static BtiFormat btiFormat(String version)
+    {
+        return new BtiFormat(null)
+        {
+            @Override
+            public Version getLatestVersion()
+            {
+                return BtiFormat.getInstance().getVersion(version);
+            }
+        };
+    }
+
     // first configured keyspace and cf
     public static String KEYSPACENAME = "Keyspace1";
     public static String CFNAME = "Standard1";

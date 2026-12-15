@@ -1398,7 +1398,7 @@ public enum CassandraRelevantProperties
     TRIE_DEBUG("cassandra.debug_tries"),
     /**
      * Allows to set custom current trie index format. This node will produce sstables in this format. By default, it
-     * is "cc" in storage compatibility mode HCD_1 and "da", as in Apache Cassandra, in the others (see BtiFormat).
+     * is "cc" in HCD_1, "da" in the other modes before 6.0 and "ea" from 6.0 on (see BtiFormat).
      */
     TRIE_INDEX_FORMAT_VERSION("cassandra.trie_index_format_version"),
 

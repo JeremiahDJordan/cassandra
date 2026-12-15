@@ -96,12 +96,12 @@ public class CassandraOutgoingFileTest
     }
 
     /**
-     * An entire bti "da" sstable is streamed by partitions to a peer that doesn't read it, entire to the others.
+     * An entire bti sstable is streamed by partitions to a peer that doesn't read it, entire to the others.
      */
     @Test
-    public void testEntireBtiDaToPeerThatDoesntReadIt()
+    public void testEntireBtiToPeerThatDoesntReadIt()
     {
-        Assume.assumeTrue("the sstable is a bti da one", sstable.descriptor.version.toFormatAndVersionString().equals("bti-da"));
+        Assume.assumeTrue("the sstable is bti da or ea", sstable.descriptor.version.toFormatAndVersionString().matches("bti-[de]a"));
         List<Range<Token>> requestedRanges = Arrays.asList(new Range<>(store.getPartitioner().getMinimumToken(), sstable.getLast().getToken()));
         List<SSTableReader.PartitionPositionBounds> sections = sstable.getPositionsForRanges(requestedRanges);
         for (CassandraOutgoingFile.Receiver receiver : new CassandraOutgoingFile.Receiver[]{ CassandraOutgoingFile.Receiver.ENTIRE, CassandraOutgoingFile.Receiver.PARTITIONS })
@@ -121,13 +121,13 @@ public class CassandraOutgoingFileTest
     }
 
     /**
-     * An entire bti "da" sstable planned for a peer that reads it fails before anything is sent if the stream's
+     * An entire bti sstable planned for a peer that reads it fails before anything is sent if the stream's
      * messaging version is one whose nodes don't read it.
      */
     @Test
-    public void testEntireBtiDaRefusedAtSendToPeerThatDoesntReadIt() throws UnknownHostException
+    public void testEntireBtiRefusedAtSendToPeerThatDoesntReadIt() throws UnknownHostException
     {
-        Assume.assumeTrue("the sstable is a bti da one", sstable.descriptor.version.toFormatAndVersionString().equals("bti-da"));
+        Assume.assumeTrue("the sstable is bti da or ea", sstable.descriptor.version.toFormatAndVersionString().matches("bti-[de]a"));
         List<Range<Token>> requestedRanges = Arrays.asList(new Range<>(store.getPartitioner().getMinimumToken(), sstable.getLast().getToken()));
         List<SSTableReader.PartitionPositionBounds> sections = sstable.getPositionsForRanges(requestedRanges);
         CassandraOutgoingFile cof = new CassandraOutgoingFile(StreamOperation.BOOTSTRAP, sstable.ref(), sections,
@@ -138,7 +138,10 @@ public class CassandraOutgoingFileTest
             StreamSession session = new StreamSession(StreamOperation.BOOTSTRAP, InetAddressAndPort.getByName("127.0.0.2"),
                                                       new NettyStreamingConnectionFactory(), null, MessagingService.current_version,
                                                       false, 0, null, PreviewKind.NONE);
-            for (int version : new int[]{ MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_12 })
+            int[] versions = sstable.descriptor.version.version.equals("ea")
+                             ? new int[]{ MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_21, MessagingService.VERSION_50 }
+                             : new int[]{ MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_12 };
+            for (int version : versions)
             {
                 assertThatThrownBy(() -> cof.write(session, null, version))
                 .isInstanceOf(IOException.class)

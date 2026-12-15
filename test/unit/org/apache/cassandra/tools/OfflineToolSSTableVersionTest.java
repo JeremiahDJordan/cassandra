@@ -131,7 +131,7 @@ public abstract class OfflineToolSSTableVersionTest
                                                                          : CellData.MAX_DELETION_TIME);
 
         Assume.assumeFalse(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent());
-        assertThat(BtiFormat.getInstance().getLatestVersion().version).isEqualTo(configured == StorageCompatibilityMode.HCD_1 ? BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION : "da");
+        assertThat(BtiFormat.getInstance().getLatestVersion().version).isEqualTo(BtiFormat.storageCompatibilityVersion(configured));
     }
 
     /**
@@ -143,7 +143,7 @@ public abstract class OfflineToolSSTableVersionTest
         Assume.assumeFalse(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent());
         String legacyVersion = configured == StorageCompatibilityMode.HCD_1 ? "da" : "cc";
         String expected = BtiFormat.isSelected()
-                          ? configured == StorageCompatibilityMode.HCD_1 ? BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION : "da"
+                          ? BtiFormat.storageCompatibilityVersion(configured)
                           : configured.isBefore(6) ? BigFormat.storageCompatibilityVersion(configured) : "pa";
         String table = "legacy_" + legacyVersion + "_simple";
 

@@ -59,10 +59,10 @@ import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.SSTableUtils;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -160,7 +160,7 @@ public class ImportTest extends CQLTester
     private void writeSSTablesForImport(String table, String index) throws Throwable
     {
         SSTableFormat<?, ?> format = DatabaseDescriptor.getSelectedSSTableFormat();
-        DatabaseDescriptor.setSelectedSSTableFormat(BtiFormat.getInstance());
+        DatabaseDescriptor.setSelectedSSTableFormat(SSTableUtils.btiFormat("da"));
         try
         {
             createTable(table);

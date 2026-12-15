@@ -45,7 +45,7 @@ public class BtiSSTableVersionTest extends TestBaseImpl
     public void testVersionPerStorageCompatibilityMode() throws Exception
     {
         Assume.assumeFalse(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent());
-        assertFlushedVersion(StorageCompatibilityMode.NONE, "da");
+        assertFlushedVersion(StorageCompatibilityMode.NONE, "ea");
         assertFlushedVersion(StorageCompatibilityMode.HCD_1, "cc");
         // a new cluster can't start in UPGRADING: its nodes get there from HCD_2
         try (Cluster cluster = init(Cluster.build(1)
@@ -54,7 +54,7 @@ public class BtiSSTableVersionTest extends TestBaseImpl
                                            .start()))
         {
             restart(cluster.get(1), StorageCompatibilityMode.UPGRADING);
-            assertFlushedVersion(cluster, StorageCompatibilityMode.UPGRADING, "da");
+            assertFlushedVersion(cluster, StorageCompatibilityMode.UPGRADING, "ea");
         }
     }
 

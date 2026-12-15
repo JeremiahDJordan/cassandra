@@ -92,7 +92,7 @@ public class VersionSupportedFeaturesTest extends AbstractTestVersionSupportedFe
     }
 
     /**
-     * The version written is "cc" in storage compatibility mode HCD_1 and "da" in the others, unless
+     * The version written is "cc" in HCD_1, "da" in the other pre-6 modes and "ea" from 6.0 on, unless
      * -Dcassandra.trie_index_format_version sets it.
      */
     @Test
@@ -100,7 +100,8 @@ public class VersionSupportedFeaturesTest extends AbstractTestVersionSupportedFe
     {
         String expected = CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent()
                           ? CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getString()
-                          : DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1 ? "cc" : "da";
+                          : DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1 ? "cc"
+                          : DatabaseDescriptor.getStorageCompatibilityMode().isBefore(6) ? "da" : "ea";
         assertThat(BtiFormat.getInstance().getLatestVersion().version).isEqualTo(expected);
     }
 
@@ -115,8 +116,12 @@ public class VersionSupportedFeaturesTest extends AbstractTestVersionSupportedFe
             {
                 DatabaseDescriptor.setStorageCompatibilityMode(compatibilityMode);
                 BtiFormat format = new BtiFormat(null);
-                // HCD_1 writes the version its releases read, the other modes that of Apache Cassandra
-                String expected = compatibilityMode == StorageCompatibilityMode.HCD_1 ? "cc" : "da";
+                String expected = compatibilityMode == StorageCompatibilityMode.HCD_1 ? "cc" : compatibilityMode.isBefore(6) ? "da" : "ea";
+                boolean refused = compatibilityMode == StorageCompatibilityMode.CASSANDRA_4 || compatibilityMode == StorageCompatibilityMode.CASSANDRA_5;
+                assertThat(format.getVersion("ea").isRefusedByStorageCompatibilityMode()).isEqualTo(refused);
+                assertThat(format.getVersion("ea").isCompatible()).isEqualTo(!refused);
+                assertThat(format.getVersion("ea").isNewerThanStorageCompatibilityMode())
+                .isEqualTo(compatibilityMode == StorageCompatibilityMode.HCD_1 || compatibilityMode == StorageCompatibilityMode.HCD_2);
                 assertThat(format.getLatestVersion().version).describedAs(compatibilityMode.toString()).isEqualTo(expected);
                 assertThat(format.getVersion(expected).isLatestVersion()).describedAs(compatibilityMode.toString()).isTrue();
                 assertThat(format.getVersion("da").isCompatible()).describedAs(compatibilityMode.toString()).isTrue();
@@ -144,12 +149,16 @@ public class VersionSupportedFeaturesTest extends AbstractTestVersionSupportedFe
             properties.set(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION, "cc");
             assertThat(new BtiFormat(null).getLatestVersion().version).isEqualTo("cc");
 
-            for (String version : new String[]{ "ea", "db", "cd", "ab", "a", "b", "d", "aaa", "zzz", "" })
+            properties.set(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION, "ea");
+            assertThatThrownBy(() -> new BtiFormat(null)).isInstanceOf(ConfigurationException.class)
+                                                         .hasMessageContaining("CASSANDRA_4");
+
+            for (String version : new String[]{ "fa", "eb", "db", "cd", "ab", "a", "b", "d", "aaa", "zzz", "" })
             {
                 properties.set(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION, version);
                 assertThatThrownBy(() -> new BtiFormat(null)).describedAs(version)
                                                              .isInstanceOf(ConfigurationException.class)
-                                                             .hasMessageContaining("the bti versions written are aa, ac, ad, ba, bb, ca, cb, cc, da");
+                                                             .hasMessageContaining("the bti versions written are aa, ac, ad, ba, bb, ca, cb, cc, da, ea");
             }
         }
         finally

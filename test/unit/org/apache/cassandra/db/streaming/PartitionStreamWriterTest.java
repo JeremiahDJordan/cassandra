@@ -102,6 +102,13 @@ public class PartitionStreamWriterTest
         checkPartitions(COMPRESSED, BtiFormat.getInstance().getVersion("da"), MessagingService.VERSION_DS_12, "nb");
     }
 
+    @Test
+    public void testBtiEaTo50() throws Exception
+    {
+        checkPartitions(COMPRESSED, BtiFormat.getInstance().getVersion("ea"), MessagingService.VERSION_50, "oa");
+        checkPartitions(COMPRESSED, BtiFormat.getInstance().getVersion("ea"), MessagingService.VERSION_DS_21, "oa");
+    }
+
     private static void checkPartitions(String table, Version source, int protocol, String expected) throws Exception
     {
         SequenceBasedSSTableId id = new SequenceBasedSSTableId(1);

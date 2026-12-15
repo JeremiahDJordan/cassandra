@@ -43,9 +43,9 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.sstable.KeyIterator;
+import org.apache.cassandra.io.sstable.SSTableUtils;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.streaming.OutgoingStream;
 import org.apache.cassandra.streaming.StreamOperation;
@@ -78,7 +78,7 @@ public class Cassandra5ModeStreamingTest extends SAITester
     {
         mode = DatabaseDescriptor.getStorageCompatibilityMode();
         format = DatabaseDescriptor.getSelectedSSTableFormat();
-        DatabaseDescriptor.setSelectedSSTableFormat(BtiFormat.getInstance());
+        DatabaseDescriptor.setSelectedSSTableFormat(SSTableUtils.btiFormat("da"));
     }
 
     @After

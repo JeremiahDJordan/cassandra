@@ -63,7 +63,7 @@ public class BulkLoaderStorageCompatibilityModeTest extends OfflineToolUtils
         // as in Apache Cassandra, the file doesn't set stream_entire_sstables
         assertTrue(DatabaseDescriptor.streamEntireSSTables());
         if (!CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent())
-            assertEquals("da", BtiFormat.getInstance().getLatestVersion().version);
+            assertEquals("ea", BtiFormat.getInstance().getLatestVersion().version);
         throw tool.getException().getCause().getCause().getCause();
     }
 }

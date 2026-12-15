@@ -48,6 +48,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaCompatibility;
+import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.streaming.OutgoingStream;
@@ -55,6 +56,7 @@ import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamSession;
 import org.apache.cassandra.streaming.StreamingDataOutputPlus;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.Ref;
 
@@ -477,7 +479,20 @@ public class CassandraOutgoingFile implements OutgoingStream
         private boolean readsEntire(SSTableReader sstable, boolean planning)
         {
             if (this == ENTIRE)
+            {
+                // CASSANDRA_4 advertises DS 30 too. Until the upgrade from 4.x is complete the
+                // messaging version alone cannot tell which peers still need big nb or bti da.
+                // They can decode newer partitions and write them in their own format.
+                if (!DatabaseDescriptor.isClientInitialized() && SchemaKeyspace.layoutMode() == StorageCompatibilityMode.CASSANDRA_4)
+                {
+                    Version source = sstable.descriptor.version;
+                    if (BigFormat.is(source.format))
+                        return source.version.compareTo(BigFormat.STORAGE_COMPATIBILITY_4_VERSION) <= 0;
+                    if (BtiFormat.is(source.format))
+                        return source.version.compareTo("da") <= 0;
+                }
                 return true;
+            }
             if (!readsFormat(sstable.descriptor.version) || !readsCompression(sstable))
                 return false;
             if (MessagingService.isDataStax(version))

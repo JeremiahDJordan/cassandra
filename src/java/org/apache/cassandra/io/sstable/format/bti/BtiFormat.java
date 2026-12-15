@@ -136,23 +136,21 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
     }
 
     /**
-     * @return the version written: the one set by -Dcassandra.trie_index_format_version, else
-     * {@link #STORAGE_COMPATIBILITY_HCD_1_VERSION} in storage compatibility mode HCD_1 and "da", as Apache Cassandra
-     * writes, in the others
+     * @return the explicitly selected version, or the version of the release this node writes for
      */
     private static String currentVersion()
     {
         if (CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent())
             return BtiVersion.checkWritable(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getString());
-        return DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.HCD_1 ? STORAGE_COMPATIBILITY_HCD_1_VERSION : "da";
+        return storageCompatibilityVersion(DatabaseDescriptor.getStorageCompatibilityModeForWrites());
     }
 
-    /**
-     * @return the newest version that the releases of the given DataStax storage compatibility mode read
-     */
+    /** The bti version written by default in the given compatibility mode. */
     public static String storageCompatibilityVersion(StorageCompatibilityMode mode)
     {
-        return mode == StorageCompatibilityMode.HCD_1 ? STORAGE_COMPATIBILITY_HCD_1_VERSION : BtiVersion.latest_supported_version;
+        if (mode == StorageCompatibilityMode.HCD_1)
+            return STORAGE_COMPATIBILITY_HCD_1_VERSION;
+        return mode.isBefore(6) ? "da" : BtiVersion.latest_supported_version;
     }
 
     public static boolean is(SSTableFormat<?, ?> format)
@@ -329,11 +327,11 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
     static class BtiVersion extends Version
     {
         // the versions that can be written: the released ones
-        private static final Set<String> WRITABLE_VERSIONS = ImmutableSet.of("aa", "ac", "ad", "ba", "bb", "ca", "cb", "cc", "da");
+        private static final Set<String> WRITABLE_VERSIONS = ImmutableSet.of("aa", "ac", "ad", "ba", "bb", "ca", "cb", "cc", "da", "ea");
 
         public static final String earliest_supported_version = "aa";
         // the newest version read, whatever version is written
-        public static final String latest_supported_version = "da";
+        public static final String latest_supported_version = "ea";
 
         // aa (DSE 6.0): trie index format
         // ab (DSE pre-6.8): ILLEGAL - handled as 'ba' (it was renamed to 'ba'). Pre-GA "LABS" releases of DSE 6.8
@@ -561,15 +559,26 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
         @Override
         public boolean isCompatible()
         {
-            return isSupported(version);
+            return isSupported(version) && !isRefusedByStorageCompatibilityMode();
+        }
+
+        @Override
+        public boolean isRefusedByStorageCompatibilityMode()
+        {
+            StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+            return (mode == StorageCompatibilityMode.CASSANDRA_4 || mode == StorageCompatibilityMode.CASSANDRA_5) && isNewerThan(mode);
         }
 
         @Override
         public boolean isNewerThanStorageCompatibilityMode()
         {
-            return isSupported(version)
-                   && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1
-                   && version.charAt(0) > STORAGE_COMPATIBILITY_HCD_1_VERSION.charAt(0);
+            StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+            return (mode == StorageCompatibilityMode.HCD_1 || mode == StorageCompatibilityMode.HCD_2) && isNewerThan(mode);
+        }
+
+        private boolean isNewerThan(StorageCompatibilityMode mode)
+        {
+            return isSupported(version) && version.charAt(0) > storageCompatibilityVersion(mode).charAt(0);
         }
 
         private static boolean isSupported(String version)
@@ -585,6 +594,9 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
                                                                CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getKey(),
                                                                version,
                                                                String.join(", ", WRITABLE_VERSIONS)));
+            if (DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.CASSANDRA_4 && version.equals("ea"))
+                throw new ConfigurationException("CASSANDRA_4 cannot write bti ea. Remove -D" +
+                                                 CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getKey());
             return version;
         }
 

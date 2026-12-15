@@ -88,7 +88,7 @@ public class CQLSSTableWriterClientTest extends CQLSSTableWriterTest
         assertEquals(mode, DatabaseDescriptor.getStorageCompatibilityModeForWrites());
 
         assertWrittenVersions(dataDir, table, mode.isBefore(6) ? BigFormat.storageCompatibilityVersion(mode) : "pa",
-                              mode == StorageCompatibilityMode.HCD_1 ? BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION : "da");
+                              BtiFormat.storageCompatibilityVersion(mode));
     }
 
     static void assertWrittenVersions(File dataDir, String table, String big, String bti) throws Exception

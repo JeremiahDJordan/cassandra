@@ -938,7 +938,7 @@ public class StartupChecks
                             CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getKey(),
                             btiVersion,
                             DatabaseDescriptor.getStorageCompatibilityMode(),
-                            BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION);
+                            BtiFormat.storageCompatibilityVersion(DatabaseDescriptor.getStorageCompatibilityMode()));
 
             if (!withIllegalGenId.isEmpty())
                 throw new StartupException(StartupException.ERR_WRONG_CONFIG,

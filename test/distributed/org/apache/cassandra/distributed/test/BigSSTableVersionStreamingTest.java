@@ -79,6 +79,43 @@ public class BigSSTableVersionStreamingTest extends TestBaseImpl
         }
     }
 
+    @Test
+    public void testBtiPartitionsToCassandra4() throws Exception
+    {
+        checkPartitionsToCassandra4("bti", "bti-ea", "bti-da");
+    }
+
+    @Test
+    public void testBigPartitionsToCassandra4() throws Exception
+    {
+        checkPartitionsToCassandra4("big", "big-pa", "big-nb");
+    }
+
+    private void checkPartitionsToCassandra4(String format, String written, String received) throws Exception
+    {
+        try (Cluster cluster = init(Cluster.build(2)
+                                           .withConfig(config -> config.with(GOSSIP, NETWORK)
+                                                                       .set("storage_compatibility_mode", "CASSANDRA_4")
+                                                                       .set("sstable", Map.of("selected_format", "big")))
+                                           .start()))
+        {
+            IInvokableInstance sender = cluster.get(1);
+            IInvokableInstance receiver = cluster.get(2);
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (pk int PRIMARY KEY, v int)"));
+            sender.shutdown().get();
+            sender.config().set("storage_compatibility_mode", "UPGRADING").set("sstable", Map.of("selected_format", format));
+            sender.startup();
+            sender.executeInternal(withKeyspace("INSERT INTO %s.tbl (pk, v) VALUES (1, 1)"));
+            sender.flush(KEYSPACE);
+            assertThat(liveVersions(sender)).containsExactly(written);
+
+            sender.nodetoolResult("repair", "--full", KEYSPACE, "tbl").asserts().success();
+            assertThat(liveVersions(receiver)).containsExactly(received);
+            restart(receiver, StorageCompatibilityMode.CASSANDRA_4);
+            assertRows(receiver.executeInternal(withKeyspace("SELECT pk, v FROM %s.tbl")), row(1, 1));
+        }
+    }
+
     /**
      * A node in CASSANDRA_5, which doesn't read "pa", refuses an entire "pa" sstable streamed from a node in NONE, so
      * the transfer fails and the node starts again.
