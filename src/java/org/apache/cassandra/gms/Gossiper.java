@@ -2897,8 +2897,9 @@ public class Gossiper implements IFailureDetectionEventListener, GossiperMBean, 
 
     public void unsafeSendShutdown(InetAddressAndPort to)
     {
-        Message<?> message = Message.out(Verb.GOSSIP_SHUTDOWN, noPayload);
-        MessagingService.instance().send(message, to);
+        // cloned, as in stop(), so that the state can't change between serializedSize and serialize
+        EndpointState mystate = new EndpointState(endpointStateMap.get(getBroadcastAddressAndPort()));
+        MessagingService.instance().send(Message.out(Verb.GOSSIP_SHUTDOWN, new GossipShutdown(mystate)), to);
     }
 
     public void unsafeSendLocalEndpointStateTo(InetAddressAndPort ep)
