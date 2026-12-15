@@ -73,13 +73,12 @@ restore snapshots created with the previous major version using the
 'sstableloader' tool. You can upgrade the file format of your snapshots
 using the provided 'sstableupgrade' tool.
 
-SCHEMA TABLES IN STORAGE COMPATIBILITY MODES CASSANDRA_4 AND CASSANDRA_5
-=======================================================================
+SCHEMA TABLES IN APACHE CASSANDRA COMPATIBILITY MODES
+=====================================================
 
-With storage_compatibility_mode CASSANDRA_4 or CASSANDRA_5, system_schema.functions and system_schema.aggregates have
-the columns of Cassandra 4.x and 5.0, without the deterministic, monotonic and monotonic_on columns of the other modes,
-and the memtable column of system_schema.tables and system_schema.views is text, as in Cassandra 4.1 and 5.0, not the
-map of HCD_1:
+In CASSANDRA_4, CASSANDRA_5 and CASSANDRA_6, system_schema.functions and system_schema.aggregates omit
+the DataStax columns deterministic, monotonic and monotonic_on. The memtable column of system_schema.tables
+and system_schema.views is text, as in Apache Cassandra 4.1, 5.0 and 6.0.
     - CREATE FUNCTION with DETERMINISTIC or MONOTONIC, and CREATE AGGREGATE with DETERMINISTIC, are refused.
     - The definitions of functions and aggregates come from the cluster metadata, which every node shares, so a
       function or aggregate created in another mode keeps its DETERMINISTIC and MONOTONIC flags; only the schema
@@ -100,20 +99,39 @@ map of HCD_1:
       CASSANDRA_5 and HCD_2 they have it only if the node is started with `-Dcassandra.autorepair.enable=true`, as in
       Cassandra 5.0.8 and later and DataStax 5.0: keep the property on the nodes upgraded from a version that had it
       enabled, and don't enable it for the first time while the cluster may roll back to a version without it. In
-      UPGRADING and NONE they always have it, except on a node that first ran this release in CASSANDRA_4, HCD_1,
-      CASSANDRA_5 or HCD_2: it keeps that mode's layout until its first restart after `nodetool cms initialize`, and
-      refuses non-default auto_repair options until then if that layout lacks the column.
+      CASSANDRA_6 they always have it. In UPGRADING and NONE they have it except on a node that first ran this
+      release in CASSANDRA_4, HCD_1, CASSANDRA_5 or HCD_2. It keeps that mode's layout until its first restart
+      after `nodetool cms initialize` and refuses non-default auto_repair options until then if that layout
+      lacks the column.
 
 CLUSTER METADATA WITH APACHE CASSANDRA 6.0 NODES
 ================================================
 
-The cluster metadata keeps the DETERMINISTIC and MONOTONIC flags of functions and aggregates in a metadata version of
-its own, which the nodes write once every node of the cluster runs this release:
-    - While an Apache Cassandra 6.0 node is in the cluster, CREATE FUNCTION with DETERMINISTIC or MONOTONIC, and
-      CREATE AGGREGATE with DETERMINISTIC, are refused: Apache Cassandra can't read the metadata that holds them.
-    - Once every node runs this release, an Apache Cassandra node can no longer join the cluster or come back to it.
-    - A node refuses to start while a node advertises a later Apache Cassandra metadata version than this release
-      reads.
+Nodes use Apache metadata version V10 while any member runs Apache Cassandra 6.0 or CASSANDRA_6.
+Replacing the last Apache binary leaves the cluster at V10. While the log uses Apache metadata, the following
+schema changes are refused, including on nodes in UPGRADING.
+    - DETERMINISTIC or MONOTONIC functions, DETERMINISTIC aggregates, DROPPED COLUMN RECORD and dropping
+      a non-frozen user-defined type column.
+    - OR, GEO_DISTANCE or a parenthesized group of conditions in a materialized view's WHERE clause.
+    - Geometric types, date ranges, non-frozen tuples, non-frozen user-defined types nested directly in
+      another user-defined type, non-frozen collections or user-defined types inside a non-frozen collection,
+      and duration as a set element or map key, even in a frozen collection.
+    - Keyspace names longer than 48 characters, DataStax-only replication strategies, memtable implementations,
+      compressors, compaction strategies and options, including DSE compaction classes. Define the same
+      memtable configurations on every node.
+    - DataStax-only index implementations and options, custom index target names outside Apache's
+      limit of 48 letters, digits or underscores, multiple SAI indexes on one column, and analysis options
+      on primary keys or types other than text and ascii. Use float vectors, one data directory and the
+      same settings for custom vector index parameters on every node.
+Nodes expand custom index aliases to class names in the log. Install those classes on every node.
+Nodes remove the obsolete graph_engine option from keyspace changes and the nodesync and vertex and edge
+label options from table changes, including CREATE TABLE ... LIKE. Apache 6.0 options such as parallelize_output_shards
+for unified compaction and shards for SAI remain available. A node refuses to start if a member advertises an
+Apache metadata version later than this release reads.
+
+When the last member advertising V10 restarts in UPGRADING or leaves the ring, the cluster switches to
+DS_1 (1010) and can store function and aggregate flags. Nodes cannot restart in CASSANDRA_6. An Apache
+node attempting to return fails with "Unsupported metadata version (1010)".
 
 UPGRADING FROM HCD 1.2 (HCD-632)
 ================================
@@ -526,6 +544,50 @@ Upgrading
       the stopped node with `nodetool removenode <host id>` on a live node and wait for removal to finish,
       then bootstrap the fresh node. Repeat one node at a time, repair, then roll the remaining CASSANDRA_5
       nodes back in place. Once the metadata service is initialized the cluster cannot roll back to Apache 5.0.
+    - Upgrading from Apache Cassandra 6.0. Start with every Apache node in NONE and the cluster metadata
+      service (CMS) initialized. If the cluster still uses gossip for metadata, complete initialization and
+      configure the CMS on Apache first. Check membership with `nodetool cms describe`, take a backup and
+      keep a quorum of CMS members available. Preserve the data directories, cluster identity, topology,
+      tokens, memtable configurations and default_compaction, including whether it was set. Without a configured
+      default, a table created without a compaction clause uses STCS on an Apache coordinator and UCS on a
+      DataStax coordinator. Specify the strategy explicitly during the roll. Consider taking a CMS snapshot on
+      Apache with `nodetool cms snapshot` to limit the log each node must replay.
+        1. Drain and restart one node at a time on this release with storage_compatibility_mode CASSANDRA_6.
+           We recommend starting with the CMS members. Other orders work too. Check that each node rejoins
+           and catches up before continuing. Use CASSANDRA_6 for new nodes and offline writers too.
+           A node starting in HCD_2 (the default) refuses the initialized service. NONE refuses a directory
+           still at V10. In either case restart in CASSANDRA_6 before proceeding or rolling back. This
+           mode uses messaging version 14, big "pa", bti "ea", commit log version 9, hints version 4 and
+           Apache "aa" SAI files. Check the startup settings below before the first restart. Incompatible
+           settings prevent startup. Dictionary compression, SAI indexes on blobs and frozen collection
+           elements and expirations after 2038 remain available.
+        2. Once every node runs this release, restart each node in UPGRADING, one at a time. Use UPGRADING
+           for new nodes. They write current DataStax formats and share V10 metadata with CASSANDRA_6 members.
+           Wait until every node sees serialization_version 1010 for every member other than LEFT in
+           system_views.cluster_metadata_directory. This change is permanent. If a node that was down still
+           sees V10 after all members have moved to UPGRADING or NONE, start it in UPGRADING to catch up
+           before moving to NONE.
+        3. Restart one node at a time in NONE, waiting for each to rejoin and catch up. Use NONE for new
+           nodes. Keep the existing CMS, log, snapshots and host IDs. Do not run `nodetool cms initialize`
+           again. Schema and ring changes remain available throughout the upgrade.
+           See CLUSTER METADATA WITH APACHE CASSANDRA 6.0 NODES above for the schema restrictions.
+    - Rolling back to Apache Cassandra 6.0. While the cluster uses V10, a node that has run only in
+      CASSANDRA_6 can go back in place. A refused first start in HCD_2 or NONE can leave commit log segments
+      Apache cannot read. Start once in CASSANDRA_6 to replay and remove them before rolling back.
+      Run `nodetool drain`, stop the node and restore its Apache configuration in NONE. This release writes
+      UUID identifiers by default. Set uuid_sstable_identifiers_enabled to true on Apache to open those files.
+      Alternatively, keep it false on both releases from the start if the original Apache node used false.
+      Keep the metadata log and snapshots in place. Apache 6.0 uses the same log. Restart with the same
+      data and hints. Verify CMS membership, schema agreement and indexed reads before proceeding to the
+      next node.
+      A node that started in UPGRADING needs replacement, even if the start failed or Apache nodes were still
+      running. While an Apache or CASSANDRA_6 member remains, move CMS membership first if necessary to
+      retain quorum. Check replication factors and live replicas for the affected ranges. Pause writes if
+      only one live copy remains. Restore missing data from backup if no live copy remains.
+      If the old node is running, bootstrap a new Apache node and then decommission the old node. If it
+      cannot start, remove it with `nodetool removenode <host id>` from a live node, wait for removal to
+      finish and then bootstrap the new Apache node. Replace one node at a time and repair before returning
+      the remaining nodes to Apache. There is no rollback once the cluster uses DS_1.
     - Before `nodetool cms initialize`, in every storage_compatibility_mode, schema changes and ring changes
       (bootstrap, replace, decommission, move, removenode, assassinate) go through gossip as on DataStax 5.0, with
       DataStax 5.0's safety level, not the cluster metadata service's. Make one ring change at a time: a node of this
@@ -569,11 +631,12 @@ Upgrading
       Accord reads now accept these three-valued negations.
       On the Apache 5.0 path, CASSANDRA_5 keeps the earlier semantics. A query with these negations is
       refused while it can contact a node speaking version 13, including a node in CASSANDRA_5. Once every
-      such node reaches UPGRADING the query uses three-valued logic.
+      such node reaches UPGRADING the query uses three-valued logic. On the Apache Cassandra 6.0 path,
+      CASSANDRA_6, UPGRADING and NONE all keep Apache's three-valued logic.
     - In CASSANDRA_4, HCD_1, HCD_2 and CASSANDRA_5, the following queries are refused ("... is not available while
       storage_compatibility_mode is HCD_2: it needs UPGRADING or NONE on the coordinator and every node at a 6.0
-      messaging version"). In UPGRADING and NONE, they are available once the coordinator and every node that hasn't
-      left run this release and advertise a 6.0 messaging version, which this release does except in CASSANDRA_5
+      messaging version"). In CASSANDRA_6, UPGRADING and NONE they are available once the coordinator and every
+      node that hasn't left advertise a 6.0 messaging version, including Apache Cassandra 6.0 at version 14
       ("... is not available until every node runs a 6.0 messaging version; ..."): BETWEEN, entry
       restrictions on frozen maps, the functions format_bytes, format_time, length, octet_length and
       transformation_kind, GENERATED PASSWORD, CREATE GENERATED ROLE, LIST SUPERUSERS, CREATE TABLE ... LIKE and
@@ -702,11 +765,14 @@ Upgrading
       -Dcassandra.discard_incomplete_cms_initialization=true (or is gone for good, and every other node answers
       `nodetool cms describe` with no epoch after 1). While the initiating node is still running, restart it first: it
       may still have committed the initialization.
-    - After `nodetool cms initialize`, nodes start in UPGRADING or NONE only. A node with a cluster metadata log
-      refuses to start in a mode before 6.0 ("This node has a cluster metadata log, so it can't start with
-      storage_compatibility_mode: HCD_2; set it to NONE"), and so does a node without one next to an initialized
+    - After `nodetool cms initialize`, nodes start in UPGRADING or NONE, or in CASSANDRA_6 during an upgrade
+      from Apache Cassandra 6.0. A node with a cluster metadata log refuses to start in a mode before 6.0
+      ("This node has a cluster metadata log, so it can't start with
+      storage_compatibility_mode: HCD_2; set it to NONE or, when upgrading from Apache Cassandra 6.0,
+      CASSANDRA_6 ..."), and so does a node without one next to an initialized
       metadata service ("The cluster metadata service is initialized (seen on ...), so this node can't start with
-      storage_compatibility_mode: HCD_2; set it to NONE"): set storage_compatibility_mode: NONE and start it again.
+      storage_compatibility_mode: HCD_2; set it to NONE or, when upgrading from Apache Cassandra 6.0,
+      CASSANDRA_6 ..."). After initialization on this release, set storage_compatibility_mode to NONE and restart.
     - storage_compatibility_mode CASSANDRA_4 is for upgrades from Apache Cassandra 4.x: an Apache Cassandra 5.0 or 6.0
       cluster finishes its own upgrade (storage_compatibility_mode NONE) before it is upgraded to this version.
     - With storage_compatibility_mode NONE, `sai_options.non_strict_replica_filtering_enabled` defaults to true, as
@@ -714,7 +780,7 @@ Upgrading
       WHERE clause restricts more than one non-primary key column find the rows whose columns were written to
       different replicas, and cost more the more unrepaired rows their restrictions match. In the other modes it
       defaults to false, as in DataStax 5.0. Set it to false to keep strict replica filtering in NONE.
-      In CASSANDRA_5 replicas can relax the filter regardless of the setting.
+      In CASSANDRA_5 and CASSANDRA_6 replicas can relax the filter regardless of the setting.
     - The system_schema layout of HCD_1 stores the memtable option of system_schema.tables and views as a map, the
       other layouts as text; a node reads either form. A node that first ran this release in HCD_1 keeps that layout
       in UPGRADING and NONE until its first restart after `nodetool cms initialize` (step 6 of the upgrade).
@@ -745,21 +811,21 @@ Upgrading
       Cassandra 4.x and 5.0 and HCD 1 and 2 have no dictionary compression and can't load the schema of a table that
       uses it, nor receive streams of system_distributed.compression_dictionaries, which only dictionary compression
       fills.
-    - In CASSANDRA_5 a node, offline tool or client refuses to start if a write setting would make its
-      files unreadable by Apache Cassandra 5.0. The error "storage_compatibility_mode CASSANDRA_5 doesn't
+    - In CASSANDRA_5 and CASSANDRA_6 a node, offline tool or client refuses to start if a write setting
+      would produce files the corresponding Apache release cannot read. The error "storage_compatibility_mode ... doesn't
       allow ..." lists the settings to remove or change. Use big or bti, keep flush_compression other than
       adaptive and remove overrides of these JVM properties or keep the values shown below.
-        - cassandra.trie_index_format_version=da (the only bti override accepted in CASSANDRA_5)
+        - cassandra.trie_index_format_version=da in CASSANDRA_5, da or ea in CASSANDRA_6
         - cassandra.sstable.checksums.type=CRC32 and cassandra.sstable.id.uuid_impl=uuid
         - cassandra.sstable.compression.selector.class unset, empty or the default selector
         - cassandra.sai.immutable_components=false, cassandra.sai.read_apache_format=true and
           cassandra.sai.version.selector.class unset or empty
-      On a node, use only Apache Cassandra 5.0's own compressors and options for commitlog_compression and
+      On a node, use only that Apache release's compressors and options for commitlog_compression and
       hints_compression. Omit hints_compression to disable it. Use a default_compaction class and options
-      that Apache Cassandra 5.0 accepts. Remove -Dcassandra.system_distributed_replication_dc_names,
+      that the Apache release accepts. Remove -Dcassandra.system_distributed_replication_dc_names,
       -Dcassandra.system_distributed_replication_per_dc and any override of cassandra.nodes.persistence_class.
       JMX local compression overrides and CQLSSTableWriter table definitions also refuse compressors and
-      options specific to this release. Use Apache Cassandra 5.0 settings, such as LZ4Compressor with
+      options specific to this release. Use Apache settings, such as LZ4Compressor with
       lz4_compressor_type set to fast.
     - Upgraded nodes keep their host ids until `nodetool cms initialize`, which gives each node a new host id derived
       from its node id, shown from then on by nodetool status, system.local, system.peers and the drivers. A node that
@@ -831,7 +897,8 @@ Upgrading
       CASSANDRA_5, reads page by rows, never bytes, and use non-strict replica filtering regardless of
       sai_options.non_strict_replica_filtering_enabled. DataStax-only filters such as OR are unavailable.
       Version 13 also lacks grouped range reads and replica warnings.
-      All other modes use DS 30 (120), Apache Cassandra 6.0's
+      CASSANDRA_6 uses messaging version 14 and ignores -Dds.current_messaging_version.
+      The other modes use DS 30 (120), Apache Cassandra 6.0's
       messaging version with the DataStax features. Nodes in HCD_2 push schema to and pull it from every
       DataStax 5.0 release. The two rolling restarts of the upgrade to DataStax 5.0.10, the first with
       -Dds.current_messaging_version=110, don't apply. Leave that property unset. An older protocol can
@@ -841,12 +908,13 @@ Upgrading
       and the creation of blob indexes.
     - The sstable versions written by default follow storage_compatibility_mode. A node and its offline tools write
       big "nb" in CASSANDRA_4 and HCD_1, "oa" in CASSANDRA_5 and HCD_2, and "pa", the version of Apache Cassandra 6.0,
-      in UPGRADING and NONE. They write bti "cc" in HCD_1, "da" in HCD_2 and CASSANDRA_5, and "ea", the version
-      of Apache Cassandra 6.0, in UPGRADING and NONE. In CASSANDRA_4, where bti can't be the selected format, a
+      in CASSANDRA_6, UPGRADING and NONE. They write bti "cc" in HCD_1, "da" in HCD_2 and CASSANDRA_5, and "ea", the version
+      of Apache Cassandra 6.0, in CASSANDRA_6, UPGRADING and NONE. In CASSANDRA_4, where bti can't be the selected format, a
       node writes "da" for bti tables it receives by partitions. Earlier releases wrote bti "cc" in every mode.
-      It can't hold local deletion times after 2038-01-19T03:14:06Z, see the next entry.
+      Neither bti "cc" nor big "nb" can hold local deletion times after 2038-01-19T03:14:06Z.
       -Dcassandra.trie_index_format_version selects the bti version. CASSANDRA_4 refuses "ea" and CASSANDRA_5
-      requires "da". In HCD_1 and HCD_2 a setting newer than "cc" and "da" respectively causes a warning at startup.
+      requires "da". CASSANDRA_6 accepts "da" or "ea". In HCD_1 and HCD_2 a setting newer than "cc" and "da"
+      respectively causes a warning at startup.
       Keep HCD_1 if the cluster ran in that mode, until every node runs this release. Nodes of earlier DataStax
       5.0 releases accept an entire "da" sstable but don't read it, so a node streams its "da" sstables by
       partitions to them (messaging version DS 20).
@@ -872,8 +940,8 @@ Upgrading
       HCD_2 or CASSANDRA_5 (bti "da", big "oa"), or CASSANDRA_6 (bti "ea", big "pa") if configured for
       that mode. With no mode set they write the versions of HCD_2.
       sstableloader takes storage_compatibility_mode from its --conf-path file. In CASSANDRA_5 it streams
-      big "pa" sstables by partitions. The file sets stream_entire_sstables in HCD_1 and HCD_2. In CASSANDRA_4,
-      CASSANDRA_5, UPGRADING or NONE, the file doesn't set its stream_entire_sstables, as in Apache Cassandra.
+      big "pa" sstables by partitions. In CASSANDRA_6 it can read big "pa" and bti "ea".
+      The file sets stream_entire_sstables only in HCD_1 and HCD_2.
       Before connecting, the loader can plan entire transfers through big "oa" ("nb" in HCD_1) and bti "cc".
       In CASSANDRA_5 and CASSANDRA_6 only big sstables without indexes qualify. The loader checks the messaging
       version when it connects and selects the encoding for partition transfers then.
@@ -914,15 +982,15 @@ Upgrading
       passed it can be purged as soon as it is written, and a replica that missed the deletion can bring the deleted
       data back; reads that start inside a range tombstone through the row index can likewise drop it too early. Every
       node must write sstables in a version with unsigned deletion times before 2038, then rewrite its older sstables
-      with nodetool upgradesstables -a: BTI da (sstable.selected_format: bti, with storage_compatibility_mode
-      CASSANDRA_5, HCD_2, UPGRADING or NONE, or in HCD_1 with -Dcassandra.trie_index_format_version=da once every
-      node runs this release) or BIG oa or pa (sstable.selected_format: big, with storage_compatibility_mode
-      CASSANDRA_5, HCD_2, UPGRADING or NONE). CASSANDRA_4 writes neither.
-    - In storage_compatibility_mode UPGRADING, expirations stay limited to 2038-01-19T03:14:06Z, as in HCD_1 and
-      CASSANDRA_4, on a node that first ran this release in HCD_1 or CASSANDRA_4; only a node in NONE accepts them up to
-      2106, or, once every node supports them, a node in CASSANDRA_5 or HCD_2, or in UPGRADING after one of them. A
-      node in UPGRADING goes by the mode recorded in upgrade_source_mode in its metadata directory as read when it
-      starts; initializing the cluster metadata service removes that record, so later starts keep the 2038 limit.
+      with nodetool upgradesstables -a. CASSANDRA_5, HCD_2, CASSANDRA_6, UPGRADING and NONE write BTI da or ea
+      or BIG oa or pa by default. In HCD_1, use BTI with -Dcassandra.trie_index_format_version=da once every
+      node runs this release. CASSANDRA_4 cannot select BTI.
+    - A node in UPGRADING reads upgrade_source_mode in its metadata directory at startup. A record of HCD_1
+      or CASSANDRA_4 keeps the 2038-01-19T03:14:06Z expiration limit for that run. A record of CASSANDRA_5
+      or HCD_2 allows expirations up to 2106 once every node supports them. CMS initialization removes the
+      record for later starts. On every upgrade path, a node in UPGRADING without a record allows extended
+      expirations once the CMS is initialized. NONE also allows them. Apache Cassandra 6.0 already has an
+      initialized CMS and keeps the extended range through CASSANDRA_6, UPGRADING and NONE.
       HCD 1.2 nodes and nodes in HCD_1 or CASSANDRA_4 store such expirations in formats that read them back as
       invalid, expiring on 2106-02-07. Clients such as CQLSSTableWriter whose configuration sets UPGRADING write as in
       NONE and accept them.
@@ -952,15 +1020,20 @@ Upgrading
     - SELECT queries using WHERE or ORDER BY features only DataStax supports, or that nodes on a messaging
       version below DS 10, including Apache Cassandra 5.0 and CASSANDRA_5, would evaluate differently, are rejected
       with an InvalidRequestException while the query can contact such a node: the OR operator (nested
-      restrictions), NOT CONTAINS and NOT CONTAINS KEY, map entry comparisons other than = (e.g. m['a'] > 1),
-      GEO_DISTANCE, BM25 and SAI ORDER BY on non-clustering columns, and the : operator, which is what = means on an
-      analyzed index by default (equals_behaviour_when_analyzed), unless every index of the column that supports it
+      restrictions), GEO_DISTANCE, BM25 and SAI ORDER BY on non-clustering columns, map entry range comparisons
+      (e.g. m['a'] > 1), and the : operator, which is what = means on an analyzed index by default
+      (equals_behaviour_when_analyzed), unless every index of the column that supports it
       is only case_sensitive, normalize or ascii and also supports =. ANN queries are accepted, and so are NOT IN and
       != unless they compare analyzed values (see the next entry). A query can contact the nodes of the local
       datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, and every node of
       the keyspace at the other consistency levels. Nodes known to be below DS 10 count, and so do live nodes whose
       version isn't known yet. A read that still reaches such a node fails for that node. Queries that only run
       locally, such as internal queries on non-system keyspaces, are rejected too.
+      Apache Cassandra 4.x, 5.0 and CASSANDRA_5 also prevent NOT CONTAINS, NOT CONTAINS KEY and map entry
+      inequality (!=). Apache Cassandra 6.0 and CASSANDRA_6 support three-valued negations.
+      With a version 14 replica, SAI filtering refuses != on a frozen map entry and allows only one entry
+      equality per frozen map. Put that equality before CONTAINS or CONTAINS KEY on the same map.
+      Entry filters on frozen partition keys are refused toward Apache even without SAI.
     - != and NOT IN on a non-primary-key column whose analyzed index serves = as a match (equals_behaviour_when_analyzed
       MATCH, the default) compare analyzed values, as =. DataStax 5.0 nodes before 5.0.10 compare the raw values, so
       during a rolling upgrade from them a query with these restrictions can return different rows depending on the
@@ -981,19 +1054,19 @@ Upgrading
       new_feature_peer_version_check: none turns the check off; a read that then reaches such a node fails for that
       replica.
     - CREATE INDEX of a storage-attached index on blob values (see New features) is rejected while any node, in any
-      datacenter, is on a messaging version below DS 21 (the messaging version of 5.0.10), as the schema reaches every
+      datacenter, is on a messaging version below DS 21 other than Apache 6.0's version 14. The schema reaches every
       node and every node builds the index. A node whose messaging version isn't known counts even when it's down (or
       unknown to system.peers): after a restart of the coordinator, wait for all the nodes to be up. Before
       downgrading to Apache Cassandra 5.0 or to a version without blob indexes, drop them. (CASSANDRA-20012)
-    - Storage-attached indexes (SAI) read the index files Apache Cassandra 5.0 wrote (on-disk version "aa", files
-      named SAI+aa+...) instead of rebuilding them: after an in-place upgrade from Apache Cassandra 5.0, the indexes
+    - Storage-attached indexes (SAI) read Apache Cassandra 5.0 and 6.0 index files (on-disk version "aa", files
+      named SAI+aa+...). After an in-place upgrade from either release, the indexes
       that exist when the node starts use them, as do these indexes for sstables imported (nodetool import) or
       streamed into the table. CREATE INDEX on an existing table never uses Apache files already on disk, which may be
       left by a dropped index of the same name: it removes those of its name and builds the index from the data, so
       importing Apache sstables into a table without indexes and then creating the indexes rebuilds them.
-      In CASSANDRA_5, flushes, compactions and index builds write Apache Cassandra's "aa" format. An sstable
+      In CASSANDRA_5 and CASSANDRA_6, flushes, compactions and index builds write Apache "aa" files. An sstable
       with per-sstable SAI components in a DataStax version keeps that version for new indexes until the sstable
-      is rewritten. Apache Cassandra 5.0 can use "aa" files after rollback. In modes that write DataStax formats,
+      is rewritten. The corresponding Apache release can use them after rollback. In modes that write DataStax formats,
       an index build on an sstable with Apache files (CREATE INDEX, rebuild_index or recovery after corruption)
       replaces them for every index of the sstable. Compaction writes the current format. DROP INDEX deletes that
       index's Apache files. In modes that write DataStax formats, -Dcassandra.sai.read_apache_format=false
@@ -1018,8 +1091,9 @@ Upgrading
     - Two system properties control posting lists on internal nodes of Apache SAI numeric trees.
       -Dcassandra.sai.minimum_postings_leaves=64 sets the minimum number of leaves below a node.
       -Dcassandra.sai.postings_skip=3 selects every third level. Both values shown are the defaults.
-    - In CASSANDRA_5, nodetool import, nodetool refresh and entire-sstable streams refuse sstables that
-      Apache Cassandra 5.0 cannot read. Use big through "oa" or bti "da", Apache-compatible compression and
+    - In CASSANDRA_5 and CASSANDRA_6, nodetool import, nodetool refresh and entire-sstable streams refuse
+      files the corresponding Apache release cannot read. Use big through "oa" or bti "da" in CASSANDRA_5.
+      CASSANDRA_6 also accepts big "pa", bti "ea" and dictionary compression. Use Apache compressors and
       CRC32 checksums. An absent digest is allowed, as in Apache sstableloader streams. DataStax SAI files
       are refused. The server log names the incompatible components. A failed import reports the directory,
       and a failed stream reports the plan and table. In every mode, a session that receives both entire
@@ -1029,12 +1103,13 @@ Upgrading
       on import. CASSANDRA_4 refuses big "oa" and "pa", and CASSANDRA_5 refuses big "pa". Both refuse bti "ea"
       and read bti "da". A node writing bti "cc" no longer needs -Dcassandra.trie_index_format_version=da to
       start with, import or load "da" sstables. The offline tools read them too. Compaction rewrites them ("cc"
-      can't hold deletion times after 2038, see the entry about them). An sstable of a version newer than the one
-      written is streamed by partitions instead of as an entire sstable, so that the receiver writes its data in its own
-      version. A big sstable after "o" goes entire only to nodes of a 6.0 messaging version, by partitions to the
-      others, and a node refuses an entire sstable of a version it doesn't read, such as big "pa" in CASSANDRA_5, which
-      fails the stream before anything is written. A stream planned to send an entire sstable to a node that has since
-      restarted on a messaging version that doesn't read it fails before sending it; the operation can be retried.
+      can't hold deletion times after 2038, see the entry about them). A receiver that cannot read the source
+      version gets partitions and writes its own format. Only receivers at a 6.0 messaging version can
+      receive big "pa" or bti "ea" entire. During an upgrade from CASSANDRA_4 the sender uses partitions
+      for big versions after "nb" and bti versions after "da" because a CASSANDRA_4 receiver also advertises
+      version 120. A receiver refuses an entire sstable of a version it cannot
+      read, such as big "pa" in CASSANDRA_5, before writing any data. If the receiver restarts on an older
+      messaging version after planning the transfer, the sender checks again before sending the file.
       A change to the table's indexes that makes the components incompatible with Apache Cassandra can also
       fail an entire transfer. Retry the operation to plan the transfer again. A partition stream uses a
       format the receiver can read at the negotiated messaging version.

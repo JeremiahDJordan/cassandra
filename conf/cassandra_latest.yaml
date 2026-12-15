@@ -2645,9 +2645,12 @@ default_secondary_index_enabled: true
 #
 # This will also determine if certain features that depend on newer formats are available. For example, extended TTL
 # (up to 2106) depends on the sstable, commit-log, hints, and messaging versions introduced by Cassandra 5.0, so that
-# feature isn't available in CASSANDRA_4 and HCD_1, nor in UPGRADING unless the node started with a record of coming
-# from CASSANDRA_5 or HCD_2 (upgrade_source_mode in the metadata directory, read at startup; initializing the cluster
-# metadata service removes it for later starts).
+# feature isn't available in CASSANDRA_4 or HCD_1. In UPGRADING a node reads upgrade_source_mode in the metadata
+# directory at startup. A record of CASSANDRA_5 or HCD_2 allows extended TTLs once all nodes support them.
+# Initializing the cluster metadata service removes the record for later starts. On every upgrade path a node
+# in UPGRADING without a record allows extended TTLs once that service is initialized. NONE allows them too.
+# Apache Cassandra 6.0 already has an initialized service and keeps extended TTLs throughout CASSANDRA_6,
+# UPGRADING and NONE.
 #
 # Possible values are:
 #
@@ -2666,27 +2669,30 @@ default_secondary_index_enabled: true
 # ** HCD_2:       Stays compatible with the HCD 2 (DataStax 5.0) line in features, formats and component versions,
 #                including the system_schema tables. Use it when upgrading from HCD 2 nodes that run in UPGRADING or
 #                NONE.
+# ** CASSANDRA_6: Joins the existing metadata service of an Apache Cassandra 6.0 cluster. Uses Apache metadata
+#                version V10, messaging version 14, big pa, bti ea and Apache aa SAI components. Use this mode
+#                only after initializing the metadata service on Apache Cassandra 6.0.
 # ** UPGRADING:   The stage of an upgrade between the mode of the version upgraded from and NONE. Writes this
 #                version's formats, and checks the versions of the other nodes before using the features that need
-#                them. Expirations after 2038 wait for NONE, unless the node started with a record of coming from
-#                CASSANDRA_5 or HCD_2 (see above), and legacy indexes on the values of a static list or map write
-#                their entries as the earlier modes do.
+#                them. A record of HCD_1 or CASSANDRA_4 keeps the 2038 expiration limit for that run. Legacy
+#                indexes on the values of a static list or map write their entries as the earlier modes do.
 # ** NONE:        The mode of a new cluster and the last mode of an upgrade, the only one in which the cluster metadata
 #                service can be initialized. Writes this version's formats and, as UPGRADING does, checks the versions
 #                of the other nodes; the features that need the cluster metadata service wait until it is initialized.
 #
-# In CASSANDRA_5, a startup error "storage_compatibility_mode CASSANDRA_5 doesn't allow ..." lists
+# In CASSANDRA_5 and CASSANDRA_6, a startup error "storage_compatibility_mode ... doesn't allow ..." lists
 # incompatible settings. On nodes, offline tools and clients use big or bti, flush_compression other than
-# adaptive, and remove overrides of cassandra.trie_index_format_version (only da is allowed),
-# cassandra.sstable.checksums.type (CRC32), cassandra.sstable.id.uuid_impl (uuid) and
-# cassandra.sstable.compression.selector.class (default selector).
+# adaptive, and remove overrides of cassandra.trie_index_format_version (da in CASSANDRA_5, da or ea
+# in CASSANDRA_6), cassandra.sstable.checksums.type (CRC32), cassandra.sstable.id.uuid_impl (uuid)
+# and cassandra.sstable.compression.selector.class (default selector).
 # Keep cassandra.sai.immutable_components=false and cassandra.sai.read_apache_format=true.
 # Leave cassandra.sai.version.selector.class unset or empty.
-# On nodes, use Apache Cassandra 5.0 compressors and options for commitlog_compression and hints_compression
+# On nodes, use the corresponding Apache compressors and options for commitlog_compression and hints_compression
 # and a compatible default_compaction. Remove overrides of cassandra.system_distributed_replication_dc_names,
 # cassandra.system_distributed_replication_per_dc and cassandra.nodes.persistence_class.
 # JMX local compression overrides and CQLSSTableWriter table definitions also require compression that
-# Apache Cassandra 5.0 can read. See NEWS.txt.
+# the corresponding Apache release can read. Imports and entire sstable streams require readable files
+# and Apache SAI components. CASSANDRA_6 accepts big pa, bti ea and dictionary compression. See NEWS.txt.
 #
 # In CASSANDRA_5 and HCD_2, the system_schema tables have the auto_repair column only if the node is started with
 # -Dcassandra.autorepair.enable=true, as on Apache Cassandra 5.0 and HCD 2; keep that property if the nodes upgraded
@@ -2703,8 +2709,14 @@ default_secondary_index_enabled: true
 # restart then gives the system_schema tables this version's layout. Rollback to HCD 2 or HCD 1 ends when
 # the first node starts in UPGRADING or NONE. For Apache Cassandra 5.0, each node loses in-place rollback
 # when it starts in UPGRADING or NONE. Replacement rollback to Apache Cassandra 5.0 remains possible until
-# the cluster metadata service is initialized. See NEWS.txt.
+# the cluster metadata service is initialized.
+# From Apache Cassandra 6.0, start with all Apache nodes in NONE and an initialized metadata service. Roll all
+# nodes to this release in CASSANDRA_6, then restart each in UPGRADING and finally each in NONE. When the last
+# member advertising V10 (Apache or CASSANDRA_6) restarts in UPGRADING or leaves the ring, the cluster moves
+# to metadata version DS_1 (1010), ending rollback. Do not initialize the metadata service again.
+# After a refused first start in HCD_2 or NONE, start once in CASSANDRA_6 and run nodetool drain before rollback.
 # A node with a cluster metadata log can't start in a mode before 6.0.
+# See NEWS.txt for the details.
 #
 storage_compatibility_mode: NONE
 

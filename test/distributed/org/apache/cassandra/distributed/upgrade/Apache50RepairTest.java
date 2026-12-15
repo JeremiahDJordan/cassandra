@@ -75,7 +75,7 @@ public class Apache50RepairTest extends UpgradeTestBase
         }
     }
 
-    private static void repairBothWays(UpgradeableCluster cluster, int start)
+    static void repairBothWays(UpgradeableCluster cluster, int start)
     {
         for (int node = 1; node <= 2; node++)
         {
