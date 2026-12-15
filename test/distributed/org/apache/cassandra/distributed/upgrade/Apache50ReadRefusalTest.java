@@ -79,12 +79,10 @@ import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERSION;
 
 /**
- * Reads of a coordinator of this release that doesn't know yet that a replica runs Apache Cassandra 5.0, as before
- * it learns its version: the serialization for that replica refuses what the replica doesn't read, and the read fails
- * for that replica right away, or the coordinator reads again in a form the replica reads. Nodes 1 and 2 run this
- * release in CASSANDRA_5, node 3 Apache Cassandra 5.0, with RF 2; node 1 is the coordinator, and what it would know of
- * node 3 is hidden by injections. The Apache nodes run from the single dtest jar in the directory named by
- * {@code cassandra.test.apache_dtest_jar_dir}; without that property the tests are skipped.
+ * During the roll to UPGRADING, nodes 1 and 2 speak the current messaging version and node 3 still speaks
+ * Apache Cassandra 5.0's version in CASSANDRA_5. When the coordinator on node 1 doesn't know the version of
+ * node 3, serialization for node 3 refuses what that version doesn't read. The read fails right away for that
+ * replica or the coordinator reads again in a form the replica reads.
  */
 public class Apache50ReadRefusalTest extends UpgradeTestBase
 {
@@ -98,6 +96,10 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
     public static void setUpCluster() throws Throwable
     {
         cluster = startCluster();
+        restart(cluster, 3, CURRENT_VERSION, "CASSANDRA_5");
+        for (int node = 1; node <= 2; node++)
+            restart(cluster, node, CURRENT_VERSION, "UPGRADING");
+        assertKnownVersion(cluster, 1, 3, MessagingService.VERSION_50);
         // The in-JVM dtest outbound sink serializes every message on the caller thread, which production doesn't:
         // remove it, so that the real outbound connection of node 1 to node 3 serializes the read commands.
         coordinator().runOnInstance(() -> MessagingService.instance().outboundSink.clear());
@@ -118,7 +120,7 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
 
     /**
      * Without its check of the nodes the query can contact, the coordinator sends the DataStax-only parts of a filter;
-     * the serialization for the Apache Cassandra 5.0 replica refuses them, the read fails right away, with the reason
+     * the serialization for the replica in CASSANDRA_5 refuses them, the read fails right away, with the reason
      * in the log, and the connection keeps working for other queries.
      */
     @Test
@@ -149,8 +151,8 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
     }
 
     /**
-     * The coordinator makes a filter of several regular columns strict; the serialization for the Apache Cassandra 5.0
-     * replica refuses it, as it doesn't apply it strictly, and the coordinator reads again with a filter that replicas
+     * The coordinator makes a filter of several regular columns strict; the serialization for the replica in
+     * CASSANDRA_5 refuses it, and the coordinator reads again with a filter that replicas
      * can relax, which it builds for the reads of the keyspace for a second. At SERIAL, the Paxos prepare carries the
      * single-partition read.
      */
@@ -196,7 +198,7 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
     }
 
     /**
-     * Aggregates and GROUP BY keep their results when the Apache Cassandra 5.0 replica refuses a strict filter after
+     * Aggregates and GROUP BY keep their results when the replica in CASSANDRA_5 refuses a strict filter after
      * the coordinator has processed rows: the range read gets the rows of some token ranges from nodes 1 and 2 before
      * node 3 refuses a range.
      */
@@ -240,7 +242,7 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
     }
 
     /**
-     * When the Apache Cassandra 5.0 replica refuses a read, the client gets only the read size warnings of the read
+     * When the replica in CASSANDRA_5 refuses a read, the client gets only the read size warnings of the read
      * that follows, one per token range, each from both replicas.
      */
     @Test
@@ -268,7 +270,7 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
     }
 
     /**
-     * When the Apache Cassandra 5.0 replica refuses a paged read, the client gets the page size warning once.
+     * When the replica in CASSANDRA_5 refuses a paged read, the client gets the page size warning once.
      */
     @Test
     public void testPageSizeWarningOfRefusedRead() throws Throwable
@@ -295,7 +297,7 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
     }
 
     /**
-     * When the Apache Cassandra 5.0 replica refuses a read paged by bytes that the coordinator sent before it knew of
+     * When the replica in CASSANDRA_5 refuses a read paged by bytes that the coordinator sent before it knew of
      * that replica, the read again pages by rows, with the warning once.
      */
     @Test
@@ -325,7 +327,7 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
     }
 
     /**
-     * The coordinator sends the Apache Cassandra 5.0 replica a multi-range read, which its serialization refuses,
+     * The coordinator sends the replica in CASSANDRA_5 a multi-range read, which its serialization refuses,
      * before writing anything, also for a read larger than the large message threshold. The read fails right away,
      * with the reason in the log, and the coordinator doesn't reconnect to that replica.
      */
@@ -482,7 +484,7 @@ public class Apache50ReadRefusalTest extends UpgradeTestBase
     }
 
     /** The first key of table t whose replicas are the given nodes. */
-    private static int keyWithReplicas(UpgradeableCluster cluster, int... nodes)
+    static int keyWithReplicas(UpgradeableCluster cluster, int... nodes)
     {
         Set<String> expected = new java.util.TreeSet<>();
         for (int node : nodes)

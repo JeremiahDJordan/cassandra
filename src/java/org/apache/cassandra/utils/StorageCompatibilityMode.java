@@ -59,6 +59,8 @@ public enum StorageCompatibilityMode
      * {@link org.apache.cassandra.config.CassandraRelevantProperties#AUTOREPAIR_ENABLE} is set.
      * BTI sstables are written as da, the version Cassandra 5.0 writes.
      * New SAI components are written in Apache Cassandra 5.0's aa format.
+     * A node advertises messaging version 13 even to other nodes of this release. Reads use row pages and
+     * non-strict replica filtering regardless of the configured preference.
      */
     CASSANDRA_5(5),
 

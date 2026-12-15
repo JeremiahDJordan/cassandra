@@ -187,6 +187,15 @@ public class StartupAdmissionTest
     }
 
     @Test
+    public void testRollingFromCassandra5ToUpgrading()
+    {
+        EndpointState upgraded = ring(DIGEST, MessagingService.VERSION_50, "6.0.0");
+        EndpointState apache = ring(DIGEST, MessagingService.VERSION_50, "5.0.9");
+        assertEquals(Outcome.UPGRADE, admission(UPGRADING).decide(booted(CASSANDRA_5), evidence().state(seed1, upgraded).build()).outcome);
+        assertRefused(Refusal.OLDER_PEERS, admission(UPGRADING).decide(booted(CASSANDRA_5), evidence().state(seed1, upgraded).state(peer, apache).build()));
+    }
+
+    @Test
     public void testOlderPeerByReleaseVersion()
     {
         EndpointState noMessagingVersion = ring(DIGEST, null, "5.0.4");

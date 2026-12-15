@@ -50,6 +50,7 @@ import org.apache.cassandra.metrics.MessagingMetrics;
 import org.apache.cassandra.service.AbstractWriteResponseHandler;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
 import org.apache.cassandra.utils.concurrent.Promise;
@@ -334,8 +335,13 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
     static Map<Integer, Integer> versionOrdinalMap = Arrays.stream(Version.values()).collect(Collectors.toMap(v -> v.value, Enum::ordinal));
 
+    // Only a daemon speaks the compatibility mode's protocol. Offline tools can load this class before
+    // configuration, and in-JVM clusters can run daemons in different modes in the same process.
     private static Version currentVersion()
     {
+        if (DatabaseDescriptor.isDaemonInitialized() && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_5)
+            return Version.VERSION_50;
+
         int version = CassandraRelevantProperties.DS_CURRENT_MESSAGING_VERSION.getInt();
         for (Version v : Version.values())
         {

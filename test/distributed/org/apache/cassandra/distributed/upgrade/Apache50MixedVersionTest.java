@@ -16,7 +16,6 @@
 
 package org.apache.cassandra.distributed.upgrade;
 
-import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -42,8 +41,6 @@ import org.apache.cassandra.distributed.shared.Versions.Version;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.sai.EndpointGroupingMessagingVersionTest;
 import org.apache.cassandra.distributed.test.sai.SAIUtil;
-import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.net.MessagingService;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
@@ -228,9 +225,7 @@ public class Apache50MixedVersionTest extends UpgradeTestBase
     }
 
     /**
-     * Range reads are grouped by endpoint for the nodes of this release, and not for the Apache Cassandra 5.0 node,
-     * which doesn't know multi-range reads, also when this node was told a later version for it than its connection
-     * has. Limits and paging work across both kinds of read.
+     * Every node speaks Apache Cassandra 5.0's messaging version, which has only single-range requests.
      */
     @Test
     public void testRangeReadsWithApacheReplica()
@@ -244,23 +239,15 @@ public class Apache50MixedVersionTest extends UpgradeTestBase
         try
         {
             Assertions.assertThat(keys(cluster.coordinator(1).execute(query, ConsistencyLevel.ALL))).containsExactlyInAnyOrderElementsOf(expected);
-            Assertions.assertThat(requests).contains("RANGE_REQ to 3", "MULTI_RANGE_REQ to 1", "MULTI_RANGE_REQ to 2")
-                      .doesNotContain("MULTI_RANGE_REQ to 3");
+            Assertions.assertThat(requests).containsExactlyInAnyOrder("RANGE_REQ to 1", "RANGE_REQ to 2", "RANGE_REQ to 3");
 
             Assertions.assertThat(cluster.coordinator(1).execute(query + " LIMIT 4", ConsistencyLevel.ALL).length).isEqualTo(4);
             List<Integer> paged = new ArrayList<>();
             cluster.coordinator(1).executeWithPaging(query, ConsistencyLevel.ALL, 3).forEachRemaining(row -> paged.add((Integer) row[0]));
             Assertions.assertThat(paged).containsExactlyInAnyOrderElementsOf(expected);
-
-            InetSocketAddress node3 = cluster.get(3).broadcastAddress();
-            setVersion(1, node3, MessagingService.VERSION_DS_21);
-            requests.clear();
-            Assertions.assertThat(keys(cluster.coordinator(1).execute(query, ConsistencyLevel.ALL))).containsExactlyInAnyOrderElementsOf(expected);
-            Assertions.assertThat(requests).contains("RANGE_REQ to 3").doesNotContain("MULTI_RANGE_REQ to 3");
         }
         finally
         {
-            setVersion(1, cluster.get(3).broadcastAddress(), MessagingService.VERSION_50);
             cluster.filters().reset();
         }
     }
@@ -441,11 +428,5 @@ public class Apache50MixedVersionTest extends UpgradeTestBase
         for (Object[] row : rows)
             keys.add((Integer) row[0]);
         return keys;
-    }
-
-    /** Sets the messaging version that the given node of this release knows for the given node. */
-    private static void setVersion(int node, InetSocketAddress of, int version)
-    {
-        ((IInvokableInstance) cluster.get(node)).runOnInstance(() -> MessagingService.instance().versions.set(InetAddressAndPort.getByAddress(of), version));
     }
 }

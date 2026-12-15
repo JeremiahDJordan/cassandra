@@ -446,7 +446,8 @@ public class StartupAdmission
      * metadata, or without one a release before 6.0, and stored peers of a release before 6.0, unless a gossip state
      * with the same host id (the same address for a stored row without one) shows that the node left or was removed,
      * or is a member and shows its version, or shows a version of 6.0 or later whether or not it is a member, its
-     * messaging version deciding over its release. The stored peers among them are also added to {@code stored}.
+     * release distinguishing CASSANDRA_5 from an Apache Cassandra 5.0 node at messaging version 13. The stored
+     * peers among them are also added to {@code stored}.
      */
     private List<String> olderPeers(LocalState local, Evidence evidence, List<String> stored)
     {
@@ -489,7 +490,15 @@ public class StartupAdmission
     {
         Integer messagingVersion = messagingVersion(state);
         if (messagingVersion != null)
+        {
+            // A node still in CASSANDRA_5 announces 13 throughout the roll to UPGRADING.
+            if (messagingVersion == MessagingService.VERSION_50)
+            {
+                CassandraVersion release = releaseVersion(state);
+                return release == null || release.major < MAJOR_6;
+            }
             return !MessagingService.isVersion60OrLater(messagingVersion);
+        }
         CassandraVersion release = releaseVersion(state);
         return release != null && release.major < MAJOR_6;
     }

@@ -24,10 +24,12 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.SchemaCompatibility;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.DS_CURRENT_MESSAGING_VERSION;
 import static org.apache.cassandra.config.CassandraRelevantProperties.IMMUTABLE_SAI_COMPONENTS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.NODES_PERSISTENCE_CLASS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_READ_APACHE_FORMAT;
@@ -92,6 +94,10 @@ final class Cassandra5ModeChecks
 
     private static void checkDaemonSettings(Config conf, List<String> refused)
     {
+        if (DS_CURRENT_MESSAGING_VERSION.isPresent() && DS_CURRENT_MESSAGING_VERSION.getInt() != MessagingService.VERSION_50)
+            refused.add(String.format("-D%s=%s (expected messaging version %d)", DS_CURRENT_MESSAGING_VERSION.getKey(),
+                                      DS_CURRENT_MESSAGING_VERSION.getString(), MessagingService.VERSION_50));
+
         if (conf.commitlog_compression != null)
             refused.addAll(SchemaCompatibility.compressorIncompatibilities("commitlog_compression", conf.commitlog_compression));
         // unlike the commit log, hints don't treat a compressor without a class as no compression

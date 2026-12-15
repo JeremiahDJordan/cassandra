@@ -26,6 +26,7 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.DS_CURRENT_MESSAGING_VERSION;
 import static org.apache.cassandra.config.CassandraRelevantProperties.IMMUTABLE_SAI_COMPONENTS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_READ_APACHE_FORMAT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VERSION_SELECTOR_CLASS;
@@ -79,6 +80,29 @@ public class Cassandra5ModeChecksTest
                 config.default_compaction = new ParameterizedClass("UnifiedCompactionStrategy", Map.of("adaptive", "false"));
                 DatabaseDescriptor.unsafeDaemonInitialization(() -> config);
             }
+        }
+    }
+
+    @Test
+    public void testApache50MessagingVersion()
+    {
+        try (WithProperties properties = new WithProperties().set(DS_CURRENT_MESSAGING_VERSION, 111))
+        {
+            Config config = DatabaseDescriptor.loadConfig();
+            config.storage_compatibility_mode = StorageCompatibilityMode.CASSANDRA_5;
+            config.flush_compression = Config.FlushCompression.adaptive;
+            assertThatThrownBy(() -> DatabaseDescriptor.unsafeDaemonInitialization(() -> config))
+            .isInstanceOf(ConfigurationException.class)
+            .hasMessageContaining("flush_compression: adaptive")
+            .hasMessageContaining("-Dds.current_messaging_version=111")
+            .hasMessageContaining("CASSANDRA_5")
+            .hasMessageContaining("messaging version 13");
+        }
+        try (WithProperties properties = new WithProperties().set(DS_CURRENT_MESSAGING_VERSION, 13))
+        {
+            Config config = DatabaseDescriptor.loadConfig();
+            config.storage_compatibility_mode = StorageCompatibilityMode.CASSANDRA_5;
+            DatabaseDescriptor.unsafeDaemonInitialization(() -> config);
         }
     }
 
