@@ -475,6 +475,9 @@ Upgrading
       WHERE clause. Queries whose index restrictions are in a disjunction with a branch that no index supports don't
       use an index, and are allowed, such as x = 1 OR a = 1 with x unindexed. With the guardrail enabled, its
       default, all these queries are allowed.
+    - Queries with NOT CONTAINS, NOT CONTAINS KEY or m[k] != v at consistency levels that need reconciliation no
+      longer miss a row whose live elements are on one replica while another has only the deletion of an element,
+      such as s = {5, 7} on one replica and only the removal of 5 on the other for s NOT CONTAINS 5.
     - Filtering queries at consistency levels that need reconciliation that restrict a static column and a
       clustering or regular column, without an index, no longer miss the rows whose match needs the static row of
       one replica and the rows of another, such as the rows after a page that ends with the last matching row of the
