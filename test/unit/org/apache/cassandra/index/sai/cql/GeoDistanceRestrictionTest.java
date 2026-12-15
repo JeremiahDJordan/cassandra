@@ -187,7 +187,8 @@ public class GeoDistanceRestrictionTest extends VectorTester
     public void testGeoDistanceAcrossCompressedSegments()
     {
         createTable("CREATE TABLE %s (pk int, c int, point vector<float, 2>, PRIMARY KEY(pk, c))");
-        createIndex("CREATE CUSTOM INDEX ON %s(point) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        // a denser graph keeps every point of the first segment's line reachable
+        createIndex("CREATE CUSTOM INDEX ON %s(point) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean', 'maximum_node_connections' : '64'}");
         disableCompaction();
         int segmentRows = 100;
         // more than 2000 km away, with latitudes from 0 to 0.6 and longitudes from 0 to 0.1
