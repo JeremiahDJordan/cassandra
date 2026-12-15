@@ -309,9 +309,11 @@ public class MultiColumnRelation extends Relation
     public String toCQLString()
     {
         StringBuilder builder = new StringBuilder(Tuples.tupleToString(entities, ColumnIdentifier::toCQLString));
-        if (isIN())
+        if (isIN() || relationType == Operator.NOT_IN)
         {
-            return builder.append(" IN ")
+            return builder.append(' ')
+                          .append(relationType)
+                          .append(' ')
                           .append(inMarker != null ? '?' : Tuples.tupleToString(inValues))
                           .toString();
         }
