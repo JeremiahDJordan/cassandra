@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.cql;
 import org.junit.Test;
 
 import org.apache.cassandra.index.SkipIndexOnFullPrimaryKeysTester;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 /**
  * {@link SkipIndexOnFullPrimaryKeysTester} for SAI indexes.
@@ -540,10 +541,13 @@ public class SkipIndexOnFullPrimaryKeysTest extends SkipIndexOnFullPrimaryKeysTe
         assertHasQueryPlan("SELECT k FROM %s WHERE m[2] = 20", row(1), row(2));
         assertHasQueryPlan("SELECT k FROM %s WHERE m[3] = 30", row(1), row(2));
         assertHasQueryPlan("SELECT k FROM %s WHERE m[4] = 40", row(2), row(3));
-        assertHasQueryPlan("SELECT k FROM %s WHERE m[1] != 10", row(2), row(3));
-        assertHasQueryPlan("SELECT k FROM %s WHERE m[2] != 20", row(3));
-        assertHasQueryPlan("SELECT k FROM %s WHERE m[3] != 30", row(3));
-        assertHasQueryPlan("SELECT k FROM %s WHERE m[4] != 40", row(1));
+        boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
+        assertHasQueryPlan("SELECT k FROM %s WHERE m[2] != 10", threeValued ? new Object[][]{ row(1), row(2) } : new Object[][]{ row(1), row(2), row(3) });
+        assertHasNoQueryPlan("SELECT k FROM %s WHERE k = 1 AND m[2] != 10", row(1));
+        assertHasQueryPlan("SELECT k FROM %s WHERE m[1] != 10", threeValued ? new Object[0][] : new Object[][]{ row(2), row(3) });
+        assertHasQueryPlan("SELECT k FROM %s WHERE m[2] != 20", threeValued ? new Object[0][] : new Object[][]{ row(3) });
+        assertHasQueryPlan("SELECT k FROM %s WHERE m[3] != 30", threeValued ? new Object[0][] : new Object[][]{ row(3) });
+        assertHasQueryPlan("SELECT k FROM %s WHERE m[4] != 40", threeValued ? new Object[0][] : new Object[][]{ row(1) });
 
         // single-partition queries
         assertHasNoQueryPlan("SELECT k FROM %s WHERE k = 1 AND s CONTAINS 1", row(1));
@@ -585,6 +589,6 @@ public class SkipIndexOnFullPrimaryKeysTest extends SkipIndexOnFullPrimaryKeysTe
         assertHasNoQueryPlan("SELECT k FROM %s WHERE k = 1 AND m[1] != 10");
         assertHasNoQueryPlan("SELECT k FROM %s WHERE k = 1 AND m[2] != 20");
         assertHasNoQueryPlan("SELECT k FROM %s WHERE k = 1 AND m[3] != 30");
-        assertHasNoQueryPlan("SELECT k FROM %s WHERE k = 1 AND m[4] != 40", row(1));
+        assertHasNoQueryPlan("SELECT k FROM %s WHERE k = 1 AND m[4] != 40", threeValued ? new Object[0][] : new Object[][]{ row(1) });
     }
 }

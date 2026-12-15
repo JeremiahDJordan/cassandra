@@ -21,6 +21,8 @@ import java.util.Collection;
 import org.junit.Test;
 import org.junit.runners.Parameterized;
 
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+
 /**
  * {@link FilteredQueryTester} for indexes on map columns.
  */
@@ -77,15 +79,18 @@ public class FilteredQueryWithMapTest extends FilteredQueryTester
              hasAllIndexes("me", "v"),
              row(1), row(2));
 
+        Object[][] negated = StorageCompatibilityMode.current().threeValuedNegations()
+                             ? new Object[][]{ row(4), row(5) }
+                             : new Object[][]{ row(3), row(4), row(5), row(6) };
         // not equals entries
         test("SELECT k FROM %s WHERE m[1] != 1",
              !hasIndex("me"),
              hasIndex("me"),
-             row(3), row(4), row(5), row(6));
+             negated);
         test("SELECT k FROM %s WHERE m[1] != 1 AND v = 0",
              !hasAllIndexes("me", "v"),
              hasAnyIndexes("me", "v"),
-             row(3), row(4), row(5), row(6));
+             negated);
         test("SELECT k FROM %s WHERE m[1] != 1 AND v = 1",
              !hasAllIndexes("me", "v"),
              hasAnyIndexes("me", "v"));
@@ -96,7 +101,7 @@ public class FilteredQueryWithMapTest extends FilteredQueryTester
         test("SELECT k FROM %s WHERE m[1] != 1 OR v = 1",
              !hasAllIndexes("me", "v"),
              hasAllIndexes("me", "v"),
-             row(3), row(4), row(5), row(6));
+             negated);
 
         // range entries (>)
         test("SELECT k FROM %s WHERE m[3] > 3",

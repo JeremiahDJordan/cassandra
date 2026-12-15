@@ -21,6 +21,8 @@ import java.util.Collection;
 import org.junit.Test;
 import org.junit.runners.Parameterized;
 
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+
 /**
  * {@link FilteredQueryTester} for indexes on set columns.
  */
@@ -73,15 +75,18 @@ public class FilteredQueryWithSetTest extends FilteredQueryTester
              hasAllIndexes("s", "v"),
              row(1), row(2), row(3));
 
+        Object[][] negated = StorageCompatibilityMode.current().threeValuedNegations()
+                             ? new Object[][]{ row(4), row(5) }
+                             : new Object[][]{ row(4), row(5), row(6) };
         // not contains
         test("SELECT k FROM %s WHERE s NOT CONTAINS 1",
              !hasAllIndexes("s"),
              hasAllIndexes("s"),
-             row(4), row(5), row(6));
+             negated);
         test("SELECT k FROM %s WHERE s NOT CONTAINS 1 AND v = 0",
              !hasAllIndexes("s", "v"),
              hasAnyIndexes("s", "v"),
-             row(4), row(5), row(6));
+             negated);
         test("SELECT k FROM %s WHERE s NOT CONTAINS 1 AND v = 1",
              !hasAllIndexes("s", "v"),
              hasAnyIndexes("s", "v"));
@@ -92,6 +97,6 @@ public class FilteredQueryWithSetTest extends FilteredQueryTester
         test("SELECT k FROM %s WHERE s NOT CONTAINS 1 OR v = 1",
              !hasAllIndexes("s", "v"),
              hasAllIndexes("s", "v"),
-             row(4), row(5), row(6));
+             negated);
     }
 }

@@ -54,13 +54,17 @@ public class MapEntryRestrictionsTest extends SAITester
     // the row that has v = 1, which the restrictions on v = 0 don't select
     private static final int OTHER_V = 12;
 
+    private static final String DIFFERENT_KEYS = "M[1] > 0 AND M[2] != 1";
+
     // the restrictions, with M for the map, and the keys of the rows they select
     private static final Object[][] QUERIES = {
         { "M[1] > 0 AND M[1] = 1", 3, 8 },
         { "M[1] = 1 AND M[1] > 0", 3, 8 },
         { "M[1] > 0 AND M[1] != 2", 3, 5, 7, 8, 10, 12 },
         { "M[1] != 2 AND M[1] > 0", 3, 5, 7, 8, 10, 12 },
-        { "M[1] > 0 AND M[2] != 1", 3, 4, 7, 10 },
+        StorageCompatibilityMode.current().threeValuedNegations()
+        ? new Object[]{ DIFFERENT_KEYS, 7, 10 }
+        : new Object[]{ DIFFERENT_KEYS, 3, 4, 7, 10 },
         { "M[2] = 1 AND M[1] > 0", 5, 8, 12 },
         { "M[1] > 0 AND M CONTAINS 3", 7, 12 },
         { "M[1] > 0 AND M CONTAINS KEY 2", 5, 7, 8, 10, 12 },
@@ -182,7 +186,9 @@ public class MapEntryRestrictionsTest extends SAITester
         Object[][] queries = { { "[?] = ?", "small", "ok", 0 },
                                { "[?] > ?", "large", "a", 0 },
                                { "[?] = ?", largeKey, "ok", 1 },
-                               { "[?] != ?", largeKey, "ok", 0, 2 } };
+                               StorageCompatibilityMode.current().threeValuedNegations()
+                               ? new Object[]{ "[?] != ?", largeKey, "ok" }
+                               : new Object[]{ "[?] != ?", largeKey, "ok", 0, 2 } };
         for (String column : new String[]{ "m", "fm" })
         {
             for (Object[] query : queries)
@@ -319,7 +325,9 @@ public class MapEntryRestrictionsTest extends SAITester
                 String restrictions = ((String) query[0]).replace("M", column);
                 assertEquals(restrictions, expected, keys(unindexed, restrictions, false));
 
-                checkRestrictions(unindexed, indexed, restrictions, expected, source);
+                // Network reads run in NONE. Rows 3 and 4 have no entry for key 2.
+                List<Integer> paged = DIFFERENT_KEYS.equals(query[0]) ? List.of(7, 10) : expected;
+                checkRestrictions(unindexed, indexed, restrictions, expected, paged, source);
                 if (indexesV)
                 {
                     // SAI on v filters the restrictions on the map, which must be in parentheses for that
@@ -328,20 +336,26 @@ public class MapEntryRestrictionsTest extends SAITester
                     expectedOnV.remove((Integer) OTHER_V);
                     assertEquals(source + ": " + onV, expectedOnV, keys(unindexed, onV, false));
                     assertTrue(onV, isFilteredBySAI(indexed, onV));
-                    checkRestrictions(unindexed, indexed, onV, expectedOnV, source);
+                    List<Integer> pagedOnV = new ArrayList<>(paged);
+                    pagedOnV.remove((Integer) OTHER_V);
+                    checkRestrictions(unindexed, indexed, onV, expectedOnV, pagedOnV, source);
                 }
             }
         }
     }
 
-    private void checkRestrictions(String unindexed, String indexed, String restrictions, List<Integer> expected, String source)
+    private void checkRestrictions(String unindexed, String indexed, String restrictions,
+                                   List<Integer> expected, List<Integer> pagedExpected, String source)
     {
         List<Integer> limited = keys(unindexed, restrictions + " LIMIT 2", false);
         assertEquals(source + ": " + restrictions, expected, keys(indexed, restrictions, false));
         assertEquals(source + ", replica: " + restrictions, expected, keys(indexed, restrictions, true));
         assertEquals(source + ", limit: " + restrictions, limited, keys(indexed, restrictions + " LIMIT 2", false));
         assertEquals(source + ", replica, limit: " + restrictions, limited, keys(indexed, restrictions + " LIMIT 2", true));
-        assertEquals(source + ", pages: " + restrictions, expected, pagedKeys(indexed, restrictions));
+        withStorageCompatibilityMode(StorageCompatibilityMode.NONE, () -> {
+            assertEquals(source + ", pages: " + restrictions, pagedExpected, pagedKeys(indexed, restrictions));
+            return null;
+        });
     }
 
     private static boolean isFilteredBySAI(String table, String restrictions)
@@ -366,15 +380,11 @@ public class MapEntryRestrictionsTest extends SAITester
     private List<Integer> pagedKeys(String table, String restrictions)
     {
         String query = "SELECT k FROM " + KEYSPACE + '.' + table + " WHERE " + restrictions + " ALLOW FILTERING";
-        // map entry restrictions on frozen maps, and map entry ranges with other restrictions on the same map, are
-        // refused in the compatibility modes before 6.0
-        return withStorageCompatibilityMode(StorageCompatibilityMode.NONE, () -> {
-            List<Integer> keys = new ArrayList<>();
-            for (com.datastax.driver.core.Row row : executeNetWithPaging(query, 2))
-                keys.add(row.getInt("k"));
-            Collections.sort(keys);
-            return keys;
-        });
+        List<Integer> keys = new ArrayList<>();
+        for (com.datastax.driver.core.Row row : executeNetWithPaging(query, 2))
+            keys.add(row.getInt("k"));
+        Collections.sort(keys);
+        return keys;
     }
 
     private List<Integer> values(String table, String restrictions, boolean internal)

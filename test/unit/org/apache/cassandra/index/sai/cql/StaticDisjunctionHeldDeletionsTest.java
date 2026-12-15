@@ -29,6 +29,7 @@ import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.Throwables;
 
 import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
@@ -132,7 +133,12 @@ public class StaticDisjunctionHeldDeletionsTest extends SAITester
                 {
                     String label = (indexed ? "indexed: " : "plain: ") + query;
                     for (ConsistencyLevel consistency : new ConsistencyLevel[]{ ConsistencyLevel.ALL, ConsistencyLevel.ONE })
-                        assertFailsOnTombstones(label + " at " + consistency, query, consistency);
+                    {
+                        if (indexed && query.contains("NOT CONTAINS") && StorageCompatibilityMode.current().threeValuedNegations())
+                            assertEquals(label, 0, executeLocally(query, consistency));
+                        else
+                            assertFailsOnTombstones(label + " at " + consistency, query, consistency);
+                    }
                 }
             }
         });
@@ -176,8 +182,9 @@ public class StaticDisjunctionHeldDeletionsTest extends SAITester
                         long warnings = metrics.tombstoneWarnings.getCount();
                         long scanned = metrics.tombstoneScannedCounter.getCount();
                         assertEquals(label, query.contains("pk = 2") ? 1 : 0, executeLocally(query, consistency));
-                        assertEquals(label + ", tombstone warnings", 1, metrics.tombstoneWarnings.getCount() - warnings);
-                        assertEquals(label + ", tombstones scanned", 500, metrics.tombstoneScannedCounter.getCount() - scanned);
+                        boolean excluded = indexed && query.contains("NOT CONTAINS") && StorageCompatibilityMode.current().threeValuedNegations();
+                        assertEquals(label + ", tombstone warnings", excluded ? 0 : 1, metrics.tombstoneWarnings.getCount() - warnings);
+                        assertEquals(label + ", tombstones scanned", excluded ? 0 : 500, metrics.tombstoneScannedCounter.getCount() - scanned);
                     }
                 }
             }

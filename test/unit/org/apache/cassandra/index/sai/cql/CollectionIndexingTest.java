@@ -25,6 +25,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
 
@@ -68,6 +69,8 @@ public class CollectionIndexingTest extends SAITester.Versioned
         createTable("CREATE TABLE %s (pk int primary key, value map<int, text>)");
         createIndex("CREATE CUSTOM INDEX ON %s(value) USING 'StorageAttachedIndex'");
 
+        // An empty multi-cell map has no live value.
+        boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
         // Test memtable index:
         execute("INSERT INTO %s (pk, value) VALUES (?, ?)", 1, new HashMap<Integer, String>() {{
             put(1, "v1");
@@ -78,7 +81,7 @@ public class CollectionIndexingTest extends SAITester.Versioned
         assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE value CONTAINS 'v1'"),
                                 row(1));
         assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE value NOT CONTAINS 'v1'"),
-                                row(2));
+                                threeValued ? new Object[0][] : new Object[][]{ row(2) });
 
         // Test sstable index:
         flush();
@@ -86,7 +89,7 @@ public class CollectionIndexingTest extends SAITester.Versioned
         assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE value CONTAINS 'v1'"),
                                 row(1));
         assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE value NOT CONTAINS 'v1'"),
-                                row(2));
+                                threeValued ? new Object[0][] : new Object[][]{ row(2) });
 
         // Add one more row with an empty map and flush.
         // This will create an sstable with no index.
@@ -96,7 +99,7 @@ public class CollectionIndexingTest extends SAITester.Versioned
         assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE value CONTAINS 'v1'"),
                                 row(1));
         assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE value NOT CONTAINS 'v1'"),
-                                row(2), row(3));
+                                threeValued ? new Object[0][] : new Object[][]{ row(2), row(3) });
     }
 
     @Test
@@ -124,7 +127,9 @@ public class CollectionIndexingTest extends SAITester.Versioned
         assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE value NOT CONTAINS KEY 2"), row(3));
 
         execute("INSERT INTO %s (pk, value) VALUES (?, ?)", 4, new HashMap<Integer, String>());
-        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE value NOT CONTAINS KEY 2"), row(3), row(4));
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE value NOT CONTAINS KEY 2"),
+                                StorageCompatibilityMode.current().threeValuedNegations()
+                                ? new Object[][]{ row(3) } : new Object[][]{ row(3), row(4) });
     }
 
     @Test
@@ -150,8 +155,8 @@ public class CollectionIndexingTest extends SAITester.Versioned
     }
 
     /**
-     * m[k] != v matches the rows whose map doesn't have the entry (k, v), including null and empty maps and expired or
-     * shadowed entries; m and u hold the same data.
+     * Compare indexed and unindexed restrictions on the same data, including null and empty maps and
+     * expired or shadowed entries.
      */
     @Test
     public void indexMapEntriesNotEquals() throws Throwable
@@ -317,7 +322,9 @@ public class CollectionIndexingTest extends SAITester.Versioned
             {
                 String query = "SELECT pk FROM %%s WHERE v = 0 AND value[%d] %s '%s' ALLOW FILTERING";
                 assertRowsIgnoringOrder(select(internal, String.format(query, 1, "=", "v1")), row(1), row(2));
-                assertRowsIgnoringOrder(select(internal, String.format(query, 2, "!=", "v2")), row(2), row(3), row(4));
+                assertRowsIgnoringOrder(select(internal, String.format(query, 2, "!=", "v2")),
+                                        StorageCompatibilityMode.current().threeValuedNegations()
+                                        ? new Object[][]{ row(2) } : new Object[][]{ row(2), row(3), row(4) });
             }
         });
     }
@@ -447,7 +454,9 @@ public class CollectionIndexingTest extends SAITester.Versioned
         execute("INSERT INTO %s(id, text_map) values (1, null)");
         beforeAndAfterFlush(() -> {
             assertRows(execute("SELECT id FROM %s WHERE text_map CONTAINS 'v1'"));
-            assertRows(execute("SELECT id FROM %s WHERE text_map NOT CONTAINS 'v1'"), row(1), row(2));
+            assertRows(execute("SELECT id FROM %s WHERE text_map NOT CONTAINS 'v1'"),
+                       StorageCompatibilityMode.current().threeValuedNegations()
+                       ? new Object[][]{ row(2) } : new Object[][]{ row(1), row(2) });
         });
     }
 

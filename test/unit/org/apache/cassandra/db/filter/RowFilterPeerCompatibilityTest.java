@@ -45,6 +45,7 @@ import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -65,6 +66,46 @@ public class RowFilterPeerCompatibilityTest extends SAITester
     public void restoreNonStrictFiltering()
     {
         DatabaseDescriptor.setSAINonStrictReplicaFilteringEnabled(previousNonStrict);
+    }
+
+    @Test
+    public void testNegationSemanticsOnPeers() throws Exception
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, s set<int>, m map<text, int>)");
+        StorageCompatibilityMode previous = StorageCompatibilityMode.current();
+        try
+        {
+            for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
+            {
+                boolean threeValued = mode == StorageCompatibilityMode.UPGRADING || mode == StorageCompatibilityMode.NONE
+                                      || mode.major == 6;
+                for (String restriction : new String[]{ "s NOT CONTAINS 1", "m NOT CONTAINS KEY 'a'", "m['a'] != 1" })
+                {
+                    DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                    RowFilter filter = rowFilter("SELECT * FROM %s WHERE " + restriction + " ALLOW FILTERING");
+                    byte[] bytes = serialize(filter, MessagingService.VERSION_DS_30);
+                    assertThat(bytes[0]).as("%s in %s", restriction, mode).isEqualTo((byte) (threeValued ? 1 : 0));
+
+                    DatabaseDescriptor.setStorageCompatibilityMode(threeValued ? StorageCompatibilityMode.HCD_2
+                                                                              : StorageCompatibilityMode.UPGRADING);
+                    try (DataInputBuffer in = new DataInputBuffer(bytes))
+                    {
+                        RowFilter replica = RowFilter.serializer.deserialize(in, MessagingService.VERSION_DS_30,
+                                                                             currentTableMetadata(), filter.needsReconciliation());
+                        assertThat(replica.expressions()).as("%s in %s", restriction, mode).isEqualTo(filter.expressions());
+                    }
+
+                    int version = threeValued ? MessagingService.VERSION_60 : MessagingService.VERSION_DS_21;
+                    assertThat(serialize(filter, version)[0]).isZero();
+                    if (threeValued)
+                        assertThat(filter.unsupportedFeature(MessagingService.VERSION_DSE_68)).isNotNull();
+                }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(previous);
+        }
     }
 
     @Test
@@ -257,9 +298,7 @@ public class RowFilterPeerCompatibilityTest extends SAITester
     }
 
     /**
-     * Apache Cassandra 6.0 nodes get the operators they share with us, but none of the other DataStax-only features,
-     * nor the negations they evaluate with three-valued logic, and nodes on a DataStax 5.0-based version get everything
-     * but BETWEEN, which they don't know.
+     * Negations can go only to versions that evaluate them as the coordinator does, and BETWEEN only to 6.0.
      */
     @Test
     public void testFiltersForApache60AndDataStax50() throws Throwable
@@ -279,7 +318,8 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         String orderBy = "SELECT * FROM %s ORDER BY n LIMIT 1";
         String geoDistance = "SELECT * FROM %s WHERE GEO_DISTANCE(vec, [1, 1]) < 1000";
 
-        for (String query : new String[]{ between })
+        boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
+        for (String query : threeValued ? new String[]{ between, notContains, notContainsKey } : new String[]{ between })
         {
             RowFilter filter = rowFilter(query);
             assertThat(filter.unsupportedFeature(MessagingService.VERSION_60)).as(query).isNull();
@@ -298,9 +338,11 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         apache60Features.put(orderBy, "ORDER BY on a non-clustering column");
         apache60Features.put(geoDistance, "GEO_DISTANCE");
         apache60Features.put("SELECT * FROM %s WHERE m['a'] > 1", "The > operator on a map entry");
-        // Apache Cassandra 6.0 nodes evaluate negations with three-valued logic
-        apache60Features.put(notContains, String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS operator"));
-        apache60Features.put(notContainsKey, String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS KEY operator"));
+        if (!threeValued)
+        {
+            apache60Features.put(notContains, String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS operator"));
+            apache60Features.put(notContainsKey, String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS KEY operator"));
+        }
         for (Map.Entry<String, String> entry : apache60Features.entrySet())
         {
             RowFilter filter = rowFilter(entry.getKey());
@@ -313,7 +355,12 @@ public class RowFilterPeerCompatibilityTest extends SAITester
 
         for (int version : new int[]{ MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_21 })
         {
-            for (String query : new String[]{ notContains, notContainsKey, or, orderBy, geoDistance })
+            if (threeValued)
+            {
+                for (String query : new String[]{ notContains, notContainsKey })
+                    assertThatThrownBy(() -> serialize(rowFilter(query), version)).isInstanceOf(IncompatibleMessagingVersionException.class);
+            }
+            for (String query : threeValued ? new String[]{ or, orderBy, geoDistance } : new String[]{ notContains, notContainsKey, or, orderBy, geoDistance })
             {
                 RowFilter filter = rowFilter(query);
                 assertThat(filter.unsupportedFeature(version)).as(query).isNull();

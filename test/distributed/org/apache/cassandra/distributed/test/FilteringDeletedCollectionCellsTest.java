@@ -41,7 +41,21 @@ public class FilteringDeletedCollectionCellsTest extends TestBaseImpl
     @Test
     public void testDeletedCollectionCellsAtAllConsistencyLevels() throws Throwable
     {
-        try (Cluster cluster = init(Cluster.build(2).withConfig(config -> config.set("hinted_handoff_enabled", false)).start()))
+        checkDeletedCollectionCells("HCD_2");
+    }
+
+    @Test
+    public void testDeletedCollectionCellsWithThreeValuedNegations() throws Throwable
+    {
+        checkDeletedCollectionCells("NONE");
+    }
+
+    private static void checkDeletedCollectionCells(String mode) throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(2)
+                                           .withConfig(config -> config.set("hinted_handoff_enabled", false)
+                                                                       .set("storage_compatibility_mode", mode))
+                                           .start()))
         {
             String columns = "s text%1$s, sl list<text>%1$s, ss set<text>%1$s, sm map<text, text>%1$s";
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.st (pk int, ck int, v int, " + String.format(columns, " static") +

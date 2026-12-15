@@ -813,10 +813,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         assert predicate.getOp()== Expression.Op.NOT_EQ : "Only inequality predicate is expected";
 
-        // A map entry inequality, m[k] != v, is satisfied by the rows whose map doesn't have the entry, including the
-        // rows whose map has no entry at all, which no range of entries can find. So, like NOT CONTAINS, it is
-        // served by all the keys of the index, which post-filtering then checks (see IndexContext#getNonEqIterator
-        // and IndexContext#canSubtractMatches).
+        // A map entry inequality can match a missing entry in the older modes. As for NOT CONTAINS,
+        // scan the keys and check the coordinator's restriction on each candidate row.
         if (predicate.context.indexesCollectionElements())
         {
             long matchingRowCount = Math.min(estimateMatchingRowCount(predicate, scope), planFactory.tableMetrics.rows);

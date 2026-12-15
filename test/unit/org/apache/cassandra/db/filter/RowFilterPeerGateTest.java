@@ -54,6 +54,7 @@ import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
@@ -191,18 +192,27 @@ public class RowFilterPeerGateTest extends CQLTester
             assertFeature(table, restrictions, MessagingService.VERSION_DS_21, false, null);
             assertFeature(table, restrictions, MessagingService.VERSION_DS_30, true, null);
         }
+        boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
         for (String restrictions : new String[]{ "m[1] > 0 AND m[1] != 2", "m[1] > 0 AND m NOT CONTAINS 3",
                                                  "m[1] > 0 AND m[2] > 0", "m[1] > 0 OR m NOT CONTAINS KEY 2",
                                                  "m[1] > 0 AND m[2] < 5 AND m[3] >= 1 AND s CONTAINS 1",
                                                  "m[1] > 0 AND s CONTAINS 1" })
-            assertFeature(table, restrictions, MessagingService.VERSION_DS_21, true, null);
+        {
+            String feature = null;
+            if (threeValued && restrictions.contains("!="))
+                feature = String.format(RowFilter.NEGATION_SEMANTICS, "The != operator on a map entry");
+            else if (threeValued && restrictions.contains("NOT CONTAINS"))
+                feature = String.format(RowFilter.NEGATION_SEMANTICS, restrictions.contains("KEY") ? "The NOT CONTAINS KEY operator" : "The NOT CONTAINS operator");
+            assertFeature(table, restrictions, MessagingService.VERSION_DS_21, true, feature);
+        }
 
         String notContains = String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS operator");
         String notContainsKey = String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS KEY operator");
-        assertFeature(table, "s NOT CONTAINS 1", MessagingService.VERSION_60, false, notContains);
-        assertFeature(table, "m NOT CONTAINS KEY 1", MessagingService.VERSION_60, false, notContainsKey);
-        assertFeature(table, "s NOT CONTAINS 1", MessagingService.VERSION_DS_21, false, null);
-        assertFeature(table, "m[1] != 1", MessagingService.VERSION_DS_21, false, null);
+        assertFeature(table, "s NOT CONTAINS 1", MessagingService.VERSION_60, false, threeValued ? null : notContains);
+        assertFeature(table, "m NOT CONTAINS KEY 1", MessagingService.VERSION_60, false, threeValued ? null : notContainsKey);
+        assertFeature(table, "s NOT CONTAINS 1", MessagingService.VERSION_DS_21, false, threeValued ? notContains : null);
+        assertFeature(table, "m[1] != 1", MessagingService.VERSION_DS_21, false,
+                      threeValued ? String.format(RowFilter.NEGATION_SEMANTICS, "The != operator on a map entry") : null);
     }
 
     /**
@@ -253,14 +263,18 @@ public class RowFilterPeerGateTest extends CQLTester
 
         String analyzedNotContains = String.format(RowFilter.ANALYZED_NEGATION, "The NOT CONTAINS operator");
         String analyzedNotContainsKey = String.format(RowFilter.ANALYZED_NEGATION, "The NOT CONTAINS KEY operator");
+        boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
         String mapEntryNotEqual = "The != operator on a map entry";
+        assertFeature(keyTable, "fm[1] != 1", MessagingService.VERSION_DS_21, false,
+                      threeValued ? String.format(RowFilter.NEGATION_SEMANTICS, mapEntryNotEqual) : null);
         assertFeature(table, "s NOT CONTAINS 'foo'", version, false, analyzedNotContains);
         assertFeature(table, "mk NOT CONTAINS KEY 'foo'", version, false, analyzedNotContainsKey);
         assertFeature(keyTable, "fm NOT CONTAINS KEY 1", version, false, null);
         assertFeature(keyTable, "fm NOT CONTAINS KEY 1", version, true,
-                      String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS KEY operator"));
-        assertFeature(table, "m[1] != 1", version, false, mapEntryNotEqual);
-        assertFeature(table, "s NOT CONTAINS 'foo'", MessagingService.VERSION_DS_21, false, null);
+                      threeValued ? null : String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS KEY operator"));
+        assertFeature(table, "m[1] != 1", version, false, threeValued ? null : mapEntryNotEqual);
+        assertFeature(table, "s NOT CONTAINS 'foo'", MessagingService.VERSION_DS_21, false,
+                      threeValued ? String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS operator") : null);
     }
 
     /**
@@ -319,7 +333,10 @@ public class RowFilterPeerGateTest extends CQLTester
         assertFeature(table, "ip != '1.2.3.4'", MessagingService.VERSION_60, true, null);
         assertFeature(table, "fs CONTAINS '1.2.3.4'", MessagingService.VERSION_60, true, RowFilter.SAI_INET_RESTRICTION);
         assertFeature(table, "fs CONTAINS '1.2.3.4'", MessagingService.VERSION_DS_30, true, null);
-        assertFeature(table, "ips NOT CONTAINS '1.2.3.4'", MessagingService.VERSION_DS_21, true, RowFilter.SAI_INET_RESTRICTION);
+        assertFeature(table, "ips NOT CONTAINS '1.2.3.4'", MessagingService.VERSION_DS_21, true,
+                      StorageCompatibilityMode.current().threeValuedNegations()
+                      ? String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS operator")
+                      : RowFilter.SAI_INET_RESTRICTION);
 
         assertFeature(table, "ip BETWEEN '1.0.0.0' AND '1.2.3.4'", MessagingService.VERSION_60, true, RowFilter.SAI_INET_RESTRICTION);
         assertFeature(table, "ip BETWEEN '1.0.0.0' AND '1.2.3.4'", MessagingService.VERSION_60, false, null);

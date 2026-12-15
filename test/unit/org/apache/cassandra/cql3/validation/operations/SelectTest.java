@@ -32,6 +32,7 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.internal.CassandraIndex;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.utils.ByteBufferUtil.EMPTY_BYTE_BUFFER;
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
@@ -1456,14 +1457,21 @@ public class SelectTest extends CQLTester
             assertRows(execute("SELECT * FROM %s WHERE e[1] = 6 ALLOW FILTERING"),
                        row(1, 2, list(1, 6), set(2, 12), map(1, 6)));
 
-            assertRows(execute("SELECT * FROM %s WHERE e[1] != 6 ALLOW FILTERING"),
-                       row(1, 3, list(3, 2), set(6, 4), map(3, 2)),
-                       row(1, 4, list(1, 2), set(2, 4), map(1, 2)),
-                       row(2, 3, list(3, 6), set(6, 12), map(3, 6)));
+            if (StorageCompatibilityMode.current().threeValuedNegations())
+                assertRows(execute("SELECT * FROM %s WHERE e[1] != 6 ALLOW FILTERING"),
+                           row(1, 4, list(1, 2), set(2, 4), map(1, 2)));
+            else
+                assertRows(execute("SELECT * FROM %s WHERE e[1] != 6 ALLOW FILTERING"),
+                           row(1, 3, list(3, 2), set(6, 4), map(3, 2)),
+                           row(1, 4, list(1, 2), set(2, 4), map(1, 2)),
+                           row(2, 3, list(3, 6), set(6, 12), map(3, 6)));
 
-            assertRows(execute("SELECT * FROM %s WHERE e[1] != 6 AND e[3] != 2 ALLOW FILTERING"),
-                       row(1, 4, list(1, 2), set(2, 4), map(1, 2)),
-                       row(2, 3, list(3, 6), set(6, 12), map(3, 6)));
+            if (StorageCompatibilityMode.current().threeValuedNegations())
+                assertEmpty(execute("SELECT * FROM %s WHERE e[1] != 6 AND e[3] != 2 ALLOW FILTERING"));
+            else
+                assertRows(execute("SELECT * FROM %s WHERE e[1] != 6 AND e[3] != 2 ALLOW FILTERING"),
+                           row(1, 4, list(1, 2), set(2, 4), map(1, 2)),
+                           row(2, 3, list(3, 6), set(6, 12), map(3, 6)));
 
             assertEmpty(execute("SELECT * FROM %s WHERE e[1] = 6 AND e[3] = 2 ALLOW FILTERING"));
 
@@ -1684,10 +1692,14 @@ public class SelectTest extends CQLTester
             assertRows(execute("SELECT * FROM %s WHERE e[1] = 6 ALLOW FILTERING"),
                        row(1, 2, list(1, 6), set(2, 12), map(1, 6)));
 
-            assertRows(execute("SELECT * FROM %s WHERE e[1] != 6 ALLOW FILTERING"),
-                       row(1, 3, list(3, 2), set(6, 4), map(3, 2)),
-                       row(1, 4, list(1, 2), set(2, 4), map(1, 2)),
-                       row(2, 3, list(3, 6), set(6, 12), map(3, 6)));
+            if (StorageCompatibilityMode.current().threeValuedNegations())
+                assertRows(execute("SELECT * FROM %s WHERE e[1] != 6 ALLOW FILTERING"),
+                           row(1, 4, list(1, 2), set(2, 4), map(1, 2)));
+            else
+                assertRows(execute("SELECT * FROM %s WHERE e[1] != 6 ALLOW FILTERING"),
+                           row(1, 3, list(3, 2), set(6, 4), map(3, 2)),
+                           row(1, 4, list(1, 2), set(2, 4), map(1, 2)),
+                           row(2, 3, list(3, 6), set(6, 12), map(3, 6)));
 
             assertRows(execute("SELECT * FROM %s WHERE e CONTAINS KEY 1 AND e CONTAINS 2 ALLOW FILTERING"),
                        row(1, 4, list(1, 2), set(2, 4), map(1, 2)));
@@ -1790,17 +1802,21 @@ public class SelectTest extends CQLTester
     {
         createTableWithMissingCollections();
 
+        boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
+        Object[][] multiCell = threeValued ? new Object[][]{ row(2) } : new Object[][]{ row(2), row(3), row(4) };
+        Object[][] frozen = threeValued ? new Object[][]{ row(2), row(4) } : multiCell;
+        Object[][] entry = threeValued ? new Object[][]{ row(1) } : new Object[][]{ row(1), row(2), row(3), row(4) };
         beforeAndAfterFlush(() -> {
             for (String column : new String[]{ "l", "s", "m", "fl", "fs", "fm" })
                 assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE " + column + " NOT CONTAINS 1 ALLOW FILTERING"),
-                                        row(2), row(3), row(4));
+                                        column.startsWith("f") ? frozen : multiCell);
 
             for (String column : new String[]{ "m", "fm" })
             {
                 assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE " + column + " NOT CONTAINS KEY 1 ALLOW FILTERING"),
-                                        row(2), row(3), row(4));
+                                        column.startsWith("f") ? frozen : multiCell);
                 assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE " + column + "[1] != 2 ALLOW FILTERING"),
-                                        row(1), row(2), row(3), row(4));
+                                        entry);
             }
         });
     }
@@ -3485,10 +3501,12 @@ public class SelectTest extends CQLTester
         execute("INSERT INTO %s (k, v, l, s, m) VALUES (1, 1, [4, 5],    {'d'},      {'a' : 1, 'b' : 3})");
         execute("INSERT INTO %s (k, v, l, s, m) VALUES (1, 2, null,      null,       null)");
 
+        boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
         beforeAndAfterFlush(() -> {
             // lists
             assertRows(execute("SELECT k, v FROM %s WHERE l CONTAINS 1 ALLOW FILTERING"), row(1, 0), row(0, 0), row(0, 2));
-            assertRows(execute("SELECT k, v FROM %s WHERE l NOT CONTAINS 4 ALLOW FILTERING"), row(1, 2), row(0, 0), row(0, 2));
+            assertRows(execute("SELECT k, v FROM %s WHERE l NOT CONTAINS 4 ALLOW FILTERING"),
+                       threeValued ? new Object[][]{ row(0, 0), row(0, 2) } : new Object[][]{ row(1, 2), row(0, 0), row(0, 2) });
             assertRows(execute("SELECT k, v FROM %s WHERE k = 0 AND l CONTAINS 1 ALLOW FILTERING"), row(0, 0), row(0, 2));
             assertRows(execute("SELECT k, v FROM %s WHERE k = 0 AND l NOT CONTAINS 4 ALLOW FILTERING"), row(0, 0), row(0, 2));
             assertRows(execute("SELECT k, v FROM %s WHERE l CONTAINS 2 ALLOW FILTERING"), row(1, 0), row(0, 0));
@@ -3496,24 +3514,29 @@ public class SelectTest extends CQLTester
 
             // sets
             assertRows(execute("SELECT k, v FROM %s WHERE s CONTAINS 'a' ALLOW FILTERING" ), row(0, 0), row(0, 2));
-            assertRowsIgnoringOrder(execute("SELECT k, v FROM %s WHERE s NOT CONTAINS 'a' ALLOW FILTERING" ),  row(1, 2), row(0, 1), row(1, 0), row(1, 1));
+            assertRowsIgnoringOrder(execute("SELECT k, v FROM %s WHERE s NOT CONTAINS 'a' ALLOW FILTERING" ),
+                       threeValued ? new Object[][]{ row(0, 1), row(1, 1) } : new Object[][]{ row(1, 2), row(0, 1), row(1, 0), row(1, 1) });
             assertRows(execute("SELECT k, v FROM %s WHERE k = 0 AND s CONTAINS 'a' ALLOW FILTERING"), row(0, 0), row(0, 2));
             assertRows(execute("SELECT k, v FROM %s WHERE k = 0 AND s NOT CONTAINS 'a' ALLOW FILTERING" ), row(0, 1));
             assertRows(execute("SELECT k, v FROM %s WHERE s CONTAINS 'd' ALLOW FILTERING"), row(1, 1));
             assertEmpty(execute("SELECT k, v FROM %s  WHERE s CONTAINS 'e' ALLOW FILTERING"));
-            assertRows(execute("SELECT k, v FROM %s  WHERE s NOT CONTAINS 'a' AND s NOT CONTAINS 'c' ALLOW FILTERING"), row(1, 0), row(1, 1), row(1, 2));
+            assertRows(execute("SELECT k, v FROM %s  WHERE s NOT CONTAINS 'a' AND s NOT CONTAINS 'c' ALLOW FILTERING"),
+                       threeValued ? new Object[][]{ row(1, 1) } : new Object[][]{ row(1, 0), row(1, 1), row(1, 2) });
 
             // maps
             assertRows(execute("SELECT k, v FROM %s WHERE m CONTAINS 1 ALLOW FILTERING"), row(1, 0), row(1, 1), row(0, 0), row(0, 1));
-            assertRows(execute("SELECT k, v FROM %s WHERE m NOT CONTAINS 1 ALLOW FILTERING"), row(1, 2), row(0, 2));
+            assertRows(execute("SELECT k, v FROM %s WHERE m NOT CONTAINS 1 ALLOW FILTERING"),
+                       threeValued ? new Object[][]{ row(0, 2) } : new Object[][]{ row(1, 2), row(0, 2) });
             assertRows(execute("SELECT k, v FROM %s WHERE k = 0 AND m CONTAINS 1 ALLOW FILTERING"), row(0, 0), row(0, 1));
             assertRows(execute("SELECT k, v FROM %s WHERE k = 0 AND m NOT CONTAINS 1 ALLOW FILTERING"), row(0, 2));
             assertRows(execute("SELECT k, v FROM %s WHERE m CONTAINS 2 ALLOW FILTERING"), row(0, 1));
             assertEmpty(execute("SELECT k, v FROM %s  WHERE m CONTAINS 4 ALLOW FILTERING"));
-            assertRows(execute("SELECT k, v FROM %s  WHERE m NOT CONTAINS 1 AND m NOT CONTAINS 3 ALLOW FILTERING"), row(1, 2));
+            assertRows(execute("SELECT k, v FROM %s  WHERE m NOT CONTAINS 1 AND m NOT CONTAINS 3 ALLOW FILTERING"),
+                       threeValued ? new Object[0][] : new Object[][]{ row(1, 2) });
 
             assertRows(execute("SELECT k, v FROM %s WHERE m CONTAINS KEY 'a' ALLOW FILTERING"), row(1, 1), row(0, 0), row(0, 1));
-            assertRows(execute("SELECT k, v FROM %s WHERE m NOT CONTAINS KEY 'a' ALLOW FILTERING"), row(1, 0), row(1, 2), row(0, 2));
+            assertRows(execute("SELECT k, v FROM %s WHERE m NOT CONTAINS KEY 'a' ALLOW FILTERING"),
+                       threeValued ? new Object[][]{ row(1, 0), row(0, 2) } : new Object[][]{ row(1, 0), row(1, 2), row(0, 2) });
             assertRows(execute("SELECT k, v FROM %s WHERE k = 0 AND m CONTAINS KEY 'a' ALLOW FILTERING"), row(0, 0), row(0, 1));
             assertRows(execute("SELECT k, v FROM %s WHERE k = 0 AND m NOT CONTAINS KEY 'a' ALLOW FILTERING"), row(0, 2));
             assertRows(execute("SELECT k, v FROM %s WHERE k = 0 AND m CONTAINS KEY 'c' ALLOW FILTERING"), row(0, 2));
@@ -3713,8 +3736,11 @@ public class SelectTest extends CQLTester
         execute("INSERT INTO %s (fm, v) VALUES ({2: 2}, 1)");
         beforeAndAfterFlush(() -> {
             assertRows(execute("SELECT fm FROM %s WHERE fm[1] = 2 ALLOW FILTERING"), row(map(1, 2)));
-            assertRowsIgnoringOrder(execute("SELECT fm FROM %s WHERE fm[1] != 2 ALLOW FILTERING"),
-                                    row(map(1, 1)), row(map(2, 2)));
+            if (StorageCompatibilityMode.current().threeValuedNegations())
+                assertRows(execute("SELECT fm FROM %s WHERE fm[1] != 2 ALLOW FILTERING"), row(map(1, 1)));
+            else
+                assertRowsIgnoringOrder(execute("SELECT fm FROM %s WHERE fm[1] != 2 ALLOW FILTERING"),
+                                        row(map(1, 1)), row(map(2, 2)));
             assertRows(execute("SELECT fm FROM %s WHERE fm[1] > 1 ALLOW FILTERING"), row(map(1, 2)));
             assertRows(execute("SELECT fm FROM %s WHERE v = 0 AND fm[1] = 1 ALLOW FILTERING"), row(map(1, 1)));
             assertRows(execute("SELECT fm FROM %s WHERE v = 0 AND fm[1] != 1 ALLOW FILTERING"), row(map(1, 2)));

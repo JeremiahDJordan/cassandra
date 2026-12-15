@@ -25,6 +25,7 @@ import org.junit.Test;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.statements.SelectOptions;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -52,6 +53,20 @@ public class AccordDataStaxReadFeaturesTest extends CQLTester
         .hasMessageContaining(String.format(RowFilter.ACCORD_UNSUPPORTED_FEATURE_ERROR, SelectOptions.OPTIMIZER_OPTIONS));
         assertThatThrownBy(() -> exec("SELECT k FROM %s WHERE v = 1 OR v = 2"))
         .hasMessageContaining(String.format(RowFilter.ACCORD_UNSUPPORTED_FEATURE_ERROR, "The OR operator"));
+    }
+
+    @Test
+    public void testThreeValuedNegations()
+    {
+        withStorageCompatibilityMode(StorageCompatibilityMode.NONE, () -> {
+            createTable("CREATE TABLE %s (k int, c int, s set<int>, m map<int, int>, PRIMARY KEY (k, c)) WITH transactional_mode = 'full'");
+            exec("INSERT INTO %s (k, c, m) VALUES (0, 0, {2:2})");
+            exec("INSERT INTO %s (k, c, s, m) VALUES (0, 1, {2}, {1:2})");
+            exec("INSERT INTO %s (k, c, s, m) VALUES (0, 2, {1}, {1:1})");
+            assertRowsNet(exec("SELECT c FROM %s WHERE k = 0 AND s NOT CONTAINS 1 ALLOW FILTERING"), row(1));
+            assertRowsNet(exec("SELECT c FROM %s WHERE k = 0 AND m[1] != 1 ALLOW FILTERING"), row(1));
+            return null;
+        });
     }
 
     private ResultSet exec(String query)

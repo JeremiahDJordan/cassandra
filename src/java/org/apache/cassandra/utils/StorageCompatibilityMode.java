@@ -104,6 +104,12 @@ public enum StorageCompatibilityMode
         return DatabaseDescriptor.getStorageCompatibilityMode();
     }
 
+    /** Whether a negated collection or map entry restriction needs a live collection or entry (CASSANDRA-18584). */
+    public boolean threeValuedNegations()
+    {
+        return !isBefore(6);
+    }
+
     public boolean disabled()
     {
         return this == NONE;

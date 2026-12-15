@@ -255,6 +255,11 @@ public class Operation
                         }
                     }
                 }
+
+                // Index terms alone cannot distinguish an absent entry from a different entry, or a missing
+                // collection from an empty frozen one. Check the original restriction on the candidate row.
+                if (e.threeValuedNegation())
+                    Iterables.getLast(perColumn).rowFilter = e;
             }
             finally
             {

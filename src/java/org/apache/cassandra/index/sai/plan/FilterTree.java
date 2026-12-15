@@ -272,9 +272,9 @@ public class FilterTree
 
     private static boolean isSatisfiedBy(DecoratedKey key, Row row, ColumnMetadata column, Expression filter, long now)
     {
-        if (filter.unindexed != null)
+        if (filter.rowFilter != null)
         {
-            return row != null && filter.unindexed.isSatisfiedBy(filter.context.columnFamilyStore().metadata(), key, row, now);
+            return row != null && filter.rowFilter.isSatisfiedBy(filter.context.columnFamilyStore().metadata(), key, row, now);
         }
 
         if (filter.context.indexesCollectionElements())

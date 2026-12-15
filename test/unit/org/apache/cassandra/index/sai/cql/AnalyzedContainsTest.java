@@ -26,6 +26,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertTrue;
 
@@ -114,7 +115,7 @@ public class AnalyzedContainsTest extends SAITester
             String c = "v " + contains + " 'Johann Strauss'";
             String n = "v " + notContains + " 'Johann Strauss'";
             Set<Integer> matching = keys(1, 4);
-            Set<Integer> others = keys(2, 3, 5, 6, 7, 8);
+            Set<Integer> others = StorageCompatibilityMode.current().threeValuedNegations() ? keys(2, 3, 5, 6, 8) : keys(2, 3, 5, 6, 7, 8);
             String ann = " ORDER BY vec ANN OF [1.0, 1.0] LIMIT 20";
             String bm25 = " ORDER BY t BM25 OF 'word' LIMIT 20";
             for (boolean internal : new boolean[]{ true, false })

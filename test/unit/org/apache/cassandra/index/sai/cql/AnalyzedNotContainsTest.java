@@ -25,6 +25,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -103,8 +104,8 @@ public class AnalyzedNotContainsTest extends SAITester
             if (source.equals("sstable"))
                 flush();
             assertEquals(source, "[1]", select("SELECT k FROM %s WHERE v CONTAINS KEY 'johann'").toString());
-            assertEquals(source, "[2, 3]", select("SELECT k FROM %s WHERE v NOT CONTAINS KEY 'johann'").toString());
-            assertEquals(source, "[2, 3]", select("SELECT k FROM %s WHERE v NOT CONTAINS KEY 'johann' ALLOW FILTERING").toString());
+            assertEquals(source, StorageCompatibilityMode.current().threeValuedNegations() ? "[2]" : "[2, 3]", select("SELECT k FROM %s WHERE v NOT CONTAINS KEY 'johann'").toString());
+            assertEquals(source, StorageCompatibilityMode.current().threeValuedNegations() ? "[2]" : "[2, 3]", select("SELECT k FROM %s WHERE v NOT CONTAINS KEY 'johann' ALLOW FILTERING").toString());
         }
     }
 
@@ -118,13 +119,15 @@ public class AnalyzedNotContainsTest extends SAITester
         for (int i = 0; i < ELEMENTS.length; i++)
         {
             int k = i + 1;
-            all.add(k);
+            if (ELEMENTS[i].length != 0 || !StorageCompatibilityMode.current().threeValuedNegations())
+                all.add(k);
             if (ELEMENTS[i].length == 0)
                 execute("INSERT INTO %s (k, x) VALUES (?, 0)", k);
             else
                 execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, maker.apply(ELEMENTS[i]));
         }
 
+        boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
         List<String> failures = new ArrayList<>();
         for (String source : new String[]{ "memtable", "sstable" })
         {
@@ -145,13 +148,13 @@ public class AnalyzedNotContainsTest extends SAITester
 
             // A row matches if one of its elements holds both words
             check(failures, source, "SELECT k FROM %s WHERE v " + contains + " 'Johann Strauss'", "[1, 4]");
-            check(failures, source, "SELECT k FROM %s WHERE v " + notContains + " 'Johann Strauss'", "[2, 3, 5, 6, 7]");
-            check(failures, source, "SELECT k FROM %s WHERE v " + notContains + " 'johann johann'", "[5, 6, 7]");
-            check(failures, source, "SELECT k FROM %s WHERE v " + notContains + " 'Johann'", "[5, 6, 7]");
-            check(failures, source, "SELECT k FROM %s WHERE v " + notContains + " 'Johann Sebastian Bach'", "[1, 3, 4, 5, 6, 7]");
+            check(failures, source, "SELECT k FROM %s WHERE v " + notContains + " 'Johann Strauss'", threeValued ? "[2, 3, 5, 6]" : "[2, 3, 5, 6, 7]");
+            check(failures, source, "SELECT k FROM %s WHERE v " + notContains + " 'johann johann'", threeValued ? "[5, 6]" : "[5, 6, 7]");
+            check(failures, source, "SELECT k FROM %s WHERE v " + notContains + " 'Johann'", threeValued ? "[5, 6]" : "[5, 6, 7]");
+            check(failures, source, "SELECT k FROM %s WHERE v " + notContains + " 'Johann Sebastian Bach'", threeValued ? "[1, 3, 4, 5, 6]" : "[1, 3, 4, 5, 6, 7]");
             // The analyzer makes no term of '': no element holds it, even the empty one, which has no term either
             check(failures, source, "SELECT k FROM %s WHERE v " + contains + " ''", "[]");
-            check(failures, source, "SELECT k FROM %s WHERE v " + notContains + " ''", "[1, 2, 3, 4, 5, 6, 7]");
+            check(failures, source, "SELECT k FROM %s WHERE v " + notContains + " ''", threeValued ? "[1, 2, 3, 4, 5, 6]" : "[1, 2, 3, 4, 5, 6, 7]");
         }
         assertTrue(String.format("%d failures for %s:%n%s", failures.size(), type, String.join("\n", failures)), failures.isEmpty());
     }

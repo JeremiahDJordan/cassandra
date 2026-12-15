@@ -30,6 +30,7 @@ import org.junit.runners.Parameterized;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
@@ -95,82 +96,82 @@ public class StaticFilterRowSelectionCasesTest extends TestBaseImpl
     }
 
     /**
-     * Each case: a name, the restriction, the clusterings of the rows expected, then the writes, each prefixed with the
-     * nodes that have it.
+     * Each case gives the name, restriction, expected clusterings before and after the switch to three-valued
+     * logic, then the writes, each prefixed with the nodes that have it.
      */
     private static final String[][] CASES = {
         // identical static rows; a row whose columns are on two replicas that return nothing, deleted on the third
-        { "X1", "st = 5 AND v = 1 AND w = 1", "2",
+        { "X1", "st = 5 AND v = 1 AND w = 1", "2", "2",
           ST5_ALL, "1: " + set("v = 1", 1, 1), "2: " + set("w = 1", 1, 1), "3: " + del(1, 2), "3: " + full(2, 1) },
-        { "X1b", "(st = 5 AND v = 1 AND w = 1) OR v = 9", "2",
+        { "X1b", "(st = 5 AND v = 1 AND w = 1) OR v = 9", "2", "2",
           ST5_ALL, "1: " + set("v = 1", 1, 1), "2: " + set("w = 1", 1, 1), "3: " + del(1, 2), "3: " + full(2, 1) },
-        { "X1c", "st = 5 AND r CONTAINS 1 AND r CONTAINS 2", "2",
+        { "X1c", "st = 5 AND r CONTAINS 1 AND r CONTAINS 2", "2", "2",
           ST5_ALL, "1: " + set("r = r + {1}", 1, 1), "2: " + set("r = r + {2}", 1, 1), "3: " + del(1, 2),
           "3: " + full(2, 1) },
-        { "X1e", "st = 5 AND v = 1 AND w = 1", "2",
+        { "X1e", "st = 5 AND v = 1 AND w = 1", "2", "2",
           ST5_ALL, "1: " + set("v = 1", 1, 1), "2: " + set("w = 1", 1, 1),
           "3: DELETE FROM %s USING TIMESTAMP 2 WHERE pk = $PK AND ck <= 1",
           "3: " + full(2, 1) },
-        { "X1f", "st = 5 AND v = 1 AND w = 1", "2",
+        { "X1f", "st = 5 AND v = 1 AND w = 1", "2", "2",
           "12: INSERT INTO %s (pk, st, sx) VALUES ($PK, 5, 1) USING TIMESTAMP 1", "3: INSERT INTO %s (pk, st, sx) VALUES ($PK, 5, 2) USING TIMESTAMP 2",
           "1: " + set("v = 1", 1, 1), "2: " + set("w = 1", 1, 1), "3: " + del(1, 2), "3: " + full(2, 1) },
         // one replica returns nothing; another's returned deletion removes what kept its row from matching; the third
         // has the row's deletion
-        { "X2", "st = 5 AND v = 1 AND r NOT CONTAINS 3", "2",
+        { "X2", "st = 5 AND v = 1 AND r NOT CONTAINS 3", "2", "2",
           "1: " + set("r = {3}", 1, 1), "1: " + set("v = 1", 1, 5), "2: " + PARTITION_DELETION, "123: " + st(5, 3),
           "23: " + full(2, 3), "3: " + del(1, 6) },
-        { "X2b", "st = 5 AND v = 1 AND r NOT CONTAINS 3", "2",
+        { "X2b", "st = 5 AND v = 1 AND r NOT CONTAINS 3", "2", "2",
           ST5_ALL, "1: " + set("r = {3}", 1, 1), "1: " + set("v = 1", 1, 5),
           "2: DELETE FROM %s USING TIMESTAMP 2 WHERE pk = $PK AND ck <= 1",
           "23: " + full(2, 3), "3: " + del(1, 6) },
         // two replica states only: node 1 missed a partition (or range) deletion, a row, and the deletion of another row
-        { "X2d", "st = 5 AND v = 1 AND r NOT CONTAINS 3", "2",
+        { "X2d", "st = 5 AND v = 1 AND r NOT CONTAINS 3", "2", "2",
           "123: " + set("r = {3}", 1, 1), "23: " + PARTITION_DELETION, "123: " + st(5, 3), "23: " + full(2, 3),
           "123: " + set("v = 1", 1, 5), "23: " + del(1, 6) },
-        { "X2e", "st = 5 AND v = 1 AND r NOT CONTAINS 3", "2",
+        { "X2e", "st = 5 AND v = 1 AND r NOT CONTAINS 3", "2", "2",
           ST5_ALL, "123: " + set("r = {3}", 1, 1), "23: DELETE FROM %s USING TIMESTAMP 2 WHERE pk = $PK AND ck <= 1",
           "23: " + full(2, 3), "123: " + set("v = 1", 1, 5), "23: " + del(1, 6) },
-        { "X2f", "(st = 5 AND v = 1 AND r NOT CONTAINS 3) OR v = 9", "2",
+        { "X2f", "(st = 5 AND v = 1 AND r NOT CONTAINS 3) OR v = 9", "2", "2",
           "123: " + set("r = {3}", 1, 1), "23: " + PARTITION_DELETION, "123: " + st(5, 3), "23: " + full(2, 3),
           "123: " + set("v = 1", 1, 5), "23: " + del(1, 6) },
         // the deletion that makes the row match is on a second replica that returns nothing
-        { "X3", "st = 5 AND v = 1 AND r NOT CONTAINS 3", "2",
+        { "X3", "st = 5 AND v = 1 AND r NOT CONTAINS 3", "2", "2",
           ST5_ALL, "1: " + set("r = {3}", 1, 1), "1: " + set("v = 1", 1, 5),
           "2: DELETE r FROM %s USING TIMESTAMP 2 WHERE pk = $PK AND ck = 1",
           "3: " + full(2, 1), "3: " + del(1, 6) },
-        { "X6", "st = 5 AND v = 1 AND w != 3", "2",
+        { "X6", "st = 5 AND v = 1 AND w != 3", "2", "2",
           ST5_ALL, "1: " + set("w = 3", 1, 1), "1: " + set("v = 1", 1, 5),
           "2: DELETE w FROM %s USING TIMESTAMP 2 WHERE pk = $PK AND ck = 1",
           "3: " + full(2, 1), "3: " + del(1, 6) },
-        { "X7", "st = 5 AND v = 1 AND w = 1", "2",
+        { "X7", "st = 5 AND v = 1 AND w = 1", "2", "2",
           ST5_ALL, "1: " + set("v = 1, w = 3", 1, 1), "2: " + set("w = 1", 1, 2), "3: " + full(2, 1),
           "3: " + del(1, 6) },
         // a row that one replica returned, shadowed in the first merge by another's partition deletion; the replica that
         // returns nothing has a newer version of it, and the replica with the partition deletion has its deletion
-        { "X8", "st = 5 AND v = 1", "2",
+        { "X8", "st = 5 AND v = 1", "2", "2",
           "1: " + row(1, 1, 1), "2: " + PARTITION_DELETION, "12: " + st(5, 3), "3: " + ST0, "3: " + set("v = 1", 1, 5),
           "2: " + row(2, 1, 3), "2: " + del(1, 6) },
-        { "X8b", "st = 5 AND v = 1", "1,2",
+        { "X8b", "st = 5 AND v = 1", "1,2", "1,2",
           "1: " + row(1, 1, 1), "2: " + PARTITION_DELETION, "12: " + st(5, 3), "3: " + ST0, "3: " + set("v = 1", 1, 5),
           "2: " + row(2, 1, 3) },
         // the replicas that the empty merged static row makes silent, with the row split between them
-        { "H2o", "sr NOT CONTAINS 3 AND v = 1 AND w = 1", "3",
+        { "H2o", "sr NOT CONTAINS 3 AND v = 1 AND w = 1", "3", "",
           "12: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "1: " + set("v = 1", 1, 3), "2: " + set("w = 1", 1, 3),
           "3: " + PARTITION_DELETION, "3: " + full(3, 3), "3: " + del(1, 4) },
         // a replica that lacks the matching rows, and static rows that differ, read in both orders
-        { "X11", "st = 5 AND v = 1", "1,2",
+        { "X11", "st = 5 AND v = 1", "1,2", "1,2",
           ST5_ALL, "12: " + row(1, 1, 1), "12: " + row(2, 1, 1), "3: " + row(3, 2, 1), "3: " + row(4, 2, 1),
           "3: " + row(5, 2, 1) },
-        { "X12", "st = 5 OR v = 1", "2,4",
+        { "X12", "st = 5 OR v = 1", "2,4", "2,4",
           "1: " + ST0, "1: " + row(1, 1, 1), "1: " + row(3, 2, 1), "23: " + st(7, 2), "23: " + del(1, 2), "23: " + row(2, 1, 1), "23: " + row(4, 1, 1) },
-        { "X13", "st = 5 OR v = 1", "3,5",
+        { "X13", "st = 5 OR v = 1", "3,5", "3,5",
           "1: INSERT INTO %s (pk, st, sx) VALUES ($PK, 5, 1) USING TIMESTAMP 1", "1: " + row(1, 2, 1), "1: " + row(2, 1, 1), "1: " + row(4, 2, 1),
           "23: " + st(0, 2), "23: " + del(2, 3), "23: " + row(3, 1, 1), "23: " + row(5, 1, 1) },
         // a match split between replicas under an AND. X9: the only static row is on a replica without matching rows;
         // X10: the two static columns of the AND are newer on different replicas (see KNOWN_GAP_CASES)
-        { "X9", "(st = 5 AND v = 1) OR v = 2", "1,2",
+        { "X9", "(st = 5 AND v = 1) OR v = 2", "1,2", "1,2",
           "1: INSERT INTO %s (pk, st) VALUES ($PK, 5) USING TIMESTAMP 1", "2: " + row(1, 1, 1), "2: " + row(2, 2, 1) },
-        { "X10", "(st = 5 AND sx = 5) OR v = 1", "1,2",
+        { "X10", "(st = 5 AND sx = 5) OR v = 1", "1,2", "1,2",
           "1: INSERT INTO %s (pk, st) VALUES ($PK, 5) USING TIMESTAMP 2", "1: INSERT INTO %s (pk, sx) VALUES ($PK, 0) USING TIMESTAMP 1",
           "1: " + row(1, 2, 1), "23: INSERT INTO %s (pk, st) VALUES ($PK, 0) USING TIMESTAMP 1",
           "23: INSERT INTO %s (pk, sx) VALUES ($PK, 5) USING TIMESTAMP 2", "23: " + row(2, 2, 1) },
@@ -189,7 +190,7 @@ public class StaticFilterRowSelectionCasesTest extends TestBaseImpl
      */
     private static String[] wide()
     {
-        List<String> c = new ArrayList<>(Arrays.asList("X5", "st = 5 AND v = 1 AND w = 1", "200", ST5_ALL,
+        List<String> c = new ArrayList<>(Arrays.asList("X5", "st = 5 AND v = 1 AND w = 1", "200", "200", ST5_ALL,
                                                        "3: " + full(200, 1)));
         for (int ck = 1; ck <= 150; ck++)
         {
@@ -229,7 +230,7 @@ public class StaticFilterRowSelectionCasesTest extends TestBaseImpl
             for (int c = 0; c < cases.size(); c++)
             {
                 String[] testCase = cases.get(c);
-                for (int i = 3; i < testCase.length; i++)
+                for (int i = 4; i < testCase.length; i++)
                 {
                     String nodes = testCase[i].substring(0, testCase[i].indexOf(':'));
                     String write = testCase[i].substring(testCase[i].indexOf(':') + 2).replace("$PK", String.valueOf(c));
@@ -249,10 +250,12 @@ public class StaticFilterRowSelectionCasesTest extends TestBaseImpl
 
     private static void check(Cluster cluster, List<String[]> cases, String source, List<String> failures)
     {
+        boolean threeValued = cluster.get(1).callOnInstance(() -> StorageCompatibilityMode.current().threeValuedNegations());
         for (int c = 0; c < cases.size(); c++)
         {
             String[] testCase = cases.get(c);
-            List<String> all = testCase[2].isEmpty() ? new ArrayList<>() : Arrays.asList(testCase[2].split(","));
+            String clusterings = testCase[threeValued ? 3 : 2];
+            List<String> all = clusterings.isEmpty() ? Collections.emptyList() : Arrays.asList(clusterings.split(","));
             for (String table : new String[]{ "plain", "indexed" })
             {
                 for (String query : queries(testCase[1], c, table))

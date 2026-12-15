@@ -121,6 +121,7 @@ import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkBindValueSet;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
@@ -291,6 +292,11 @@ public class RowFilter
         }
     }
 
+    private static boolean carriesNegationFlag(int version)
+    {
+        return version >= MessagingService.VERSION_DS_30 && version != MessagingService.VERSION_DSE_68;
+    }
+
     private static String unsupportedFeatureError(int version)
     {
         return version < MessagingService.VERSION_DS_10 ? DATASTAX_ONLY_FEATURE_ERROR
@@ -441,8 +447,9 @@ public class RowFilter
      * Returns a description of the first part of this filter that nodes on the given messaging version can't
      * deserialize or evaluate the same way, or {@code null} if there is none: see
      * {@link Expression#unsupportedFeature}, plus, below {@link MessagingService#VERSION_DS_10}, disjunctions (OR) and
-     * nested restrictions, which aren't serialized for those nodes, and on a DataStax 5.0-based version, a map entry
-     * range with an equality or a CONTAINS on the same map, which their SAI filtering gets wrong. Below DS 10, when SAI
+     * nested restrictions, which aren't serialized for those nodes. A collection negation can only be sent to nodes
+     * that apply the coordinator's semantics to missing values. On a DataStax 5.0-based version, SAI can't filter a map entry
+     * range with an equality or a CONTAINS on the same map correctly. Below DS 10, when SAI
      * filters the read, the restrictions that the SAI of Apache Cassandra 5.0 nodes (see {@link #apache50Feature()}),
      * or of Apache Cassandra 6.0 nodes in a filter they relax, drops or refuses.
      *
@@ -1789,6 +1796,17 @@ public class RowFilter
             return isDisjunction;
         }
 
+        private boolean hasThreeValuedNegation()
+        {
+            for (Expression expression : expressions)
+                if (expression.threeValuedNegation)
+                    return true;
+            for (FilterElement child : children)
+                if (child.hasThreeValuedNegation())
+                    return true;
+            return false;
+        }
+
         private boolean containsDisjunctions()
         {
             if (isDisjunction)
@@ -2399,12 +2417,13 @@ public class RowFilter
                     serialize(child, out, version);
             }
 
-            public FilterElement deserialize(DataInputPlus in, int version, TableMetadata metadata, IndexHints indexHints) throws IOException
+            public FilterElement deserialize(DataInputPlus in, int version, TableMetadata metadata, IndexHints indexHints,
+                                             boolean threeValuedNegations) throws IOException
             {
                 int size = in.readUnsignedVInt32();
                 List<Expression> expressions = new ArrayList<>(size);
                 for (int i = 0; i < size; i++)
-                    expressions.add(Expression.serializer.deserialize(in, version, metadata, indexHints));
+                    expressions.add(Expression.serializer.deserialize(in, version, metadata, indexHints, threeValuedNegations));
 
                 if (version < MessagingService.VERSION_DS_10)
                     return new FilterElement(false, expressions, Collections.emptyList());
@@ -2413,7 +2432,7 @@ public class RowFilter
                 size = in.readUnsignedVInt32();
                 List<FilterElement> children = new ArrayList<>(size);
                 for (int i  = 0; i < size; i++)
-                    children.add(deserialize(in, version, metadata, indexHints));
+                    children.add(deserialize(in, version, metadata, indexHints, threeValuedNegations));
                 return new FilterElement(isDisjunction, expressions, children);
             }
 
@@ -2658,13 +2677,11 @@ public class RowFilter
          * {@link Operator#isSerializableFor}), and below {@link MessagingService#VERSION_DS_10}, such as Apache
          * Cassandra nodes, the DataStax-only expressions too. LIKE counts only if {@code includeLike}. Below
          * {@link MessagingService#VERSION_DS_10}, nodes don't read the entry of a map entry restriction from a frozen
-         * partition key, and their SAI filtering compares the whole frozen map with the entry (so do DataStax 5.0
-         * nodes, but clients can't use those restrictions until every node runs 6.0, see
-         * {@link org.apache.cassandra.tcm.migration.UpgradeFeatures}), and the negations of collection elements and map
-         * entries count too: Apache Cassandra 6.0 nodes evaluate them with three-valued logic. When SAI filters the
-         * read, so do the element restrictions on frozen collections for nodes other than Apache Cassandra 6.0 ones, and
-         * some restrictions on inet values (see {@link #comparesInetDifferently}), but for the negations below
-         * {@link MessagingService#VERSION_DS_10}, which the SAI filtering of Apache Cassandra nodes doesn't compare.
+         * partition key. The SAI check also refuses frozen map entries on Apache replicas.
+         * Replicas must agree with the coordinator on whether a negation requires a live entry or collection.
+         * Apache 6.0 requires one. Earlier DataStax releases accept missing values. At DS 30, replicas follow
+         * the coordinator's choice. Frozen collection elements and some inet comparisons also need a check
+         * when SAI filters the read (see {@link #comparesInetDifferently}).
          *
          * @param filteredBySAI whether the replicas filter the read with SAI
          */
@@ -2692,8 +2709,10 @@ public class RowFilter
             {
                 if (operator != null && !operator.isSerializableFor(version))
                     return String.format("The %s operator", operator);
-                if (version >= MessagingService.VERSION_DS_30)
+                if (carriesNegationFlag(version))
                     return null;
+                if (expression.threeValuedNegation && hasOtherNegationSemantics(expression, filteredBySAI))
+                    return negationSemantics(expression);
                 return filteredBySAI && comparesInetDifferently(expression) ? SAI_INET_RESTRICTION : null;
             }
 
@@ -2703,7 +2722,8 @@ public class RowFilter
             if (operator == null)
                 return null;
 
-            if (expression.kind() == Kind.MAP_COMPARISON && operator != Operator.EQ)
+            if (expression.kind() == Kind.MAP_COMPARISON && operator != Operator.EQ
+                && !(version == MessagingService.VERSION_60 && expression.threeValuedNegation))
                 return String.format("The %s operator on a map entry", operator);
 
             if (operator.isLike())
@@ -2718,7 +2738,7 @@ public class RowFilter
                 // indexes
                 if (isNegation(expression) && expression.analyzer() != null)
                     return String.format(ANALYZED_NEGATION, operatorName(expression));
-                if (hasOtherNegationSemantics(expression, filteredBySAI))
+                if (!expression.threeValuedNegation && hasOtherNegationSemantics(expression, filteredBySAI))
                     return negationSemantics(expression);
             }
 
@@ -2760,13 +2780,13 @@ public class RowFilter
         }
 
         /**
-         * Whether the given expression is a negation of a collection element or a map entry, which Apache Cassandra 6.0
-         * nodes, evaluating negations with three-valued logic, evaluate differently from this node. They agree on the
-         * collection of a primary key column, which no row lacks, unless SAI filters the read.
+         * Whether the choice of semantics matters for this negation. A primary key column always has a value,
+         * but the map in it can lack the requested entry.
          */
         private static boolean hasOtherNegationSemantics(Expression expression, boolean filteredBySAI)
         {
-            return isNegation(expression) && (filteredBySAI || !expression.column().isPrimaryKeyColumn());
+            return isNegation(expression) && (filteredBySAI || !expression.column().isPrimaryKeyColumn()
+                                              || expression.kind() == Kind.MAP_COMPARISON);
         }
 
         private static String operatorName(Expression expression)
@@ -2887,11 +2907,25 @@ public class RowFilter
         protected final Operator operator;
         protected final ByteBuffer value;
 
+        // Keep the coordinator's choice when the read is split or its filter rebuilt on another node.
+        private final boolean threeValuedNegation;
+
         protected Expression(ColumnMetadata column, Operator operator, ByteBuffer value)
         {
+            this(column, operator, value, false);
+        }
+
+        private Expression(ColumnMetadata column, Operator operator, ByteBuffer value, boolean threeValuedNegation)
+        {
+            this.threeValuedNegation = threeValuedNegation;
             this.column = column;
             this.operator = operator;
             this.value = value;
+        }
+
+        public boolean threeValuedNegation()
+        {
+            return threeValuedNegation;
         }
 
         public boolean isCustom()
@@ -3102,6 +3136,7 @@ public class RowFilter
 
             return this.kind() == that.kind()
                 && this.operator == that.operator
+                && this.threeValuedNegation() == that.threeValuedNegation()
                 && Objects.equal(this.column.name, that.column.name)
                 && Objects.equal(this.value, that.value);
         }
@@ -3109,7 +3144,7 @@ public class RowFilter
         @Override
         public int hashCode()
         {
-            return Objects.hashCode(column.name, operator, value);
+            return Objects.hashCode(column.name, operator, value, threeValuedNegation());
         }
 
         @Override
@@ -3221,7 +3256,8 @@ public class RowFilter
                 }
             }
 
-            public Expression deserialize(DataInputPlus in, int version, TableMetadata metadata, IndexHints indexHints) throws IOException
+            public Expression deserialize(DataInputPlus in, int version, TableMetadata metadata, IndexHints indexHints,
+                                          boolean threeValuedNegations) throws IOException
             {
                 Kind kind = Kind.fromVal(in.readByte());
 
@@ -3255,11 +3291,11 @@ public class RowFilter
                         Index.Analyzer analyzer = operator == Operator.IN || (operator == Operator.NEQ && version < MessagingService.VERSION_DS_10)
                                                   ? null
                                                   : indexRegistry.getAnalyzerFor(column, operator, value, indexHints).orElse(null);
-                        return new SimpleExpression(column, operator, value, analyzer, annOptions);
+                        return new SimpleExpression(column, operator, value, analyzer, annOptions, threeValuedNegations);
                     case MAP_COMPARISON:
                         ByteBuffer key = ByteBufferUtil.readWithShortLength(in);
                         ByteBuffer val = ByteBufferUtil.readWithShortLength(in);
-                        return new MapComparisonExpression(column, key, operator, val);
+                        return new MapComparisonExpression(column, key, operator, val, threeValuedNegations);
                     case VECTOR_RADIUS:
                         Operator boundaryOperator = Operator.readFrom(in);
                         ByteBuffer distance = ByteBufferUtil.readWithShortLength(in);
@@ -3327,7 +3363,14 @@ public class RowFilter
                                 @Nullable Index.Analyzer analyzer,
                                 @Nullable ANNOptions annOptions)
         {
-            super(column, operator, value);
+            this(column, operator, value, analyzer, annOptions, StorageCompatibilityMode.current().threeValuedNegations());
+        }
+
+        private SimpleExpression(ColumnMetadata column, Operator operator, ByteBuffer value, @Nullable Index.Analyzer analyzer,
+                                 @Nullable ANNOptions annOptions, boolean threeValuedNegations)
+        {
+            super(column, operator, value,
+                  threeValuedNegations && (operator == Operator.NOT_CONTAINS || operator == Operator.NOT_CONTAINS_KEY));
             this.analyzer = analyzer;
             this.annOptions = annOptions;
         }
@@ -3360,7 +3403,7 @@ public class RowFilter
             if (out == null)
                 return null;
 
-            return new SimpleExpression(out, operator, value, analyzer, annOptions);
+            return new SimpleExpression(out, operator, value, analyzer, annOptions, threeValuedNegation());
         }
 
         @Override
@@ -3419,11 +3462,27 @@ public class RowFilter
                 case CONTAINS_KEY:
                     return containsKey(metadata, partitionKey, row, nowInSec);
                 case NOT_CONTAINS:
-                    return !contains(metadata, partitionKey, row, nowInSec);
+                    return (!threeValuedNegation() || hasCollection(metadata, partitionKey, row, nowInSec))
+                           && !contains(metadata, partitionKey, row, nowInSec);
                 case NOT_CONTAINS_KEY:
-                    return !containsKey(metadata, partitionKey, row, nowInSec);
+                    return (!threeValuedNegation() || hasCollection(metadata, partitionKey, row, nowInSec))
+                           && !containsKey(metadata, partitionKey, row, nowInSec);
             }
             throw new AssertionError("Unsupported operator: " + operator);
+        }
+
+        private boolean hasCollection(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
+        {
+            // An empty frozen collection is a value. A multi-cell collection needs a live element.
+            if (!column.isComplex())
+                return getValue(metadata, partitionKey, row, nowInSec) != null;
+
+            ComplexColumnData data = row.getComplexColumnData(column);
+            if (data != null)
+                for (Cell<?> cell : data)
+                    if (cell.isLive(nowInSec))
+                        return true;
+            return false;
         }
 
         private boolean contains(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
@@ -3627,7 +3686,13 @@ public class RowFilter
                                        Operator operator,
                                        ByteBuffer value)
         {
-            super(column, operator, value);
+            this(column, key, operator, value, StorageCompatibilityMode.current().threeValuedNegations());
+        }
+
+        private MapComparisonExpression(ColumnMetadata column, ByteBuffer key, Operator operator, ByteBuffer value,
+                                        boolean threeValuedNegations)
+        {
+            super(column, operator, value, threeValuedNegations && operator == Operator.NEQ);
             assert column.type instanceof MapType && (operator == Operator.EQ || operator == Operator.NEQ || operator.isSlice());
             this.key = key;
         }
@@ -3664,7 +3729,7 @@ public class RowFilter
             if (out == null)
                 return null;
 
-            return new MapComparisonExpression(out, key, operator, value);
+            return new MapComparisonExpression(out, key, operator, value, threeValuedNegation());
         }
 
         @Override
@@ -3714,9 +3779,8 @@ public class RowFilter
 
         private boolean isSatisfiedByEntryValue(@Nullable ByteBuffer foundValue)
         {
-            // a row without the entry satisfies !=
             if (foundValue == null)
-                return operator == Operator.NEQ;
+                return operator == Operator.NEQ && !threeValuedNegation();
 
             int comp = ((MapType<?, ?>) column.type).valueComparator().compare(foundValue, value);
             switch (operator) {
@@ -3781,6 +3845,7 @@ public class RowFilter
 
             return Objects.equal(this.column.name, that.column.name)
                 && this.operator == that.operator
+                && this.threeValuedNegation() == that.threeValuedNegation()
                 && Objects.equal(this.key, that.key)
                 && Objects.equal(this.value, that.value);
         }
@@ -3788,7 +3853,7 @@ public class RowFilter
         @Override
         public int hashCode()
         {
-            return Objects.hashCode(column.name, operator, key, value);
+            return Objects.hashCode(column.name, operator, key, value, threeValuedNegation());
         }
 
         @Override
@@ -4188,7 +4253,8 @@ public class RowFilter
                 throw serializationRefused(version, "nodes on that version don't apply it strictly");
             }
 
-            out.writeBoolean(false); // Old "is for thrift" boolean
+            // DS 30 uses the old thrift flag for the coordinator's choice during the roll to UPGRADING.
+            out.writeBoolean(carriesNegationFlag(version) && filter.root.hasThreeValuedNegation());
             IndexHints.serializer.serialize(filter.indexHints, out, version); // hints first because the expressions might need them
             FilterElement.serializer.serialize(filter.root, out, version);
             OptimizerOptions.serializer.serialize(filter.optimizerOptions, out, version);
@@ -4196,16 +4262,17 @@ public class RowFilter
 
         public RowFilter deserialize(DataInputPlus in, int version, TableMetadata metadata, boolean needsReconciliation) throws IOException
         {
-            in.readBoolean(); // Unused
+            boolean flag = in.readBoolean();
+            boolean threeValuedNegations = version == MessagingService.VERSION_60 || (carriesNegationFlag(version) && flag);
             IndexHints indexHints = IndexHints.serializer.deserialize(in, version, metadata);
-            FilterElement operation = FilterElement.serializer.deserialize(in, version, metadata, indexHints);
+            FilterElement operation = FilterElement.serializer.deserialize(in, version, metadata, indexHints, threeValuedNegations);
             OptimizerOptions optimizerOptions = OptimizerOptions.serializer.deserialize(in, version);
             return new RowFilter(operation, needsReconciliation, indexHints, optimizerOptions);
         }
 
         public long serializedSize(RowFilter filter, int version)
         {
-            return 1 // unused boolean
+            return 1 // negation semantics
                    + IndexHints.serializer.serializedSize(filter.indexHints, version)
                    + FilterElement.serializer.serializedSize(filter.root, version)
                    + OptimizerOptions.serializer.serializedSize(filter.optimizerOptions, version);

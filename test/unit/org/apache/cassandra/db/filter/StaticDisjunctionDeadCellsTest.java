@@ -41,6 +41,7 @@ import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -107,12 +108,14 @@ public class StaticDisjunctionDeadCellsTest extends CQLTester
         assertFiltered("v = 1 OR ss CONTAINS 'b'", "1/1", "2/1");
         assertFiltered("v = 1 OR sm CONTAINS KEY 'l'", "1/1", "2/1");
         assertFiltered("v = 1 OR sm['l'] = 'w'", "1/1", "2/1");
-        // and for the negations, a partition whose elements are all dead holds none: partition 3 has only its static row
-        assertFiltered("v = 1 OR sl NOT CONTAINS ''", "1/1", "2/1", "3/null", "4/1");
-        assertFiltered("v = 1 OR ss NOT CONTAINS 'a'", "1/1", "2/1", "3/null", "4/1");
-        assertFiltered("v = 1 OR sm NOT CONTAINS KEY 'k'", "1/1", "2/1", "3/null", "4/1");
-        assertFiltered("v = 1 OR sm NOT CONTAINS ''", "1/1", "2/1", "3/null", "4/1");
-        assertFiltered("v = 1 OR ss NOT CONTAINS 'b'", "2/1", "3/null", "4/1");
+        // Partitions 3 and 4 have no live collection.
+        boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
+        String[] matches = threeValued ? new String[]{ "1/1", "2/1" } : new String[]{ "1/1", "2/1", "3/null", "4/1" };
+        assertFiltered("v = 1 OR sl NOT CONTAINS ''", matches);
+        assertFiltered("v = 1 OR ss NOT CONTAINS 'a'", matches);
+        assertFiltered("v = 1 OR sm NOT CONTAINS KEY 'k'", matches);
+        assertFiltered("v = 1 OR sm NOT CONTAINS ''", matches);
+        assertFiltered("v = 1 OR ss NOT CONTAINS 'b'", threeValued ? new String[]{ "2/1" } : new String[]{ "2/1", "3/null", "4/1" });
     }
 
     private void assertFiltered(String restriction, String... expected) throws Throwable

@@ -212,10 +212,8 @@ public class Expression
     // Whether the query analyzer makes no terms of the value of this expression (see #withoutTerms)
     private boolean withoutTerms;
 
-    // The row filter expression this expression filters with, without bounds, when no index scan serves it: a map
-    // entry comparison, whose key or value can be too large for a CompositeType component, or an analyzed != (see
-    // Operation#analyzeGroup)
-    RowFilter.Expression unindexed;
+    // Predicate to evaluate on the row instead of the index terms (see Operation#analyzeGroup).
+    RowFilter.Expression rowFilter;
 
     public Expression(IndexContext indexContext)
     {
@@ -242,7 +240,7 @@ public class Expression
     {
         Expression expression = new Expression(indexContext);
         expression.operation = Op.valueOf(unindexed.operator());
-        expression.unindexed = unindexed;
+        expression.rowFilter = unindexed;
         return expression;
     }
 
@@ -893,7 +891,7 @@ public class Expression
                                     .append(exclusions)
                                     .append(allTerms)
                                     .append(withoutTerms)
-                                    .append(unindexed).build();
+                                    .append(rowFilter).build();
     }
 
     public boolean equals(Object other)
@@ -915,7 +913,7 @@ public class Expression
                 && exclusions.equals(o.exclusions)
                 && Objects.equals(allTerms, o.allTerms)
                 && withoutTerms == o.withoutTerms
-                && Objects.equals(unindexed, o.unindexed);
+                && Objects.equals(rowFilter, o.rowFilter);
     }
 
     /**

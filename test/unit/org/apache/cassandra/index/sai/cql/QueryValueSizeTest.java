@@ -26,6 +26,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -168,7 +169,10 @@ public class QueryValueSizeTest extends SAITester
             assertFilteredMapEntry("m['a'] > 'a'", null, row(0, 0), row(0, 2), row(1, 0));
             assertFilteredMapEntry("m['a'] >= 'x'", null, row(0, 0), row(1, 0));
             assertFilteredMapEntry("m['a'] < 'y'", null, row(0, 0), row(0, 2), row(1, 0));
-            assertFilteredMapEntry("m['a'] != 'b'", null, row(0, 0), row(0, 1), row(0, 3), row(0, 4), row(0, 5), row(1, 0));
+            boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
+            assertFilteredMapEntry("m['a'] != 'b'", null,
+                                   threeValued ? new Object[][]{ row(0, 0), row(1, 0) }
+                                               : new Object[][]{ row(0, 0), row(0, 1), row(0, 3), row(0, 4), row(0, 5), row(1, 0) });
             assertFilteredMapEntry("m[?] = 'b'", maxKey, row(0, 1));
             assertFilteredMapEntry("m[?] > 'a'", maxKey, row(0, 1));
             assertFilteredMapEntry("m[?] = 'b'", longKey, row(0, 5));
@@ -176,7 +180,7 @@ public class QueryValueSizeTest extends SAITester
             assertFilteredMapEntry("m CONTAINS KEY ?", maxKey, row(0, 1));
             assertFilteredMapEntry("(m['a'] = 'b' OR m[?] = 'b')", maxKey, row(0, 1), row(0, 2));
             assertFilteredMapEntry("m['a'] > 'a' AND m['a'] < 'y'", null, row(0, 0), row(0, 2), row(1, 0));
-            assertFilteredMapEntry("m['a'] = 'b' AND m['b'] != 'c'", null, row(0, 2));
+            assertFilteredMapEntry("m['a'] = 'b' AND m['b'] != 'c'", null, threeValued ? new Object[0][] : new Object[][]{ row(0, 2) });
             assertFilteredMapEntry("s['a'] > 'a'", null, row(0, 0), row(0, 1), row(0, 2), row(0, 3), row(0, 4), row(0, 5), row(1, 0));
         });
     }

@@ -28,6 +28,7 @@ import org.junit.Test;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.analyzer.NonTokenizingOptions;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 public class AnalyzerTest extends SAITester
 {
@@ -146,7 +147,7 @@ public class AnalyzerTest extends SAITester
     }
 
     /**
-     * A match of a value that the query analyzer makes no terms of matches no row, and its negation every row, also
+     * A match of a value that the query analyzer makes no terms of matches no row, and its negation every eligible row, also
      * with an index analyzer that makes the empty term of an empty value.
      */
     @Test
@@ -176,9 +177,11 @@ public class AnalyzerTest extends SAITester
                 assertMatches("l CONTAINS '!!!' OR i = 2", row(2));
                 assertMatches("i = 1 AND (v = '!!!' OR v : '!!!' OR l CONTAINS '!!!' OR m CONTAINS KEY '!!!' OR u = 2) ALLOW FILTERING");
                 assertMatches("m CONTAINS KEY '!!!'");
-                assertMatches("l NOT CONTAINS '!!!'", row(1), row(2), row(3));
-                assertMatches("l NOT CONTAINS '!!!' AND i = 1", row(1), row(3));
-                assertMatches("m NOT CONTAINS KEY '!!!'", row(1), row(2), row(3));
+                boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
+                Object[][] matches = threeValued ? new Object[][]{ row(1), row(2) } : new Object[][]{ row(1), row(2), row(3) };
+                assertMatches("l NOT CONTAINS '!!!'", matches);
+                assertMatches("l NOT CONTAINS '!!!' AND i = 1", threeValued ? new Object[][]{ row(1) } : new Object[][]{ row(1), row(3) });
+                assertMatches("m NOT CONTAINS KEY '!!!'", matches);
                 assertMatches("w = ''", row(1));
             });
         }
@@ -208,9 +211,12 @@ public class AnalyzerTest extends SAITester
         execute("INSERT INTO %s (k, x) VALUES (5, 0)");
 
         beforeAndAfterFlush(() -> {
-            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v NOT CONTAINS 'mozart'"), row(1), row(2), row(3), row(5));
-            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE m NOT CONTAINS 'mozart'"), row(1), row(2), row(3), row(5));
-            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v NOT CONTAINS 'bach'"), row(3), row(4), row(5));
+            boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
+            Object[][] matches = threeValued ? new Object[][]{ row(1), row(2), row(3) } : new Object[][]{ row(1), row(2), row(3), row(5) };
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v NOT CONTAINS 'mozart'"), matches);
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE m NOT CONTAINS 'mozart'"), matches);
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v NOT CONTAINS 'bach'"),
+                                    threeValued ? new Object[][]{ row(3), row(4) } : new Object[][]{ row(3), row(4), row(5) });
             assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v CONTAINS 'bach'"), row(1), row(2));
             assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v CONTAINS 'mozart'"), row(4));
         });

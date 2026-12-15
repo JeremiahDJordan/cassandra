@@ -509,7 +509,21 @@ Upgrading
       5.0's `removenode force` does, it completes every removal that node sees in progress without waiting for the
       remaining confirmations. To resume a move after a restart, repeat the same `nodetool move`. On this release a
       node started with -Dcassandra.join_ring=false can't join with `nodetool join` until then.
-      In HCD_1 and HCD_2, the query features of this release listed next are refused ("... is not available while
+    - When the coordinator reaches UPGRADING, m[k] != v, NOT CONTAINS and NOT CONTAINS KEY use the three-valued
+      logic of Apache Cassandra 6.0 (CASSANDRA-18584). A row without the map entry no longer matches m[k] != v,
+      and a row without the collection no longer matches NOT CONTAINS or NOT CONTAINS KEY. An empty frozen
+      collection is still a value. During the roll, all replicas use the coordinator's semantics for each read.
+      For example, a row with m = {2: 7} no longer matches m[1] != 3. An empty non-frozen set is stored as
+      absent and no longer matches NOT CONTAINS 3. Queries through coordinators still in HCD_1 or HCD_2 keep
+      their earlier results. Keep all pages of a query on coordinators in the same mode during the roll.
+      Otherwise the pages can mix both results.
+      If you enabled unsafe filtering of non-primary-key columns in materialized views, each replica evaluates
+      these restrictions in its own mode when maintaining a view. Recreate any view using them once every node
+      is in UPGRADING, as it can contain stale rows.
+      From UPGRADING on, indexed m[k] != v, NOT CONTAINS and NOT CONTAINS KEY queries no longer count
+      tombstones for deleted rows with no collection toward the tombstone warning and failure thresholds.
+      Accord reads now accept these three-valued negations.
+    - In HCD_1 and HCD_2, the query features of this release listed next are refused ("... is not available while
       storage_compatibility_mode is HCD_2: it needs UPGRADING or NONE on the coordinator and every node at a 6.0
       messaging version"). In UPGRADING and NONE, they are available once the coordinator and every node that hasn't
       left run this release and advertise a 6.0 messaging version, which this release does by default in every mode

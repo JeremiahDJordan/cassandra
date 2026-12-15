@@ -46,6 +46,7 @@ import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -417,7 +418,7 @@ public class ApacheLiteralIndexTest extends ApacheIndexTester
     }
 
     /**
-     * NOT CONTAINS finds the rows whose value was deleted in an Apache sstable: in "negative", the second sstable
+     * In "negative", the second Apache sstable
      * deletes the set of pk 1 (Apache doesn't index it: no live data) that the first one has containing 'x'.
      */
     @Test
@@ -472,9 +473,12 @@ public class ApacheLiteralIndexTest extends ApacheIndexTester
 
     private void assertNegativeQueries()
     {
-        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE st NOT CONTAINS 'x'"), row(1), row(2), row(3));
-        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE st NOT CONTAINS 'y'"), row(1), row(3));
+        boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
+        Object[][] noX = threeValued ? new Object[][]{ row(2), row(3) } : new Object[][]{ row(1), row(2), row(3) };
+        Object[][] noY = threeValued ? new Object[][]{ row(3) } : new Object[][]{ row(1), row(3) };
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE st NOT CONTAINS 'x'"), noX);
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE st NOT CONTAINS 'y'"), noY);
         assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE st CONTAINS 'x'"));
-        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE st NOT CONTAINS 'x' AND v = 1 ALLOW FILTERING"), row(1), row(2), row(3));
+        assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE st NOT CONTAINS 'x' AND v = 1 ALLOW FILTERING"), noX);
     }
 }

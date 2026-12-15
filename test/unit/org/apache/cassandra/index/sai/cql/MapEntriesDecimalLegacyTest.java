@@ -24,6 +24,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.disk.FileUtils;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
 
@@ -68,9 +69,10 @@ public class MapEntriesDecimalLegacyTest extends SAITester
         assertKeys("SELECT pk FROM %s WHERE w[1] = 1.25", 4);
         assertKeys("SELECT pk FROM %s WHERE w[1] > 2.5", 3);
         // the inequality is a full index scan before version DB: it doesn't depend on how the entries were written
-        assertKeys("SELECT pk FROM %s WHERE k[2.5] != 1", 2, 3, 4);
-        assertKeys("SELECT pk FROM %s WHERE k[7] != 1", 0, 1, 2, 4);
-        assertKeys("SELECT pk FROM %s WHERE k[-1.5] != 1", 0, 1, 3, 4);
+        boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
+        assertKeys("SELECT pk FROM %s WHERE k[2.5] != 1", threeValued ? new Integer[0] : new Integer[]{ 2, 3, 4 });
+        assertKeys("SELECT pk FROM %s WHERE k[7] != 1", threeValued ? new Integer[0] : new Integer[]{ 0, 1, 2, 4 });
+        assertKeys("SELECT pk FROM %s WHERE k[-1.5] != 1", threeValued ? new Integer[0] : new Integer[]{ 0, 1, 3, 4 });
         assertKeys("SELECT pk FROM %s WHERE w[1] != 2.5", 2, 3, 4);
 
         // A compaction writes the index with the current version, in canonical form: every scale finds every entry.
@@ -85,7 +87,7 @@ public class MapEntriesDecimalLegacyTest extends SAITester
         assertKeys("SELECT pk FROM %s WHERE w[1] = 2.50", 0, 1);
         assertKeys("SELECT pk FROM %s WHERE w[1] = 7.00", 3);
         assertKeys("SELECT pk FROM %s WHERE w[1] >= 2.500", 0, 1, 3);
-        assertKeys("SELECT pk FROM %s WHERE k[2.50] != 1", 2, 3, 4);
+        assertKeys("SELECT pk FROM %s WHERE k[2.50] != 1", threeValued ? new Integer[0] : new Integer[]{ 2, 3, 4 });
         assertKeys("SELECT pk FROM %s WHERE w[1] != 2.50", 2, 3, 4);
     }
 }

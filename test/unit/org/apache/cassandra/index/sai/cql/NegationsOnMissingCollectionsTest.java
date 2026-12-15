@@ -19,10 +19,11 @@ package org.apache.cassandra.index.sai.cql;
 import org.junit.Test;
 
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 /**
  * NOT CONTAINS, NOT CONTAINS KEY and {@code m[k] != v} on indexed collections, and on unindexed frozen collections and
- * static collections of an indexed query, for rows without the collection or the entry, which they match. The queries
+ * static collections of an indexed query, for rows without the collection or the entry. The queries
  * run on the replica too, which filters without the coordinator's recheck.
  */
 public class NegationsOnMissingCollectionsTest extends SAITester
@@ -32,16 +33,20 @@ public class NegationsOnMissingCollectionsTest extends SAITester
     {
         createTableWithMissingCollections();
 
+        boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
         beforeAndAfterFlush(() -> {
-            assertRowKeys("l NOT CONTAINS 1", 2, 3, 4);
-            assertRowKeys("s NOT CONTAINS 1", 2, 3, 4);
-            assertRowKeys("mk NOT CONTAINS KEY 1", 2, 3, 4);
-            assertRowKeys("mv NOT CONTAINS 1", 2, 3, 4);
-            assertRowKeys("me[1] != 2", 1, 2, 3, 4);
-            assertRowKeys("v = 0 AND fs NOT CONTAINS 1", 2, 3, 4);
-            assertRowKeys("v = 0 AND fm NOT CONTAINS 1", 2, 3, 4);
-            assertRowKeys("v = 0 AND fm NOT CONTAINS KEY 1", 2, 3, 4);
-            assertRowKeys("v = 0 AND fm[1] != 2", 1, 2, 3, 4);
+            Object[] multiCell = threeValued ? new Object[]{ 2 } : new Object[]{ 2, 3, 4 };
+            Object[] frozen = threeValued ? new Object[]{ 2, 4 } : new Object[]{ 2, 3, 4 };
+            Object[] entry = threeValued ? new Object[]{ 1 } : new Object[]{ 1, 2, 3, 4 };
+            assertRowKeys("l NOT CONTAINS 1", multiCell);
+            assertRowKeys("s NOT CONTAINS 1", multiCell);
+            assertRowKeys("mk NOT CONTAINS KEY 1", multiCell);
+            assertRowKeys("mv NOT CONTAINS 1", multiCell);
+            assertRowKeys("me[1] != 2", entry);
+            assertRowKeys("v = 0 AND fs NOT CONTAINS 1", frozen);
+            assertRowKeys("v = 0 AND fm NOT CONTAINS 1", frozen);
+            assertRowKeys("v = 0 AND fm NOT CONTAINS KEY 1", frozen);
+            assertRowKeys("v = 0 AND fm[1] != 2", entry);
         });
     }
 
@@ -50,11 +55,12 @@ public class NegationsOnMissingCollectionsTest extends SAITester
     {
         createTableWithMissingStaticCollections();
 
+        boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
         beforeAndAfterFlush(() -> {
-            assertRowKeys("s NOT CONTAINS 1", 2, 3);
-            assertRowKeys("v = 0 AND s NOT CONTAINS 1", 2, 3);
-            assertRowKeys("v = 0 AND sm NOT CONTAINS KEY 1", 2, 3);
-            assertRowKeys("v = 0 AND sm[1] != 2", 1, 2, 3);
+            assertRowKeys("s NOT CONTAINS 1", threeValued ? new Object[]{ 2 } : new Object[]{ 2, 3 });
+            assertRowKeys("v = 0 AND s NOT CONTAINS 1", threeValued ? new Object[]{ 2 } : new Object[]{ 2, 3 });
+            assertRowKeys("v = 0 AND sm NOT CONTAINS KEY 1", threeValued ? new Object[]{ 2 } : new Object[]{ 2, 3 });
+            assertRowKeys("v = 0 AND sm[1] != 2", threeValued ? new Object[]{ 1 } : new Object[]{ 1, 2, 3 });
         });
     }
 

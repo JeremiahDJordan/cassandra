@@ -30,6 +30,7 @@ import org.junit.runners.Parameterized;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
@@ -72,46 +73,47 @@ public class StaticFilterPartitionDeletionCasesTest extends TestBaseImpl
     }
 
     /**
-     * Each case: a name, the restriction, the clusterings of the rows expected, then the writes, each prefixed with the
-     * nodes that have it. Node 1 has a static row, older than the partition deletion of nodes 2 and 3, that makes it
+     * Each case: a name, the restriction, the expected clusterings before and after the switch to three-valued logic,
+     * then the writes, each prefixed with the nodes that have it.
+     * Node 1 has a static row, older than the partition deletion of nodes 2 and 3, that makes it
      * filter its rows out; its rows are newer than the deletion.
      */
     private static final String[][] CASES = {
-        { "P1", "sr NOT CONTAINS 3", "1,2",
+        { "P1", "sr NOT CONTAINS 3", "1,2", "",
           "1: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "1: " + row(1, 2),
           "23: " + PARTITION_DELETION, "23: " + row(2, 2) },
-        { "P2", "sr NOT CONTAINS 3 OR v = 1", "1,2,3",
+        { "P2", "sr NOT CONTAINS 3 OR v = 1", "1,2,3", "3",
           "1: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "1: " + row(1, 2), "1: " + row(3, 1),
           "23: " + PARTITION_DELETION, "23: " + row(2, 2) },
-        { "P3", "sm[1] != 5", "1,2",
+        { "P3", "sm[1] != 5", "1,2", "",
           "1: INSERT INTO %s (pk, sm) VALUES ($PK, {1: 5}) USING TIMESTAMP 1", "1: " + row(1, 2),
           "23: " + PARTITION_DELETION, "23: " + row(2, 2) },
-        { "P4", "st = 5 OR v = 1", "3,4",
+        { "P4", "st = 5 OR v = 1", "3,4", "3,4",
           "1: INSERT INTO %s (pk, st, sx) VALUES ($PK, 5, 1) USING TIMESTAMP 1", "1: " + row(1, 2), "1: " + row(3, 1),
           "23: " + PARTITION_DELETION, "23: " + row(2, 2), "23: " + row(4, 1) },
-        { "P6", "sm NOT CONTAINS KEY 1 OR v = 1", "1,2,3",
+        { "P6", "sm NOT CONTAINS KEY 1 OR v = 1", "1,2,3", "3",
           "1: INSERT INTO %s (pk, sm) VALUES ($PK, {1: 5}) USING TIMESTAMP 1", "1: " + row(1, 2), "1: " + row(3, 1),
           "23: " + PARTITION_DELETION, "23: " + row(2, 2) },
-        { "P7", "sr NOT CONTAINS 3 OR v = 1", "1,2,3",
+        { "P7", "sr NOT CONTAINS 3 OR v = 1", "1,2,3", "3",
           "1: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "1: " + row(1, 2), "1: " + row(3, 1),
           "2: " + PARTITION_DELETION, "2: " + row(2, 2), "3: " + row(3, 1) },
         // P1 and P2 with the rows the other way round: the rows of the replica with the shadowed static row are last
-        { "P8", "sr NOT CONTAINS 3", "1,2",
+        { "P8", "sr NOT CONTAINS 3", "1,2", "",
           "1: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "1: " + row(2, 2),
           "23: " + PARTITION_DELETION, "23: " + row(1, 2) },
-        { "P9", "sr NOT CONTAINS 3 OR v = 1", "1,2,3",
+        { "P9", "sr NOT CONTAINS 3 OR v = 1", "1,2,3", "3",
           "1: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "1: " + row(2, 2), "1: " + row(3, 1),
           "23: " + PARTITION_DELETION, "23: " + row(1, 2) },
         // the other replicas return only the partition deletion, so the first merge has no live row: the partition is
         // discarded before the second phase, which must still resolve its static row
-        { "P5", "sr NOT CONTAINS 3", "1",
+        { "P5", "sr NOT CONTAINS 3", "1", "",
           "1: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "1: " + row(1, 2),
           "23: " + PARTITION_DELETION },
         // the same with the static row and a newer version of the row on another replica than the shadowed row
-        { "P10", "sr NOT CONTAINS 3", "1",
+        { "P10", "sr NOT CONTAINS 3", "1", "",
           "1: INSERT INTO %s (pk, ck, v, r) VALUES ($PK, 1, 1, {1}) USING TIMESTAMP 1", "2: " + PARTITION_DELETION,
           "3: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "3: UPDATE %s USING TIMESTAMP 5 SET v = 1 WHERE pk = $PK AND ck = 1" },
-        { "P10b", "sr NOT CONTAINS 3", "2",
+        { "P10b", "sr NOT CONTAINS 3", "2", "",
           "1: INSERT INTO %s (pk, ck, v, r) VALUES ($PK, 1, 1, {1}) USING TIMESTAMP 1", "2: " + PARTITION_DELETION,
           "3: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "3: INSERT INTO %s (pk, ck, v, r) VALUES ($PK, 2, 1, {1}) USING TIMESTAMP 5" },
     };
@@ -148,7 +150,7 @@ public class StaticFilterPartitionDeletionCasesTest extends TestBaseImpl
 
             for (int c = 0; c < CASES.length; c++)
             {
-                for (int i = 3; i < CASES[c].length; i++)
+                for (int i = 4; i < CASES[c].length; i++)
                 {
                     String nodes = CASES[c][i].substring(0, CASES[c][i].indexOf(':'));
                     String write = CASES[c][i].substring(CASES[c][i].indexOf(':') + 2).replace("$PK", String.valueOf(c));
@@ -168,10 +170,12 @@ public class StaticFilterPartitionDeletionCasesTest extends TestBaseImpl
 
     private static void check(Cluster cluster, String source, List<String> failures)
     {
+        boolean threeValued = cluster.get(1).callOnInstance(() -> StorageCompatibilityMode.current().threeValuedNegations());
         for (int c = 0; c < CASES.length; c++)
         {
             String[] testCase = CASES[c];
-            List<String> all = testCase[2].isEmpty() ? new ArrayList<>() : Arrays.asList(testCase[2].split(","));
+            String clusterings = testCase[threeValued ? 3 : 2];
+            List<String> all = clusterings.isEmpty() ? Collections.emptyList() : Arrays.asList(clusterings.split(","));
             for (String table : new String[]{ "plain", "indexed" })
             {
                 for (String prefix : new String[]{ "pk = " + c + " AND ", "token(pk) >= token(" + c + ") AND token(pk) <= token(" + c + ") AND " })
