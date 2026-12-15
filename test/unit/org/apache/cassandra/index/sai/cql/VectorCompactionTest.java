@@ -246,18 +246,22 @@ abstract public class VectorCompactionTest extends VectorTester
         compact();
         validateQueries();
 
-        // ONE_TO_MANY is version dependent, so we need to branch based on which version we're writing
-        var expectedStructure = V5OnDiskFormat.writeV5VectorPostings(version)
-                                ? V5VectorPostingsWriter.Structure.ONE_TO_MANY
-                                : V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY;
-        validatePostingsStructureAndOrdinalToVectorMapping(index, expectedStructure, vectorsPerSstable * sstables);
+        validatePostingsStructureAndOrdinalToVectorMapping(index, oneToManyStructure(), vectorsPerSstable * sstables);
+    }
+
+    // ONE_TO_MANY is version dependent, so we need to branch based on which version we're writing
+    private V5VectorPostingsWriter.Structure oneToManyStructure()
+    {
+        return V5OnDiskFormat.writeV5VectorPostings(version)
+               ? V5VectorPostingsWriter.Structure.ONE_TO_MANY
+               : V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY;
     }
 
     @Test
     public void testOneToManyCompactionTooManyHoles()
     {
         int sstables = 2;
-        testOneToManyCompactionInternal(10, sstables);
+        testOneToManyCompactionHolesInternal(10, sstables);
         testOneToManyCompactionHolesInternal(MIN_PQ_ROWS, sstables);
     }
 
@@ -413,7 +417,6 @@ abstract public class VectorCompactionTest extends VectorTester
             {
                 assertNotNull(segment.metadata);
                 var vectorsSet = new HashSet<VectorFloat<?>>();
-                boolean hasUniqueVectors = true;
                 for (long i = segment.metadata.minSSTableRowId; i <= segment.metadata.maxSSTableRowId; i++)
                 {
                     var primaryKey = pkm.primaryKeyFromRowId(i);
@@ -439,7 +442,7 @@ abstract public class VectorCompactionTest extends VectorTester
                         else
                         {
                             VectorFloat<?> vectorFloat = vts.createFloatVector(vector);
-                            hasUniqueVectors &= vectorsSet.add(vectorFloat);
+                            vectorsSet.add(vectorFloat);
                             int ordinal = ordinalsView.getOrdinalForRowId(rowId);
                             // Compare using cosine to ignore magnitude
                             float sim = view.rerankerFor(vectorFloat, VectorSimilarityFunction.COSINE).similarityTo(ordinal);
@@ -474,26 +477,10 @@ abstract public class VectorCompactionTest extends VectorTester
                 // When we have a row with a null vector, it is valid for the missing row vector(s) to be at the
                 // start or end of the sstable, and in that case, we actually skip them within the segment.
                 var postingsStructure = searcher.getPostingsStructure();
-                if (!nullValueObserved
-                    && isMissingRows
-                    && expectedStructure != V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY)
-                {
-                    var struct = hasUniqueVectors
-                                 ? V5VectorPostingsWriter.Structure.ONE_TO_ONE
-                                 : V5VectorPostingsWriter.tooManyOrdinalMappingHoles(searcher.graph.size(), numRows)
-                                   ? V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY
-                                   : V5VectorPostingsWriter.Structure.ONE_TO_MANY;
-                    assertEquals(struct, postingsStructure);
-                }
-                else if (!nullValueObserved && expectedStructure == V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY)
-                {
-                    assertTrue(postingsStructure == V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY
-                               || postingsStructure == V5VectorPostingsWriter.Structure.ONE_TO_MANY);
-                }
+                if (!nullValueObserved && isMissingRows)
+                    assertEquals(oneToManyStructure(), postingsStructure);
                 else
-                {
                     assertEquals(expectedStructure, postingsStructure);
-                }
             }
             catch (IOException e)
             {
@@ -511,7 +498,7 @@ abstract public class VectorCompactionTest extends VectorTester
         {
             var vectorsInserted = new ArrayList<Vector<Float>>();
             var duplicateExists = false;
-            while (vectorsInserted.size() < vectorsPerSstable || !duplicateExists)
+            while (vectorsInserted.size() < vectorsPerSstable)
             {
                 Vector<Float> v;
                 if (R.nextDouble() < duplicateChance && !vectorsInserted.isEmpty())
@@ -527,6 +514,8 @@ abstract public class VectorCompactionTest extends VectorTester
                 assert v != null;
                 execute("INSERT INTO %s (pk, v) VALUES (?, ?)", j++, v);
             }
+            if (!duplicateExists)
+                execute("INSERT INTO %s (pk, v) VALUES (?, ?)", j++, vectorsInserted.get(0));
             flush();
         }
     }
