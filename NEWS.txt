@@ -490,6 +490,11 @@ Upgrading
       reads with paxos_variant v2 are unchanged. With repaired_data_tracking_for_range_reads_enabled, these queries
       can report repaired data mismatches between replicas of this release and of earlier releases during an
       upgrade.
+    - A materialized view whose WHERE clause has NOT IN with values keeps them in system_schema.views, where earlier
+      builds stored `NOT IN null`, which no build can load: the other nodes fail to apply such a view when it is
+      created, and every node fails to load it at a restart. Before restarting a node with such a view, save the
+      view's definition, drop the view and wait for schema agreement; create it again once every node runs this
+      release.
     - Storage-attached indexes (SAI) enforce the sai_string_term_size_*, sai_frozen_term_size_* and
       sai_vector_term_size_* guardrails (CASSANDRA-19493): by default a client write of an indexed string or frozen
       term over 1KiB gets a warning and one over 8KiB fails, as does a vector over 32KiB, instead of being left
