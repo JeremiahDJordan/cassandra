@@ -182,8 +182,8 @@ public final class SingleColumnRelation extends Relation
         if (mapKey != null)
             entityAsString = String.format("%s[%s]", entityAsString, mapKey);
 
-        if (isIN())
-            return String.format("%s IN %s", entityAsString, inValues == null ? value : Tuples.tupleToString(inValues));
+        if (isIN() || relationType == Operator.NOT_IN)
+            return String.format("%s %s %s", entityAsString, relationType, inValues == null ? value : Tuples.tupleToString(inValues));
 
         if (escape != null)
             return String.format("%s %s %s ESCAPE %s", entityAsString, relationType, value, escape);
