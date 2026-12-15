@@ -23,7 +23,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import com.google.common.collect.ImmutableList;
@@ -106,8 +105,7 @@ public class ClientResourceLimitsTest extends NativeProtocolLimitsTestBase
         // Bump the per-endpoint limit to make sure we exhaust the global
         ClientResourceLimits.setEndpointLimit(HIGH_LIMIT);
         backPressureTest(() -> client(false),
-                         () -> ClientResourceLimits.setGlobalLimit(HIGH_LIMIT),
-                         (provider) -> provider.globalWaitQueue().signal());
+                         () -> ClientResourceLimits.setGlobalLimit(HIGH_LIMIT));
     }
 
     @Test
@@ -116,8 +114,7 @@ public class ClientResourceLimitsTest extends NativeProtocolLimitsTestBase
         // Make sure we can only exceed the per-endpoint limit
         ClientResourceLimits.setGlobalLimit(HIGH_LIMIT);
         backPressureTest(() -> client(false),
-                         () -> ClientResourceLimits.setEndpointLimit(HIGH_LIMIT),
-                         (provider) -> provider.endpointWaitQueue().signal());
+                         () -> ClientResourceLimits.setEndpointLimit(HIGH_LIMIT));
     }
 
     @Test
@@ -126,8 +123,7 @@ public class ClientResourceLimitsTest extends NativeProtocolLimitsTestBase
         // Make sure we can only exceed the per-endpoint limit
         ClientResourceLimits.setGlobalLimit(HIGH_LIMIT);
         backPressureTest(() -> client(false, Ints.checkedCast(LOW_LIMIT / 2)),
-                         () -> ClientResourceLimits.setEndpointLimit(HIGH_LIMIT),
-                         (provider) -> provider.endpointWaitQueue().signal());
+                         () -> ClientResourceLimits.setEndpointLimit(HIGH_LIMIT));
     }
 
     @Test
@@ -221,9 +217,7 @@ public class ClientResourceLimitsTest extends NativeProtocolLimitsTestBase
         }
     }
 
-    private void backPressureTest(Supplier<SimpleClient> clientSupplier,
-                                  Runnable limitLifter,
-                                  Consumer<ClientResourceLimits.ResourceProvider> signaller) throws Throwable
+    private void backPressureTest(Supplier<SimpleClient> clientSupplier, Runnable limitLifter) throws Throwable
     {
         final AtomicReference<Exception> error = new AtomicReference<>();
         final CountDownLatch started = new CountDownLatch(1);
@@ -265,14 +259,9 @@ public class ClientResourceLimitsTest extends NativeProtocolLimitsTestBase
             // verify the request hasn't completed
             assertFalse(complete.await(1, TimeUnit.SECONDS));
 
-            // backpressure has been applied, if we increase the limits of the exhausted reserve and signal
-            // the appropriate WaitQueue, it should be released and the client request will complete
+            // backpressure has been applied, if we increase the limits of the exhausted reserve,
+            // the client request should be released and complete
             limitLifter.run();
-            
-            // We need a ResourceProvider to get access to the WaitQueue
-            ClientResourceLimits.Allocator allocator = ClientResourceLimits.getAllocatorForEndpoint(FBUtilities.getJustLocalAddress());
-            ClientResourceLimits.ResourceProvider queueHandle = new ClientResourceLimits.ResourceProvider.Default(allocator);
-            signaller.accept(queueHandle);
 
             // SimpleClient has a 10 second timeout, so if we have to wait
             // longer than that assume that we're not going to receive a
@@ -505,6 +494,18 @@ public class ClientResourceLimitsTest extends NativeProtocolLimitsTestBase
         finally
         {
             client.close();
+        }
+    }
+
+    @Test
+    public void testResettingEndpointLimitAppliesToExistingConnections()
+    {
+        ClientResourceLimits.setGlobalLimit(HIGH_LIMIT);
+        try (SimpleClient client = client(true))
+        {
+            createTable(client);
+            ClientResourceLimits.setEndpointLimit(-1);
+            client.execute(queryMessage(LOW_LIMIT * 2));
         }
     }
 
