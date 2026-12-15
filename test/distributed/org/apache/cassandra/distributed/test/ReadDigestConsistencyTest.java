@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.distributed.test;
 
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.UUID;
@@ -27,11 +28,14 @@ import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICoordinator;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.SyntaxException;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 
@@ -219,10 +223,13 @@ public class ReadDigestConsistencyTest extends TestBaseImpl
             logger.error("Failing for coordinator {} and query {}", coordinator.instance().getReleaseVersionString(), query);
             throw ex;
         }
+        // trace events are written asynchronously on the tracing stage
+        ((IInvokableInstance) coordinator.instance()).runOnInstance(() -> FBUtilities.waitOnFuture(Stage.TRACING.submit(() -> {}), Duration.ofSeconds(30)));
         Object[][] results = coordinator.execute(SELECT_TRACE,
                                                  ConsistencyLevel.ALL,
                                                  sessionId,
                                                  coordinator.instance().broadcastAddress().getAddress());
+        Assert.assertTrue("No trace events for query " + query, results.length > 0);
         for (Object[] result : results)
         {
             String activity = (String) result[0];
