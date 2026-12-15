@@ -788,7 +788,10 @@ class TestJobScript(unittest.TestCase):
             time.sleep(0.1)
         self.assertEqual(["done", rc], status)
         with tarfile.open(run_dir / "jobs/c.result.tar") as tar:
-            return {m.name: tar.extractfile(m).read().decode(errors="replace") for m in tar.getmembers() if m.isfile()}
+            self.assertNotIn("out/stage.log", tar.getnames())
+            return {m.name: (lzma.decompress(tar.extractfile(m).read()) if m.name.endswith(".xz")
+                             else tar.extractfile(m).read()).decode(errors="replace")
+                    for m in tar.getmembers() if m.isfile()}
 
     def test_usage_of_a_container_and_unit_timeout(self):
         runtime = StubRuntime(self.tmp / "bin")
@@ -797,6 +800,7 @@ class TestJobScript(unittest.TestCase):
         (tree / "build.xml").write_text('<property name="test.timeout" value="480000" />')
         write_executable(tree / ".build/docker/run-tests.sh", """#!/bin/bash
 grep -q 900000 build.xml || exit 1
+echo results > build/test/output/test.xml
 echo id > "$CI_LOCAL_CIDS/test.cid"
 echo /stub > "$CI_LOCAL_CIDS/test.cg"
 docker stop id
@@ -808,15 +812,17 @@ docker stop id
         (cg / "memory.peak").write_text("2097152\\n")
         with patch.dict(os.environ, CI_LOCAL_CGROUP_ROOT=str(self.tmp)):
             result = self.start_cell(runtime, None, kind="test", tree=tree, step="test")
+        self.assertEqual("results\n", result["out/output/test.xml.xz"])
+        self.assertNotIn("out/output/test.xml", result)
         self.assertIn("cpu_s=12.5", result["out/usage"])
         self.assertIn("anon_peak_mb=1", result["out/usage"])
-        self.assertIn("mem_peak_mb=2", result["out/stage.log"])
+        self.assertIn("mem_peak_mb=2", result["out/stage.log.xz"])
 
     def test_build_cell_on_docker(self):
         runtime = StubRuntime(self.tmp / "bin")
         result = self.start_cell(runtime, '#!/bin/sh\necho "args $* m2_dir=$m2_dir cpus=$docker_cpus jdk=$jdk"\n'
                                           'docker run --cpus=32 image\n')
-        log = result["out/stage.log"]
+        log = result["out/stage.log.xz"]
         self.assertIn("container runtime docker", log)
         self.assertRegex(log, r"args 11 m2_dir=\S+/cassandra/build/m2 cpus=2 jdk=11")
         self.assertEqual("0\n", result["out/rc"])
@@ -833,8 +839,8 @@ docker stop id
                                           'printf "FROM x\\nRUN adduser --uid 901743 u\\n" > Dockerfile\n'
                                           'docker build -t apache/x:1 -f Dockerfile --load .\n'
                                           'docker info | grep CPUs\n')
-        self.assertIn("container runtime podman (rootless)", result["out/stage.log"])
-        self.assertIn(" CPUs: 16", result["out/stage.log"])
+        self.assertIn("container runtime podman (rootless)", result["out/stage.log.xz"])
+        self.assertIn(" CPUs: 16", result["out/stage.log.xz"])
         calls = runtime.calls.read_text()
         self.assertRegex(calls, r"podman run --userns=keep-id --passwd=false --cidfile \S+ --init .* --cpus=2 -d image")
         build = [line for line in calls.splitlines() if line.startswith("podman build")]
@@ -1289,7 +1295,7 @@ exit 0
 """)
         regexp = "FooTest|Bar.*Test$"
         result = self.start_cell(runtime, None, kind="test", tree=tree, step="test", test_regexp=regexp)
-        self.assertIn(f"init-arg: {regexp}\n", result["out/stage.log"], result["out/stage.log"])
+        self.assertIn(f"init-arg: {regexp}\n", result["out/stage.log.xz"], result["out/stage.log.xz"])
 
     def wait_for_capacity(self, runtime, expected):
         # the slot holder notices the runner's exit within a second

@@ -761,7 +761,7 @@ def compress(directory):
     files = [p for p in junit_files(directory)
              if p.name.endswith(".xml")] + [p for p in Path(directory).rglob("stage.log") if p.is_file()]
     for start in range(0, len(files), 64):
-        subprocess.run(["xz", "-f"] + [str(p) for p in files[start:start + 64]], check=False)
+        subprocess.run(["xz", "-T1", "-f"] + [str(p) for p in files[start:start + 64]], check=False)
 
 
 def extract_member(tar, member, destination):
@@ -1674,6 +1674,7 @@ class Run:
             with self.state_lock:
                 self.state["stashes"][cell.base] = version
             self.save()
+        # Older runners can still return plain files.
         compress(destination)
         if cell.kind == "report":
             # as the Jenkinsfile archives it, next to ci_summary.html

@@ -703,6 +703,8 @@ finish() {
   latest_attempt "${label}" "${cell}" "${attempt}" || exit 0
   echo "$1" > "${jd}/out/rc"
   write_usage "${jd}/cids" "${jd}/out" "$(( $(date +%s) - start_ts ))"
+  find "${jd}/out" -type f \( -name stage.log -o -name '*.xml' \) -print0 \
+    | xargs -0 -r -n16 -P2 nice -n 19 xz -T1 -6 -f
   tar -C "${jd}" -cf "${jd}.result.tar.tmp" out && mv "${jd}.result.tar.tmp" "${jd}.result.tar"
   remove_tree "${jd}"
   write_file "${jd}.rc" "$1"

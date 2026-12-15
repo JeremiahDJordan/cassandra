@@ -220,6 +220,9 @@ Run the driver detached to have it survive the terminal:
   summary, the report and the JMH results take each cell's recorded attempt.
 - `previous/<n>-<version>/`: the results of the inputs the label ran before `--allow-sha-change`.
 
+The host compresses the stage log and JUnit XML with one xz thread per file before copying the
+results back.  The summary also reads uncompressed results.
+
 Each attempt records wall time and host CPU seconds in `usage` and the stage log.  On cgroup v2
 the wrapper samples each container every ten seconds and before stop.  `usage.csv` lists the last
 attempts, with container CPU seconds, average and peak cores, peak memory and the largest sample
