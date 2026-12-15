@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.distributed.test;
 
+import java.util.Map;
+
 import org.awaitility.Awaitility;
 import org.junit.Test;
 
@@ -31,9 +33,11 @@ import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.metrics.HintsServiceMetrics;
 import org.apache.cassandra.metrics.StorageMetrics;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.StorageService;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.apache.cassandra.config.DatabaseDescriptor.setPhiConvictThreshold;
 import static org.apache.cassandra.config.DatabaseDescriptor.setProgressBarrierMinConsistencyLevel;
 import static org.apache.cassandra.db.ConsistencyLevel.NODE_LOCAL;
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
@@ -142,6 +146,44 @@ public class HintedHandoffAddRemoveNodesTest extends TestBaseImpl
             ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1), 2, 3, 4, 5);
             // ...and verify that even if we drop below the replication factor of 2, all data has been preserved.
             verify(cluster, "decom_hint_test", 1, 0, 128, ConsistencyLevel.ONE);
+        }
+    }
+
+    @Test
+    public void shouldNotTransferHintsToLeftNodeOnDecommission() throws Exception
+    {
+        // node 2 is the closest peer of node 3 by rack; node 5, alone in dc1, is the node the hints are for
+        try (Cluster cluster = builder().withNodes(5)
+                                        .withNodeIdTopology(Map.of(1, NetworkTopology.dcAndRack("dc0", "rack0"),
+                                                                   2, NetworkTopology.dcAndRack("dc0", "rack1"),
+                                                                   3, NetworkTopology.dcAndRack("dc0", "rack1"),
+                                                                   4, NetworkTopology.dcAndRack("dc0", "rack0"),
+                                                                   5, NetworkTopology.dcAndRack("dc1", "rack0")))
+                                        .withConfig(config -> config.with(NETWORK, GOSSIP, NATIVE_PROTOCOL)
+                                                                    .set("dynamic_snitch", false)
+                                                                    .set("progress_barrier_min_consistency_level", NODE_LOCAL)
+                                                                    .set("progress_barrier_default_consistency_level", NODE_LOCAL))
+                                        .withoutVNodes()
+                                        .start())
+        {
+            cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'NetworkTopologyStrategy', 'dc0': 1, 'dc1': 1}"));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.decom_left_hint_test (key int PRIMARY KEY, value int)"));
+
+            cluster.get(5).shutdown().get();
+            populate(cluster, "decom_left_hint_test", 3, 0, 128, ConsistencyLevel.ONE);
+            Awaitility.await().until(() -> countTotalHints(cluster.get(3)) >= 128);
+
+            // node 3 doesn't convict node 2 once node 2 stops gossiping
+            cluster.get(3).runOnInstance(() -> setPhiConvictThreshold(Double.MAX_VALUE));
+            // node 2's announcement that it has left can mark it down on node 3 before node 3 quarantines it
+            cluster.filters().outbound().verbs(Verb.GOSSIP_DIGEST_ACK2.id).from(2).drop();
+            ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1), 5);
+            cluster.get(2).nodetoolResult("decommission", "--force").asserts().success();
+            ClusterUtils.waitForCMSToQuiesce(cluster, cluster.get(1), 2, 5);
+            cluster.get(3).nodetoolResult("decommission", "--force").asserts().success();
+
+            cluster.get(5).startup();
+            await().atMost(30, SECONDS).pollDelay(3, SECONDS).until(() -> count(cluster, "decom_left_hint_test", 5) >= 128);
         }
     }
 
