@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.index.sai.view;
 
+import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.util.HashMap;
 import java.util.List;
@@ -29,6 +30,8 @@ import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.CompositeType;
+import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ReversedType;
 import org.apache.cassandra.db.marshal.TupleType;
@@ -45,9 +48,12 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.IntervalTree;
 import org.apache.cassandra.utils.Pair;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_INTERVAL_TREE_EXPENSIVE_CHECKS;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -58,6 +64,12 @@ import static org.mockito.Mockito.when;
  */
 public class RangeTermTreePatternTest
 {
+    static
+    {
+        // read once, when IntervalTree is loaded
+        TEST_INTERVAL_TREE_EXPENSIVE_CHECKS.setBoolean(true);
+    }
+
     @BeforeClass
     public static void setup()
     {
@@ -83,6 +95,38 @@ public class RangeTermTreePatternTest
         assertEquals(Set.of(a, b, c), tree.search(expression(context, Operator.LIKE_SUFFIX, "z")));
         assertEquals(Set.of(a, b, c), tree.search(expression(context, Operator.LIKE_CONTAINS, "b")));
         assertEquals(Set.of(a), tree.search(expression(context, Operator.LIKE_PREFIX, "a")));
+    }
+
+    @Test
+    public void shouldFindIndexesSharingATerm()
+    {
+        assertTrue("IntervalTree expensive checks must be enabled", IntervalTree.EXPENSIVE_CHECKS);
+
+        IndexContext context = indexContext(UTF8Type.instance);
+        SSTableIndex a = index(context, "a", "c");
+        SSTableIndex b = index(context, "c", "e");
+        SSTableIndex c = index(context, "c", "c");
+        SSTableIndex d = index(context, "e", "g");
+        TermTree tree = tree(context, a, b, c, d);
+
+        assertEquals(Set.of(a), tree.search(expression(context, Operator.EQ, "b")));
+        assertEquals(Set.of(a, b, c), tree.search(expression(context, Operator.EQ, "c")));
+        assertEquals(Set.of(b, d), tree.search(expression(context, Operator.EQ, "e")));
+        assertEquals(Set.of(), tree.search(expression(context, Operator.EQ, "h")));
+    }
+
+    @Test
+    public void shouldFindIndexesSharingAMapEntryTerm()
+    {
+        // from version DB on, map entries are compared with their component types: (k, 1.0) and (k, 1.00) are equal
+        CompositeType entryType = CompositeType.getInstance(UTF8Type.instance, DecimalType.instance);
+        IndexContext context = indexContext(entryType);
+        SSTableIndex a = index(context, entry(entryType, "0"), entry(entryType, "1.0"));
+        SSTableIndex b = index(context, entry(entryType, "1.00"), entry(entryType, "2"));
+        TermTree tree = tree(context, a, b);
+
+        assertEquals(Set.of(a, b), tree.search(new Expression(context).add(Operator.EQ, entry(entryType, "1"))));
+        assertEquals(Set.of(b), tree.search(new Expression(context).add(Operator.EQ, entry(entryType, "2"))));
     }
 
     @Test
@@ -153,6 +197,11 @@ public class RangeTermTreePatternTest
     private static ByteBuffer tuple(TupleType type, int i, String s)
     {
         return TupleType.buildValue(Int32Type.instance.decompose(i), UTF8Type.instance.decompose(s));
+    }
+
+    private static ByteBuffer entry(CompositeType type, String value)
+    {
+        return type.decompose("k", new BigDecimal(value));
     }
 
     private static Expression range(IndexContext context, Operator lowerOperator, String lower, Operator upperOperator, String upper)
