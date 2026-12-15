@@ -220,6 +220,8 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         final EncodingStats stats;
         final boolean[] silentRowAt;
         final boolean[] silentColumnAt;
+        // whether rows to fetch were added since the last populate
+        boolean fetchesToPopulate;
 
         PartitionMergeListerner(DecoratedKey partitionKey, List<UnfilteredRowIterator> versions)
         {
@@ -262,6 +264,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
                 {
                     builders.get(i).addToFetch(merged);
                     complete = false;
+                    fetchesToPopulate = true;
                 }
             }
 
@@ -325,6 +328,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
 
         public void populate()
         {
+            fetchesToPopulate = false;
             for (int i = 0; i < sources.size(); i++)
                 originalPartitions.get(i).add(builders.get(i));
         }
@@ -366,6 +370,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         {
             if (currentListener == null || !currentListener.key.equals(partitionKey))
             {
+                populateDiscarded();
                 currentListener = new PartitionMergeListerner(partitionKey, versions);
                 if (completeRows != null)
                     completeRows.startPartition(partitionKey);
@@ -378,6 +383,22 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         {
             if (currentListener != null)
                 currentListener.populate();
+        }
+
+        /**
+         * Populates the current partition if the first phase discarded what it read of it since it was last populated:
+         * a row to fetch can match once reconciled, such as a row that a replica returned with only deletions, as a
+         * negation selects it, while the replica that has its live data left it out.
+         */
+        public void populateDiscarded()
+        {
+            if (hasFetchesToPopulate())
+                currentListener.populate();
+        }
+
+        public boolean hasFetchesToPopulate()
+        {
+            return currentListener != null && currentListener.fetchesToPopulate;
         }
     }
 
@@ -470,6 +491,10 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
                                 mergeListener.populate();
                             }
                         }
+                        else
+                        {
+                            mergeListener.populateDiscarded();
+                        }
                     }
                     else
                     {
@@ -485,6 +510,8 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
                             // Take the next filtered partition from the merged partition iterator.
                             if (merged.hasNext())
                                 currentRowIterator = merged.next();
+                            else
+                                mergeListener.populateDiscarded();
                         }
 
                         if (currentRowIterator != null)
@@ -500,8 +527,9 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
                                 i++;
                             }
 
-                            // If we actually consumed a row, checkpoint to populate the builders.
-                            if (i > 0)
+                            // If we actually consumed a row, or rows to fetch were found on the way, checkpoint to
+                            // populate the builders.
+                            if (i > 0 || mergeListener.hasFetchesToPopulate())
                                 mergeListener.populate();
                         }
                     }
