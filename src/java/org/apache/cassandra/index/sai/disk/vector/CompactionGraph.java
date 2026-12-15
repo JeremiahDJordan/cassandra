@@ -129,6 +129,7 @@ public class CompactionGraph implements Closeable, Accountable
     private final ChronicleMap<VectorFloat<?>, CompactionVectorPostings> postingsMap;
     private final IndexComponents.ForWrite perIndexComponents;
     private final IndexContext context;
+    private final Version version;
     private final boolean unitVectors;
     private final int postingsEntriesAllocated;
     private final File postingsFile;
@@ -163,6 +164,7 @@ public class CompactionGraph implements Closeable, Accountable
         this.perIndexComponents = perIndexComponents;
         this.context = perIndexComponents.context();
         this.unitVectors = unitVectors;
+        this.version = perIndexComponents.version();
         var indexConfig = context.getIndexWriterConfig();
         var termComparator = context.getValidator();
         dimension = ((VectorType<?>) termComparator).dimension;
@@ -190,7 +192,7 @@ public class CompactionGraph implements Closeable, Accountable
         // with "holes" in the ordinal sequence (and pq and data files) which we would prefer to avoid
         // (hence the effort to predict `allRowsHaveVectors`) but will not cause correctness issues,
         // and the next compaction will fill in the holes.
-        this.useSyntheticOrdinals = !V5OnDiskFormat.writeV5VectorPostings(context.version()) || !allRowsHaveVectors;
+        this.useSyntheticOrdinals = !V5OnDiskFormat.writeV5VectorPostings(version) || !allRowsHaveVectors;
 
         // the extension here is important to signal to CFS.scrubDataDirectories that it should be removed if present at restart
         postingsFile = perIndexComponents.tmpFileFor("postings_chonicle_map");
@@ -218,10 +220,10 @@ public class CompactionGraph implements Closeable, Accountable
         {
             throw new IllegalArgumentException("Unsupported compressor: " + compressor);
         }
-        int jvectorVersion = context.version().onDiskFormat().jvectorFileFormatVersion();
+        int jvectorVersion = version.onDiskFormat().jvectorFileFormatVersion();
         if (indexConfig.isHierarchyEnabled() && jvectorVersion < 4)
-            logger.warn("Hierarchical graphs configured but node configured with V3OnDiskFormat.JVECTOR_VERSION {}. " +
-                        "Skipping setting for {}", jvectorVersion, indexConfig.getIndexName());
+            logger.warn("Hierarchical graphs configured but SAI version {} writes JVector format {}. " +
+                        "Skipping setting for {}", version, jvectorVersion, indexConfig.getIndexName());
 
         builder = new GraphIndexBuilder(bsp,
                                         dimension,
@@ -238,8 +240,8 @@ public class CompactionGraph implements Closeable, Accountable
         termsOffset = (termsFile.exists() ? termsFile.length() : 0)
                       + SAICodecUtils.headerSize();
 
-        globalMean = JVectorVersionUtil.shouldWriteNVQ(dimension, context.version()) ? vts.createFloatVector(new float[dimension])
-                                                                                     : null;
+        globalMean = JVectorVersionUtil.shouldWriteNVQ(dimension, version) ? vts.createFloatVector(new float[dimension])
+                                                                           : null;
     }
 
     private RandomAccessOnDiskGraphIndexWriter createTermsWriter(OrdinalMapper ordinalMapper, NVQuantization nvq) throws IOException
@@ -256,9 +258,9 @@ public class CompactionGraph implements Closeable, Accountable
                             : new OnDiskGraphIndexWriter.Builder(graph, path).withStartOffset(termsOffset);
 
         writerBuilder.with(nvq != null ? new NVQ(nvq) : new InlineVectors(dimension))
-                     .withVersion(context.version().onDiskFormat().jvectorFileFormatVersion())
+                     .withVersion(version.onDiskFormat().jvectorFileFormatVersion())
                      .withMapper(ordinalMapper);
-        if (compressor instanceof ProductQuantization && JVectorVersionUtil.shouldWriteFused(context.version()))
+        if (compressor instanceof ProductQuantization && JVectorVersionUtil.shouldWriteFused(version))
             writerBuilder.with(new FusedPQ(context.getIndexWriterConfig().getAnnMaxDegree(), (ProductQuantization) compressor));
         return writerBuilder.build();
     }
@@ -490,7 +492,6 @@ public class CompactionGraph implements Closeable, Accountable
 
             // write PQ (time to do this is negligible, don't bother doing it async)
             long pqOffset = pqOutput.getFilePointer();
-            Version version = context.version();
             boolean writeFusedPQ = JVectorVersionUtil.shouldWriteFused(version);
             CassandraOnHeapGraph.writePqHeader(pqOutput.asSequentialWriter(), unitVectors, VectorCompression.CompressionType.PRODUCT_QUANTIZATION, version);
             if (writeFusedPQ)
@@ -527,7 +528,7 @@ public class CompactionGraph implements Closeable, Accountable
                 ordinalMapper.set(rp.ordinalMapper);
                 try (var vectorValues = new OnDiskVectorValues(vectorsByOrdinalTmpFile, dimension))
                 {
-                    return writePostings(version, rp, postingsOutput, vectorValues);
+                    return writePostings(rp, postingsOutput, vectorValues);
                 }
             });
 
@@ -548,7 +549,7 @@ public class CompactionGraph implements Closeable, Accountable
             try(var writer = createTermsWriter(ordinalMapper.get(), nvq))
             {
                 writer.getOutput().seek(termsFile.length()); // position at the end of the previous segment before writing our own header
-                SAICodecUtils.writeHeader(SAICodecUtils.toLuceneOutput(writer.getOutput()), perIndexComponents.version());
+                SAICodecUtils.writeHeader(SAICodecUtils.toLuceneOutput(writer.getOutput()), version);
                 // OnDiskVectorValues is thread safe, making it safe to close over it.
                 try (var vectorValues = new OnDiskVectorValues(vectorsByOrdinalTmpFile, dimension))
                 {
@@ -611,7 +612,7 @@ public class CompactionGraph implements Closeable, Accountable
         return NVQuantization.create(globalMean, JVectorVersionUtil.NUM_SUB_VECTORS);
     }
 
-    private long writePostings(Version version, V5VectorPostingsWriter.RemappedPostings rp, IndexOutputWriter postingsOutput,
+    private long writePostings(V5VectorPostingsWriter.RemappedPostings rp, IndexOutputWriter postingsOutput,
                               RandomAccessVectorValues vectorValues) throws IOException
     {
         if (V5OnDiskFormat.writeV5VectorPostings(version))
