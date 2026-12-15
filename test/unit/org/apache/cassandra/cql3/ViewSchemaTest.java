@@ -39,7 +39,9 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.ViewMetadata;
 import org.apache.cassandra.serializers.SimpleDateSerializer;
 import org.apache.cassandra.serializers.TimeSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -869,6 +871,18 @@ public class ViewSchemaTest extends ViewAbstractTest
         testViewMetadataCQL(createBase,
                             createView,
                             expectedViewSnapshot);
+    }
+
+    @Test
+    public void testNotInRestrictionsReloaded() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+        String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
+                                 "WHERE k IS NOT NULL AND c IS NOT NULL AND c NOT IN (1, 2) AND (c) NOT IN ((3)) PRIMARY KEY (c, k)");
+
+        // the view as a restart reads it from the schema tables
+        ViewMetadata reloaded = SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(keyspace()).views.getNullable(view);
+        Assert.assertEquals("k IS NOT NULL AND c IS NOT NULL AND c NOT IN (1, 2) AND (c) NOT IN ((3))", reloaded.whereClause.toCQLString());
     }
 
     @Test
