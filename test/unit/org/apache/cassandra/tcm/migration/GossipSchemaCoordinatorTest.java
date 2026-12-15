@@ -596,7 +596,9 @@ public class GossipSchemaCoordinatorTest
         TableMetadata table = before.schema.getTableMetadata(KEYSPACE, TABLE);
         Collection<Mutation> invalid = new ArrayList<>(peerSchema);
         invalid.addAll(peerChange(before, SchemaLoader.standardCFMD(KEYSPACE, "reset").build(), withValueType(table, Int32Type.instance)));
-        MockMessagingService.when(verb(SCHEMA_PULL_REQ)).respond((request, to) -> request.responseWith(invalid));
+        // A late second invalid reply could reach the next reset. Only one peer answers this one.
+        MockMessagingService.when(all(verb(SCHEMA_PULL_REQ), to(datastax50))).dontReply();
+        MockMessagingService.when(all(verb(SCHEMA_PULL_REQ), to(datastax60))).respond((request, to) -> request.responseWith(invalid));
         Future<Void> failed = coordinator.requestReset();
         assertThatThrownBy(() -> failed.get(10, TimeUnit.SECONDS)).hasRootCauseInstanceOf(ConfigurationException.class);
         assertSame(before, ClusterMetadata.current());
