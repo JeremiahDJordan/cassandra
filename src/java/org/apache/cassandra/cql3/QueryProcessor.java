@@ -218,7 +218,9 @@ public class QueryProcessor implements QueryHandler
             catch (RequestValidationException e)
             {
                 JVMStabilityInspector.inspectThrowable(e);
-                logger.warn("Prepared statement recreation error, removing statement: {} {} {}, error details: {}", id, query, keyspace, e.getMessage());
+                // not the keyspace-less copy of a statement that isn't fully qualified
+                if (keyspace != null || !ClientState.NO_KEYSPACE_SPECIFIED.equals(e.getMessage()))
+                    logger.warn("Prepared statement recreation error, removing statement: {} {} {}, error details: {}", id, query, keyspace, e.getMessage());
                 SystemKeyspace.removePreparedStatement(id);
                 return null;
             }
