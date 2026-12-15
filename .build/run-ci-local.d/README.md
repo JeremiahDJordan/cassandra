@@ -101,6 +101,9 @@ Jenkinsfile's `init` stage does, and keeps them in `state.json`.
 | | `--timeout-factor` | `timeout_factor` | 1 |
 | | `--report`, `--no-report` | `report` | yes |
 | | `--dtest-dir` | `dtest_dir` | none: fetch `dtest_repository` |
+| | `--test-map` | | none: the balanced map of a full run, see [Full runs and test maps](#full-runs-and-test-maps) |
+| | `--map-rest` | | off: only the steps of the map run |
+| | `--timings` | | the newest finished full run of the release line |
 
 The config file is `--config <file>`, else `$RUN_CI_LOCAL_CONFIG`, else
 `~/.config/cassandra/run-ci-local.conf`, in INI form with one `[run-ci-local]` section; see
@@ -207,6 +210,31 @@ Run the driver detached to have it survive the terminal:
 
 Python upgrade dtests get `JAVA<n>_HOME` for each OpenJDK in the test image, from which ccm
 picks the JDK of each version.
+
+### Full runs and test maps
+
+Without `--test`, `--cells` or `--test-map` the driver uses the newest finished full pre-commit
+run of the same major.minor release with unit and in-JVM results.  Without one it uses the
+Jenkinsfile's splits.  Give `--timings <label>` to select a run (repeat for the longest times
+across runs), or `--timings none` to use the Jenkinsfile.  A resumed label keeps its balanced map,
+also through a run of the label with `--test`, `--cells` or `--test-map`.
+
+    .build/run-ci-local run -l next -p post-commit --timings baseline
+    printf '%s\n' 'test /FooTest.java,/BarTest.java' 'jvm-dtest /BazTest.java' > tests.map
+    .build/run-ci-local run -l some -p pre-commit --test-map tests.map
+    .build/run-ci-local run -l all -p pre-commit --test-map tests.map --map-rest
+
+A map has one step and one `-t` argument per line.  Each matching axis gets one cell per line,
+including repetitions, in file order.  With `--map-rest` the remaining steps run in full with their
+usual splits.  An automatic map always includes those steps.  In the timing records of the report a
+mapped cell is cell n of the step's mapped cells in this run's map, and a suite that another cell ran too,
+such as a repeated line, gets `(line <n>)` in its name, or the cell's id for a cell not from the map.
+
+The driver groups classes from the committed tree by estimated duration, longest cells first,
+with a target of at most 20 minutes including startup.  This applies to `test`, `test-latest`,
+`test-cdc`, `test-compression`, `test-oa`, `test-system-keyspace-directory`, `jvm-dtest`,
+`jvm-dtest-latest`, `test-burn` and `microbench-test` when selected.  Missing times use the
+corresponding base step or the median.  A longer class runs alone.
 
 ### Code coverage
 
@@ -369,6 +397,8 @@ Files a container leaves that the host user cannot remove are removed from a con
 - A host that has no image a script needs pulls it from the default registry, and builds it when that fails
   (`run-tests.sh` and `_docker_run.sh` do that); Jenkins first fetches them from the `apache.jfrog.io`
   registry.
+- Once a full run of the release line has finished, the JUnit steps run in cells balanced by its class times
+  in place of the Jenkinsfile's splits, see [Full runs and test maps](#full-runs-and-test-maps).
 - Nothing is sent to nightlies.apache.org, Slack or email.
 
 ## Testing

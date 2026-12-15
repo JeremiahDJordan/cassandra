@@ -34,6 +34,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -1712,6 +1713,158 @@ fi
             self.make_run("jdk21", *args, "-j", "21").plan()
         self.assertTrue(self.make_run("built-with-11", *args, "-j", "21", "--build-jdk", "11").plan())
         self.assertTrue(self.make_run("jdk17", *args, "-j", "17").plan())
+
+    def test_map_order_repetitions_and_remaining_steps(self):
+        path = self.tmp / "tests.map"
+        path.write_text("test /B.java\njvm-dtest /X.java\ntest /B.java\n")
+        args = ("-j", "11", "-p", "custom", "-e", "test|jvm-dtest|test-burn", "--test-map", str(path))
+        cells = self.make_run("map", *args).plan()
+        self.assertEqual(["jar", "test", "jvm-dtest", "test"], [c.step for c in cells])
+        self.assertEqual(len(cells), len({c.cell_id for c in cells}))
+        more = self.make_run("more", *args, "--map-rest").plan()
+        self.assertTrue(any(c.step == "test-burn" and not c.test_regexp for c in more))
+
+    def finished_full_runs(self):
+        """Classes in the tree, and finished full runs of two release lines; the arguments of a full run"""
+        build = self.src / "build.xml"
+        build.write_text(build.read_text() + '<property name="base.version" value="6.0.1"/>')
+        for name in ("unit/p/ATest", "unit/p/BTest", "distributed/p/JTest", "distributed/upgrade/UTest",
+                     "microbench/p/QBench"):
+            path = self.src / f"test/{name}.java"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        (self.src / ".build/build-bench.xml").write_text("<project/>")
+        self.commit("classes")
+        for label, line, finished, full in (("older", "6.0", 1, True), ("best", "6.0", 2, True),
+                                             ("other", "5.0", 3, True), ("part", "6.0", 4, False)):
+            out = self.results / label
+            entries = {}
+            for step, name in (("test", "ATest"), ("jvm-dtest", "JTest"), ("microbench-test", "QBench")):
+                directory = out / "cells" / step / "attempt1/output"
+                directory.mkdir(parents=True)
+                seconds = 4000 if step == "microbench-test" else 800
+                with lzma.open(directory / f"TEST-p.{name}.xml.xz", "wt") as handle:
+                    handle.write(f'<testsuite time="{seconds}"/>')
+                entries[step] = dict(status="done", attempt=1, kind="test", name=step)
+            (out / "state.json").write_text(json.dumps(dict(cells=entries, line=line, finished=finished,
+                                                            full_run=full)))
+        return "-j", "11", "-p", "post-commit"
+
+    def test_balancing_uses_the_last_full_run_of_the_line(self):
+        args = ("-j", "11", "-p", "post-commit")
+        default = self.make_run("default", *args).plan()
+        self.assertEqual(20, sum(c.step == "test" for c in default))
+        self.finished_full_runs()
+        (self.src / "test/unit/p/NewTest.java").touch()
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            cells = self.make_run("balanced", *args).plan()
+        self.assertIn("balancing from best", log.getvalue())
+        for step in ("test", "test-cdc", "test-compression", "test-oa", "test-system-keyspace-directory"):
+            self.assertEqual(["/ATest.java", "/BTest.java"], sorted(c.test_regexp for c in cells if c.step == step))
+        self.assertEqual(["/JTest.java"], [c.test_regexp for c in cells if c.step == "jvm-dtest"])
+        self.assertEqual(["/QBench.java"], [c.test_regexp for c in cells if c.step == "microbench-test"])
+        self.assertTrue(any(c.step == "dtest" and c.split == 64 for c in cells))
+        self.assertTrue(any(c.step == "test" and c.split == 20
+                            for c in self.make_run("none", *args, "--timings", "none").plan()))
+
+    def test_a_run_of_selected_tests_keeps_the_balanced_map(self):
+        args = self.finished_full_runs()
+        path = self.tmp / "tests.map"
+        path.write_text("test /ATest.java\n")
+
+        def plan(*extra):
+            run = self.make_run("kept", *args, *extra)
+            cells = run.plan()
+            run.load_state(cells)
+            run.lock.close()
+            return {c.cell_id for c in cells}
+        with contextlib.redirect_stdout(io.StringIO()):
+            full = plan()
+            self.assertTrue(any(re.search(r"^test_.*_m\d+$", cell_id) for cell_id in full))
+            for extra in (("--test", "/ATest.java"), ("--cells", "^jvm-dtest"), ("--test-map", str(path))):
+                plan(*extra)
+                self.assertEqual(full, plan())
+
+    def one_test_that_fails_after_the_first_run(self, name):
+        """A run-tests.sh whose suite of the class passes the first time it runs, and fails after"""
+        first = self.tmp / "first"
+        write_executable(self.src / ".build/docker/run-tests.sh", f"""#!/bin/bash
+[ "$2" == build_dtest_jars ] && exit 0
+mkdir -p build/test/output/$2
+failure='<failure message="failed"/>'
+mkdir "{first}" 2>/dev/null && failure=""
+cat > build/test/output/$2/TEST-org.apache.cassandra.{name}.xml <<EOF
+<testsuite name="org.apache.cassandra.{name}-_jdk11_x86_64" tests="1">
+<testcase classname="org.apache.cassandra.{name}" name="test" time="1">$failure</testcase></testsuite>
+EOF
+""")
+        self.commit("one test")
+
+    def report_input(self, label):
+        """The label's report input, its JUnit files decompressed, and their suite names"""
+        report = self.tmp / "report"
+        shutil.rmtree(report, ignore_errors=True)
+        with tarfile.open(self.results / label / "stash/report-input.tar") as tar:
+            tar.extractall(report, **run_ci_local.TAR_FILTER)
+        names = []
+        for compressed in (report / "test/output").rglob("*.xml.xz"):
+            data = lzma.decompress(compressed.read_bytes())
+            compressed.with_suffix("").write_bytes(data)
+            compressed.unlink()
+            names.append(re.search(rb'<testsuite name="([^"]*)"', data).group(1).decode())
+        return report, sorted(names)
+
+    def assert_report_counts(self, report, passed, failed):
+        """What ci_parser.py makes of the report input"""
+        if subprocess.run([sys.executable, "-c", "import bs4, jinja2"], capture_output=True, check=False).returncode:
+            self.skipTest("the report parser needs bs4 and jinja2")
+        parsed = subprocess.run([sys.executable, CASSANDRA_DIR / ".build/ci/ci_parser.py", "--input",
+                                 report / "test/output", "--output", report / "ci_summary.html"],
+                                cwd=report, capture_output=True, text=True, check=True)
+        self.assertRegex(parsed.stdout + parsed.stderr, rf"-- Passed: {passed}\b(.|\n)*-- Failed: {failed}\b")
+
+    def test_repeated_map_lines_in_the_report_and_timings(self):
+        self.one_test_that_fails_after_the_first_run("StressTest")
+        path = self.tmp / "tests.map"
+        path.write_text("stress-test /StressTest.java\nstress-test /StressTest.java\n")
+        out, code = self.run_stress("repeated", "--test-map", str(path), "--keep-stashes")
+        self.assertEqual(3, code, out)
+        plan = json.loads((self.results / "repeated/state.json").read_text())["plan"]
+        for line in (1, 2):
+            cell_id = next(c for c in plan if c.endswith(f"_m{line}"))
+            tsv = (self.results / "repeated/cells" / cell_id / "attempt1/cell-time.tsv").read_text().split("\t")
+            self.assertEqual([str(line), "2"], tsv[3:5])
+        report, names = self.report_input("repeated")
+        self.assertEqual(["org.apache.cassandra.StressTest-_jdk11_x86_64",
+                          "org.apache.cassandra.StressTest-_jdk11_x86_64 (line 2)"], names)
+        self.assert_report_counts(report, 1, 1)
+
+    def test_a_class_mapped_to_two_steps_in_the_report(self):
+        self.one_test_that_fails_after_the_first_run("XTest")
+        path = self.tmp / "tests.map"
+        path.write_text("jvm-dtest /XTest.java\njvm-dtest-upgrade /XTest.java\n")
+        out, code = self.run_ci_local("run", "-l", "steps", "--src", str(self.src), "-p", "custom", "-e",
+                                      "jvm-dtest|jvm-dtest-upgrade", "-j", "11", "--test-map", str(path),
+                                      "--keep-stashes")
+        self.assertEqual(3, code, out)
+        report, names = self.report_input("steps")
+        self.assertEqual("org.apache.cassandra.XTest-_jdk11_x86_64", names[0])
+        self.assertRegex(names[1], r"^org\.apache\.cassandra\.XTest-_jdk11_x86_64 \(line [12]\)$")
+        self.assert_report_counts(report, 1, 1)
+
+    def test_a_resumed_map_times_its_cells_in_the_new_map(self):
+        self.one_test_that_fails_after_the_first_run("StressTest")
+        path = self.tmp / "tests.map"
+        path.write_text("stress-test /StressTest.java\n")
+        self.assertEqual(0, self.run_stress("resumed", "--test-map", str(path), "--no-report")[1])
+        path.write_text("stress-test /StressTest.java\nstress-test /StressTest.java\n")
+        out, code = self.run_stress("resumed", "--test-map", str(path), "--keep-stashes")
+        self.assertEqual(3, code, out)
+        self.assertEqual(1, out.count("STARTED stress-test"), out)
+        with tarfile.open(self.results / "resumed/stash/report-input.tar") as tar:
+            rows = sorted(tar.extractfile(m).read().decode().split("\t")[3:5]
+                          for m in tar.getmembers() if m.name.endswith(".tsv"))
+        self.assertEqual([["1", "2"], ["2", "2"]], rows)
 
     def test_separate_build_jdk(self):
         write_executable(self.src / ".build/docker/build-jars.sh",

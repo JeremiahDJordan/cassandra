@@ -54,6 +54,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 CASSANDRA_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(CASSANDRA_DIR / ".build" / "run-ci-local.d"))
+from tools import balanced_map
+
 REMOTE_DIR = CASSANDRA_DIR / ".build" / "run-ci-local.d" / "remote"
 DEFAULT_REMOTE_HOME = ".run-ci-local"
 # Jenkins retries a failed cell once, on another agent
@@ -428,6 +431,11 @@ def python_regex(pattern, what):
     return translated
 
 
+def release_line(build_xml):
+    match = re.search(r'property\s+name="base.version"\s+value="(\d+\.\d+)', build_xml)
+    return match.group(1) if match else ""
+
+
 def build_xml_property(build_xml, name):
     match = re.search(rf'property\s*name="{re.escape(name)}"\s*value="([^"]*)"', build_xml)
     if not match:
@@ -455,6 +463,7 @@ class Cell:
         self.arch = arch
         self.base_jdk = jdk
         self.test_regexp = test_regexp
+        self.map_order = None
         self.kind = "jar" if step == "jar" else command["type"]
         self.splits = command["splits"]
         self.timeout_hours = command["timeout_hours"]
@@ -467,7 +476,8 @@ class Cell:
         cython = " cython" if self.cython != "no" else ""
         split = f" {self.split}/{self.splits}" if self.splits > 1 and not self.test_regexp else ""
         test = f" -t {self.test_regexp}" if self.test_regexp else ""
-        return f"{self.step}{arch} jdk{self.jdk}{python}{cython}{split}{test}"
+        line = f" (line {self.map_order})" if self.map_order is not None else ""
+        return f"{self.step}{arch} jdk{self.jdk}{python}{cython}{split}{test}{line}"
 
     @property
     def suffix(self):
@@ -479,6 +489,8 @@ class Cell:
     @property
     def cell_id(self):
         test = "_t" + hashlib.sha1(self.test_regexp.encode()).hexdigest()[:8] if self.test_regexp else ""
+        if self.map_order is not None:
+            test += f"_m{self.map_order}"
         return re.sub(r"[^\w.-]", "_", f"{self.step}{self.suffix}{test}")
 
     @property
@@ -850,14 +862,18 @@ def suite_counts(suite):
         yield (name, f"(test {i + 1} of the suite's count)", seconds if i == 0 else 0.0, outcome)
 
 
-def cell_times(cell, duration_ms, outcome, output_dir):
-    """The .tsv and .suites files recordCellTime() of the Jenkinsfile writes, for .build/ci/cell_balance.py"""
+def cell_times(cell, duration_ms, outcome, output_dir, split=None):
+    """
+    The .tsv and .suites files recordCellTime() of the Jenkinsfile writes, for .build/ci/cell_balance.py; split is
+    (n, of) for a cell that is not one of the Jenkinsfile's splits
+    """
     per_class = {}
     for path in junit_files(output_dir):
         for classname, _, seconds, _ in testcases(path):
             per_class[classname] = per_class.get(classname, 0.0) + seconds
     total = sum(per_class.values())
-    tsv = "\t".join(str(v) for v in (cell.step, cell.arch, cell.jdk, cell.split, cell.splits, cell.timeout_hours,
+    split, splits = split or (cell.split, cell.splits)
+    tsv = "\t".join(str(v) for v in (cell.step, cell.arch, cell.jdk, split, splits, cell.timeout_hours,
                                      duration_ms, f"{total:.3f}", outcome)) + "\n"
     longest = sorted(per_class.items(), key=lambda kv: -kv[1])[:12]
     suites = "".join(f"{seconds:.3f}\t{classname}\n" for classname, seconds in longest)
@@ -1077,6 +1093,74 @@ def git_upstream(src):
 #### run ####
 ###############
 
+def finished_runs(results, line, exclude):
+    candidates = []
+    for path in results.glob("*/state.json") if line else []:
+        if path.parent.name == exclude:
+            continue
+        try:
+            state = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if state.get("line") == line and state.get("full_run") and state.get("finished"):
+            candidates.append((state["finished"], path.parent.name))
+    return sorted(candidates, reverse=True)
+
+
+def class_times(out):
+    """Sum the classes of one name within a JDK, which a map line runs together, and use the slowest JDK."""
+    if not (out / "state.json").is_file():
+        return {}
+    state = json.loads((out / "state.json").read_text())
+    totals = {}
+    for key in state.get("plan") or state["cells"]:
+        entry = state["cells"].get(key)
+        attempt = recorded_attempt(out, key, entry)
+        if not attempt or entry.get("kind") != "test":
+            continue
+        step = entry["name"].split()[0]
+        if step not in balanced_map.DEFAULT_STEPS:
+            continue
+        jdk = key.split("_python_")[0]
+        for path in junit_files(attempt / "output"):
+            if path.name.startswith("TEST-"):
+                name = path.name[5:].split(".xml")[0].split(".")[-1]
+                duration = balanced_map.suite_time(path)
+                if duration:
+                    k = step, name, jdk
+                    totals[k] = totals.get(k, 0) + duration
+    times = {}
+    for (step, name, _), value in totals.items():
+        values = times.setdefault(step, {})
+        values[name] = max(values.get(name, 0), value)
+    return times
+
+
+def mapped_cells(cells, lines, rest):
+    """Apply each line to the step's selected axes, once per axis."""
+    mapped, steps = [], set()
+    for number, line in enumerate(lines, 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        fields = line.split(None, 1)
+        if len(fields) != 2:
+            raise SystemExit(f"test map line {number}: expected a step and a regexp")
+        step, value = fields
+        steps.add(step)
+        for cell in cells:
+            if cell.kind == "test" and cell.step == step and cell.split == 1:
+                item = Cell(step, cell.command, cell.cpus, cell.jdk, cell.python, cell.cython,
+                            test_regexp=value.strip(), arch=cell.arch)
+                item.map_order = number
+                mapped.append(item)
+    if not mapped:
+        raise SystemExit("no test map lines match the selected steps")
+    if rest:
+        mapped.extend(c for c in cells if c.kind != "jar" and c.step not in steps)
+    needed = {c.base for c in mapped}
+    return [c for c in cells if c.kind == "jar" and c.base in needed] + mapped
+
+
 class OwnerError(HostError):
     pass
 
@@ -1121,6 +1205,7 @@ class Run:
         # cell -> the attempt whose stop its host has not confirmed, which keeps the cell from starting anywhere
         self.unconfirmed = {}
         self.found_dtest_commit = None
+        self.line, self.balanced = "", []
         self.staged = {}  # name -> version of the inputs prepare_inputs made
         self.excluded = {}  # host -> why it cannot run cells
         self.unready = {}  # host -> (when it is tried again, the delay before that, why it is not set up yet)
@@ -1233,6 +1318,44 @@ class Run:
             self.state["cells"].setdefault(cell.cell_id, {"name": cell.name}).update(values)
         self.save()
 
+    def test_map(self, cells, line):
+        args = self.args
+        if args.test_map:
+            if args.test or args.timings:
+                raise SystemExit("--test-map cannot be combined with --test or --timings")
+            return Path(args.test_map).expanduser().read_text().splitlines()
+        if args.test or args.cells or args.timings == ["none"]:
+            return []
+        if self.state.get("sha") == self.sha and not args.force and not args.timings:
+            return self.state.get("balanced_map", [])
+        steps = sorted({c.step for c in cells} & set(balanced_map.DEFAULT_STEPS))
+        if not steps:
+            return []
+        labels = args.timings or []
+        if not labels:
+            for _, label in finished_runs(self.results_dir, line, self.label):
+                times = class_times(self.results_dir / label)
+                if "test" in times and "jvm-dtest" in times:
+                    labels = [label]
+                    break
+        else:
+            times = {}
+            for label in labels:
+                for step, values in class_times(self.results_dir / check_name(label)).items():
+                    current = times.setdefault(step, {})
+                    for name, value in values.items():
+                        current[name] = max(current.get(name, 0), value)
+            if not times:
+                raise SystemExit("--timings: no class times found")
+        if not labels:
+            return []
+        log(f"balancing from {', '.join(labels)}")
+        units = sum(h.capacity or 0 for h in self.hosts)
+        groups, notes = balanced_map.build(self.src, self.sha, times, steps, units, STEP_UNITS)
+        for note in notes:
+            log(note)
+        return balanced_map.map_lines(groups)
+
     def plan(self):
         """The cells, from the Jenkinsfile and build.xml of the commit that is tested"""
         text = git_show(self.src, self.sha, ".jenkins/Jenkinsfile")
@@ -1248,6 +1371,15 @@ class Run:
                                self.args.test, p["architecture"])
         except ValueError as e:
             raise SystemExit(str(e)) from e
+        self.line = release_line(build_xml)
+        lines = self.test_map(cells, self.line)
+        # the commit's balanced map, which a run of selected tests or cells keeps for the next full run
+        if self.args.test_map or self.args.test or self.args.cells:
+            self.balanced = self.state.get("balanced_map", []) if self.state.get("sha") == self.sha else []
+        else:
+            self.balanced = lines
+        if lines or self.args.test_map:
+            cells = mapped_cells(cells, lines, self.args.map_rest or not self.args.test_map)
         if self.args.cells:
             cells_regex = python_regex(self.args.cells, "--cells")
             selected = [c for c in cells if c.kind != "jar" and re.search(cells_regex, c.name)]
@@ -1314,7 +1446,9 @@ class Run:
         if report:
             plan[ReportCell().cell_id] = {"name": "report", "kind": "report"}
         self.state.update(sha=self.sha, inputs=self.inputs, src=str(self.src), parameters=self.parameters, plan=plan,
-                          report=report)
+                          report=report, line=self.line, balanced_map=self.balanced, finished=None,
+                          full_run=self.parameters["profile"] == "pre-commit" and not self.args.cells
+                          and not self.args.test and (not self.args.test_map or self.args.map_rest))
         self.save()
         (self.out / LABEL_MARKER).touch()
 
@@ -1751,10 +1885,20 @@ class Run:
             duration = int((destination / "duration_s").read_text().strip() or 0) * 1000 \
                 if (destination / "duration_s").exists() else 0
             outcome = "ok" if rc == "0" else "timeout" if rc in ("124", "137") else "failed"
-            tsv, suites = cell_times(cell, duration, outcome, destination / "output")
+            tsv, suites = cell_times(cell, duration, outcome, destination / "output",
+                                     self.map_position(cell.cell_id))
             (destination / "cell-time.tsv").write_text(tsv)
             (destination / "cell-time.suites").write_text(suites)
         return True
+
+    def map_position(self, cell_id):
+        """(n, of) of a mapped cell among the planned cells of its step and axis, as a split of them, or None"""
+        mapped = re.fullmatch(r"(.*_t)[0-9a-f]{8}_m(\d+)", cell_id)
+        if mapped is None:
+            return None
+        orders = sorted(int(m.group(2)) for planned in self.state.get("plan", {})
+                        if (m := re.fullmatch(r"(.*_t)[0-9a-f]{8}_m(\d+)", planned)) and m.group(1) == mapped.group(1))
+        return orders.index(int(mapped.group(2))) + 1, len(orders)
 
     def run_cell(self, cell, host, attempt, attempt_id, deadline):
         """Waits for a started cell and fetches it.  True when it succeeded and needs no retry."""
@@ -1848,7 +1992,8 @@ class Run:
                         # as the run it resumes did, a jar cell that failed stops this one
                         self.aborting = cell.name
         # jar cells first, the largest cells next, python dtests last
-        pending.sort(key=lambda c: (c.kind != "jar", bool(c.command.get("python-dtest")), -c.units, c.step, c.split))
+        pending.sort(key=lambda c: (c.kind != "jar", c.map_order is None, c.map_order,
+                                    bool(c.command.get("python-dtest")), -c.units, c.step, c.split))
         attempts, lost, last_host, waiting_since, reserved_on, running = {}, {}, {}, {}, {}, {}
         start_failures, unreachable_since, failed_on = {}, {}, {}
         unconfirmed = self.unconfirmed
@@ -2118,6 +2263,7 @@ class Run:
         report_input = self.stash / "report-input.tar"
         added = 0
         report_cell = ReportCell()
+        suites = set()
         with tarfile.open(str(report_input) + ".tmp", "w") as tar:
             for cell_id in sorted(c for c in self.state.get("plan", []) if c != report_cell.cell_id):
                 attempt = recorded_attempt(self.out, cell_id, self.state["cells"].get(cell_id))
@@ -2126,12 +2272,25 @@ class Run:
                 if (attempt / "output").is_dir():
                     for path in sorted((attempt / "output").rglob("*")):
                         if path.is_file():
-                            tar.add(str(path), arcname=f"test/output/{path.relative_to(attempt / 'output')}")
+                            relative = path.relative_to(attempt / "output")
+                            if re.search(r"_m\d+$", cell_id):
+                                relative = relative.parent / cell_id / relative.name
+                            renamed = unique_suite(path, suites, cell_id)
+                            if renamed is None:
+                                tar.add(str(path), arcname=f"test/output/{relative}")
+                            else:
+                                _add_bytes(tar, f"test/output/{relative}", renamed)
                             added += 1
+                position = self.map_position(cell_id)
                 for extension in ("tsv", "suites"):
-                    if (attempt / f"cell-time.{extension}").exists():
-                        tar.add(str(attempt / f"cell-time.{extension}"),
-                                arcname=f"test/cell-times/{cell_id}.{extension}")
+                    path = attempt / f"cell-time.{extension}"
+                    if path.exists() and extension == "tsv" and position:
+                        # the place of a mapped cell in this run's map, which a resumed cell may not have had
+                        fields = path.read_text().split("\t")
+                        fields[3:5] = (str(n) for n in position)
+                        _add_bytes(tar, f"test/cell-times/{cell_id}.tsv", "\t".join(fields).encode())
+                    elif path.exists():
+                        tar.add(str(path), arcname=f"test/cell-times/{cell_id}.{extension}")
         if not added:
             os.unlink(str(report_input) + ".tmp")
             log("no test results; no report")
@@ -2178,6 +2337,9 @@ class Run:
                 log("no ci_summary.html: the run stopped early (fail fast)")
             elif self.state["report"]:
                 self.report()
+            if not self.aborting:
+                self.state["finished"] = time.time()
+                self.save()
             text, result = summarise(self.out)
             print(text)
             if not self.args.keep_stashes:
@@ -2246,6 +2408,32 @@ class Run:
             return
         shutil.rmtree(self.stash, ignore_errors=True)
         log(f"removed the stashes of {self.label} on {', '.join(removed)} and locally")
+
+
+def unique_suite(path, seen, cell_id):
+    """
+    The JUnit file of a cell for the report, which reads one file per suite name, with the cell's map line, or else
+    the cell, in its suite name when another file has that name; None to take the file as it is
+    """
+    if not path.name.endswith((".xml", ".xml.xz")):
+        return None
+    with open_result(path) as handle:
+        data = handle.read(65536)
+        root = re.search(rb"<(testsuites?)\b[^>]*>", data)
+        name = re.search(rb'\sname="([^"]*)"', root.group(0)) if root and root.group(1) == b"testsuite" else None
+        if name is None:
+            return None
+        if name.group(1) not in seen:
+            seen.add(name.group(1))
+            return None
+        data += handle.read()
+    line = re.search(r"_m(\d+)$", cell_id)
+    tags = ([f"line {line.group(1)}"] if line else []) + [cell_id] + [f"{cell_id} {n}" for n in range(2, len(seen) + 2)]
+    renamed = next(c for c in (name.group(1) + f" ({tag})".encode() for tag in tags) if c not in seen)
+    seen.add(renamed)
+    start, end = root.start() + name.start(1), root.start() + name.end(1)
+    data = data[:start] + renamed + data[end:]
+    return lzma.compress(data) if path.name.endswith(".xz") else data
 
 
 def attempt_host(hosts, record, remote_home):
@@ -2666,6 +2854,10 @@ def argument_parser():
                      help="Regexp of steps for the custom profile.  Example: 'stress.*|jvm-dtest'")
     run.add_argument("--architecture", help="amd64, arm64 or all, as the Jenkins parameter.  Defaults to amd64.")
     run.add_argument("-j", "--jdk", help="Specify JDK version. Defaults to all JDKs the checkout supports.")
+    run.add_argument("--test-map", help="File of <step> <test regexp> lines, one cell per line and axis.")
+    run.add_argument("--map-rest", action="store_true", help="Run unlisted steps with their usual splits too.")
+    run.add_argument("--timings", action="append",
+                     help="Label with class times, repeatable. Use none for Jenkins splits.")
     run.add_argument("--coverage", action="store_true", default=None, help="Collect JaCoCo data from JUnit tests.")
     run.add_argument("--build-jdk", help="JDK to build the jar stage for test cells. Build steps keep their JDK.")
     run.add_argument("-d", "--dtest-repository", help="DTest repository URL.")
