@@ -32,7 +32,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
-import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.virtual.SimpleDataSet;
@@ -383,10 +382,10 @@ public class SSTableIndex implements Comparable<SSTableIndex>
             if (indexWasDropped.get())
             {
                 // Apache Cassandra's components are streamable: delete their files under the stream/rebuild
-                // reservation of the SSTable. We never write files of those names, so a late deletion is safe.
+                // reservation of the SSTable, unless an index of the same name has been created since
                 if (perIndexComponents.version().isApache())
                 {
-                    StorageAttachedIndexGroup.deleteFilesWhenNotStreamed(sstable, perIndexComponents.allAsCustomComponents());
+                    StorageAttachedIndexGroup.deleteFilesWhenNotStreamed(indexContext.columnFamilyStore(), sstable, indexContext.getIndexName(), perIndexComponents.allAsCustomComponents());
                 }
                 else
                 {
@@ -394,22 +393,12 @@ public class SSTableIndex implements Comparable<SSTableIndex>
                     // StorageAttachedIndex#onAddedToExistingTable), and its own have the same names.
                     synchronized (StorageAttachedIndex.SAME_NAME_FILES_LOCK)
                     {
-                        if (!hasStorageAttachedIndexNamed(indexContext))
+                        if (!StorageAttachedIndex.hasStorageAttachedIndexNamed(indexContext.columnFamilyStore(), indexContext.getIndexName()))
                             SSTableWatcher.instance.onIndexDropped(sstable.metadata(), perIndexComponents.forWrite());
                     }
                 }
             }
         }
-    }
-
-    /**
-     * Whether a storage-attached index with the name of the given one is registered on its table. The registry is
-     * checked, not the schema: an index is dropped before the schema without it becomes the current one.
-     */
-    private static boolean hasStorageAttachedIndexNamed(IndexContext indexContext)
-    {
-        ColumnFamilyStore cfs = indexContext.columnFamilyStore();
-        return cfs != null && cfs.indexManager.getIndexByName(indexContext.getIndexName()) instanceof StorageAttachedIndex;
     }
 
     /**

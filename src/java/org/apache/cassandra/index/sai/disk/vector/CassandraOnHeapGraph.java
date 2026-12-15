@@ -21,6 +21,8 @@ package org.apache.cassandra.index.sai.disk.vector;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -65,6 +67,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.v1.Segment;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
@@ -86,6 +89,7 @@ import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.NoSpamLogger;
+import org.apache.cassandra.utils.SyncUtil;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
 
@@ -175,6 +179,14 @@ public class CassandraOnHeapGraph<T> implements Accountable
      */
     public CassandraOnHeapGraph(IndexContext context, boolean forSearching, Memtable memtable)
     {
+        this(context, forSearching, memtable, context.version());
+    }
+
+    /**
+     * @param version the version whose graph options and jvector file format the graph is built and written with
+     */
+    public CassandraOnHeapGraph(IndexContext context, boolean forSearching, Memtable memtable, Version version)
+    {
         this.indexName = context.getIndexName();
         this.indexMetrics = context.getIndexMetrics();
         this.source = memtable == null
@@ -200,7 +212,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
         vectorsByKey = forSearching ? new NonBlockingHashMap<>() : null;
         invalidVectorBehavior = forSearching ? InvalidVectorBehavior.FAIL : InvalidVectorBehavior.IGNORE;
 
-        version = context.version();
+        this.version = version;
         int jvectorVersion = version.onDiskFormat().jvectorFileFormatVersion();
         // Assume true until we observe otherwise.
         allVectorsAreUnitLength = true;
@@ -740,7 +752,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
 
             // compute and write PQ
             long pqOffset = pqOutput.getFilePointer();
-            var compressor = writePQ(pqOutput.asSequentialWriter(), remappedPostings, perIndexComponents.context(), writeFusedPQ);
+            var compressor = writePQ(pqOutput.asSequentialWriter(), remappedPostings, perIndexComponents.context(), version, writeFusedPQ);
             long pqLength = pqOutput.getFilePointer() - pqOffset;
 
             // write postings
@@ -755,7 +767,9 @@ public class CassandraOnHeapGraph<T> implements Accountable
             else
             {
                 IntUnaryOperator newToOldMapper = remappedPostings.ordinalMapper::newToOld;
-                postingsPosition = new V2VectorPostingsWriter<T>(remappedPostings.structure == Structure.ONE_TO_ONE, builder.getGraph().size(), newToOldMapper)
+                // Apache Cassandra reads only the general layout, with the count of deleted ordinals
+                boolean oneToOne = remappedPostings.structure == Structure.ONE_TO_ONE && !perIndexComponents.version().isApache();
+                postingsPosition = new V2VectorPostingsWriter<T>(oneToOne, builder.getGraph().size(), newToOldMapper)
                                    .writePostings(postingsOutput.asSequentialWriter(), vectorValues, postingsMap, deletedOrdinals);
             }
             long postingsLength = postingsPosition - postingsOffset;
@@ -766,7 +780,8 @@ public class CassandraOnHeapGraph<T> implements Accountable
             // ProductQuantization.
             NVQuantization nvq = writeNvq ? NVQuantization.compute(vectorValues, NUM_SUB_VECTORS) : null;
 
-            try (var indexWriter = createIndexWriter(indexFile, termsOffset, perIndexComponents.context(), ordinalMapper, compressor, nvq);
+            SegmentMetadata.ComponentMetadataMap metadataMap;
+            try (var indexWriter = createIndexWriter(indexFile, termsOffset, perIndexComponents.context(), version, ordinalMapper, compressor, nvq);
                  var view = builder.getGraph().getView())
             {
                 indexWriter.getOutput().seek(indexFile.length()); // position at the end of the previous segment before writing our own header
@@ -776,21 +791,38 @@ public class CassandraOnHeapGraph<T> implements Accountable
                 // write the graph
                 var start = nanoTime();
                 indexWriter.write(suppliers(view, compressor, nvq, writeFusedPQ));
-                SAICodecUtils.writeFooter(indexWriter.getOutput(), indexWriter.checksum());
+                long termsLength;
+                if (perIndexComponents.version().isApache())
+                {
+                    // Apache Cassandra records the graph without the footer, whose checksum covers the segment's frame
+                    termsLength = indexWriter.getOutput().position() - termsOffset;
+                    SAICodecUtils.writeFrameFooter(indexWriter.getOutput(), indexFile, termsOffset - SAICodecUtils.headerSize(),
+                                                   IndexFileUtils.getChecksumFactory(perIndexComponents.version()).get());
+                }
+                else
+                {
+                    SAICodecUtils.writeFooter(indexWriter.getOutput(), indexWriter.checksum());
+                    termsLength = indexWriter.getOutput().position() - termsOffset;
+                }
                 logger.info("Writing graph took {}ms", (nanoTime() - start) / 1_000_000);
-                long termsLength = indexWriter.getOutput().position() - termsOffset;
 
                 // write remaining footers/checksums
                 SAICodecUtils.writeFooter(pqOutput);
                 SAICodecUtils.writeFooter(postingsOutput);
 
                 // add components to the metadata map
-                return createMetadataMap(termsOffset, termsLength, postingsOffset, postingsLength, pqOffset, pqLength);
+                metadataMap = createMetadataMap(termsOffset, termsLength, postingsOffset, postingsLength, pqOffset, pqLength);
             }
+            // jvector's writer doesn't sync the graph when it closes, unlike the writers of the other components
+            try (FileChannel channel = FileChannel.open(indexFile.toPath(), StandardOpenOption.WRITE))
+            {
+                SyncUtil.force(channel, true);
+            }
+            return metadataMap;
         }
     }
 
-    private OnDiskGraphIndexWriter createIndexWriter(File indexFile, long termsOffset, IndexContext context, OrdinalMapper ordinalMapper, VectorCompressor<?> compressor, NVQuantization nvq) throws IOException
+    private OnDiskGraphIndexWriter createIndexWriter(File indexFile, long termsOffset, IndexContext context, Version version, OrdinalMapper ordinalMapper, VectorCompressor<?> compressor, NVQuantization nvq) throws IOException
     {
         var indexWriterBuilder = new OnDiskGraphIndexWriter.Builder(builder.getGraph(), indexFile.toPath())
             .withStartOffset(termsOffset)
@@ -895,9 +927,14 @@ public class CassandraOnHeapGraph<T> implements Accountable
         }
     }
 
-    private VectorCompressor<?> writePQ(SequentialWriter writer, V5VectorPostingsWriter.RemappedPostings remapped, IndexContext indexContext, boolean writeFusedPQ) throws IOException
+    private VectorCompressor<?> writePQ(SequentialWriter writer, V5VectorPostingsWriter.RemappedPostings remapped, IndexContext indexContext, Version version, boolean writeFusedPQ) throws IOException
     {
-        var preferredCompression = sourceModel.compressionProvider.apply(vectorValues.dimension());
+        // Apache Cassandra compresses a segment of enough vectors into half as many subspaces as dimensions, with a
+        // new codebook (it can't compress vectors of one dimension, which it reads uncompressed)
+        int dimension = vectorValues.dimension();
+        var preferredCompression = !version.isApache() ? sourceModel.compressionProvider.apply(dimension)
+                                   : dimension < 2 ? VectorCompression.NO_COMPRESSION
+                                   : new VectorCompression(CompressionType.PRODUCT_QUANTIZATION, dimension * Float.BYTES, dimension / 2);
 
         // Build encoder and compress vectors
         VectorCompressor<?> compressor = null; // will be null if we can't compress
@@ -909,7 +946,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
             // build encoder (expensive for PQ)
             if (preferredCompression.type == CompressionType.PRODUCT_QUANTIZATION)
             {
-                var pqi = getPqIfPresent(indexContext, preferredCompression::equals);
+                var pqi = version.isApache() ? null : getPqIfPresent(indexContext, preferredCompression::equals);
                 compressor = computeOrRefineFrom(pqi, preferredCompression);
             }
             assert !vectorValues.isValueShared();

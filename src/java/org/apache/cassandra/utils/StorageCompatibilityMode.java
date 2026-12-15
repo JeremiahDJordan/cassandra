@@ -58,7 +58,7 @@ public enum StorageCompatibilityMode
      * have the Cassandra 5.0 columns, without fast_path and with auto_repair only if
      * {@link org.apache.cassandra.config.CassandraRelevantProperties#AUTOREPAIR_ENABLE} is set.
      * BTI sstables are written as da, the version Cassandra 5.0 writes.
-     * SAI indexes are written in DataStax's on-disk versions, so they must be rebuilt after a rollback to 5.0.
+     * New SAI components are written in Apache Cassandra 5.0's aa format.
      */
     CASSANDRA_5(5),
 

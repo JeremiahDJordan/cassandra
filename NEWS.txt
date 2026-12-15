@@ -676,6 +676,8 @@ Upgrading
         - cassandra.trie_index_format_version=da (the only bti override accepted in CASSANDRA_5)
         - cassandra.sstable.checksums.type=CRC32 and cassandra.sstable.id.uuid_impl=uuid
         - cassandra.sstable.compression.selector.class unset, empty or the default selector
+        - cassandra.sai.immutable_components=false, cassandra.sai.read_apache_format=true and
+          cassandra.sai.version.selector.class unset or empty
       On a node, use only Apache Cassandra 5.0's own compressors and options for commitlog_compression and
       hints_compression. Omit hints_compression to disable it. Use a default_compaction class and options
       that Apache Cassandra 5.0 accepts. Remove -Dcassandra.system_distributed_replication_dc_names,
@@ -898,11 +900,34 @@ Upgrading
       that exist when the node starts use them, as do these indexes for sstables imported (nodetool import) or
       streamed into the table. CREATE INDEX on an existing table never uses Apache files already on disk, which may be
       left by a dropped index of the same name: it removes those of its name and builds the index from the data, so
-      importing Apache sstables into a table without indexes and then creating the indexes rebuilds them. Apache files
-      are never written: any index build on an sstable that has them (CREATE INDEX, rebuild_index, a rebuild after
-      corruption) replaces all of them for every index of the table, and compaction writes the current format. DROP
-      INDEX deletes that index's Apache files. -Dcassandra.sai.read_apache_format=false ignores Apache's files, which
-      are then rebuilt like missing ones.
+      importing Apache sstables into a table without indexes and then creating the indexes rebuilds them.
+      In CASSANDRA_5, flushes, compactions and index builds write Apache Cassandra's "aa" format. An sstable
+      with per-sstable SAI components in a DataStax version keeps that version for new indexes until the sstable
+      is rewritten. Apache Cassandra 5.0 can use "aa" files after rollback. In modes that write DataStax formats,
+      an index build on an sstable with Apache files (CREATE INDEX, rebuild_index or recovery after corruption)
+      replaces them for every index of the sstable. Compaction writes the current format. DROP INDEX deletes that
+      index's Apache files. In modes that write DataStax formats, -Dcassandra.sai.read_apache_format=false
+      ignores Apache files and rebuilds them like missing ones.
+    - When writing Apache SAI files, a flush builds each vector graph again from the flushed rows. Allow extra
+      heap and CPU for this work. Rewriting an sstable omits cosine vectors at or below DataStax's near-zero
+      threshold from the index. Normalize or replace those vectors first.
+    - Rebuilding one index on an sstable with Apache SAI files rebuilds all its SAI indexes. If it fails, rebuild
+      them together with nodetool rebuild_index <keyspace> <table> <index> [<index> ...]. After reusing an index
+      name, rebuild the index on nodes that were down or streaming at the time. An Apache completion marker
+      carries no index definition, so those nodes may use the previous index's files and return wrong results.
+    - After rollback to Apache Cassandra 5.0.9, creating an index on an sstable with rows that expired after
+      flush or a static row containing only tombstones can give wrong results. Apache can assign different row
+      numbers to the new index. Rewrite the sstables with nodetool upgradesstables -a <keyspace> <table>.
+    - Apache SAI files preserve the bytes of varints, including redundant sign bytes. A memtable query for 3
+      finds blobAsVarint(0x0003). After flush, equality requires the same bytes and range queries may miss the
+      value. CQL literals and drivers write varints without redundant sign bytes.
+      Frozen collections, tuples and UDTs also keep their original bytes. For embedded decimals and varints,
+      an equality or CONTAINS query after flush matches the original bytes or a query value whose canonical
+      form has those bytes. For example, [2.5] finds [2.50], but [2.50] misses [2.5]. Map entry comparisons
+      accept equivalent encodings.
+    - Two system properties control posting lists on internal nodes of Apache SAI numeric trees.
+      -Dcassandra.sai.minimum_postings_leaves=64 sets the minimum number of leaves below a node.
+      -Dcassandra.sai.postings_skip=3 selects every third level. Both values shown are the defaults.
     - A node reads the sstables of every version this release supports, up to big "p" ("pa", the version of Apache
       Cassandra 6.0) and bti "d" ("da", the version of Apache Cassandra 5.0), whatever version it writes, except for
       the big versions that the Apache releases of storage_compatibility_mode CASSANDRA_4 and CASSANDRA_5 don't read:

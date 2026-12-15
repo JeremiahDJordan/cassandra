@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import com.google.common.base.Preconditions;
@@ -39,6 +40,8 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.disk.PerIndexWriter;
+import org.apache.cassandra.index.sai.disk.apache.ApacheSegmentMetadata;
+import org.apache.cassandra.index.sai.disk.apache.ApacheTermType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat;
@@ -71,6 +74,9 @@ public class SSTableIndexWriter implements PerIndexWriter
 
     private final IndexComponents.ForWrite perIndexComponents;
     private final IndexContext indexContext;
+    // how Apache Cassandra encodes the terms, if the components are in its format
+    @Nullable
+    private final ApacheTermType apacheTermType;
     private final IndexMetrics indexMetrics;
     private final long nowInSec = FBUtilities.nowInSeconds();
     private final NamedMemoryLimiter limiter;
@@ -89,6 +95,7 @@ public class SSTableIndexWriter implements PerIndexWriter
     {
         this.perIndexComponents = perIndexComponents;
         this.indexContext = perIndexComponents.context();
+        this.apacheTermType = perIndexComponents.version().isApache() ? ApacheTermType.of(indexContext) : null;
         Preconditions.checkNotNull(indexContext, "Provided components %s are the per-sstable ones, expected per-index ones", perIndexComponents);
         this.indexMetrics = indexContext.getIndexMetrics().orElse(null);
         this.limiter = limiter;
@@ -134,8 +141,7 @@ public class SSTableIndexWriter implements PerIndexWriter
                 while (valueIterator.hasNext())
                 {
                     ByteBuffer value = valueIterator.next();
-                    addedRow = addTerm(indexContext.asIndexTerm(value.duplicate()), key, sstableRowId,
-                                       indexContext.getValidator());
+                    addedRow |= addTerm(indexTerm(value.duplicate()), key, sstableRowId, indexContext.getValidator());
                 }
             }
         }
@@ -144,13 +150,18 @@ public class SSTableIndexWriter implements PerIndexWriter
             ByteBuffer value = indexContext.getValueOf(key.partitionKey(), row, nowInSec);
             if (value != null)
             {
-                addedRow = addTerm(indexContext.asIndexTerm(value.duplicate()), key, sstableRowId,
-                                   indexContext.getValidator());
+                addedRow = addTerm(indexTerm(value.duplicate()), key, sstableRowId, indexContext.getValidator());
             }
         }
         if (addedRow)
             currentBuilder.incRowCount();
 
+    }
+
+    private ByteBuffer indexTerm(ByteBuffer value)
+    {
+        // as Apache Cassandra does: map entries, frozen values and varints as written
+        return apacheTermType != null ? apacheTermType.asIndexBytes(value) : indexContext.asIndexTerm(value);
     }
 
     @Override
@@ -390,7 +401,10 @@ public class SSTableIndexWriter implements PerIndexWriter
 
         try (MetadataWriter writer = new MetadataWriter(perIndexComponents))
         {
-            SegmentMetadata.write(writer, segments);
+            if (perIndexComponents.version().isApache())
+                ApacheSegmentMetadata.write(writer, segments, indexContext.comparator());
+            else
+                SegmentMetadata.write(writer, segments);
         }
         catch (IOException e)
         {
@@ -403,7 +417,12 @@ public class SSTableIndexWriter implements PerIndexWriter
     {
         SegmentBuilder builder;
 
-        if (indexContext.isVector())
+        if (indexContext.isVector() && apacheTermType != null)
+        {
+            // Apache Cassandra's graphs are built on heap
+            builder = new SegmentBuilder.VectorOnHeapSegmentBuilder(perIndexComponents, rowIdOffset, keyCount, limiter);
+        }
+        else if (indexContext.isVector())
         {
             // if we have a PQ instance available, we can use it to build a CompactionGraph;
             // otherwise, build on heap (which will create PQ for next time, if we have enough vectors)
@@ -423,9 +442,14 @@ public class SSTableIndexWriter implements PerIndexWriter
                 builder = new SegmentBuilder.VectorOnHeapSegmentBuilder(perIndexComponents, rowIdOffset, keyCount, limiter);
             }
         }
-        else if (indexContext.isLiteral())
+        else if (apacheTermType == null ? indexContext.isLiteral() : apacheTermType.isLiteral())
         {
-            builder = new SegmentBuilder.RAMStringSegmentBuilder(perIndexComponents, rowIdOffset, limiter);
+            // Apache 6.0 indexes even numeric elements of a frozen collection as literal terms.
+            builder = new SegmentBuilder.RAMStringSegmentBuilder(perIndexComponents, rowIdOffset, limiter, apacheTermType);
+        }
+        else if (apacheTermType != null)
+        {
+            builder = new SegmentBuilder.ApacheNumericSegmentBuilder(perIndexComponents, rowIdOffset, limiter, apacheTermType);
         }
         else
         {

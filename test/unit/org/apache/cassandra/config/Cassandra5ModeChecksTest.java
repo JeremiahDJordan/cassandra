@@ -26,6 +26,9 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.IMMUTABLE_SAI_COMPONENTS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_READ_APACHE_FORMAT;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VERSION_SELECTOR_CLASS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_CHECKSUM_TYPE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_COMPRESSION_SELECTOR_CLASS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_UUID_IMPL;
@@ -76,6 +79,23 @@ public class Cassandra5ModeChecksTest
                 config.default_compaction = new ParameterizedClass("UnifiedCompactionStrategy", Map.of("adaptive", "false"));
                 DatabaseDescriptor.unsafeDaemonInitialization(() -> config);
             }
+        }
+    }
+
+    @Test
+    public void testApacheIndexSettings()
+    {
+        Config config = DatabaseDescriptor.loadConfig();
+        config.storage_compatibility_mode = StorageCompatibilityMode.CASSANDRA_5;
+        try (WithProperties properties = new WithProperties().set(IMMUTABLE_SAI_COMPONENTS, true)
+                                                             .set(SAI_READ_APACHE_FORMAT, false)
+                                                             .set(SAI_VERSION_SELECTOR_CLASS, "com.example.Selector"))
+        {
+            assertThatThrownBy(() -> DatabaseDescriptor.unsafeDaemonInitialization(() -> config))
+            .isInstanceOf(ConfigurationException.class)
+            .hasMessageContaining("cassandra.sai.immutable_components=true")
+            .hasMessageContaining("cassandra.sai.read_apache_format=false")
+            .hasMessageContaining("cassandra.sai.version.selector.class=com.example.Selector");
         }
     }
 

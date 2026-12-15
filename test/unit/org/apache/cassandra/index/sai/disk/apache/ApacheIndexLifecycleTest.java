@@ -315,6 +315,27 @@ public class ApacheIndexLifecycleTest extends ApacheIndexTester
         assertSameRowsAsFiltering(List.of("SELECT pk FROM %s WHERE a = 'a3'", "SELECT pk FROM %s WHERE a = 'a13'"), indexed, plain);
     }
 
+    @Test
+    public void testDropBeforeSchemaPublication() throws Throwable
+    {
+        createTable(TYPES);
+        disableCompaction();
+        createIndex("CREATE INDEX types_t ON %s(t) USING 'sai'");
+        createIndex("CREATE INDEX types_i ON %s(i) USING 'sai'");
+        waitForTableIndexesQueryable();
+        loadApacheSSTables(currentTable(), "types");
+        assertReadFromApacheComponents("types_t", "types_i");
+
+        // The registry drops the index while the SSTable metadata still lists it.
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata current = cfs.metadata();
+        cfs.indexManager.reload(current.unbuild().indexes(current.indexes.without("types_t")).build());
+        assertThat(cfs.indexManager.getIndexByName("types_t")).isNull();
+        assertThat(cfs.metadata().indexes.get("types_t")).isPresent();
+        assertNotListedAndDeleted("types_t");
+        assertReadFromApacheComponents("types_i");
+    }
+
     /**
      * An index over Apache components ("types_t" on t) replaced by an index of the same name on another column in one
      * schema change, while a query holds the readers of the first one: the new index doesn't use the Apache files.

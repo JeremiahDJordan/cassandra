@@ -28,7 +28,10 @@ import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.SchemaCompatibility;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.IMMUTABLE_SAI_COMPONENTS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.NODES_PERSISTENCE_CLASS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_READ_APACHE_FORMAT;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VERSION_SELECTOR_CLASS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_CHECKSUM_TYPE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_COMPRESSION_SELECTOR_CLASS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_UUID_IMPL;
@@ -66,6 +69,12 @@ final class Cassandra5ModeChecks
         String selector = SSTABLE_COMPRESSION_SELECTOR_CLASS.getString();
         if (!selector.isEmpty() && !selector.equals(SSTABLE_COMPRESSION_SELECTOR_CLASS.getDefaultValue()))
             refused.add(String.format("-D%s=%s", SSTABLE_COMPRESSION_SELECTOR_CLASS.getKey(), selector));
+        if (IMMUTABLE_SAI_COMPONENTS.getBoolean())
+            refused.add(String.format("-D%s=true", IMMUTABLE_SAI_COMPONENTS.getKey()));
+        if (!SAI_READ_APACHE_FORMAT.getBoolean())
+            refused.add(String.format("-D%s=false", SAI_READ_APACHE_FORMAT.getKey()));
+        if (!SAI_VERSION_SELECTOR_CLASS.getString().isEmpty())
+            refused.add(String.format("-D%s=%s", SAI_VERSION_SELECTOR_CLASS.getKey(), SAI_VERSION_SELECTOR_CLASS.getString()));
         for (SSTableFormat<?, ?> format : DatabaseDescriptor.getSSTableFormats().values())
         {
             if (!(format instanceof BigFormat || format instanceof BtiFormat))

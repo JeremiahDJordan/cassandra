@@ -2990,8 +2990,8 @@ max_security_label_length: 48
 #                hints, batchlog and system_schema tables. Use it when upgrading from Apache Cassandra 5.0. It writes
 #                big sstables as oa and bti sstables as da, as Apache Cassandra 5.0 does; don't set
 #                -Dcassandra.trie_index_format_version to an earlier bti version, which Apache Cassandra 5.0 can't
-#                read. SAI indexes are written in this version's formats and must be rebuilt after a rollback to
-#                Apache Cassandra 5.0.
+#                read. Flushes and compactions write Apache aa SAI files. New indexes use aa unless the sstable
+#                already has DataStax SAI components, in which case they keep that version.
 # ** HCD_2:       Stays compatible with the HCD 2 (DataStax 5.0) line in features, formats and component versions,
 #                including the system_schema tables. Use it when upgrading from HCD 2 nodes that run in UPGRADING or
 #                NONE.
@@ -3009,6 +3009,8 @@ max_security_label_length: 48
 # adaptive, and remove overrides of cassandra.trie_index_format_version (only da is allowed),
 # cassandra.sstable.checksums.type (CRC32), cassandra.sstable.id.uuid_impl (uuid) and
 # cassandra.sstable.compression.selector.class (default selector).
+# Keep cassandra.sai.immutable_components=false and cassandra.sai.read_apache_format=true.
+# Leave cassandra.sai.version.selector.class unset or empty.
 # On nodes, use Apache Cassandra 5.0 compressors and options for commitlog_compression and hints_compression
 # and a compatible default_compaction. Remove overrides of cassandra.system_distributed_replication_dc_names,
 # cassandra.system_distributed_replication_per_dc and cassandra.nodes.persistence_class.

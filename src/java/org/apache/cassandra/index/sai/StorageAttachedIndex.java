@@ -437,6 +437,8 @@ public class StorageAttachedIndex implements Index
     // first.
     private volatile String cannotBuildReason = null;
 
+    // set for an index added to an existing table until its initial build is over (see onAddedToExistingTable)
+    private volatile boolean addedToExistingTable = false;
     // SSTables added without this index while it was being built, which its initial build must build before it
     // completes (see StorageAttachedIndexGroup#checkSSTableAttachedIndexesAfterAdding).
     private final Set<SSTableReader> toBuildBeforeQueryable = ConcurrentHashMap.newKeySet();
@@ -518,8 +520,9 @@ public class StorageAttachedIndex implements Index
         // Also, any pre-existing indexes must be in a version compatible with vectors.
         ColumnFamilyStore baseCfs = Schema.instance.getColumnFamilyStoreInstance(table.id);
         StorageAttachedIndexGroup indexGroup = baseCfs == null ? null : StorageAttachedIndexGroup.getIndexGroup(baseCfs);
-        if (indexGroup != null && !indexGroup.getMinVersion().onOrAfter(Version.JVECTOR_EARLIEST))
-            throw new InvalidRequestException(vectorUnsupportedByExistingVersionError(indexGroup.getMinVersion()));
+        Version withoutJVector = indexGroup == null ? null : indexGroup.versionWithoutJVector();
+        if (withoutJVector != null)
+            throw new InvalidRequestException(vectorUnsupportedByExistingVersionError(withoutJVector));
     }
 
     /**
@@ -769,6 +772,15 @@ public class StorageAttachedIndex implements Index
     }
 
     /**
+     * The registry removes the index before the new schema is published. The SSTable metadata can still
+     * name the dropped index when we decide whether to delete its files.
+     */
+    static boolean hasStorageAttachedIndexNamed(ColumnFamilyStore cfs, String name)
+    {
+        return cfs != null && cfs.indexManager.getIndexByName(name) instanceof StorageAttachedIndex;
+    }
+
+    /**
      * Discards the per-index components named after this index that are already on disk for the table's SSTables and
      * weren't built for its definition, so that it is built from the data: in particular, components written before
      * their completion marker carried the definition of their index (see {@link IndexDefinitionDigest}) don't say which
@@ -783,6 +795,7 @@ public class StorageAttachedIndex implements Index
     @Override
     public void onAddedToExistingTable()
     {
+        addedToExistingTable = true;
         synchronized (SAME_NAME_FILES_LOCK)
         {
             // The live SSTables, and the sources a running compaction has written out of the live set: it restores them
@@ -815,6 +828,10 @@ public class StorageAttachedIndex implements Index
             indexContext.setUsesApacheComponents(false);
             if (!StorageAttachedIndexGroup.discardApacheIndexComponents(baseCfs, indexContext.getIndexName(), sstables, filesOnDisk))
                 cannotBuildReason = "could not delete the Apache Cassandra components of an index of the same name";
+            // Those of an index of the same name are gone: the components in Apache Cassandra's format that flushes and
+            // builds write from now on in an Apache compatibility mode are this index's
+            if (cannotBuildReason == null && Version.forNewComponents(baseCfs.keyspace.getName()).isApache())
+                indexContext.setUsesApacheComponents(true);
 
             // A descriptor cached for another index of the table may still describe the deleted components, which
             // the new index would otherwise try to load
@@ -1054,10 +1071,11 @@ public class StorageAttachedIndex implements Index
 
         // If we are starting up and the index is already built for every live SSTable, mark it queryable right away,
         // before gossip starts, so peers never see this node UP with a non-queryable index (CASSANDRA-20732).
-        // Not for an index added to an existing table (see onAddedToExistingTable), which must build from the data: it
-        // doesn't use the components already on disk until its initial build is over, and fails that build if
-        // components of a same-name index stand in the way (see checkCanBuild).
-        if (isStarting && !decision.skipped() && cannotBuildReason == null && indexContext.usesApacheComponents())
+        // Not for an index added to an existing table (see onAddedToExistingTable) until its initial build is over, as
+        // it must build from the data: it doesn't use the components that were on disk before it, and fails its initial
+        // build if components of a same-name index stand in the way (see checkCanBuild).
+        if (isStarting && !decision.skipped() && cannotBuildReason == null
+            && indexContext.usesApacheComponents() && !addedToExistingTable)
         {
             try
             {
@@ -1090,6 +1108,7 @@ public class StorageAttachedIndex implements Index
             {
                 // The components written by Apache Cassandra of the SSTables that arrive from now on are this index's.
                 indexContext.setUsesApacheComponents(true);
+                addedToExistingTable = false;
             }
         };
     }
@@ -1177,9 +1196,9 @@ public class StorageAttachedIndex implements Index
             return vectorUnsupportedByCurrentVersionError(currentVersion);
 
         // Also, any pre-existing indexes must be in a version compatible with vectors
-        Version minVersion = indexGroup.getMinVersion();
-        if (minVersion.compareTo(Version.JVECTOR_EARLIEST) < 0)
-            return vectorUnsupportedByExistingVersionError(minVersion);
+        Version withoutJVector = indexGroup.versionWithoutJVector();
+        if (withoutJVector != null)
+            return vectorUnsupportedByExistingVersionError(withoutJVector);
 
         return null;
     }
