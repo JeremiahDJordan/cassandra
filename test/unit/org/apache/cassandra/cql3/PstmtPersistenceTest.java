@@ -46,6 +46,7 @@ import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.MD5Digest;
+import org.assertj.core.api.Assertions;
 import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMRules;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
@@ -423,6 +424,35 @@ public class PstmtPersistenceTest extends CQLTester
         assertTrue(String.format("Preloaded %d statements, but only expected that we'd load at most %d",
                                  preloadedStatements, atMostPreloadedExpected),
                    preloadedStatements <= atMostPreloadedExpected);
+    }
+
+    @Test
+    public void testPreloadStatementsPreparedWithKeyspace() throws Throwable
+    {
+        requireNetwork();
+        String dropped = createTable("CREATE TABLE %s (key int primary key, val int)");
+        createTable("CREATE TABLE %s (key int primary key, val int)");
+        ClientState clientState = ClientState.forInternalCalls(keyspace());
+
+        List<MD5Digest> stmtIds = new ArrayList<>();
+        stmtIds.add(QueryProcessor.instance.prepare("SELECT * FROM " + currentTable() + " WHERE key = ?", clientState).statementId);
+        stmtIds.add(QueryProcessor.instance.prepare("BEGIN BATCH INSERT INTO " + currentTable() + " (key, val) VALUES (?, 1); APPLY BATCH", clientState).statementId);
+        // stored without a keyspace, and can't be prepared once its table is dropped
+        prepareStatement("INSERT INTO %s (key, val) VALUES (?, ?)", keyspace(), dropped, ClientState.forInternalCalls());
+
+        QueryProcessor.clearPreparedStatements(true);
+        schemaChange("DROP TABLE " + keyspace() + '.' + dropped);
+        withLogAppender(QueryProcessor.class, appender -> {
+            QueryProcessor.instance.preloadPreparedStatements();
+            Assertions.assertThat(appender.list)
+                      .filteredOn(e -> e.getFormattedMessage().contains("Prepared statement recreation error"))
+                      .hasSize(1);
+        });
+
+        QueryHandler handler = ClientState.getCQLQueryHandler();
+        QueryOptions options = QueryOptions.forInternalCalls(Collections.singletonList(Int32Type.instance.decompose(42)));
+        for (MD5Digest stmtId : stmtIds)
+            validatePstmt(handler, stmtId, options);
     }
 
     private long numberOfStatementsOnDisk() throws Throwable
