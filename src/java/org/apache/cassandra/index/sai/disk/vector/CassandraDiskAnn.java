@@ -260,8 +260,8 @@ public class CassandraDiskAnn
                 ssp = new DefaultSearchScoreProvider(asf, rr);
                 switchedToCosine = sf != similarityFunction;
             }
-            // Threshold searches don't resume, so they rerank every candidate, and their scores aren't on the scale of
-            // the query's ANN search, so they don't share its rerank floor.
+            // Threshold searches don't resume, so they rerank every candidate, and they score against the geo point
+            // instead of the query's ANN target, so they don't share its rerank floor.
             boolean isThresholdSearch = threshold > 0;
             float rerankFloor = isThresholdSearch ? 0 : context.getAnnRerankFloor(switchedToCosine);
             long start = System.nanoTime();
