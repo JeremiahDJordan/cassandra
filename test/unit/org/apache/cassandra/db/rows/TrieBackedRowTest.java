@@ -32,6 +32,7 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.context.CounterContext;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.CounterColumnType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.MapType;
@@ -251,6 +252,22 @@ public class TrieBackedRowTest
     private final ColumnMetadata vMetadata = complexMetadata.getColumn(ByteBufferUtil.bytes("v"));
     private final ColumnMetadata sMetadata = complexMetadata.getColumn(ByteBufferUtil.bytes("s"));
     private final ColumnMetadata mMetadata = complexMetadata.getColumn(ByteBufferUtil.bytes("m"));
+
+    /// Filtering for a dropped column removes the column's cells older than the drop and keeps the newer ones.
+    @Test
+    public void testFilterDroppedColumn()
+    {
+        Cell<?> older = BufferCell.live(mMetadata, 10, ByteBufferUtil.bytes("a"), CellPath.create(ByteBufferUtil.bytes(1)));
+        Cell<?> newer = BufferCell.live(mMetadata, 30, ByteBufferUtil.bytes("b"), CellPath.create(ByteBufferUtil.bytes(2)));
+        TrieBackedRow.Builder builder = new TrieBackedRow.Builder(complexMetadata.regularColumns());
+        builder.newRow(Util.clustering(complexMetadata.comparator, 1));
+        builder.addCell(older);
+        builder.addCell(newer);
+        TableMetadata dropped = complexMetadata.unbuild().recordColumnDrop(mMetadata, 20).build();
+
+        Row filtered = builder.build().filter(ColumnFilter.all(complexMetadata), dropped);
+        assertEquals(List.of(newer), cells(filtered.getComplexColumnData(mMetadata)));
+    }
 
     /// Updating the timestamps makes deletions with the same local deletion time equal, which removes the boundaries
     /// between them (e.g. between the row deletion and a complex column deletion). This must not leave invalid complex
