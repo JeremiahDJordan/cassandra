@@ -749,7 +749,8 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
     }
 
     /**
-     * Pulls the versions not received yet and retries a missed push to a joining Apache node.
+     * Pulls unreceived schema versions, retries missed pushes to Apache nodes and starts following
+     * their schema versions once they join the ring.
      */
     @VisibleForTesting
     void checkPeers()
@@ -761,7 +762,10 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
         {
             for (InetAddressAndPort endpoint : Gossiper.instance.getLiveMembers())
             {
-                if (!isJoiningApacheNode(endpoint))
+                // A node can join without changing the schema version it gossips.
+                if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()) ||
+                    !Objects.equals(MessagingService.instance().versions.getRawIfKnown(endpoint), MessagingService.VERSION_50) ||
+                    currentVersion(endpoint) != null)
                     continue;
                 EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
                 if (state != null)
@@ -776,9 +780,27 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
         logger.debug("Pulling unreceived schema versions...");
         for (VersionInfo info : versionInfo.values())
         {
-            if (info.wasReceived() || !info.outstandingRequests.isEmpty())
-                continue;
-            maybePullSchema(info);
+            if (info.wasReceived())
+                retryApachePush(info);
+            else if (info.outstandingRequests.isEmpty())
+                maybePullSchema(info);
+        }
+    }
+
+    // Apache 5.0 won't pull from this release. If it missed a push while alive, it keeps gossiping
+    // the same version, so there is no new report to trigger another push.
+    private void retryApachePush(VersionInfo info)
+    {
+        if (SchemaKeyspace.layoutMode() != StorageCompatibilityMode.CASSANDRA_5 || info.version.equals(schemaVersion()))
+            return;
+
+        for (InetAddressAndPort endpoint : info.endpoints)
+        {
+            if (Objects.equals(MessagingService.instance().versions.getRawIfKnown(endpoint), MessagingService.VERSION_50))
+            {
+                fullPushes.remove(endpoint);
+                maybePushFullSchema(endpoint, info.version);
+            }
         }
     }
 
@@ -1108,7 +1130,7 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
 
     /**
      * Pushes the whole schema to a peer of an earlier release whose schema version still differs from this node's once
-     * this node has its schema, once for each pair of versions.
+     * this node has its schema, once for each pair of versions between periodic checks.
      */
     private void maybePushFullSchema(InetAddressAndPort endpoint, UUID version)
     {
