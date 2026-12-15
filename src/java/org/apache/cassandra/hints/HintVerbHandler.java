@@ -117,7 +117,8 @@ public final class HintVerbHandler implements IVerbHandler<HintMessage>
         // this node can't decode, validate (the validation would drop it) or apply with the metadata it decoded it with:
         // it fails, and the sender sends it again once this node has caught up.
         Epoch decodedAt = message.payload.decodedAtEpoch == null ? ClusterMetadata.current().epoch : message.payload.decodedAtEpoch;
-        if (message.epoch().isAfter(decodedAt))
+        // A sender without an epoch (before 6.0) sends EMPTY, which isn't a position in the metadata log.
+        if (message.epoch().isEqualOrAfter(Epoch.FIRST) && message.epoch().isAfter(decodedAt))
         {
             if (message.epoch().isAfter(ClusterMetadata.current().epoch))
                 ClusterMetadataService.instance().fetchLogFromPeerAsync(message.from(), message.epoch());

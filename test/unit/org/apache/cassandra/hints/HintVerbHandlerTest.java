@@ -137,6 +137,14 @@ public class HintVerbHandlerTest
     }
 
     @Test
+    public void testHintWithoutEpochInGossipMode() throws Exception
+    {
+        HintMessage decoded = new HintMessage(localHostId(), hint(Schema.instance.getTableMetadata(KEYSPACE, TABLE)), Epoch.UPGRADE_GOSSIP);
+        assertFailed(Message.out(HINT_REQ, decoded).withFrom(sender).withEpoch(Epoch.FIRST), REPLICA_BEHIND_SCHEMA);
+        assertAcknowledged(Message.out(HINT_REQ, decoded).withFrom(sender).withEpoch(Epoch.EMPTY));
+    }
+
+    @Test
     public void testFailsHintFromSenderWithEpochInGossipMode() throws Exception
     {
         inGossipMode(() -> assertFailed(unknownTableHint(localHostId(), Epoch.FIRST)));
