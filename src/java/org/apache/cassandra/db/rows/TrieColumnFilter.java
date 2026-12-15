@@ -20,6 +20,7 @@ package org.apache.cassandra.db.rows;
 
 import java.nio.ByteBuffer;
 import java.util.Map;
+import java.util.Objects;
 import java.util.SortedSet;
 import java.util.function.Predicate;
 
@@ -426,6 +427,23 @@ public class TrieColumnFilter
                 return "INCLUDED";
             return "UNEFFECTIVE";
         }
+
+        @Override
+        public boolean equals(Object o)
+        {
+            if (!(o instanceof Covering)) return false;
+            Covering covering = (Covering) o;
+            return included == covering.included &&
+                   dropsValue == covering.dropsValue &&
+                   skipsCellsOlderThan == covering.skipsCellsOlderThan &&
+                   Objects.equals(applicableDeletion, covering.applicableDeletion);
+        }
+
+        @Override
+        public int hashCode()
+        {
+            return Objects.hash(included, dropsValue, applicableDeletion, skipsCellsOlderThan);
+        }
     }
 
     static class Marker implements FilterState
@@ -625,6 +643,23 @@ public class TrieColumnFilter
             return "Boundary{" +
                    (marker != null ? "Marker + " : "") +
                    left + "->" + right + '}';
+        }
+
+        @Override
+        public boolean equals(Object o)
+        {
+            if (!(o instanceof Boundary)) return false;
+            Boundary boundary = (Boundary) o;
+            return marker == boundary.marker &&
+                   Objects.equals(left, boundary.left) &&
+                   Objects.equals(right, boundary.right) &&
+                   Objects.equals(appliesToPoint, boundary.appliesToPoint);
+        }
+
+        @Override
+        public int hashCode()
+        {
+            return Objects.hash(marker, left, right, appliesToPoint);
         }
     }
 }
