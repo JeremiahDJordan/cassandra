@@ -314,7 +314,7 @@ public class ColumnMask
             out.writeUnsignedVInt32(numArgs);
             for (int i = 0; i < numArgs; i++)
             {
-                out.writeUTF(argTypes.get(i).asCQL3Type().toString());
+                out.writeUTF(argTypes.get(i).asCQL3Type().toMetadataString(version));
                 ByteBuffer value = columnMask.partialArgumentValues[i];
                 out.writeBoolean(value != null);
                 if (value != null)
@@ -359,7 +359,7 @@ public class ColumnMask
 
             for (int i = 0; i < numArgs; i++)
             {
-                size += TypeSizes.sizeof(argTypes.get(i).asCQL3Type().toString());
+                size += TypeSizes.sizeof(argTypes.get(i).asCQL3Type().toMetadataString(version));
                 size += TypeSizes.BOOL_SIZE;
                 ByteBuffer value = columnMask.partialArgumentValues[i];
                 if (value != null)

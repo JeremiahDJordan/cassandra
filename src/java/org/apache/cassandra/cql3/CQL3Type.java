@@ -71,6 +71,7 @@ import org.apache.cassandra.schema.Types;
 import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.tcm.transformations.AlterSchema;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
@@ -156,6 +157,12 @@ public interface CQL3Type
     default String toSchemaString()
     {
         return toString(false, true);
+    }
+
+    /** Apache metadata versions write explicit frozen prefixes on tuples and on nested frozen types in metadata. */
+    default String toMetadataString(Version version)
+    {
+        return Version.dataStaxLevel(version.asInt()) == 0 ? toSchemaString() : toString();
     }
 
     /**

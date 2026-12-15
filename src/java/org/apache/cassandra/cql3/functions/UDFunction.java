@@ -836,7 +836,7 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
             out.writeUTF(t.name().name);
             out.writeUTF(t.body());
             out.writeUTF(t.language());
-            out.writeUTF(t.returnType().asCQL3Type().toString());
+            out.writeUTF(t.returnType().asCQL3Type().toMetadataString(version));
             out.writeBoolean(t.isCalledOnNullInput());
             List<String> arguments = t.argNames().stream().map(c -> bbToString(c.bytes)).collect(Collectors.toList());
             out.writeInt(arguments.size());
@@ -898,7 +898,7 @@ public abstract class UDFunction extends UserFunction implements ScalarFunction
             size += sizeof(t.name().name);
             size += sizeof(t.body());
             size += sizeof(t.language());
-            size += sizeof(t.returnType().asCQL3Type().toString());
+            size += sizeof(t.returnType().asCQL3Type().toMetadataString(version));
             size += sizeof(t.isCalledOnNullInput());
             List<String> arguments = t.argNames().stream().map(c -> bbToString(c.bytes)).collect(Collectors.toList());
             size += sizeof(arguments.size());

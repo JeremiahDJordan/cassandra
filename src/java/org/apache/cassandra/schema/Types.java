@@ -582,14 +582,12 @@ public final class Types implements Iterable<UserType>
             {
                 out.writeUTF(type.getNameAsString());
                 List<FieldIdentifier> fieldIdentifiers = type.fieldNames();
-                List<String> fieldNames = fieldIdentifiers.stream().map(FieldIdentifier::toString).collect(toList());
-                List<String> fieldTypes = type.fieldTypes().stream().map(AbstractType::asCQL3Type).map(CQL3Type::toString).collect(toList());
-                out.writeInt(fieldNames.size());
-                for (String s : fieldNames)
-                    out.writeUTF(s);
-                out.writeInt(fieldTypes.size());
-                for (String s : fieldTypes)
-                    out.writeUTF(s);
+                out.writeInt(fieldIdentifiers.size());
+                for (FieldIdentifier field : fieldIdentifiers)
+                    out.writeUTF(field.toString());
+                out.writeInt(type.fieldTypes().size());
+                for (AbstractType<?> fieldType : type.fieldTypes())
+                    out.writeUTF(fieldType.asCQL3Type().toMetadataString(version));
                 if (version.isAtLeast(Version.V8))
                 {
                     out.writeUTF(type.comment);
@@ -636,14 +634,12 @@ public final class Types implements Iterable<UserType>
             {
                 size += sizeof(type.getNameAsString());
                 List<FieldIdentifier> fieldIdentifiers = type.fieldNames();
-                List<String> fieldNames = fieldIdentifiers.stream().map(FieldIdentifier::toString).collect(toList());
-                List<String> fieldTypes = type.fieldTypes().stream().map(AbstractType::asCQL3Type).map(CQL3Type::toString).collect(toList());;
-                size += sizeof(fieldNames.size());
-                for (String s : fieldNames)
-                    size += sizeof(s);
-                size += sizeof(fieldTypes.size());
-                for (String s : fieldTypes)
-                    size += sizeof(s);
+                size += sizeof(fieldIdentifiers.size());
+                for (FieldIdentifier field : fieldIdentifiers)
+                    size += sizeof(field.toString());
+                size += sizeof(type.fieldTypes().size());
+                for (AbstractType<?> fieldType : type.fieldTypes())
+                    size += sizeof(fieldType.asCQL3Type().toMetadataString(version));
                 if (version.isAtLeast(Version.V8))
                 {
                     size += sizeof(type.comment);

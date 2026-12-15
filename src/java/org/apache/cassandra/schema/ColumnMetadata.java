@@ -976,7 +976,7 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
             out.writeUTF(t.cfName);
             out.writeUTF(t.kind.name());
             out.writeInt(t.position);
-            out.writeUTF(typeString(t));
+            out.writeUTF(typeString(t, version));
             out.writeBoolean(t.isReversedType());
             out.writeUTF(t.name.toString());
             ByteBufferUtil.writeWithShortLength(t.name.bytes, out);
@@ -1052,7 +1052,7 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
                    sizeof(t.cfName) +
                    sizeof(t.kind.name()) +
                    sizeof(t.position) +
-                   sizeof(typeString(t)) +
+                   sizeof(typeString(t, version)) +
                    sizeof(t.isReversedType()) +
                    sizeof(t.name.toString()) +
                    ByteBufferUtil.serializedSizeWithShortLength(t.name.bytes) +
@@ -1067,11 +1067,11 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
          * The record of a dropped non-frozen UDT is a non-frozen tuple, which CQL syntax reads as frozen, so it is
          * written as its internal type name, which names it non-frozen.
          */
-        private static String typeString(ColumnMetadata t)
+        private static String typeString(ColumnMetadata t, Version version)
         {
             if (t.isDropped() && t.type.isTuple() && t.type.isMultiCell())
                 return new CQL3Type.Custom(t.type).toString();
-            return t.type.asCQL3Type().toString();
+            return t.type.asCQL3Type().toMetadataString(version);
         }
     }
 

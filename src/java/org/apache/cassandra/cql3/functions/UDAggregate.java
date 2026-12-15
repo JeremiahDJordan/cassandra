@@ -437,9 +437,9 @@ public class UDAggregate extends UserFunction implements AggregateFunction
             out.writeInt(t.argumentsList().size());
             for (String arg : t.argumentsList())
                 out.writeUTF(arg);
-            out.writeUTF(t.returnType().asCQL3Type().toString());
+            out.writeUTF(t.returnType().asCQL3Type().toMetadataString(version));
             out.writeUTF(t.stateFunction.name().name);
-            out.writeUTF(t.stateType.toAbstractType().asCQL3Type().toString());
+            out.writeUTF(t.stateType.toAbstractType().asCQL3Type().toMetadataString(version));
             out.writeBoolean(t.finalFunction() != null);
             if (t.finalFunction() != null)
                 out.writeUTF(t.finalFunction().name().name);
@@ -482,9 +482,9 @@ public class UDAggregate extends UserFunction implements AggregateFunction
             for (String arg : t.argumentsList())
                 size += sizeof(arg);
 
-            size += sizeof(t.returnType().asCQL3Type().toString());
+            size += sizeof(t.returnType().asCQL3Type().toMetadataString(version));
             size += sizeof(t.stateFunction.name().name);
-            size += sizeof(t.stateType.toAbstractType().asCQL3Type().toString());
+            size += sizeof(t.stateType.toAbstractType().asCQL3Type().toMetadataString(version));
             size += sizeof(t.finalFunction() != null);
             if (t.finalFunction() != null)
                 size += sizeof(t.finalFunction().name().name);
