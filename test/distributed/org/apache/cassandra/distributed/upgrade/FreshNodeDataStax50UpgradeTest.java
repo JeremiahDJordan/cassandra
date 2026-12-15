@@ -73,7 +73,7 @@ public class FreshNodeDataStax50UpgradeTest extends TopologyDriveTestBase
                  .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false);
             fresh.setVersion(CURRENT_VERSION);
             assertStartupRefused(fresh, "This node is new to a cluster whose cluster metadata service isn't initialized",
-                                 "start it in HCD_2, or the mode the cluster upgrades from");
+                                 "Start it in the mode the cluster upgrades from");
 
             fresh.config().set("storage_compatibility_mode", "HCD_2");
             fresh.startup();

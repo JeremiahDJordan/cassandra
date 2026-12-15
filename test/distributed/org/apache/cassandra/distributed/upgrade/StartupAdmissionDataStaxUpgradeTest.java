@@ -92,7 +92,7 @@ public class StartupAdmissionDataStaxUpgradeTest extends DataStaxUpgradeTestBase
             StartupAdmissionDataStaxUpgradeTest.config(config);
             IUpgradeableInstance fresh = cluster.bootstrap(config, CURRENT_VERSION);
             assertStartupRefused(fresh, "This node is new to a cluster whose cluster metadata service isn't initialized",
-                                 "start it in HCD_2, or the mode the cluster upgrades from");
+                                 "Start it in the mode the cluster upgrades from");
             fresh.config().set("storage_compatibility_mode", "UPGRADING");
             assertStartupRefused(fresh, "This node is new to a cluster whose cluster metadata service isn't initialized",
                                  "storage_compatibility_mode: UPGRADING");

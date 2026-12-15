@@ -2988,10 +2988,11 @@ max_security_label_length: 48
 #                run in HCD_1.
 # ** CASSANDRA_5: Stays compatible with Apache Cassandra 5.0 in features and in the formats of sstables, commit log,
 #                hints, batchlog and system_schema tables. Use it when upgrading from Apache Cassandra 5.0. It writes
-#                big sstables as oa and bti sstables as da, as Apache Cassandra 5.0 does; don't set
-#                -Dcassandra.trie_index_format_version to an earlier bti version, which Apache Cassandra 5.0 can't
-#                read. Flushes and compactions write Apache aa SAI files. New indexes use aa unless the sstable
-#                already has DataStax SAI components, in which case they keep that version.
+#                big sstables as oa and bti sstables as da, as Apache Cassandra 5.0 does. If set,
+#                -Dcassandra.trie_index_format_version must be da. Flushes and compactions write Apache aa
+#                SAI files. New indexes use aa unless the sstable already has DataStax SAI components,
+#                in which case they keep that version. These nodes use
+#                messaging version 13. Start the upgrade with every Apache Cassandra 5.0 node in NONE.
 # ** HCD_2:       Stays compatible with the HCD 2 (DataStax 5.0) line in features, formats and component versions,
 #                including the system_schema tables. Use it when upgrading from HCD 2 nodes that run in UPGRADING or
 #                NONE.
@@ -3025,14 +3026,15 @@ max_security_label_length: 48
 # A new cluster started in HCD_1 or HCD_2 runs without it, through gossip, until every node is restarted in NONE and
 # nodetool cms initialize is run on one node; a new cluster can't start in UPGRADING.
 #
-# An upgrade from HCD 2 or HCD 1 is a rolling upgrade with every node in the mode of the version upgraded from (HCD_2
-# or HCD_1), then, once every node runs this version, a rolling restart in UPGRADING and one in NONE. The cluster
+# From HCD 2, HCD 1 or Apache Cassandra 5.0, roll every node to HCD_2, HCD_1 or CASSANDRA_5 respectively.
+# Once every node runs this version, do a rolling restart in UPGRADING and one in NONE. The cluster
 # runs without the cluster metadata service, as the version upgraded from does, until nodetool cms initialize, run on
 # one node once every node runs in NONE, with schema changes and auto-repair paused, initializes it; a last rolling
-# restart then gives the system_schema tables this version's layout. Rolling back to the version upgraded from is
-# possible only until a node first starts in UPGRADING or NONE. A node with a cluster metadata log can't start in a
-# mode before 6.0.
-# See NEWS.txt for the details.
+# restart then gives the system_schema tables this version's layout. Rollback to HCD 2 or HCD 1 ends when
+# the first node starts in UPGRADING or NONE. For Apache Cassandra 5.0, each node loses in-place rollback
+# when it starts in UPGRADING or NONE. Replacement rollback to Apache Cassandra 5.0 remains possible until
+# the cluster metadata service is initialized. See NEWS.txt.
+# A node with a cluster metadata log can't start in a mode before 6.0.
 #
 storage_compatibility_mode: HCD_2
 

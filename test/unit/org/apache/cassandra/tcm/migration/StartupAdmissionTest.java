@@ -414,7 +414,23 @@ public class StartupAdmissionTest
         {
             Decision decision = admission(mode).decide(fresh(), evidence().state(seed1, ring60()).build());
             assertRefused(Refusal.FRESH_INTO_GOSSIP_RING, decision);
-            assertContains(decision, "start it in HCD_2");
+            assertContains(decision, "Start it in the mode the cluster upgrades from");
+        }
+    }
+
+    @Test
+    public void testFreshNextToApache50()
+    {
+        for (String release : new String[]{ "5.0.9", "6.0.0" })
+        {
+            Evidence seen = evidence().state(seed1, ring60()).state(peer, ring(DIGEST, MessagingService.VERSION_50, release)).build();
+            assertEquals(Outcome.GOSSIP_JOIN, admission(CASSANDRA_5).decide(fresh(), seen).outcome);
+            for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ HCD_2, HCD_1, NONE, UPGRADING })
+            {
+                Decision decision = admission(mode).decide(fresh(), seen);
+                assertRefused(Refusal.FRESH_INTO_GOSSIP_RING, decision);
+                assertContains(decision, "Start it in CASSANDRA_5");
+            }
         }
     }
 

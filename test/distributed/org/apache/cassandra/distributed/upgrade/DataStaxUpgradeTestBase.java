@@ -57,7 +57,8 @@ import static org.apache.cassandra.distributed.impl.AbstractCluster.CURRENT_VERS
 import static org.apache.cassandra.distributed.impl.AbstractCluster.SHARED_PREDICATE;
 
 /**
- * Base for tests of the upgrade procedure from DataStax 5.0 or DataStax 4.0 with real builds. DataStax 5.0 nodes in
+ * Tests of the gossip-mode upgrade with real builds. Apache Cassandra 5.0 nodes in NONE move to this release
+ * in CASSANDRA_5, then UPGRADING, then NONE, or back from CASSANDRA_5 to Apache. DataStax 5.0 nodes in
  * NONE move to this release in HCD_2, then UPGRADING, then NONE, each step a rolling restart, or back from HCD_2 to
  * DataStax 5.0; DataStax 4.0 nodes move to this release in HCD_1, then UPGRADING, then NONE, or back from HCD_1 to
  * DataStax 4.0. Going back from HCD_2 takes a DataStax 5.0 build that reads the bti "da" sstables HCD_2 writes: one
@@ -65,7 +66,7 @@ import static org.apache.cassandra.distributed.impl.AbstractCluster.SHARED_PREDI
  * <p>
  * The earlier builds run from the single dtest jar in the directory named by
  * {@code cassandra.test.datastax_50_dtest_jar_dir} (DataStax 5.0) or {@code cassandra.test.datastax_40_dtest_jar_dir}
- * (DataStax 4.0); without the property a test is skipped.
+ * (DataStax 4.0) or {@code cassandra.test.apache_dtest_jar_dir} (Apache 5.0). Without the property a test is skipped.
  */
 public abstract class DataStaxUpgradeTestBase extends UpgradeTestBase
 {

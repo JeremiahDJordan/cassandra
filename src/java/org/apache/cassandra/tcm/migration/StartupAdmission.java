@@ -346,12 +346,19 @@ public class StartupAdmission
 
         if (!ring.isEmpty())
         {
+            // Apache 5.0 and nodes in CASSANDRA_5 both advertise version 13. Once all nodes have
+            // reached UPGRADING their gossip states no longer identify the release they upgraded from.
+            if (mode != CASSANDRA_5 && hasApache50Peer(ring.values()))
+                return Decision.refused(Refusal.FRESH_INTO_GOSSIP_RING,
+                                        "This node is new to a cluster upgrading from Apache Cassandra 5.0 (seen on %s). " +
+                                        "Start it in CASSANDRA_5 until the cluster metadata service is initialized",
+                                        ring.keySet());
             if (isSourceMode(mode))
                 return Decision.of(Outcome.GOSSIP_JOIN);
             return Decision.refused(Refusal.FRESH_INTO_GOSSIP_RING,
                                     "This node is new to a cluster whose cluster metadata service isn't initialized (seen on %s), so it " +
-                                    "can't join it with storage_compatibility_mode: %s; start it in HCD_2, or the mode the cluster " +
-                                    "upgrades from, until the cluster metadata service is initialized",
+                                    "can't join it with storage_compatibility_mode: %s. Start it in the mode the cluster upgrades from " +
+                                    "(CASSANDRA_4, CASSANDRA_5, HCD_2 or HCD_1) until the cluster metadata service is initialized",
                                     ring.keySet(), mode);
         }
         if (!unknown.isEmpty())
@@ -369,6 +376,16 @@ public class StartupAdmission
         if (!evidence.exhausted)
             return Decision.of(Outcome.WAIT);
         return Decision.refused(Refusal.NO_SEEDS, "Unable to contact any seeds: %s", evidence.seeds);
+    }
+
+    private static boolean hasApache50Peer(Collection<EndpointState> states)
+    {
+        for (EndpointState state : states)
+        {
+            if (Integer.valueOf(MessagingService.VERSION_50).equals(messagingVersion(state)))
+                return true;
+        }
+        return false;
     }
 
     private Decision gossipMode(Outcome outcome, LocalState local, Evidence evidence, boolean fromStoredPeers)
