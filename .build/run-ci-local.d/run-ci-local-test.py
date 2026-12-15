@@ -841,6 +841,15 @@ docker stop id
         self.assertIn("anon_peak_mb=1", result["out/usage"])
         self.assertIn("mem_peak_mb=2", result["out/stage.log.xz"])
 
+    def test_upgrade_jdks(self):
+        tree = self.tmp / "tree"
+        runtime = StubRuntime(self.tmp / "bin")
+        write_executable(tree / ".build/docker/run-tests.sh", "#!/bin/sh\ndocker run image\n")
+        (tree / ".build/docker/ubuntu-test.docker").write_text("RUN apt install openjdk-8-jdk openjdk-17-jdk")
+        self.start_cell(runtime, None, kind="test", tree=tree, step="dtest-upgrade")
+        for jdk in (8, 17):
+            self.assertIn(f"--env JAVA{jdk}_HOME=/usr/lib/jvm/java-{jdk}-openjdk-amd64", runtime.calls.read_text())
+
     def test_crash_and_timeout_logs(self):
         tree = self.tmp / "tree"
         write_executable(tree / ".build/docker/run-tests.sh", """#!/bin/bash

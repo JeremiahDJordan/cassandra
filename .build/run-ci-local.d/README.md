@@ -204,6 +204,9 @@ The checkout's untracked `build.properties`, when it has one, goes with the sour
 Run the driver detached to have it survive the terminal:
 `setsid nohup .build/run-ci-local run --label my-change > build/ci-local/my-change.log 2>&1 &`
 
+Python upgrade dtests get `JAVA<n>_HOME` for each OpenJDK in the test image, from which ccm
+picks the JDK of each version.
+
 ## Results
 
 `build/ci-local/<label>/` (`--results-dir`) holds:
@@ -342,6 +345,7 @@ Files a container leaves that the host user cannot remove are removed from a con
 - Test cells give a unit test class up to 900 seconds (`test.timeout`), as more of them share a host than a
   Jenkins agent.
 - `benchmark: true` steps (`microbench`) need dedicated agents in Jenkins; here they share hosts like any cell.
+- The containers of python upgrade dtests get `JAVA<n>_HOME` for each JDK of the test image.
 - With `--no-fail-fast`, the cells of the other architectures and JDKs run after a jar cell fails; in Jenkins
   a failed jar stage stops the pipeline.
 - `--build-jdk` runs the test cells of every JDK on the classes of one JDK's jar stage, and a host's `skip=`

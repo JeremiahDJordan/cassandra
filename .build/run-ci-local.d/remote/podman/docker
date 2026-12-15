@@ -50,6 +50,7 @@ case "$1" in
     # The dtests check /.dockerenv before cleaning up nodes. Their sync would flush the whole host.
     args+=(--init -v "${tmp}:/tmp" -v "${CI_LOCAL_TMP%/*}/dockerenv:/.dockerenv:ro"
            -v "${CI_LOCAL_TMP%/*}/nosync:/usr/bin/sync:ro")
+    for variable in ${CI_LOCAL_JAVA_HOMES}; do args+=(--env "${variable}"); done
     for a in "$@"; do
       if [[ "${a}" == --cpus=* ]] && [ -n "${CI_LOCAL_CPUS:-}" ]; then
         args+=("--cpus=${CI_LOCAL_CPUS}")

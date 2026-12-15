@@ -781,6 +781,14 @@ case "${KIND}" in
         || { echo "run-ci-local: cannot extract dtest.tar" >> "${stage_log}"; finish 97; }
       export cassandra_dtest_dir="${ws}/build/cassandra-dtest"
     fi
+    # ccm selects the JDK of each version in an upgrade from the installed JDKs.
+    if [[ "${STEP}" == dtest-upgrade* ]]; then
+      for n in $(grep -v '^[[:space:]]*#' .build/docker/ubuntu-test.docker 2>/dev/null \
+                 | grep -oE 'openjdk-[0-9]+-jdk' | cut -d- -f2 | sort -un); do
+        export CI_LOCAL_JAVA_HOMES="${CI_LOCAL_JAVA_HOMES:-} JAVA${n}_HOME=/usr/lib/jvm/java-${n}-openjdk-${ARCH}"
+      done
+      echo "run-ci-local:${CI_LOCAL_JAVA_HOMES:-}" >> "${stage_log}"
+    fi
     args=(-a "${STEP}" -j "${JDK}")
     if [ -z "${TEST_REGEXP}" ]; then
       args+=(-c "${SPLIT}/${SPLITS}")
