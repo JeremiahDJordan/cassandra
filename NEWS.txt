@@ -60,6 +60,13 @@ Upgrading
       communicate with AWS IMDS of version 2. This change is transparent, there does not need 
       to be done anything upon upgrade. Furthermore, IMDS of version 2 can be configured to be required in AWS EC2 console.
       Consult cassandra-rackdc.properties for more details. (CASSANDRA-16555)
+    - ANN results on existing SAI dot_product vector indexes can change. Compressed segments written by SAI versions ca
+      through eb select candidates with dot product unless the index's source_model declares unit-length vectors.
+      Compaction checks whether the vectors it writes are unit length; compact again or rebuild the index to replace
+      wrong values written by earlier compactions. Zero and near-zero query vectors keep dot-product scoring, so such
+      queries can return rows they missed. With reranking disabled (rerank_k 0), results from different segments are
+      compared on the dot-product scale. With reranking enabled, segments scored by cosine and segments scored by dot
+      product no longer share a candidate cutoff, so results can change even without compaction or a rebuild.
 
 Deprecation
 ---------
