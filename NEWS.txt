@@ -118,6 +118,11 @@ Upgrading
       every node ran 5.0, although the nodes still in HCD_1 or CASSANDRA_4 stored such expirations in formats that read
       them back as invalid, expiring on 2106-02-07. Clients such as CQLSSTableWriter and the offline tools run as in
       NONE in every mode and accept them.
+    - A materialized view whose WHERE clause has NOT IN with values keeps them in system_schema.views, where earlier
+      builds stored `NOT IN null`, which no build can load: the other nodes fail to apply such a view when it is
+      created, and every node fails to load it at a restart. Before restarting a node with such a view, save the
+      view's definition, drop the view and wait for schema agreement; create it again once every node runs this
+      release.
 
 5.0.7
 ======
