@@ -73,6 +73,8 @@ public class ClientState
     public static final ImmutableSet<IResource> READABLE_SYSTEM_RESOURCES;
     public static final ImmutableSet<IResource> PROTECTED_AUTH_RESOURCES;
 
+    public static final String NO_KEYSPACE_SPECIFIED = "No keyspace has been specified. USE a keyspace, or explicitly specify keyspace.tablename";
+
     static
     {
         // We want these system cfs to be always readable to authenticated users since many tools rely on them
@@ -374,7 +376,7 @@ public class ClientState
     public String getKeyspace() throws InvalidRequestException
     {
         if (keyspace == null)
-            throw new InvalidRequestException("No keyspace has been specified. USE a keyspace, or explicitly specify keyspace.tablename");
+            throw new InvalidRequestException(NO_KEYSPACE_SPECIFIED);
         return keyspace;
     }
 
