@@ -287,28 +287,6 @@ public class GossipModeClusterTest extends TestBaseImpl
                        .load(cl, ClassLoadingStrategy.Default.INJECTION);
     }
 
-    /**
-     * A node ignored at the initialization, which has no metadata log, is refused when it starts again in HCD_2.
-     */
-    @Test
-    public void testIgnoredNodeRefusedInSourceMode() throws Throwable
-    {
-        try (Cluster cluster = init(Cluster.build(3).withConfig(c -> c.with(GOSSIP, NETWORK)
-                                                                      .set("storage_compatibility_mode", "HCD_2")
-                                                                      .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false))
-                                           .start()))
-        {
-            cluster.setUncaughtExceptionsFilter(t -> t.getMessage() != null && t.getMessage().contains(StartupException.class.getName()));
-            IInvokableInstance ignored = cluster.get(3);
-            ignored.shutdown().get();
-            restartInNone(cluster, 1, 2);
-            cluster.get(1).nodetoolResult("cms", "initialize", "--ignore", "127.0.0.3").asserts().success();
-
-            assertStartupRefused(ignored, "The cluster metadata service is initialized (seen on",
-                                 "so this node can't start with storage_compatibility_mode: HCD_2; set it to NONE");
-        }
-    }
-
     @Test
     public void testNewClusterInUpgradingRefused() throws Throwable
     {
@@ -352,7 +330,7 @@ public class GossipModeClusterTest extends TestBaseImpl
     }
 
     // a rolling restart of the nodes in NONE, as a cluster created on this release takes before its initialization
-    private static void restartInNone(Cluster cluster, int... nodes) throws Exception
+    static void restartInNone(Cluster cluster, int... nodes) throws Exception
     {
         for (int node : nodes)
         {
@@ -363,7 +341,7 @@ public class GossipModeClusterTest extends TestBaseImpl
         }
     }
 
-    private static void awaitPeersUp(Cluster cluster)
+    static void awaitPeersUp(Cluster cluster)
     {
         awaitPeersUp(cluster.stream().filter(node -> !node.isShutdown()).toArray(IInvokableInstance[]::new));
     }

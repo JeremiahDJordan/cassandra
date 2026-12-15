@@ -114,7 +114,8 @@ public class ResponseVerbHandler implements IVerbHandler
     private void maybeFetchLogs(Message<?> message)
     {
         ClusterMetadata metadata = ClusterMetadata.current();
-        if (!message.epoch().isAfter(Epoch.FIRST))
+        // Startup fetches the initialized directory itself, including retries after a failure response.
+        if (metadata.epoch.is(Epoch.UPGRADE_STARTUP) || !message.epoch().isAfter(Epoch.FIRST))
             return;
 
         if (!message.epoch().isAfter(metadata.epoch))

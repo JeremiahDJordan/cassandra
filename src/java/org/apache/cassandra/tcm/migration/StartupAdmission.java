@@ -518,7 +518,7 @@ public class StartupAdmission
         return hostId(state) != null && !state.getStatus().isEmpty() && !hasLeft(state);
     }
 
-    private static boolean hasLeft(EndpointState state)
+    static boolean hasLeft(EndpointState state)
     {
         String status = state.getStatus();
         return status.equals(VersionedValue.STATUS_LEFT) || status.equals(VersionedValue.REMOVED_TOKEN);

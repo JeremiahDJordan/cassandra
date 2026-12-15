@@ -582,8 +582,10 @@ Upgrading
       from ... Ignore down hosts with --ignore <host>"). Pass --ignore only for nodes that are stopped, other than the
       node the command runs on, and keep them stopped until the command has succeeded: an ignored node that is alive is
       refused ("... while ignored node ... is alive; remove or replace it, or stop it, before initializing"). An ignored
-      node of this release catches up when it next starts in UPGRADING or NONE. A node of an earlier release can't join
-      the initialized cluster: before initializing, upgrade it, or remove or replace it. Upgraded afterwards, it is
+      node of this release catches up when it next starts in UPGRADING or NONE at its original address. It keeps
+      the earlier system_schema layout for that start. Restart it once more in NONE to use the new layout.
+      A node of an earlier release can't join the initialized cluster. Before initializing, upgrade it, or
+      remove or replace it. Upgraded afterwards, it is
       refused ("This node has no record of the release it upgrades from ..."): replace it with the replacement
       procedure, or remove it with nodetool removenode and bootstrap it with empty data directories; until it is
       removed, its address can join only as a replacement.
@@ -611,6 +613,9 @@ Upgrading
       failure described next until it is restarted; if its evidence still shows a node at epoch 1 when the wait ends,
       the start is refused ("Initialization of the cluster metadata service is in progress on ...; retry"). Make only
       the restarts that the steps below ask for.
+    - A node that completed bootstrap refuses to restart if its local metadata log shows it was removed
+      from the ring, even if it took part in initialization ("This node was removed from the ring").
+      Bootstrap a new node with empty data directories.
     - If `nodetool cms initialize` fails with "The initialization of the metadata service stopped between its two
       metadata log entries; restart this node and follow the steps it logs", the outcome can't be told from that node
       alone, and the nodes that took part keep waiting for it. Restart the node the command ran on. If its local

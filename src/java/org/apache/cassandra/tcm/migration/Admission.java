@@ -82,9 +82,12 @@ public final class Admission
         {
             Set<InetAddressAndPort> members = new TreeSet<>(cmsAnswers);
             round.states.forEach((endpoint, state) -> {
-                if (StartupAdmission.classify(state) == StartupAdmission.PeerKind.CMS)
+                if (StartupAdmission.hasLeft(state))
+                    members.remove(endpoint);
+                else if (StartupAdmission.classify(state) == StartupAdmission.PeerKind.CMS)
                     members.add(endpoint);
             });
+            members.remove(FBUtilities.getBroadcastAddressAndPort());
             return members;
         }
     }

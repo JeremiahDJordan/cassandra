@@ -382,7 +382,7 @@ public class AccordService implements IAccordService, Shutdownable
 
     public static IVerbHandler<Void> watermarkHandlerOrNoop()
     {
-        if (!isSetup()) return ignore -> {};
+        if (!isSetup() || !instance().isEnabled()) return ignore -> {};
         return instance().topologyService().watermarkCollector().handler;
     }
 

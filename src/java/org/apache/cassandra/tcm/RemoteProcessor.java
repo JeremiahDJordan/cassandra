@@ -246,6 +246,44 @@ public final class RemoteProcessor implements Processor
         }
     }
 
+    /**
+     * A node ignored during initialization must learn its current membership from the service before registering.
+     * Request a consistent read from the beginning of the log. A reply before initialization is no more useful
+     * than a failed request and consumes the same retry budget.
+     */
+    static boolean fetchLogForStartup(CandidateIterator candidates, LocalLog log)
+    {
+        try (Timer.Context ctx = TCMMetrics.instance.fetchCMSLogLatency.time())
+        {
+            Promise<LogState> request = new AsyncPromise<>();
+            Retry retry = Retry.untilElapsed(DatabaseDescriptor.getCmsAwaitTimeout().to(TimeUnit.NANOSECONDS),
+                                             TCMMetrics.instance.fetchLogRetries);
+            sendWithRetries(Verb.TCM_FETCH_CMS_LOG_REQ, new FetchCMSLog(Epoch.EMPTY, true), state -> {
+                if (!state.latestEpoch().isAfter(Epoch.FIRST))
+                    throw new IllegalStateException("The metadata log does not contain the initialized directory");
+            }, request, candidates, retry);
+
+            LogState state;
+            try
+            {
+                state = request.get(retry.remainingNanos(), TimeUnit.NANOSECONDS);
+            }
+            catch (ExecutionException | TimeoutException e)
+            {
+                logger.warn("Could not fetch the initialized metadata log from {}", candidates, e);
+                return false;
+            }
+            catch (InterruptedException e)
+            {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+            }
+            log.append(state);
+            TCMMetrics.instance.cmsLogEntriesFetched(Epoch.EMPTY, state.latestEpoch());
+            return log.waitForHighestConsecutive().epoch.isAfter(Epoch.FIRST);
+        }
+    }
+
     private static Future<ClusterMetadata> fetchLogAndWaitInternal(CandidateIterator candidates, LocalLog log)
     {
         try (Timer.Context ctx = TCMMetrics.instance.fetchCMSLogLatency.time())

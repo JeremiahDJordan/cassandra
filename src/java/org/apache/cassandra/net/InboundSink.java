@@ -83,7 +83,19 @@ public class InboundSink implements InboundMessageHandlers.MessageConsumer
 
     private final MessagingService messaging;
 
-    private final static EnumSet<Verb> allowedDuringStartup = EnumSet.of(Verb.GOSSIP_DIGEST_ACK, Verb.GOSSIP_DIGEST_SYN);
+    // An ignored node can find the metadata service initialized during its absence. It needs
+    // the replies to discovery and log fetch before it can leave UPGRADE_STARTUP.
+    private static final EnumSet<Verb> allowedDuringStartup = EnumSet.of(Verb.GOSSIP_DIGEST_ACK, Verb.GOSSIP_DIGEST_SYN,
+                                                                      Verb.TCM_DISCOVER_RSP, Verb.TCM_FETCH_CMS_LOG_RSP);
+
+    private boolean allowedDuringStartup(Message<?> message)
+    {
+        if (!message.isFailureResponse())
+            return allowedDuringStartup.contains(message.verb());
+
+        RequestCallbacks.CallbackInfo callback = messaging.callbacks.get(message.id(), message.from());
+        return callback != null && (callback.requestVerb == Verb.TCM_DISCOVER_REQ || callback.requestVerb == Verb.TCM_FETCH_CMS_LOG_REQ);
+    }
 
     InboundSink(MessagingService messaging)
     {
@@ -98,7 +110,7 @@ public class InboundSink implements InboundMessageHandlers.MessageConsumer
             }
 
             ClusterMetadata metadata = ClusterMetadata.currentNullable();
-            if (metadata != null && metadata.epoch.is(Epoch.UPGRADE_STARTUP) && !allowedDuringStartup.contains(message.header.verb))
+            if (metadata != null && metadata.epoch.is(Epoch.UPGRADE_STARTUP) && !allowedDuringStartup(message))
             {
                 noSpamLogger.info("Ignoring message from {} with verb="+message.header.verb, message.from());
                 return;

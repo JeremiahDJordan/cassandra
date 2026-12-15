@@ -31,6 +31,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -275,7 +276,26 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                                                                       ClusterMetadataService::state,
                                                                       logSpec));
         ClusterMetadataService.instance().log().ready();
-        checkLocalHostId(ClusterMetadata.current());
+        checkReturningNode(ClusterMetadata.current());
+    }
+
+    private static void checkReturningNode(ClusterMetadata metadata) throws StartupException
+    {
+        // A failed catch-up can leave a local log, so check it on subsequent starts as well.
+        UUID hostId = SystemKeyspace.getLocalHostId();
+        if (hostId != null && metadata.epoch.isAfter(Epoch.FIRST))
+        {
+            NodeId previous = metadata.directory.nodeIdFromHostId(hostId);
+            if (previous != null && !hostId.equals(previous.toUUID()) && !previous.equals(metadata.myNodeId()))
+                throw new StartupException(StartupException.ERR_WRONG_MACHINE_STATE,
+                                           "This node was registered at " + metadata.directory.endpoint(previous) +
+                                           " when the cluster metadata service was initialized. Start it at that address before changing it");
+            if (metadata.myNodeId() != NodeId.UNREGISTERED && metadata.directory.peerState(metadata.myNodeId()) == LEFT
+                && SystemKeyspace.bootstrapComplete())
+                throw new StartupException(StartupException.ERR_WRONG_MACHINE_STATE,
+                                           "This node was removed from the ring. Bootstrap a new node with empty data directories");
+        }
+        checkLocalHostId(metadata);
     }
 
     /**
@@ -486,6 +506,15 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
     {
         void accept(ClusterMetadata t) throws StartupException;
     }
+
+    private static StartupRefusal unavailableMetadataService(Admission.Admitted admitted)
+    {
+        return new StartupRefusal(new StartupException(StartupException.ERR_WRONG_MACHINE_STATE,
+                                                       String.format("The cluster metadata service is initialized (seen on %s), but none of its " +
+                                                                     "members answered this node's discovery or log fetch requests. Check that this node " +
+                                                                     "can reach them and start it again", admitted.metadataServiceMembers())));
+    }
+
     /**
      * Initialization for Discovery.
      *
@@ -499,16 +528,16 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
     {
         Admission.Admitted admitted = initMessagingAndAdmit.get();
         logger.debug("Discovering other nodes in the system");
+        // A returning node can itself be the only seed. Include the peers that showed it the service.
+        boolean catchUp = admitted.decision.outcome == StartupAdmission.Outcome.CATCH_UP;
+        if (catchUp)
+            admitted.metadataServiceMembers().forEach(Discovery.instance::discovered);
         Discovery.DiscoveredNodes candidates = Discovery.instance.discover();
         if (candidates.kind() == Discovery.DiscoveredNodes.Kind.KNOWN_PEERS)
         {
             // the members of the metadata service its peers showed didn't answer: the vote would start another one
-            if (admitted.decision.outcome == StartupAdmission.Outcome.JOIN_CMS)
-                throw new StartupRefusal(new StartupException(StartupException.ERR_WRONG_MACHINE_STATE,
-                                                              String.format("The cluster metadata service is initialized (seen on %s), but none of its " +
-                                                                            "members answered this node's discovery requests; check that this node can " +
-                                                                            "reach them, and start it again",
-                                                                            admitted.metadataServiceMembers())));
+            if (admitted.decision.outcome == StartupAdmission.Outcome.JOIN_CMS || catchUp)
+                throw unavailableMetadataService(admitted);
             logger.debug("Got candidates: " + candidates);
             Optional<InetAddressAndPort> option = candidates.nodes().stream().min(InetAddressAndPort::compareTo);
             InetAddressAndPort min;
@@ -534,6 +563,10 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
             }
         }
 
+        if (catchUp && !RemoteProcessor.fetchLogForStartup(new RemoteProcessor.CandidateIterator(candidates.nodes(), false),
+                                                          ClusterMetadataService.instance().log()))
+            throw unavailableMetadataService(admitted);
+
         while (!ClusterMetadata.current().epoch.isAfter(Epoch.FIRST))
         {
             if (candidates.kind() == Discovery.DiscoveredNodes.Kind.CMS_ONLY)
@@ -557,8 +590,9 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
      * This should only be called during startup. The schema tables keep the rows of the release the node upgrades
      * from, those of the distributed system keyspaces included, so that the schema digest agrees with the nodes of that
      * release. The node is admitted on what its peers show before the commit log replay, and again on the stored peers
-     * the replay restored before the replay flushes them; only then does it write its record and gossip generation and
-     * set the cluster metadata, whose tokens give the disk boundaries the replayed tables are flushed at. The peers keep
+     * the replay restored before the replay flushes them. A node ignored at initialization catches up with the
+     * service after replay. Otherwise, once admitted the node writes its record and gossip generation and
+     * sets the cluster metadata, whose tokens give the disk boundaries the replayed tables are flushed at. The peers keep
      * the gossip states they showed.
      */
     public static void initializeFromGossip(Function<Processor, Processor> wrapProcessor, Runnable initMessaging) throws StartupException
@@ -584,7 +618,9 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         StartupAdmission.LocalState local = Admission.localState(StartupAdmission.LocalLog.NONE);
         Set<InetAddressAndPort> storedPeers = new HashSet<>(SystemKeyspace.loadHostIds().keySet());
         Admission.Admitted beforeReplay = Admission.admit(admission, local);
-        // the replayed tables are flushed once the cluster metadata has the tokens that set the disk boundaries
+        AtomicReference<Admission.Admitted> catchUp = new AtomicReference<>();
+        // Normally the replay flush uses the ring's disk boundaries. An ignored node only learns its
+        // tokens after this flush, when it can fetch the initialized directory.
         try
         {
             CommitLog.instance.recoverSegmentsOnDiskWithArchive(ColumnFamilyStore.FlushReason.STARTUP, () -> {
@@ -603,7 +639,10 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                     if (admitted.decision.fromStoredPeers)
                         GossipTopologyDriver.checkStartFromStoredPeers();
                     CC4UpgradeNodesPersistence.archiveIfDue();
-                    initializeFromAdmission(emptyFromSystemTables, admitted);
+                    if (admitted.decision.outcome == StartupAdmission.Outcome.CATCH_UP)
+                        catchUp.set(admitted);
+                    else
+                        initializeFromAdmission(emptyFromSystemTables, admitted);
                 }
                 catch (StartupException e)
                 {
@@ -620,6 +659,20 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
             throw new RuntimeException(e);
         }
         checkLocalLogAfterReplay();
+        if (catchUp.get() != null)
+        {
+            // A node ignored during initialization still has its old host id. Fetch the initialized
+            // directory before registration so that the original id can be checked against that directory.
+            try
+            {
+                initializeForDiscovery(catchUp::get);
+                checkReturningNode(ClusterMetadata.current());
+            }
+            catch (StartupRefusal e)
+            {
+                throw (StartupException) e.getCause();
+            }
+        }
     }
 
     private static void initializeFromAdmission(ClusterMetadata emptyFromSystemTables, Admission.Admitted admitted)

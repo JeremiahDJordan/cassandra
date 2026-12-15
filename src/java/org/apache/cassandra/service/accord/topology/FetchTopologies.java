@@ -148,15 +148,15 @@ public class FetchTopologies
         };
 
     public static final IVerbHandler<FetchTopologies> handler = message -> {
-        if (!AccordService.isSetup())
+        if (!AccordService.isSetup() || !AccordService.instance().isEnabled())
         {
-            logger.debug("Accord unitialized, responding with failure to {}", message.payload);
+            logger.debug("Accord unavailable, responding with failure to {}", message.payload);
             MessagingService.instance().respondWithFailure(RequestFailure.UNKNOWN, message);
             return;
         }
 
         TopologyRange topologies = AccordService.instance().topology().active().between(message.payload.minEpoch, message.payload.maxEpoch);
-        logger.debug("Responding with {} failure to {}", topologies, message.payload);
+        logger.debug("Responding with {} to {}", topologies, message.payload);
         MessagingService.instance().respond(topologies, message);
     };
 
