@@ -869,13 +869,13 @@ Upgrading
       storage_compatibility_mode of their cassandra.yaml, HCD_2 if it sets none, as a node does, instead of NONE: they
       write the versions of that mode and refuse the big versions the node refuses. Clients run in NONE, as in Apache
       Cassandra, but write the versions of HCD_1 (bti "cc", big "nb" and expirations limited to 2038),
-      HCD_2 or CASSANDRA_5 (bti "da", big "oa") if configured for that mode. With no mode set they write
-      the versions of HCD_2.
+      HCD_2 or CASSANDRA_5 (bti "da", big "oa"), or CASSANDRA_6 (bti "ea", big "pa") if configured for
+      that mode. With no mode set they write the versions of HCD_2.
       sstableloader takes storage_compatibility_mode from its --conf-path file. In CASSANDRA_5 it streams
       big "pa" sstables by partitions. The file sets stream_entire_sstables in HCD_1 and HCD_2. In CASSANDRA_4,
       CASSANDRA_5, UPGRADING or NONE, the file doesn't set its stream_entire_sstables, as in Apache Cassandra.
       Before connecting, the loader can plan entire transfers through big "oa" ("nb" in HCD_1) and bti "cc".
-      In CASSANDRA_5 only big sstables without indexes qualify. The loader checks each node's messaging
+      In CASSANDRA_5 and CASSANDRA_6 only big sstables without indexes qualify. The loader checks the messaging
       version when it connects and selects the encoding for partition transfers then.
       A rollback to DataStax 5.0 or 4.0 is possible only in step 1 of the upgrade from them, until a node of this
       release first starts in UPGRADING or NONE (see its entry). To roll back to an earlier release that ran in HCD_2,

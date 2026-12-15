@@ -37,45 +37,54 @@ import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.SchemaCompatibility;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 /**
- * What of an sstable Apache Cassandra 5.0 can't read: a bti version other than da, a checksum type other than CRC32,
- * a compressor it doesn't have, and SAI components it didn't write.
+ * Checks SSTable versions, checksums, compression and SAI components against the Apache rollback target.
  */
 public final class ApacheReadability
 {
-    /** The only bti version Apache Cassandra 5.0 reads (cassandra-5.0.9 BtiFormat). */
-    private static final String BTI_VERSION = "da";
+    // The rollback targets do not change when a newer format becomes writable here.
+    private static final String BIG_60 = "pa";
+    private static final String BTI_50 = "da";
+    private static final String BTI_60 = "ea";
 
     private ApacheReadability()
     {
     }
 
+    public static boolean readsBti(StorageCompatibilityMode mode, String version)
+    {
+        return BTI_50.equals(version) || (mode == StorageCompatibilityMode.CASSANDRA_6 && BTI_60.equals(version));
+    }
+
     /**
-     * The reasons Apache Cassandra 5.0 can't read the files of an sstable of {@code version} with {@code components},
+     * The reasons the Apache rollback target can't read the files of an sstable of {@code version} with {@code components},
      * compressed with {@code compression} unless it is null; empty if it can.
      */
-    public static List<String> unreadable(org.apache.cassandra.io.sstable.format.Version version,
+    public static List<String> unreadable(StorageCompatibilityMode mode,
+                                          org.apache.cassandra.io.sstable.format.Version version,
                                           Collection<Component> components,
                                           @Nullable CompressionParams compression)
     {
         List<String> reasons = new ArrayList<>();
-        if (BigFormat.is(version.format) && version.version.compareTo(BigFormat.STORAGE_COMPATIBILITY_5_VERSION) > 0)
+        if (BigFormat.is(version.format) && version.version.compareTo(mode.isBefore(6) ? BigFormat.STORAGE_COMPATIBILITY_5_VERSION : BIG_60) > 0)
             reasons.add("big version " + version.version);
-        if (BtiFormat.is(version.format) && !version.version.equals(BTI_VERSION))
-            reasons.add("bti version " + version.version + ", while Apache Cassandra 5.0 reads only " + BTI_VERSION);
+        if (BtiFormat.is(version.format) && !readsBti(mode, version.version))
+            reasons.add("bti version " + version.version + ", while Apache Cassandra " + mode.major + ".0 reads only " +
+                        (mode.isBefore(6) ? BTI_50 : BTI_50 + " and " + BTI_60));
         // Apache's sstableloader can send an entire SSTable without a digest.
         if (components.contains(Components.DIGEST_CRC32C))
             reasons.add("checksum type CRC32C");
         else if (components.contains(Components.DIGEST_CRC64NVME))
             reasons.add("checksum type CRC64NVME");
         if (compression != null)
-            reasons.addAll(SchemaCompatibility.compressionIncompatibilities("compression", compression));
+            reasons.addAll(SchemaCompatibility.forApache(mode).compressionIncompatibilities("compression", compression));
         return reasons;
     }
 
     /**
-     * The SAI components among {@code components} that Apache Cassandra 5.0 didn't write.
+     * The SAI components among {@code components} that Apache Cassandra didn't write.
      */
     public static List<String> dataStaxSAIComponents(Collection<Component> components)
     {
@@ -89,8 +98,8 @@ public final class ApacheReadability
     }
 
     /**
-     * Whether {@code sstable} has a complete group of components written by Apache Cassandra 5.0 for every SAI index of
-     * its table, which an Apache Cassandra 5.0 node needs to take the sstable whole.
+     * Whether {@code sstable} has a complete group of components in Apache format for each SAI index of its table.
+     * An Apache node needs all of them to receive the whole SSTable.
      */
     public static boolean hasCompleteAaGroups(SSTableReader sstable)
     {

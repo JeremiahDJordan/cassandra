@@ -405,6 +405,7 @@ public class CassandraOutgoingFile implements OutgoingStream
                 case CASSANDRA_4:
                     return new Receiver(null, MessagingService.VERSION_40);
                 case CASSANDRA_5:
+                case CASSANDRA_6:
                     return new Receiver(null, MessagingService.VERSION_50);
                 case HCD_1:
                     return new Receiver(null, MessagingService.VERSION_DS_12);
@@ -427,6 +428,11 @@ public class CassandraOutgoingFile implements OutgoingStream
                    ? ENTIRE : new Receiver(peer, version);
         }
 
+        private StorageCompatibilityMode apacheMode()
+        {
+            return version == MessagingService.VERSION_60 ? StorageCompatibilityMode.CASSANDRA_6 : StorageCompatibilityMode.CASSANDRA_5;
+        }
+
         private boolean readsFormat(Version source)
         {
             if (this == ENTIRE)
@@ -443,7 +449,7 @@ public class CassandraOutgoingFile implements OutgoingStream
             if (!BtiFormat.is(source.format))
                 return false;
             if (!MessagingService.isDataStax(version))
-                return MessagingService.isVersion50OrLater(version) && source.version.equals("da");
+                return MessagingService.isVersion50OrLater(version) && ApacheReadability.readsBti(apacheMode(), source.version);
 
             if (source.version.compareTo(BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION) <= 0)
                 return true;
@@ -473,10 +479,11 @@ public class CassandraOutgoingFile implements OutgoingStream
                 return !sstable.compression || !sstable.getCompressionMetadata().parameters.isDictionaryCompressionEnabled();
             if (this == ENTIRE || this == PARTITIONS || !sstable.compression)
                 return true;
-            return SchemaCompatibility.compressionIncompatibilities("compression", sstable.getCompressionMetadata().parameters).isEmpty();
+            return SchemaCompatibility.forApache(apacheMode()).compressionIncompatibilities("compression", sstable.getCompressionMetadata().parameters).isEmpty();
         }
 
-        private boolean readsEntire(SSTableReader sstable, boolean planning)
+        @VisibleForTesting
+        boolean readsEntire(SSTableReader sstable, boolean planning)
         {
             if (this == ENTIRE)
             {

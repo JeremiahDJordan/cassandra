@@ -93,7 +93,6 @@ import org.apache.cassandra.tcm.transformations.AlterSchema;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JavaDriverUtils;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 
@@ -741,7 +740,7 @@ public class CQLSSTableWriter implements Closeable
                     tableMetadata = createTable(types, ksm.userFunctions);
                 }
 
-                if (DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.CASSANDRA_5)
+                if (DatabaseDescriptor.getStorageCompatibilityModeForWrites().writesApacheSSTables())
                     tableMetadata.params.compression.validateStorageCompatibility();
 
                 if (newTable)

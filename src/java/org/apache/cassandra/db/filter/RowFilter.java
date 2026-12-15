@@ -1839,6 +1839,9 @@ public class RowFilter
                     return feature;
             }
 
+            if (filteredBySAI && version == MessagingService.VERSION_60 && hasConflictingFrozenMapEntries())
+                return FROZEN_MAP_ENTRY_RESTRICTION;
+
             if (filteredBySAI && version >= MessagingService.VERSION_DS_10 && version < MessagingService.VERSION_DS_30)
             {
                 if (hasMapEntryRangeWithEquality())
@@ -1916,6 +1919,32 @@ public class RowFilter
                    && expression.operator().isSlice()
                    && expression.operator() != Operator.NEQ
                    && TypeUtil.isLiteral(expression.column().type);
+        }
+
+        /**
+         * Apache 6.0 SAI groups expressions by column, preserving the order of EQ, CONTAINS and CONTAINS KEY.
+         * An entry equality overwrites a preceding entry or membership restriction on the same map.
+         * A membership test following an equality gets a separate expression.
+         */
+        private boolean hasConflictingFrozenMapEntries()
+        {
+            if (expressions.size() < 2)
+                return false;
+
+            Set<ColumnMetadata> maps = null;
+            for (Expression expression : expressions)
+            {
+                boolean entry = expression.kind() == Expression.Kind.MAP_COMPARISON;
+                if (!entry && expression.operator() != Operator.CONTAINS && expression.operator() != Operator.CONTAINS_KEY)
+                    continue;
+                if (!TypeUtil.isFrozenCollection(expression.column().type))
+                    continue;
+                if (maps == null)
+                    maps = new HashSet<>();
+                if (!maps.add(expression.column()) && entry)
+                    return true;
+            }
+            return false;
         }
 
         /**
@@ -2677,7 +2706,9 @@ public class RowFilter
          * {@link Operator#isSerializableFor}), and below {@link MessagingService#VERSION_DS_10}, such as Apache
          * Cassandra nodes, the DataStax-only expressions too. LIKE counts only if {@code includeLike}. Below
          * {@link MessagingService#VERSION_DS_10}, nodes don't read the entry of a map entry restriction from a frozen
-         * partition key. The SAI check also refuses frozen map entries on Apache replicas.
+         * partition key. Apache 6.0 SAI compares the entries of a frozen map for equality (CASSANDRA-18492).
+         * Earlier Apache releases and DataStax 5.0 compare the whole map with the entry. UpgradeFeatures
+         * prevents clients from using these restrictions with DataStax 5.0 replicas.
          * Replicas must agree with the coordinator on whether a negation requires a live entry or collection.
          * Apache 6.0 requires one. Earlier DataStax releases accept missing values. At DS 30, replicas follow
          * the coordinator's choice. Frozen collection elements and some inet comparisons also need a check
@@ -2691,8 +2722,9 @@ public class RowFilter
             Operator operator = expression.operator();
             if (version < MessagingService.VERSION_DS_10
                 && expression.kind() == Kind.MAP_COMPARISON
-                && expression.column().type.isFrozenCollection()
-                && (filteredBySAI || expression.column().isPartitionKey()))
+                && TypeUtil.isFrozenCollection(expression.column().type)
+                && (expression.column().isPartitionKey()
+                    || (filteredBySAI && (version != MessagingService.VERSION_60 || operator != Operator.EQ))))
                 return FROZEN_MAP_ENTRY_RESTRICTION;
 
             // the SAI filtering of Apache Cassandra 5.0 nodes, and of DataStax nodes before DS 30, compares the whole

@@ -307,7 +307,7 @@ public class SSTableIndexWriter implements PerIndexWriter
             currentBuilder = newSegmentBuilder(sstableRowId);
         }
 
-        if (term.remaining() == 0 && TypeUtil.skipsEmptyValue(indexContext.getValidator()))
+        if (!term.hasRemaining() && (apacheTermType == null ? TypeUtil.skipsEmptyValue(indexContext.getValidator()) : apacheTermType.skipsEmptyValue()))
             return false;
 
         long allocated = currentBuilder.analyzeAndAdd(term, type, key, sstableRowId, indexMetrics);

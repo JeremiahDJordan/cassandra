@@ -43,6 +43,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
@@ -64,6 +65,19 @@ public class SSTableUtils
             public Version getLatestVersion()
             {
                 return BtiFormat.getInstance().getVersion(version);
+            }
+        };
+    }
+
+    /** Select a version of the registered BIG format for flushes and compactions in tests. */
+    public static BigFormat bigFormat(String version)
+    {
+        return new BigFormat(null)
+        {
+            @Override
+            public Version getLatestVersion()
+            {
+                return BigFormat.getInstance().getVersion(version);
             }
         };
     }

@@ -77,7 +77,7 @@ public class CQLSSTableWriterClientTest extends CQLSSTableWriterTest
 
     /**
      * A client whose configuration doesn't set storage_compatibility_mode writes the versions of the default mode of a
-     * node (normally HCD_2) in HCD_1, HCD_2 and CASSANDRA_5, and those of NONE otherwise.
+     * node (normally HCD_2) in HCD_1, HCD_2, CASSANDRA_5 and CASSANDRA_6, and those of NONE otherwise.
      */
     @Test
     public void testVersionsWithoutConfiguredMode() throws Exception
@@ -129,7 +129,7 @@ public class CQLSSTableWriterClientTest extends CQLSSTableWriterTest
     {
         StorageCompatibilityMode mode = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getEnum(true, StorageCompatibilityMode.class);
         return mode == StorageCompatibilityMode.HCD_1 || mode == StorageCompatibilityMode.HCD_2
-               || mode == StorageCompatibilityMode.CASSANDRA_5
+               || mode == StorageCompatibilityMode.CASSANDRA_5 || mode == StorageCompatibilityMode.CASSANDRA_6
                ? mode : StorageCompatibilityMode.NONE;
     }
 

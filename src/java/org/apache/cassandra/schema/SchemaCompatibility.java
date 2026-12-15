@@ -57,6 +57,7 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.serialization.Version;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.utils.LocalizeString.toUpperCaseLocalized;
 
@@ -191,6 +192,13 @@ public final class SchemaCompatibility
     private static final SchemaCompatibility APACHE_6 = new SchemaCompatibility(true, true);
     private static final SchemaCompatibility APACHE_6_LOG = new SchemaCompatibility(true, false);
 
+    public static SchemaCompatibility forApache(StorageCompatibilityMode mode)
+    {
+        if (!mode.writesApacheSSTables())
+            throw new IllegalArgumentException("Expected an Apache 5.0 or 6.0 storage compatibility mode, got " + mode);
+        return mode == StorageCompatibilityMode.CASSANDRA_6 ? APACHE_6 : APACHE_5;
+    }
+
     private final boolean apache6;
     private final boolean checkLocalSettings;
     private final Map<String, Set<String>> strategies;
@@ -276,29 +284,29 @@ public final class SchemaCompatibility
     }
 
     /**
-     * The reasons Apache Cassandra 5.0 doesn't accept {@code compaction} as the compaction of {@code element}; empty if
+     * The reasons Apache Cassandra doesn't accept {@code compaction} as the compaction of {@code element}; empty if
      * none.
      */
-    public static List<String> compactionIncompatibilities(String element, CompactionParams compaction)
+    public List<String> compactionIncompatibilities(String element, CompactionParams compaction)
     {
         List<String> incompatibilities = new ArrayList<>();
-        APACHE_5.checkCompaction(element, compaction, incompatibilities);
+        checkCompaction(element, compaction, incompatibilities);
         return incompatibilities;
     }
 
     /**
-     * The reasons Apache Cassandra 5.0 doesn't accept {@code compression} as the compression of {@code element}; empty
+     * The reasons Apache Cassandra doesn't accept {@code compression} as the compression of {@code element}; empty
      * if none.
      */
-    public static List<String> compressionIncompatibilities(String element, CompressionParams compression)
+    public List<String> compressionIncompatibilities(String element, CompressionParams compression)
     {
         List<String> incompatibilities = new ArrayList<>();
-        APACHE_5.checkCompression(element, compression, incompatibilities);
+        checkCompression(element, compression, incompatibilities);
         return incompatibilities;
     }
 
     /**
-     * The reasons Apache Cassandra 5.0 doesn't accept {@code compressor}, a compressor class and its options, as the
+     * The reasons Apache Cassandra doesn't accept {@code compressor}, a compressor class and its options, as the
      * compressor of {@code element}, a commit log or hints setting, whose files name their compressor: only its own
      * compressors. An empty class disables commit log compression. The caller rejects an empty class for hints.
      */

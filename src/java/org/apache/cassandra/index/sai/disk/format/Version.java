@@ -164,7 +164,7 @@ public class Version implements Comparable<Version>
     public static Version forNewComponents(String keyspace)
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityModeForWrites();
-        return mode == StorageCompatibilityMode.CASSANDRA_5 || mode == StorageCompatibilityMode.CASSANDRA_6
+        return mode.writesApacheSSTables()
                ? APACHE_AA
                : current(keyspace);
     }

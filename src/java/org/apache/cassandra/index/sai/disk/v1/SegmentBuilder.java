@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
@@ -40,6 +41,7 @@ import org.apache.lucene.util.BytesRef;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
@@ -65,6 +67,7 @@ import org.apache.cassandra.index.sai.utils.NamedMemoryLimiter;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.metrics.QuickSlidingWindowReservoir;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 
@@ -107,7 +110,7 @@ public abstract class SegmentBuilder
 
     final AbstractType<?> termComparator;
     // orders the terms for the segment's bounds: Apache Cassandra doesn't reverse inet, varint, decimal and bigint
-    private final AbstractType<?> boundsComparator;
+    private final Comparator<ByteBuffer> boundsComparator;
     final AbstractAnalyzer analyzer;
 
     // track memory usage for this segment so we can flush when it gets too big
@@ -511,7 +514,14 @@ public abstract class SegmentBuilder
         IndexContext context = Objects.requireNonNull(components.context(), "IndexContext must be set on segment builder");
         this.components = components;
         this.termComparator = context.getValidator();
-        this.boundsComparator = components.version().isApache() && !ApacheTermType.of(context).isReversed() ? termComparator.unwrap() : termComparator;
+        Version version = components.version();
+        AbstractType<?> boundsType = version.isApache() && !ApacheTermType.of(context).isReversed() ? termComparator.unwrap() : termComparator;
+        // Apache 6.0 orders frozen values by type (CASSANDRA-18492). Apache 5.0 uses byte order.
+        if (version.isApache() && DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.CASSANDRA_6
+            && TypeUtil.isFrozen(boundsType) && !TypeUtil.isComposite(boundsType))
+            this.boundsComparator = boundsType::compare;
+        else
+            this.boundsComparator = (a, b) -> TypeUtil.compare(a, b, boundsType, version);
         this.analyzer = context.getAnalyzerFactory().create();
         this.limiter = limiter;
         this.segmentRowIdOffset = rowIdOffset;
@@ -594,8 +604,10 @@ public abstract class SegmentBuilder
         for (ByteBuffer term : terms)
         {
             assert term != null : "term must not be null";
-            minTerm = TypeUtil.min(term, minTerm, boundsComparator, components.version());
-            maxTerm = TypeUtil.max(term, maxTerm, boundsComparator, components.version());
+            if (minTerm == null || boundsComparator.compare(minTerm, term) > 0)
+                minTerm = term;
+            if (maxTerm == null || boundsComparator.compare(maxTerm, term) < 0)
+                maxTerm = term;
         }
 
         assert minTerm != null : "minTerm should not be null at this point";

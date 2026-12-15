@@ -109,8 +109,7 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
             throw new IOException("Table " + tableId + " was dropped during streaming");
         }
 
-        // an entire sstable keeps its version, which the storage compatibility mode may not read, such as big "pa" in
-        // CASSANDRA_5: refused before anything is written, or the node would refuse to start with it
+        // An entire sstable keeps its version. Refuse it before writing anything if the node could not restart with it.
         if (!header.version.isCompatible())
             throw new IOException(format("[Stream #%s] Refused an entire sstable of version %s from %s: %s",
                                          session.planId(), header.version, session.peer,
@@ -119,16 +118,17 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
                                          : "this version doesn't read it"));
 
         ComponentManifest manifest = header.componentManifest;
-        if (DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_5)
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (mode.writesApacheSSTables())
         {
-            List<String> unreadable = new ArrayList<>(ApacheReadability.unreadable(header.version, manifest.components(),
+            List<String> unreadable = new ArrayList<>(ApacheReadability.unreadable(mode, header.version, manifest.components(),
                                                                                    header.compressionInfo == null ? null : header.compressionInfo.parameters()));
             if (header.compressionInfo == null && manifest.components().contains(Components.COMPRESSION_INFO))
                 unreadable.add("missing compression parameters for " + Components.COMPRESSION_INFO.name);
             ApacheReadability.dataStaxSAIComponents(manifest.components()).forEach(name -> unreadable.add("SAI component " + name));
             if (!unreadable.isEmpty())
-                throw new IOException(format("[Stream #%s] Table %s: storage_compatibility_mode %s doesn't take from %s a whole sstable Apache Cassandra 5.0 can't read: %s",
-                                             session.planId(), cfs.metadata(), StorageCompatibilityMode.CASSANDRA_5, session.peer, String.join("; ", unreadable)));
+                throw new IOException(format("[Stream #%s] Table %s: storage_compatibility_mode %s doesn't take from %s a whole sstable Apache Cassandra %d.0 can't read: %s",
+                                             session.planId(), cfs.metadata(), mode, session.peer, mode.major, String.join("; ", unreadable)));
         }
         long totalSize = manifest.totalSize();
 

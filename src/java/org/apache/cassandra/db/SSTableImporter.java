@@ -104,8 +104,8 @@ public class SSTableImporter
         List<String> failedDirectories = new ArrayList<>();
 
         // verify first to avoid starting to copy sstables to the data directories and then have to abort.
-        boolean cassandra5Mode = DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_5;
-        if (options.verifySSTables || options.verifyTokens || options.failOnMissingIndex || cassandra5Mode)
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (options.verifySSTables || options.verifyTokens || options.failOnMissingIndex || mode.writesApacheSSTables())
         {
             for (Pair<Directories.SSTableLister, String> listerPair : listers)
             {
@@ -120,8 +120,8 @@ public class SSTableImporter
                         {
                             abortIfDraining();
 
-                            if (cassandra5Mode)
-                                checkApacheReadable(descriptor, entry.getValue());
+                            if (mode.writesApacheSSTables())
+                                checkApacheReadable(mode, descriptor, entry.getValue());
 
                             if (options.failOnMissingIndex)
                             {
@@ -416,17 +416,16 @@ public class SSTableImporter
     }
 
     /**
-     * Throws if Apache Cassandra 5.0 can't read the sstable of {@code descriptor}, or the sstable has SAI components it
-     * didn't write, which storage_compatibility_mode CASSANDRA_5 doesn't keep.
+     * Refuse files that the Apache rollback target cannot read, including DataStax SAI components.
      */
-    private void checkApacheReadable(Descriptor descriptor, Set<Component> components)
+    private void checkApacheReadable(StorageCompatibilityMode mode, Descriptor descriptor, Set<Component> components)
     {
-        List<String> unreadable = new ArrayList<>(ApacheReadability.unreadable(descriptor.version, components,
+        List<String> unreadable = new ArrayList<>(ApacheReadability.unreadable(mode, descriptor.version, components,
                                                                                CompressionInfoComponent.readCompressionParamsIfExists(descriptor, CompressionMetadataReaderType.READ_TIME)));
         ApacheReadability.dataStaxSAIComponents(components).forEach(name -> unreadable.add("SAI component " + name));
         if (!unreadable.isEmpty())
-            throw new IllegalStateException(String.format("storage_compatibility_mode %s doesn't import %s, which Apache Cassandra 5.0 can't read: %s",
-                                                          StorageCompatibilityMode.CASSANDRA_5, descriptor, String.join("; ", unreadable)));
+            throw new IllegalStateException(String.format("storage_compatibility_mode %s doesn't import %s, which Apache Cassandra %d.0 can't read: %s",
+                                                          mode, descriptor, mode.major, String.join("; ", unreadable)));
     }
 
     /**

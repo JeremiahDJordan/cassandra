@@ -451,10 +451,8 @@ public final class CompressionParams
     }
 
     /**
-     * Checks local overrides and CQLSSTableWriter table definitions. Refuses dictionary compression in modes whose rollback targets,
-     * Cassandra 4.x and 5.0 and the DataStax 4.0 and 5.0 lines, have no dictionary compressor. Schema changes that use
-     * it are refused until the metadata service is initialized, in every mode. In CASSANDRA_5 the override must
-     * also use a compressor and options Apache Cassandra 5.0 can read.
+     * Checks local overrides and CQLSSTableWriter table definitions. Modes before 6.0 refuse dictionary
+     * compression. On an Apache upgrade the rollback target must also support the compressor and its options.
      */
     public void validateStorageCompatibility()
     {
@@ -463,12 +461,13 @@ public final class CompressionParams
             throw new ConfigurationException(format("%s is not supported while storage_compatibility_mode is %s; "
                                                     + "set storage_compatibility_mode to UPGRADING or NONE",
                                                     sstableCompressor.getClass().getSimpleName(), mode));
-        if (mode == StorageCompatibilityMode.CASSANDRA_5)
+        if (mode.writesApacheSSTables())
         {
-            List<String> incompatible = SchemaCompatibility.compressionIncompatibilities("compression", this);
+            List<String> incompatible = SchemaCompatibility.forApache(mode).compressionIncompatibilities("compression", this);
             if (!incompatible.isEmpty())
-                throw new ConfigurationException(format("storage_compatibility_mode %s doesn't allow compression Apache Cassandra 5.0 can't read: %s",
-                                                        mode, String.join("; ", incompatible)));
+                throw new ConfigurationException(format("In storage_compatibility_mode %s use a compressor and options supported by " +
+                                                        "Apache Cassandra %d.0. Incompatible settings: %s",
+                                                        mode, mode.major, String.join("; ", incompatible)));
         }
     }
 

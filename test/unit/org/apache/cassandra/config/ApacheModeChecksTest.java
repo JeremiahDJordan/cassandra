@@ -36,7 +36,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_UU
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-public class Cassandra5ModeChecksTest
+public class ApacheModeChecksTest
 {
     private final StorageCompatibilityMode originalMode = DatabaseDescriptor.getStorageCompatibilityMode();
 
@@ -61,6 +61,20 @@ public class Cassandra5ModeChecksTest
                 config.commitlog_compression = compressor;
                 config.hints_compression = new ParameterizedClass("org.apache.cassandra.io.compress.ZstdCompressor", Map.of("compression_level", "3"));
                 config.default_compaction = new ParameterizedClass("SizeTieredCompactionStrategy", Map.of("min_threshold", "4"));
+                DatabaseDescriptor.unsafeDaemonInitialization(() -> config);
+            }
+        }
+    }
+
+    @Test
+    public void testApache60AcceptsBothBtiVersions()
+    {
+        for (String version : List.of("da", "ea"))
+        {
+            try (WithProperties properties = new WithProperties().set(TRIE_INDEX_FORMAT_VERSION, version))
+            {
+                Config config = DatabaseDescriptor.loadConfig();
+                config.storage_compatibility_mode = StorageCompatibilityMode.CASSANDRA_6;
                 DatabaseDescriptor.unsafeDaemonInitialization(() -> config);
             }
         }
@@ -126,8 +140,19 @@ public class Cassandra5ModeChecksTest
     @Test
     public void testStartupRefusesIncompatibleSettings()
     {
+        checkIncompatibleSettings(StorageCompatibilityMode.CASSANDRA_5);
+    }
+
+    @Test
+    public void testApache60StartupRefusesIncompatibleSettings()
+    {
+        checkIncompatibleSettings(StorageCompatibilityMode.CASSANDRA_6);
+    }
+
+    private void checkIncompatibleSettings(StorageCompatibilityMode mode)
+    {
         Config config = DatabaseDescriptor.loadConfig();
-        config.storage_compatibility_mode = StorageCompatibilityMode.CASSANDRA_5;
+        config.storage_compatibility_mode = mode;
         config.flush_compression = Config.FlushCompression.adaptive;
         config.commitlog_compression = new ParameterizedClass("AdaptiveCompressor");
         config.hints_compression = new ParameterizedClass("ZstdCompressor", Map.of("level", "3"));
@@ -138,7 +163,7 @@ public class Cassandra5ModeChecksTest
         {
             assertThatThrownBy(() -> DatabaseDescriptor.unsafeDaemonInitialization(() -> config))
             .isInstanceOf(ConfigurationException.class)
-            .hasMessageContaining("CASSANDRA_5")
+            .hasMessageContaining(mode.name())
             .hasMessageContaining("flush_compression: adaptive")
             .hasMessageContaining("commitlog_compression: compressor org.apache.cassandra.io.compress.AdaptiveCompressor")
             .hasMessageContaining("hints_compression: compressor option 'level'")

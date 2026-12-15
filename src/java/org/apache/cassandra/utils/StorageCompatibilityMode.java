@@ -116,6 +116,12 @@ public enum StorageCompatibilityMode
         return !isBefore(6);
     }
 
+    /** The modes that write Apache BIG or BTI files with Apache SAI components for direct rollback. */
+    public boolean writesApacheSSTables()
+    {
+        return this == CASSANDRA_5 || this == CASSANDRA_6;
+    }
+
     public boolean disabled()
     {
         return this == NONE;

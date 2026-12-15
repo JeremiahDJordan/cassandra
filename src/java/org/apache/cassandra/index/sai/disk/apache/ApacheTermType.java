@@ -105,6 +105,11 @@ public class ApacheTermType
         return literal;
     }
 
+    public boolean skipsEmptyValue()
+    {
+        return !indexType.unwrap().allowsEmpty() || !literal;
+    }
+
     public boolean isReversed()
     {
         return reversed;

@@ -685,8 +685,8 @@ public class DatabaseDescriptor
 
         applyStartupChecks();
 
-        if (storageCompatibilityMode == StorageCompatibilityMode.CASSANDRA_5)
-            Cassandra5ModeChecks.validateConfiguration(conf);
+        if (storageCompatibilityMode.writesApacheSSTables())
+            ApacheModeChecks.validateConfiguration(conf, storageCompatibilityMode);
     }
 
     private static void applySimpleConfig()
@@ -2136,8 +2136,12 @@ public class DatabaseDescriptor
             factories = ImmutableList.of(new BtiFormat.BtiFormatFactory());
         applySSTableFormats(factories, conf.sstable);
         conf.sstable.selected_format = selectedSSTableFormat.name();
-        if (!daemonInitialized && getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.CASSANDRA_5)
-            Cassandra5ModeChecks.validateConfiguration(conf);
+        if (!daemonInitialized)
+        {
+            StorageCompatibilityMode mode = getStorageCompatibilityModeForWrites();
+            if (mode.writesApacheSSTables())
+                ApacheModeChecks.validateConfiguration(conf, mode);
+        }
     }
 
     private static void applySSTableFormats(Iterable<SSTableFormat.Factory> factories, Config.SSTableConfig sstableFormatsConfig)

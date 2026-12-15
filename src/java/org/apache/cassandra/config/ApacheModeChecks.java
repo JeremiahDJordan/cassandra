@@ -21,6 +21,7 @@ import java.util.Collections;
 import java.util.List;
 
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.io.sstable.ApacheReadability;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
@@ -42,25 +43,25 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SYSTEM_DIS
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION;
 
 /**
- * Checks of a node in {@link StorageCompatibilityMode#CASSANDRA_5}, made before it writes anything: settings with
- * which it would write what Apache Cassandra 5.0 doesn't read.
+ * Checks of a node upgrading from Apache Cassandra 5.0 or 6.0, made before it writes anything: settings with
+ * which it would write what Apache Cassandra doesn't read.
  */
-final class Cassandra5ModeChecks
+final class ApacheModeChecks
 {
     private static final String NODES_PERSISTENCE = "org.apache.cassandra.nodes.NodesPersistence";
 
-    private Cassandra5ModeChecks()
+    private ApacheModeChecks()
     {
     }
 
     /**
-     * Throws, naming each setting, if the configuration makes the node write what Apache Cassandra 5.0 doesn't read.
+     * Throws, naming each setting, if the configuration makes the node write what Apache Cassandra doesn't read.
      */
-    static void validateConfiguration(Config conf)
+    static void validateConfiguration(Config conf, StorageCompatibilityMode mode)
     {
         List<String> refused = new ArrayList<>();
 
-        if (TRIE_INDEX_FORMAT_VERSION.isPresent() && !"da".equals(TRIE_INDEX_FORMAT_VERSION.getString()))
+        if (TRIE_INDEX_FORMAT_VERSION.isPresent() && !ApacheReadability.readsBti(mode, TRIE_INDEX_FORMAT_VERSION.getString()))
             refused.add(String.format("-D%s=%s", TRIE_INDEX_FORMAT_VERSION.getKey(), TRIE_INDEX_FORMAT_VERSION.getString()));
         if (!"CRC32".equalsIgnoreCase(SSTABLE_CHECKSUM_TYPE.getString()))
             refused.add(String.format("-D%s=%s", SSTABLE_CHECKSUM_TYPE.getKey(), SSTABLE_CHECKSUM_TYPE.getString()));
@@ -83,18 +84,20 @@ final class Cassandra5ModeChecks
                 refused.add("sstable format " + format.name() + " of " + format.getClass().getName());
         }
         if (DatabaseDescriptor.isDaemonInitialized())
-            checkDaemonSettings(conf, refused);
+            checkDaemonSettings(conf, mode, refused);
 
         if (!refused.isEmpty())
             throw new ConfigurationException(String.format("storage_compatibility_mode %s doesn't allow settings incompatible with " +
-                                                           "Apache Cassandra 5.0. Remove these settings or use Apache Cassandra 5.0 values: %s",
-                                                           StorageCompatibilityMode.CASSANDRA_5, String.join("; ", refused)),
+                                                           "Apache Cassandra %d.0. Remove these settings or use Apache " +
+                                                           "Cassandra %d.0 values: %s",
+                                                           mode, mode.major, mode.major, String.join("; ", refused)),
                                              false);
     }
 
-    private static void checkDaemonSettings(Config conf, List<String> refused)
+    private static void checkDaemonSettings(Config conf, StorageCompatibilityMode mode, List<String> refused)
     {
-        if (DS_CURRENT_MESSAGING_VERSION.isPresent() && DS_CURRENT_MESSAGING_VERSION.getInt() != MessagingService.VERSION_50)
+        if (mode == StorageCompatibilityMode.CASSANDRA_5 && DS_CURRENT_MESSAGING_VERSION.isPresent() &&
+            DS_CURRENT_MESSAGING_VERSION.getInt() != MessagingService.VERSION_50)
             refused.add(String.format("-D%s=%s (expected messaging version %d)", DS_CURRENT_MESSAGING_VERSION.getKey(),
                                       DS_CURRENT_MESSAGING_VERSION.getString(), MessagingService.VERSION_50));
 
@@ -109,7 +112,7 @@ final class Cassandra5ModeChecks
         {
             CompactionParams defaultCompaction = CompactionParams.create(CompactionParams.classFromName(conf.default_compaction.class_name),
                                                                          conf.default_compaction.parameters == null ? Collections.emptyMap() : conf.default_compaction.parameters);
-            refused.addAll(SchemaCompatibility.compactionIncompatibilities("default_compaction", defaultCompaction));
+            refused.addAll(SchemaCompatibility.forApache(mode).compactionIncompatibilities("default_compaction", defaultCompaction));
         }
         if (SYSTEM_DISTRIBUTED_NTS_DC_OVERRIDE_PROPERTY.isPresent() || SYSTEM_DISTRIBUTED_NTS_RF_OVERRIDE_PROPERTY.isPresent())
             refused.add(String.format("-D%s and -D%s", SYSTEM_DISTRIBUTED_NTS_DC_OVERRIDE_PROPERTY.getKey(), SYSTEM_DISTRIBUTED_NTS_RF_OVERRIDE_PROPERTY.getKey()));

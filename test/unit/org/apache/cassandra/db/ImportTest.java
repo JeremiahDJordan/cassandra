@@ -112,6 +112,16 @@ public class ImportTest extends CQLTester
     }
 
     @Test
+    public void testCassandra6ModeRefusesAdaptiveCompression() throws Throwable
+    {
+        writeSSTablesForImport("CREATE TABLE %s (id int PRIMARY KEY, d int) WITH compression = {'class': 'AdaptiveCompressor'}", null);
+        getCurrentColumnFamilyStore().clearUnsafe();
+        assertThatThrownBy(() -> loadNewSSTables(StorageCompatibilityMode.CASSANDRA_6)).rootCause()
+        .hasMessageContaining("storage_compatibility_mode CASSANDRA_6 doesn't import")
+        .hasMessageContaining("compressor org.apache.cassandra.io.compress.AdaptiveCompressor");
+    }
+
+    @Test
     public void testCassandra5ModeRefusesWhatApacheCantRead() throws Throwable
     {
         writeSSTablesForImport("CREATE TABLE %s (id int PRIMARY KEY, d int) WITH compression = {'class': 'AdaptiveCompressor'}", null);
@@ -154,15 +164,34 @@ public class ImportTest extends CQLTester
         assertEquals(1, execute("SELECT id FROM %s WHERE d = 3").size());
     }
 
+    @Test
+    public void testCassandra6ModeImportsApache60Files() throws Throwable
+    {
+        for (SSTableFormat<?, ?> format : List.of(SSTableUtils.btiFormat("ea"), SSTableUtils.bigFormat("pa")))
+        {
+            writeSSTablesForImport("CREATE TABLE %s (id int PRIMARY KEY, d int) WITH compression = {'class': 'ZstdDictionaryCompressor'}", null, format);
+            getCurrentColumnFamilyStore().clearUnsafe();
+            loadNewSSTables(StorageCompatibilityMode.CASSANDRA_6);
+            assertEquals(10, execute("SELECT * FROM %s").size());
+        }
+    }
+
     /**
      * Creates a table, and an index if not null, and writes bti sstables, compacted with the table's compressor.
      */
     private void writeSSTablesForImport(String table, String index) throws Throwable
     {
+        writeSSTablesForImport(table, index, SSTableUtils.btiFormat("da"));
+    }
+
+    private void writeSSTablesForImport(String table, String index, SSTableFormat<?, ?> selected) throws Throwable
+    {
         SSTableFormat<?, ?> format = DatabaseDescriptor.getSelectedSSTableFormat();
-        DatabaseDescriptor.setSelectedSSTableFormat(SSTableUtils.btiFormat("da"));
+        StorageCompatibilityMode original = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setSelectedSSTableFormat(selected);
         try
         {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
             createTable(table);
             if (index != null)
                 createIndex(index);
@@ -171,9 +200,11 @@ public class ImportTest extends CQLTester
             // a flush writes with a fast compressor, a compaction with the table's
             flush();
             compact();
+            LifecycleTransaction.waitForDeletions();
         }
         finally
         {
+            DatabaseDescriptor.setStorageCompatibilityMode(original);
             DatabaseDescriptor.setSelectedSSTableFormat(format);
         }
     }
@@ -184,8 +215,13 @@ public class ImportTest extends CQLTester
      */
     private void loadNewSSTablesInCassandra5Mode()
     {
+        loadNewSSTables(StorageCompatibilityMode.CASSANDRA_5);
+    }
+
+    private void loadNewSSTables(StorageCompatibilityMode target)
+    {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_5);
+        DatabaseDescriptor.setStorageCompatibilityMode(target);
         try
         {
             getCurrentColumnFamilyStore().loadNewSSTables();

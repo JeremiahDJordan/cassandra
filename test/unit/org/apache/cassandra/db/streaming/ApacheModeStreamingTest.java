@@ -47,6 +47,8 @@ import org.apache.cassandra.io.sstable.SSTableUtils;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.streaming.OutgoingStream;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamPlan;
@@ -68,7 +70,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Receiving entire SSTables in Apache compatibility modes.
  */
-public class Cassandra5ModeStreamingTest extends SAITester
+public class ApacheModeStreamingTest extends SAITester
 {
     private StorageCompatibilityMode mode;
     private SSTableFormat<?, ?> format;
@@ -184,6 +186,47 @@ public class Cassandra5ModeStreamingTest extends SAITester
     @Test
     public void testModeRefusesWholeSSTableApacheCantRead() throws Throwable
     {
+        checkAdaptiveCompressionRefused(StorageCompatibilityMode.CASSANDRA_5);
+    }
+
+    @Test
+    public void testApache60ModeRefusesWholeSSTableWithAdaptiveCompression() throws Throwable
+    {
+        checkAdaptiveCompressionRefused(StorageCompatibilityMode.CASSANDRA_6);
+    }
+
+    @Test
+    public void testApache60ReceivesWholeSSTablesWithDictionaryCompression() throws Throwable
+    {
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_6);
+        for (SSTableFormat<?, ?> selected : List.of(SSTableUtils.btiFormat("ea"), SSTableUtils.bigFormat("pa")))
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(selected);
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int) WITH compression = {'class': 'ZstdDictionaryCompressor'}");
+            execute("INSERT INTO %s (pk, v) VALUES (0, 0)");
+            flush();
+            compact();
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+            assertThat(sstable.descriptor.version).isEqualTo(selected.getLatestVersion());
+            assertThat(sstable.getCompressionMetadata().parameters.isDictionaryCompressionEnabled()).isTrue();
+            assertThat(CassandraOutgoingFile.Receiver.of(peer, MessagingService.VERSION_60).readsEntire(sstable, false)).isTrue();
+            assertThat(CassandraOutgoingFile.Receiver.of(peer, MessagingService.VERSION_50).readsEntire(sstable, false)).isFalse();
+
+            // The registered sender formats retain the JVM's startup mode. HCD_2 can read pa and ea
+            // but sends their partitions. NONE sends both files whole to the same receiver.
+            CassandraOutgoingFile stream = outgoingFile(sstable, fullRange(sstable), CassandraOutgoingFile.Receiver.ENTIRE);
+            boolean entire = stream.computeShouldStreamEntireSSTables();
+            new StreamPlan(StreamOperation.OTHER).transferStreams(FBUtilities.getBroadcastAddressAndPort(), Collections.singletonList(stream))
+                                                 .execute().get(1, TimeUnit.MINUTES);
+            assertThat(entire).as(selected.name()).isEqualTo(!mode.isBefore(6));
+            assertThat(cfs.getLiveSSTables()).hasSize(2);
+        }
+    }
+
+    private void checkAdaptiveCompressionRefused(StorageCompatibilityMode target) throws Throwable
+    {
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int) WITH compression = {'class': 'AdaptiveCompressor'}");
         execute("INSERT INTO %s (pk, v) VALUES (0, 0)");
         // a flush writes with a fast compressor, a compaction with the table's
@@ -191,11 +234,11 @@ public class Cassandra5ModeStreamingTest extends SAITester
         compact();
         SSTableReader sstable = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
 
-        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_5);
+        DatabaseDescriptor.setStorageCompatibilityMode(target);
         CassandraOutgoingFile whole = outgoingFile(sstable, fullRange(sstable), CassandraOutgoingFile.Receiver.ENTIRE);
         assertThat(whole.computeShouldStreamEntireSSTables()).isTrue();
         assertThat(streamToSelfFailure(Collections.singletonList(whole)))
-        .contains("storage_compatibility_mode CASSANDRA_5 doesn't take from " + FBUtilities.getBroadcastAddressAndPort() + " a whole sstable Apache Cassandra 5.0 can't read")
+        .contains("storage_compatibility_mode " + target + " doesn't take from " + FBUtilities.getBroadcastAddressAndPort() + " a whole sstable Apache Cassandra " + target.major + ".0 can't read")
         .contains("compressor org.apache.cassandra.io.compress.AdaptiveCompressor");
     }
 
