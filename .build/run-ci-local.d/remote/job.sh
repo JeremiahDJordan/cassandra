@@ -22,7 +22,7 @@
 #   job.sh set-capacity <capacity>    replaces <home>/capacity
 #   job.sh preflight                  prints what keeps this host from running cells, if anything; exits 1 when a
 #                                     check fails that a retry cannot mend, else 3 when one fails that may pass later
-#   job.sh capacity                   prints "<free units> <capacity>"
+#   job.sh capacity                   prints "<free units> <capacity>", the free units less those reserved
 #   job.sh runtime                    prints the container runtime the cells use: "docker" or "podman [rootless]"
 #   job.sh arch                       prints the host's architecture, as the Jenkinsfile names them: amd64, arm64
 #   job.sh owner <label> <owner>      exits 0 when the owner may claim runs/<label>, 76 when another owner has it or
@@ -37,7 +37,8 @@
 #                                     77 while an earlier attempt of the cell or its containers still run, 78 for an
 #                                     attempt that was stopped or replaced, or of another session, and 0 without
 #                                     starting anything when this attempt has started already
-#   job.sh unreserve <label> <cell>   drops the cell's reservation
+#   job.sh unreserve <label> [<cell>...]
+#                                     drops the reservations of the cells, or of every cell of the label
 #   job.sh status <label> <cell> <attempt>
 #                                     prints "done <rc>", "running", "lost", or "unknown" for an attempt that is not
 #                                     the cell's latest: one that never started, or that a later one replaced
@@ -72,7 +73,7 @@
 # was stopped or replaced never starts, nor one of a session other than the label's, so that a start that arrives
 # late cannot run beside the cells of a driver that has taken over.
 #
-# Capacity is in units of the Jenkins agent cpus (small=1, medium=3, large=7).  A slot is a flock(1)ed file
+# Capacity is in units of CPU and memory use.  A slot is a flock(1)ed file
 # slots/slot.N, held for a running cell by a holder process that ends with the cell, so any number of drivers
 # can share a host and a cell that dies frees its slots.  Every held slot counts against the capacity, also one
 # above a capacity that was lowered while it was held.
@@ -410,7 +411,11 @@ case "${cmd}" in
     ;;
   capacity)
     exec {alloc}>"${slots}/alloc.lock"; flock "${alloc}"
-    echo "$(free_slots) $(capacity)"
+    # a reservation renewed in the last 3 minutes holds its units, see start
+    reserved=$(find "${home}/reservations" -type f -mmin -3 -exec cat {} + 2>/dev/null \
+               | awk '{ s += $1 } END { print s + 0 }')
+    free=$(( $(free_slots) - reserved ))
+    echo "$(( free < 0 ? 0 : free )) $(capacity)"
     exit 0
     ;;
   runtime)
@@ -455,9 +460,20 @@ case "${cmd}" in
     exit 0
     ;;
   unreserve)
-    [ $# -ge 2 ] || usage
-    check_names "$1" "$2"
-    rm -f "${home}/reservations/$1.$2"
+    [ $# -ge 1 ] || usage
+    check_names "$@"
+    label="$1"
+    shift
+    cells=("$@")
+    if [ ${#cells[@]} -eq 0 ]; then
+      # a cell that may have reserved has its parameters in jobs/
+      for f in "${home}/runs/${label}/jobs/"*.env; do
+        [ -f "${f}" ] && cells+=("$(basename "${f}" .env)")
+      done
+    fi
+    for cell in "${cells[@]}"; do
+      rm -f "${home}/reservations/${label}.${cell}"
+    done
     exit 0
     ;;
   status)
@@ -653,7 +669,8 @@ case "${cmd}" in
     # the runner inherits the slot locks, but not the allocation and label locks
     setsid nohup "$0" _run "${label}" "${cell}" "${units}" "${got[*]}" "${attempt}" \
       > "${jd}.runner.log" 2>&1 < /dev/null {alloc}>&- {label_lock}>&- &
-    echo $! > "${jd}.pid.tmp" && mv -f "${jd}.pid.tmp" "${jd}.pid"
+    pid=$!
+    write_file "${jd}.pid" "${pid}" || { kill -TERM "${pid}" 2>/dev/null; exit 2; }
     exit 0
     ;;
   _run)
@@ -673,7 +690,7 @@ label="$1"; cell="$2"; units="$3"; slot_fds="$4"; attempt="$5"
 # A holder process keeps the slot locks until this runner exits, and the runner closes its own copies, so that
 # nothing the cell starts, such as podman's long-lived helper processes, inherits them and outlives the cell.
 tail --pid=$$ -f /dev/null 2>/dev/null &
-for fd in ${slot_fds}; do eval "exec ${fd}>&-"; done
+kill -0 $! 2>/dev/null && for fd in ${slot_fds}; do eval "exec ${fd}>&-"; done
 
 run_dir="${home}/runs/${label}"
 jd="${run_dir}/jobs/${cell}"

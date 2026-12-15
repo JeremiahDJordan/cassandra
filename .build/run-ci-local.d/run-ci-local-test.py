@@ -1416,6 +1416,9 @@ class TestLocalRun(unittest.TestCase):
                                               "RUN_CI_LOCAL_CONFIG": str(self.config)})
         environment.start()
         self.addCleanup(environment.stop)
+        poll = patch("run_ci_local.POLL_SECONDS", 0.2)
+        poll.start()
+        self.addCleanup(poll.stop)
         self.src = self.tmp / "src"
         (self.src / ".jenkins").mkdir(parents=True)
         shutil.copy(JENKINSFILE, self.src / ".jenkins/Jenkinsfile")
@@ -1467,6 +1470,10 @@ fi
         return self.run_ci_local("run", "-l", label, "--src", str(self.src), "-p", "custom", "-e", "stress-test",
                                  "-j", "11", *args)
 
+    def cell_entry(self, label, cell_id):
+        path = self.results / label / "state.json"
+        return json.loads(path.read_text())["cells"].get(cell_id, {}) if path.exists() else {}
+
     def cell_state(self, label, cell_id):
         return json.loads((self.results / label / "state.json").read_text())["cells"][cell_id]
 
@@ -1478,6 +1485,580 @@ fi
         run = run_ci_local.Run(args, {})
         self.addCleanup(run.lock.close)
         return run
+
+    def submit(self, label, *extra):
+        return self.run_ci_local("submit", "-l", label, "--src", str(self.src), "-p", "custom",
+                                 "-e", "stress-test", "-j", "11", "--no-report", *extra)
+
+    def start_daemon(self):
+        """A scheduler in a process of its own, polling as often as the tests' do"""
+        code = "import sys, run_ci_local; run_ci_local.POLL_SECONDS = 0.2; sys.exit(run_ci_local.main(sys.argv[1:]))"
+        daemon = subprocess.Popen([sys.executable, "-c", code, "--results-dir", str(self.results), "--hosts",
+                                   str(self.hosts), "--remote-home", self.remote_home, "daemon"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  env=dict(os.environ, PYTHONPATH=str(CASSANDRA_DIR / ".build/run-ci-local.d")))
+        self.addCleanup(daemon.wait, timeout=10)
+        self.addCleanup(daemon.terminate)
+        for _ in range(100):
+            if run_ci_local.scheduler_running(self.results):
+                return daemon
+            time.sleep(0.1)
+        self.fail("the scheduler did not start")
+
+    def started_jars(self, order):
+        """The labels of the jar cells that started, in order, from the lines the build script appends"""
+        if not order.exists():
+            return []
+        return [re.search(r"/runs/([^/]+)/jobs/", line).group(1) for line in order.read_text().splitlines()]
+
+    def record_jar_starts(self, order, release=None):
+        """A build script that appends its directory to order, and with release, waits for it before it builds"""
+        wait = f'while [ ! -f "{release}" ]; do sleep 0.1; done\n' if release else ""
+        write_executable(self.src / ".build/docker/build-jars.sh",
+                         f'#!/bin/sh\npwd >> "{order}"\n{wait}mkdir -p build && echo jar > build/jar.txt\n')
+        self.commit("jar starts")
+
+    def tick_until(self, scheduler, condition):
+        deadline = time.monotonic() + 30
+        while not condition():
+            self.assertLess(time.monotonic(), deadline)
+            scheduler.tick()
+            time.sleep(0.05)
+
+    def hold_slots(self, count, home=None):
+        """Holds count units of the host's capacity until the returned function is called"""
+        slots = Path(home or self.remote_home) / "slots"
+        slots.mkdir(parents=True, exist_ok=True)
+        holders = []
+        for number in range(count):
+            holders.append(subprocess.Popen(["flock", "-o", str(slots / f"slot.{number}"), "sleep", "60"]))
+            self.addCleanup(holders[-1].wait)
+            self.addCleanup(holders[-1].kill)
+        for _ in range(50):
+            if all(subprocess.run(["flock", "-n", str(slots / f"slot.{n}"), "true"]).returncode for n in range(count)):
+                break
+            time.sleep(0.1)
+
+        def release():
+            for holder in holders:
+                holder.kill()
+                holder.wait()
+        return release
+
+    def dispatch(self, scheduler, label):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            scheduler.tick()
+            record = run_ci_local.submission(self.results / label)
+            if record["state"] not in run_ci_local.ACTIVE:
+                return self.run_ci_local("wait", "-l", label, "--timeout", "0")[1]
+            time.sleep(0.05)
+        self.fail(f"{label} did not finish")
+
+    def test_queue_lanes_status_and_wait_codes(self):
+        self.assertEqual(4, self.run_ci_local("wait", "-l", "unknown")[1])
+        self.submit("large", "-e", "test")
+        self.submit("normal", "--no-fast-lane")
+        self.submit("first")
+        self.submit("second")
+        with self.assertRaisesRegex(SystemExit, "other arguments"):
+            self.submit("second", "-e", "lint")
+        self.assertEqual("", self.runtime.calls.read_text())
+        self.assertEqual(3, self.run_ci_local("wait", "-l", "large", "--timeout", "0")[1])
+        text, code = self.run_ci_local("status")
+        self.assertEqual(0, code)
+        self.assertIn("8 of 8 units free", text)
+        self.assertIn("1. first fast", text)
+        self.assertIn("2. second fast", text)
+        self.assertIn("3. large normal", text)
+        self.assertIn("4. normal normal", text)
+        for label in ("first", "second", "large", "normal"):
+            self.run_ci_local("cancel", "-l", label)
+        scheduler = run_ci_local.Scheduler(self.results)
+        self.assertEqual(5, self.dispatch(scheduler, "first"))
+        self.assertEqual([], run_ci_local.queue(self.results))
+
+    def test_queue_shares_hosts_and_keeps_the_submitted_commit(self):
+        order = self.tmp / "order"
+        self.record_jar_starts(order)
+        self.hosts.write_text("localhost 6\n")
+        self.submit("normal", "--no-fast-lane")
+        self.submit("fast")
+        sha = run_ci_local.git(self.src, "rev-parse", "HEAD")
+        write_executable(self.src / ".build/docker/build-jars.sh", "#!/bin/sh\nexit 9\n")
+        self.commit("different source")
+        scheduler = run_ci_local.Scheduler(self.results)
+        self.assertEqual(1, self.dispatch(scheduler, "fast"))
+        self.assertEqual(1, self.dispatch(scheduler, "normal"))
+        self.assertEqual(["fast", "normal"], self.started_jars(order))
+        self.assertEqual(sha, json.loads((self.results / "fast/state.json").read_text())["sha"])
+        self.assertEqual(0, self.cell_state("normal", STRESS)["rc"])
+
+    def test_a_later_fast_label_takes_the_reservation(self):
+        order = self.tmp / "order"
+        self.record_jar_starts(order)
+        self.hosts.write_text("localhost 6\n")
+        release = self.hold_slots(1)
+        scheduler = run_ci_local.Scheduler(self.results)
+        self.submit("normal", "-e", "lint", "--no-fast-lane")
+        self.tick_until(scheduler, lambda: list((Path(self.remote_home) / "reservations").glob("normal.*")))
+        self.submit("fast", "-e", "lint")
+        self.tick_until(scheduler, lambda: list((Path(self.remote_home) / "reservations").glob("fast.*")))
+        self.assertEqual([], list((Path(self.remote_home) / "reservations").glob("normal.*")))
+        release()
+        self.assertEqual(0, self.dispatch(scheduler, "fast"))
+        self.assertEqual(0, self.dispatch(scheduler, "normal"))
+        self.assertEqual(["fast", "normal"], self.started_jars(order))
+
+    def test_a_normal_cell_that_waited_goes_ahead_of_the_fast_lane(self):
+        order = self.tmp / "order"
+        self.record_jar_starts(order)
+        self.hosts.write_text("localhost 6\n")
+        release = self.hold_slots(1)
+        scheduler = run_ci_local.Scheduler(self.results)
+        self.submit("fast", "-e", "lint")
+        self.tick_until(scheduler, lambda: list((Path(self.remote_home) / "reservations").glob("fast.*")))
+        with patch("run_ci_local.FAST_LANE_WAIT", 0):
+            self.submit("normal", "-e", "lint", "--no-fast-lane")
+            self.tick_until(scheduler, lambda: list((Path(self.remote_home) / "reservations").glob("normal.*")))
+            self.assertEqual([], list((Path(self.remote_home) / "reservations").glob("fast.*")))
+            release()
+            self.tick_until(scheduler, lambda: self.started_jars(order))
+        self.assertEqual(0, self.dispatch(scheduler, "normal"))
+        self.assertEqual(0, self.dispatch(scheduler, "fast"))
+        self.assertEqual(["normal", "fast"], self.started_jars(order))
+
+    def test_one_resume_waiting_for_a_host_leaves_other_labels_running(self):
+        self.submit("old", "-e", "lint")
+        scheduler = run_ci_local.Scheduler(self.results)
+        self.assertEqual(0, self.dispatch(scheduler, "old"))
+        self.submit("old", "-e", "lint")
+        self.submit("new", "-e", "lint")
+        with patch.object(run_ci_local.Run, "stop_label_on", side_effect=HostError("unreachable")):
+            self.assertEqual(0, self.dispatch(scheduler, "new"))
+            self.assertEqual(3, self.run_ci_local("wait", "-l", "old", "--timeout", "0")[1])
+            self.run_ci_local("cancel", "-l", "old")
+            self.assertEqual(5, self.dispatch(scheduler, "old"))
+
+    def test_scheduler_reports_and_reruns_on_force(self):
+        self.submit("with-report", "--report")
+        scheduler = run_ci_local.Scheduler(self.results)
+        self.assertEqual(1, self.dispatch(scheduler, "with-report"))
+        self.assertTrue((self.results / "with-report/ci_summary.html").is_file())
+        old = self.cell_state("with-report", STRESS)["attempt_id"]
+        self.submit("with-report", "--force")
+        self.assertEqual(1, self.dispatch(scheduler, "with-report"))
+        self.assertNotEqual(old, self.cell_state("with-report", STRESS)["attempt_id"])
+
+    def test_an_aged_cell_goes_ahead_of_the_fast_lane_without_its_label(self):
+        order = self.tmp / "order"
+        write_executable(self.src / ".build/docker/build-jars.sh",
+                         f'#!/bin/sh\npwd >> "{order}"\nsleep 0.5\nmkdir -p build && touch build/jar.txt\n')
+        self.commit("jar starts")
+        self.hosts.write_text("localhost 12\n")
+        release = self.hold_slots(7)
+        scheduler = run_ci_local.Scheduler(self.results)
+        # two jar cells, each ready
+        self.submit("normal", "-e", "lint", "-j", "", "--no-fast-lane")
+        self.tick_until(scheduler, lambda: list((Path(self.remote_home) / "reservations").glob("normal.*")))
+        with patch("run_ci_local.FAST_LANE_WAIT", 0):
+            self.submit("fast", "-e", "lint")
+            for _ in range(3):
+                scheduler.tick()
+            release()
+            self.tick_until(scheduler, lambda: len(self.started_jars(order)) >= 2)
+        self.assertEqual(["fast", "normal"], sorted(self.started_jars(order)[:2]))
+        self.assertEqual(0, self.dispatch(scheduler, "fast"))
+        self.assertEqual(0, self.dispatch(scheduler, "normal"))
+        self.assertEqual("normal", self.started_jars(order)[2])
+
+    def test_a_lone_normal_label_starts_other_cells_while_one_waits(self):
+        self.hosts.write_text("big 6\nsmall 2\n")
+        self.remote_home = ".rcl"
+        tmp = self.tmp
+
+        def command(host, remote_command):
+            return ["env", f"HOME={tmp}/home-{host.name}", "bash", "-c", remote_command]
+        (self.tmp / "flaky").touch()
+        with patch.object(run_ci_local.Host, "command", command), patch("run_ci_local.FAST_LANE_WAIT", 0):
+            self.submit("lone", "-e", "lint|stress-test", "--no-fast-lane")
+            scheduler = run_ci_local.Scheduler(self.results)
+            scheduler.tick()
+            # no pass runs until the jar cell has finished
+            for _ in range(200):
+                if self.cell_entry("lone", "jar_jdk11_amd64").get("status") == "done":
+                    break
+                time.sleep(0.05)
+            # lint waits for the big host, the stress test for the small one
+            release_big = self.hold_slots(2, self.tmp / "home-big/.rcl")
+            release_small = self.hold_slots(2, self.tmp / "home-small/.rcl")
+            for _ in range(3):
+                scheduler.tick()
+                time.sleep(0.05)
+            release_small()
+            self.tick_until(scheduler, lambda: self.cell_entry("lone", STRESS).get("status") == "done")
+            self.assertNotIn(self.cell_entry("lone", "lint_jdk11_amd64").get("status"), ("running", "done"))
+            release_big()
+            self.assertEqual(1, self.dispatch(scheduler, "lone"))
+
+    def test_a_large_map_and_a_small_label(self):
+        release = self.tmp / "release"
+        write_executable(self.src / ".build/docker/build-jars.sh", f"""#!/bin/bash
+# the large label stays at its jar until released
+case "$PWD" in */runs/large/*) while [ ! -f "{release}" ]; do sleep 0.1; done ;; esac
+mkdir -p build && touch build/jar.txt
+""")
+        self.commit("a jar that waits")
+        self.addCleanup(release.touch)
+        self.hosts.write_text("localhost 14\n")
+        path = self.tmp / "tests.map"
+        # more cell ids than one command line takes
+        path.write_text("stress-test /StressTest.java\n" * 2500)
+        self.submit("large", "--test-map", str(path), "--no-fast-lane")
+        self.submit("small", "-e", "lint")
+        scheduler = run_ci_local.Scheduler(self.results)
+        self.assertEqual(0, self.dispatch(scheduler, "small"))
+        self.assertEqual("running", self.cell_entry("large", "jar_jdk11_amd64").get("status"))
+        release.touch()
+        for _ in range(200):
+            if self.cell_entry("large", "jar_jdk11_amd64").get("status") == "done":
+                break
+            time.sleep(0.05)
+        for run, _ in scheduler.runs.values():
+            run.lock.close()
+
+    def test_a_cancel_holding_the_lock_through_a_tick(self):
+        self.submit("cancelled", "-e", "lint")
+        out = self.results / "cancelled"
+        listing = run_ci_local.queue(self.results)
+        # an offline cancel takes the lock as the scheduler lists the queue, and publishes under it
+        lock = run_ci_local.lock_label(out, scheduler=True)
+        run_ci_local.save_submission(out, dict(listing[0], state="cancelled"))
+        with patch("run_ci_local.queue", return_value=listing), patch("run_ci_local.label_locked", return_value=False):
+            run_ci_local.Scheduler(self.results).tick()
+        lock.close()
+        self.assertEqual(5, self.run_ci_local("wait", "-l", "cancelled", "--timeout", "0")[1])
+
+    def test_a_resubmission_after_a_stale_listing(self):
+        self.submit("again", "-e", "lint")
+        listing = run_ci_local.queue(self.results)
+        self.assertEqual(0, self.run_ci_local("cancel", "-l", "again")[1])
+        self.submit("again", "-e", "lint")
+        scheduler = run_ci_local.Scheduler(self.results)
+        with patch("run_ci_local.queue", return_value=listing):
+            scheduler.tick()
+        self.assertEqual(0, self.dispatch(scheduler, "again"))
+
+    def test_a_cancel_without_a_scheduler_releases_the_reservations(self):
+        order = self.tmp / "order"
+        self.record_jar_starts(order)
+        self.hosts.write_text("localhost 6\n")
+        release = self.hold_slots(1)
+        first = run_ci_local.Scheduler(self.results)
+        self.submit("normal", "-e", "lint", "--no-fast-lane")
+        self.tick_until(first, lambda: list((Path(self.remote_home) / "reservations").glob("normal.*")))
+        # the scheduler process ends, and the label is cancelled before another starts
+        for run, _ in first.runs.values():
+            run.lock.close()
+        self.assertEqual(0, self.run_ci_local("cancel", "-l", "normal")[1])
+        self.submit("fast", "-e", "lint")
+        second = run_ci_local.Scheduler(self.results)
+        release()
+        self.assertEqual(0, self.dispatch(second, "fast"))
+        self.assertEqual(["fast"], self.started_jars(order))
+
+    def test_a_cancel_after_a_lost_reserve_reply_releases_the_reservation(self):
+        self.hosts.write_text("localhost 6\n")
+        release = self.hold_slots(1)
+        real_try_start = run_ci_local.Run.try_start
+
+        def try_start(run, cell, host, attempt_id, reserve=False):
+            started = real_try_start(run, cell, host, attempt_id, reserve)
+            if reserve and not started:
+                raise HostError(f"starting {cell.name} on {host}: connection closed")
+            return started
+        scheduler = run_ci_local.Scheduler(self.results)
+        self.submit("normal", "-e", "lint", "--no-fast-lane")
+        with patch.object(run_ci_local.Run, "try_start", try_start):
+            self.tick_until(scheduler, lambda: list((Path(self.remote_home) / "reservations").glob("normal.*")))
+        self.assertEqual(0, self.run_ci_local("cancel", "-l", "normal")[1])
+        self.assertEqual(5, self.dispatch(scheduler, "normal"))
+        release()
+        self.submit("fast", "-e", "lint")
+        scheduler.tick()
+        self.assertEqual("running", self.cell_entry("fast", "jar_jdk11_amd64").get("status"))
+        self.assertEqual(0, self.dispatch(scheduler, "fast"))
+
+    def test_a_cancel_without_a_scheduler_with_a_bad_hosts_file(self):
+        # the scheduler takes the label, and no cell of it has room
+        self.hold_slots(8)
+        self.submit("bad", "-e", "lint")
+        scheduler = run_ci_local.Scheduler(self.results)
+        scheduler.tick()
+        # the scheduler process ends, and the hosts file is edited
+        for run, _ in scheduler.runs.values():
+            run.lock.close()
+        self.hosts.write_text("localhost 8 skip=(\n")
+        self.assertEqual(0, self.run_ci_local("cancel", "-l", "bad")[1])
+        self.assertEqual(5, self.run_ci_local("wait", "-l", "bad", "--timeout", "0")[1])
+
+    def test_a_restart_releases_the_reservations_it_made(self):
+        order = self.tmp / "order"
+        self.record_jar_starts(order)
+        self.hosts.write_text("localhost 6\n")
+        release = self.hold_slots(1)
+        first = run_ci_local.Scheduler(self.results)
+        self.submit("normal", "-e", "lint", "--no-fast-lane")
+        self.tick_until(first, lambda: list((Path(self.remote_home) / "reservations").glob("normal.*")))
+        # the scheduler process ends
+        for run, _ in first.runs.values():
+            run.lock.close()
+        self.submit("fast", "-e", "lint")
+        second = run_ci_local.Scheduler(self.results)
+        self.tick_until(second, lambda: list((Path(self.remote_home) / "reservations").glob("fast.*")))
+        release()
+        self.assertEqual(0, self.dispatch(second, "fast"))
+        self.assertEqual(0, self.dispatch(second, "normal"))
+        self.assertEqual(["fast", "normal"], self.started_jars(order))
+
+    def test_a_reserved_cell_that_starts_leaves_the_rest_of_the_host(self):
+        release = self.tmp / "release"
+        self.record_jar_starts(self.tmp / "order", release)
+        self.addCleanup(release.touch)
+        (self.tmp / "flaky").touch()
+        stress = STRESS
+        jar17 = "jar_jdk17_amd64"
+        self.submit("reserved", "-j", "", "--no-fail-fast")
+        scheduler = run_ci_local.Scheduler(self.results)
+        # the jdk11 jar runs, and the jdk17 jar reserves the host's other 6 units
+        self.tick_until(scheduler, lambda: list((Path(self.remote_home) / "reservations").glob("reserved.*")))
+        release.touch()
+
+        def started(cell_id):
+            return self.cell_entry("reserved", cell_id).get("status") in ("running", "done", "lost")
+        self.tick_until(scheduler, lambda: started(jar17))
+        self.assertTrue(started(stress))
+        self.assertEqual(1, self.dispatch(scheduler, "reserved"))
+
+    def test_a_refused_resubmission_keeps_the_result(self):
+        self.submit("kept", "-e", "lint")
+        self.assertEqual(0, self.dispatch(run_ci_local.Scheduler(self.results), "kept"))
+        with self.assertRaisesRegex(SystemExit, "use --force"):
+            self.submit("kept", "-e", "stress-test")
+        self.assertEqual(0, self.run_ci_local("wait", "-l", "kept", "--timeout", "0")[1])
+
+    def test_a_record_that_vanishes_during_a_tick(self):
+        labels = self.results / ".scheduler/labels"
+        labels.mkdir(parents=True)
+        (labels / "gone.json").write_text("{}")
+        real_read_text = Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if path.name == "gone.json":
+                raise FileNotFoundError(path)
+            return real_read_text(path, *args, **kwargs)
+        self.submit("left", "-e", "lint")
+        scheduler = run_ci_local.Scheduler(self.results)
+        with patch.object(Path, "read_text", read_text):
+            scheduler.tick()
+        (labels / "gone.json").unlink()
+        self.assertEqual(0, self.dispatch(scheduler, "left"))
+
+    def test_local_cells_in_separate_scopes(self):
+        scopes = self.tmp / "scopes"
+        write_executable(self.runtime.directory / "systemd-run", """#!/bin/bash
+[ "$1 $2" == "--user --scope" ] || exit 1
+while [ "$1" != -- ]; do shift; done
+shift
+RUN_CI_LOCAL_TEST_SCOPE=scope exec "$@"
+""")
+        scope = f'#!/bin/sh\necho "$RUN_CI_LOCAL_TEST_SCOPE" >> "{scopes}"\n'
+        write_executable(self.src / ".build/docker/build-jars.sh", scope + "mkdir -p build && touch build/jar.txt\n")
+        write_executable(self.src / ".build/docker/check-code.sh", scope + "test -f build/jar.txt\n")
+        self.commit("cells that name their scope")
+        self.submit("scopes", "-e", "lint")
+        self.assertEqual(0, self.dispatch(run_ci_local.Scheduler(self.results, local_scope=True), "scopes"))
+        self.assertEqual(["scope", "scope"], scopes.read_text().splitlines())
+
+    def test_scheduler_failure_and_pass(self):
+        self.submit("broken")
+        self.hosts.write_text("localhost 6 arch=arm64\n")
+        scheduler = run_ci_local.Scheduler(self.results)
+        self.assertEqual(6, self.dispatch(scheduler, "broken"))
+        self.hosts.write_text("localhost 8\n")
+        self.submit("lint", "-e", "lint")
+        self.assertEqual(0, self.dispatch(scheduler, "lint"))
+        self.submit("lint", "-e", "lint")
+        self.assertEqual(0, self.dispatch(scheduler, "lint"))
+        self.assertEqual(1, self.cell_state("lint", "lint_jdk11_amd64")["attempt"])
+
+    def test_restart_follows_the_same_attempt(self):
+        marker = self.tmp / "started"
+        release = self.tmp / "release"
+        write_executable(self.src / ".build/docker/check-code.sh", f"""#!/bin/bash
+echo started >> "{marker}"
+for i in {{1..150}}; do [ -f "{release}" ] && exit 0; sleep 0.1; done
+exit 1
+""")
+        self.commit("slow lint")
+        self.submit("restart", "-e", "lint")
+        daemon = self.start_daemon()
+        try:
+            for _ in range(200):
+                if marker.exists():
+                    break
+                time.sleep(0.1)
+            self.assertTrue(marker.exists())
+            previous = self.cell_state("restart", "lint_jdk11_amd64")["attempt_id"]
+        finally:
+            daemon.terminate()
+            daemon.wait(timeout=10)
+            release.touch()
+        self.submit("restart", "-e", "lint")
+        self.assertEqual(0, self.dispatch(run_ci_local.Scheduler(self.results), "restart"))
+        self.assertEqual(previous, self.cell_state("restart", "lint_jdk11_amd64")["attempt_id"])
+        self.assertEqual("started\n", marker.read_text())
+
+    def test_cancel_running_label(self):
+        write_executable(self.src / ".build/docker/build-jars.sh", "#!/bin/bash\nsleep 20\n")
+        self.commit("slow jar")
+        self.submit("cancel")
+        scheduler = run_ci_local.Scheduler(self.results)
+        scheduler.tick()
+        self.assertEqual(0, self.run_ci_local("cancel", "-l", "cancel")[1])
+        self.assertEqual(5, self.dispatch(scheduler, "cancel"))
+        self.assertFalse((Path(self.remote_home) / "runs/cancel").exists())
+        self.assertFalse((self.results / "cancel/stash").exists())
+
+    def test_cancel_with_a_host_that_cannot_be_asked(self):
+        order = self.tmp / "order"
+        self.record_jar_starts(order, self.tmp / "release")
+        self.addCleanup((self.tmp / "release").touch)
+        self.hosts.write_text("localhost 8\ndown 8\n")
+        real_command = run_ci_local.Host.command
+
+        def command(host, remote_command):
+            return ["false"] if host.name == "down" else real_command(host, remote_command)
+        with patch.object(run_ci_local.Host, "command", command):
+            self.submit("cancel")
+            scheduler = run_ci_local.Scheduler(self.results)
+            self.tick_until(scheduler, lambda: self.started_jars(order))
+            self.assertEqual(0, self.run_ci_local("cancel", "-l", "cancel")[1])
+            with contextlib.redirect_stdout(io.StringIO()) as log:
+                self.assertEqual(5, self.dispatch(scheduler, "cancel"))
+        self.assertIn("cancel: cancelled, but its cells may still run on down", log.getvalue())
+        self.assertFalse((Path(self.remote_home) / "runs/cancel").exists())
+        self.assertEqual([], list((self.results / "cancel").glob("cancel-*")))
+
+    def test_run_waits_for_a_running_scheduler(self):
+        self.start_daemon()
+        out, code = self.run_stress("handoff")
+        self.assertEqual(3, code, out)
+        self.assertIn("result: UNSTABLE", out)
+        self.assertEqual("done", run_ci_local.submission(self.results / "handoff")["state"])
+
+    def test_a_label_queued_without_a_scheduler(self):
+        self.submit("queued")
+        with self.assertRaisesRegex(SystemExit, "label queued is queued for the scheduler"):
+            self.run_stress("queued", "--no-report")
+        self.assertEqual(0, self.run_ci_local("cancel", "-l", "queued")[1])
+        self.assertEqual(5, self.run_ci_local("wait", "-l", "queued", "--timeout", "0")[1])
+        self.assertEqual(3, self.run_stress("queued", "--no-report")[1])
+
+    def test_wait_reports_no_earlier_result_after_a_direct_run(self):
+        self.submit("again", "-e", "lint")
+        self.assertEqual(0, self.dispatch(run_ci_local.Scheduler(self.results), "again"))
+        write_executable(self.src / ".build/docker/check-code.sh", "#!/bin/sh\nexit 1\n")
+        self.commit("failing lint")
+        out, code = self.run_ci_local("run", "-l", "again", "--src", str(self.src), "-p", "custom", "-e", "lint",
+                                      "-j", "11", "--no-report", "--allow-sha-change")
+        self.assertEqual(4, code, out)
+        self.assertEqual(4, self.run_ci_local("wait", "-l", "again", "--timeout", "0")[1])
+
+    def test_a_restart_waits_for_a_lost_attempt_to_stop(self):
+        real_wait = run_ci_local.Run.wait
+
+        def wait(run, cell, host, attempt_id, deadline):
+            # the attempt of lint is lost as soon as it started
+            return None if cell.step == "lint" else real_wait(run, cell, host, attempt_id, deadline)
+        self.restart_with_the_host_of_lint_down({"wait": wait}, "lost")
+
+    def test_a_restart_waits_for_a_start_whose_reply_was_lost(self):
+        real_try_start = run_ci_local.Run.try_start
+
+        def try_start(run, cell, host, attempt_id, reserve=False):
+            started = real_try_start(run, cell, host, attempt_id, reserve)
+            if cell.step == "lint":
+                raise HostError(f"starting {cell.name} on {host}: connection closed")
+            return started
+        # the cell gives up on its host before the restart
+        with patch("run_ci_local.HOSTS_UNREACHABLE_SECONDS", 0):
+            self.restart_with_the_host_of_lint_down({"try_start": try_start}, "unstartable")
+
+    def restart_with_the_host_of_lint_down(self, patches, status):
+        """
+        Starts lint on one of two hosts, where patches lose it and its stop is never confirmed, until it has the
+        status given; then restarts the scheduler with that host down, and checks that lint does not start again
+        """
+        self.hosts.write_text("a 8\nb 8\n")
+        self.remote_home = ".rcl"
+        tmp, release, down = self.tmp, self.tmp / "release", set()
+        starts = self.tmp / "starts"
+        write_executable(self.src / ".build/docker/check-code.sh", f"""#!/bin/bash
+echo "$HOME" >> "{starts}"
+while [ ! -f "{release}" ]; do sleep 0.1; done
+""")
+        self.commit("lint that runs until released")
+        self.addCleanup(release.touch)
+
+        def command(host, remote_command):
+            if host.name in down:
+                return ["false"]
+            return ["env", f"HOME={tmp}/home-{host.name}", "bash", "-c", remote_command]
+
+        real_stop = run_ci_local.Run.stop
+
+        def stop(run, cell, host, attempt_id):
+            return None if cell.step == "lint" else real_stop(run, cell, host, attempt_id)
+        lint = "lint_jdk11_amd64"
+        with patch.object(run_ci_local.Host, "command", command):
+            self.submit("lost", "-e", "lint")
+            first = run_ci_local.Scheduler(self.results)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch.object(run_ci_local.Run, "stop", stop))
+                for name, function in patches.items():
+                    stack.enter_context(patch.object(run_ci_local.Run, name, function))
+                self.tick_until(first, lambda: starts.exists() and self.cell_state("lost", lint)["status"] == status)
+            host = "a" if "home-a" in starts.read_text() else "b"
+            # the scheduler process ends, and the host of the lost attempt goes away
+            for run, _ in first.runs.values():
+                run.lock.close()
+            down.add(host)
+            second = run_ci_local.Scheduler(self.results)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                second.tick()
+                time.sleep(0.05)
+            for run, _ in second.runs.values():
+                run.lock.close()
+            self.assertEqual(1, len(starts.read_text().splitlines()))
+            self.assertEqual(host, self.cell_state("lost", lint)["unconfirmed"]["host"])
+
+    def test_a_failed_label_keeps_its_lock_while_its_cells_run(self):
+        release = self.tmp / "release"
+        self.record_jar_starts(self.tmp / "order", release)
+        self.addCleanup(release.touch)
+        self.submit("failed", "-e", "lint")
+        scheduler = run_ci_local.Scheduler(self.results)
+        self.tick_until(scheduler, lambda: self.started_jars(self.tmp / "order"))
+        with patch.object(run_ci_local.Run, "host_free", side_effect=HostError("broken")):
+            self.tick_until(scheduler, lambda: run_ci_local.submission(self.results / "failed")["state"] == "error")
+        with self.assertRaisesRegex(SystemExit, "another run-ci-local driver on this machine runs label failed"):
+            self.submit("failed", "-e", "lint")
+        release.touch()
+        self.tick_until(scheduler, lambda: not run_ci_local.label_locked(self.results / "failed"))
+        self.submit("failed", "-e", "lint")
+        self.assertEqual(0, self.dispatch(scheduler, "failed"))
 
     def test_run_retry_report_and_cleanup(self):
         out, code = self.run_stress("x")

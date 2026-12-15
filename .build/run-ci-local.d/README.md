@@ -5,6 +5,7 @@
 - [Hosts](#hosts)
 - [Where a run keeps its data](#where-a-run-keeps-its-data)
 - [Usage](#usage)
+- [Scheduler](#scheduler)
 - [Results](#results)
 - [Resuming a label](#resuming-a-label)
 - [Cleaning up](#cleaning-up)
@@ -104,6 +105,7 @@ Jenkinsfile's `init` stage does, and keeps them in `state.json`.
 | | `--test-map` | | none: the balanced map of a full run, see [Full runs and test maps](#full-runs-and-test-maps) |
 | | `--map-rest` | | off: only the steps of the map run |
 | | `--timings` | | the newest finished full run of the release line |
+| | `--no-fast-lane` | | off: a small label takes the fast lane, see [Scheduler](#scheduler) |
 
 The config file is `--config <file>`, else `$RUN_CI_LOCAL_CONFIG`, else
 `~/.config/cassandra/run-ci-local.conf`, in INI form with one `[run-ci-local]` section; see
@@ -250,6 +252,73 @@ and `html/index.html` under the label.  Run with Java on the path.  The first re
 to download the JaCoCo CLI from Maven Central unless given `--jacoco-cli /path/to/jacococli.jar`.
 The HTML includes source when the checkout is still at the tested commit.
 
+## Scheduler
+
+To share a queue between checkouts, give each command the same absolute `results_dir` in the
+config file.  Run one scheduler for that directory, in the foreground in a separate terminal.
+
+    .build/run-ci-local daemon
+
+    .build/run-ci-local submit -l suite -p pre-commit -j 11
+    .build/run-ci-local submit -l recheck -p custom -e test -t /FooTest.java
+    .build/run-ci-local status
+    .build/run-ci-local wait -l recheck --timeout 600
+    .build/run-ci-local cancel -l suite
+
+`submit` takes the options of `run`.  It saves the committed inputs and plan, queues the label
+and returns without waiting for hosts.  Submission works while the scheduler is stopped; the
+label waits for it, and `run` refuses it meanwhile.  `run` submits and waits when the scheduler is
+running.  It keeps its usual exit codes and runs directly when there is no scheduler, and then
+the label's earlier scheduler result is no longer reported by `wait`.  `--dry-run` only prints
+the plan.
+
+`status` lists queued and running labels in dispatch order and each host's free units.
+Small labels go first, in submission order within each lane.  A label is small if the cells left
+cost at most 480 unit-minutes.  Multiply each cell's units by 5 minutes for a build, 30 for a
+split, 10 for an unsplit step or 1 plus the number of entries for `-t`.  Use
+`submit -l recheck --no-fast-lane` to use the normal lane regardless of cost.  Ready cells may
+use spare capacity while earlier cells wait for a jar or a larger host.  The first label in the
+queue whose next cell has no room reserves a host for that cell, and releases the reservation
+when another label takes its place at the head, is cancelled or fails; a restarted scheduler
+releases what it reserved before, as does `cancel` without a scheduler.  The first waiting normal
+cell gets priority after 20 minutes: that one cell goes ahead of the fast lane, and while it does
+the other cells of its label wait until it has started.  Running cells keep their slots.
+
+`cancel` without a scheduler releases the label's reservations on the hosts of the current hosts
+file, so edit the hosts file only while no label is queued or running.  Two results directories
+that submit the same label to the same hosts are not supported: the cleanup of one can release
+the other's reservation, and a reservation left behind expires after about 3 minutes.
+
+The scheduler asks a host for the status of a running cell every 20 seconds, as `run` does, and
+looks for cells to start as often, after 5 seconds when it started one, and as soon as a cell of
+the label finishes.
+
+`wait` prints the summary when the label finishes.  Its exit codes are 0 for success, 1 for
+test or cell failures, 3 for a timeout while queued or running, 4 for an unknown label, 5 for
+cancellation and 6 for a scheduler error.  The timeout is in seconds.  Stopping a waiter leaves
+the label in the queue.  `cancel` requests a stop and cleanup.  Use `wait` to see when it finishes.
+`wait` on a label that is also being run directly may report either run.
+A host that cannot be asked to stop the label's cells is named in the scheduler's output, and its
+stashes stay until `clean --label`.  With no scheduler running, `cancel` marks the label
+cancelled itself; cells a stopped scheduler started keep running until `clean --stop --label`.
+
+On a systemd host the scheduler can run as a user service.  For example, from the checkout,
+start a transient service with its own scope for each local cell.  The scopes let running
+cells outlive a restart of the scheduler service.
+
+    systemd-run --user --unit=run-ci-local --property=Restart=on-failure \
+        "$PWD/.build/run-ci-local" daemon --local-scope
+
+`--local-scope` needs `systemd-run` on the driver and applies only to `localhost`.
+
+The queue is under `<results-dir>/.scheduler/`.  Each label keeps its plan in `submission.json`.
+Submitting the same active label again leaves its queue position unchanged.  Restarting the
+scheduler keeps finished cells and follows running attempts on their original hosts, including
+a start whose reply was lost, and a lost attempt whose host has not confirmed its stop is waited
+for before its cell starts anywhere else.  When a label fails in the scheduler, its lock is held
+until the cells it had started have finished.  A new submission after completion resumes the
+results as below.
+
 ## Results
 
 `build/ci-local/<label>/` (`--results-dir`) holds:
@@ -290,7 +359,7 @@ Test cells raise a smaller `test.timeout` in their copy of build.xml to 900 seco
 
 ## Resuming a label
 
-A driver that starts on a label that ran before, with or without `--force` or `--allow-sha-change`, first checks
+A new run of a label that ran before, with or without `--force` or `--allow-sha-change`, first checks
 everything that could refuse the run: the commit, `build.properties`, the parameters, the source and dtest
 archives, which it makes then, and that a host can run the cells.  Only then does it stop every cell of the
 label on the hosts of the hosts file and on the hosts `state.json` records, and wait until each host says none
@@ -335,9 +404,9 @@ removes nothing, on any host, and says why.  It takes the label's lock on this m
 and holds it throughout, as a run does; it keeps the local stash when a host fails to remove the label, and
 removes it only from a directory with the marker.  A host where the label is another driver's, or not
 run-ci-local's, holds nothing of the label and keeps no stash.  It also removes what an interrupted claim left
-(`runs/.claim-<label>`).  Each `run` also removes the stashes of labels idle for 24 hours, holding each label's
-lock while it does, and `clean --idle-hours <hours>` does the same by hand.  A label whose driver runs on this
-machine or whose cell runs on a host is never removed.
+(`runs/.claim-<label>`).  Each `run`, and the scheduler as it starts each label, also removes the stashes of
+labels idle for 24 hours, holding each label's lock while it does, and `clean --idle-hours <hours>` does the same by
+hand.  A label whose driver runs on this machine or whose cell runs on a host is never removed.
 
 ## Known limitations
 
@@ -399,6 +468,8 @@ Files a container leaves that the host user cannot remove are removed from a con
   registry.
 - Once a full run of the release line has finished, the JUnit steps run in cells balanced by its class times
   in place of the Jenkinsfile's splits, see [Full runs and test maps](#full-runs-and-test-maps).
+- The scheduler (`daemon`, `submit`, `wait`, `cancel`) orders the labels in one queue, with a fast lane for
+  small labels and a host reserved for the cell at its head, in place of Jenkins' build queue.
 - Nothing is sent to nightlies.apache.org, Slack or email.
 
 ## Testing

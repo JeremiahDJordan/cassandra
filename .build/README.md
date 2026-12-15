@@ -198,6 +198,12 @@ List the hosts in `~/.config/cassandra/run-ci-local-hosts`, as in
     .build/run-ci-local run --label my-change --dry-run
     .build/run-ci-local run --label my-change --profile pre-commit --jdk 11
 
+For a shared queue, start `.build/run-ci-local daemon` in another terminal with the same results
+directory.  Then use `submit`, `status`, `wait` and `cancel`.
+
+    .build/run-ci-local submit --label my-change --profile pre-commit --jdk 11
+    .build/run-ci-local wait --label my-change --timeout 600
+
 See `.build/run-ci-local.d/README.md`.
 
 

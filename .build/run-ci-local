@@ -83,7 +83,7 @@ LABEL_DIR_UNUSABLE = 79
 # ssh: the host could not be reached, or the connection broke
 SSH_FAILED = 255
 # the keys of a cell's entry that are not of its result
-NOT_A_RESULT = ("name", "kind", "done_attempts", "last_done")
+NOT_A_RESULT = ("name", "kind", "done_attempts", "last_done", "unconfirmed")
 # labels, cell ids and the other names used in paths on the hosts
 NAME_PATTERN = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
 SSH_TIMEOUT = 300
@@ -92,6 +92,9 @@ TRANSFER_TIMEOUT = 3600
 # a cell not done this long after its own timeout is lost; ssh failing this many times in a row loses it too
 DEADLINE_MARGIN_SECONDS = 1800
 SSH_FAILURES_LOST = 15
+# a running cell's status is asked this often, and a pass looks for cells to start as often, or after a quarter of it
+# when it started one
+POLL_SECONDS = 20
 # a cell that hosts fail to start this many times in a row fails, as does one no host of its architecture answers
 # for this long
 START_FAILURE_LIMIT = 10
@@ -992,16 +995,27 @@ def label_lock_file(out):
     return out.parent / ".locks" / f"{out.name}.lock"
 
 
-def lock_label(out):
+def lock_label(out, scheduler=False):
     """An exclusive lock on the label of <results>/<label>, or None when a driver on this machine holds it"""
     label_lock_file(out).parent.mkdir(parents=True, exist_ok=True)
     handle = open(label_lock_file(out), "a")
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not scheduler and submission(out).get("state") in ACTIVE:
+            handle.close()
+            return None
     except OSError:
         handle.close()
         return None
     return handle
+
+
+def label_locked(out):
+    lock = lock_label(out, scheduler=True)
+    if lock is None:
+        return True
+    lock.close()
+    return False
 
 
 def label_active(out):
@@ -1171,7 +1185,7 @@ class Run:
     the config file, else the Jenkinsfile's defaults; and its cells, stashes and results.
     """
 
-    def __init__(self, args, config):
+    def __init__(self, args, config, snapshot=None, lock=None):
         self.args = args
         self.config = config
         self.label = check_name(args.label)
@@ -1183,8 +1197,12 @@ class Run:
         # the label's lock is held from before the state and the stash are read until the run has cleaned up
         self.lock = None
         if not args.dry_run:
-            self.lock = lock_label(self.out)
+            self.lock = lock or (lock_label(self.out, scheduler=True) if snapshot else lock_label(self.out))
             if self.lock is None:
+                queued = submission(self.out).get("state")
+                if queued in ACTIVE and not label_locked(self.out):
+                    raise SystemExit(f"label {self.label} is {queued} for the scheduler of {self.results_dir}: "
+                                     f"wait for it, cancel it, or start the scheduler (daemon)")
                 raise SystemExit(f"another run-ci-local driver on this machine runs label {self.label}")
             self.out.mkdir(parents=True, exist_ok=True)
         self.dry_run_directory = tempfile.TemporaryDirectory() if args.dry_run else None
@@ -1216,6 +1234,28 @@ class Run:
         self.forgotten = {}
         # this run of the driver: on the hosts, only its starts run cells of the label
         self.session = uuid.uuid4().hex[:16]
+        self.snapshot = snapshot
+        self.cancelled = False
+        self.head = None
+        self.available = None
+        # for the scheduler: whether the label may reserve a host for its head, the only cell it may start while
+        # that cell has been promoted ahead of the fast lane, the cells it follows, and a cell that finished or a
+        # reservation released since its last pass
+        self.reserve = False
+        self.only = None
+        self.running = {}
+        self.changed = threading.Event()
+        self.released = False
+        if snapshot:
+            self.session = snapshot["session"]
+            self.parameters = snapshot["parameters"]
+            self.sha, self.inputs = snapshot["sha"], snapshot["inputs"]
+            self.src = Path(snapshot["src"])
+            self.line, self.balanced = snapshot["line"], snapshot["balanced"]
+            self.staged = snapshot["staged"]
+            if snapshot["dtest"]:
+                self.dtest_tar = self.stash / "dtest.tar"
+            return
         self.parameters = {}
         self.resolve("repository")
         self.resolve("branch")
@@ -1288,6 +1328,8 @@ class Run:
 
     def summary_parameters(self):
         """BUILD_TAG and the build parameters, for ci_summary.html: those Jenkins would have had for this run"""
+        if self.snapshot:
+            return self.snapshot["summary"]
         repository, branch = self.parameters["repository"], self.parameters["branch"]
         if repository is None:
             repository, branch = git_upstream(self.src)
@@ -1413,7 +1455,8 @@ class Run:
         move to previous/<version>/ and every cell runs again.
         """
         # check_resume has let it go ahead
-        self.stop_earlier_runs(self.state)
+        if not self.snapshot:
+            self.stop_earlier_runs(self.state)
         # A change of inputs or --force is recorded before any result is moved or removed, and finished by this
         # run, or by the next one when this one is killed meanwhile
         if self.state.get("transition"):
@@ -1430,6 +1473,8 @@ class Run:
             self.save()
             self.finish_transition(self.state["transition"])
         for cell_id, entry in self.state["cells"].items():
+            # every cell of the label has stopped
+            entry.pop("unconfirmed", None)
             # an attempt that was not downloaded is discarded, and does not count
             kept = (entry.get("last_done") or {}).get("attempt")
             if entry.get("status") != "done" and entry.get("attempt") and entry.get("attempt") != kept:
@@ -1445,7 +1490,8 @@ class Run:
         plan = {c.cell_id: {"name": c.name, "kind": c.kind, "base_jdk": c.base_jdk} for c in cells}
         if report:
             plan[ReportCell().cell_id] = {"name": "report", "kind": "report"}
-        self.state.update(sha=self.sha, inputs=self.inputs, src=str(self.src), parameters=self.parameters, plan=plan,
+        self.state.update(session=self.session, sha=self.sha, inputs=self.inputs, src=str(self.src),
+                          parameters=self.parameters, plan=plan,
                           report=report, line=self.line, balanced_map=self.balanced, finished=None,
                           full_run=self.parameters["profile"] == "pre-commit" and not self.args.cells
                           and not self.args.test and (not self.args.test_map or self.args.map_rest))
@@ -1532,13 +1578,21 @@ class Run:
 
     def install_inputs(self):
         """Puts the inputs prepare_inputs made in the stash, as the label's"""
+        if self.snapshot and self.state.get("installed_session") == self.session:
+            return
         for name, version in self.staged.items():
-            os.replace(self.stash / "next" / name, self.stash / name)
+            staged = self.stash / "next" / name
+            if staged.exists() or not self.snapshot:
+                os.replace(staged, self.stash / name)
+            elif not (self.stash / name).exists():
+                raise SystemExit(f"{name} missing from the submission")
             self.state["stashes"][name] = version
             if name == "dtest.tar":
                 self.state.update(dtest_commit=version,
                                   dtest_source=str(self.args.dtest_dir or self.parameters["dtest_repository"]))
         shutil.rmtree(self.stash / "next", ignore_errors=True)
+        if self.snapshot:
+            self.state["installed_session"] = self.session
         self.save()
 
     def dtest_commit(self):
@@ -1680,6 +1734,10 @@ class Run:
             log(f"{host}: stopped {stopped} running cells of {self.label}, which run again")
 
     def stop_earlier_runs(self, state):
+        for delay in self.stop_passes(state):
+            time.sleep(delay)
+
+    def stop_passes(self, state):
         """
         A label that ran before: its cells are stopped on the hosts of the hosts file and on those it ran on before
         anything starts, waiting for a host that does not answer unless --forget-host gives it up
@@ -1709,7 +1767,7 @@ class Run:
             log(f"WARNING: no cell of {self.label} starts while one may still run on "
                 f"{', '.join(sorted(h.name for h in waiting.values()))}; asking again in {delay}s, or give up on a "
                 f"host with --forget-host <host>: {'; '.join(str(e) for e in errors.values())}")
-            time.sleep(delay)
+            yield delay
 
     def upload(self, host, path, name, version):
         """Copies a stash to the host's run directory, unless the host has this version of it"""
@@ -1776,9 +1834,18 @@ class Run:
             raise
         except HostError as e:
             raise PrestartError(str(e)) from e
-        result = host.run(host.remote.job("start", self.label, cell.cell_id, cell.units, self.owner, attempt_id,
-                                          self.session, *(["reserve"] if reserve else [])), check=False)
+        if self.snapshot:
+            # An interrupted start is looked up on this host before a retry can run anywhere.
+            self.update(cell, status="starting", kind=cell.kind,
+                        **attempt_record(host, int(attempt_id.split("-")[0]), attempt_id))
+        command = host.remote.job("start", self.label, cell.cell_id, cell.units, self.owner, attempt_id,
+                                  self.session, *(["reserve"] if reserve else []))
+        if self.snapshot and self.local_scope and host.local:
+            command = "systemd-run --user --scope --quiet --collect -- bash -c " + shlex.quote(command)
+        result = host.run(command, check=False)
         if result.returncode in (HOST_FULL, RUNNER_ALIVE):
+            if self.snapshot:
+                self.update(cell, status="not run")
             return False
         if result.returncode in (NOT_OWNER, FENCED):
             raise OwnerError(f"{host}: {result.stderr.decode(errors='replace').strip()}; stopping")
@@ -1813,7 +1880,7 @@ class Run:
                 log(f"status of {cell.name} on {host} ({failures}): {e}")
                 if failures >= SSH_FAILURES_LOST:
                     return None
-                time.sleep(20)
+                time.sleep(POLL_SECONDS)
                 continue
             # a finished attempt is read whatever the time; the deadline is for one still running
             if status and status[0] == "done":
@@ -1825,7 +1892,7 @@ class Run:
             lost = lost + 1 if status and status[0] in ("lost", "unknown") else 0
             if lost >= 3:
                 return None
-            time.sleep(20)
+            time.sleep(POLL_SECONDS)
 
     def fetch(self, cell, host, attempt, attempt_id):
         """The cell's result, into cells/<cell>/attempt<N>/; False when it is missing or unreadable"""
@@ -1905,16 +1972,19 @@ class Run:
         started = time.time()
         rc = self.wait(cell, host, attempt_id, deadline)
         fetched = rc is not None and self.fetch(cell, host, attempt, attempt_id)
+        unconfirmed = None
         if rc is None and self.stop(cell, host, attempt_id) is None:
-            # a lost attempt may still run: the cell is not tried again, anywhere, until it has stopped
+            # a lost attempt may still run: the cell is not tried again, anywhere, until it has stopped, also after a
+            # restart of the scheduler
             self.unconfirmed[cell.cell_id] = unconfirmed_stop(host, attempt_id)
+            unconfirmed = attempt_record(host, attempt, attempt_id)
         junit = len(junit_files(self.out / "cells" / cell.cell_id / f"attempt{attempt}" / "output")) if fetched else 0
         duration = int(time.time() - started)
         status = "done" if fetched else "lost"
         with self.state_lock:
             entry = self.state["cells"].setdefault(cell.cell_id, {"name": cell.name})
             entry.update(host=host.name, rc=rc, status=status, attempt=attempt, duration_s=duration, junit=junit,
-                         finished=datetime.datetime.now().isoformat(timespec="seconds"),
+                         finished=datetime.datetime.now().isoformat(timespec="seconds"), unconfirmed=unconfirmed,
                          **({"artifacts": report_made(self.out)} if cell.kind == "report" else {}))
             if fetched:
                 # what a resumed label keeps of the cell
@@ -1947,9 +2017,15 @@ class Run:
             if not self.setup_host(host):
                 free[host.name] = (0, 0)
                 continue
+            key = host.name, host.remote.given_home
+            if self.available is not None and key in self.available:
+                free[host.name] = self.available[key]
+                continue
             try:
                 units, capacity = host.run(host.remote.job("capacity"), timeout=60).stdout.decode().split()
                 free[host.name] = (int(units), int(capacity))
+                if self.available is not None:
+                    self.available[key] = free[host.name]
                 # answering in full: the next time it does not, it is tried again after the first delay
                 self.unready.pop(host.name, None)
             except (HostError, ValueError) as e:
@@ -1968,6 +2044,10 @@ class Run:
                 or (entry.get("status") == "done" and entry.get("done_attempts", 0) >= MAX_ATTEMPTS))
 
     def schedule(self, cells):
+        for delay in self.passes(cells):
+            time.sleep(delay)
+
+    def passes(self, cells):
         """
         Runs the cells on the hosts of their architecture with free capacity, retrying a failed or lost cell once,
         on another host when one has room.  With fail fast, as in the Jenkinsfile, the other cells wait for the jar
@@ -1995,9 +2075,11 @@ class Run:
         pending.sort(key=lambda c: (c.kind != "jar", c.map_order is None, c.map_order,
                                     bool(c.command.get("python-dtest")), -c.units, c.step, c.split))
         attempts, lost, last_host, waiting_since, reserved_on, running = {}, {}, {}, {}, {}, {}
+        self.running = running
         start_failures, unreachable_since, failed_on = {}, {}, {}
         unconfirmed = self.unconfirmed
         stopped = set()  # the attempts fail fast interrupted
+        ended = set()  # the follow threads that are done with their cell
         pending_lock = threading.Lock()
         warned = set()
         stopping = False
@@ -2035,6 +2117,7 @@ class Run:
                     f"in {delay}s, or give up on the host with --forget-host {host}")
                 return False
             del unconfirmed[cell.cell_id]
+            self.update(cell, unconfirmed=None)
             return True
 
         def keep_result(cell, status):
@@ -2053,20 +2136,31 @@ class Run:
             """A cell taken out of pending that will not run; an earlier result it has stands"""
             if cell.cell_id in unconfirmed:
                 waiting = unconfirmed.pop(cell.cell_id)
-                self.stop(cell, waiting["host"], waiting["attempt_id"])
+                if self.stop(cell, waiting["host"], waiting["attempt_id"]) is not None:
+                    self.update(cell, unconfirmed=None)
             keep_result(cell, "not run")
 
-        def launch(cell, host, attempt, attempt_id):
+        def launch(cell, host, attempt, attempt_id, deadline=None):
             attempts[cell.cell_id] = attempt
             last_host[cell.cell_id] = host.name
-            deadline = time.time() + cell.timeout_hours * self.args.timeout_factor * 3600 + DEADLINE_MARGIN_SECONDS
-            self.update(cell, status="running", kind=cell.kind, **attempt_record(host, attempt, attempt_id))
+            if deadline is None:
+                deadline = time.time() + cell.timeout_hours * self.args.timeout_factor * 3600 + DEADLINE_MARGIN_SECONDS
+            self.update(cell, status="running", kind=cell.kind, deadline=deadline,
+                        **attempt_record(host, attempt, attempt_id))
             log(f"STARTED {cell.name} on {host} (attempt {attempt})")
             if self.aborting is not None and cell.kind != "report":
                 # started as fail fast stopped the run
                 stop_for_fail_fast(cell, host, attempt_id)
 
             def follow():
+                try:
+                    settle()
+                finally:
+                    with pending_lock:
+                        ended.add(threading.current_thread())
+                    self.changed.set()
+
+            def settle():
                 try:
                     ok = self.run_cell(cell, host, attempt, attempt_id, deadline)
                 except Exception as e:  # pylint: disable=broad-except
@@ -2129,14 +2223,33 @@ class Run:
                 raise
             except HostError:
                 unconfirmed[cell.cell_id] = unconfirmed_stop(host, attempt_id)
+                self.update(cell, unconfirmed=attempt_record(host, attempt, attempt_id))
                 raise
             if started:
                 launch(cell, host, attempt, attempt_id)
             return started
 
+        if self.snapshot:
+            for cell in list(pending):
+                entry = self.state["cells"].get(cell.cell_id, {})
+                if entry.get("status") in ("starting", "running"):
+                    host = attempt_host(self.hosts, entry, self.args.remote_home)
+                    pending.remove(cell)
+                    launch(cell, host, entry["attempt"], entry["attempt_id"], entry.get("deadline"))
+                elif entry.get("unconfirmed"):
+                    record = entry["unconfirmed"]
+                    host = attempt_host(self.hosts, record, self.args.remote_home)
+                    unconfirmed[cell.cell_id] = unconfirmed_stop(host, record["attempt_id"])
+
         while True:
-            for cell_id in [i for i, (t, _, _, _) in running.items() if not t.is_alive()]:
-                del running[cell_id]
+            with pending_lock:
+                done = [i for i, (t, _, _, _) in running.items() if t in ended or not t.is_alive()]
+            for cell_id in done:
+                thread = running.pop(cell_id)[0]
+                thread.join()
+                ended.discard(thread)
+            if self.cancelled:
+                self.aborting = "cancelled"
             if self.aborting is not None:
                 # as failFast in the Jenkinsfile: the other cells are interrupted, and none starts
                 with pending_lock:
@@ -2146,7 +2259,9 @@ class Run:
                     not_run(cell)
                 if not stopping:
                     stopping = True
-                    log(f"FAIL FAST: {self.aborting} failed; stopping the other cells (--no-fail-fast runs them all)")
+                    if not self.cancelled:
+                        log(f"FAIL FAST: {self.aborting} failed; stopping the other cells (--no-fail-fast runs them "
+                            f"all)")
                     for _, cell, host, attempt_id in list(running.values()):
                         stop_for_fail_fast(cell, host, attempt_id)
             with pending_lock:
@@ -2160,15 +2275,23 @@ class Run:
                 not_run(cell)
                 log(f"NOT RUN {cell.name}: the jar cell of {cell.arch} jdk{cell.base_jdk} failed")
             if not waiting and not running:
+                for key, host in reserved_on.items():
+                    try:
+                        host.run(host.remote.job("unreserve", self.label, key))
+                    except HostError as e:
+                        log(str(e))
                 return
             # with fail fast, as the jar stage of the Jenkinsfile, every jar cell finishes before any other starts
             jars_running = (any(c.kind == "jar" for c in waiting)
                             or any(c.kind == "jar" for _, c, _, _ in running.values()))
             free = self.host_free() if waiting else {}
             started = False
+            self.head = None
             for cell in waiting:
                 if self.aborting is not None:
                     break
+                if self.only is not None and cell.cell_id != self.only:
+                    continue
                 if self.inputs_for(cell) is None or (self.parameters["fail_fast"] and jars_running
                                                      and cell.kind != "jar"):
                     continue
@@ -2200,15 +2323,28 @@ class Run:
                                     key=lambda h: (h.name in failed_on.get(cell.cell_id, ()),
                                                    h.name == last_host.get(cell.cell_id),
                                                    -free[h.name][0] / free[h.name][1]))
-                reserve = not candidates and time.time() - waiting_since[cell.cell_id] > RESERVE_AFTER_SECONDS
+                if not candidates and self.head is None:
+                    self.head = cell.cell_id
+                if self.snapshot:
+                    reserve = not candidates and self.head == cell.cell_id and self.reserve
+                else:
+                    reserve = not candidates and time.time() - waiting_since[cell.cell_id] > RESERVE_AFTER_SECONDS
                 if reserve:
-                    candidates = [max(eligible, key=lambda h: free[h.name])]
+                    held = reserved_on.get(cell.cell_id)
+                    candidates = [held if held in eligible else max(eligible, key=lambda h: free[h.name])]
+                if self.snapshot and (self.out / ("cancel-" + self.session)).exists():
+                    self.cancelled = True
+                    break
                 failed = False
                 for host in candidates:
                     try:
                         if not start_attempt(cell, host, reserve):
                             if reserve:
                                 reserved_on[cell.cell_id] = host
+                                # the other cells of this pass, and the labels after this one, start in what is left
+                                free[host.name] = (max(0, free[host.name][0] - cell.units), free[host.name][1])
+                                if self.available is not None:
+                                    self.available[host.name, host.remote.given_home] = free[host.name]
                             continue
                     except OwnerError as e:
                         raise SystemExit(str(e)) from e
@@ -2225,7 +2361,13 @@ class Run:
                             # the start may have gone out: it is stopped there before the cell starts elsewhere
                             break
                         continue
-                    free[host.name] = (free[host.name][0] - cell.units, free[host.name][1])
+                    if reserved_on.get(cell.cell_id) is not host:
+                        # the capacity a host reports leaves out the units reserved there
+                        free[host.name] = (free[host.name][0] - cell.units, free[host.name][1])
+                    if self.available is not None:
+                        self.available[host.name, host.remote.given_home] = free[host.name]
+                    if self.head == cell.cell_id:
+                        self.head = None
                     with pending_lock:
                         pending.remove(cell)
                     waiting_since.pop(cell.cell_id, None)
@@ -2242,7 +2384,16 @@ class Run:
                 else:
                     if candidates and not failed:
                         start_failures.pop(cell.cell_id, None)
-            time.sleep(5 if started else 20)
+            if self.snapshot:
+                # a reservation only for the cell the scheduler gives one
+                for key in [k for k in reserved_on if not (self.reserve and k == self.head)]:
+                    host = reserved_on.pop(key)
+                    try:
+                        host.run(host.remote.job("unreserve", self.label, key))
+                    except HostError as e:
+                        log(str(e))
+                    self.released = True
+            yield POLL_SECONDS / 4 if started else POLL_SECONDS
 
     def combine_jmh_results(self):
         """test/output/combined-result.json from the cells' jmh-result.json, as processJmhReports() writes it"""
@@ -2259,6 +2410,11 @@ class Run:
             log(f"combined {len(results)} jmh results into {combined}")
 
     def report(self):
+        cell = self.prepare_report()
+        if cell:
+            self.schedule([cell])
+
+    def prepare_report(self):
         """ci_summary.html and results_details.tar.xz, made on a host as the Jenkinsfile's generateTestReports() does"""
         report_input = self.stash / "report-input.tar"
         added = 0
@@ -2300,7 +2456,58 @@ class Run:
         # made again by every run
         self.state["cells"].pop(report_cell.cell_id, None)
         self.save()
-        self.schedule([report_cell])
+        return report_cell
+
+    def queued(self):
+        """One pass at a time, sharing the daemon with the other labels."""
+        cells = []
+        for values in self.snapshot["cells"]:
+            cell = Cell(values["step"], values["command"], values["cpus"], values["jdk"], values["python"],
+                        values["cython"], values["split"], values["test_regexp"], values["arch"])
+            cell.base_jdk, cell.map_order = values["base_jdk"], values["map_order"]
+            cells.append(cell)
+        if self.state.get("session") == self.session and self.state.get("finished"):
+            return summarise(self.out)[1]
+        for host in self.hosts:
+            self.check_host(host)
+        self.check_hosts(cells, self.checked)
+        if self.state.get("session") != self.session:
+            for delay in self.stop_passes(self.state):
+                retry = time.monotonic() + delay
+                while time.monotonic() < retry:
+                    yield
+                    if self.cancelled:
+                        return None
+            self.load_state(cells)
+        self.args.force = False
+        self.install_inputs()
+        for host in self.hosts:
+            self.setup_host(host)
+        self.check_hosts(cells, self.ready)
+        self.started = True
+        self.sweep_idle()
+        # what a restarted scheduler reserved before is reserved again for the head that still needs it
+        self.release_reservations()
+        yield from self.passes(cells)
+        if not self.cancelled:
+            self.combine_jmh_results()
+            if self.state["report"] and not self.aborting:
+                report = ReportCell() if "report" in self.state["cells"] else self.prepare_report()
+                if report:
+                    yield from self.passes([report])
+        if self.cancelled:
+            # before kill removes the cells' parameters, by which job.sh finds what they reserved
+            self.release_reservations()
+            for host in self.hosts + recorded_hosts(self.hosts, self.state, self.args.remote_home):
+                try:
+                    self.stop_label_on(host)
+                except HostError as e:
+                    log(f"{self.label}: cancelled, but its cells may still run on {host}: {e}")
+            return None
+        if not self.aborting:
+            self.state["finished"] = time.time()
+            self.save()
+        return summarise(self.out)[1]
 
     def execute(self):
         """Runs the label; returns the exit code of its result"""
@@ -2319,17 +2526,15 @@ class Run:
             for host in self.hosts:
                 self.check_host(host)
             self.check_hosts(cells, self.checked)
+            # what the scheduler recorded of the label is not of this run
+            submission_file(self.out).unlink(missing_ok=True)
             self.load_state(cells)
             self.install_inputs()
             for host in self.hosts:
                 self.setup_host(host)
             self.check_hosts(cells, self.ready)
             self.started = True
-            try:
-                sweep([h for h in self.hosts if h.name in self.ready], self.owner, idle_hours=SWEEP_IDLE_HOURS,
-                      results_dir=self.results_dir, keep={self.label})
-            except HostError as e:
-                log(f"sweep of idle labels failed: {e}")
+            self.sweep_idle()
             self.schedule(cells)
             self.combine_jmh_results()
             if self.aborting is not None:
@@ -2347,6 +2552,17 @@ class Run:
             return EXIT_CODES[result]
         finally:
             self.lock.close()
+
+    def release_reservations(self):
+        unreserve_label(self.hosts, self.label)
+        self.released = True
+
+    def sweep_idle(self):
+        try:
+            sweep([h for h in self.hosts if h.name in self.ready], self.owner, idle_hours=SWEEP_IDLE_HOURS,
+                  results_dir=self.results_dir, keep={self.label})
+        except HostError as e:
+            log(f"sweep of idle labels failed: {e}")
 
     def check_resume(self, cells):
         """Refuses a run of the label with other inputs"""
@@ -2436,6 +2652,16 @@ def unique_suite(path, seen, cell_id):
     return lzma.compress(data) if path.name.endswith(".xz") else data
 
 
+def unreserve_label(hosts, label):
+    """Drops the reservations of the label's cells on the hosts that answer"""
+    for host in hosts:
+        try:
+            host.remote.install(host, preflight=False)
+            host.run(host.remote.job("unreserve", label))
+        except (HostError, OSError) as e:
+            log(f"{label}: its reservations on {host} stay until they expire: {e}")
+
+
 def attempt_host(hosts, record, remote_home):
     """The host of a stored attempt, with the remote home, runtime and scripts the attempt started with"""
     known = {h.name: h for h in hosts}.get(record["host"])
@@ -2468,7 +2694,7 @@ def unconfirmed_stop(host, attempt_id):
 
 def restore_last_done(entry):
     """Makes a cell's entry that of its last downloaded result, or of a cell that has not run"""
-    for key in [k for k in entry if k not in ("name", "kind", "done_attempts", "last_done")]:
+    for key in [k for k in entry if k not in NOT_A_RESULT]:
         del entry[key]
     entry.update(entry.get("last_done") or {"status": "not run", "rc": None})
 
@@ -2795,8 +3021,300 @@ def coverage_report(directory, jdk, cli):
           f"jdk{jdk} jar stage; {out}/report.xml, {out}/html/index.html")
 
 
+###################
+#### scheduler ####
+###################
+
+ACTIVE = ("queued", "running")
+FAST_LANE_COST = 480
+FAST_LANE_WAIT = 1200
+
+
+def submission_file(out):
+    return out.parent / ".scheduler" / "labels" / (out.name + ".json")
+
+
+def submission(out):
+    try:
+        return json.loads(submission_file(out).read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def write_json(path, values):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    temporary.write_text(json.dumps(values))
+    temporary.replace(path)
+
+
+def save_submission(out, record):
+    write_json(submission_file(out), record)
+
+
+def queue(results):
+    records = []
+    for path in (results / ".scheduler" / "labels").glob("*.json"):
+        try:
+            record = json.loads(path.read_text())
+        except FileNotFoundError:
+            continue
+        if record["state"] in ACTIVE:
+            records.append(record)
+    return sorted(records, key=lambda r: (r["lane"] != "fast", r["submitted"]))
+
+
+def cell_minutes(cell):
+    if cell.kind != "test":
+        return 5
+    if cell.test_regexp:
+        return 1 + len(cell.test_regexp.split(","))
+    return 30 if cell.splits > 1 else 10
+
+
+def submit(args, config):
+    """Freeze the inputs and plan before publishing the label to the scheduler."""
+    out = Path(args.results_dir).expanduser().resolve() / check_name(args.label)
+    for name in ("hosts", "results_dir", "src", "dtest_dir", "test_map"):
+        value = getattr(args, name)
+        if value:
+            setattr(args, name, str(Path(value).expanduser().resolve()))
+    current = submission(out)
+    if current.get("state") in ACTIVE:
+        previous = json.loads((out / "submission.json").read_text())["args"]
+        if any(previous.get(k) != v for k, v in vars(args).items() if k != "command"):
+            raise SystemExit(f"{args.label} is active with other arguments. Cancel it before changing them")
+        print(f"{args.label} is already {current['state']}")
+        return
+    run = Run(args, config)
+    try:
+        cells = run.plan()
+        run.check_resume(cells)
+        run.prepare_inputs(cells)
+        cost = sum(c.units * cell_minutes(c) for c in cells if run.replaces_results() or not run.finished(c))
+        lane = "fast" if cost <= FAST_LANE_COST and not args.no_fast_lane else "normal"
+        snapshot = dict(args=vars(args), session=run.session, src=str(run.src), sha=run.sha, inputs=run.inputs,
+                        parameters=run.parameters, cells=[vars(c) for c in cells], staged=run.staged,
+                        dtest=bool(run.dtest_tar), line=run.line, balanced=run.balanced,
+                        summary=run.summary_parameters())
+        write_json(out / "submission.json", snapshot)
+        record = dict(label=run.label, session=run.session, state="queued", submitted=time.time_ns(),
+                      lane=lane, cost=cost, cells=len(cells), sha=run.sha)
+        save_submission(out, record)
+        print(f"{run.label}: queued {len(cells)} cells in the {lane} lane at {run.sha[:12]}")
+    finally:
+        run.lock.close()
+
+
+def scheduler_running(results):
+    path = results / ".scheduler" / "daemon.lock"
+    if not path.exists():
+        return False
+    with path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def wait_label(out, timeout=None):
+    """The exit code of wait, and the label's record it is of"""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        record = submission(out)
+        state = record.get("state")
+        if state == "done":
+            print((out / "summary.txt").read_text())
+            return (0 if record["result"] == "SUCCESS" else 1), record
+        if state not in ACTIVE:
+            print(f"{out.name}: {state or 'unknown'} {record.get('error', '')}")
+            return {"cancelled": 5, "error": 6}.get(state, 4), record
+        if deadline is not None and time.monotonic() >= deadline:
+            note = "" if scheduler_running(out.parent) else " (no scheduler running)"
+            print(f"{out.name}: still {state}{note}")
+            return 3, record
+        time.sleep(1 if deadline is None else max(0, min(1, deadline - time.monotonic())))
+
+
+def cancel(out):
+    record = submission(out)
+    if record.get("state") not in ACTIVE:
+        print(f"{out.name}: {record.get('state', 'unknown')}")
+        return 0 if record else 4
+    lock = None if scheduler_running(out.parent) else lock_label(out, scheduler=True)
+    if lock is None:
+        write_json(out / ("cancel-" + record["session"]), True)
+        print(f"{out.name}: cancellation requested")
+        return 0
+    # no scheduler runs it: what it started still runs, until a run or clean --stop of the label stops it
+    try:
+        current = submission(out)
+        if current.get("session") != record["session"] or current.get("state") not in ACTIVE:
+            print(f"{out.name}: {current.get('state', 'unknown')}")
+            return 0 if current else 4
+        shutil.rmtree(out / "stash" / "next", ignore_errors=True)
+        record = current
+        if record.get("started"):
+            try:
+                args = json.loads((out / "submission.json").read_text())["args"]
+                unreserve_label(load_hosts(args["hosts"], args["remote_home"]), out.name)
+            except (OSError, ValueError, KeyError, SystemExit) as e:
+                log(f"{out.name}: its reservations stay until they expire: {e}")
+        record.update(state="cancelled")
+        save_submission(out, record)
+    finally:
+        lock.close()
+    print(f"{out.name}: cancelled" + (" (no scheduler runs; `clean --stop --label` stops its cells)"
+                                      if record.get("started") else ""))
+    return 0
+
+
+class Scheduler:
+    """A queue shared by the labels of a results directory. Only this process starts their cells."""
+
+    def __init__(self, results, local_scope=False):
+        self.results = results
+        self.local_scope = local_scope
+        self.runs = {}
+        self.aged = None
+        self.due = {}  # label -> when its next pass is
+        self.released = False
+        # labels that failed, whose lock is held until the cells they started have finished
+        self.failed = []
+
+    def serve(self):
+        directory = self.results / ".scheduler"
+        directory.mkdir(parents=True, exist_ok=True)
+        with (directory / "daemon.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as e:
+                raise SystemExit(f"a scheduler already runs for {self.results}") from e
+            while True:
+                self.tick()
+                time.sleep(1)
+
+    def tick(self):
+        for run in list(self.failed):
+            if not any(thread.is_alive() for thread, _, _, _ in list(run.running.values())):
+                run.lock.close()
+                self.failed.remove(run)
+        records = queue(self.results)
+        # a normal cell that has waited that long goes ahead of the fast lane, and only that cell
+        promoted = (self.aged and time.monotonic() - self.aged[1] >= FAST_LANE_WAIT
+                    and any(r["lane"] == "fast" for r in records) and self.aged[0])
+        if promoted:
+            records.sort(key=lambda r: r["label"] != promoted[0])
+        released, self.released = self.released, False
+        normal_head = None
+        reserved = False
+        available = {}
+        for record in records:
+            label = record["label"]
+            out = self.results / label
+            run = lock = None
+            try:
+                if label not in self.runs:
+                    lock = lock_label(out, scheduler=True)
+                    if lock is None:
+                        continue
+                    # a listing from before an offline cancel or a new submission of the label is passed over
+                    current = submission(out)
+                    snapshot = json.loads((out / "submission.json").read_text())
+                    if (current.get("session") != record["session"] or current.get("state") not in ACTIVE
+                            or snapshot["session"] != record["session"]):
+                        lock.close()
+                        continue
+                    run = Run(argparse.Namespace(**snapshot["args"]), {}, snapshot, lock)
+                    self.runs[label] = run, run.queued()
+                    if record["state"] == "queued" and self.cancelling(out, record):
+                        self.finish(run, record, None)
+                        continue
+                    record.update(state="running", started=True)
+                    save_submission(out, record)
+                run, passes = self.runs[label]
+                run.cancelled = self.cancelling(out, record)
+                run.local_scope = self.local_scope
+                only = promoted[1] if promoted and promoted[0] == label else None
+                # a pass as often as the label asks, and as soon as a cell of it finished, it was cancelled, a
+                # reservation was released, or it gains or loses the reservation or the promotion
+                if (time.monotonic() >= self.due.get(label, 0) or run.changed.is_set() or run.cancelled or released
+                        or run.reserve == reserved or run.only != only):
+                    run.changed.clear()
+                    run.reserve, run.only = not reserved, only
+                    run.available = available
+                    try:
+                        delay = next(passes)
+                    except StopIteration as done:
+                        self.finish(run, record, done.value)
+                        continue
+                    self.due[label] = time.monotonic() + (delay or 0)
+                    self.released = self.released or run.released
+                    run.released = False
+                if run.cancelled and not run.started:
+                    self.finish(run, record, None)
+                    continue
+                if run.head:
+                    reserved = True
+                    if record["lane"] == "normal" and normal_head is None:
+                        normal_head = label, run.head
+            except (Exception, SystemExit) as e:
+                log(f"{label}: scheduler error: {e}")
+                current = submission(out)
+                # under the label's lock, and only over the session it is of
+                if (run or lock) and current.get("session") == record["session"] and current.get("state") in ACTIVE:
+                    record.update(state="error", error=str(e))
+                    save_submission(out, record)
+                self.runs.pop(label, None)
+                self.due.pop(label, None)
+                if run:
+                    run.release_reservations()
+                    self.failed.append(run)
+                elif lock:
+                    lock.close()
+        if normal_head is None:
+            self.aged = None
+        elif not self.aged or self.aged[0] != normal_head:
+            self.aged = (normal_head, time.monotonic())
+
+    @staticmethod
+    def cancelling(out, record):
+        return (out / ("cancel-" + record["session"])).is_file()
+
+    def finish(self, run, record, result):
+        if result is None:
+            record.update(state="cancelled")
+        else:
+            record.update(state="done", result=result)
+        if result is None:
+            run.release_reservations()
+        if run.started and (result is None or not run.args.keep_stashes):
+            run.clean_stashes()
+        elif not run.started:
+            shutil.rmtree(run.stash / "next", ignore_errors=True)
+        self.runs.pop(run.label)
+        self.due.pop(run.label, None)
+        (run.out / ("cancel-" + run.session)).unlink(missing_ok=True)
+        save_submission(run.out, record)
+        run.lock.close()
+
+
 def status(args):
-    hosts = load_hosts(args.hosts, args.remote_home)
+    results = Path(args.results_dir).expanduser().resolve()
+    records = queue(results)
+    for position, record in enumerate(records, 1):
+        print(f"{position}. {record['label']} {record['lane']} {record['state']} ({record['cells']} cells)")
+    hosts = load_hosts(args.hosts, args.remote_home) if Path(args.hosts).expanduser().is_file() or not records else []
+    seen = {(host.name, host.remote.given_home) for host in hosts}
+    for record in records:
+        submitted = json.loads((results / record["label"] / "submission.json").read_text())["args"]
+        if Path(submitted["hosts"]).is_file():
+            for host in load_hosts(submitted["hosts"], submitted["remote_home"]):
+                key = (host.name, host.remote.given_home)
+                if key not in seen:
+                    hosts.append(host)
+                    seen.add(key)
     for host in hosts:
         try:
             host.remote.install(host, preflight=False)
@@ -2807,7 +3325,11 @@ def status(args):
         except (HostError, IndexError) as e:
             print(f"{host}: {e}")
     if args.label:
-        state = json.loads((Path(args.results_dir).expanduser() / check_name(args.label) / "state.json").read_text())
+        out = results / check_name(args.label)
+        if not (out / "state.json").exists():
+            print(f"{args.label}: {submission(out).get('state', 'unknown')}")
+            return
+        state = json.loads((out / "state.json").read_text())
         counts = {}
         for entry in state["cells"].values():
             counts[entry.get("status")] = counts.get(entry.get("status"), 0) + 1
@@ -2842,7 +3364,8 @@ def argument_parser():
     parser.add_argument("--results-dir", help="Results go to <results-dir>/<label>/ (default: build/ci-local).")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    run = commands.add_parser("run", help="Run a pipeline profile, or part of one.  Rerunning a label resumes it.")
+    run = argparse.ArgumentParser(add_help=False)
+    run.add_argument("--no-fast-lane", action="store_true", help="Queue even a small label in the normal lane.")
     run.add_argument("-l", "--label", required=True, help="Name of the run, and of its results directory.")
     run.add_argument("--src", default=str(CASSANDRA_DIR), help="The git checkout to test (default: this one).")
     run.add_argument("-r", "--repository", help="Repository URL to fetch and test, as Jenkins does.  Defaults to "
@@ -2891,6 +3414,16 @@ def argument_parser():
                           "with clean.")
     run.add_argument("-n", "--dry-run", action="store_true", help="Print the parameters and cells and exit.")
 
+    commands.add_parser("run", parents=[run], help="Run a pipeline profile. Rerunning a label resumes it.")
+    commands.add_parser("submit", parents=[run], help="Queue the label and return.")
+    daemon = commands.add_parser("daemon", help="Dispatch submitted labels until stopped.")
+    daemon.add_argument("--local-scope", action="store_true", help="Start localhost cells in systemd user scopes.")
+    wait = commands.add_parser("wait", help="Wait for a submitted label and print the result.")
+    wait.add_argument("-l", "--label", required=True)
+    wait.add_argument("--timeout", type=float, help="Return 3 after this many seconds if the label is still active.")
+    stop = commands.add_parser("cancel", help="Ask the scheduler to stop a label and clean its stashes.")
+    stop.add_argument("-l", "--label", required=True)
+
     coverage = commands.add_parser("coverage", help="Make a JaCoCo report of a --coverage run.")
     coverage.add_argument("-l", "--label", required=True)
     coverage.add_argument("-j", "--jdk", help="JDK of the jar stage (default: the lowest with data).")
@@ -2921,7 +3454,22 @@ def main(argv=None):
     config = load_config(config_file, required=bool(args.config or os.environ.get("RUN_CI_LOCAL_CONFIG")))
     apply_settings(args, config)
     try:
-        if args.command == "run":
+        results = Path(args.results_dir).expanduser().resolve()
+        if args.command == "daemon":
+            return Scheduler(results, args.local_scope).serve()
+        if args.command == "run" and not args.dry_run and scheduler_running(results):
+            submit(args, config)
+            out = results / args.label
+            code, record = wait_label(out)
+            return EXIT_CODES[record["result"]] if code in (0, 1) else 1
+        if args.command == "submit" and not args.dry_run:
+            submit(args, config)
+            return 0
+        if args.command == "wait":
+            return wait_label(results / check_name(args.label), args.timeout)[0]
+        if args.command == "cancel":
+            return cancel(results / check_name(args.label))
+        if args.command in ("run", "submit"):
             return Run(args, config).execute()
         if args.command == "coverage":
             coverage_report(Path(args.results_dir).expanduser().resolve() / check_name(args.label),
