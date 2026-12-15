@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Stop in-JVM dtest and simulated nodes without the shutdown steps that stall them (CASSANDRA-XXXXX)
  * Store the messaging version and ballot inside system.paxos proposal and most_recent_commit blobs (CASSANDRA-21893)
  * Do not abort the Ref strong-reference leak detector on unreadable fields (CASSANDRA-21880)
  * Evaluate constraints also on static columns (CASSANDRA-21915)
