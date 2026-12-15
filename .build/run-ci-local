@@ -103,6 +103,8 @@ JENKINS_PARAMETERS = ("repository", "branch", "profile", "profile_custom_regexp"
 PARAMETER_TITLES = {"repository": "Repository", "branch": "Branch", "profile": "Profile",
                     "profile_custom_regexp": "Custom Profile Regexp", "architecture": "Architecture", "jdk": "JDK",
                     "dtest_repository": "DTest Repository", "dtest_branch": "DTest Branch", "fail_fast": "Fail Fast"}
+# the first JaCoCo release whose agent instruments the classes a JDK compiles
+JACOCO_FOR_JDK = {17: "0.8.8", 21: "0.8.11", 25: "0.8.14"}
 # refuses absolute paths and links out of the destination, where tarfile has it (3.12, and 3.8.17 on)
 TAR_FILTER = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
 
@@ -1138,6 +1140,7 @@ class Run:
         self.inputs = inputs_version(self.sha, self.properties)
         self.pipeline = read_pipeline(git_show(self.src, self.sha, ".jenkins/Jenkinsfile"))
         self.resolve("build_jdk")
+        self.resolve("coverage")
         for name in JENKINS_PARAMETERS[2:] + ("fail_fast",):
             self.resolve(name)
 
@@ -1157,6 +1160,8 @@ class Run:
             value = stored[name]
         elif name in self.config:
             value = self.config[name]
+        elif name == "coverage":
+            value = False
         elif name in ("repository", "branch", "build_jdk"):
             value = None
         elif name == "fail_fast":
@@ -1262,6 +1267,8 @@ class Run:
                 source = next(c for c in cells if c.kind == "jar" and c.arch == arch)
                 jars.append(Cell("jar", source.command, source.cpus, base_jdk, source.python, source.cython, arch=arch))
             cells = jars + selected
+        if p["coverage"]:
+            check_jacoco(build_xml, cells)
         if not cells:
             raise SystemExit("no cells to run")
         return cells
@@ -1303,7 +1310,7 @@ class Run:
         self.state["cells"].pop(ReportCell().cell_id, None)
         # the summary, the report and the exit code are of this run's cells; a report is made of test results
         report = bool(self.args.report) and any(c.kind == "test" for c in cells)
-        plan = {c.cell_id: {"name": c.name, "kind": c.kind} for c in cells}
+        plan = {c.cell_id: {"name": c.name, "kind": c.kind, "base_jdk": c.base_jdk} for c in cells}
         if report:
             plan[ReportCell().cell_id] = {"name": "report", "kind": "report"}
         self.state.update(sha=self.sha, inputs=self.inputs, src=str(self.src), parameters=self.parameters, plan=plan,
@@ -1324,7 +1331,7 @@ class Run:
                 (archive / "state.json.tmp").write_text(json.dumps(earlier, indent=1, sort_keys=True))
                 os.replace(archive / "state.json.tmp", archive / "state.json")
             for name in ("cells", "summary.txt", "ci_summary.html", "results_details.tar.xz",
-                         "generateTestReports.log.xz", "test"):
+                         "generateTestReports.log.xz", "test", "usage.csv", "coverage"):
                 if (self.out / name).exists():
                     os.replace(self.out / name, archive / name)
             for name in os.listdir(self.stash) if self.stash.is_dir() else []:
@@ -1336,6 +1343,7 @@ class Run:
             self.state = {"cells": {}, "stashes": {}, "hosts": self.state.get("hosts", {})}
         else:
             shutil.rmtree(self.out / "cells", ignore_errors=True)
+            shutil.rmtree(self.out / "coverage", ignore_errors=True)
             self.state["cells"] = {}
         self.save()
 
@@ -1619,7 +1627,9 @@ class Run:
         inputs = self.inputs_for(cell)
         if inputs is None:
             return False
-        extra = self.summary_parameters() if cell.kind == "report" else None
+        extra = self.summary_parameters() if cell.kind == "report" else {}
+        if self.parameters["coverage"]:
+            extra["COVERAGE"] = "yes"
         try:
             for path, name, version in inputs:
                 self.upload(host, path, name, version)
@@ -2501,6 +2511,102 @@ def sweep_listed(listings, owner, labels, idle_hours, results_dir, force, dry_ru
         log(f"clean: the local stash of {label} is kept, as a host still has the label")
 
 
+def check_jacoco(build_xml, cells):
+    """Refuses coverage of classes that build.xml's JaCoCo agent cannot instrument, which would cover nothing"""
+    match = re.search(r'property\s*name="jacoco.version"\s*value="([\d.]+)"', build_xml)
+    agent = tuple(int(n) for n in match.group(1).split(".")) if match else None
+    for jdk in sorted({c.base_jdk for c in cells if c.kind == "test"}, key=int):
+        needed = [v for j, v in JACOCO_FOR_JDK.items() if j <= int(jdk)]
+        if agent and needed and agent < tuple(int(n) for n in needed[-1].split(".")):
+            raise SystemExit(f"--coverage: the JaCoCo {match.group(1)} agent of build.xml cannot instrument classes "
+                             f"built with JDK {jdk}, which needs JaCoCo {needed[-1]}; build them with an older JDK "
+                             f"(--build-jdk)")
+
+
+def coverage_report(directory, jdk, cli):
+    """Use only recorded attempts and the classes built for their test tree."""
+    label = directory.name
+    if not (directory / "state.json").is_file():
+        raise SystemExit(f"no results for {label}")
+    state = json.loads((directory / "state.json").read_text())
+    classes, executions = {}, {}
+    plan = state.get("plan", {})
+    for cell_id, cell in (plan.items() if isinstance(plan, dict) else []):
+        attempt = recorded_attempt(directory, cell_id, state["cells"].get(cell_id))
+        if not attempt:
+            continue
+        version = cell.get("base_jdk")
+        if cell["kind"] == "jar" and cell_id.endswith("_amd64") and (attempt / "classes-main.tar.xz").is_file():
+            classes[version] = attempt / "classes-main.tar.xz"
+        if (attempt / "jacoco.tar.xz").is_file():
+            executions.setdefault(version, []).append(attempt / "jacoco.tar.xz")
+    available = classes.keys() & executions.keys()
+    if not available or (jdk and jdk not in available):
+        raise SystemExit(f"{label}: no matching classes and coverage data. Run the tests with --coverage")
+    jdk = jdk or min(available, key=int)
+    data = sorted(executions[jdk])
+    if not cli:
+        cli = directory.parent / ".tools" / "jacococli-0.8.15.jar"
+        if not cli.exists():
+            cli.parent.mkdir(exist_ok=True)
+            url = ("https://repo.maven.apache.org/maven2/org/jacoco/org.jacoco.cli/0.8.15/"
+                   "org.jacoco.cli-0.8.15-nodeps.jar")
+            with tempfile.TemporaryDirectory(dir=cli.parent) as temporary:
+                download = Path(temporary) / cli.name
+                subprocess.run(["curl", "-fsSL", "-o", str(download), url], check=True)
+                download.replace(cli)
+    java = "java"
+    out = directory / "coverage"
+    out.mkdir(exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(dir=out))
+    try:
+        with tarfile.open(classes[jdk]) as t:
+            for member in t:
+                extract_member(t, member, tmp / "classes")
+        # one merge per cell, then of the cells: a full run has thousands of per-class files
+        cells = []
+        for i, p in enumerate(data):
+            cd = tmp / f"cell{i}"
+            cd.mkdir()
+            with tarfile.open(p) as t:
+                for member in t:
+                    extract_member(t, member, cd)
+            execs = sorted(str(e) for e in cd.rglob("*.exec") if e.stat().st_size > 0)
+            if execs:
+                cells.append(str(tmp / f"cell{i}.exec"))
+                subprocess.run([java, "-jar", str(cli), "merge", "--quiet", *execs, "--destfile", cells[-1]],
+                               check=True)
+            shutil.rmtree(cd)
+        if not cells:
+            raise SystemExit(f"{label}: the coverage data has no execution data files")
+        subprocess.run([java, "-jar", str(cli), "merge", "--quiet", *cells, "--destfile", str(out / "jacoco.exec")],
+                       check=True)
+        cmd = [java, "-jar", str(cli), "report", str(out / "jacoco.exec"),
+               "--classfiles", str(tmp / "classes/classes/main"),
+               "--name", f"{label} ({state.get('sha', '')[:11]})", "--xml", str(out / "report.xml"),
+               "--csv", str(out / "report.csv"), "--html", str(out / "html")]
+        src = state.get("src")
+        head = subprocess.run(["git", "-C", src, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip() \
+            if src and Path(src).is_dir() else ""
+        if head and head == state.get("sha"):  # sources only for the HTML pages
+            for root in ("src/java", "src/gen-java"):
+                if (Path(src) / root).is_dir():
+                    cmd += ["--sourcefiles", str(Path(src) / root)]
+        subprocess.run(cmd, check=True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    covered = missed = 0
+    with open(out / "report.csv") as f:
+        for row in csv.DictReader(f):
+            covered += int(row["LINE_COVERED"])
+            missed += int(row["LINE_MISSED"])
+    (out / "info.json").write_text(json.dumps(dict(
+        label=label, sha=state.get("sha"), jdk=jdk, cells=len(cells), line_covered=covered, line_missed=missed)))
+    pct = 100.0 * covered / (covered + missed) if covered + missed else 0.0
+    print(f"{label}: line coverage {pct:.1f}% ({covered}/{covered + missed}) from {len(cells)} cells, classes of the "
+          f"jdk{jdk} jar stage; {out}/report.xml, {out}/html/index.html")
+
+
 def status(args):
     hosts = load_hosts(args.hosts, args.remote_home)
     for host in hosts:
@@ -2560,6 +2666,7 @@ def argument_parser():
                      help="Regexp of steps for the custom profile.  Example: 'stress.*|jvm-dtest'")
     run.add_argument("--architecture", help="amd64, arm64 or all, as the Jenkins parameter.  Defaults to amd64.")
     run.add_argument("-j", "--jdk", help="Specify JDK version. Defaults to all JDKs the checkout supports.")
+    run.add_argument("--coverage", action="store_true", default=None, help="Collect JaCoCo data from JUnit tests.")
     run.add_argument("--build-jdk", help="JDK to build the jar stage for test cells. Build steps keep their JDK.")
     run.add_argument("-d", "--dtest-repository", help="DTest repository URL.")
     run.add_argument("-k", "--dtest-branch", help="DTest repository branch.")
@@ -2592,6 +2699,11 @@ def argument_parser():
                           "with clean.")
     run.add_argument("-n", "--dry-run", action="store_true", help="Print the parameters and cells and exit.")
 
+    coverage = commands.add_parser("coverage", help="Make a JaCoCo report of a --coverage run.")
+    coverage.add_argument("-l", "--label", required=True)
+    coverage.add_argument("-j", "--jdk", help="JDK of the jar stage (default: the lowest with data).")
+    coverage.add_argument("--jacoco-cli", help="Local JaCoCo CLI jar (default: download from Maven Central).")
+
     summary = commands.add_parser("summary", help="Print a label's summary again.")
     summary.add_argument("-l", "--label", required=True)
 
@@ -2619,6 +2731,10 @@ def main(argv=None):
     try:
         if args.command == "run":
             return Run(args, config).execute()
+        if args.command == "coverage":
+            coverage_report(Path(args.results_dir).expanduser().resolve() / check_name(args.label),
+                            args.jdk, args.jacoco_cli)
+            return 0
         if args.command == "summary":
             text, result = summarise(Path(args.results_dir).expanduser().resolve() / check_name(args.label))
             print(text)

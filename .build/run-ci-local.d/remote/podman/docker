@@ -55,6 +55,9 @@ case "$1" in
       if [[ "${a}" == --cpus=* ]] && [ -n "${CI_LOCAL_CPUS:-}" ]; then
         args+=("--cpus=${CI_LOCAL_CPUS}")
       else
+        if [[ "${a}" == ANT_OPTS=* ]] && [ -n "${CI_LOCAL_ANT_OPTS}" ]; then
+          a+=" ${CI_LOCAL_ANT_OPTS# }"
+        fi
         args+=("${a}")
       fi
     done

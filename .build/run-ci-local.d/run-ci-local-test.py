@@ -1633,6 +1633,86 @@ fi
         self.assertEqual({"localhost"}, {c["host"] for c in cells.values()})
         self.assertEqual(3, code)
 
+    def test_coverage_of_the_recorded_attempt(self):
+        write_executable(self.src / ".build/docker/build-jars.sh",
+                         "#!/bin/sh\nmkdir -p build/classes/main\necho cls > build/classes/main/C.class\n")
+        write_executable(self.src / ".build/docker/run-tests.sh", """#!/bin/sh
+docker run --env ANT_OPTS=x image
+mkdir -p build/jacoco
+echo exec > build/jacoco/partial.exec
+echo '<testsuite><testcase name="a"/></testsuite>' > build/test/output/a.xml
+""")
+        self.commit("coverage")
+        self.assertEqual(0, self.run_stress("cov", "--coverage", "--no-report")[1])
+        self.assertIn("ANT_OPTS=x -Dusejacoco=yes", self.runtime.calls.read_text())
+        write_executable(self.runtime.directory / "java", """#!/bin/bash
+set -e
+if [ "$3" = merge ]; then
+  grep -q exec "$5"
+  echo exec > "${@: -1}"
+else
+  test -f "$6/C.class"
+  while [ "$1" != --csv ]; do shift; done
+  printf 'LINE_COVERED,LINE_MISSED\\n3,1\\n' > "$2"
+fi
+""")
+        out, code = self.run_ci_local("coverage", "-l", "cov", "--jacoco-cli", "stub.jar")
+        self.assertEqual(0, code)
+        self.assertIn("75.0%", out)
+        self.assertEqual(1, json.loads((self.results / "cov/coverage/info.json").read_text())["cells"])
+
+    def test_coverage_takes_the_recorded_attempts_of_one_build_jdk(self):
+        out = self.results / "cov"
+        plan, entries = {}, {}
+
+        def attempt(cell_id, kind, jdk, number, recorded, name, member, text):
+            directory = out / "cells" / cell_id / f"attempt{number}"
+            directory.mkdir(parents=True)
+            with tarfile.open(directory / name, "w:xz") as tar:
+                info = tarfile.TarInfo(member)
+                info.size = len(text)
+                tar.addfile(info, io.BytesIO(text.encode()))
+            plan[cell_id] = dict(name=cell_id, kind=kind, base_jdk=jdk)
+            if recorded:
+                entries[cell_id] = dict(name=cell_id, kind=kind, status="done", rc=0, attempt=number, junit=1)
+        for jdk in ("11", "17"):
+            attempt(f"jar_jdk{jdk}_amd64", "jar", jdk, 1, True, "classes-main.tar.xz", "classes/main/C.class", jdk)
+            test = f"test_jdk{jdk}_python_3.8_no_amd64_1_1"
+            attempt(test, "test", jdk, 1, False, "jacoco.tar.xz", "jacoco/partial.exec", f"superseded {jdk}\n")
+            attempt(test, "test", jdk, 2, True, "jacoco.tar.xz", "jacoco/partial.exec", f"recorded {jdk}\n")
+        (out / "state.json").write_text(json.dumps(dict(plan=plan, cells=entries, sha="abc")))
+        write_executable(self.runtime.directory / "java", """#!/bin/bash
+set -e
+if [ "$3" = merge ]; then
+  shift 4
+  files=()
+  while [ "$1" != --destfile ]; do files+=("$1"); shift; done
+  cat "${files[@]}" > "$2"
+else
+  cat "$6/C.class" > "${4%/*}/classes"
+  while [ "$1" != --csv ]; do shift; done
+  printf 'LINE_COVERED,LINE_MISSED\\n3,1\\n' > "$2"
+fi
+""")
+        for jdk in ("11", "17"):
+            with self.subTest(jdk=jdk):
+                code = self.run_ci_local("coverage", "-l", "cov", "--jdk", jdk, "--jacoco-cli", "x.jar")[1]
+                self.assertEqual(0, code)
+                self.assertEqual(f"recorded {jdk}\n", (out / "coverage/jacoco.exec").read_text())
+                self.assertEqual(jdk, (out / "coverage/classes").read_text())
+
+    def test_coverage_needs_an_agent_for_the_build_jdk(self):
+        build = self.src / "build.xml"
+        build.write_text(build.read_text().replace('value="11,17"', 'value="11,17,21"').replace(
+            "</project>", '  <property name="jacoco.version" value="0.8.8" />\n</project>'))
+        self.commit("jdk 21")
+        args = ("-p", "custom", "-e", "stress-test", "--coverage")
+        with self.assertRaisesRegex(SystemExit, "JaCoCo 0.8.8 agent of build.xml cannot instrument classes built "
+                                                "with JDK 21"):
+            self.make_run("jdk21", *args, "-j", "21").plan()
+        self.assertTrue(self.make_run("built-with-11", *args, "-j", "21", "--build-jdk", "11").plan())
+        self.assertTrue(self.make_run("jdk17", *args, "-j", "17").plan())
+
     def test_separate_build_jdk(self):
         write_executable(self.src / ".build/docker/build-jars.sh",
                          '#!/bin/sh\nmkdir -p build && echo "jar of jdk$1" > build/jar.txt\n')

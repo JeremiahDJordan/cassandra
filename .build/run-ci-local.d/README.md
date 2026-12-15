@@ -90,6 +90,7 @@ Jenkinsfile's `init` stage does, and keeps them in `state.json`.
 | `architecture` | `--architecture` | `architecture` | the Jenkinsfile's first: `amd64` |
 | `jdk` | `-j`, `--jdk` | `jdk` | empty: every JDK of `build.xml` |
 | | `--build-jdk` | `build_jdk` | none: a test cell starts from the jar stage of its own JDK |
+| | `--coverage` | | off, see [Code coverage](#code-coverage) |
 | `dtest_repository` | `-d`, `--dtest-repository` | `dtest_repository` | the Jenkinsfile's: `https://github.com/apache/cassandra-dtest` |
 | `dtest_branch` | `-k`, `--dtest-branch` | `dtest_branch` | the Jenkinsfile's: `trunk` |
 | (`failFast: true`) | `--fail-fast`, `--no-fail-fast` | `fail_fast` | yes |
@@ -206,6 +207,20 @@ Run the driver detached to have it survive the terminal:
 
 Python upgrade dtests get `JAVA<n>_HOME` for each OpenJDK in the test image, from which ccm
 picks the JDK of each version.
+
+### Code coverage
+
+    .build/run-ci-local run -l coverage -p custom -e 'test|jvm-dtest' -j 11 --coverage
+    .build/run-ci-local coverage -l coverage --jdk 11
+
+`--coverage` collects JaCoCo data from JUnit cells other than upgrade tests and the simulator.
+The test JVMs use the JaCoCo agent of build.xml, so a run whose classes are built with a JDK that
+agent cannot instrument is refused; `--build-jdk` builds them with another JDK.
+`coverage` merges the recorded attempts that used the selected jar stage (default the lowest
+build JDK with data).  It writes `coverage/jacoco.exec`, `report.xml`, `report.csv`, `info.json`
+and `html/index.html` under the label.  Run with Java on the path.  The first report uses curl
+to download the JaCoCo CLI from Maven Central unless given `--jacoco-cli /path/to/jacococli.jar`.
+The HTML includes source when the checkout is still at the tested commit.
 
 ## Results
 
@@ -344,6 +359,7 @@ Files a container leaves that the host user cannot remove are removed from a con
   with `-m 15g`; set a host's capacity low enough for its memory.
 - Test cells give a unit test class up to 900 seconds (`test.timeout`), as more of them share a host than a
   Jenkins agent.
+- `--coverage` collects JaCoCo data in the JUnit cells for a `coverage` report, which Jenkins does not.
 - `benchmark: true` steps (`microbench`) need dedicated agents in Jenkins; here they share hosts like any cell.
 - The containers of python upgrade dtests get `JAVA<n>_HOME` for each JDK of the test image.
 - With `--no-fail-fast`, the cells of the other architectures and JDKs run after a jar cell fails; in Jenkins

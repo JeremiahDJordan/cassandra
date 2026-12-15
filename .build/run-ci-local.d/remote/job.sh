@@ -789,6 +789,15 @@ case "${KIND}" in
       done
       echo "run-ci-local:${CI_LOCAL_JAVA_HOMES:-}" >> "${stage_log}"
     fi
+    # Upgrade tests load different versions of a class and the simulator rewrites bytecode.
+    if [ "${COVERAGE:-}" == yes ]; then
+      case "${STEP}" in
+        *upgrade*|simulator*|microbench*|cqlsh-test|dtest*) ;;
+        test|test-*|long-test|jvm-dtest*|stress-test|fqltool-test|sstableloader-test)
+          export CI_LOCAL_ANT_OPTS="${CI_LOCAL_ANT_OPTS:-} -Dusejacoco=yes"
+          ;;
+      esac
+    fi
     args=(-a "${STEP}" -j "${JDK}")
     if [ -z "${TEST_REGEXP}" ]; then
       args+=(-c "${SPLIT}/${SPLITS}")
@@ -852,6 +861,14 @@ fi
 echo "$((end_ts - start_ts))" > "${jd}/out/duration_s"
 # a timed out cell leaves its container running
 latest_attempt "${label}" "${cell}" "${attempt}" && stop_cell_containers "${label}" "${cell}"
+
+if [ "${COVERAGE:-}" == yes ]; then
+  if [ "${KIND}" == jar ] && [ "${rc}" == 0 ] && [ -d build/classes/main ]; then
+    tar -C build -cf - classes/main | xz -T1 -c > "${jd}/out/classes-main.tar.xz"
+  elif [[ "${CI_LOCAL_ANT_OPTS:-}" == *-Dusejacoco=yes* ]] && [ -d build/jacoco ]; then
+    tar -C build -cf - jacoco | xz -T1 -c > "${jd}/out/jacoco.tar.xz"
+  fi
+fi
 
 if [ "${KIND}" == "test" ]; then
   # as organiseTestResultFiles() in .jenkins/Jenkinsfile
