@@ -149,6 +149,8 @@ public final class TableAttributes extends PropertyDefinitions
     TableParams asNewTableParams(String keyspaceName)
     {
         TableParams.Builder builder = TableParams.builder(keyspaceName);
+        if (!hasOption(Option.COMPACTION))
+            builder.compaction(CompactionParams.defaultForNewTable());
         if (!hasOption(TRANSACTIONAL_MODE) && !SchemaConstants.isSystemKeyspace(keyspaceName) && Schema.instance.distributedKeyspaces().names().contains(keyspaceName))
             builder.transactionalMode(DatabaseDescriptor.defaultTransactionalMode());
         return build(builder);
@@ -282,7 +284,7 @@ public final class TableAttributes extends PropertyDefinitions
         if (hasOption(Option.COMPACTION))
         {
             if (hasUnsupportedDseCompaction())
-                builder.compaction(CompactionParams.DEFAULT);
+                builder.compaction(CompactionParams.defaultForNewTable());
             else
                 builder.compaction(CompactionParams.fromMap(getMap(Option.COMPACTION)));
         }

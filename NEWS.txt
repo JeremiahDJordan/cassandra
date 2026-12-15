@@ -227,21 +227,20 @@ DIFFERENCES FROM APACHE CASSANDRA 5.0 (SAI AND VECTORS)
 
 These deliberate differences from Apache Cassandra 5.0 matter when upgrading from Apache Cassandra 5.0 or running a
 cluster that mixes it with this version. All but the last affect which schemas are accepted:
-    - Storage-attached indexes (SAI) on partition key or clustering columns with a non-default case_sensitive,
-      normalize or ascii option are accepted, and only log a warning ("Schema contains an invalid index analyzer on
-      primary key column"). Apache Cassandra 5.0 rejects any of those options on those columns ("Analysis options are
-      not supported on primary key columns", CASSANDRA-18782). This keeps existing DataStax schemas loading. The
-      options have no effect on those columns: a restriction on such a column matches its values as written, so with
-      case_sensitive set to false, c = 'b' doesn't find a row whose c is 'B'. There is no option to reject them: to keep
-      a schema Apache Cassandra 5.0 can use, don't create such indexes. (The index_analyzer and query_analyzer options
-      are DataStax-only: Apache Cassandra 5.0 rejects them on any column.)
+    - During an upgrade from Apache Cassandra 5.0, this release refuses schema changes that set case_sensitive,
+      normalize or ascii on an SAI partition key or clustering column until the metadata service is initialized.
+      Apache Cassandra 5.0 rejects these options on primary key columns (CASSANDRA-18782). Existing DataStax
+      schemas still load. Outside the Apache upgrade, non-default settings only log a warning ("Schema contains
+      an invalid index analyzer on primary key column"). The options have no effect on those columns. With
+      case_sensitive set to false, c = 'b' still doesn't find a row whose c is 'B'. Apache Cassandra 5.0 rejects
+      index_analyzer and query_analyzer on any column.
     - Vector types may only have float elements: vector<int, N> and other non-float vectors are rejected ("vectors
       may only use float"), which Apache Cassandra 5.0 accepts. Start every node with
       -Dcassandra.float_only_vectors=false to accept them, e.g. before upgrading from an Apache Cassandra 5.0 cluster
       whose schema has them. As in Apache Cassandra 5.0, CREATE INDEX of an SAI index on a non-float vector is
       rejected ("SAI ANN indexes are only allowed on vector columns with float elements"). An existing such index,
-      created by an earlier DataStax version, is kept and doesn't block other schema changes (Apache Cassandra 5.0
-      checks it on every change of the table), but SAI reads the bytes of its vectors as floats (and fails on
+      created by an earlier DataStax version, is kept. It blocks changes to its table during the Apache 5.0 upgrade
+      until initialization. SAI reads the bytes of its vectors as floats (and fails on
       variable-length elements), so its results are meaningless: drop it.
     - New vector types may have at most 8192 dimensions: the vector_dimensions_fail_threshold guardrail defaults to
       8192, whatever the guardrails profile, while Apache Cassandra 5.0 disables it (-1). Like any guardrail, it is
@@ -517,6 +516,37 @@ Upgrading
       coordinator that first ran this release in HCD_1, and any other option of a schema change that those tables
       don't read back as written, such as column constraints. Non-default auto_repair options wait for the node's
       layout (see the upgrade above).
+    - During an upgrade from Apache Cassandra 5.0, a coordinator of this release checks every table or view
+      a schema change creates or alters, including its existing columns, dropped columns, indexes and options.
+      This keeps the table alterable on Apache 5.0. The checks apply in CASSANDRA_5 and continue in UPGRADING
+      and NONE until `nodetool cms initialize` succeeds. A refusal names each affected object and the reason
+      ("Schema changes incompatible with Apache Cassandra 5.0 are refused until the cluster metadata service
+      is initialized (...)"). Check for the following before retrying.
+        - Keyspace names longer than 48 characters, replication strategies Apache lacks, geometric or date range
+          types (including nested types), DETERMINISTIC or MONOTONIC functions and DETERMINISTIC aggregates.
+        - Dropping a non-frozen user-defined type column. Apache 5.0 would read the dropped column as a
+          frozen tuple and could no longer read its existing cells.
+        - Non-frozen collections or user-defined types inside a non-frozen collection, including in fields
+          of user-defined types. A set element or map key of type duration, even in a frozen collection.
+        - !=, `:`, NOT IN, NOT CONTAINS, NOT CONTAINS KEY, BETWEEN, OR, GEO_DISTANCE or grouped conditions
+          in a materialized view's WHERE clause.
+        - Compaction strategies, compressors or options Apache lacks, such as adaptive UCS, time-based scaling
+          parameters or AdaptiveCompressor. Use 2 <= min_threshold <= max_threshold. For UCS use a numeric
+          min_sstable_size below target_sstable_size divided by the square root of two and flush_size_override
+          of at least 1 MiB. Carry over -Dunified_compaction.target_sstable_size if set.
+        - Missing memtable configuration keys. Carry over the memtable configurations in cassandra.yaml on
+          every node. Install the same custom classes on all nodes and use fully qualified custom index names.
+          Apache recognizes the short names sai and StorageAttachedIndex. Custom index target column names
+          may contain only letters, digits and underscores and must be at most 48 characters long.
+        - SAI options Apache lacks, including index_analyzer and query_analyzer, analysis options on primary
+          key or non-string columns, indexes on blob values, multiple indexes on one target and vector indexes
+          on non-float vectors. Use one data directory for vector indexes and carry over
+          -Dcassandra.sai.vector.allow_custom_parameters=true if indexes set maximum_node_connections or
+          construction_beam_width. Use LATENCY or RECALL for optimize_for.
+      Until initialization, also avoid materialized views that combine IN on the partition key with a filter
+      on a clustering column after an unrestricted one, such as `a IN (1, 2) AND b IS NOT NULL AND c = 1`
+      for PRIMARY KEY (a, b, c). This release accepts the view, but Apache 5.0 cannot prepare its WHERE
+      clause, so writes to the base table fail on Apache nodes.
     - `nodetool cms initialize` runs on a joined node and initializes the metadata service from the ring and the
       schema that every node agrees on. Every node that hasn't left and isn't ignored with --ignore takes part. The
       command is refused, naming the nodes, when one of them doesn't run this release ("All nodes are not yet
@@ -631,6 +661,9 @@ Upgrading
       The map form of the HCD_1 layout, and DESCRIBE in HCD_1, carry only the class of SkipListMemtable, TrieMemtable
       and TrieMemtableStage1, without parameters HCD 1's memtables don't take, such as TrieMemtable's shards;
       PersistentMemoryMemtable keeps its parameters.
+    - During an upgrade from Apache Cassandra 5.0, CREATE TABLE without a compaction option uses
+      SizeTieredCompactionStrategy if default_compaction is unset. Once the cluster metadata service is
+      initialized the default returns to UnifiedCompactionStrategy. Existing tables keep their strategy.
     - ZstdDictionaryCompressor is refused in schema changes until the cluster metadata service is initialized, as
       described above, and in CASSANDRA_4, HCD_1, CASSANDRA_5 and HCD_2 as a local compression override through JMX.
       Cassandra 4.x and 5.0 and HCD 1 and 2 have no dictionary compression and can't load the schema of a table that

@@ -37,7 +37,10 @@ import org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy;
 import org.apache.cassandra.db.compaction.TimeWindowCompactionStrategy;
 import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.migration.GossipSchemaCoordinator;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DEFAULT_PROVIDE_OVERLAPPING_TOMBSTONES;
@@ -99,6 +102,20 @@ public final class CompactionParams
             DEFAULT = create(classFromName(defaultCompaction.class_name),
                              defaultCompaction.parameters);
         }
+    }
+
+    /**
+     * Apache Cassandra 5.0 uses STCS when default_compaction is unset. Keep that default for CQL until the
+     * metadata service is initialized, even on nodes that have already restarted in UPGRADING or NONE.
+     */
+    public static CompactionParams defaultForNewTable()
+    {
+        // System table definitions can be parsed before the broadcast address needed by ClusterMetadata is set.
+        ClusterMetadataService service = ClusterMetadataService.instance();
+        if (service != null && DatabaseDescriptor.getDefaultCompaction() == null &&
+            GossipSchemaCoordinator.isGossipMode(service.metadata()) && SchemaKeyspace.layoutMode() == StorageCompatibilityMode.CASSANDRA_5)
+            return stcs(DEFAULT_THRESHOLDS);
+        return DEFAULT;
     }
 
     private final CompactionStrategyOptions strategyOptions;

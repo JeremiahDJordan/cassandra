@@ -48,6 +48,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.AsciiType;
+import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.UTF8Type;
@@ -70,6 +71,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.MockMessagingService;
 import org.apache.cassandra.net.MockMessagingSpy;
 import org.apache.cassandra.net.RequestCallback;
+import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.DistributedSchema;
 import org.apache.cassandra.schema.IndexMetadata;
@@ -514,6 +516,27 @@ public class GossipSchemaCoordinatorTest
             GossipSchemaGate.checkValues(StorageCompatibilityMode.HCD_2, created(accepted));
         for (TableMetadata accepted : new TableMetadata[]{ dictionary, shards, sharded, stage2 })
             GossipSchemaGate.checkValues(StorageCompatibilityMode.NONE, created(accepted));
+    }
+
+    @Test
+    public void testValuesApache50CantLoad()
+    {
+        StorageCompatibilityMode layout = StorageCompatibilityMode.CASSANDRA_5;
+        TableMetadata table = TableMetadata.builder(KEYSPACE, "apache")
+                                           .addPartitionKeyColumn("k", Int32Type.instance)
+                                           .addRegularColumn("v", MapType.getInstance(Int32Type.instance, BytesType.instance, true))
+                                           .build();
+        String sai = StorageAttachedIndex.class.getName();
+        TableMetadata keys = withIndex(table, Map.of("class_name", sai, "target", "keys(v)"));
+        TableMetadata values = withIndex(table, Map.of("class_name", sai, "target", "values(v)"));
+        GossipSchemaGate.checkValues(layout, created(keys));
+        assertCheckRefused(layout, values, "blob values");
+        GossipSchemaGate.checkValues(layout, created(table.unbuild().memtable(MemtableParams.get("trie_stage1")).build()));
+
+        CompactionParams compaction = CompactionParams.fromMap(Map.of("class", "UnifiedCompactionStrategy", "min_sstable_size", "800MiB"));
+        TableMetadata largeMinimum = table.unbuild().compaction(compaction).build();
+        assertCheckRefused(layout, largeMinimum, "min_sstable_size 800MiB");
+        GossipSchemaGate.checkValues(StorageCompatibilityMode.HCD_2, created(largeMinimum));
     }
 
     @Test

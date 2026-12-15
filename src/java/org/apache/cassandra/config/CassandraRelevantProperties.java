@@ -1057,6 +1057,9 @@ public enum CassandraRelevantProperties
     /** Whether to validate terms that will be SAI indexed at the coordinator */
     SAI_VALIDATE_TERMS_AT_COORDINATOR("cassandra.sai.validate_terms_at_coordinator", "true"),
 
+    /** Apache Cassandra 5.0's setting that allows custom vector index graph options, read by the schema compatibility checks. */
+    SAI_VECTOR_ALLOW_CUSTOM_PARAMETERS("cassandra.sai.vector.allow_custom_parameters", "false"),
+
     /**
      * Whether a write leaves the graph inserts of the vectors it adds to an SAI vector memtable index until the memtable
      * releases the partition's lock, instead of doing them under it.

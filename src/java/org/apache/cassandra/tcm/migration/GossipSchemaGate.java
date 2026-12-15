@@ -19,6 +19,7 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -38,6 +39,7 @@ import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
+import org.apache.cassandra.schema.SchemaCompatibility;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableParams;
 import org.apache.cassandra.schema.Tables;
@@ -66,6 +68,13 @@ public final class GossipSchemaGate
      */
     public static void checkValues(StorageCompatibilityMode layout, Keyspaces.KeyspacesDiff diff)
     {
+        if (layout == StorageCompatibilityMode.CASSANDRA_5)
+        {
+            List<String> incompatible = SchemaCompatibility.incompatibilities(diff);
+            if (!incompatible.isEmpty())
+                throw new InvalidRequestException("Schema changes incompatible with Apache Cassandra 5.0 are refused until the cluster metadata service is initialized (" +
+                                                  String.join("; ", incompatible) + ')');
+        }
         for (KeyspaceMetadata keyspace : diff.created)
         {
             if (!keyspace.params.fastPath.equals(FastPathStrategy.simple()))

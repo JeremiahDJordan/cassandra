@@ -1234,8 +1234,8 @@ column_index_size: 4KiB
 # specify compaction.
 # The selected compaction strategy will also apply to system tables.
 #
-# If no value is specified, the default is to use SizeTieredCompactionStrategy,
-# with its default compaction parameters.
+# If unset, new tables use UnifiedCompactionStrategy. During an upgrade from Apache Cassandra 5.0,
+# they use SizeTieredCompactionStrategy until the cluster metadata service is initialized.
 #
 default_compaction:
   class_name: UnifiedCompactionStrategy
