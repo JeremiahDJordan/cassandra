@@ -43,7 +43,7 @@ and variables as Jenkins:
 | test cells: `.build/docker/run-tests.sh -a <step> -c '<split>/<splits>' -j <jdk>` | the same, in a fresh copy of the jar stage's tree |
 | `jvm-dtest-upgrade*`: `run-tests.sh -a build_dtest_jars` first, when no stash of the jars exists | always, in every cell |
 | python dtests: a clone of `dtest_repository`/`dtest_branch` in `build/cassandra-dtest` | the same, or `--dtest-dir <checkout>` |
-| agents labelled `cassandra-<arch>-small`/`medium`/`large` | hosts of that architecture; the cell takes the agent's cpus of the host's capacity |
+| agents labelled `cassandra-<arch>-small`/`medium`/`large` | hosts of that architecture; test containers get the agent's cpu limit |
 | `timeout(...)` around a cell | the same, times `--timeout-factor` |
 | a failed cell is retried once, on another agent | the same, on another host when one has room |
 | `failFast`, see below | the same, unless `--no-fail-fast` |
@@ -122,9 +122,10 @@ Every host keeps its state in `~/.run-ci-local/` (`--remote-home`, or `home=` on
 without whitespace, absolute or relative to the remote home directory):
 
 - `bin/<version>/`: `job.sh` and the podman wrapper, installed by the driver.
-- `capacity`: the host's capacity, in cpus, shared by the drivers that use the same remote home as the same
-  user on the host.  Cells take the size of their Jenkins agent: 1, 3 or 7.  The jar and build cells but
-  `lint` take 1, as their agents are small, and `lint` takes 3, but their containers have no cpu limit and may
+- `capacity`: the host's capacity in units, shared by the drivers using the same remote home.
+  Test cells take their Jenkins agent's CPU count in units except for cqlsh, microbenchmarks and
+  jvm-dtest and jvm-dtest-latest (2), and python dtests other than the large variants (3).
+  The jar stage takes 6, lint 5 and other builds 2.  Build containers have no CPU limit and may
   use every core.  A host's capacity is set when it has none: from the hosts file, else to its core count.
   `run-ci-local set-capacity` replaces it with the hosts file's.
 - `slots/`: one file per unit of capacity.  A running cell holds a `flock` on as many as it takes, so any
@@ -219,6 +220,13 @@ Run the driver detached to have it survive the terminal:
   summary, the report and the JMH results take each cell's recorded attempt.
 - `previous/<n>-<version>/`: the results of the inputs the label ran before `--allow-sha-change`.
 
+Each attempt records wall time and host CPU seconds in `usage` and the stage log.  On cgroup v2
+the wrapper samples each container every ten seconds and before stop.  `usage.csv` lists the last
+attempts, with container CPU seconds, average and peak cores, peak memory and the largest sample
+of anonymous memory in MiB.  A blank measurement means no sample was available.
+
+Test cells raise a smaller `test.timeout` in their copy of build.xml to 900 seconds per unit test class.
+
 ## Resuming a label
 
 A driver that starts on a label that ran before, with or without `--force` or `--allow-sha-change`, first checks
@@ -307,15 +315,17 @@ On podman the wrapper also makes these changes.
   the host user's.  A Dockerfile uid above the subordinate uid range is mapped into it for `build`.
 - `build` drops `--load`, which podman does not have, and builds each image once per host.
 - `info` adds the ` CPUs: <n>` line of `docker info`.
-- `run` gets `--cpus=<cell size>` in place of the host's core count.
+- `run` gets `--cpus=<agent size>` in place of the host's core count.
 
 The last three are for checkouts whose `run-tests.sh` and `_docker_run.sh` predate their podman support.
 Files a container leaves that the host user cannot remove are removed from a container.
 
 ## Differences from Jenkins
 
-- Capacity counts cpus only.  Jenkins agents also have 1, 5 or 16 GB of memory, and the python dtests run
+- Units are based on measured use.  Jenkins agents also have 1, 5 or 16 GB of memory, and the python dtests run
   with `-m 15g`; set a host's capacity low enough for its memory.
+- Test cells give a unit test class up to 900 seconds (`test.timeout`), as more of them share a host than a
+  Jenkins agent.
 - `benchmark: true` steps (`microbench`) need dedicated agents in Jenkins; here they share hosts like any cell.
 - With `--no-fail-fast`, the cells of the other architectures and JDKs run after a jar cell fails; in Jenkins
   a failed jar stage stops the pipeline.

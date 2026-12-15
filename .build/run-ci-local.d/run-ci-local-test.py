@@ -537,6 +537,14 @@ class TestResults(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
 
+    def test_units_and_container_limits(self):
+        sizes = {c.step: (c.units, c.cpus) for c in in_tree_cells("post-commit", jdk="11")}
+        self.assertEqual((3, 7), sizes["dtest"])
+        self.assertEqual((7, 7), sizes["dtest-large"])
+        self.assertEqual((2, 3), sizes["jvm-dtest"])
+        self.assertEqual(6, sizes["jar"][0])
+        self.assertEqual(5, sizes["lint"][0])
+
     def test_cell_times(self):
         output = self.tmp / "output/test/jdk_11/amd64"
         output.mkdir(parents=True)
@@ -782,6 +790,28 @@ class TestJobScript(unittest.TestCase):
         with tarfile.open(run_dir / "jobs/c.result.tar") as tar:
             return {m.name: tar.extractfile(m).read().decode(errors="replace") for m in tar.getmembers() if m.isfile()}
 
+    def test_usage_of_a_container_and_unit_timeout(self):
+        runtime = StubRuntime(self.tmp / "bin")
+        tree = self.tmp / "tree"
+        tree.mkdir()
+        (tree / "build.xml").write_text('<property name="test.timeout" value="480000" />')
+        write_executable(tree / ".build/docker/run-tests.sh", """#!/bin/bash
+grep -q 900000 build.xml || exit 1
+echo id > "$CI_LOCAL_CIDS/test.cid"
+echo /stub > "$CI_LOCAL_CIDS/test.cg"
+docker stop id
+""")
+        cg = self.tmp / "stub"
+        cg.mkdir()
+        (cg / "cpu.stat").write_text("usage_usec 12500000\\n")
+        (cg / "memory.stat").write_text("anon 1048576\\n")
+        (cg / "memory.peak").write_text("2097152\\n")
+        with patch.dict(os.environ, CI_LOCAL_CGROUP_ROOT=str(self.tmp)):
+            result = self.start_cell(runtime, None, kind="test", tree=tree, step="test")
+        self.assertIn("cpu_s=12.5", result["out/usage"])
+        self.assertIn("anon_peak_mb=1", result["out/usage"])
+        self.assertIn("mem_peak_mb=2", result["out/stage.log"])
+
     def test_build_cell_on_docker(self):
         runtime = StubRuntime(self.tmp / "bin")
         result = self.start_cell(runtime, '#!/bin/sh\necho "args $* m2_dir=$m2_dir cpus=$docker_cpus jdk=$jdk"\n'
@@ -791,7 +821,7 @@ class TestJobScript(unittest.TestCase):
         self.assertRegex(log, r"args 11 m2_dir=\S+/cassandra/build/m2 cpus=2 jdk=11")
         self.assertEqual("0\n", result["out/rc"])
         calls = runtime.calls.read_text()
-        self.assertRegex(calls, r"docker run --init -v \S+/jobs/c/tmp/\w+:/tmp .* --cpus=2 image")
+        self.assertRegex(calls, r"docker run --cidfile \S+ --init -v \S+/jobs/c/tmp/\w+:/tmp .* --cpus=2 image")
         self.assertIn("/dockerenv:/.dockerenv:ro", calls)
         self.assertIn("/nosync:/usr/bin/sync:ro", calls)
         self.assertFalse((self.home / "runs/l/jobs/c").exists())
@@ -806,7 +836,7 @@ class TestJobScript(unittest.TestCase):
         self.assertIn("container runtime podman (rootless)", result["out/stage.log"])
         self.assertIn(" CPUs: 16", result["out/stage.log"])
         calls = runtime.calls.read_text()
-        self.assertRegex(calls, r"podman run --userns=keep-id --passwd=false --init .* --cpus=2 -d image")
+        self.assertRegex(calls, r"podman run --userns=keep-id --passwd=false --cidfile \S+ --init .* --cpus=2 -d image")
         build = [line for line in calls.splitlines() if line.startswith("podman build")]
         self.assertEqual(1, len(build))
         self.assertNotIn("--load", build[0])

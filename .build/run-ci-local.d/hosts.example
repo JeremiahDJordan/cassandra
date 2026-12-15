@@ -19,7 +19,7 @@
 #
 #   <ssh host> [<capacity>] [runtime=docker|podman] [arch=amd64|arm64] [home=<directory>]
 #
-# capacity is in Jenkins agent cpus (cells take small=1, medium=3, large=7), usually the host's core count.
+# capacity is in units (see README.md), usually the host's core count.
 # It is shared by every driver that uses the host, and set when the host has none, else to its core count;
 # `run-ci-local set-capacity` replaces it.  The container runtime and the architecture are detected unless
 # given.  home is the host's directory for scripts, slots and runs, absolute or relative to the remote home,

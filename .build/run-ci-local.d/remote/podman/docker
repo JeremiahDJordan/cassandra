@@ -33,6 +33,10 @@ engine="${CI_LOCAL_ENGINE:-podman}"
 rootless="${CI_LOCAL_PODMAN_ROOTLESS:-no}"
 home="${CI_LOCAL_HOME:-${HOME}/.run-ci-local}"
 
+# The cgroup can be gone by the time the script that stopped the container exits.
+if [ "$1" == stop ] && [ -d "${CI_LOCAL_CIDS}" ]; then
+  "${0%/*}/../job.sh" sample "${CI_LOCAL_CIDS}"
+fi
 if [ "${CI_LOCAL_RUNTIME}" == docker ] && [ "$1" != run ]; then
   exec "${engine}" "$@"
 fi
@@ -41,6 +45,7 @@ case "$1" in
   run)
     shift
     args=()
+    args+=(--cidfile "${CI_LOCAL_CIDS}/$(date +%s%N).$$.cid")
     tmp="$(mktemp -d "${CI_LOCAL_TMP}/XXXXXX")" && chmod 1777 "${tmp}" || exit 1
     # The dtests check /.dockerenv before cleaning up nodes. Their sync would flush the whole host.
     args+=(--init -v "${tmp}:/tmp" -v "${CI_LOCAL_TMP%/*}/dockerenv:/.dockerenv:ro"

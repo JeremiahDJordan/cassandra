@@ -300,8 +300,66 @@ check_session() {
   fi
 }
 
+CGROUP_ROOT="${CI_LOCAL_CGROUP_ROOT:-/sys/fs/cgroup}"
+USAGE_S="${CI_LOCAL_USAGE_S:-10}"
+sample_usage() {
+  local f cg st lk pid counters
+  exec {lk}>>"$1/.lock" || return 0
+  flock -w 30 "${lk}" || { exec {lk}>&-; return 0; }
+  for f in "$1"/*.cid; do
+    [ -s "${f}" ] || continue
+    if [ ! -s "${f%.cid}.cg" ]; then
+      # Both runtimes expose the container pid. Read its cgroup in the host's namespace.
+      pid="$(timeout 10 "${CI_LOCAL_ENGINE}" inspect --format '{{.State.Pid}}' "$(cat "${f}")" 2>/dev/null)"
+      [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || continue
+      cg="$(sed -n 's/^0:://p' "/proc/${pid}/cgroup" 2>/dev/null)"
+      [[ "${cg}" == /* ]] || continue
+      write_file "${f%.cid}.cg" "${cg}"
+    fi
+    cg="${CGROUP_ROOT}$(cat "${f%.cid}.cg")"
+    [ -r "${cg}/cpu.stat" ] || continue
+    counters=("${cg}/cpu.stat" "${cg}/memory.stat")
+    [ -r "${cg}/memory.peak" ] && counters+=("${cg}/memory.peak")
+    st="$(awk -v now="$(date +%s.%N)" -v prev="$(cat "${f%.cid}.usage" 2>/dev/null)" -v min_dt="${USAGE_S}" '
+      FILENAME ~ /cpu.stat$/ && $1 == "usage_usec" { u = $2 }
+      FILENAME ~ /memory.stat$/ && $1 == "anon" { a = $2 }
+      FILENAME ~ /memory.peak$/ { pk = $1 }
+      END {
+        if (u == "") exit 1
+        split(prev, p, " ")
+        if (p[3] > a) a = p[3]
+        m = p[5] + 0
+        if (p[4] > 0 && now - p[4] >= min_dt / 2 && (u - p[1]) / 1e6 / (now - p[4]) > m) m = (u - p[1]) / 1e6 / (now - p[4])
+        printf "%.0f %.0f %.0f %.3f %.2f\n", u, (pk > p[2] ? pk : p[2]), a, now, m
+      }' "${counters[@]}" 2>/dev/null)" \
+      && write_file "${f%.cid}.usage" "${st}"
+  done
+  exec {lk}>&-
+}
+
+# writes <job dir>/out/usage (key=value) from the containers' samples, and a line of it to stage.log
+write_usage() {
+  local cids="$1" out="$2" wall="$3" host_cpu cpus=""
+  [ "${KIND}" == test ] && cpus="${CI_LOCAL_CPUS:-}"  # build containers have no --cpus
+  # the processes the runner waited for: tar, xz, the runtime clients, the sampler
+  host_cpu="$(awk -v t="$(getconf CLK_TCK)" '{ sub(/^.*\) /, ""); printf "%.1f", ($14 + $15) / t }' /proc/$$/stat 2>/dev/null)"
+  cat "${cids}"/*.usage 2>/dev/null | awk -v wall="${wall}" -v host="${host_cpu:-0}" -v units="${units}" -v cpus="${cpus}" '
+    { n++; u += $1; if ($2 > pk) pk = $2; if ($3 > a) a = $3; if ($5 > m) m = $5 }
+    END {
+      printf "wall_s=%.0f\nhost_cpu_s=%.1f\ncontainers=%d\nunits=%s\ncpus=%s\n", wall, host, n, units, cpus
+      if (n > 0)  # else nothing was measured
+        printf "cpu_s=%.1f\ncores=%.2f\ncores_max=%.2f\nmem_peak_mb=%.0f\nanon_peak_mb=%.0f\n",
+          u / 1e6, (wall > 0 ? (u / 1e6 + host) / wall : 0), m, pk / 1048576, a / 1048576
+    }' > "${out}/usage"
+  echo "run-ci-local usage: $(tr '\n' ' ' < "${out}/usage")" >> "${out}/stage.log"
+}
+
 cmd="${1:-}"; shift || true
 case "${cmd}" in
+  sample)
+    sample_usage "$1"
+    exit 0
+    ;;
   init)
     [ -z "${1:-}" ] || [[ "$1" =~ ^[1-9][0-9]*$ ]] || { echo "invalid capacity '$1'" >&2; exit 2; }
     exec {alloc}>"${slots}/alloc.lock"; flock "${alloc}"
@@ -635,10 +693,16 @@ echo "run-ci-local: ${cell} on $(hostname) units=${units} start=$(date -u +%FT%T
 
 # a runner whose attempt is no longer the latest leaves the cell's files to the latest
 finish() {
+  if [ -n "${sampler:-}" ]; then
+    kill "${sampler}" 2>/dev/null
+    wait "${sampler}" 2>/dev/null
+    sample_usage "${CI_LOCAL_CIDS}"
+  fi
   export PATH="${original_path:-${PATH}}"
   cd /
   latest_attempt "${label}" "${cell}" "${attempt}" || exit 0
   echo "$1" > "${jd}/out/rc"
+  write_usage "${jd}/cids" "${jd}/out" "$(( $(date +%s) - start_ts ))"
   tar -C "${jd}" -cf "${jd}.result.tar.tmp" out && mv "${jd}.result.tar.tmp" "${jd}.result.tar"
   remove_tree "${jd}"
   write_file "${jd}.rc" "$1"
@@ -660,14 +724,18 @@ echo "${runtime}" > "${jd}.runtime"
 echo "run-ci-local: container runtime ${runtime}$([ "${rootless}" == "yes" ] && echo " (rootless)")" >> "${stage_log}"
 # a cell never asks for more cpus than the host has
 host_cpus="$(nproc)"
-cpus=$(( units < host_cpus ? units : host_cpus ))
-export CI_LOCAL_ENGINE="$(command -v "${runtime}")"
+cpus=${CPUS:-${units}}
+cpus=$(( cpus < host_cpus ? cpus : host_cpus ))
+CI_LOCAL_ENGINE="$(command -v "${runtime}")"
+export CI_LOCAL_ENGINE
 export CI_LOCAL_RUNTIME="${runtime}"
 export CI_LOCAL_HOME="${home}"
 export CI_LOCAL_PODMAN_ROOTLESS="${rootless}"
 export CI_LOCAL_CPUS="${cpus}"
 export CI_LOCAL_CONTAINERS="${jd}.containers"
 export CI_LOCAL_TMP="${jd}/tmp"
+export CI_LOCAL_CIDS="${jd}/cids"
+mkdir -p "${CI_LOCAL_CIDS}"
 mkdir -p "${CI_LOCAL_TMP}"
 : > "${jd}/dockerenv"
 printf '#!/bin/sh\nexit 0\n' > "${jd}/nosync"
@@ -680,6 +748,16 @@ export m2_dir="${ws}/build/m2"
 export SKIP_DOCKER_DEBUG_ON_FAIL=1
 timeout_s=$(( TIMEOUT_HOURS * 3600 ))
 
+# run-tests.sh takes the per-class timeout from the build.xml in this cell's copy.
+if [ "${KIND}" == test ] && [ -f build.xml ]; then
+  t=$(grep -m1 'name="test.timeout"' build.xml | awk -F'"' '{print $4}')
+  if [[ "${t}" =~ ^[0-9]+$ ]] && [ "${t}" -lt 900000 ]; then
+    sed -i "s|name=\"test.timeout\" value=\"${t}\"|name=\"test.timeout\" value=\"900000\"|" build.xml
+  fi
+fi
+
+( while sleep "${USAGE_S}" && kill -0 $$ 2>/dev/null; do sample_usage "${CI_LOCAL_CIDS}"; done ) &
+sampler=$!
 case "${KIND}" in
   jar|build)
     # as build() in .jenkins/Jenkinsfile: `<script> <jdk>`, where the script may carry arguments
@@ -751,6 +829,10 @@ case "${KIND}" in
     rc=2
     ;;
 esac
+kill "${sampler}" 2>/dev/null
+wait "${sampler}" 2>/dev/null
+sampler=""
+sample_usage "${CI_LOCAL_CIDS}"
 export PATH="${original_path}"
 end_ts=$(date +%s)
 echo "run-ci-local: end rc=${rc} duration_s=$((end_ts - start_ts)) end=$(date -u +%FT%TZ)" >> "${stage_log}"

@@ -30,6 +30,7 @@ test with:
 
 import argparse
 import configparser
+import csv
 import datetime
 import fcntl
 import hashlib
@@ -436,11 +437,18 @@ def build_xml_property(build_xml, name):
 #### cells ####
 ###############
 
+# Units held while a step runs, from the CPU and memory use of its cells.
+STEP_UNITS = {"jar": 6, "lint": 5, "cqlsh-test": 2, "microbench-test": 2, "jvm-dtest": 2, "jvm-dtest-latest": 2}
+
+
 class Cell:
     """One parallel task of the Jenkinsfile's tasks(): a step, on one jdk, python, cython and split."""
 
     def __init__(self, step, command, units, jdk, python, cython, split=1, test_regexp="", arch="amd64"):
-        self.step, self.command, self.units = step, command, units
+        self.step, self.command, self.cpus = step, command, units
+        self.units = STEP_UNITS.get(step, 2 if command["type"] == "build" else units)
+        if command.get("python-dtest") and not step.startswith(("dtest-large", "dtest-upgrade-large")):
+            self.units = min(3, units)
         self.jdk, self.python, self.cython, self.split = jdk, python, cython, split
         self.arch = arch
         self.test_regexp = test_regexp
@@ -480,7 +488,7 @@ class Cell:
                       ARCH=self.arch, SPLIT=self.split, SPLITS=self.splits, PYTHON=self.python, CYTHON=self.cython,
                       TEST_REGEXP=self.test_regexp, TIMEOUT_HOURS=self.timeout_hours * timeout_factor,
                       PYTHON_DTEST="yes" if self.command.get("python-dtest") else "no", CELL_SUFFIX=self.suffix,
-                      RUNTIME=runtime or "", BASE=self.base)
+                      RUNTIME=runtime or "", BASE=self.base, CPUS=self.cpus)
         values.update(extra or {})
         return "".join(f"{k}={shlex.quote(str(v))}\n" for k, v in values.items())
 
@@ -2237,6 +2245,16 @@ def report_made(out):
 #### summary ####
 #################
 
+USAGE_FIELDS = "wall_s host_cpu_s containers units cpus cpu_s cores cores_max mem_peak_mb anon_peak_mb".split()
+
+
+def read_usage(attempt):
+    path = attempt / "usage"
+    if not path.is_file():
+        return {}
+    return dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
+
+
 def summarise(out):
     """
     A plain text summary of a label's cells and failing tests, also written to summary.txt, and the result:
@@ -2250,9 +2268,13 @@ def summarise(out):
     plan = state.get("plan") or list(state["cells"])
     if isinstance(plan, list):
         plan = {cell_id: {} for cell_id in plan}
+    usage = []
     for cell_id, planned in sorted(plan.items()):
         entry = state["cells"].get(cell_id) or dict(planned, status="not run", rc=None)
         attempt = recorded_attempt(out, cell_id, entry)
+        if attempt and (attempt / "usage").is_file():
+            values = read_usage(attempt)
+            usage.append([cell_id, entry.get("host"), entry.get("attempt")] + [values.get(k) for k in USAGE_FIELDS])
         counts = {"pass": 0, "failure": 0, "error": 0, "skipped": 0}
         for path in junit_files(attempt / "output") if attempt else []:
             for classname, name, _, outcome in testcases(path):
@@ -2275,6 +2297,10 @@ def summarise(out):
     if report_made(out):
         lines.append(f"for a JIRA ticket: {out / 'ci_summary.html'} and {out / 'results_details.tar.xz'}")
     text = "\n".join(lines) + "\n"
+    with (out / "usage.csv").open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["cell", "host", "attempt"] + USAGE_FIELDS)
+        writer.writerows(usage)
     (out / "summary.txt").write_text(text)
     return text, result
 
