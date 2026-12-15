@@ -16,8 +16,8 @@
 # limitations under the License.
 
 #
-# `docker` for the .build/docker/*.sh scripts on a podman host.  job.sh puts it first on the PATH of a cell
-# when the host runs podman.
+# `docker` for the .build/docker/*.sh scripts. Both runtimes get a private /tmp and an init process.
+# Only podman needs the build and info changes.
 #
 #   run    rootless: adds --userns=keep-id --passwd=false, so the container user that _create_user.sh creates
 #          with the host uid is the host user, and the bind mounted build directory stays the host user's.
@@ -29,14 +29,22 @@
 #   info   adds the " CPUs: <n>" line docker prints, for trees whose run-tests.sh greps for it.
 #   *      passed to podman.
 #
-podman="${CI_LOCAL_PODMAN:-podman}"
+engine="${CI_LOCAL_ENGINE:-podman}"
 rootless="${CI_LOCAL_PODMAN_ROOTLESS:-no}"
 home="${CI_LOCAL_HOME:-${HOME}/.run-ci-local}"
+
+if [ "${CI_LOCAL_RUNTIME}" == docker ] && [ "$1" != run ]; then
+  exec "${engine}" "$@"
+fi
 
 case "$1" in
   run)
     shift
     args=()
+    tmp="$(mktemp -d "${CI_LOCAL_TMP}/XXXXXX")" && chmod 1777 "${tmp}" || exit 1
+    # The dtests check /.dockerenv before cleaning up nodes. Their sync would flush the whole host.
+    args+=(--init -v "${tmp}:/tmp" -v "${CI_LOCAL_TMP%/*}/dockerenv:/.dockerenv:ro"
+           -v "${CI_LOCAL_TMP%/*}/nosync:/usr/bin/sync:ro")
     for a in "$@"; do
       if [[ "${a}" == --cpus=* ]] && [ -n "${CI_LOCAL_CPUS:-}" ]; then
         args+=("--cpus=${CI_LOCAL_CPUS}")
@@ -48,10 +56,10 @@ case "$1" in
     detached=""
     for a in "${args[@]}"; do [ "${a}" == "-d" ] || [ "${a}" == "--detach" ] && detached=1; done
     if [ -z "${detached}" ] || [ -z "${CI_LOCAL_CONTAINERS:-}" ]; then
-      exec "${podman}" run "${args[@]}"
+      exec "${engine}" run "${args[@]}"
     fi
     # the id of a detached container, for job.sh to stop it when the cell ends
-    id="$("${podman}" run "${args[@]}")"
+    id="$("${engine}" run "${args[@]}")"
     rc=$?
     [ -n "${id}" ] && echo "${id}" && echo "${id##*$'\n'}" >> "${CI_LOCAL_CONTAINERS}"
     exit ${rc}
@@ -70,7 +78,7 @@ case "$1" in
     mkdir -p "${home}/locks"
     exec {lock}>"${home}/locks/build-$(echo "${tag:-none}" | tr '/:' '__').lock"
     flock "${lock}"
-    if [ -n "${tag}" ] && "${podman}" image exists "${tag}" {lock}>&- 2>/dev/null ; then
+    if [ -n "${tag}" ] && "${engine}" image exists "${tag}" {lock}>&- 2>/dev/null ; then
       echo "image ${tag} was built by another cell"
       exit 0
     fi
@@ -90,7 +98,7 @@ case "$1" in
       fi
     done
     # podman build leaves helper processes behind that would inherit, and keep, the lock
-    "${podman}" build "${args[@]}" {lock}>&- &
+    "${engine}" build "${args[@]}" {lock}>&- &
     build_pid=$!
     trap 'kill -TERM ${build_pid} 2>/dev/null' TERM INT HUP
     wait ${build_pid}; rc=$?
@@ -100,12 +108,12 @@ case "$1" in
     ;;
   info)
     shift
-    "${podman}" info "$@"
+    "${engine}" info "$@"
     rc=$?
-    [ $# -eq 0 ] && echo " CPUs: $("${podman}" info --format '{{.Host.CPUs}}')"
+    [ $# -eq 0 ] && echo " CPUs: $("${engine}" info --format '{{.Host.CPUs}}')"
     exit ${rc}
     ;;
   *)
-    exec "${podman}" "$@"
+    exec "${engine}" "$@"
     ;;
 esac

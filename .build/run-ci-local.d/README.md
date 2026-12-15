@@ -295,8 +295,12 @@ machine or whose cell runs on a host is never removed.
 
 ## Podman
 
-The runtime is detected on each host, or given in the hosts file.  On docker the `.build/docker` scripts
-run unchanged.  On podman, `remote/podman/docker` stands in for `docker`:
+The runtime is detected on each host, or given in the hosts file.  For both runtimes,
+`remote/podman/docker` adds `--init` to reap orphaned processes and mounts an empty `/.dockerenv` so
+the python dtests clean up nodes between tests.  It makes `sync` a no-op in the container because
+it would flush the whole host.  Each container gets its own `/tmp` under the cell's job directory.
+
+On podman the wrapper also makes these changes.
 
 - rootless podman: `run` gets `--userns=keep-id --passwd=false`, so the container user that
   `_create_user.sh` makes with the host's uid is the host user, and the build directory it writes stays

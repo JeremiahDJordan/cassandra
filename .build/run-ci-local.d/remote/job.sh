@@ -635,6 +635,7 @@ echo "run-ci-local: ${cell} on $(hostname) units=${units} start=$(date -u +%FT%T
 
 # a runner whose attempt is no longer the latest leaves the cell's files to the latest
 finish() {
+  export PATH="${original_path:-${PATH}}"
   cd /
   latest_attempt "${label}" "${cell}" "${attempt}" || exit 0
   echo "$1" > "${jd}/out/rc"
@@ -660,14 +661,19 @@ echo "run-ci-local: container runtime ${runtime}$([ "${rootless}" == "yes" ] && 
 # a cell never asks for more cpus than the host has
 host_cpus="$(nproc)"
 cpus=$(( units < host_cpus ? units : host_cpus ))
-if [ "${runtime}" == "podman" ]; then
-  # .build/docker/*.sh call `docker`: the podman/docker wrapper next to this script translates
-  export PATH="${bin_dir}/podman:${PATH}"
-  export CI_LOCAL_HOME="${home}"
-  export CI_LOCAL_PODMAN_ROOTLESS="${rootless}"
-  export CI_LOCAL_CPUS="${cpus}"
-  export CI_LOCAL_CONTAINERS="${jd}.containers"
-fi
+export CI_LOCAL_ENGINE="$(command -v "${runtime}")"
+export CI_LOCAL_RUNTIME="${runtime}"
+export CI_LOCAL_HOME="${home}"
+export CI_LOCAL_PODMAN_ROOTLESS="${rootless}"
+export CI_LOCAL_CPUS="${cpus}"
+export CI_LOCAL_CONTAINERS="${jd}.containers"
+export CI_LOCAL_TMP="${jd}/tmp"
+mkdir -p "${CI_LOCAL_TMP}"
+: > "${jd}/dockerenv"
+printf '#!/bin/sh\nexit 0\n' > "${jd}/nosync"
+chmod 755 "${jd}/nosync"
+original_path="${PATH}"
+export PATH="${bin_dir}/podman:${PATH}"
 # containers otherwise get every core of the host, see .build/docker/run-tests.sh
 export docker_cpus="${cpus}"
 export m2_dir="${ws}/build/m2"
@@ -745,6 +751,7 @@ case "${KIND}" in
     rc=2
     ;;
 esac
+export PATH="${original_path}"
 end_ts=$(date +%s)
 echo "run-ci-local: end rc=${rc} duration_s=$((end_ts - start_ts)) end=$(date -u +%FT%TZ)" >> "${stage_log}"
 if [ "${rc}" == "124" ] || [ "${rc}" == "137" ]; then

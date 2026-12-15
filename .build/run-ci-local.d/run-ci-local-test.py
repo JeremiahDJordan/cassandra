@@ -790,8 +790,10 @@ class TestJobScript(unittest.TestCase):
         self.assertIn("container runtime docker", log)
         self.assertRegex(log, r"args 11 m2_dir=\S+/cassandra/build/m2 cpus=2 jdk=11")
         self.assertEqual("0\n", result["out/rc"])
-        # no wrapper for docker
-        self.assertIn("docker run --cpus=32 image", runtime.calls.read_text())
+        calls = runtime.calls.read_text()
+        self.assertRegex(calls, r"docker run --init -v \S+/jobs/c/tmp/\w+:/tmp .* --cpus=2 image")
+        self.assertIn("/dockerenv:/.dockerenv:ro", calls)
+        self.assertIn("/nosync:/usr/bin/sync:ro", calls)
         self.assertFalse((self.home / "runs/l/jobs/c").exists())
         self.assertEqual("docker", (self.home / "runs/l/jobs/c.runtime").read_text().strip())
 
@@ -804,7 +806,7 @@ class TestJobScript(unittest.TestCase):
         self.assertIn("container runtime podman (rootless)", result["out/stage.log"])
         self.assertIn(" CPUs: 16", result["out/stage.log"])
         calls = runtime.calls.read_text()
-        self.assertIn("podman run --userns=keep-id --passwd=false --cpus=2 -d image", calls)
+        self.assertRegex(calls, r"podman run --userns=keep-id --passwd=false --init .* --cpus=2 -d image")
         build = [line for line in calls.splitlines() if line.startswith("podman build")]
         self.assertEqual(1, len(build))
         self.assertNotIn("--load", build[0])
@@ -954,6 +956,7 @@ class TestJobScript(unittest.TestCase):
         (run_dir / "jobs/c.env").write_text(env)
         self.assertEqual(78, self.run_job(runtime, "start", "l", "c", "1", OWNER, "a1", SESSION).returncode)
         self.assertEqual(0, self.run_job(runtime, "start", "l", "c", "1", OWNER, "a1", other).returncode)
+        self.wait_for(lambda: self.run_job(runtime, "status", "l", "c", "a1").stdout.strip() == "done 0")
 
     def test_kill_waits_for_the_cells_and_discards_what_they_left(self):
         runtime = StubRuntime(self.tmp / "bin")
@@ -1325,6 +1328,7 @@ class TestLocalRun(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.runtime = StubRuntime(self.tmp / "stub-bin")
+        write_executable(self.runtime.directory / "uname", '#!/bin/sh\necho x86_64\n')
         self.config = self.tmp / "run-ci-local.conf"
         self.config.write_text("")
         environment = patch.dict(os.environ, {"PATH": self.runtime.env()["PATH"],
