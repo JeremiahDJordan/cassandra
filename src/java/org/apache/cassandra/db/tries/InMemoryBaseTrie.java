@@ -1647,6 +1647,7 @@ public abstract class InMemoryBaseTrie<T, C extends Cursor<T>, Q extends BaseTri
 
     private <R> void putSingleton(ApplyState<T> state, ByteSource key, R contentBeforeBranch, R contentAfterBranch, final UpsertTransformer<T, R> transformer) throws TrieSpaceExhaustedException
     {
+        assert state.currentDepth == -1 : "State is not empty for putSingleton. Concurrent trie modification?";
         int node = root;
         // descend along the key
         state.maybeAllocateData();
