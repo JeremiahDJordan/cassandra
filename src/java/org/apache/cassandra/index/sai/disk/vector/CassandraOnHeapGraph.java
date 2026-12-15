@@ -138,11 +138,20 @@ public class CassandraOnHeapGraph<T> implements Accountable
     private final ThreadLocal<GraphSearcherAccessManager> searchers;
 
     private final boolean writeNvq;
+    private final Version version;
 
     /**
      * @param forSearching if true, vectorsByKey will be initialized and populated with vectors as they are added
      */
     public CassandraOnHeapGraph(IndexContext context, boolean forSearching, Memtable memtable)
+    {
+        this(context, forSearching, memtable, context.version());
+    }
+
+    /**
+     * @param version the version whose graph options and jvector file format the graph is built and written with
+     */
+    public CassandraOnHeapGraph(IndexContext context, boolean forSearching, Memtable memtable, Version version)
     {
         this.source = memtable == null
                       ? "null"
@@ -167,17 +176,18 @@ public class CassandraOnHeapGraph<T> implements Accountable
         vectorsByKey = forSearching ? new NonBlockingHashMap<>() : null;
         invalidVectorBehavior = forSearching ? InvalidVectorBehavior.FAIL : InvalidVectorBehavior.IGNORE;
 
-        int jvectorVersion = context.version().onDiskFormat().jvectorFileFormatVersion();
+        this.version = version;
+        int jvectorVersion = version.onDiskFormat().jvectorFileFormatVersion();
         // Assume true until we observe otherwise.
         allVectorsAreUnitLength = true;
 
         // NVQ is only written during compaction to save on compute costs
-        writeNvq = JVectorVersionUtil.shouldWriteNVQ(dimension, context.version()) && !forSearching;
+        writeNvq = JVectorVersionUtil.shouldWriteNVQ(dimension, version) && !forSearching;
 
         // This is only a warning since it's not a fatal error to write without hierarchy
         if (indexConfig.isHierarchyEnabled() && jvectorVersion < 4)
-            logger.warn("Hierarchical graphs configured but node configured with V3OnDiskFormat.JVECTOR_VERSION {}. " +
-                        "Skipping setting for {}", jvectorVersion, indexConfig.getIndexName());
+            logger.warn("Hierarchical graphs configured but SAI version {} writes JVector format {}. " +
+                        "Skipping setting for {}", version, jvectorVersion, indexConfig.getIndexName());
 
         builder = new GraphIndexBuilder(vectorValues,
                                         similarityFunction,
@@ -412,6 +422,8 @@ public class CassandraOnHeapGraph<T> implements Accountable
 
     public SegmentMetadata.ComponentMetadataMap flush(IndexComponents.ForWrite perIndexComponents) throws IOException
     {
+        assert perIndexComponents.version().equals(version) : String.format("graph built for version %s flushed into components of version %s",
+                                                                            version, perIndexComponents.version());
         int nInProgress = builder.insertsInProgress();
         assert nInProgress == 0 : String.format("Attempting to write graph while %d inserts are in progress", nInProgress);
         assert nextOrdinal.get() == builder.getGraph().size() : String.format("nextOrdinal %d != graph size %d -- ordinals should be sequential",
@@ -423,7 +435,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
         // compute the remapping of old ordinals to new (to fill in holes from deletion and/or to create a
         // closer correspondance to rowids, simplifying postings lookups later)
         V5VectorPostingsWriter.RemappedPostings remappedPostings;
-        if (V5OnDiskFormat.writeV5VectorPostings(perIndexComponents.version()))
+        if (V5OnDiskFormat.writeV5VectorPostings(version))
         {
             // remove postings corresponding to marked-deleted vectors
             var it = postingsMap.entrySet().iterator();
@@ -442,7 +454,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
             deletedOrdinals.stream().parallel().forEach(builder::markNodeDeleted);
             deletedOrdinals.clear();
             builder.cleanup();
-            remappedPostings = V5VectorPostingsWriter.remapForMemtable(postingsMap, perIndexComponents.version());
+            remappedPostings = V5VectorPostingsWriter.remapForMemtable(postingsMap, version);
         }
         else
         {
@@ -466,17 +478,17 @@ public class CassandraOnHeapGraph<T> implements Accountable
             SAICodecUtils.writeHeader(postingsOutput);
 
             // Write fused unless we don't meet some criteria (will be determined in the writePQ method)
-            boolean writeFusedPQ = JVectorVersionUtil.shouldWriteFused(perIndexComponents.version());
+            boolean writeFusedPQ = JVectorVersionUtil.shouldWriteFused(version);
 
             // compute and write PQ
             long pqOffset = pqOutput.getFilePointer();
-            var compressor = writePQ(pqOutput.asSequentialWriter(), remappedPostings, perIndexComponents.context(), writeFusedPQ);
+            var compressor = writePQ(pqOutput.asSequentialWriter(), remappedPostings, perIndexComponents.context(), version, writeFusedPQ);
             long pqLength = pqOutput.getFilePointer() - pqOffset;
 
             // write postings
             long postingsOffset = postingsOutput.getFilePointer();
             long postingsPosition;
-            if (V5OnDiskFormat.writeV5VectorPostings(perIndexComponents.version()))
+            if (V5OnDiskFormat.writeV5VectorPostings(version))
             {
                 assert deletedOrdinals.isEmpty(); // V5 format does not support recording deleted ordinals
                 postingsPosition = new V5VectorPostingsWriter<T>(remappedPostings)
@@ -496,11 +508,11 @@ public class CassandraOnHeapGraph<T> implements Accountable
             // ProductQuantization.
             NVQuantization nvq = writeNvq ? NVQuantization.compute(vectorValues, NUM_SUB_VECTORS) : null;
 
-            try (var indexWriter = createIndexWriter(indexFile, termsOffset, perIndexComponents.context(), ordinalMapper, compressor, nvq);
+            try (var indexWriter = createIndexWriter(indexFile, termsOffset, perIndexComponents.context(), version, ordinalMapper, compressor, nvq);
                  var view = builder.getGraph().getView())
             {
                 indexWriter.getOutput().seek(indexFile.length()); // position at the end of the previous segment before writing our own header
-                SAICodecUtils.writeHeader(SAICodecUtils.toLuceneOutput(indexWriter.getOutput()), perIndexComponents.version());
+                SAICodecUtils.writeHeader(SAICodecUtils.toLuceneOutput(indexWriter.getOutput()), version);
                 assert indexWriter.getOutput().position() == termsOffset : "termsOffset " + termsOffset + " != " + indexWriter.getOutput().position();
 
                 // write the graph
@@ -520,15 +532,15 @@ public class CassandraOnHeapGraph<T> implements Accountable
         }
     }
 
-    private OnDiskGraphIndexWriter createIndexWriter(File indexFile, long termsOffset, IndexContext context, OrdinalMapper ordinalMapper, VectorCompressor<?> compressor, NVQuantization nvq) throws IOException
+    private OnDiskGraphIndexWriter createIndexWriter(File indexFile, long termsOffset, IndexContext context, Version version, OrdinalMapper ordinalMapper, VectorCompressor<?> compressor, NVQuantization nvq) throws IOException
     {
         var indexWriterBuilder = new OnDiskGraphIndexWriter.Builder(builder.getGraph(), indexFile.toPath())
             .withStartOffset(termsOffset)
-            .withVersion(context.version().onDiskFormat().jvectorFileFormatVersion())
+            .withVersion(version.onDiskFormat().jvectorFileFormatVersion())
             .withMapper(ordinalMapper)
             .with(nvq != null ? new NVQ(nvq) : new InlineVectors(vectorValues.dimension()));
 
-        if (compressor instanceof ProductQuantization && JVectorVersionUtil.shouldWriteFused(context.version()))
+        if (compressor instanceof ProductQuantization && JVectorVersionUtil.shouldWriteFused(version))
             indexWriterBuilder.with(new FusedPQ(context.getIndexWriterConfig().getAnnMaxDegree(), (ProductQuantization) compressor));
 
         return indexWriterBuilder.build();
@@ -625,7 +637,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
         }
     }
 
-    private VectorCompressor<?> writePQ(SequentialWriter writer, V5VectorPostingsWriter.RemappedPostings remapped, IndexContext indexContext, boolean writeFusedPQ) throws IOException
+    private VectorCompressor<?> writePQ(SequentialWriter writer, V5VectorPostingsWriter.RemappedPostings remapped, IndexContext indexContext, Version version, boolean writeFusedPQ) throws IOException
     {
         var preferredCompression = sourceModel.compressionProvider.apply(vectorValues.dimension());
 
@@ -649,18 +661,18 @@ public class CassandraOnHeapGraph<T> implements Accountable
         }
 
         var actualType = compressor == null ? CompressionType.NONE : preferredCompression.type;
-        writePqHeader(writer, allVectorsAreUnitLength, actualType, indexContext.version());
+        writePqHeader(writer, allVectorsAreUnitLength, actualType, version);
         if (actualType == CompressionType.NONE)
             return null;
 
         if (writeFusedPQ)
         {
-            compressor.write(writer, indexContext.version().onDiskFormat().jvectorFileFormatVersion());
+            compressor.write(writer, version.onDiskFormat().jvectorFileFormatVersion());
             return compressor;
         }
 
         // save (outside the synchronized block, this is io-bound not CPU)
-        cv.write(writer, indexContext.version().onDiskFormat().jvectorFileFormatVersion());
+        cv.write(writer, version.onDiskFormat().jvectorFileFormatVersion());
         return null; // Don't need compressor in this case
     }
 
