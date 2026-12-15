@@ -1099,6 +1099,9 @@ public class BufferPool
         @VisibleForTesting
         void unsafeRecycle(boolean forceEvicted)
         {
+            // return the tiny chunks to the chunks they were carved from first; a tiny chunk is recycled only when evicted
+            if (tinyPool != null)
+                tinyPool.unsafeRecycle(true);
             chunks.unsafeRecycle(forceEvicted);
         }
 
