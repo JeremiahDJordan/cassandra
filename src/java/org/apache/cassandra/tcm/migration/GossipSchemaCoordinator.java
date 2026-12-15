@@ -86,6 +86,7 @@ import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
@@ -797,14 +798,21 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
     }
 
     /**
-     * Whether this node exchanges schema with {@code endpoint}: a node of a DataStax release from 5.0 on, whose schema
-     * tables have the layout of this node's until the first epoch. A DataStax 4.0 node has no column_masks table and
-     * can't read schema mutations that change it; DataStax 5.0 exchanges no schema with it either.
+     * Whether this node exchanges schema with {@code endpoint}. DataStax nodes from 5.0 on exchange schema,
+     * as do Apache Cassandra 5.0 nodes while this node keeps their schema table layouts. DataStax 4.0 has no
+     * column_masks table and cannot read schema mutations that change it. DataStax 5.0 exchanges no schema
+     * with it either.
      */
     public static boolean exchangesSchemaWith(InetAddressAndPort endpoint)
     {
-        MessagingService messaging = MessagingService.instance();
-        return messaging.versions.knows(endpoint) && MessagingService.isDataStax50OrLater(messaging.versions.getRaw(endpoint));
+        Integer version = MessagingService.instance().versions.getRawIfKnown(endpoint);
+        return version != null && exchangesSchemaWith(version);
+    }
+
+    private static boolean exchangesSchemaWith(int version)
+    {
+        return MessagingService.isDataStax50OrLater(version)
+               || (version == MessagingService.VERSION_50 && SchemaKeyspace.layoutMode() == StorageCompatibilityMode.CASSANDRA_5);
     }
 
     /**
@@ -812,8 +820,8 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
      */
     private static boolean isEarlierRelease(InetAddressAndPort endpoint)
     {
-        MessagingService messaging = MessagingService.instance();
-        return exchangesSchemaWith(endpoint) && !MessagingService.isVersion60OrLater(messaging.versions.getRaw(endpoint));
+        Integer version = MessagingService.instance().versions.getRawIfKnown(endpoint);
+        return version != null && exchangesSchemaWith(version) && !MessagingService.isVersion60OrLater(version);
     }
 
     private boolean shouldPullImmediately()
@@ -903,7 +911,9 @@ public class GossipSchemaCoordinator implements IEndpointStateChangeSubscriber
     {
         FutureTask<Void> task = new FutureTask<>(() -> pullSchema(endpoint, new Callback(endpoint, info)));
 
-        if (shouldPullImmediately())
+        // An earlier release may never push to us. Pull its changes and send it any it missed without
+        // waiting for the migration delay.
+        if (isEarlierRelease(endpoint) || shouldPullImmediately())
         {
             if (lastPullFailures.contains(endpoint))
                 ScheduledExecutors.nonPeriodicTasks.schedule(() -> submitToMigrationIfNotShutdown(task), PULL_BACKOFF_INTERVAL_MS, TimeUnit.MILLISECONDS);

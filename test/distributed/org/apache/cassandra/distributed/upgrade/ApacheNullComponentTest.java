@@ -24,6 +24,7 @@ import org.junit.Test;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.Versions.Version;
 
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
@@ -87,6 +88,7 @@ public class ApacheNullComponentTest extends ApacheMixedClusterTestBase
             createSchema(cluster, 2);
             write(cluster.get(from));
             cluster.get(from).flush(KEYSPACE);
+            ClusterUtils.awaitGossipSchemaMatch(cluster);
             cluster.get(to).nodetoolResult("rebuild", "dc0").asserts().success();
             for (int i = 0; i < VALUES.length; i++)
             {
@@ -108,17 +110,17 @@ public class ApacheNullComponentTest extends ApacheMixedClusterTestBase
 
     private static void createSchema(UpgradeableCluster cluster, int rf)
     {
-        schemaChange(cluster, KEYSPACE, withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': " + rf + '}'));
-        schemaChange(cluster, KEYSPACE, withKeyspace("CREATE TYPE %s.udt (a int, b int, c int)"));
+        cluster.schemaChange(withKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': " + rf + '}'));
+        cluster.schemaChange(withKeyspace("CREATE TYPE %s.udt (a int, b int, c int)"));
         for (int i = 0; i < VALUES.length; i++)
         {
             for (String order : ORDERS)
-                schemaChange(cluster, KEYSPACE, withKeyspace("CREATE TABLE %s.t" + i + order + " (pk int, ck " + VALUES[i][0] + ", c int, v int, " +
+                cluster.schemaChange(withKeyspace("CREATE TABLE %s.t" + i + order + " (pk int, ck " + VALUES[i][0] + ", c int, v int, " +
                                                              "PRIMARY KEY (pk, ck, c)) WITH CLUSTERING ORDER BY (ck " + order + ", c ASC)"));
         }
-        schemaChange(cluster, KEYSPACE, withKeyspace("CREATE TABLE %s.idx (pk int, c int, v frozen<tuple<int, int, int>>, i int, PRIMARY KEY (pk, c))"));
-        schemaChange(cluster, KEYSPACE, withKeyspace("CREATE INDEX idx_v ON %s.idx (v) USING 'legacy_local_table'"));
-        schemaChange(cluster, KEYSPACE, withKeyspace("CREATE INDEX idx_i ON %s.idx (i) USING 'legacy_local_table'"));
+        cluster.schemaChange(withKeyspace("CREATE TABLE %s.idx (pk int, c int, v frozen<tuple<int, int, int>>, i int, PRIMARY KEY (pk, c))"));
+        cluster.schemaChange(withKeyspace("CREATE INDEX idx_v ON %s.idx (v) USING 'legacy_local_table'"));
+        cluster.schemaChange(withKeyspace("CREATE INDEX idx_i ON %s.idx (i) USING 'legacy_local_table'"));
     }
 
     private static void write(IUpgradeableInstance node)

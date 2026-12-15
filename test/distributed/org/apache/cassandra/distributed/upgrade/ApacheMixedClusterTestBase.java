@@ -17,21 +17,20 @@
 package org.apache.cassandra.distributed.upgrade;
 
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
+import java.lang.management.ManagementFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
-import java.util.regex.Pattern;
 
 import org.apache.cassandra.distributed.UpgradeableCluster;
-import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IUpgradeableInstance;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.impl.AbstractCluster;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
 import org.apache.cassandra.distributed.shared.Versions.Version;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.MIGRATION_DELAY;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_APACHE_DTEST_JAR_DIR;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
@@ -46,8 +45,6 @@ import static org.awaitility.Awaitility.await;
 public abstract class ApacheMixedClusterTestBase extends UpgradeTestBase
 {
     protected static final Version CURRENT = AbstractCluster.CURRENT_VERSION;
-
-    private static final Pattern TABLE_OPTIONS = Pattern.compile("\\) WITH (CLUSTERING ORDER BY \\([^)]*\\))?.*", Pattern.DOTALL);
 
     /**
      * The Apache Cassandra version of the dtest jar in the configured directory.
@@ -65,6 +62,7 @@ public abstract class ApacheMixedClusterTestBase extends UpgradeTestBase
     {
         UpgradeableCluster cluster = UpgradeableCluster.build(1)
                                                        .withVersion(versions[0])
+                                                       .withSharedClasses(DataStaxUpgradeTestBase.SHARED_CLASSES)
                                                        .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(maxNodes))
                                                        .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(maxNodes, "dc0", "rack0"))
                                                        .withConfig(config -> {
@@ -81,9 +79,18 @@ public abstract class ApacheMixedClusterTestBase extends UpgradeTestBase
             cluster.bootstrap(config, versions[i]);
         }
         cluster.startup();
+        // The harness records the negotiated minimum. Apache decides whom to push to by the advertised version.
+        ClusterUtils.recordOwnMessagingVersions(cluster);
         for (int i = 0; i < versions.length; i++)
             checkMode(cluster.get(i + 1), versions[i]);
         return cluster;
+    }
+
+    /** Young JVMs pull immediately from every peer. Exercise schema exchange after that startup window. */
+    protected static void awaitMigrationDelay()
+    {
+        int delay = MIGRATION_DELAY.getInt();
+        await().atMost(delay + 5000L, TimeUnit.MILLISECONDS).until(() -> ManagementFactory.getRuntimeMXBean().getUptime() >= delay);
     }
 
     /**
@@ -96,55 +103,9 @@ public abstract class ApacheMixedClusterTestBase extends UpgradeTestBase
         config.set("auto_bootstrap", true);
         IUpgradeableInstance instance = cluster.bootstrap(config, version);
         instance.startup(cluster);
+        ClusterUtils.recordOwnMessagingVersions(cluster);
         checkMode(instance, version);
         return instance;
-    }
-
-    /**
-     * Runs a schema statement on node 1 and waits until every node has the same definition of {@code keyspace} in its
-     * schema, apart from table options and {@code frozen<>}, which the two kinds of node don't all print alike. Unlike
-     * {@link UpgradeableCluster#schemaChange(String)} it doesn't wait for equal schema versions, which nodes of this
-     * build and Apache nodes don't compute alike.
-     */
-    protected static void schemaChange(UpgradeableCluster cluster, String keyspace, String query)
-    {
-        cluster.coordinator(1).execute(query, ConsistencyLevel.ALL);
-        await().atMost(1, TimeUnit.MINUTES)
-               .until(() -> cluster.stream().allMatch(instance -> describe(instance, keyspace).equals(describe(cluster.get(1), keyspace))));
-    }
-
-    private static List<String> describe(IUpgradeableInstance instance, String keyspace)
-    {
-        // DESCRIBE reads the schema a node has loaded, not the schema tables, which it writes first
-        List<String> statements = new ArrayList<>();
-        for (Object[] row : instance.executeInternal("DESCRIBE SCHEMA"))
-        {
-            if (row[0].equals(keyspace))
-                statements.add(withoutFrozen(TABLE_OPTIONS.matcher((String) row[3]).replaceFirst(")$1")));
-        }
-        return statements;
-    }
-
-    /**
-     * Removes the {@code frozen<>} around types, which this build leaves out in some places where Apache prints it, such as
-     * around tuples.
-     */
-    private static String withoutFrozen(String statement)
-    {
-        StringBuilder builder = new StringBuilder(statement);
-        for (int start = builder.indexOf("frozen<"); start >= 0; start = builder.indexOf("frozen<", start))
-        {
-            int end = start + "frozen<".length();
-            for (int depth = 0; depth > 0 || builder.charAt(end) != '>'; end++)
-            {
-                if (builder.charAt(end) == '<')
-                    depth++;
-                else if (builder.charAt(end) == '>')
-                    depth--;
-            }
-            builder.deleteCharAt(end).delete(start, start + "frozen<".length());
-        }
-        return builder.toString();
     }
 
     /**

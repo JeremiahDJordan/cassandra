@@ -490,6 +490,10 @@ Upgrading
       release refuses to start a decommission or move while another node joins, leaves or moves. With the default
       range-movement settings, as on DataStax 5.0, it also refuses a bootstrap or replacement then; the joining node
       skips that check when started with -Dcassandra.consistent.rangemovement=false.
+      During an upgrade from Apache Cassandra 5.0, nodes of this release pull schema changes made on Apache
+      nodes and push their own changes to them. A returning Apache node that missed a change gets the whole
+      schema. Wait for a single schema version in `nodetool describecluster` before using a change or starting
+      a bootstrap or replacement. Keep a donor with the agreed schema up while the new node joins.
       While a keyspace uses transient replication, nodes of this release refuse to bootstrap, replace, decommission,
       move or start a removal, as they follow pending transient replicas as full replicas until then; don't make these
       changes from DataStax 5.0 nodes either. Complete a removal in progress with `nodetool removenode --force
