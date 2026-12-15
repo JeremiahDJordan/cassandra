@@ -19,7 +19,6 @@
 package org.apache.cassandra.distributed.upgrade;
 
 import java.util.List;
-import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.stream.Stream;
 
@@ -80,11 +79,7 @@ public abstract class MixedModeTTLOverflowUpgradeTestBase extends UpgradeTestBas
                 .nodes(2)
                 .nodesToUpgradeOrdered(1, 2)
                 .upgradesToCurrentFrom(v40)
-                .runBeforeNodeRestart((cluster, node) -> {
-                    cluster.get(node).config().set("storage_compatibility_mode", StorageCompatibilityMode.CASSANDRA_4.toString());
-                    // CASSANDRA_4 refuses bti
-                    cluster.get(node).config().set("sstable", Map.of("selected_format", "big"));
-                })
+                .runBeforeNodeRestart((cluster, node) -> cluster.get(node).config().set("storage_compatibility_mode", StorageCompatibilityMode.CASSANDRA_4.toString()))
                 .setup(cluster -> {
                     createTables(cluster);
                     verify(Step.NODE1_PREV_NODE2_PREV, cluster, true);

@@ -59,6 +59,7 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.DataResurrectionCheck.Heartbeat;
 import org.apache.cassandra.utils.Clock;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.util.Collections.singletonList;
 
@@ -68,6 +69,7 @@ import static org.apache.cassandra.io.util.FileUtils.createTempFile;
 import static org.apache.cassandra.service.DataResurrectionCheck.HEARTBEAT_FILE_CONFIG_PROPERTY;
 import static org.apache.cassandra.service.StartupChecks.StartupCheckType.check_data_resurrection;
 
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -387,6 +389,26 @@ public class StartupChecksTest
             DatabaseDescriptor.getGuardrailsConfig().setInSelectCartesianProductThreshold(DatabaseDescriptor.getGuardrailsConfig().getInSelectCartesianProductWarnThreshold(), in_select_cartesian_product_failure_threshold);
             DatabaseDescriptor.getGuardrailsConfig().setPartitionKeysInSelectThreshold(DatabaseDescriptor.getGuardrailsConfig().getPartitionKeysInSelectWarnThreshold(), partition_keys_in_select_failure_threshold);
             DatabaseDescriptor.getGuardrailsConfig().setWriteConsistencyLevelsDisallowed(write_consistency_levels_disallowed);
+        }
+    }
+
+    @Test
+    public void yamlConfigNoBtiWarnInCassandra4() throws Exception
+    {
+        SSTableFormat<?, ?> selectedSSTableType = DatabaseDescriptor.getSelectedSSTableFormat();
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+            DatabaseDescriptor.setSelectedSSTableFormat(BigFormat.getInstance());
+            startupChecks = startupChecks.withTest(StartupChecks.checkYamlConfig);
+            startupChecks.verify(options);
+            assertFalse(testAppender.list.stream().anyMatch(event -> event.getFormattedMessage().contains("Trie-based SSTables (bti)")));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            DatabaseDescriptor.setSelectedSSTableFormat(selectedSSTableType);
         }
     }
 
