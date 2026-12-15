@@ -54,6 +54,7 @@ import org.apache.cassandra.utils.SimpleGraph;
 import static org.apache.cassandra.distributed.shared.Versions.Version;
 import static org.apache.cassandra.distributed.shared.Versions.find;
 import static org.apache.cassandra.utils.SimpleGraph.sortedVertices;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
 
 public class UpgradeTestBase extends DistributedTestBase
 {
@@ -348,6 +349,8 @@ public class UpgradeTestBase extends DistributedTestBase
                                 cluster.get(n).shutdown().get();
                                 triggerGC();
                                 cluster.get(n).setVersion(nextVersion);
+                                if (!nextVersion.version.isLowerThan(v50))
+                                    cluster.get(n).config().set("storage_compatibility_mode", CASSANDRA_4.toString());
                                 runBeforeNodeRestart.run(cluster, n);
                                 cluster.get(n).startup();
                                 runAfterNodeUpgrade.run(cluster, n);
