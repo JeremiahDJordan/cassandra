@@ -40,6 +40,7 @@ import org.apache.cassandra.dht.Murmur3Partitioner.LongToken;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
+import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -91,6 +92,21 @@ public class RepairMessageSerializationsTest extends CassandraTestBase
         msg = new ValidationRequest(jobDesc, GC_BEFORE, true);
         deserialized = serializeRoundTrip(msg, ValidationRequest.serializer);
         Assert.assertEquals(jobDesc, deserialized.desc);
+    }
+
+    @Test
+    public void testValidationRequestWithExpiredTombstones() throws IOException
+    {
+        RepairJobDesc desc = buildRepairJobDesc();
+        ValidationRequest keep = new ValidationRequest(desc, GC_BEFORE, true);
+        ValidationRequest purge = new ValidationRequest(desc, GC_BEFORE, false);
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_DS_21 })
+        {
+            Assert.assertThrows(IncompatibleMessagingVersionException.class,
+                                () -> ValidationRequest.serializer.serialize(keep, new DataOutputBuffer(), version));
+            Assert.assertFalse(serializeRoundTrip(purge, ValidationRequest.serializer, version).dontPurgeTombstones);
+        }
+        Assert.assertTrue(serializeRoundTrip(keep, ValidationRequest.serializer, MessagingService.VERSION_60).dontPurgeTombstones);
     }
 
     private RepairJobDesc buildRepairJobDesc()

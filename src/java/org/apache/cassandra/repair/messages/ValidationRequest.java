@@ -20,6 +20,7 @@ package org.apache.cassandra.repair.messages;
 import java.io.IOException;
 
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -73,6 +74,9 @@ public class ValidationRequest extends RepairMessage
     {
         public void serialize(ValidationRequest message, DataOutputPlus out, int version) throws IOException
         {
+            // A participant can restart and negotiate an earlier version after repair preparation.
+            if (message.dontPurgeTombstones && !MessagingService.isVersion60OrLater(version))
+                throw new IncompatibleMessagingVersionException("Cannot send --include-gcgs-expired-tombstones at messaging version " + version);
             RepairJobDesc.serializer.serialize(message.desc, out, version);
             out.writeInt(MessagingService.Version.supportsExtendedDeletionTime(version) ? CassandraUInt.fromLong(message.nowInSec) : (int) message.nowInSec);
             if (MessagingService.isVersion60OrLater(version))

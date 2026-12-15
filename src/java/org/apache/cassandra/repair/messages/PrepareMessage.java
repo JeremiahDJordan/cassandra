@@ -38,7 +38,10 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.streaming.PreviewKind;
+import org.apache.cassandra.tcm.ClusterMetadataService;
+import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 
 
@@ -121,6 +124,11 @@ public class PrepareMessage extends RepairMessage
     public static String mixedModeRefusal(int version)
     {
         if (ALLOW_MIXED_REPAIR || isSameMajorVersion(version))
+            return null;
+        // While rolling out of CASSANDRA_5, both nodes still use gossip and negotiate version 13.
+        if (version == MessagingService.VERSION_50
+            && UpgradeSourceRecord.atStartup() == StorageCompatibilityMode.CASSANDRA_5
+            && ClusterMetadataService.state() == ClusterMetadataService.State.GOSSIP)
             return null;
         return String.format(MIXED_MODE_ERROR, version, MessagingService.current_version);
     }

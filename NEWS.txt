@@ -746,6 +746,9 @@ Upgrading
       the memtable that file selects. To keep the skip-list memtable with the new file, change the `default`
       configuration to `inherits: skiplist`.
 
+    - Full and incremental repair can run between CASSANDRA_5 and Apache Cassandra 5.0 and during the
+      roll to UPGRADING. The repair option --include-gcgs-expired-tombstones requires a known 6.0 messaging
+      version for every participant. Wait until all participants have left CASSANDRA_5 to use it.
     - In CASSANDRA_5 a node advertises Apache Cassandra 5.0's messaging version 13 to every peer, including
       other nodes of this release. It refuses -Dds.current_messaging_version with any other value. The check
       for older nodes at startup uses the release in gossip to distinguish such a node from Apache Cassandra

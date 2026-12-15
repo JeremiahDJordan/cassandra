@@ -67,6 +67,7 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.RequestFailure;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.gms.ApplicationState;
+import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.gms.IEndpointStateChangeSubscriber;
@@ -721,9 +722,16 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
             if (isForcedRepair && !options.isIncremental() && !ctx.failureDetector().isAlive(neighbour))
                 continue;
 
-            String refusal = PrepareMessage.mixedModeRefusal(MessagingService.instance().versions.get(neighbour));
+            int version = MessagingService.instance().versions.get(neighbour);
+            String refusal = PrepareMessage.mixedModeRefusal(version);
             if (refusal != null)
                 failRepair(parentRepairSession, "Rejecting repair: " + refusal); // failRepair throws exception
+
+            if (options.dontPurgeTombstones() &&
+                (!MessagingService.isVersion60OrLater(MessagingService.current_version) ||
+                 (!neighbour.equals(ctx.broadcastAddressAndPort()) &&
+                  !DataStaxFeatureSupport.supports(neighbour, MessagingService::isVersion60OrLater, true))))
+                failRepair(parentRepairSession, "Rejecting repair: --include-gcgs-expired-tombstones requires every participant to run a 6.0 messaging version");
         }
 
         long repairedAt = getRepairedAt(options, isForcedRepair);

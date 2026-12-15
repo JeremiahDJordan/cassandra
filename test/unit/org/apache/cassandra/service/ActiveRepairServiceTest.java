@@ -108,6 +108,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.Mockito.when;
@@ -776,6 +777,17 @@ public class ActiveRepairServiceTest
             final String expected = "Endpoint not alive";
             assertTrue(String.format("Did not see expected '%s' message", expected), msg.contains(expected));
         }
+    }
+
+    @Test
+    public void testRepairIncludingExpiredTombstonesWithUnknownPeerVersion()
+    {
+        List<ColumnFamilyStore> tables = List.of(prepareColumnFamilyStore());
+        RepairOption options = opts(RepairOption.NO_TOMBSTONE_PURGING, "true");
+        MessagingService.instance().versions.reset(REMOTE);
+        RuntimeException failure = assertThrows(RuntimeException.class,
+                                                () -> instance().prepareForRepair(nextTimeUUID(), LOCAL, Set.of(REMOTE), options, false, tables));
+        assertTrue(failure.getMessage(), failure.getMessage().contains("--include-gcgs-expired-tombstones"));
     }
 
     @Test
