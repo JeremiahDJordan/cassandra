@@ -101,7 +101,7 @@ public abstract class BaseCompactionBench extends CQLTester
         if (size < 1)
             throw new IllegalArgumentException();
 
-        prepareServer();
+        setUpClass();
 
         String keyspaceName = createKeyspace("CREATE KEYSPACE %s with replication = " +
                 "{ 'class' : 'SimpleStrategy', 'replication_factor' : 1 }" +
@@ -151,7 +151,6 @@ public abstract class BaseCompactionBench extends CQLTester
         }
     }
 
-    // overridden by CompactionBenchmark
     public String compactionClass()
     {
         return SizeTieredCompactionStrategy.class.getSimpleName();
