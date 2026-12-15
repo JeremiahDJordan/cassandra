@@ -1624,6 +1624,34 @@ fi
         self.assertEqual({"localhost"}, {c["host"] for c in cells.values()})
         self.assertEqual(3, code)
 
+    def test_separate_build_jdk(self):
+        write_executable(self.src / ".build/docker/build-jars.sh",
+                         '#!/bin/sh\nmkdir -p build && echo "jar of jdk$1" > build/jar.txt\n')
+        write_executable(self.src / ".build/docker/check-code.sh", '#!/bin/sh\ncat build/jar.txt\n')
+        tests = self.src / ".build/docker/run-tests.sh"
+        tests.write_text(tests.read_text().replace("#!/bin/bash\n", "#!/bin/bash\ncat build/jar.txt\n", 1))
+        self.commit("jars of each jdk")
+        (self.tmp / "flaky").touch()
+        out, code = self.run_ci_local("run", "-l", "mixed", "--src", str(self.src), "-p", "custom",
+                                      "-e", "stress-test|lint", "-j", "17", "--build-jdk", "11", "--no-report")
+        self.assertEqual(3, code, out)
+        cells = json.loads((self.results / "mixed/state.json").read_text())["cells"]
+        stress = STRESS.replace("11", "17")
+        self.assertEqual({"jar_jdk11_amd64", "jar_jdk17_amd64", "lint_jdk17_amd64", stress}, set(cells))
+        for cell_id, jar in (("lint_jdk17_amd64", "jar of jdk17"), (stress, "jar of jdk11")):
+            with lzma.open(self.results / "mixed/cells" / cell_id / "attempt1/stage.log.xz", "rt") as handle:
+                self.assertIn(jar + "\n", handle.read())
+
+    def test_skip(self):
+        self.hosts.write_text("localhost 8 skip=test|stress-test\ndown 8 skip=stress-test\n")
+        real_command = run_ci_local.Host.command
+
+        def command(host, remote_command):
+            return ["false"] if host.name == "down" else real_command(host, remote_command)
+        with patch.object(run_ci_local.Host, "command", command), patch("run_ci_local.HOSTS_UNREACHABLE_SECONDS", 0), \
+                self.assertRaisesRegex(SystemExit, "no host for stress-test"):
+            self.run_stress("skip")
+
     def test_cells_go_to_hosts_large_enough(self):
         self.hosts.write_text("small 2\nlocalhost 8\n")
         self.remote_home = ".rcl"

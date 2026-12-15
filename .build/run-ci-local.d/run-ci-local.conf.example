@@ -29,6 +29,7 @@
 #profile_custom_regexp =
 #architecture = amd64
 #jdk =
+#build_jdk =
 #dtest_repository = https://github.com/apache/cassandra-dtest
 #dtest_branch = trunk
 

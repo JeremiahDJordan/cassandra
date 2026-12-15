@@ -451,6 +451,7 @@ class Cell:
             self.units = min(3, units)
         self.jdk, self.python, self.cython, self.split = jdk, python, cython, split
         self.arch = arch
+        self.base_jdk = jdk
         self.test_regexp = test_regexp
         self.kind = "jar" if step == "jar" else command["type"]
         self.splits = command["splits"]
@@ -481,7 +482,7 @@ class Cell:
     @property
     def base(self):
         """The stash of the jar stage the cell starts from, the Jenkinsfile's stash <arch>_<jdk>"""
-        return f"base-{self.arch}-jdk{self.jdk}.tar"
+        return f"base-{self.arch}-jdk{self.base_jdk}.tar"
 
     def env(self, timeout_factor, runtime, extra=None):
         values = dict(KIND=self.kind, STEP=self.step, SCRIPT=self.command.get("script", ""), JDK=self.jdk,
@@ -593,6 +594,7 @@ class Host:
         self.runtime = runtime
         self.arch = arch
         self.home = home
+        self.skip = None
         self.local = name == "localhost"
         self.remote = None
 
@@ -659,6 +661,8 @@ def load_hosts(path, remote_home):
                 host.runtime = field.split("=", 1)[1]
             elif re.fullmatch(r"arch=\w+", field):
                 host.arch = field.split("=", 1)[1]
+            elif field.startswith("skip=") and len(field) > 5:
+                host.skip = re.compile(python_regex(field[5:], f"{path}:{number}: skip"))
             elif field.startswith("home=") and len(field) > len("home="):
                 host.home = field.split("=", 1)[1]
             else:
@@ -668,6 +672,14 @@ def load_hosts(path, remote_home):
     if not hosts:
         raise ValueError(f"{path} lists no hosts")
     return hosts
+
+
+def skips(host, cell):
+    return bool(host.skip and host.skip.fullmatch(cell.step))
+
+
+def eligible_host(host, cell):
+    return (cell.kind == "report" or host.arch == cell.arch) and not skips(host, cell)
 
 
 def remote_version():
@@ -993,7 +1005,7 @@ CONFIG_SECTION = "run-ci-local"
 # the keys of the config file: the Jenkins parameters, fail_fast, and the tool's own settings
 CONFIG_KEYS = {name: str for name in JENKINS_PARAMETERS}
 CONFIG_KEYS.update(fail_fast=bool, hosts=str, remote_home=str, results_dir=str, maven_mirror=str, timeout_factor=int,
-                   report=bool, dtest_dir=str)
+                   report=bool, dtest_dir=str, build_jdk=str)
 # the tool's own settings, when neither the command line nor the config file sets them
 SETTING_DEFAULTS = {"remote_home": DEFAULT_REMOTE_HOME, "results_dir": str(CASSANDRA_DIR / "build" / "ci-local"),
                     "maven_mirror": "", "timeout_factor": 1, "report": True, "dtest_dir": "", "fail_fast": True}
@@ -1125,6 +1137,7 @@ class Run:
         self.properties = build_properties(self.src, args.maven_mirror)
         self.inputs = inputs_version(self.sha, self.properties)
         self.pipeline = read_pipeline(git_show(self.src, self.sha, ".jenkins/Jenkinsfile"))
+        self.resolve("build_jdk")
         for name in JENKINS_PARAMETERS[2:] + ("fail_fast",):
             self.resolve(name)
 
@@ -1144,7 +1157,7 @@ class Run:
             value = stored[name]
         elif name in self.config:
             value = self.config[name]
-        elif name in ("repository", "branch"):
+        elif name in ("repository", "branch", "build_jdk"):
             value = None
         elif name == "fail_fast":
             value = SETTING_DEFAULTS["fail_fast"]
@@ -1235,6 +1248,20 @@ class Run:
             selected = [c for c in cells if c.kind != "jar" and re.search(cells_regex, c.name)]
             needed = {(c.arch, c.jdk) for c in selected}
             cells = [c for c in cells if c.kind == "jar" and (c.arch, c.jdk) in needed] + selected
+        if p["build_jdk"]:
+            jdk = p["build_jdk"]
+            if jdk not in build_xml_property(build_xml, "java.supported").split(","):
+                raise SystemExit(f"--build-jdk {jdk} is not in build.xml's java.supported")
+            selected = [c for c in cells if c.kind != "jar"]
+            for cell in selected:
+                if cell.kind == "test":
+                    cell.base_jdk = jdk
+            needed = {(c.arch, c.base_jdk) for c in selected}
+            jars = []
+            for arch, base_jdk in sorted(needed):
+                source = next(c for c in cells if c.kind == "jar" and c.arch == arch)
+                jars.append(Cell("jar", source.command, source.cpus, base_jdk, source.python, source.cython, arch=arch))
+            cells = jars + selected
         if not cells:
             raise SystemExit("no cells to run")
         return cells
@@ -1572,7 +1599,7 @@ class Run:
             needed = [(self.stash / "src.tar", "src.tar", self.inputs)]
         else:
             version = self.state["stashes"].get(cell.base, "")
-            if not self.base_ready.get((cell.arch, cell.jdk)) or not version.startswith(self.inputs + "-"):
+            if not self.base_ready.get((cell.arch, cell.base_jdk)) or not version.startswith(self.inputs + "-"):
                 return None
             needed = [(self.stash / cell.base, cell.base, version)]
         if cell.command.get("python-dtest"):
@@ -1800,7 +1827,8 @@ class Run:
                         and self.state["stashes"].get(cell.base, "").startswith(self.inputs + "-")):
                     self.base_ready[(cell.arch, cell.jdk)] = True
                 elif cell_succeeded(self.state["cells"][cell.cell_id], "jar"):
-                    if any((c.arch, c.jdk) == (cell.arch, cell.jdk) and c.kind in ("build", "test") for c in pending):
+                    if any((c.arch, c.base_jdk) == (cell.arch, cell.jdk) and c.kind in ("build", "test")
+                           for c in pending):
                         # the stashes of a finished run are gone: build again
                         self.update(cell, status="not run", rc=None, done_attempts=0, last_done=None)
                         pending.append(cell)
@@ -1969,13 +1997,13 @@ class Run:
             with pending_lock:
                 # cells whose jar cell failed for good
                 dropped = [c for c in pending if c.kind not in ("jar", "report")
-                           and self.base_ready.get((c.arch, c.jdk)) is False]
+                           and self.base_ready.get((c.arch, c.base_jdk)) is False]
                 for cell in dropped:
                     pending.remove(cell)
                 waiting = list(pending)
             for cell in dropped:
                 not_run(cell)
-                log(f"NOT RUN {cell.name}: the jar cell of {cell.arch} jdk{cell.jdk} failed")
+                log(f"NOT RUN {cell.name}: the jar cell of {cell.arch} jdk{cell.base_jdk} failed")
             if not waiting and not running:
                 return
             # with fail fast, as the jar stage of the Jenkinsfile, every jar cell finishes before any other starts
@@ -1996,7 +2024,7 @@ class Run:
                                       f"{entry['attempt_id']} has stopped", "unstartable")
                     continue
                 waiting_since.setdefault(cell.cell_id, time.time())
-                hosts = [h for h in self.hosts if cell.kind == "report" or h.arch == cell.arch]
+                hosts = [h for h in self.hosts if eligible_host(h, cell)]
                 answering = [h for h in hosts if free[h.name][1]]
                 if not answering:
                     # a host that does not answer may come back: the cell waits, but not for ever
@@ -2177,6 +2205,11 @@ class Run:
             if missing:
                 raise SystemExit(f"no host for the {', '.join(missing)} cells; hosts: "
                                  f"{', '.join(f'{h} ({h.arch})' for h in self.hosts)}")
+
+        for cell in cells:
+            if not any(h.name not in self.excluded and (eligible_host(h, cell) or h.arch is None and not skips(h, cell))
+                       for h in self.hosts):
+                raise SystemExit(f"no host for {cell.name}")
 
     def clean_stashes(self):
         """
@@ -2527,6 +2560,7 @@ def argument_parser():
                      help="Regexp of steps for the custom profile.  Example: 'stress.*|jvm-dtest'")
     run.add_argument("--architecture", help="amd64, arm64 or all, as the Jenkins parameter.  Defaults to amd64.")
     run.add_argument("-j", "--jdk", help="Specify JDK version. Defaults to all JDKs the checkout supports.")
+    run.add_argument("--build-jdk", help="JDK to build the jar stage for test cells. Build steps keep their JDK.")
     run.add_argument("-d", "--dtest-repository", help="DTest repository URL.")
     run.add_argument("-k", "--dtest-branch", help="DTest repository branch.")
     run.add_argument("--dtest-dir", help="A local cassandra-dtest checkout to use, in place of a clone.")

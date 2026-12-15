@@ -17,7 +17,7 @@
 #
 # Hosts for .build/run-ci-local, one per line:
 #
-#   <ssh host> [<capacity>] [runtime=docker|podman] [arch=amd64|arm64] [home=<directory>]
+#   <ssh host> [<capacity>] [runtime=docker|podman] [arch=amd64|arm64] [home=<directory>] [skip=<regexp>]
 #
 # capacity is in units (see README.md), usually the host's core count.
 # It is shared by every driver that uses the host, and set when the host has none, else to its core count;

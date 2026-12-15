@@ -89,6 +89,7 @@ Jenkinsfile's `init` stage does, and keeps them in `state.json`.
 | `profile_custom_regexp` | `-e`, `--profile-custom-regexp` | `profile_custom_regexp` | empty; a Python regex, see below |
 | `architecture` | `--architecture` | `architecture` | the Jenkinsfile's first: `amd64` |
 | `jdk` | `-j`, `--jdk` | `jdk` | empty: every JDK of `build.xml` |
+| | `--build-jdk` | `build_jdk` | none: a test cell starts from the jar stage of its own JDK |
 | `dtest_repository` | `-d`, `--dtest-repository` | `dtest_repository` | the Jenkinsfile's: `https://github.com/apache/cassandra-dtest` |
 | `dtest_branch` | `-k`, `--dtest-branch` | `dtest_branch` | the Jenkinsfile's: `trunk` |
 | (`failFast: true`) | `--fail-fast`, `--no-fail-fast` | `fail_fast` | yes |
@@ -117,6 +118,9 @@ A hosts file lists the hosts, see [hosts.example](hosts.example).  The driver co
 mode, so keys must work without prompts, and runs every command with `bash -c`, whatever the login shell.
 `localhost` runs cells on this machine without ssh.  A host's architecture is detected, or given as
 `arch=amd64` or `arch=arm64`; cells run only on hosts of their architecture, and `run` stops when none has it.
+
+A host with `skip=microbench-test|test-burn` skips those two steps.  The regexp matches the
+whole step name.  Test steps, including `simulator-dtest`, run only on amd64 hosts.
 
 Every host keeps its state in `~/.run-ci-local/` (`--remote-home`, or `home=` on the host's line; a path
 without whitespace, absolute or relative to the remote home directory):
@@ -172,6 +176,9 @@ without whitespace, absolute or relative to the remote home directory):
 # some tests in every test step of the profile, with run-tests.sh -t in place of splits
 .build/run-ci-local run --label rerun --profile custom --profile-custom-regexp test \
     --test 'CompactionsTest|ScrubTest'
+
+# build the test tree on JDK 11 and run tests on JDK 17 (config key build_jdk)
+.build/run-ci-local run -l mixed -p custom -e test -j 17 --build-jdk 11
 
 # the build steps on arm64 hosts
 .build/run-ci-local run --label my-change --profile packaging --architecture arm64
@@ -337,6 +344,8 @@ Files a container leaves that the host user cannot remove are removed from a con
 - `benchmark: true` steps (`microbench`) need dedicated agents in Jenkins; here they share hosts like any cell.
 - With `--no-fail-fast`, the cells of the other architectures and JDKs run after a jar cell fails; in Jenkins
   a failed jar stage stops the pipeline.
+- `--build-jdk` runs the test cells of every JDK on the classes of one JDK's jar stage, and a host's `skip=`
+  leaves out steps by name; Jenkins has neither.
 - A host that has no image a script needs pulls it from the default registry, and builds it when that fails
   (`run-tests.sh` and `_docker_run.sh` do that); Jenkins first fetches them from the `apache.jfrog.io`
   registry.
