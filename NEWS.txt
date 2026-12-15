@@ -934,6 +934,12 @@ Upgrading
     - Two system properties control posting lists on internal nodes of Apache SAI numeric trees.
       -Dcassandra.sai.minimum_postings_leaves=64 sets the minimum number of leaves below a node.
       -Dcassandra.sai.postings_skip=3 selects every third level. Both values shown are the defaults.
+    - In CASSANDRA_5, nodetool import, nodetool refresh and entire-sstable streams refuse sstables that
+      Apache Cassandra 5.0 cannot read. Use big through "oa" or bti "da", Apache-compatible compression and
+      CRC32 checksums. An absent digest is allowed, as in Apache sstableloader streams. DataStax SAI files
+      are refused. The server log names the incompatible components. A failed import reports the directory,
+      and a failed stream reports the plan and table. In every mode, a session that receives both entire
+      sstables and partitions validates the attached indexes of the entire sstables.
     - A node reads the sstables of every version this release supports, up to big "p" ("pa", the version of Apache
       Cassandra 6.0) and bti "d" ("da", the version of Apache Cassandra 5.0), whatever version it writes, except for
       the big versions that the Apache releases of storage_compatibility_mode CASSANDRA_4 and CASSANDRA_5 don't read:

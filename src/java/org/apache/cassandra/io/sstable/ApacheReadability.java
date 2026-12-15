@@ -64,12 +64,11 @@ public final class ApacheReadability
             reasons.add("big version " + version.version);
         if (BtiFormat.is(version.format) && !version.version.equals(BTI_VERSION))
             reasons.add("bti version " + version.version + ", while Apache Cassandra 5.0 reads only " + BTI_VERSION);
+        // Apache's sstableloader can send an entire SSTable without a digest.
         if (components.contains(Components.DIGEST_CRC32C))
             reasons.add("checksum type CRC32C");
         else if (components.contains(Components.DIGEST_CRC64NVME))
             reasons.add("checksum type CRC64NVME");
-        else if (!components.contains(Components.DIGEST))
-            reasons.add("no digest that names its checksum type");
         if (compression != null)
             reasons.addAll(SchemaCompatibility.compressionIncompatibilities("compression", compression));
         return reasons;

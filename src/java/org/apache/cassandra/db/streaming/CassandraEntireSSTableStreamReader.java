@@ -20,6 +20,7 @@ package org.apache.cassandra.db.streaming;
 
 import java.io.IOException;
 import java.nio.channels.ClosedChannelException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -36,6 +37,7 @@ import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.io.compress.BufferType;
+import org.apache.cassandra.io.sstable.ApacheReadability;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.IOOptions;
@@ -56,6 +58,7 @@ import org.apache.cassandra.streaming.StreamSession;
 import org.apache.cassandra.streaming.messages.StreamMessageHeader;
 import org.apache.cassandra.utils.ChecksumType;
 import org.apache.cassandra.utils.NoSpamLogger;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.utils.FBUtilities.prettyPrintMemory;
@@ -116,6 +119,17 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
                                          : "this version doesn't read it"));
 
         ComponentManifest manifest = header.componentManifest;
+        if (DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_5)
+        {
+            List<String> unreadable = new ArrayList<>(ApacheReadability.unreadable(header.version, manifest.components(),
+                                                                                   header.compressionInfo == null ? null : header.compressionInfo.parameters()));
+            if (header.compressionInfo == null && manifest.components().contains(Components.COMPRESSION_INFO))
+                unreadable.add("missing compression parameters for " + Components.COMPRESSION_INFO.name);
+            ApacheReadability.dataStaxSAIComponents(manifest.components()).forEach(name -> unreadable.add("SAI component " + name));
+            if (!unreadable.isEmpty())
+                throw new IOException(format("[Stream #%s] Table %s: storage_compatibility_mode %s doesn't take from %s a whole sstable Apache Cassandra 5.0 can't read: %s",
+                                             session.planId(), cfs.metadata(), StorageCompatibilityMode.CASSANDRA_5, session.peer, String.join("; ", unreadable)));
+        }
         long totalSize = manifest.totalSize();
 
         logger.debug("[Stream #{}] Started receiving sstable #{} from {}, size = {}, table = {}",
