@@ -260,17 +260,21 @@ public class CassandraDiskAnn
                 ssp = new DefaultSearchScoreProvider(asf, rr);
                 switchedToCosine = sf != similarityFunction;
             }
+            // Threshold searches don't resume, so they rerank every candidate, and they score against the geo point
+            // instead of the query's ANN target, so they don't share its rerank floor.
+            boolean isThresholdSearch = threshold > 0;
+            float rerankFloor = isThresholdSearch ? 0 : context.getAnnRerankFloor(switchedToCosine);
             long start = System.nanoTime();
-            var result = searcher.search(ssp, limit, rerankK, threshold, context.getAnnRerankFloor(switchedToCosine), ordinalsMap.ignoringDeleted(acceptBits));
+            var result = searcher.search(ssp, limit, rerankK, threshold, rerankFloor, ordinalsMap.ignoringDeleted(acceptBits));
             long elapsed = System.nanoTime() - start;
-            if (V3OnDiskFormat.ENABLE_RERANK_FLOOR)
+            if (V3OnDiskFormat.ENABLE_RERANK_FLOOR && !isThresholdSearch)
                 context.updateAnnRerankFloor(result.getWorstApproximateScoreInTopK(), switchedToCosine);
             Tracing.trace("DiskANN search for {}/{} rerankless={}, usePruning={} visited {} nodes, reranked {} to return {} results from {}",
                           limit, rerankK, isRerankless, usePruning, result.getVisitedCount(), result.getRerankedCount(), result.getNodes().length, source);
             columnQueryMetrics.onSearchResult(result, elapsed, false);
             context.addAnnGraphSearchLatency(elapsed);
             boolean isScoreApproximate = usesNVQ || isRerankless;
-            if (threshold > 0)
+            if (isThresholdSearch)
             {
                 // Threshold based searches are comprehensive and do not need to resume the search.
                 graphAccessManager.release();
