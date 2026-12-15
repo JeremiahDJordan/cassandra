@@ -684,6 +684,9 @@ public class DatabaseDescriptor
         applyCMS();
 
         applyStartupChecks();
+
+        if (storageCompatibilityMode == StorageCompatibilityMode.CASSANDRA_5)
+            Cassandra5ModeChecks.validateConfiguration(conf);
     }
 
     private static void applySimpleConfig()
@@ -2133,6 +2136,8 @@ public class DatabaseDescriptor
             factories = ImmutableList.of(new BtiFormat.BtiFormatFactory());
         applySSTableFormats(factories, conf.sstable);
         conf.sstable.selected_format = selectedSSTableFormat.name();
+        if (!daemonInitialized && getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.CASSANDRA_5)
+            Cassandra5ModeChecks.validateConfiguration(conf);
     }
 
     private static void applySSTableFormats(Iterable<SSTableFormat.Factory> factories, Config.SSTableConfig sstableFormatsConfig)
@@ -6527,8 +6532,9 @@ public class DatabaseDescriptor
     /**
      * @return the storage compatibility mode that decides the sstable versions written by default and their expiration
      * limit. Clients run in {@link StorageCompatibilityMode#NONE}, as in Apache Cassandra, unless their configuration
-     * sets a DataStax mode, {@link StorageCompatibilityMode#HCD_1} or {@link StorageCompatibilityMode#HCD_2}, or no
-     * mode, when they write for the mode a node runs in by default.
+     * sets {@link StorageCompatibilityMode#HCD_1}, {@link StorageCompatibilityMode#HCD_2} or
+     * {@link StorageCompatibilityMode#CASSANDRA_5}, when they write for that mode. Without a configured mode they
+     * write for the mode a node runs in by default.
      */
     public static StorageCompatibilityMode getStorageCompatibilityModeForWrites()
     {
@@ -6537,7 +6543,7 @@ public class DatabaseDescriptor
         StorageCompatibilityMode configured = configuredStorageCompatibilityMode == null
                                               ? CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getEnum(true, StorageCompatibilityMode.class)
                                               : configuredStorageCompatibilityMode;
-        return configured == StorageCompatibilityMode.HCD_1 || configured == StorageCompatibilityMode.HCD_2
+        return configured == StorageCompatibilityMode.HCD_1 || configured == StorageCompatibilityMode.HCD_2 || configured == StorageCompatibilityMode.CASSANDRA_5
                ? configured
                : StorageCompatibilityMode.NONE;
     }

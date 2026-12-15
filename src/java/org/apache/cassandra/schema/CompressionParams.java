@@ -22,6 +22,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -35,6 +36,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.ParameterizedClass;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.compression.CompressionDictionary;
@@ -449,17 +451,25 @@ public final class CompressionParams
     }
 
     /**
-     * Refuses dictionary compression as a local override in the storage compatibility modes whose rollback targets,
+     * Checks local overrides and CQLSSTableWriter table definitions. Refuses dictionary compression in modes whose rollback targets,
      * Cassandra 4.x and 5.0 and the DataStax 4.0 and 5.0 lines, have no dictionary compressor. Schema changes that use
-     * it are refused until the metadata service is initialized, in every mode.
+     * it are refused until the metadata service is initialized, in every mode. In CASSANDRA_5 the override must
+     * also use a compressor and options Apache Cassandra 5.0 can read.
      */
     public void validateStorageCompatibility()
     {
-        StorageCompatibilityMode mode = StorageCompatibilityMode.current();
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityModeForWrites();
         if (isDictionaryCompressionEnabled() && mode.isBefore(6))
             throw new ConfigurationException(format("%s is not supported while storage_compatibility_mode is %s; "
                                                     + "set storage_compatibility_mode to UPGRADING or NONE",
                                                     sstableCompressor.getClass().getSimpleName(), mode));
+        if (mode == StorageCompatibilityMode.CASSANDRA_5)
+        {
+            List<String> incompatible = SchemaCompatibility.compressionIncompatibilities("compression", this);
+            if (!incompatible.isEmpty())
+                throw new ConfigurationException(format("storage_compatibility_mode %s doesn't allow compression Apache Cassandra 5.0 can't read: %s",
+                                                        mode, String.join("; ", incompatible)));
+        }
     }
 
     /**

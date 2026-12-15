@@ -877,6 +877,25 @@ public class CreateTest extends CQLTester
     }
 
     @Test
+    public void testCompressionOverrideInCassandra5Mode()
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_5);
+            IllegalArgumentException error = Assert.assertThrows(IllegalArgumentException.class,
+                                                                  () -> getCurrentColumnFamilyStore().setCompressionParameters(Map.of("class", "AdaptiveCompressor")));
+            assertTrue(error.getMessage(), error.getMessage().contains("AdaptiveCompressor"));
+            getCurrentColumnFamilyStore().setCompressionParameters(Map.of("class", "ZstdCompressor"));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
+    @Test
     public void testDictionaryCompressionOverrideBeforeSixZero()
     {
         // the versions these modes roll back to have no dictionary compressor

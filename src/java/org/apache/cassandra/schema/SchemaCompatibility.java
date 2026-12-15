@@ -29,6 +29,7 @@ import com.google.common.collect.Sets;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.ParameterizedClass;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.WhereClause;
@@ -202,6 +203,57 @@ public final class SchemaCompatibility
             keyspaceDiff.udas.altered.forEach(altered -> checkAggregate(altered.after, incompatibilities));
         }
 
+        return incompatibilities;
+    }
+
+    /**
+     * The reasons Apache Cassandra 5.0 doesn't accept {@code compaction} as the compaction of {@code element}; empty if
+     * none.
+     */
+    public static List<String> compactionIncompatibilities(String element, CompactionParams compaction)
+    {
+        List<String> incompatibilities = new ArrayList<>();
+        checkCompaction(element, compaction, incompatibilities);
+        return incompatibilities;
+    }
+
+    /**
+     * The reasons Apache Cassandra 5.0 doesn't accept {@code compression} as the compression of {@code element}; empty
+     * if none.
+     */
+    static List<String> compressionIncompatibilities(String element, CompressionParams compression)
+    {
+        List<String> incompatibilities = new ArrayList<>();
+        checkCompression(element, compression, incompatibilities);
+        return incompatibilities;
+    }
+
+    /**
+     * The reasons Apache Cassandra 5.0 doesn't accept {@code compressor}, a compressor class and its options, as the
+     * compressor of {@code element}, a commit log or hints setting, whose files name their compressor: only its own
+     * compressors. An empty class disables commit log compression. The caller rejects an empty class for hints.
+     */
+    public static List<String> compressorIncompatibilities(String element, ParameterizedClass compressor)
+    {
+        List<String> incompatibilities = new ArrayList<>();
+        if (compressor.class_name == null || compressor.class_name.isEmpty())
+            return incompatibilities;
+
+        String className = compressor.class_name.contains(".") ? compressor.class_name : "org.apache.cassandra.io.compress." + compressor.class_name;
+        if (!COMPRESSOR_OPTIONS.containsKey(className))
+        {
+            incompatibilities.add(String.format("%s: compressor %s", element, className));
+            return incompatibilities;
+        }
+
+        if (compressor.parameters != null)
+        {
+            for (String option : compressor.parameters.keySet())
+            {
+                if (!COMPRESSOR_OPTIONS.get(className).contains(option))
+                    incompatibilities.add(String.format("%s: compressor option '%s'", element, option));
+            }
+        }
         return incompatibilities;
     }
 

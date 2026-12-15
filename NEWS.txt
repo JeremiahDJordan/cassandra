@@ -669,6 +669,20 @@ Upgrading
       Cassandra 4.x and 5.0 and HCD 1 and 2 have no dictionary compression and can't load the schema of a table that
       uses it, nor receive streams of system_distributed.compression_dictionaries, which only dictionary compression
       fills.
+    - In CASSANDRA_5 a node, offline tool or client refuses to start if a write setting would make its
+      files unreadable by Apache Cassandra 5.0. The error "storage_compatibility_mode CASSANDRA_5 doesn't
+      allow ..." lists the settings to remove or change. Use big or bti, keep flush_compression other than
+      adaptive and remove overrides of these JVM properties or keep the values shown below.
+        - cassandra.trie_index_format_version=da (the only bti override accepted in CASSANDRA_5)
+        - cassandra.sstable.checksums.type=CRC32 and cassandra.sstable.id.uuid_impl=uuid
+        - cassandra.sstable.compression.selector.class unset, empty or the default selector
+      On a node, use only Apache Cassandra 5.0's own compressors and options for commitlog_compression and
+      hints_compression. Omit hints_compression to disable it. Use a default_compaction class and options
+      that Apache Cassandra 5.0 accepts. Remove -Dcassandra.system_distributed_replication_dc_names,
+      -Dcassandra.system_distributed_replication_per_dc and any override of cassandra.nodes.persistence_class.
+      JMX local compression overrides and CQLSSTableWriter table definitions also refuse compressors and
+      options specific to this release. Use Apache Cassandra 5.0 settings, such as LZ4Compressor with
+      lz4_compressor_type set to fast.
     - Upgraded nodes keep their host ids until `nodetool cms initialize`, which gives each node a new host id derived
       from its node id, shown from then on by nodetool status, system.local, system.peers and the drivers. A node that
       applies the initialization then moves its auto-repair history and priority to the new host id in the background
@@ -743,9 +757,8 @@ Upgrading
       in UPGRADING and NONE. They write bti "cc" in HCD_1, the version its releases read, and "da", the version
       Apache Cassandra 5.0 writes and reads, in the others (in CASSANDRA_4, where bti can't be the selected format, for
       the bti tables it receives by partitions). Earlier releases wrote bti "cc" in every mode, which can't hold local
-      deletion times after 2038-01-19T03:14:06Z, see the next entry. -Dcassandra.trie_index_format_version still sets
-      the bti version in every mode, see the entry about the sstable versions read for its values; a node in HCD_1 that
-      it makes write a version later than "cc" logs a warning at startup.
+      deletion times after 2038-01-19T03:14:06Z, see the next entry. -Dcassandra.trie_index_format_version selects the
+      bti version. CASSANDRA_5 requires "da". In HCD_1 a setting newer than "cc" causes a warning at startup.
       A cluster that runs an earlier release in HCD_1 stays in HCD_1 during the upgrade, and sets UPGRADING only once
       every node runs this release. In the other modes an upgraded node writes bti "da" (in CASSANDRA_4, for the bti
       tables it receives by partitions). The nodes of earlier DataStax 5.0 releases accept an entire "da" sstable but
@@ -764,10 +777,11 @@ Upgrading
       The offline tools that write sstables, such as sstableupgrade, sstablescrub and sstablesplit, now run in the
       storage_compatibility_mode of their cassandra.yaml, HCD_2 if it sets none, as a node does, instead of NONE: they
       write the versions of that mode and refuse the big versions the node refuses. Clients run in NONE, as in Apache
-      Cassandra, but write the versions of the DataStax mode of their configuration: HCD_1 (bti "cc", big "nb", and
-      expirations limited to 2038), or HCD_2 if it sets HCD_2 or no mode (bti "da", big "oa").
-      sstableloader takes the storage_compatibility_mode of its --conf-path file: without one, with HCD_1 or HCD_2, it
-      writes the versions of that mode and so streams the sstables of newer versions by partitions; with CASSANDRA_4,
+      Cassandra, but write the versions of HCD_1 (bti "cc", big "nb" and expirations limited to 2038),
+      HCD_2 or CASSANDRA_5 (bti "da", big "oa") if configured for that mode. With no mode set they write
+      the versions of HCD_2.
+      sstableloader takes storage_compatibility_mode from its --conf-path file. In CASSANDRA_5 it streams
+      big "pa" sstables by partitions. The file sets stream_entire_sstables in HCD_1 and HCD_2. In CASSANDRA_4,
       CASSANDRA_5, UPGRADING or NONE, the file doesn't set its stream_entire_sstables, as in Apache Cassandra. It
       doesn't know the messaging versions of the nodes it loads into, so it always streams bti "da" sstables and big
       sstables after "o" by partitions; don't load bti "da" sstables into DataStax nodes before 5.0.

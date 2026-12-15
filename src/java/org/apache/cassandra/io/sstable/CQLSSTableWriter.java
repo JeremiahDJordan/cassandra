@@ -93,6 +93,7 @@ import org.apache.cassandra.tcm.transformations.AlterSchema;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JavaDriverUtils;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 
@@ -732,25 +733,19 @@ public class CQLSSTableWriter implements Closeable
                                                                UserFunctions.none());
 
                 TableMetadata tableMetadata = Schema.instance.getTableMetadata(keyspaceName, tableName);
-                if (tableMetadata == null)
+                boolean newTable = tableMetadata == null;
+                if (newTable)
                 {
                     Types types = createTypes(keyspaceName);
                     Schema.instance.submit(SchemaTransformations.addTypes(types, true));
                     tableMetadata = createTable(types, ksm.userFunctions);
-                    Schema.instance.submit(SchemaTransformations.addTable(tableMetadata, true));
-
-                    if (buildIndexes && !indexStatements.isEmpty())
-                    {
-                        // we need to commit keyspace metadata first so applyIndexes sees that keyspace from TCM
-                        commitKeyspaceMetadata(ksm.withSwapped(ksm.tables.with(tableMetadata)));
-                        applyIndexes(keyspaceName);
-                    }
-
-                    KeyspaceMetadata keyspaceMetadata = ClusterMetadata.current().schema.getKeyspaceMetadata(keyspaceName);
-                    tableMetadata = keyspaceMetadata.tables.getNullable(tableName);
-
-                    Schema.instance.submit(SchemaTransformations.addTable(tableMetadata, true));
                 }
+
+                if (DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.CASSANDRA_5)
+                    tableMetadata.params.compression.validateStorageCompatibility();
+
+                if (newTable)
+                    tableMetadata = registerTable(ksm, tableMetadata);
 
                 if (compressionDictionary != null)
                 {
@@ -845,6 +840,21 @@ public class CQLSSTableWriter implements Closeable
             for (CreateTypeStatement.Raw st : typeStatements)
                 st.addToRawBuilder(builder);
             return builder.build();
+        }
+
+        private TableMetadata registerTable(KeyspaceMetadata ksm, TableMetadata table)
+        {
+            Schema.instance.submit(SchemaTransformations.addTable(table, true));
+            if (buildIndexes && !indexStatements.isEmpty())
+            {
+                // applyIndexes needs to see the keyspace in the cluster metadata
+                commitKeyspaceMetadata(ksm.withSwapped(ksm.tables.with(table)));
+                applyIndexes(ksm.name);
+            }
+
+            TableMetadata registered = ClusterMetadata.current().schema.getKeyspaceMetadata(ksm.name).tables.getNullable(table.name);
+            Schema.instance.submit(SchemaTransformations.addTable(registered, true));
+            return registered;
         }
 
         /**

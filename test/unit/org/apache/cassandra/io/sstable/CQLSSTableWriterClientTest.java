@@ -77,7 +77,7 @@ public class CQLSSTableWriterClientTest extends CQLSSTableWriterTest
 
     /**
      * A client whose configuration doesn't set storage_compatibility_mode writes the versions of the default mode of a
-     * node, HCD_2 outside of tests, if it is a DataStax mode, and those of NONE otherwise.
+     * node (normally HCD_2) in HCD_1, HCD_2 and CASSANDRA_5, and those of NONE otherwise.
      */
     @Test
     public void testVersionsWithoutConfiguredMode() throws Exception
@@ -87,6 +87,12 @@ public class CQLSSTableWriterClientTest extends CQLSSTableWriterTest
         assertEquals(StorageCompatibilityMode.NONE, DatabaseDescriptor.getStorageCompatibilityMode());
         assertEquals(mode, DatabaseDescriptor.getStorageCompatibilityModeForWrites());
 
+        assertWrittenVersions(dataDir, table, mode.isBefore(6) ? BigFormat.storageCompatibilityVersion(mode) : "pa",
+                              mode == StorageCompatibilityMode.HCD_1 ? BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION : "da");
+    }
+
+    static void assertWrittenVersions(File dataDir, String table, String big, String bti) throws Exception
+    {
         for (SSTableFormat<?, ?> format : List.of(BtiFormat.getInstance(), BigFormat.getInstance()))
         {
             File dir = new File(dataDir, format.name());
@@ -100,8 +106,7 @@ public class CQLSSTableWriterClientTest extends CQLSSTableWriterTest
             {
                 writer.addRow(1, 1);
             }
-            String expected = BtiFormat.is(format) ? mode == StorageCompatibilityMode.HCD_1 ? BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION : "da"
-                                                   : mode.isBefore(6) ? BigFormat.storageCompatibilityVersion(mode) : "pa";
+            String expected = BtiFormat.is(format) ? bti : big;
             File[] dataFiles = dir.tryList(file -> file.name().endsWith("Data.db"));
             assertTrue(dataFiles.length > 0);
             for (File dataFile : dataFiles)
@@ -123,7 +128,9 @@ public class CQLSSTableWriterClientTest extends CQLSSTableWriterTest
     private static StorageCompatibilityMode defaultModeForWrites()
     {
         StorageCompatibilityMode mode = CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getEnum(true, StorageCompatibilityMode.class);
-        return mode == StorageCompatibilityMode.HCD_1 || mode == StorageCompatibilityMode.HCD_2 ? mode : StorageCompatibilityMode.NONE;
+        return mode == StorageCompatibilityMode.HCD_1 || mode == StorageCompatibilityMode.HCD_2
+               || mode == StorageCompatibilityMode.CASSANDRA_5
+               ? mode : StorageCompatibilityMode.NONE;
     }
 
     @After

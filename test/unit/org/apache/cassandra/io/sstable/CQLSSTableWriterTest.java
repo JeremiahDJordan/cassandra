@@ -84,6 +84,7 @@ import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
@@ -111,6 +112,7 @@ import org.apache.cassandra.utils.CompressionDictionaryHelper;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JavaDriverUtils;
 import org.apache.cassandra.utils.OutputHandler;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.DEFAULT_INDEX_CLASS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.VECTOR_FLOAT_ONLY;
@@ -1899,13 +1901,21 @@ public abstract class CQLSSTableWriterTest
 
         CompressionDictionary dictionary = CompressionDictionaryHelper.INSTANCE.trainDictionary(keyspace, table);
 
-        CQLSSTableWriter writer = CQLSSTableWriter.builder()
-                                                  .inDirectory(dataDir)
-                                                  .forTable(schema)
-                                                  .using("INSERT INTO " + keyspace + '.' + table + " (k, v1) VALUES (?, ?)")
-                                                  .withCompressionDictionary(dictionary)
-                                                  .build();
+        CQLSSTableWriter.Builder builder = CQLSSTableWriter.builder()
+                                                          .inDirectory(dataDir)
+                                                          .forTable(schema)
+                                                          .using("INSERT INTO " + keyspace + '.' + table + " (k, v1) VALUES (?, ?)")
+                                                          .withCompressionDictionary(dictionary);
+        if (DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.CASSANDRA_5)
+        {
+            assertThatThrownBy(builder::build)
+            .isInstanceOf(ConfigurationException.class)
+            .hasMessageContaining("ZstdDictionaryCompressor")
+            .hasMessageContaining("CASSANDRA_5");
+            return;
+        }
 
+        CQLSSTableWriter writer = builder.build();
         for (int i = 0; i < 500; i++)
         {
             writer.addRow(i, CompressionDictionaryHelper.INSTANCE.getRandomSample());

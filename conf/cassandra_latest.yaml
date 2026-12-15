@@ -2674,6 +2674,17 @@ default_secondary_index_enabled: true
 #                service can be initialized. Writes this version's formats and, as UPGRADING does, checks the versions
 #                of the other nodes; the features that need the cluster metadata service wait until it is initialized.
 #
+# In CASSANDRA_5, a startup error "storage_compatibility_mode CASSANDRA_5 doesn't allow ..." lists
+# incompatible settings. On nodes, offline tools and clients use big or bti, flush_compression other than
+# adaptive, and remove overrides of cassandra.trie_index_format_version (only da is allowed),
+# cassandra.sstable.checksums.type (CRC32), cassandra.sstable.id.uuid_impl (uuid) and
+# cassandra.sstable.compression.selector.class (default selector).
+# On nodes, use Apache Cassandra 5.0 compressors and options for commitlog_compression and hints_compression
+# and a compatible default_compaction. Remove overrides of cassandra.system_distributed_replication_dc_names,
+# cassandra.system_distributed_replication_per_dc and cassandra.nodes.persistence_class.
+# JMX local compression overrides and CQLSSTableWriter table definitions also require compression that
+# Apache Cassandra 5.0 can read. See NEWS.txt.
+#
 # In CASSANDRA_5 and HCD_2, the system_schema tables have the auto_repair column only if the node is started with
 # -Dcassandra.autorepair.enable=true, as on Apache Cassandra 5.0 and HCD 2; keep that property if the nodes upgraded
 # from had it.
