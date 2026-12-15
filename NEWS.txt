@@ -126,8 +126,8 @@ Upgrading
       compared on the dot-product scale. With reranking enabled, segments scored by cosine and segments scored by dot
       product no longer share a candidate cutoff, so results can change even without compaction or a rebuild.
     - SAI GEO_DISTANCE restrictions no longer share the ANN candidate cutoff of the query. Queries with a GEO_DISTANCE
-      restriction can return rows within the distance that they missed, and those that also order by ANN on another
-      vector column can return better-ranked rows.
+      restriction can return rows within the distance that they missed, and those that also order by ANN can return
+      better-ranked rows.
 
 5.0.7
 ======
