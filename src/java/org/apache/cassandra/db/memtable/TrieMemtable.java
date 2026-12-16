@@ -313,21 +313,21 @@ public class TrieMemtable extends AbstractShardedMemtable
     MemtableAverageRowSize sampleAverageRowSize()
     {
         long rowCount = 0;
-        long totalSize = 0;
+        TriePartitionUpdater.DataSizeWalker totalSize = new TriePartitionUpdater.DataSizeWalker();
         try (OpOrder.Group protectData = readOrdering().start())
         {
             Iterator<Map.Entry<ByteComparable.Preencoded, DeletionAwareTrie<Object, TrieTombstoneMarker>>> partitions =
                 mergedTrie.tailTries(Direction.FORWARD, TrieBackedPartition.IS_PARTITION_BOUNDARY).iterator();
-            while (partitions.hasNext() && rowCount < MemtableAverageRowSize.MAX_ROWS)
+            while (rowCount < MemtableAverageRowSize.MAX_ROWS && partitions.hasNext())
             {
                 RowBranches rows = new RowBranches(partitions.next().getValue());
-                while (rows.hasNext() && rowCount < MemtableAverageRowSize.MAX_ROWS)
+                while (rowCount < MemtableAverageRowSize.MAX_ROWS && rows.hasNext())
                 {
                     rowCount++;
-                    totalSize += rows.next().process(Direction.FORWARD, new TriePartitionUpdater.DataSizeWalker());
+                    rows.next().process(Direction.FORWARD, totalSize);
                 }
             }
-            return new MemtableAverageRowSize(rowCount > 0 ? totalSize / rowCount : 0, operationCount());
+            return new MemtableAverageRowSize(rowCount > 0 ? totalSize.dataSize() / rowCount : 0, operationCount());
         }
     }
 
