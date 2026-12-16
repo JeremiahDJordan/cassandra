@@ -456,14 +456,17 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
 
             connection.requests.inc();
             ExecutorLocals executorLocals = ExecutorLocals.current();
-            return request.execute(qstate, requestTime).addCallback((result, ignored) -> {
+            Future<Message.Response> response = request.execute(qstate, requestTime);
+            // A request executed on another stage has published its coordinator warnings there; the callback
+            // below can run on either thread.
+            if (request.isTrackable())
+                CoordinatorWarnings.doneQuietly();
+
+            return response.addCallback((result, ignored) -> {
                 // If the request was executed on a different Stage, we need to restore the ExecutorLocals
                 // on the current thread. See CNDB-13432 and CNDB-10759.
                 try (Closeable close = executorLocals.get())
                 {
-                    if (request.isTrackable())
-                        CoordinatorWarnings.done();
-
                     if (result != null)
                     {
                         result.setWarnings(ClientWarn.instance.getWarnings());
@@ -473,16 +476,18 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
                 }
                 finally
                 {
-                    CoordinatorWarnings.reset();
                     ClientWarn.instance.resetWarnings();
                 }
             });
         }
         catch (Throwable t)
         {
-            CoordinatorWarnings.reset();
             ClientWarn.instance.resetWarnings();
             return ImmediateFuture.failure(t);
+        }
+        finally
+        {
+            CoordinatorWarnings.reset();
         }
     }
 
