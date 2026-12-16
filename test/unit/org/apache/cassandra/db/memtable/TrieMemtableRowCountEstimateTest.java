@@ -362,7 +362,7 @@ public class TrieMemtableRowCountEstimateTest extends CQLTester
     {
         // the average is truncated to whole bytes
         assertThat(Memtable.estimateRowCount(currentMemtable()))
-        .isBetween((long) (ROWS * 0.99), (long) (ROWS * 1.01) + 1);
+        .isBetween((long) (ROWS * 0.99), (long) (ROWS * 1.01));
     }
 
     private Memtable currentMemtable()
