@@ -178,11 +178,8 @@ public class ExecuteMessage extends Message.Request
             Optional<Stage> asyncStage = Stage.fromStatement(statement);
             if (asyncStage.isPresent())
             {
-                // Execution will continue on a new thread, but Dispatcher already called CoordinatorWarnings.init
-                // on the current thread; the Dispatcher.processRequest request.execute() callback must call
-                // CoordinatorWarnings.done() on the same thread that called init(). Reset CoordinatorWarnings on the
-                // current thread, and init on the new thread. See CNDB-13432 and CNDB-10759.
-                CoordinatorWarnings.reset();
+                // Dispatcher.processRequest publishes coordinator warnings only for the current thread, so the stage
+                // thread publishes those of the execution before it completes the response.
                 // Capture ExecutorLocals (including ClientWarn.State) to propagate to the async stage thread
                 // so that warnings generated during query execution are properly captured.
                 ExecutorLocals executorLocals = ExecutorLocals.current();
@@ -194,24 +191,33 @@ public class ExecuteMessage extends Message.Request
                                                    {
                                                        try
                                                        {
-                                                           if (isTrackable())
-                                                               CoordinatorWarnings.init();
-
-                                                           // at the time of the check, this includes the time spent in the NTR queue, basic query parsing/set up,
-                                                           // and any time spent in the queue for the async stage
-                                                           long elapsedTime = elapsedTimeSinceCreation(TimeUnit.NANOSECONDS);
-                                                           ClientMetrics.instance.recordAsyncQueueTime(elapsedTime, TimeUnit.NANOSECONDS);
-                                                           if (elapsedTime > DatabaseDescriptor.getNativeTransportTimeout(TimeUnit.NANOSECONDS))
+                                                           try
                                                            {
-                                                               ClientMetrics.instance.markTimedOutBeforeAsyncProcessing();
-                                                               throw new OverloadedException("Query timed out before it could start");
+                                                               if (isTrackable())
+                                                                   CoordinatorWarnings.init();
+
+                                                               // at the time of the check, this includes the time spent in the NTR queue, basic query parsing/set up,
+                                                               // and any time spent in the queue for the async stage
+                                                               long elapsedTime = elapsedTimeSinceCreation(TimeUnit.NANOSECONDS);
+                                                               ClientMetrics.instance.recordAsyncQueueTime(elapsedTime, TimeUnit.NANOSECONDS);
+                                                               if (elapsedTime > DatabaseDescriptor.getNativeTransportTimeout(TimeUnit.NANOSECONDS))
+                                                               {
+                                                                   ClientMetrics.instance.markTimedOutBeforeAsyncProcessing();
+                                                                   throw new OverloadedException("Query timed out before it could start");
+                                                               }
                                                            }
+                                                           catch (Exception e)
+                                                           {
+                                                               return handleException(queryState, finalPrepared, e);
+                                                           }
+                                                           return handleRequest(queryState, requestTime, handler, queryOptions, statement, finalPrepared, requestStartMillisTime);
                                                        }
-                                                       catch (Exception e)
+                                                       finally
                                                        {
-                                                           return handleException(queryState, finalPrepared, e);
+                                                           if (isTrackable())
+                                                               CoordinatorWarnings.doneQuietly();
+                                                           CoordinatorWarnings.reset();
                                                        }
-                                                       return handleRequest(queryState, requestTime, handler, queryOptions, statement, finalPrepared, requestStartMillisTime);
                                                    }
                                                });
             }
