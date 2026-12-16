@@ -158,12 +158,12 @@ public class Version implements Comparable<Version>
      */
     public Version forTable(TableMetadata table, Collection<StorageAttachedIndex> indexes, Supplier<Stream<Version>> existingVersions)
     {
-        if (unwritableIndex(table, indexes) == null)
+        if (firstUnwritableIndex(table, indexes) == null)
             return this;
 
         return existingVersions.get()
                                .max(Version::compareTo)
-                               .filter(newest -> newest.unwritableIndex(table, indexes) == null)
+                               .filter(newest -> newest.firstUnwritableIndex(table, indexes) == null)
                                .orElse(LATEST);
     }
 
@@ -172,7 +172,7 @@ public class Version implements Comparable<Version>
      * or {@code null} if it can write all of them
      */
     @Nullable
-    public String unwritableIndex(TableMetadata table, Collection<StorageAttachedIndex> indexes)
+    public String firstUnwritableIndex(TableMetadata table, Collection<StorageAttachedIndex> indexes)
     {
         for (IndexMetadata index : table.indexes)
         {
@@ -185,7 +185,7 @@ public class Version implements Comparable<Version>
         }
         for (StorageAttachedIndex index : indexes)
         {
-            if (!canWrite(index.getIndexContext().getValidator()))
+            if (!canWrite(index.getIndexContext()))
                 return "vector index " + index.getIndexMetadata().name;
         }
         return null;
