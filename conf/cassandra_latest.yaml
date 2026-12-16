@@ -2560,10 +2560,10 @@ drop_compact_storage_enabled: false
 # sai_vector_term_size_fail_threshold: 32KiB
 
 # LIKE restrictions, served by an index or filtered, are rejected while the query can contact a node on a messaging
-# version below DS 21 (the messaging version of 5.0.10), such as Apache Cassandra nodes and DataStax nodes before
+# version below DS 22 (the messaging version of 5.0.10), such as Apache Cassandra nodes and DataStax nodes before
 # 5.0.10, which may match them as a plain "contains" and return wrong rows (see NEWS.txt for the nodes a query can
 # contact). CREATE INDEX of a storage-attached index on blob values is rejected while any node, even down, is below
-# DS 21 and not on Apache Cassandra 6.0, as such nodes don't support blob indexes. The DataStax-only SELECT features
+# DS 22 and not on Apache Cassandra 6.0, as such nodes don't support blob indexes. The DataStax-only SELECT features
 # (see NEWS.txt) are rejected while the query can contact a node that doesn't read them the same way, and ANN options,
 # index hints and SAI optimizer options while a connection to a node the query can contact is on a version that
 # doesn't read them. This setting can also be set at runtime through the StorageService MBean

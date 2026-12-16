@@ -16,89 +16,96 @@
 
 package org.apache.cassandra.db.partitions;
 
-import java.util.Collection;
-import java.util.Collections;
+import java.util.Arrays;
+import java.util.List;
 
+import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
-import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.service.paxos.Commit;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
-import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 
 /**
- * {@link PartitionUpdate#withUpdatedTimestamps} must leave {@link PartitionUpdate#stats()} describing the updated
- * timestamps, for every memtable's partition update implementation: a proposal's update has its timestamps set to the
- * proposing ballot ({@link Commit.Proposal#of}), and {@link Commit#isReproposalOf} reads that ballot back from
- * {@code stats().minTimestamp}.
+ * Paxos reads a proposal's ballot back from the stats of its update ({@link Commit#isReproposalOf}), so
+ * {@link PartitionUpdate#withUpdatedTimestamps} must update them for every partition update implementation.
  */
 @RunWith(Parameterized.class)
-public class PartitionUpdateUpdatedTimestampsStatsTest extends CQLTester
+public class PartitionUpdateUpdatedTimestampsStatsTest
 {
-    @Parameterized.Parameter
-    public String memtable;
+    @Parameterized.Parameter(0)
+    public PartitionUpdate.Factory partitionUpdateFactory;
 
-    @Parameterized.Parameters(name = "{0}")
-    public static Collection<Object> parameters()
+    @Parameterized.Parameters(name = "type {0}")
+    public static List<PartitionUpdate.Factory> factories()
     {
-        return writableMemtables("skiplist", "trie", "trie_stage1", "trie_stage2", "trie_stage3");
+        return Arrays.asList(TriePartitionUpdate.FACTORY,
+                             TriePartitionUpdateStage3.FACTORY,
+                             TriePartitionUpdateStage2.FACTORY,
+                             BTreePartitionUpdate.FACTORY);
     }
 
-    private TableMetadata createTestTable()
+    private static TableMetadata metadata;
+    private static DecoratedKey partitionKey;
+    private static ColumnMetadata v;
+
+    @BeforeClass
+    public static void setUp()
     {
-        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text, l list<int>) WITH memtable = '" + memtable + "'");
-        return currentTableMetadata();
+        DatabaseDescriptor.daemonInitialization();
+        metadata = TableMetadata.builder("test_ks", "test_table")
+                                .addPartitionKeyColumn("pk", Int32Type.instance)
+                                .addRegularColumn("v", Int32Type.instance)
+                                .build();
+        partitionKey = DatabaseDescriptor.getPartitioner().decorateKey(ByteBufferUtil.bytes(1));
+        v = metadata.getColumn(ByteBufferUtil.bytes("v"));
     }
 
-    /** v = 'a' plus l appended with [1], or assigned [1] (which carries a complex deletion) if {@code assignList} */
-    private static PartitionUpdate update(TableMetadata metadata, long timestamp, boolean assignList)
+    private PartitionUpdate liveUpdate(long timestamp)
     {
-        PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(metadata, 1).timestamp(timestamp);
-        Row.SimpleBuilder row = builder.row().add("v", "a");
-        if (assignList)
-            row.add("l", Collections.singletonList(1));
-        else
-            row.appendAll("l", Collections.singletonList(1));
+        PartitionUpdate.Builder builder = partitionUpdateFactory.builder(metadata, partitionKey, metadata.regularAndStaticColumns(), 1);
+        Row.Builder rowBuilder = partitionUpdateFactory.rowBuilder(metadata.regularColumns(), false);
+        rowBuilder.newRow(Clustering.EMPTY);
+        rowBuilder.addCell(BufferCell.live(v, timestamp, ByteBufferUtil.bytes(1)));
+        builder.add(rowBuilder.build());
         return builder.build();
     }
 
-    @Test
-    public void testStatsFollowUpdatedTimestamps()
+    private static Ballot ballot(long micros)
     {
-        TableMetadata metadata = createTestTable();
-
-        // live data only: every timestamp becomes the new one
-        PartitionUpdate update = update(metadata, 1000, false);
-        assertEquals(1000, update.stats().minTimestamp);
-        assertEquals(5000, update.withUpdatedTimestamps(5000).stats().minTimestamp);
-        assertEquals(500, update.withUpdatedTimestamps(500).stats().minTimestamp);
-
-        // a collection assignment carries a complex deletion, which becomes newTimestamp - 1
-        PartitionUpdate withDeletion = update(metadata, 1000, true);
-        assertEquals(4999, withDeletion.withUpdatedTimestamps(5000).stats().minTimestamp);
-        assertEquals(499, withDeletion.withUpdatedTimestamps(500).stats().minTimestamp);
+        return Ballot.atUnixMicrosWithLsb(micros, micros, Ballot.Flag.NONE);
     }
 
     @Test
     public void testNewProposalIsNotAReproposalOfAnEarlierCommit()
     {
-        TableMetadata metadata = createTestTable();
+        Commit.Committed committed = new Commit.Committed(ballot(2000), liveUpdate(2000));
 
-        Ballot older = Ballot.atUnixMicrosWithLsb(2000, 1, Ballot.Flag.NONE);
-        Commit.Committed committed = new Commit.Committed(older, update(metadata, 2000, false));
+        // a new update whose query timestamp equals the earlier commit's ballot, proposed with a later ballot
+        Commit.Proposal proposal = Commit.Proposal.of(ballot(3000), liveUpdate(2000));
+        assertFalse(proposal.isReproposalOf(committed));
+    }
 
-        // A new update whose statement timestamp equals the earlier commit's ballot (ClientState hands out both from one
-        // sequence), proposed with a later ballot.
-        PartitionUpdate update = update(metadata, 2000, false);
-        Commit.Proposal proposal = Commit.Proposal.of(Ballot.atUnixMicrosWithLsb(3000, 2, Ballot.Flag.NONE), update);
+    @Test
+    public void testNewDeletionIsNotAReproposalOfAnEarlierCommit()
+    {
+        Commit.Committed committed = new Commit.Committed(ballot(2000), liveUpdate(2000));
 
-        assertEquals(3000, proposal.update.stats().minTimestamp);
+        PartitionUpdate deletion = partitionUpdateFactory.fullPartitionDelete(metadata, partitionKey, 2000, FBUtilities.nowInSeconds());
+        Commit.Proposal proposal = Commit.Proposal.of(ballot(3000), deletion);
         assertFalse(proposal.isReproposalOf(committed));
     }
 }

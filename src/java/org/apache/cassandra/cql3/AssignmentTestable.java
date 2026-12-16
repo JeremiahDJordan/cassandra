@@ -19,9 +19,7 @@ package org.apache.cassandra.cql3;
 
 import java.util.Collection;
 import java.util.LinkedHashSet;
-import java.util.Objects;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
 
@@ -87,11 +85,13 @@ public interface AssignmentTestable
                                             ColumnSpecification elementSpec,
                                             Collection<? extends AssignmentTestable> elements)
     {
-        Set<AbstractType<?>> types = elements.stream()
-                                             .filter(Objects::nonNull)
-                                             .map(AssignmentTestable::inferredType)
-                                             .filter(Objects::nonNull)
-                                             .collect(Collectors.toCollection(LinkedHashSet::new));
+        Set<AbstractType<?>> types = new LinkedHashSet<>();
+        for (AssignmentTestable element : elements)
+        {
+            AbstractType<?> elementType = element == null ? null : inferredType(element);
+            if (elementType != null)
+                types.add(elementType);
+        }
         AbstractType<?> type = getCompatibleTypeIfKnown(types);
         ColumnSpecification inferredSpec = elementSpec;
         if (type != null && type.isMultiCell() && type.freeze().equals(elementSpec.type))

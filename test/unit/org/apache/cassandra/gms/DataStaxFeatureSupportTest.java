@@ -69,7 +69,7 @@ public class DataStaxFeatureSupportTest extends CQLTester
 
         updateDirectory(directory -> directory.with(new NodeAddresses(PEER), new Location("dc1", "rack1"), NodeVersion.CURRENT));
         assertThat(DataStaxFeatureSupport.countsBytesAsDataStax50()).isFalse();
-        MessagingService.instance().versions.set(PEER, MessagingService.VERSION_DS_21);
+        MessagingService.instance().versions.set(PEER, MessagingService.VERSION_DS_22);
         assertThat(DataStaxFeatureSupport.countsBytesAsDataStax50()).isTrue();
         MessagingService.instance().versions.set(PEER, MessagingService.VERSION_DS_30);
         assertThat(DataStaxFeatureSupport.countsBytesAsDataStax50()).isFalse();
@@ -81,7 +81,7 @@ public class DataStaxFeatureSupportTest extends CQLTester
         updateDirectory(directory -> directory.withNodeVersion(directory.peerId(PEER), old));
         assertThat(DataStaxFeatureSupport.countsBytesAsDataStax50()).isTrue();
 
-        MessagingService.instance().versions.set(PEER, MessagingService.VERSION_DS_21);
+        MessagingService.instance().versions.set(PEER, MessagingService.VERSION_DS_22);
         updateDirectory(directory -> directory.withNodeState(directory.peerId(PEER), NodeState.LEFT));
         assertThat(DataStaxFeatureSupport.countsBytesAsDataStax50()).isFalse();
     }
@@ -129,7 +129,7 @@ public class DataStaxFeatureSupportTest extends CQLTester
 
         updateDirectory(directory -> directory.with(new NodeAddresses(PEER_60), new Location("dc1", "rack1"), NodeVersion.CURRENT));
         assertThat(DataStaxFeatureSupport.nodesBefore60()).isEmpty();
-        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_21 })
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_22 })
         {
             MessagingService.instance().versions.set(PEER_60, version);
             assertThat(DataStaxFeatureSupport.nodesBefore60()).containsExactly(PEER_60);

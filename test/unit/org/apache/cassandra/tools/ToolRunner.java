@@ -859,22 +859,31 @@ public class ToolRunner
             if (!process.isAlive())
                 return;
             // tool scripts run java as a child of the shell; kill it first so the shell reaps it
-            List<ProcessHandle> descendants = process.descendants().collect(Collectors.toList());
-            descendants.forEach(ProcessHandle::destroyForcibly);
             try
             {
-                if (descendants.isEmpty() || !process.waitFor(10, TimeUnit.SECONDS))
-                {
-                    if (!process.destroyForcibly().waitFor(10, TimeUnit.SECONDS))
-                        logger.warn("Process {} did not exit after being destroyed", process.pid());
-                }
+                if (destroyDescendants() && process.waitFor(10, TimeUnit.SECONDS))
+                    return;
             }
             catch (InterruptedException e)
             {
-                process.destroyForcibly();
                 Thread.currentThread().interrupt();
                 throw new RuntimeException(e);
             }
+            finally
+            {
+                if (process.isAlive())
+                {
+                    destroyDescendants();
+                    process.destroyForcibly();
+                }
+            }
+        }
+
+        private boolean destroyDescendants()
+        {
+            List<ProcessHandle> descendants = process.descendants().collect(Collectors.toList());
+            descendants.forEach(ProcessHandle::destroyForcibly);
+            return !descendants.isEmpty();
         }
     }
 

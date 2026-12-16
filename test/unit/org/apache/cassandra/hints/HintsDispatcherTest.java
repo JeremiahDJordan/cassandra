@@ -218,7 +218,7 @@ public class HintsDispatcherTest
             File file = writeHint(directory, LIVE_TABLE, HintsDescriptor.VERSION_DS_20);
             MockMessagingSpy spy = respondingSpy();
 
-            try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.VERSION_DS_21))
+            try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.VERSION_DS_22))
             {
                 assertTrue(dispatcher.dispatch());
             }
@@ -349,14 +349,14 @@ public class HintsDispatcherTest
             File file = writeHints(directory, HintsDescriptor.VERSION_DS_30, hint(LIVE_TABLE, "a", now, 3600));
             MockMessagingSpy spy = respondingSpy();
 
-            try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.VERSION_DS_21))
+            try (HintsDispatcher dispatcher = dispatcher(file, MessagingService.VERSION_DS_22))
             {
                 assertTrue(dispatcher.dispatch());
             }
 
             Message<?> message = spy.captureMessageOut().get(1, TimeUnit.SECONDS);
             assertTrue(message.payload instanceof HintMessage);
-            assertEquals("a", keyOf(received(message, MessagingService.VERSION_DS_21)));
+            assertEquals("a", keyOf(received(message, MessagingService.VERSION_DS_22)));
         }
         finally
         {

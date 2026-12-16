@@ -21,13 +21,13 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.MalformedURLException;
 import java.net.URL;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 import org.junit.AfterClass;
 import org.junit.Assume;
@@ -85,10 +85,15 @@ public abstract class OfflineToolSSTableVersionTest
         {
             url = OfflineToolSSTableVersionTest.class.getClassLoader().getResource(configUrl);
         }
-        List<String> config;
+        List<String> config = new ArrayList<>();
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(url.openStream())))
         {
-            config = reader.lines().filter(line -> !line.startsWith("storage_compatibility_mode:")).collect(Collectors.toList());
+            String line;
+            while ((line = reader.readLine()) != null)
+            {
+                if (!line.startsWith("storage_compatibility_mode:"))
+                    config.add(line);
+            }
         }
         config.add("storage_compatibility_mode: " + mode);
         // CASSANDRA_4 doesn't allow bti as the selected format
@@ -154,9 +159,9 @@ public abstract class OfflineToolSSTableVersionTest
         Keyspace.setInitialized();
         ColumnFamilyStore cfs = Keyspace.openWithoutSSTables(KEYSPACE).getColumnFamilyStore(table);
         File dir = cfs.getDirectories().getDirectoryForNewSSTables();
-        try (Stream<Path> legacyFiles = Files.list(new File(TEST_LEGACY_SSTABLE_ROOT.getString(), legacyVersion + '/' + KEYSPACE + '/' + table).toPath()))
+        try (DirectoryStream<Path> legacyFiles = Files.newDirectoryStream(new File(TEST_LEGACY_SSTABLE_ROOT.getString(), legacyVersion + '/' + KEYSPACE + '/' + table).toPath()))
         {
-            for (Path legacyFile : legacyFiles.collect(Collectors.toList()))
+            for (Path legacyFile : legacyFiles)
                 Files.copy(legacyFile, dir.toPath().resolve(legacyFile.getFileName()));
         }
 

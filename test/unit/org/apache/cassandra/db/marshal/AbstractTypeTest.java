@@ -43,7 +43,10 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPOutputStream;
 
-import com.fasterxml.jackson.core.exc.StreamConstraintsException;
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.google.common.base.Charsets;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableMap;
@@ -113,7 +116,6 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.Generators;
-import org.apache.cassandra.utils.JsonUtils;
 import org.apache.cassandra.utils.asserts.SoftAssertionsWithLimit;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
@@ -158,7 +160,7 @@ public class AbstractTypeTest
         configureTypeGenerators();
     }
 
-    /** Shared with {@link AbstractTypeMigrationTest}, so that both walk the same type pairs. */
+    /** Also used by {@link AbstractTypeMigrationTest}, so that both walk the same type pairs. */
     static void configureTypeGenerators()
     {
         CassandraRelevantProperties.VECTOR_FLOAT_ONLY.setBoolean(false);
@@ -512,6 +514,8 @@ public class AbstractTypeTest
                 {
                     ByteBuffer bb = type.decompose(example);
                     String json = type.toJSONString(bb, ProtocolVersion.CURRENT);
+                    if (exceedsJsonNameLimit(json))
+                        continue;
                     ColumnMetadata column = fake(type);
                     String cqlJson = "{\"" + column.name + "\": " + json + "}";
                     try
@@ -525,10 +529,6 @@ public class AbstractTypeTest
                     }
                     catch (Exception e)
                     {
-                        // Jackson refuses object names over its name length limit (StreamReadConstraints, 50,000
-                        // chars), which a large map key can be
-                        if (isOverJsonNameLengthLimit(cqlJson))
-                            continue;
                         throw new AssertionError("Unable to parse JSON for " + json + "; type " + type.asCQL3Type(), e);
                     }
                 }
@@ -536,20 +536,28 @@ public class AbstractTypeTest
         }
     }
 
-    private static boolean isOverJsonNameLengthLimit(String json)
+    /**
+     * Whether {@code json} has an object name, which a map key renders to, over the length Jackson accepts when
+     * reading it back.
+     */
+    private static boolean exceedsJsonNameLimit(String json)
     {
-        try
-        {
-            JsonUtils.JSON_OBJECT_MAPPER.readTree(json);
+        int limit = StreamReadConstraints.defaults().getMaxNameLength();
+        if (json.length() <= limit)
             return false;
-        }
-        catch (StreamConstraintsException e)
+        JsonFactory factory = JsonFactory.builder().streamReadConstraints(StreamReadConstraints.builder().maxNameLength(Integer.MAX_VALUE).build()).build();
+        try (JsonParser parser = factory.createParser(json))
         {
-            return e.getMessage().startsWith("Name length");
+            for (JsonToken token = parser.nextToken(); token != null; token = parser.nextToken())
+            {
+                if (token == JsonToken.FIELD_NAME && parser.currentName().length() > limit)
+                    return true;
+            }
+            return false;
         }
         catch (IOException e)
         {
-            return false;
+            throw new UncheckedIOException(e);
         }
     }
 
@@ -991,7 +999,7 @@ public class AbstractTypeTest
         assertions.assertAll();
     }
 
-    static Path compatibilityFile(CassandraVersion version)
+    private static Path compatibilityFile(CassandraVersion version)
     {
         return BASE_OUTPUT_PATH.resolve(String.format("%s.%s.json.gz", version.major, version.minor));
     }

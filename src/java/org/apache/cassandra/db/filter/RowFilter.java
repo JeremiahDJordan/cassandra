@@ -211,7 +211,7 @@ public class RowFilter
     public static final String SAI_INET_RESTRICTION = "A restriction on an inet value that SAI filters";
 
     public static final String DATASTAX_50_UNSUPPORTED_FEATURE_ERROR =
-    "%s is not supported while the query can contact nodes on a messaging version from DS 10 to DS 21, such as " +
+    "%s is not supported while the query can contact nodes on a messaging version from DS 10 to DS 22, such as " +
     "DataStax 5.0 nodes";
 
     public final FilterElement root;
@@ -2834,7 +2834,7 @@ public class RowFilter
         }
 
         /**
-         * Whether the SAI filtering of Apache Cassandra nodes, and of DataStax nodes before DS 30 (some builds of DS 21
+         * Whether the SAI filtering of Apache Cassandra nodes, and of DataStax nodes before DS 30 (some builds of DS 22
          * included), can select other rows than this node's for the given expression: it compares inet values in their
          * 16-byte form, where an IPv4 address and its IPv4-mapped IPv6 address are equal, and orders them otherwise,
          * while this node compares them as the column type does. That is any range on inet values, and an equality or
@@ -3204,7 +3204,7 @@ public class RowFilter
         {
             /**
              * Refuses to serialize the parts of a filter that nodes on the given version would fail to deserialize or
-             * read as something else (see {@link #unsupportedFeature}), and LIKE for nodes below DS 21, which may
+             * read as something else (see {@link #unsupportedFeature}), and LIKE for nodes below DS 22, which may
              * evaluate it with other semantics. The coordinator normally rejects such queries first (see
              * {@link RowFilter#validateForPeers}), but it may not know the version of a node yet. The read then fails
              * for that replica, right away.
@@ -3220,13 +3220,13 @@ public class RowFilter
 
                 if (version >= MessagingService.VERSION_DS_10
                     && expression.operator.isLike()
-                    && !MessagingService.isDataStax21OrLater(version)
+                    && !MessagingService.isDataStax22OrLater(version)
                     && DatabaseDescriptor.getNewFeaturePeerVersionCheck() != Config.NewFeaturePeerVersionCheck.none)
                 {
                     // the coordinator rejects LIKE while the query can contact such a node (see
                     // DataStaxFeatureSupport#nodesNotSupportingRead), but it may not know the node's version yet, or
                     // the read may reach another datacenter
-                    throw serializationRefused(version, "the LIKE operator needs DS 21");
+                    throw serializationRefused(version, "the LIKE operator needs DS 22");
                 }
             }
 

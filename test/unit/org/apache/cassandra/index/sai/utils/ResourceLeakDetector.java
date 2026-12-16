@@ -34,7 +34,7 @@ import static org.junit.Assert.assertEquals;
 
 public class ResourceLeakDetector implements TestRule
 {
-    private static final AtomicInteger RESOURCE_LEAK_COUNTER = new AtomicInteger();
+    private AtomicInteger leaks;
 
     @Override
     public Statement apply(Statement statement, Description description)
@@ -67,18 +67,19 @@ public class ResourceLeakDetector implements TestRule
 
     protected void before() throws Throwable
     {
-        Ref.setOnLeak(state -> RESOURCE_LEAK_COUNTER.incrementAndGet());
+        AtomicInteger leaks = new AtomicInteger();
+        this.leaks = leaks;
+        Ref.setOnLeak(state -> leaks.incrementAndGet());
     }
 
     protected void afterIfSuccessful()
     {
-        assertEquals("Resource leaks were detected during this test. Add -Dcassandra.debugrefcount=true to analyze the leaks", 0, RESOURCE_LEAK_COUNTER.get());
+        assertEquals("Resource leaks were detected during this test. Add -Dcassandra.debugrefcount=true to analyze the leaks", 0, leaks.get());
     }
 
     protected void afterAlways()
     {
         Ref.setOnLeak(null);
-        RESOURCE_LEAK_COUNTER.set(0);
     }
 
     private boolean isResourceLeakCheckEnabled(Description description)

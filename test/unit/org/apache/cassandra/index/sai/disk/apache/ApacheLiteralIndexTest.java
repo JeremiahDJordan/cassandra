@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.index.sai.disk.apache;
 
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -27,12 +28,12 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.stream.Stream;
 
 import org.junit.Test;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
@@ -80,12 +81,22 @@ public class ApacheLiteralIndexTest extends ApacheIndexTester
     public static void pauseAfterFirstPublication(IndexContext context) throws InterruptedException
     {
         if ((context.getIndexName().equals("types_t") || context.getIndexName().equals("types_a"))
-            && context.getView().getIndexes().stream().anyMatch(i -> !i.getVersion().isApache())
+            && hasNonApacheIndex(context)
             && pauses.incrementAndGet() == 1)
         {
             ownerPaused.countDown();
             releaseOwner.await(60, TimeUnit.SECONDS);
         }
+    }
+
+    private static boolean hasNonApacheIndex(IndexContext context)
+    {
+        for (SSTableIndex index : context.getView().getIndexes())
+        {
+            if (!index.getVersion().isApache())
+                return true;
+        }
+        return false;
     }
 
     @Test
@@ -111,7 +122,9 @@ public class ApacheLiteralIndexTest extends ApacheIndexTester
                                               "SELECT pk FROM %s WHERE s LIKE 's_'",
                                               "SELECT pk, s FROM %s WHERE s LIKE 's%%' ORDER BY s LIMIT 5",
                                               "SELECT pk, s FROM %s ORDER BY s LIMIT 15",
-                                              "SELECT s FROM %s ORDER BY s DESC LIMIT 15"),
+                                              "SELECT s FROM %s ORDER BY s DESC LIMIT 15",
+                                              "SELECT pk, s FROM %s WHERE s > 's3' ORDER BY s LIMIT 15",
+                                              "SELECT pk, s FROM %s WHERE s >= 's3' AND s < 's6' ORDER BY s DESC LIMIT 25"),
                                       "skinny_s");
     }
 
@@ -452,9 +465,9 @@ public class ApacheLiteralIndexTest extends ApacheIndexTester
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         Set<SSTableReader> ours = cfs.getLiveSSTables();
         Path target = cfs.getDirectories().getDirectoryForNewSSTables().toPath();
-        try (Stream<Path> files = Files.list(Paths.get("test/data/legacy-sai/apache-aa/negative")))
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(Paths.get("test/data/legacy-sai/apache-aa/negative")))
         {
-            for (Path file : (Iterable<Path>) files::iterator)
+            for (Path file : files)
                 if (file.getFileName().toString().startsWith("nb-2-"))
                     Files.copy(file, target.resolve(file.getFileName()));
         }

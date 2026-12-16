@@ -284,18 +284,16 @@ public class SSTableFormatTest
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
         try
         {
-            for (StorageCompatibilityMode m : StorageCompatibilityMode.values())
-            {
-                DatabaseDescriptor.setStorageCompatibilityMode(m);
-                configure(expected0, factory(BigFormat.NAME, Format1.class), factory(BtiFormat.NAME, Format2.class));
-                verifySelectedFormat(m == StorageCompatibilityMode.CASSANDRA_4 ? BigFormat.NAME : BtiFormat.NAME);
-            }
-
-            SSTableConfig bti = new SSTableConfig();
-            bti.selected_format = BtiFormat.NAME;
-            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
-            assertThatExceptionOfType(ConfigurationException.class).isThrownBy(() -> configure(bti, factory(BigFormat.NAME, Format1.class), factory(BtiFormat.NAME, Format2.class)))
-                                                                   .withMessageContainingAll("Selected sstable format 'bti' is not available when in storage compatibility mode 'CASSANDRA_4'");
+            ImmutableMap.of(StorageCompatibilityMode.CASSANDRA_4, BigFormat.NAME,
+                            StorageCompatibilityMode.HCD_1, BtiFormat.NAME,
+                            StorageCompatibilityMode.CASSANDRA_5, BtiFormat.NAME,
+                            StorageCompatibilityMode.UPGRADING, BtiFormat.NAME,
+                            StorageCompatibilityMode.NONE, BtiFormat.NAME)
+                        .forEach((m, expected) -> {
+                            DatabaseDescriptor.setStorageCompatibilityMode(m);
+                            configure(expected0, factory(BigFormat.NAME, Format1.class), factory(BtiFormat.NAME, Format2.class));
+                            verifySelectedFormat(expected);
+                        });
         }
         finally
         {

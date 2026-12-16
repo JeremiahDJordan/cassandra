@@ -28,6 +28,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 
 import com.google.common.util.concurrent.Uninterruptibles;
 
@@ -41,6 +42,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -166,22 +168,39 @@ public class PrefetchingRebuffererTest
     @Test(timeout = 60_000)
     public void testErrorDuringPrefetch()
     {
+        FSReadError discardedError = new FSReadError(new IOException("Failed"), "fakeFile");
         when(source.instantiateRebufferer(false)).thenAnswer(__ -> {
             Rebufferer mock = Mockito.mock(Rebufferer.class);
             when(mock.rebuffer(anyLong())).thenAnswer(inv -> {
                 long pos = inv.getArgument(0);
-                if (pos != 0)
+                if (pos == PAGE_SIZE)
                     throw new FSReadError(new IOException("Failed"), "fakeFile");
+                if (pos != 0)
+                    throw discardedError;
                 return buffer(pos);
             });
             return mock;
         });
 
-        Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
-        rebufferer.rebuffer(0).release();
-        assertThrows(FSReadError.class, () -> rebufferer.rebuffer(PAGE_SIZE));
-        rebufferer.closeReader(); // discards the failed prefetches of pages 2 and 3
-        rebufferer.close();
+        List<Throwable> inspected = new CopyOnWriteArrayList<>();
+        BiConsumer<Throwable, Boolean> previousHandler = JVMStabilityInspector.getGlobalErrorHandler();
+        JVMStabilityInspector.setGlobalErrorHandler((t, isUncaught) -> {
+            if (isUncaught)
+                inspected.add(t);
+        });
+        try
+        {
+            Rebufferer rebufferer = PrefetchingRebufferer.withPrefetching(source, false);
+            rebufferer.rebuffer(0).release();
+            assertThrows(FSReadError.class, () -> rebufferer.rebuffer(PAGE_SIZE));
+            rebufferer.closeReader(); // discards the failed prefetches of pages 2 and 3
+            rebufferer.close();
+        }
+        finally
+        {
+            JVMStabilityInspector.setGlobalErrorHandler(previousHandler);
+        }
+        assertTrue(inspected.contains(discardedError));
     }
 
     @Test

@@ -229,7 +229,7 @@ public class UpgradeFeaturesTest extends CQLTester
         updateDirectory(directory -> directory.with(new NodeAddresses(PEER), new Location("dc1", "rack1"), NodeVersion.CURRENT));
         try
         {
-            MessagingService.instance().versions.set(PEER, MessagingService.VERSION_DS_21);
+            MessagingService.instance().versions.set(PEER, MessagingService.VERSION_DS_22);
             assertInvalidMessageNet(String.format(REFUSED_WITH_NODES_BEFORE_60, "The BETWEEN operator", Collections.singleton(PEER)), query);
 
             MessagingService.instance().versions.set(PEER, MessagingService.VERSION_DS_30);

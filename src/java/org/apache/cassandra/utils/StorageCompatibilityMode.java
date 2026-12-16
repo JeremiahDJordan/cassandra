@@ -159,7 +159,7 @@ public enum StorageCompatibilityMode
             case CASSANDRA_6:
                 return MessagingService.VERSION_60;
             case HCD_2:
-                return MessagingService.serializationVersion(MessagingService.VERSION_DS_21);
+                return MessagingService.serializationVersion(MessagingService.VERSION_DS_22);
             case UPGRADING:
             case NONE:
             default:

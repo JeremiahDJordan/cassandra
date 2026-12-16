@@ -351,7 +351,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                     String.format("The full rebuild of the index is over, but %d live SSTable(s) aren't in its view, so it " +
                                   "can't be made queryable: rebuild it again (nodetool rebuild_index %s %s %s): %s",
                                   missing.size(), table.keyspace.getName(), table.name, index.getIndexContext().getIndexName(),
-                                  missing.stream().limit(10).map(sstable -> sstable.descriptor).collect(Collectors.toList()))));
+                                  StorageAttachedIndexGroup.descriptors(missing.subList(0, Math.min(10, missing.size()))))));
             }
         }
 
@@ -1543,7 +1543,10 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 if (!perIndex.version().isApache())
                     perIndex.forWrite().forceDeleteAllComponents();
             }
-            descriptor.reload(sstable, group.getIndexes().stream().map(StorageAttachedIndex::getIndexContext).collect(Collectors.toSet()));
+            Set<IndexContext> contexts = Sets.newHashSetWithExpectedSize(group.getIndexes().size());
+            for (StorageAttachedIndex index : group.getIndexes())
+                contexts.add(index.getIndexContext());
+            descriptor.reload(sstable, contexts);
         }
         catch (Throwable t)
         {

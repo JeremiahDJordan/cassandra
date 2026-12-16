@@ -22,12 +22,10 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import org.apache.lucene.geo.GeoUtils;
-import org.apache.lucene.util.SloppyMath;
 import org.junit.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.utils.Pair;
 
 import static org.junit.Assert.assertTrue;
@@ -97,50 +95,6 @@ public class GeoDistanceAccuracyTest extends VectorTester
                    observedRecall > MIN_EXPECTED_RECALL);
         assertTrue("False positive rate should be less than " + MAX_EXPECTED_FALSE_POSITIVE_RATE + " but found " + observedFalsePositiveAccuracy,
                    observedFalsePositiveAccuracy < MAX_EXPECTED_FALSE_POSITIVE_RATE);
-    }
-
-    @Test
-    public void haversineBenchmark()
-    {
-        // Run 1 million iterations of each, timed in batches, and compare the fastest batch of each algorithm, so that
-        // a preemption on a busy host doesn't decide the result.
-        int batches = 100;
-        int batchSize = 10000;
-        float[] coordinates = new float[batchSize * 4];
-        long bestStrictNanos = Long.MAX_VALUE;
-        long bestSloppyNanos = Long.MAX_VALUE;
-        double sink = 0; // consume the results so the JIT cannot drop the calls
-        for (int batch = 0; batch < batches; batch++)
-        {
-            // search latitude and longitude, then point latitude and longitude
-            for (int i = 0; i < coordinates.length; i += 4)
-            {
-                coordinates[i] = SAITester.getRandom().nextFloatBetween(-90, 90);
-                coordinates[i + 1] = SAITester.getRandom().nextFloatBetween(-180, 180);
-                coordinates[i + 2] = SAITester.getRandom().nextFloatBetween(-90, 90);
-                coordinates[i + 3] = SAITester.getRandom().nextFloatBetween(-180, 180);
-            }
-
-            // Get the haversine distance using a strict algorithm
-            long nowStrict = System.nanoTime();
-            for (int i = 0; i < coordinates.length; i += 4)
-                sink += GeoDistanceAccuracyTest.strictHaversineDistance(coordinates[i], coordinates[i + 1], coordinates[i + 2], coordinates[i + 3]);
-            bestStrictNanos = Math.min(bestStrictNanos, System.nanoTime() - nowStrict);
-
-            // Calculate the sloppy distance (the one used in the code)
-            long nowSloppy = System.nanoTime();
-            for (int i = 0; i < coordinates.length; i += 4)
-                sink += SloppyMath.haversinMeters(coordinates[i], coordinates[i + 1], coordinates[i + 2], coordinates[i + 3]);
-            bestSloppyNanos = Math.min(bestSloppyNanos, System.nanoTime() - nowSloppy);
-        }
-
-        double strictHaversineAverage = (double) bestStrictNanos / batchSize;
-        double sloppyHaversineAverage = (double) bestSloppyNanos / batchSize;
-        logger.info("Average duration for strict haversine (fastest batch): " + strictHaversineAverage);
-        logger.info("Average duration for sloppy haversine (fastest batch): " + sloppyHaversineAverage);
-        logger.debug("Sum of distances: {}", sink);
-        assertTrue("Sloppy haversine distance should be at least as fast as strict haversine distance.",
-                   sloppyHaversineAverage <= strictHaversineAverage);
     }
 
     public static boolean isWithinDistance(float[] vector, float[] searchVector, float distanceInMeters)

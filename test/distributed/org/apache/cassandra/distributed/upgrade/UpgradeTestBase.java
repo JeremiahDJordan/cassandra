@@ -190,8 +190,14 @@ public class UpgradeTestBase extends DistributedTestBase
             StringBuilder sb = new StringBuilder();
             sb.append(initial.version).append(" -> ");
             sb.append(upgradeVersions);
-            if (modes.stream().anyMatch(Objects::nonNull))
-                sb.append(" in ").append(modes);
+            for (StorageCompatibilityMode mode : modes)
+            {
+                if (mode != null)
+                {
+                    sb.append(" in ").append(modes);
+                    break;
+                }
+            }
             if (!restartModes.isEmpty())
                 sb.append(" then ").append(restartModes);
             return sb.toString();

@@ -208,6 +208,7 @@ public class ApacheLiteralIndexSearcher extends IndexSearcher
             throw new FeatureNeedsIndexRebuildException(String.format(QueryController.INDEX_VERSION_DOES_NOT_SUPPORT_BM25, indexContext.getIndexName()));
 
         Predicate<ByteBuffer> filter = null;
+        ByteComparable lower = null, upper = null;
         if (slice != null && slice.getOp() == Expression.Op.PREFIX)
         {
             byte[] prefix = ByteBufferUtil.getArray(slice.lower.value.encoded);
@@ -217,12 +218,24 @@ public class ApacheLiteralIndexSearcher extends IndexSearcher
         {
             filter = value -> LikePatterns.accepts(slice.getAutomaton(), value);
         }
+        else if (slice != null && slice.isLiteralTermRange())
+        {
+            // as for a search, the scan of the terms of strings is bounded by the terms of the bounds
+            filter = slice::isSatisfiedBy;
+            if (termType.isOrderedString())
+            {
+                lower = slice.lower == null ? null : termType.asComparableBytes(slice.lower.value.encoded);
+                upper = slice.upper == null ? null : termType.asComparableBytes(slice.upper.value.encoded);
+            }
+        }
 
         // The terms must come in the order of the raw bytes of the values (how our terms, and those of memtables,
         // compare, see IndexSearcher#encode). Apache's terms are in that order (strings and frozen values are
         // escaped, booleans are a single byte), except that a reversed type stores them in reverse.
         boolean ascendingTerms = orderer.isAscending() != termType.isReversed();
-        TermsIterator terms = new DecodedTerms(reader.allTerms(ascendingTerms), termType, filter);
+        TermsIterator scan = lower == null && upper == null ? reader.allTerms(ascendingTerms)
+                                                            : reader.rangeTerms(lower, upper, ascendingTerms);
+        TermsIterator terms = new DecodedTerms(scan, termType, filter);
         return toMetaSortedIterator(new InvertedIndexSearcher.RowIdWithTermsIterator(terms), context);
     }
 

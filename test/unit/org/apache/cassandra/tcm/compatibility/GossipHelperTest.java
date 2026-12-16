@@ -390,8 +390,8 @@ public class GossipHelperTest
     {
         Object[][] expected = { { "5.0.4", MessagingService.VERSION_50, Version.OLD },
                                 { "6.0.0", MessagingService.VERSION_60, Version.V10 },
-                                { "5.0.10.1", MessagingService.VERSION_DS_21, Version.OLD },
-                                { "6.0.0.0", MessagingService.VERSION_DS_21, Version.OLD },
+                                { "5.0.10.1", MessagingService.VERSION_DS_22, Version.OLD },
+                                { "6.0.0.0", MessagingService.VERSION_DS_22, Version.OLD },
                                 { "6.0.0.0", MessagingService.VERSION_DS_30, NodeVersion.CURRENT_METADATA_VERSION },
                                 { "5.0.10.1", MessagingService.VERSION_DS_30, NodeVersion.CURRENT_METADATA_VERSION } };
         for (Object[] row : expected)
@@ -420,7 +420,7 @@ public class GossipHelperTest
 
         // without a release version, the messaging version decides
         Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
-        states.put(NET_VERSION, vvf.networkVersion(MessagingService.VERSION_DS_21));
+        states.put(NET_VERSION, vvf.networkVersion(MessagingService.VERSION_DS_22));
         epstate = new EndpointState(new HeartBeatState(1, 1), states);
         assertEquals(Version.OLD, GossipHelper.getNodeVersion(epstate.getReleaseVersion(), epstate).serializationVersion());
         epstate.addApplicationState(NET_VERSION, vvf.networkVersion(MessagingService.VERSION_DS_30));
@@ -431,7 +431,7 @@ public class GossipHelperTest
     public void clusterVersionsTest() throws UnknownHostException
     {
         Object[][] versions = { { "6.0.0.0", MessagingService.VERSION_DS_30 },
-                                { "5.0.10.1", MessagingService.VERSION_DS_21 },
+                                { "5.0.10.1", MessagingService.VERSION_DS_22 },
                                 { "6.0.0", MessagingService.VERSION_60 } };
         Map<InetAddressAndPort, EndpointState> epstates = new HashMap<>();
         for (int i = 0; i < versions.length; i++)

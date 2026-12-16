@@ -33,6 +33,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.db.compaction.UnifiedCompactionStrategy.Arena;
 import org.apache.cassandra.db.compaction.unified.UnifiedCompactionTask;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
@@ -794,6 +795,41 @@ public class UnifiedCompactionContainerPendingRepairTest extends AbstractPending
 
         assertFalse(sstable.isRepaired());
         assertEquals(repairID2, sstable.getPendingRepair());
+
+        // the finalization released the sstable, so session 2 can complete it
+        long repairedAt = LocalSessionAccessor.finalizeUnsafe(repairID2);
+        ARS.consistent.local.sessionCompleted(ARS.consistent.local.getSession(repairID2));
+        assertTrue(sstable.isRepaired());
+        assertEquals(repairedAt, sstable.getRepairedAt());
+    }
+
+    /**
+     * Tests that completing a session leaves alone an sstable that an anticompaction holds and marks pending for the
+     * session while the completion acquires the session's sstables
+     */
+    @Test
+    public void testSSTableMarkedPendingDuringSessionCompletion() throws Throwable
+    {
+        TimeUUID repairID = registerSession(cfs, true, true);
+        LocalSessionAccessor.prepareUnsafe(repairID, COORDINATOR, PARTICIPANTS);
+
+        SSTableReader sstable1 = makeSSTable(true);
+        SSTableReader sstable2 = makeSSTable(true);
+        cfs.mutateRepaired(Collections.singletonList(sstable1), 0, repairID, false);
+        LocalSessionAccessor.failUnsafe(repairID);
+
+        try (LifecycleTransaction anticompaction = cfs.getTracker().tryModify(sstable2, OperationType.ANTICOMPACTION))
+        {
+            // mark sstable2 pending after the completion has marked sstable1 compacting
+            injectOnce(newInvokePoint().onClass(LifecycleTransaction.class).onMethod("<init>"),
+                       () -> mutateRepaired(sstable2, repairID, false));
+            ARS.consistent.local.sessionCompleted(ARS.consistent.local.getSession(repairID));
+            assertInjectedActionRan();
+
+            assertFalse(sstable1.isPendingRepair());
+            assertEquals(repairID, sstable2.getPendingRepair());
+            assertTrue(cfs.getTracker().getCompacting().contains(sstable2));
+        }
     }
 
     // runs the action once, on the calling thread, when that thread reaches the invoke point

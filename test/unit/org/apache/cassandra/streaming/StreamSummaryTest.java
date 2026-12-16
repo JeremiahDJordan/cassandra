@@ -35,7 +35,7 @@ import org.apache.cassandra.schema.TableId;
 import static org.apache.cassandra.net.MessagingService.VERSION_50;
 import static org.apache.cassandra.net.MessagingService.VERSION_60;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
-import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_22;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_30;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -61,7 +61,7 @@ public class StreamSummaryTest
 
         Object[][] expected = { { VERSION_50, Collections.emptyList() },
                                 { VERSION_DS_20, Collections.emptyList() },
-                                { VERSION_DS_21, Collections.emptyList() },
+                                { VERSION_DS_22, Collections.emptyList() },
                                 { VERSION_60, ranges },
                                 { VERSION_DS_30, ranges } };
         for (Object[] row : expected)
@@ -83,7 +83,7 @@ public class StreamSummaryTest
         assertTrue(layout60.remaining() > layout50.remaining());
         assertEquals(layout50, layout60.duplicate().limit(layout60.position() + layout50.remaining()));
 
-        assertEquals(layout50, serialize(summary, VERSION_DS_21));
+        assertEquals(layout50, serialize(summary, VERSION_DS_22));
         assertEquals(layout60, serialize(summary, VERSION_DS_30));
     }
 

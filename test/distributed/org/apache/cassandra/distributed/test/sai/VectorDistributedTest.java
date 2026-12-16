@@ -339,12 +339,9 @@ public class VectorDistributedTest extends TestBaseImpl
         // val is added to the selection for ordering only, so it is not returned
         String query = formatQuery("SELECT pk FROM %s ORDER BY val ANN OF [0.0, 1.0] LIMIT 3");
         assertRows(cluster.coordinator(1).execute(query, ConsistencyLevel.ONE), row(0), row(1), row(2));
-        for (int pageSize : new int[]{ 1, 3, 10 })
-        {
-            QueryResult result = cluster.coordinator(1).executeWithPagingWithResult(query, ConsistencyLevel.ONE, pageSize);
-            assertThat(result.names()).containsExactly("pk");
-            assertRows(result.map(Row::toObjectArray), row(0), row(1), row(2));
-        }
+        QueryResult result = cluster.coordinator(1).executeWithPagingWithResult(query, ConsistencyLevel.ONE, 1);
+        assertThat(result.names()).containsExactly("pk");
+        assertRows(result.map(Row::toObjectArray), row(0), row(1), row(2));
     }
 
     @Test

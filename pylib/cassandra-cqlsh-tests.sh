@@ -94,9 +94,10 @@ fi
 # backend that pip defaults to on Python 3.11+). see ubuntu-test.docker
 export _PIP_USE_IMPORTLIB_METADATA=0
 
-# 'w' (wipe): the in-tree image's prebuilt venvs have src/cassandra-driver without its .git (see ubuntu-test.docker),
-# and for a directory that is not a git clone pip prompts instead of applying 's' (switch)
-pip install --exists-action w -r ${CASSANDRA_DIR}/pylib/requirements.txt
+# the in-tree image's prebuilt venvs have src/cassandra-driver without .git, which pip can only wipe, not switch
+exists_action=s
+[ -d ${BUILD_DIR}/venv/src/cassandra-driver ] && [ ! -e ${BUILD_DIR}/venv/src/cassandra-driver/.git ] && exists_action=w
+pip install --exists-action ${exists_action} -r ${CASSANDRA_DIR}/pylib/requirements.txt
 pip freeze
 
 if [ "$cython" = "yes" ]; then

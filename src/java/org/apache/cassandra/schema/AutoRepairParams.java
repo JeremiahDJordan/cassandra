@@ -17,7 +17,6 @@
  */
 package org.apache.cassandra.schema;
 
-import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.Map;
 import java.util.Objects;
@@ -92,10 +91,7 @@ public final class AutoRepairParams
             Set<Option> givenInOtherCase = EnumSet.noneOf(Option.class);
             for (Map.Entry<String, String> entry : new TreeMap<>(options).entrySet())
             {
-                Option option = Arrays.stream(Option.values())
-                                      .filter(o -> o.toString().equalsIgnoreCase(entry.getKey()))
-                                      .findFirst()
-                                      .orElseThrow(() -> new ConfigurationException(format("Unknown property '%s'", entry.getKey())));
+                Option option = optionIgnoringCase(entry.getKey());
                 if (entry.getKey().equals(option.toString()))
                     optionsMap.put(option.toString(), entry.getValue());
                 else if (!options.containsKey(option.toString()))
@@ -107,6 +103,16 @@ public final class AutoRepairParams
             }
         }
         return new AutoRepairParams(optionsMap);
+    }
+
+    private static Option optionIgnoringCase(String key)
+    {
+        for (Option option : Option.values())
+        {
+            if (option.toString().equalsIgnoreCase(key))
+                return option;
+        }
+        throw new ConfigurationException(format("Unknown property '%s'", key));
     }
 
     public boolean repairEnabled(AutoRepairConfig.RepairType type)

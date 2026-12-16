@@ -310,7 +310,7 @@ public final class SimpleRestriction implements SingleRestriction
 
     private boolean isSupportedBy(Iterable<? extends Index> indexes, ColumnMetadata column)
     {
-        if (isOnToken())
+        if (isOnToken() || isMultiColumnIn())
             return false;
 
         boolean isMapElement = columnsExpression.isMapElementExpression();
@@ -324,6 +324,14 @@ public final class SimpleRestriction implements SingleRestriction
                 return true;
         }
         return false;
+    }
+
+    /**
+     * Whether this is an IN on several columns, which no index serves: {@link #addToRowFilter} adds only a one-column IN.
+     */
+    private boolean isMultiColumnIn()
+    {
+        return operator == Operator.IN && columnsExpression.kind() == ColumnsExpression.Kind.MULTI_COLUMN && columns().size() > 1;
     }
 
     /**
@@ -384,7 +392,7 @@ public final class SimpleRestriction implements SingleRestriction
     @Override
     public boolean isSupportedBy(Index index)
     {
-        if (isOnToken())
+        if (isOnToken() || isMultiColumnIn())
             return false;
 
         // For map element expressions, check if the index explicitly supports them.

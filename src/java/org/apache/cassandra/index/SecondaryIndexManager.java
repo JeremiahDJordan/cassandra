@@ -625,8 +625,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                 logger.info("Index [{}] became writable starting recovery.", name);
         }
 
-        // Once we are tracking new writes, flush the memtable so the sstable-based rebuild covers its contents, even
-        // if the indexes were already writable: a write that failed once applied is in the memtable but not the index.
+        // Once we are tracking new writes, flush any memtable contents to not miss them from the sstable-based rebuild,
+        // also when the indexes were already writable: an index can miss a write that the memtable applied
         baseCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_STARTED);
 
         // Now that we are tracking new writes and we haven't left untracked contents on the memtables, we are ready to
@@ -868,7 +868,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     {
         for (Index.Group group : indexGroups.values())
         {
-            if (group.getIndexes().stream().anyMatch(Index::isSSTableAttached))
+            if (hasSSTableAttachedIndex(group))
                 group.buildMissingSSTableAttachedIndexes(sstables);
         }
     }
@@ -881,9 +881,19 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     {
         for (Index.Group group : indexGroups.values())
         {
-            if (group.getIndexes().stream().anyMatch(Index::isSSTableAttached))
+            if (hasSSTableAttachedIndex(group))
                 group.checkSSTableAttachedIndexesAfterAdding(sstables);
         }
+    }
+
+    private static boolean hasSSTableAttachedIndex(Index.Group group)
+    {
+        for (Index index : group.getIndexes())
+        {
+            if (index.isSSTableAttached())
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -1245,7 +1255,12 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         String keyspaceName = baseCfs.getKeyspaceName();
         // markIndexBuilt and markIndexFailed ignore an index that has been replaced by another one with the same name,
         // so it mustn't be counted as building under that name either: its replacement would look as building forever.
-        Set<Index> indexes = allIndexes.stream().filter(index -> !isReplaced(index)).collect(Collectors.toSet());
+        Set<Index> indexes = new HashSet<>();
+        for (Index index : allIndexes)
+        {
+            if (!isReplaced(index))
+                indexes.add(index);
+        }
         // The same goes for a removed index, whose builds may end after another index of its name is created
         indexes.removeIf(removedIndexes::contains);
 
@@ -2280,7 +2295,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         {
             this.indexes = Sets.newConcurrentHashSet();
             indexes.forEach(index -> this.indexes.add(index.getIndexMetadata().name));
-            this.sstables = sstables.stream().map(sstable -> sstable.descriptor).collect(Collectors.toSet());
+            this.sstables = new HashSet<>();
+            sstables.forEach(sstable -> this.sstables.add(sstable.descriptor));
         }
 
         /** Removes the indexes of a building-support group whose build is done; the other groups may still be building. */

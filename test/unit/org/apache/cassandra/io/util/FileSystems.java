@@ -69,15 +69,14 @@ public class FileSystems
 
     public static FileSystem jimfs(String name)
     {
-        return Jimfs.newFileSystem(name, jimfsConfig());
+        // no cache of freed blocks, which a finished but still reachable simulation would hold on to
+        return Jimfs.newFileSystem(name, jimfsConfig().toBuilder().setMaxCacheSize(0).build());
     }
 
     private static Configuration jimfsConfig()
     {
-        // no cache of deleted files' blocks: a finished but still reachable file system would hold up to its max size
         return Configuration.unix().toBuilder()
                             .setMaxSize(4L << 30).setBlockSize(512)
-                            .setMaxCacheSize(0)
                             .build();
     }
 

@@ -211,22 +211,19 @@ public class ColumnFamilyStoreTest
 
         try
         {
-            // Start task2 only once task1 holds the lock; started together, task2 can take it first
             task1.start();
             assertTrue(task1StaredtLatch.await(30, TimeUnit.SECONDS));
             task2.start();
 
-            // Check that task2 is parked waiting for the lock and has not run
             Util.spinAssertEquals(Thread.State.WAITING, task2::getState, 30);
             assertEquals(1, task2StaredtLatch.getCount());
         }
         finally
         {
-            // let task1 finish even if an assertion failed: later tests need its lock
+            // release task1 even if an assertion failed, or it keeps the lock and later tests hang
             task1FinishLatch.countDown();
         }
 
-        // Check task2 completed next
         assertTrue(task2StaredtLatch.await(30, TimeUnit.SECONDS));
 
         task1.join();

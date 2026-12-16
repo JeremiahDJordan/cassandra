@@ -31,9 +31,6 @@ public class GuardrailSecondaryIndexesPerTableTest extends ThresholdTester
 {
     private static final int INDEXES_PER_TABLE_WARN_THRESHOLD = 1;
     private static final int INDEXES_PER_TABLE_FAIL_THRESHOLD = 3;
-    // secondary_indexes_per_table counts legacy indexes only (SAI has its own guardrails); an explicit USING keeps the
-    // test valid with default_secondary_index: sai.
-    private static final String USING_LEGACY = " USING 'legacy_local_table'";
 
     public GuardrailSecondaryIndexesPerTableTest()
     {
@@ -84,20 +81,20 @@ public class GuardrailSecondaryIndexesPerTableTest extends ThresholdTester
     public void testExcludedUsers() throws Throwable
     {
         createTable("CREATE TABLE %s (k int primary key, v1 int, v2 int)");
-        testExcludedUsers(() -> "CREATE INDEX excluded_1 ON %s(v1)",
-                          () -> "CREATE INDEX excluded_2 ON %s(v2)",
+        testExcludedUsers(() -> "CREATE INDEX excluded_1 ON %s(v1) USING 'legacy_local_table'",
+                          () -> "CREATE INDEX excluded_2 ON %s(v2) USING 'legacy_local_table'",
                           () -> "DROP INDEX excluded_1",
                           () -> "DROP INDEX excluded_2");
     }
 
     private void assertCreateIndexSucceeds(String column, String indexName) throws Throwable
     {
-        assertMaxThresholdValid(format("CREATE INDEX %s ON %s.%s(%s)" + USING_LEGACY, indexName, keyspace(), currentTable(), column));
+        assertMaxThresholdValid(format("CREATE INDEX %s ON %s.%s(%s) USING 'legacy_local_table'", indexName, keyspace(), currentTable(), column));
     }
 
     private void assertCreateIndexWarns(String column, String indexName) throws Throwable
     {
-        assertThresholdWarns(format("CREATE INDEX %s ON %%s(%s)" + USING_LEGACY, indexName, column),
+        assertThresholdWarns(format("CREATE INDEX %s ON %%s(%s) USING 'legacy_local_table'", indexName, column),
                              format("Creating secondary index %son table %s, current number of indexes %s exceeds warning threshold of %s.",
                                     (Strings.isNullOrEmpty(indexName) ? "" : indexName + " "),
                                     currentTable(),
@@ -108,7 +105,7 @@ public class GuardrailSecondaryIndexesPerTableTest extends ThresholdTester
 
     private void assertCreateIndexFails(String column, String indexName) throws Throwable
     {
-        assertThresholdFails(format("CREATE INDEX %s ON %%s(%s)" + USING_LEGACY, indexName, column),
+        assertThresholdFails(format("CREATE INDEX %s ON %%s(%s) USING 'legacy_local_table'", indexName, column),
                              format("aborting the creation of secondary index %son table %s",
                                     Strings.isNullOrEmpty(indexName) ? "" : indexName + " ", currentTable())
         );

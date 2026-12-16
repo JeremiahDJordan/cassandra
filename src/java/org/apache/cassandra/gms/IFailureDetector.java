@@ -35,7 +35,6 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_FAI
 
 public interface IFailureDetector
 {
-    // The custom class from the system property if set, otherwise the failure_detector configured in cassandra.yaml
     IFailureDetector instance = CUSTOM_FAILURE_DETECTOR_PROPERTY.isPresent()
                                 ? FBUtilities.construct(CUSTOM_FAILURE_DETECTOR_PROPERTY.getString(),
                                                         "Failure Detector")

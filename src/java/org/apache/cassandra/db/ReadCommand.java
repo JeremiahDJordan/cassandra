@@ -1469,7 +1469,7 @@ public abstract class ReadCommand extends AbstractReadQuery
     public abstract Verb verb();
 
     /**
-     * The part of a response's data that its digest covers. With digests of {@link MessagingService#VERSION_DS_21} or
+     * The part of a response's data that its digest covers. With digests of {@link MessagingService#VERSION_DS_22} or
      * later, and for reads that query no non-frozen collection, it leaves out of each row with a live liveness info
      * without TTL and a value for each queried column the cells of the not queried columns older than that liveness
      * info, which a source can drop when it holds that liveness info and keeps otherwise (see
@@ -1482,7 +1482,7 @@ public abstract class ReadCommand extends AbstractReadQuery
     {
         // the cells of different collections can't be told apart by their digests, so the not queried cells of a queried
         // collection keep its digest apart from that of another queried collection with the same queried cells
-        if (!MessagingService.isDataStax21OrLater(digestVersion())
+        if (!MessagingService.isDataStax22OrLater(digestVersion())
             || columnFilter().allFetchedColumnsAreQueried()
             || queriesMulticellType()
             || hasTransientReplicas())

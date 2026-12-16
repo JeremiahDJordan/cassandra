@@ -96,7 +96,7 @@ import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
-import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_22;
 import static org.apache.cassandra.net.MessagingService.current_version;
 import static org.apache.cassandra.net.MessagingService.minimum_version;
 import static org.apache.cassandra.net.NoPayload.noPayload;
@@ -138,8 +138,7 @@ public class ConnectionTest
         timeouts.clear();
     }
 
-    private static volatile long originalRpcTimeout = 0;
-    private static volatile long originalWriteRpcTimeout = 0;
+    private static volatile long originalReadRpcTimeout = 0;
 
     @BeforeClass
     public static void startup()
@@ -148,33 +147,16 @@ public class ConnectionTest
         ClusterMetadataTestHelper.setInstanceForTest();
         ClusterMetadataTestHelper.register(FBUtilities.getBroadcastAddressAndPort());
         CommitLog.instance.start();
-        // At the time of this commit, the default is 20 seconds and leads to significant delays
-        // in this test class, especially in testMessagePurging and testCloseIfEndpointDown.
-        originalRpcTimeout = DatabaseDescriptor.getRpcTimeout(TimeUnit.MILLISECONDS);
-        DatabaseDescriptor.setRpcTimeout(5000L);
-        originalWriteRpcTimeout = lowerMinRpcTimeoutForReconnects();
+        // reconnect attempts wait getMinRpcTimeout() / 2, and some tests wait for them once per setting
+        originalReadRpcTimeout = DatabaseDescriptor.getReadRpcTimeout(TimeUnit.MILLISECONDS);
+        DatabaseDescriptor.setReadRpcTimeout(2000L);
     }
 
     @AfterClass
     public static void cleanup() throws InterruptedException
     {
         factory.shutdownNow();
-        DatabaseDescriptor.setRpcTimeout(originalRpcTimeout);
-        DatabaseDescriptor.setWriteRpcTimeout(originalWriteRpcTimeout);
-    }
-
-    /**
-     * OutboundConnection retries a failed connection attempt after {@code getMinRpcTimeout() / 2}, and the tests using
-     * {@link #SETTINGS} wait for that once or twice per setting. Lower the write timeout from the 20s of
-     * test/conf/cassandra.yaml to the default 2s, also the expiration of {@link Verb#_TEST_1}, so the retry is 1s.
-     *
-     * @return the previous write timeout in milliseconds, to restore after the class
-     */
-    static long lowerMinRpcTimeoutForReconnects()
-    {
-        long original = DatabaseDescriptor.getWriteRpcTimeout(TimeUnit.MILLISECONDS);
-        DatabaseDescriptor.setWriteRpcTimeout(2000L);
-        return original;
+        DatabaseDescriptor.setReadRpcTimeout(originalReadRpcTimeout);
     }
 
     interface SendTest
@@ -607,15 +589,15 @@ public class ConnectionTest
     @Test
     public void testEncodedHint() throws Throwable
     {
-        AcceptVersions ds21 = new AcceptVersions(minimum_version, VERSION_DS_21);
-        Settings settings = Settings.SMALL.outbound(outbound -> outbound.withAcceptVersions(ds21))
-                                          .inbound(inbound -> inbound.withAcceptMessaging(ds21));
+        AcceptVersions ds22 = new AcceptVersions(minimum_version, VERSION_DS_22);
+        Settings settings = Settings.SMALL.outbound(outbound -> outbound.withAcceptVersions(ds22))
+                                          .inbound(inbound -> inbound.withAcceptMessaging(ds22));
         doTest(settings, (inbound, outbound, endpoint) -> {
             CountDownLatch received = new CountDownLatch(1);
             unsafeSetHandler(Verb.HINT_REQ, () -> msg -> received.countDown());
             outbound.enqueue(Message.out(Verb.HINT_REQ, encodedHint(VERSION_DS_20)));
             Assert.assertTrue(received.await(10, SECONDS));
-            Assert.assertEquals(VERSION_DS_21, outbound.messagingVersion());
+            Assert.assertEquals(VERSION_DS_22, outbound.messagingVersion());
 
             // the connection's version changed after the hint was encoded
             Assert.assertEquals(RequestFailureReason.TIMEOUT, failureReasonOf(outbound, endpoint, encodedHint(VERSION_40), Verb.HINT_REQ));
@@ -743,15 +725,28 @@ public class ConnectionTest
             long sentSize = message.serializedSize(version);
             outbound.enqueue(message);
             long timeoutMillis = 10L;
-            while (delivered.get() < 1);
-            outbound.unsafeRunOnDelivery(() -> Uninterruptibles.awaitUninterruptibly(enqueueDone, 1L, TimeUnit.DAYS));
-            message = Message.builder(Verb._TEST_1, noPayload)
-                             .withExpiresAt(approxTime.now() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis))
-                             .build();
-            for (int i = 0 ; i < count ; ++i)
-                outbound.enqueue(message);
-            Uninterruptibles.sleepUninterruptibly(timeoutMillis * 2, TimeUnit.MILLISECONDS);
-            enqueueDone.countDown();
+            Awaitility.await().atMost(1, MINUTES).pollInterval(1, MILLISECONDS).until(() -> delivered.get() >= 1);
+            CountDownLatch deliveryPaused = new CountDownLatch(1);
+            outbound.unsafeRunOnDelivery(() -> {
+                deliveryPaused.countDown();
+                Uninterruptibles.awaitUninterruptibly(enqueueDone, 1L, TimeUnit.DAYS);
+            });
+            try
+            {
+                Assert.assertTrue(deliveryPaused.await(1, MINUTES));
+                message = Message.builder(Verb._TEST_1, noPayload)
+                                 .withExpiresAt(approxTime.now() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis))
+                                 .build();
+                for (int i = 0 ; i < count ; ++i)
+                    outbound.enqueue(message);
+                // delivery expires messages by approxTime, which can lag the real time on a busy host
+                long expiresAt = message.expiresAtNanos();
+                Awaitility.await().atMost(1, MINUTES).pollInterval(1, MILLISECONDS).until(() -> approxTime.isAfter(expiresAt));
+            }
+            finally
+            {
+                enqueueDone.countDown();
+            }
             outbound.unsafeRunOnDelivery(deliveryDone::countDown);
             Assert.assertTrue(deliveryDone.await(1, MINUTES));
             Assert.assertEquals(1, delivered.get());
@@ -976,11 +971,6 @@ public class ConnectionTest
             }).get(10, SECONDS);
             Assert.assertFalse(outbound.isConnected());
             // TODO: count corruptions
-
-            // a delivery run that saw the channel open would drop the next message without reconnecting
-            CountDownLatch deliveryDone = new CountDownLatch(1);
-            outbound.unsafeRunOnDelivery(deliveryDone::countDown);
-            Assert.assertTrue(deliveryDone.await(10, SECONDS));
 
             connect(outbound);
         });

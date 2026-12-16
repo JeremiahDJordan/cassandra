@@ -32,8 +32,8 @@ import java.util.function.ToLongFunction;
 
 import com.google.common.util.concurrent.Uninterruptibles;
 
+import org.awaitility.Awaitility;
 import org.junit.After;
-import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -84,8 +84,6 @@ public class ProxyHandlerConnectionsTest
         timeouts.putIfAbsent(verb, verb.unsafeSetExpiration(expiration));
     }
 
-    private static volatile long originalWriteRpcTimeout = 0;
-
     @BeforeClass
     public static void startup()
     {
@@ -96,14 +94,8 @@ public class ProxyHandlerConnectionsTest
         // register the local broadcast address so the snitch can retrieve it when setting up connection defaults
         ClusterMetadataTestHelper.register(FBUtilities.getBroadcastAddressAndPort());
         CompactionManager.instance.getPendingTasks();
-        // testCorruptionOnHandshake waits for a reconnect for each of SETTINGS
-        originalWriteRpcTimeout = ConnectionTest.lowerMinRpcTimeoutForReconnects();
-    }
-
-    @AfterClass
-    public static void restoreTimeouts()
-    {
-        DatabaseDescriptor.setWriteRpcTimeout(originalWriteRpcTimeout);
+        // first reconnect waits getMinRpcTimeout() / 2 (1.5 s), after testCorruptionOnHandshake switches the corruption at 1 s
+        DatabaseDescriptor.setReadRpcTimeout(3000L);
     }
 
     @After
@@ -278,9 +270,9 @@ public class ProxyHandlerConnectionsTest
             });
             tryConnect(outbound, 1, SECONDS, false);
             Assert.assertTrue(!outbound.isConnected());
-            if (settings.right.framing == CRC)
+            if (outbound.settings().framing == CRC)
             {
-                Assert.assertEquals(2, outbound.connectionAttempts());
+                Awaitility.await().atMost(1, MINUTES).pollInterval(10, MILLISECONDS).until(() -> outbound.connectionAttempts() >= 2);
                 Assert.assertEquals(0, outbound.successfulConnections());
             }
         });

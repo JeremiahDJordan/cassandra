@@ -359,7 +359,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         }
         // Note: the tombstoneCount here may be an overestimation (some boundaries become covering deletions).
         TriePartitionUpdate updated = new TriePartitionUpdate(metadata, partitionKey, columns, stats, rowCountIncludingStatic, tombstoneCount, dataSize, t);
-        // Commit.isReproposal reads the ballot back from stats().minTimestamp, so the stats must follow the new timestamps.
+        // Paxos reads the proposing ballot back from stats().minTimestamp (Commit.isReproposal)
         EncodingStats updatedStats = EncodingStats.Collector.collect(updated.staticRow(), updated.rowIterator(), updated.deletionInfo());
         return new TriePartitionUpdate(metadata, partitionKey, columns, updatedStats, rowCountIncludingStatic, tombstoneCount, dataSize, t);
     }

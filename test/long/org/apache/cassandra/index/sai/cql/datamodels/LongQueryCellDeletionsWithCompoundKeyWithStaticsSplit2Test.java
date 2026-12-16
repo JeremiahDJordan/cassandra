@@ -24,6 +24,6 @@ public class LongQueryCellDeletionsWithCompoundKeyWithStaticsSplit2Test extends 
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params()
     {
-        return allIndexVersionsParams(SingleNodeQueryTester::compoundKeyWithStaticsParamsLarge, 2, 2);
+        return allIndexVersionsParams(SingleNodeQueryTester::compoundKeyWithStaticsParamsLarge, 2, 3);
     }
 }

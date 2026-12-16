@@ -347,6 +347,7 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
             throw new AssertionError(e);
         }
         TriePartitionUpdateStage2 updated = new TriePartitionUpdateStage2(metadata, partitionKey, columns, stats, rowCountIncludingStatic, dataSize, rowsAffectedColumnCount, t, canHaveShadowedData);
+        // Paxos reads the proposing ballot back from stats().minTimestamp (Commit.isReproposal)
         EncodingStats updatedStats = EncodingStats.Collector.collect(updated.staticRow(), updated.rowIterator(), updated.deletionInfo());
         return new TriePartitionUpdateStage2(metadata, partitionKey, columns, updatedStats, rowCountIncludingStatic, dataSize, rowsAffectedColumnCount, t, canHaveShadowedData);
     }

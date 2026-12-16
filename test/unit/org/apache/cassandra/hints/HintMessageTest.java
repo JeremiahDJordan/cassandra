@@ -175,11 +175,11 @@ public class HintMessageTest
             message = new HintMessage.Encoded(UUID.randomUUID(), dob.buffer(), MessagingService.VERSION_DS_20);
         }
 
-        // VERSION_DS_21 serializes like VERSION_DS_20
+        // VERSION_DS_22 serializes like VERSION_DS_20
         try (DataOutputBuffer dob = new DataOutputBuffer())
         {
-            HintMessage.serializer.serialize(message, dob, MessagingService.VERSION_DS_21);
-            assertEquals(HintMessage.serializer.serializedSize(message, MessagingService.VERSION_DS_21), dob.getLength());
+            HintMessage.serializer.serialize(message, dob, MessagingService.VERSION_DS_22);
+            assertEquals(HintMessage.serializer.serializedSize(message, MessagingService.VERSION_DS_22), dob.getLength());
         }
 
         // the outbound connection sizes every message at the current version
@@ -272,7 +272,7 @@ public class HintMessageTest
     {
         Hint hint = hint();
         UUID hostId = UUID.randomUUID();
-        for (int version : new int[]{ MessagingService.VERSION_60, MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_21 })
+        for (int version : new int[]{ MessagingService.VERSION_60, MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_22 })
         {
             // host id, hint size, hint
             ByteBuffer expected;

@@ -187,7 +187,7 @@ public class ReadCommandVerbHandlerTest
                    ListType.getInstance(Int32Type.instance, false).pack(List.of(ByteBufferUtil.bytes(1), ByteBufferUtil.bytes(2))));
         assertStrictFilteringRequired(rangeRead(metadata, withIn.build()), MessagingService.VERSION_60, false);
         assertStrictFilteringRequired(rangeRead(metadata, withIn.build()), MessagingService.VERSION_50, true);
-        assertStrictFilteringRequired(singlePartitionRead(metadata, twoColumns), MessagingService.VERSION_DS_21, true);
+        assertStrictFilteringRequired(singlePartitionRead(metadata, twoColumns), MessagingService.VERSION_DS_22, true);
         assertStrictFilteringRequired(singlePartitionRead(metadata, twoColumns), MessagingService.current_version, true);
         assertStrictFilteringRequired(rangeRead(metadata, twoColumns), MessagingService.current_version, true);
 

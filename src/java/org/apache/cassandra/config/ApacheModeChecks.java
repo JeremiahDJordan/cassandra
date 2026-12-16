@@ -65,6 +65,7 @@ final class ApacheModeChecks
             refused.add(String.format("-D%s=%s", TRIE_INDEX_FORMAT_VERSION.getKey(), TRIE_INDEX_FORMAT_VERSION.getString()));
         if (!"CRC32".equalsIgnoreCase(SSTABLE_CHECKSUM_TYPE.getString()))
             refused.add(String.format("-D%s=%s", SSTABLE_CHECKSUM_TYPE.getKey(), SSTABLE_CHECKSUM_TYPE.getString()));
+        // Apache reads only numeric and UUID sstable identifiers
         if (!"uuid".equalsIgnoreCase(SSTABLE_UUID_IMPL.getString()))
             refused.add(String.format("-D%s=%s", SSTABLE_UUID_IMPL.getKey(), SSTABLE_UUID_IMPL.getString()));
         if (conf.flush_compression == Config.FlushCompression.adaptive)

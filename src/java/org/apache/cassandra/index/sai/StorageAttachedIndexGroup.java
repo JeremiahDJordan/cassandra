@@ -29,6 +29,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.SortedMap;
+import java.util.StringJoiner;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -602,15 +603,21 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         // Ignore the SSTables that a compaction has already replaced, as their replacements are indexed.
         Set<SSTableReader> live = baseCfs.getTracker().getView().liveSSTables();
         View view = index.getIndexContext().getView();
-        return sstables.stream()
-                       .filter(sstable -> !sstable.isMarkedCompacted() && live.contains(sstable))
-                       .filter(sstable -> !view.containsSSTableIndex(sstable.descriptor))
-                       .collect(Collectors.toList());
+        List<SSTableReader> unindexed = new ArrayList<>();
+        for (SSTableReader sstable : sstables)
+        {
+            if (!sstable.isMarkedCompacted() && live.contains(sstable) && !view.containsSSTableIndex(sstable.descriptor))
+                unindexed.add(sstable);
+        }
+        return unindexed;
     }
 
-    private static List<Descriptor> descriptors(Collection<SSTableReader> sstables)
+    static List<Descriptor> descriptors(Collection<SSTableReader> sstables)
     {
-        return sstables.stream().map(sstable -> sstable.descriptor).collect(Collectors.toList());
+        List<Descriptor> descriptors = new ArrayList<>(sstables.size());
+        for (SSTableReader sstable : sstables)
+            descriptors.add(sstable.descriptor);
+        return descriptors;
     }
 
     /**
@@ -654,15 +661,19 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             }
 
             if (logger.isInfoEnabled())
+            {
+                StringJoiner indexesBySSTable = new StringJoiner(", ");
+                for (Map.Entry<SSTableReader, Set<StorageAttachedIndex>> entry : missing.entrySet())
+                {
+                    List<String> names = new ArrayList<>(entry.getValue().size());
+                    for (StorageAttachedIndex index : entry.getValue())
+                        names.add(index.getIndexContext().getIndexName());
+                    Collections.sort(names);
+                    indexesBySSTable.add(entry.getKey().descriptor + "=" + names);
+                }
                 logger.info("Building storage-attached indexes missing on {} SSTables of {} before adding them: {}",
-                            missing.size(), baseCfs.metadata(),
-                            missing.entrySet()
-                                   .stream()
-                                   .map(e -> e.getKey().descriptor + "=" + e.getValue().stream()
-                                                                                .map(i -> i.getIndexContext().getIndexName())
-                                                                                .sorted()
-                                                                                .collect(Collectors.toList()))
-                                   .collect(Collectors.joining(", ")));
+                            missing.size(), baseCfs.metadata(), indexesBySSTable);
+            }
 
             List<Future<?>> futures = new ArrayList<>();
             List<SSTableReader> toBuild = new ArrayList<>(missing.keySet());
@@ -690,7 +701,9 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         if (indexes.isEmpty())
             return missing;
 
-        Set<IndexContext> contexts = indexes.stream().map(StorageAttachedIndex::getIndexContext).collect(Collectors.toSet());
+        Set<IndexContext> contexts = new HashSet<>();
+        for (StorageAttachedIndex index : indexes)
+            contexts.add(index.getIndexContext());
         for (SSTableReader sstable : sstables)
         {
             // Load a fresh descriptor, to see the components that are on disk now.
@@ -784,18 +797,19 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             if (fullRebuilds.containsKey(index) && baseCfs.indexManager.isIndexBuilding(index.getIndexMetadata().name))
                 continue;
             View view = index.getIndexContext().getView();
-            List<Descriptor> missing = entry.getValue()
-                                            .stream()
-                                            .filter(sstable -> !view.containsSSTableIndex(sstable.descriptor))
-                                            .map(sstable -> sstable.descriptor)
-                                            .collect(Collectors.toList());
+            List<Descriptor> missing = new ArrayList<>();
+            for (SSTableReader sstable : entry.getValue())
+            {
+                if (!view.containsSSTableIndex(sstable.descriptor))
+                    missing.add(sstable.descriptor);
+            }
             if (missing.isEmpty())
                 continue;
             logger.warn(index.getIndexContext().logMessage("Index has complete components on {} SSTable(s) whose per-SSTable index " +
                                                            "components are incomplete, so it can't serve them: making it " +
                                                            "non-queryable until it is rebuilt (nodetool rebuild_index {} {} {}): {}"),
                         missing.size(), baseCfs.keyspace.getName(), baseCfs.name, index.getIndexContext().getIndexName(),
-                        missing.stream().limit(10).collect(Collectors.toList()));
+                        missing.subList(0, Math.min(10, missing.size())));
             index.makeIndexNonQueryable();
         }
         return incomplete;
@@ -1032,10 +1046,13 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     private static Set<Component> apacheIndexComponents(SSTableReader sstable, String indexName)
     {
         String prefix = Version.APACHE_COMPONENT_PREFIX + indexName + Version.SAI_SEPARATOR;
-        return sstable.components()
-                      .stream()
-                      .filter(c -> c.name.startsWith(prefix))
-                      .collect(Collectors.toCollection(HashSet::new));
+        Set<Component> components = new HashSet<>();
+        for (Component component : sstable.components())
+        {
+            if (component.name.startsWith(prefix))
+                components.add(component);
+        }
+        return components;
     }
 
     /**
@@ -1085,10 +1102,13 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
 
     private static Set<Component> apacheComponents(SSTableReader sstable)
     {
-        return sstable.components()
-                      .stream()
-                      .filter(c -> Version.isApacheComponentFileName(c.name))
-                      .collect(Collectors.toCollection(HashSet::new));
+        Set<Component> components = new HashSet<>();
+        for (Component component : sstable.components())
+        {
+            if (Version.isApacheComponentFileName(component.name))
+                components.add(component);
+        }
+        return components;
     }
 
     private String logMessage(String message)

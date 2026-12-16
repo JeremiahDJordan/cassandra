@@ -139,7 +139,7 @@ public class CassandraOutgoingFileTest
                                                       new NettyStreamingConnectionFactory(), null, MessagingService.current_version,
                                                       false, 0, null, PreviewKind.NONE);
             int[] versions = sstable.descriptor.version.version.equals("ea")
-                             ? new int[]{ MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_21, MessagingService.VERSION_50 }
+                             ? new int[]{ MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_22, MessagingService.VERSION_50 }
                              : new int[]{ MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_12 };
             for (int version : versions)
             {

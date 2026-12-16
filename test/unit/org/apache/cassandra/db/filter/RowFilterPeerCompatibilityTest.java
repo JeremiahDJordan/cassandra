@@ -95,7 +95,7 @@ public class RowFilterPeerCompatibilityTest extends SAITester
                         assertThat(replica.expressions()).as("%s in %s", restriction, mode).isEqualTo(filter.expressions());
                     }
 
-                    int version = threeValued ? MessagingService.VERSION_60 : MessagingService.VERSION_DS_21;
+                    int version = threeValued ? MessagingService.VERSION_60 : MessagingService.VERSION_DS_22;
                     assertThat(serialize(filter, version)[0]).isZero();
                     if (threeValued)
                         assertThat(filter.unsupportedFeature(MessagingService.VERSION_DSE_68)).isNotNull();
@@ -353,7 +353,7 @@ public class RowFilterPeerCompatibilityTest extends SAITester
                 .hasMessageContaining(String.format(RowFilter.DATASTAX_ONLY_FEATURE_ERROR, entry.getValue()));
         }
 
-        for (int version : new int[]{ MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_21 })
+        for (int version : new int[]{ MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_22 })
         {
             if (threeValued)
             {
@@ -381,11 +381,11 @@ public class RowFilterPeerCompatibilityTest extends SAITester
     }
 
     /**
-     * LIKE isn't sent to nodes below DS 21, which may evaluate it with other semantics, unless
+     * LIKE isn't sent to nodes below DS 22, which may evaluate it with other semantics, unless
      * new_feature_peer_version_check is none. Computing the size of the filter doesn't fail.
      */
     @Test
-    public void testLikeForNodesBelowDS21() throws Throwable
+    public void testLikeForNodesBelowDS22() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, t text)");
         createIndex("CREATE CUSTOM INDEX ON %s(t) USING 'StorageAttachedIndex'");
@@ -398,8 +398,8 @@ public class RowFilterPeerCompatibilityTest extends SAITester
                                               "SELECT * FROM %s WHERE t LIKE 'abc' AND k = 1" })
             {
                 RowFilter filter = rowFilter(query);
-                serialize(filter, MessagingService.VERSION_DS_21);
-                assertReadRequestSize(query, MessagingService.VERSION_DS_21);
+                serialize(filter, MessagingService.VERSION_DS_22);
+                assertReadRequestSize(query, MessagingService.VERSION_DS_22);
                 for (int version : new int[]{ MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_12,
                                               MessagingService.VERSION_DS_20, MessagingService.VERSION_DSE_68 })
                 {
@@ -409,7 +409,7 @@ public class RowFilterPeerCompatibilityTest extends SAITester
                         .as(query + " for " + version)
                         .isInstanceOf(IncompatibleMessagingVersionException.class)
                         .hasMessage("Cannot serialize a row filter for messaging version " + version +
-                                    ": the LIKE operator needs DS 21");
+                                    ": the LIKE operator needs DS 22");
 
                     DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.none);
                     serialize(filter, version);
@@ -451,8 +451,17 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         }
 
         // the analyzer matches of a non-tokenizing index are sent as the analyzed equalities they are
-        if (filter.expressions().stream().anyMatch(e -> e.operator() == Operator.ANALYZER_MATCHES))
-            assertThat(deserialized.expressions().stream().map(RowFilter.Expression::operator)).as(query).contains(Operator.EQ);
+        for (RowFilter.Expression expression : filter.expressions())
+        {
+            if (expression.operator() == Operator.ANALYZER_MATCHES)
+            {
+                List<Operator> operators = new ArrayList<>();
+                for (RowFilter.Expression sent : deserialized.expressions())
+                    operators.add(sent.operator());
+                assertThat(operators).as(query).contains(Operator.EQ);
+                break;
+            }
+        }
     }
 
     private static ReadCommand readCommand(String query, ConsistencyLevel consistency)
@@ -481,7 +490,7 @@ public class RowFilterPeerCompatibilityTest extends SAITester
 
     /**
      * Checks that a read request with the given query is serialized to the size computed for it, which messaging
-     * computes for DS 21 as for DS 20.
+     * computes for DS 22 as for DS 20.
      */
     private void assertReadRequestSize(String query, int version) throws Exception
     {

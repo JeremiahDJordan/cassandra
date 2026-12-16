@@ -80,7 +80,7 @@ public class DataStaxStreamingTest extends SAITester
     @Test
     public void testIndexedTableToDataStax50() throws Throwable
     {
-        checkIndexedTable(StorageCompatibilityMode.HCD_2, "da", MessagingService.VERSION_DS_21);
+        checkIndexedTable(StorageCompatibilityMode.HCD_2, "da", MessagingService.VERSION_DS_22);
     }
 
     @Test
@@ -115,7 +115,7 @@ public class DataStaxStreamingTest extends SAITester
         compact();
         SSTableReader table = Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
         assertThat(table.getCompressionMetadata().parameters.getSstableCompressor()).isInstanceOf(AdaptiveCompressor.class);
-        CassandraStreamHeader header = stream(table, MessagingService.VERSION_DS_21, true);
+        CassandraStreamHeader header = stream(table, MessagingService.VERSION_DS_22, true);
         assertThat(header.isEntireSSTable).isFalse();
         assertThat(header.isCompressed()).isTrue();
         assertThat(header.compressionInfo.parameters()).isEqualTo(table.getCompressionMetadata().parameters);

@@ -44,10 +44,7 @@ import org.apache.cassandra.schema.TableMetadata;
 
 /**
  * An {@link Index.Group} containing a single {@link Index}, to which it just delegates the calls.
- * <p>
- * The delegate is fixed at construction: {@link #addIndex} and {@link #removeIndex} only change the membership that
- * {@link SecondaryIndexManager} drops the group by, so callers still holding the group after its index is removed
- * keep delegating to it.
+ * The delegate is never cleared, so callers that got the group before its index was dropped can still use it.
  */
 public class SingletonIndexGroup implements Index.Group
 {
@@ -56,7 +53,7 @@ public class SingletonIndexGroup implements Index.Group
 
     protected SingletonIndexGroup(Index delegate)
     {
-        // SAI's per-sstable components are created at the group level, by StorageAttachedIndexGroup
+        // SAI manages SSTable components through StorageAttachedIndexGroup.
         Preconditions.checkState(!(delegate instanceof StorageAttachedIndex), "This should not be used with SAI");
         this.delegate = Preconditions.checkNotNull(delegate);
     }

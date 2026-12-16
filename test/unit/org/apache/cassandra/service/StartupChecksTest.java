@@ -94,6 +94,7 @@ import static org.apache.cassandra.service.DataResurrectionCheck.HEARTBEAT_FILE_
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
@@ -927,6 +928,26 @@ public class StartupChecksTest
     }
 
     @Test
+    public void yamlConfigNoBtiWarnInCassandra4() throws Exception
+    {
+        SSTableFormat<?, ?> selectedSSTableType = DatabaseDescriptor.getSelectedSSTableFormat();
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+            DatabaseDescriptor.setSelectedSSTableFormat(BigFormat.getInstance());
+            startupChecks = startupChecks.withTest(StartupChecks.checkYamlConfig);
+            startupChecks.verify(options);
+            assertFalse(logged("Trie-based SSTables (bti)"));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            DatabaseDescriptor.setSelectedSSTableFormat(selectedSSTableType);
+        }
+    }
+
+    @Test
     public void checkDataDirs() throws Exception
     {
         startupChecks = startupChecks.withTest(StartupChecks.checkDataDirs);
@@ -970,6 +991,16 @@ public class StartupChecksTest
         startupChecks.verify(options);
         assertWarningLogged("The following tables using STCS and LCS should be altered to use UnifiedCompactionStrategy (UCS): startupcheckstest.c2");
         assertWarningLogged("The following tables are `WITH COMPACT STORAGE` and need to be manually migrated to normal tables (Avoid using `DROP COMPACT STORAGE`): startupcheckstest.c3");
+    }
+
+    private boolean logged(String message)
+    {
+        for (ILoggingEvent event : testAppender.list)
+        {
+            if (event.getFormattedMessage().contains(message))
+                return true;
+        }
+        return false;
     }
 
     private void assertWarningLogged(String expectedMessage)

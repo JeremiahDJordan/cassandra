@@ -269,20 +269,19 @@ public class Nodes
         peers.awaitInflightUpdateCompletion();
     }
 
-    /**
-     * Stops the persistence executor after it runs the submitted updates. Only used by tests that stop an in-JVM
-     * instance, so that its thread doesn't keep the instance's class loader reachable.
-     */
-    @VisibleForTesting
-    public void shutdownAndWait(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
-    {
-        ExecutorUtils.shutdownAndWait(timeout, unit, updateExecutor);
-    }
-
     private static void await(@Nullable Future<?> persisted)
     {
         if (persisted != null)
             FBUtilities.waitOnFuture(persisted);
+    }
+
+    /**
+     * Stops the persistence executor, dropping queued updates, for in-JVM dtest instance shutdown.
+     */
+    @VisibleForTesting
+    public void shutdownNowAndWait(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
+    {
+        ExecutorUtils.shutdownNowAndWait(timeout, unit, updateExecutor);
     }
 
     private Runnable wrapPersistenceTask(String name, Runnable task)

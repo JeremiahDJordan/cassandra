@@ -19,9 +19,9 @@ package org.apache.cassandra.index.sai.disk.apache;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,7 +30,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.ToDoubleBiFunction;
 import java.util.function.UnaryOperator;
-import java.util.stream.Collectors;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -144,7 +143,8 @@ public abstract class ApacheIndexTester extends SAITester
             File toc = sstable.descriptor.fileFor(SSTableFormat.Components.TOC);
             assertThat(Files.readAllLines(toc.toPath())).noneMatch(c -> c.startsWith(APACHE_PREFIX));
             String prefix = sstable.descriptor.baseFile().name() + '-' + APACHE_PREFIX;
-            assertThat(Arrays.stream(sstable.descriptor.directory.tryList()).map(File::name)).noneMatch(n -> n.startsWith(prefix));
+            for (File file : sstable.descriptor.directory.tryList())
+                assertThat(file.name()).doesNotStartWith(prefix);
 
             IndexDescriptor descriptor = group.descriptorFor(sstable);
             assertThat(descriptor.perSSTableComponents().version()).isEqualTo(Version.current(KEYSPACE));
@@ -193,7 +193,10 @@ public abstract class ApacheIndexTester extends SAITester
         disableCompaction();
         loadApacheSSTables(data);
         UnaryOperator<String> filtering = q -> q.contains("ALLOW FILTERING") ? q : q + " ALLOW FILTERING";
-        Map<String, Object> filtered = runQueries(queries.stream().map(filtering).collect(Collectors.toList()));
+        List<String> filteringQueries = new ArrayList<>(queries.size());
+        for (String query : queries)
+            filteringQueries.add(filtering.apply(query));
+        Map<String, Object> filtered = runQueries(filteringQueries);
         for (String query : queries)
             assertThat(fromApache.get(query)).as(query).isEqualTo(filtered.get(filtering.apply(query)));
     }
@@ -240,12 +243,16 @@ public abstract class ApacheIndexTester extends SAITester
 
     protected Set<String> sstableFiles(String marker)
     {
-        return getCurrentColumnFamilyStore().getLiveSSTables()
-                                            .stream()
-                                            .flatMap(s -> Arrays.stream(s.descriptor.directory.tryList()))
-                                            .map(File::name)
-                                            .filter(n -> n.contains(marker))
-                                            .collect(Collectors.toSet());
+        Set<String> files = new HashSet<>();
+        for (SSTableReader sstable : getCurrentColumnFamilyStore().getLiveSSTables())
+        {
+            for (File file : sstable.descriptor.directory.tryList())
+            {
+                if (file.name().contains(marker))
+                    files.add(file.name());
+            }
+        }
+        return files;
     }
 
     /** The vectors of the provided column, by pk, of the rows of the current table that have one. */
@@ -271,13 +278,13 @@ public abstract class ApacheIndexTester extends SAITester
     protected static List<Integer> bruteForce(Map<Integer, float[]> vectors, float[] query, int limit,
                                               ToDoubleBiFunction<float[], float[]> similarity)
     {
-        return vectors.entrySet()
-                      .stream()
-                      .sorted(Comparator.comparingDouble((Map.Entry<Integer, float[]> e) -> -similarity.applyAsDouble(query, e.getValue()))
-                      .thenComparing(Map.Entry::getKey))
-                      .limit(limit)
-                      .map(Map.Entry::getKey)
-                      .collect(Collectors.toList());
+        List<Map.Entry<Integer, float[]>> entries = new ArrayList<>(vectors.entrySet());
+        entries.sort(Comparator.comparingDouble((Map.Entry<Integer, float[]> e) -> -similarity.applyAsDouble(query, e.getValue()))
+                               .thenComparing(Map.Entry::getKey));
+        List<Integer> pks = new ArrayList<>();
+        for (Map.Entry<Integer, float[]> entry : entries.subList(0, Math.min(limit, entries.size())))
+            pks.add(entry.getKey());
+        return pks;
     }
 
     protected static double dotProduct(float[] a, float[] b)

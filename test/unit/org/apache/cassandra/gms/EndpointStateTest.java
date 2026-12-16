@@ -24,12 +24,12 @@ import java.net.UnknownHostException;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.stream.Collectors;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -243,7 +243,7 @@ public class EndpointStateTest
         // Apache Cassandra 4.0 knows 29 states and 4.1 30
         assertEquals(Set.of(ApplicationState.HOST_ID, ApplicationState.X8), receivedStates(state, MessagingService.VERSION_40));
 
-        for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_21 })
+        for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_22 })
             assertEquals(states.keySet(), receivedStates(state, version));
     }
 
@@ -291,6 +291,13 @@ public class EndpointStateTest
 
             assertEquals(ds40States, statesAsWritten(received, version));
         }
+
+        // DataStax 5.0 has the ordinals of this version
+        EndpointState state = new EndpointState(new HeartBeatState(0));
+        state.addApplicationState(ApplicationState.DISK_USAGE, VersionedValue.unsafeMakeVersionedValue("FULL", 1));
+        state.addApplicationState(ApplicationState.SSTABLE_VERSIONS, VersionedValue.unsafeMakeVersionedValue("big-nb", 1));
+        assertEquals(Map.of(ApplicationState.DISK_USAGE.ordinal(), "FULL", ApplicationState.SSTABLE_VERSIONS.ordinal(), "big-nb"),
+                     statesAsWritten(state, MessagingService.VERSION_DS_20));
     }
 
     /**
@@ -310,6 +317,9 @@ public class EndpointStateTest
 
     private static Set<ApplicationState> receivedStates(EndpointState state, int version) throws IOException
     {
-        return EndpointStateIndexStatusTest.roundTrip(state, version).states().stream().map(Map.Entry::getKey).collect(Collectors.toSet());
+        Set<ApplicationState> states = new HashSet<>();
+        for (Map.Entry<ApplicationState, VersionedValue> entry : EndpointStateIndexStatusTest.roundTrip(state, version).states())
+            states.add(entry.getKey());
+        return states;
     }
 }

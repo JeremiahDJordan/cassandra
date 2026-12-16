@@ -24,6 +24,6 @@ public class LongQueryTimeToLiveWithBaseModelSplit2Test extends QueryTimeToLiveT
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params()
     {
-        return allIndexVersionsParams(SingleNodeQueryTester::baseDataModelParamsLarge, 2, 3);
+        return allIndexVersionsParams(SingleNodeQueryTester::baseDataModelParamsLarge, 2, 4);
     }
 }

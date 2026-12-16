@@ -1329,7 +1329,10 @@ public class StatementRestrictions
      */
     public boolean hasClusterColumnRestrictionWithoutSupportingIndex(TableMetadata table)
     {
-        if (filterRestrictions.getRestrictions().stream().noneMatch(r -> r == clusteringColumnsRestrictions))
+        boolean filtersClusteringColumns = false;
+        for (Restrictions r : filterRestrictions.getRestrictions())
+            filtersClusteringColumns |= r == clusteringColumnsRestrictions;
+        if (!filtersClusteringColumns)
             return false;
 
         IndexRegistry registry = IndexRegistry.obtain(table);

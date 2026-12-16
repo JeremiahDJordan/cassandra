@@ -148,9 +148,11 @@ public final class TableAttributes extends PropertyDefinitions
         {
             for (Option option : new Option[]{ ALLOW_AUTO_SNAPSHOT, INCREMENTAL_BACKUPS })
             {
-                if (hasOption(option) && !getBoolean(option.toString(), true))
+                // only false is written to the schema, see SchemaKeyspace#addTableParamsToRowBuilder
+                if (!getBoolean(option.toString(), true))
                     throw new ConfigurationException(option + " = false is not supported while storage_compatibility_mode is "
-                                                     + mode + "; set storage_compatibility_mode to UPGRADING or NONE");
+                                                     + mode
+                                                     + "; set storage_compatibility_mode to UPGRADING or NONE");
             }
         }
     }

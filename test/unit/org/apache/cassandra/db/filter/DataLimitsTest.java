@@ -168,7 +168,7 @@ public class DataLimitsTest
                                                    groupByLimitsForPagingInBytes, groupByLimitsForPagingInBytesWithLastRow })
         {
             assertThat(limits.countsBytesAsDataStax50()).isFalse();
-            DataLimits dataStax50 = roundTrip(limits, MessagingService.VERSION_DS_21);
+            DataLimits dataStax50 = roundTrip(limits, MessagingService.VERSION_DS_22);
             assertThat(dataStax50.countsBytesAsDataStax50()).isTrue();
             assertThat(roundTrip(dataStax50, MessagingService.VERSION_DS_30).countsBytesAsDataStax50()).isTrue();
             assertThat(roundTrip(limits, MessagingService.VERSION_DS_30).countsBytesAsDataStax50()).isFalse();
@@ -180,7 +180,7 @@ public class DataLimitsTest
             if (!dataStax50.isPagingContinuation())
                 assertThat(dataStax50.forPaging(PageSize.inRows(3)).countsBytesAsDataStax50()).isTrue();
         }
-        assertThat(roundTrip(cqlLimitsForPagingInBytes, MessagingService.VERSION_DS_21).forShortReadRetry(3).countsBytesAsDataStax50()).isTrue();
+        assertThat(roundTrip(cqlLimitsForPagingInBytes, MessagingService.VERSION_DS_22).forShortReadRetry(3).countsBytesAsDataStax50()).isTrue();
     }
 
     /**

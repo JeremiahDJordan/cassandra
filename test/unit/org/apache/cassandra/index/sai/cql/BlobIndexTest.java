@@ -203,7 +203,7 @@ public class BlobIndexTest extends SAITester
             createIndex("CREATE INDEX blob_idx ON %s(b) USING 'sai'");
             dropIndex("DROP INDEX %s.blob_idx");
 
-            MessagingService.instance().versions.set(PEER, MessagingService.VERSION_DS_21);
+            MessagingService.instance().versions.set(PEER, MessagingService.VERSION_DS_22);
             setPeerVersion(new NodeVersion(new CassandraVersion("5.0.7.0"), Version.OLD));
             createIndex("CREATE INDEX ON %s(b) USING 'sai'");
             createIndex("CREATE CUSTOM INDEX ON %s(l) USING 'StorageAttachedIndex'");

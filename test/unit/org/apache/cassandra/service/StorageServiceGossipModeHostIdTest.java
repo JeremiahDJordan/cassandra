@@ -139,7 +139,7 @@ public class StorageServiceGossipModeHostIdTest
     private static EndpointState gossipState(InetAddressAndPort endpoint, UUID hostId, int generation)
     {
         VersionedValue.VersionedValueFactory vvf = new VersionedValue.VersionedValueFactory(DatabaseDescriptor.getPartitioner());
-        Gossiper.instance.initializeNodeUnsafe(endpoint, hostId, MessagingService.VERSION_DS_21, generation);
+        Gossiper.instance.initializeNodeUnsafe(endpoint, hostId, MessagingService.VERSION_DS_22, generation);
         EndpointState epState = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
         Set<Token> tokens = Collections.singleton(DatabaseDescriptor.getPartitioner().getRandomToken());
         epState.addApplicationState(ApplicationState.DC, vvf.datacenter("dc1"));

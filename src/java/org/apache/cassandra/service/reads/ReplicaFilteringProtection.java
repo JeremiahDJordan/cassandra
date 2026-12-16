@@ -301,6 +301,8 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         final boolean[] silentColumnAt;
         Clustering<?> lastClustering;
         boolean populated;
+        // whether rows to fetch were added since the last populate
+        boolean fetchesToPopulate;
 
         PartitionMergeListerner(DecoratedKey partitionKey, List<UnfilteredRowIterator> versions)
         {
@@ -351,6 +353,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
                 {
                     builders.get(i).addToFetch(merged);
                     complete = false;
+                    fetchesToPopulate = true;
                 }
             }
 
@@ -415,6 +418,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         public void populate()
         {
             populated = true;
+            fetchesToPopulate = false;
             for (int i = 0; i < sources.size(); i++)
                 builders.get(i).closeOpenMarker(lastClustering);
 
@@ -587,13 +591,21 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         }
 
         /**
-         * Populates the current partition if the first phase discarded it before populate was called: with an
-         * expression on a static column, a replica that didn't return it can have rows that its static row selects.
+         * Populates the current partition if the first phase discarded what it read of it since it was last populated:
+         * with an expression on a static column, a replica that didn't return it can have rows that its static row
+         * selects, and a row to fetch can match once reconciled, such as a row that a replica returned with only
+         * deletions, as a negation selects it, while the replica that has its live data left it out.
          */
         public void populateDiscarded()
         {
-            if (currentListener != null && !currentListener.populated && command.rowFilter().hasStaticExpression())
+            if (currentListener != null
+                && (hasFetchesToPopulate() || (!currentListener.populated && command.rowFilter().hasStaticExpression())))
                 currentListener.populate();
+        }
+
+        public boolean hasFetchesToPopulate()
+        {
+            return currentListener != null && currentListener.fetchesToPopulate;
         }
     }
 
@@ -705,6 +717,8 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
                             // Take the next filtered partition from the merged partition iterator.
                             if (merged.hasNext())
                                 currentRowIterator = merged.next();
+                            else
+                                mergeListener.populateDiscarded();
                         }
 
                         if (currentRowIterator != null)
@@ -716,8 +730,9 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
                             while (!counter.isDone() && currentRowIterator.hasNext())
                                 counter.applyToRow(currentRowIterator.next());
 
-                            // If we actually consumed a row, checkpoint to populate the builders.
-                            if (counter.rowsCounted() > 0)
+                            // If we actually consumed a row, or rows to fetch were found on the way, checkpoint to
+                            // populate the builders.
+                            if (counter.rowsCounted() > 0 || mergeListener.hasFetchesToPopulate())
                                 mergeListener.populate();
                         }
                     }

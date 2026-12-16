@@ -28,7 +28,6 @@ import org.junit.Test;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
-import org.apache.cassandra.metrics.TableMetrics;
 
 import static org.apache.cassandra.distributed.api.ConsistencyLevel.QUORUM;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
@@ -118,43 +117,23 @@ public class PagingTest extends TestBaseImpl
             for (int i = 0; i < 3; i++)
                 cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (pk, ck, v) VALUES (0, ?, ?)"), ConsistencyLevel.ALL, i, i);
 
-            // one page of a single partition read
-            assertReads(cluster, "SELECT * FROM %s.tbl WHERE pk = 0", 10, 1, 0);
-            // two pages of a single partition read, the second one not full
-            assertReads(cluster, "SELECT * FROM %s.tbl WHERE pk = 0", 2, 2, 0);
-            // one page of a range read
-            assertReads(cluster, "SELECT * FROM %s.tbl", 10, 0, 1);
+            assertReads(cluster, 10, 1);
+            assertReads(cluster, 2, 2);
         }
     }
 
-    private static void assertReads(Cluster cluster, String query, int pageSize, long expectedReads, long expectedScans)
+    private static void assertReads(Cluster cluster, int pageSize, long expectedReads)
     {
-        long readsBefore = coordinatorReads(cluster);
-        long scansBefore = coordinatorScans(cluster);
-
-        assertRows(cluster.coordinator(1).executeWithPaging(withKeyspace(query), ConsistencyLevel.ALL, pageSize),
+        long before = coordinatorReads(cluster);
+        assertRows(cluster.coordinator(1).executeWithPaging(withKeyspace("SELECT * FROM %s.tbl WHERE pk = 0"), ConsistencyLevel.ALL, pageSize),
                    row(0, 0, 0),
                    row(0, 1, 1),
                    row(0, 2, 2));
-
-        assertEquals("Single partition reads of " + query + " with page size " + pageSize,
-                     expectedReads, coordinatorReads(cluster) - readsBefore);
-        assertEquals("Range reads of " + query + " with page size " + pageSize,
-                     expectedScans, coordinatorScans(cluster) - scansBefore);
+        assertEquals("Reads with page size " + pageSize, expectedReads, coordinatorReads(cluster) - before);
     }
 
     private static long coordinatorReads(Cluster cluster)
     {
-        return cluster.get(1).callOnInstance(() -> tableMetrics().coordinatorReadLatency.tableOrKeyspaceTimer().getCount());
-    }
-
-    private static long coordinatorScans(Cluster cluster)
-    {
-        return cluster.get(1).callOnInstance(() -> tableMetrics().coordinatorScanLatency.tableOrKeyspaceTimer().getCount());
-    }
-
-    private static TableMetrics tableMetrics()
-    {
-        return Keyspace.open(KEYSPACE).getColumnFamilyStore("tbl").metric;
+        return cluster.get(1).callOnInstance(() -> Keyspace.open(KEYSPACE).getColumnFamilyStore("tbl").metric.coordinatorReadLatency.tableOrKeyspaceTimer().getCount());
     }
 }

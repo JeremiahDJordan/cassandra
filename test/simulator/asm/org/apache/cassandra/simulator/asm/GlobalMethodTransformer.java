@@ -126,8 +126,6 @@ class GlobalMethodTransformer extends MethodVisitor
         }
         else if (globalMethods && opcode == Opcodes.INVOKESTATIC && owner.equals("java/lang/Thread") && name.equals("yield"))
         {
-            // a loop that yields until another thread has done something would otherwise spin forever, as the
-            // simulation only runs one thread at a time and has no other reason to switch to the thread waited for
             transformer.witness(GLOBAL_METHOD);
             super.visitMethodInsn(Opcodes.INVOKESTATIC, "org/apache/cassandra/simulator/systems/InterceptorOfSystemMethods$Global", "yieldThread", descriptor, false);
         }

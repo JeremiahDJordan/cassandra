@@ -24,6 +24,6 @@ public class LongQueryTimeToLiveWithCompoundKeySplit2Test extends QueryTimeToLiv
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params()
     {
-        return allIndexVersionsParams(SingleNodeQueryTester::compoundKeyParamsLarge, 2, 3);
+        return allIndexVersionsParams(SingleNodeQueryTester::compoundKeyParamsLarge, 2, 4);
     }
 }

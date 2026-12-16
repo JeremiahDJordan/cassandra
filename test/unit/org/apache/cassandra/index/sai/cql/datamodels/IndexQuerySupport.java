@@ -1040,8 +1040,8 @@ public class IndexQuerySupport
 
         /**
          * Validates a LIKE query. LIKE needs an index even with ALLOW FILTERING, so the expected rows are not those
-         * of the same query on the table without indexes: they are the rows of that table, read in one page, which come
-         * in the same order, filtered here with the equivalent regular expression.
+         * of the same query on the table without indexes: they are the rows of that table, which come in the same
+         * order, filtered here with the equivalent regular expression.
          */
         void likeQuery(DataModel.Executor tester, DataModel model, String column, String pattern) throws Throwable
         {

@@ -17,7 +17,6 @@
 package org.apache.cassandra.distributed.upgrade;
 
 import java.util.Map;
-import java.util.stream.IntStream;
 
 import org.junit.Test;
 
@@ -151,9 +150,9 @@ public class ApacheNullComponentTest extends ApacheMixedClusterTestBase
             {
                 String select = withKeyspace("SELECT c FROM %s.t" + i + order + " WHERE pk = 0 AND ck = " + VALUES[i][1]);
                 String reversed = order.equals("ASC") ? " ORDER BY ck DESC, c DESC" : " ORDER BY ck ASC, c DESC";
-                assertRows(node.executeInternal(select), rows(IntStream.range(0, ROWS)));
-                assertRows(node.executeInternal(select + " AND c >= 5"), rows(IntStream.range(5, ROWS)));
-                assertRows(node.executeInternal(select + " AND c < 5" + reversed), rows(IntStream.range(0, 5).map(c -> 4 - c)));
+                assertRows(node.executeInternal(select), rows(0, ROWS - 1));
+                assertRows(node.executeInternal(select + " AND c >= 5"), rows(5, ROWS - 1));
+                assertRows(node.executeInternal(select + " AND c < 5" + reversed), rows(4, 0));
                 assertRows(node.executeInternal(select + " AND c = 5"), row(5));
             }
         }
@@ -161,8 +160,13 @@ public class ApacheNullComponentTest extends ApacheMixedClusterTestBase
         assertEquals(ROWS, node.executeInternal(withKeyspace("SELECT pk FROM %s.idx WHERE i = blobAsInt(0x)")).length);
     }
 
-    private static Object[][] rows(IntStream values)
+    // the rows of c from first to last, both included, ascending or descending
+    private static Object[][] rows(int first, int last)
     {
-        return values.mapToObj(c -> row(c)).toArray(Object[][]::new);
+        int step = first <= last ? 1 : -1;
+        Object[][] rows = new Object[Math.abs(last - first) + 1][];
+        for (int i = 0; i < rows.length; i++)
+            rows[i] = row(first + i * step);
+        return rows;
     }
 }

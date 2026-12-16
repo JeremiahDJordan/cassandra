@@ -34,6 +34,7 @@ import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.simulator.ActionList;
 import org.apache.cassandra.simulator.cluster.ClusterActions;
 import org.apache.cassandra.utils.concurrent.CountDownLatch;
+import org.apache.cassandra.utils.concurrent.Future;
 
 import static org.apache.cassandra.simulator.cluster.ClusterActions.InitialConfiguration.initializeAll;
 
@@ -103,28 +104,31 @@ public class TrivialSimulationTest extends SimulationTestBase
     @Test
     public void yieldTest()
     {
-        // Two tasks each yield until the other has set a flag. Only one simulated thread runs at a time, so whichever
-        // runs first only sees the other's flag if yielding lets the other task run. The result is passed back in a
-        // system property, as simulate only logs the failures of the tasks, which run in their own class loader.
-        String property = "TrivialSimulationTest.yieldTest";
-        System.clearProperty(property);
+        // each task yields until the other has set its flag
         simulate(arr(() -> {
-                     ExecutorPlus executor = ExecutorFactory.Global.executorFactory().pooled("name", 2);
+                     ExecutorPlus executor = ExecutorFactory.Global.executorFactory().pooled("yield", 2);
                      AtomicBoolean spinning = new AtomicBoolean();
                      AtomicBoolean done = new AtomicBoolean();
-                     executor.submit(() -> {
-                         spinning.set(true);
-                         for (int yields = 0; !done.get() && yields < 1_000_000; yields++)
-                             Thread.yield();
-                         System.setProperty(property, String.valueOf(done.get())); // checkstyle: suppress nearby 'blockSystemPropertyUsage'
-                     });
-                     executor.submit(() -> {
-                         for (int yields = 0; !spinning.get() && yields < 1_000_000; yields++)
-                             Thread.yield();
-                         done.set(spinning.get());
-                     });
+                     try
+                     {
+                         Future<Boolean> first = executor.submit(() -> {
+                             spinning.set(true);
+                             for (int yields = 0; !done.get() && yields < 1000; yields++)
+                                 Thread.yield();
+                             return done.get();
+                         });
+                         executor.submit(() -> {
+                             for (int yields = 0; !spinning.get() && yields < 1000; yields++)
+                                 Thread.yield();
+                             done.set(spinning.get());
+                         });
+                         Assert.assertTrue(first.syncUninterruptibly().getNow());
+                     }
+                     finally
+                     {
+                         executor.shutdown();
+                     }
                  }),
-                 () -> {});
-        Assert.assertEquals("true", System.getProperty(property)); // checkstyle: suppress nearby 'blockSystemPropertyUsage'
+                 () -> {}, 1L);
     }
 }

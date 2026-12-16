@@ -284,10 +284,20 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
 
         if (orderer != null
             && !QueryController.isOrderingSupported(indexFeatureSet, cfs.metadata())
-            && indexes.stream().allMatch(cfs.indexManager::isIndexQueryable))
+            && allIndexesQueryable())
         {
             throw new InvalidRequestException(QueryController.orderingNotSupportedMessage(orderer, cfs.metadata()));
         }
+    }
+
+    private boolean allIndexesQueryable()
+    {
+        for (Index index : indexes)
+        {
+            if (!cfs.indexManager.isIndexQueryable(index))
+                return false;
+        }
+        return true;
     }
 
     /**

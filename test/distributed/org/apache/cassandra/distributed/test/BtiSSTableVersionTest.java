@@ -17,9 +17,9 @@
 package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
 
 import org.junit.Assume;
 import org.junit.Test;
@@ -29,6 +29,7 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -144,12 +145,12 @@ public class BtiSSTableVersionTest extends TestBaseImpl
 
     private static List<String> liveVersions(IInvokableInstance node)
     {
-        return node.callOnInstance(() -> Keyspace.open(KEYSPACE)
-                                                 .getColumnFamilyStore("tbl")
-                                                 .getLiveSSTables()
-                                                 .stream()
-                                                 .map(sstable -> sstable.descriptor.version.toFormatAndVersionString())
-                                                 .collect(Collectors.toList()));
+        return node.callOnInstance(() -> {
+            List<String> versions = new ArrayList<>();
+            for (SSTableReader sstable : Keyspace.open(KEYSPACE).getColumnFamilyStore("tbl").getLiveSSTables())
+                versions.add(sstable.descriptor.version.toFormatAndVersionString());
+            return versions;
+        });
     }
 
     private static void assertFlushedVersion(StorageCompatibilityMode mode, String version) throws IOException

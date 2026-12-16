@@ -142,7 +142,7 @@ public class RowFilterPeerGateTest extends CQLTester
             assertEquals(1, execute(BETWEEN).size());
             assertRejected();
 
-            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_21);
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_22);
             assertAccepted();
             assertThatThrownBy(() -> execute(BETWEEN))
                 .isInstanceOf(InvalidRequestException.class)
@@ -194,7 +194,7 @@ public class RowFilterPeerGateTest extends CQLTester
         assertFeature(table, "m CONTAINS 2 AND fm[1] = 1", MessagingService.VERSION_60, true, null);
 
         // clients can't use these restrictions while nodes before 6.0 remain (see UpgradeFeatures)
-        for (int version : new int[]{ MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_21,
+        for (int version : new int[]{ MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_22,
                                       MessagingService.VERSION_DS_30 })
         {
             assertFeature(table, "fm[1] = 1", version, true, null);
@@ -205,8 +205,8 @@ public class RowFilterPeerGateTest extends CQLTester
                                                  "m CONTAINS 3 OR m[1] > 3", "m[1] < 3 OR m CONTAINS KEY 2",
                                                  "s CONTAINS 1 AND m[1] > 0 AND m[2] < 5 AND m[3] >= 1 AND m CONTAINS 4" })
         {
-            assertFeature(table, restrictions, MessagingService.VERSION_DS_21, true, RowFilter.MAP_ENTRY_RANGE_WITH_EQUALITY);
-            assertFeature(table, restrictions, MessagingService.VERSION_DS_21, false, null);
+            assertFeature(table, restrictions, MessagingService.VERSION_DS_22, true, RowFilter.MAP_ENTRY_RANGE_WITH_EQUALITY);
+            assertFeature(table, restrictions, MessagingService.VERSION_DS_22, false, null);
             assertFeature(table, restrictions, MessagingService.VERSION_DS_30, true, null);
         }
         boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
@@ -220,15 +220,15 @@ public class RowFilterPeerGateTest extends CQLTester
                 feature = String.format(RowFilter.NEGATION_SEMANTICS, "The != operator on a map entry");
             else if (threeValued && restrictions.contains("NOT CONTAINS"))
                 feature = String.format(RowFilter.NEGATION_SEMANTICS, restrictions.contains("KEY") ? "The NOT CONTAINS KEY operator" : "The NOT CONTAINS operator");
-            assertFeature(table, restrictions, MessagingService.VERSION_DS_21, true, feature);
+            assertFeature(table, restrictions, MessagingService.VERSION_DS_22, true, feature);
         }
 
         String notContains = String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS operator");
         String notContainsKey = String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS KEY operator");
         assertFeature(table, "s NOT CONTAINS 1", MessagingService.VERSION_60, false, threeValued ? null : notContains);
         assertFeature(table, "m NOT CONTAINS KEY 1", MessagingService.VERSION_60, false, threeValued ? null : notContainsKey);
-        assertFeature(table, "s NOT CONTAINS 1", MessagingService.VERSION_DS_21, false, threeValued ? notContains : null);
-        assertFeature(table, "m[1] != 1", MessagingService.VERSION_DS_21, false,
+        assertFeature(table, "s NOT CONTAINS 1", MessagingService.VERSION_DS_22, false, threeValued ? notContains : null);
+        assertFeature(table, "m[1] != 1", MessagingService.VERSION_DS_22, false,
                       threeValued ? String.format(RowFilter.NEGATION_SEMANTICS, "The != operator on a map entry") : null);
     }
 
@@ -247,7 +247,7 @@ public class RowFilterPeerGateTest extends CQLTester
         addToRing(peer);
         try
         {
-            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_21);
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_22);
             assertEquals(1, execute(rangeWithContains).size());
             assertThatThrownBy(() -> execute(rangeWithContains.replace("WHERE", "WHERE v = 0 AND")))
                 .isInstanceOf(InvalidRequestException.class)
@@ -282,7 +282,7 @@ public class RowFilterPeerGateTest extends CQLTester
         String analyzedNotContainsKey = String.format(RowFilter.ANALYZED_NEGATION, "The NOT CONTAINS KEY operator");
         boolean threeValued = StorageCompatibilityMode.current().threeValuedNegations();
         String mapEntryNotEqual = "The != operator on a map entry";
-        assertFeature(keyTable, "fm[1] != 1", MessagingService.VERSION_DS_21, false,
+        assertFeature(keyTable, "fm[1] != 1", MessagingService.VERSION_DS_22, false,
                       threeValued ? String.format(RowFilter.NEGATION_SEMANTICS, mapEntryNotEqual) : null);
         assertFeature(table, "s NOT CONTAINS 'foo'", version, false, analyzedNotContains);
         assertFeature(table, "mk NOT CONTAINS KEY 'foo'", version, false, analyzedNotContainsKey);
@@ -290,7 +290,7 @@ public class RowFilterPeerGateTest extends CQLTester
         assertFeature(keyTable, "fm NOT CONTAINS KEY 1", version, true,
                       threeValued ? null : String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS KEY operator"));
         assertFeature(table, "m[1] != 1", version, false, threeValued ? null : mapEntryNotEqual);
-        assertFeature(table, "s NOT CONTAINS 'foo'", MessagingService.VERSION_DS_21, false,
+        assertFeature(table, "s NOT CONTAINS 'foo'", MessagingService.VERSION_DS_22, false,
                       threeValued ? String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS operator") : null);
     }
 
@@ -306,7 +306,7 @@ public class RowFilterPeerGateTest extends CQLTester
         assertFeature(table, "n BETWEEN 1 AND 5", version, true, null);
         assertFeature(table, "n BETWEEN 5 AND 1", version, true, null);
         assertFeature(table, "n BETWEEN 5 AND 1", version, false, null);
-        assertFeature(table, "n BETWEEN 1 AND 5", MessagingService.VERSION_DS_21, true, "The BETWEEN operator");
+        assertFeature(table, "n BETWEEN 1 AND 5", MessagingService.VERSION_DS_22, true, "The BETWEEN operator");
     }
 
     /**
@@ -332,7 +332,7 @@ public class RowFilterPeerGateTest extends CQLTester
                               "ips CONTAINS '2001:db8::1'", "ki CONTAINS 1", "vi CONTAINS KEY 1", "vi[1] = '1.2.3.4'",
                               "fs = {'1.2.3.4'}", "tup = ('1.2.3.4', 1)" };
         for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_60,
-                                      MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_21 })
+                                      MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_22 })
         {
             for (String restrictions : refused)
             {
@@ -345,12 +345,12 @@ public class RowFilterPeerGateTest extends CQLTester
         for (String restrictions : refused)
             assertFeature(table, restrictions, MessagingService.VERSION_DS_30, true, null);
 
-        assertFeature(table, "ip != '1.2.3.4'", MessagingService.VERSION_DS_21, true, RowFilter.SAI_INET_RESTRICTION);
-        assertFeature(table, "ip != '2001:db8::1'", MessagingService.VERSION_DS_21, true, null);
+        assertFeature(table, "ip != '1.2.3.4'", MessagingService.VERSION_DS_22, true, RowFilter.SAI_INET_RESTRICTION);
+        assertFeature(table, "ip != '2001:db8::1'", MessagingService.VERSION_DS_22, true, null);
         assertFeature(table, "ip != '1.2.3.4'", MessagingService.VERSION_60, true, null);
         assertFeature(table, "fs CONTAINS '1.2.3.4'", MessagingService.VERSION_60, true, RowFilter.SAI_INET_RESTRICTION);
         assertFeature(table, "fs CONTAINS '1.2.3.4'", MessagingService.VERSION_DS_30, true, null);
-        assertFeature(table, "ips NOT CONTAINS '1.2.3.4'", MessagingService.VERSION_DS_21, true,
+        assertFeature(table, "ips NOT CONTAINS '1.2.3.4'", MessagingService.VERSION_DS_22, true,
                       StorageCompatibilityMode.current().threeValuedNegations()
                       ? String.format(RowFilter.NEGATION_SEMANTICS, "The NOT CONTAINS operator")
                       : RowFilter.SAI_INET_RESTRICTION);
@@ -360,7 +360,7 @@ public class RowFilterPeerGateTest extends CQLTester
         // an operator that the node doesn't know is what it can't be sent
         assertFeature(table, "ip BETWEEN '1.0.0.0' AND '1.2.3.4'", MessagingService.VERSION_50, true, "The BETWEEN operator");
         assertFeature(table, "ips NOT CONTAINS '1.2.3.4'", MessagingService.VERSION_50, true, "The NOT CONTAINS operator");
-        assertFeature(table, "ip BETWEEN '1.0.0.0' AND '1.2.3.4'", MessagingService.VERSION_DS_21, true, "The BETWEEN operator");
+        assertFeature(table, "ip BETWEEN '1.0.0.0' AND '1.2.3.4'", MessagingService.VERSION_DS_22, true, "The BETWEEN operator");
     }
 
     /**
@@ -376,7 +376,7 @@ public class RowFilterPeerGateTest extends CQLTester
         createIndex("CREATE CUSTOM INDEX ON %s(KEYS(m)) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
         createIndex("CREATE CUSTOM INDEX ON %s(ENTRIES(u)) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(KEYS(u)) USING 'StorageAttachedIndex'");
-        int version = MessagingService.VERSION_DS_21;
+        int version = MessagingService.VERSION_DS_22;
 
         assertFeature(table, "m CONTAINS KEY 'z' OR m['a'] > 3", version, true, null);
         assertFeature(table, "m CONTAINS KEY 'z' AND m['a'] > 3", version, true, RowFilter.MAP_ENTRY_RANGE_WITH_EQUALITY);
@@ -392,7 +392,7 @@ public class RowFilterPeerGateTest extends CQLTester
     public void testLiteralRangeWithExclusionForDataStax50() throws Throwable
     {
         String table = KEYSPACE + '.' + createTable("CREATE TABLE %s (k int PRIMARY KEY, n int, t text)");
-        int version = MessagingService.VERSION_DS_21;
+        int version = MessagingService.VERSION_DS_22;
         for (String restrictions : new String[]{ "t >= 'a' AND t <= 'e' AND t != 'c'", "t > 'a' AND t NOT IN ('c', 'd')",
                                                  "n != 3 AND t >= 'a' AND t <= 'e' AND t != 'c'" })
         {
@@ -437,7 +437,7 @@ public class RowFilterPeerGateTest extends CQLTester
             assertFeature(table, "v = 0", version, true, null);
         }
         for (int version : new int[]{ MessagingService.VERSION_60, MessagingService.VERSION_DS_10,
-                                      MessagingService.VERSION_DS_21, MessagingService.VERSION_DS_30 })
+                                      MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
         {
             for (String restrictions : refused)
                 assertFeature(table, restrictions, version, true, null);
@@ -486,7 +486,7 @@ public class RowFilterPeerGateTest extends CQLTester
 
         // nodes below DS 10 can't be sent a filter that this node's coordinator made strict, whatever its operators
         assertThat(rowFilter(table, "n = 0 AND v IN (1, 2)", ConsistencyLevel.ALL).unsupportedFeature(version, true)).isNull();
-        assertFeature(table, "n = 0 AND v IN (1, 2)", MessagingService.VERSION_DS_21, true, ConsistencyLevel.ALL, null);
+        assertFeature(table, "n = 0 AND v IN (1, 2)", MessagingService.VERSION_DS_22, true, ConsistencyLevel.ALL, null);
     }
 
     /**
@@ -502,7 +502,7 @@ public class RowFilterPeerGateTest extends CQLTester
         String[] restrictions = { "fs CONTAINS 1", "fl CONTAINS 1", "fm CONTAINS 1", "fm CONTAINS KEY 1",
                                   "fi CONTAINS '2001:db8::1'" };
         for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50,
-                                      MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_21 })
+                                      MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_22 })
         {
             for (String restriction : restrictions)
             {
@@ -516,21 +516,21 @@ public class RowFilterPeerGateTest extends CQLTester
             for (String restriction : restrictions)
                 assertFeature(table, restriction, version, true, null);
         }
-        assertFeature(table, "fs NOT CONTAINS 1", MessagingService.VERSION_DS_21, true, RowFilter.FROZEN_COLLECTION_ELEMENT_RESTRICTION);
-        assertFeature(table, "fm NOT CONTAINS KEY 1", MessagingService.VERSION_DS_21, true, RowFilter.FROZEN_COLLECTION_ELEMENT_RESTRICTION);
+        assertFeature(table, "fs NOT CONTAINS 1", MessagingService.VERSION_DS_22, true, RowFilter.FROZEN_COLLECTION_ELEMENT_RESTRICTION);
+        assertFeature(table, "fm NOT CONTAINS KEY 1", MessagingService.VERSION_DS_22, true, RowFilter.FROZEN_COLLECTION_ELEMENT_RESTRICTION);
         assertFeature(table, "fs NOT CONTAINS 1", MessagingService.VERSION_50, true, "The NOT CONTAINS operator");
 
         String descTable = KEYSPACE + '.' + createTable("CREATE TABLE %s (k int, fs frozen<set<int>>, PRIMARY KEY (k, fs)) " +
                                                         "WITH CLUSTERING ORDER BY (fs DESC)");
         assertFeature(descTable, "fs CONTAINS 1", MessagingService.VERSION_50, true, RowFilter.FROZEN_COLLECTION_ELEMENT_RESTRICTION);
-        assertFeature(descTable, "fs CONTAINS 1", MessagingService.VERSION_DS_21, true, RowFilter.FROZEN_COLLECTION_ELEMENT_RESTRICTION);
+        assertFeature(descTable, "fs CONTAINS 1", MessagingService.VERSION_DS_22, true, RowFilter.FROZEN_COLLECTION_ELEMENT_RESTRICTION);
         assertFeature(descTable, "fs CONTAINS 1", MessagingService.VERSION_60, true, null);
     }
 
     /**
      * The read commands that SAI filters aren't serialized for the nodes that evaluate their filter differently: a map
      * entry range with a CONTAINS on the same map in a disjunction for nodes on a DataStax 5.0-based version, and a
-     * map entry equality on a frozen map for Apache nodes before 6.0. The latter serializes at 14 and DS 21.
+     * map entry equality on a frozen map for Apache nodes before 6.0. The latter serializes at 14 and DS 22.
      */
     @Test
     public void testReadCommandSerialization() throws Throwable
@@ -542,12 +542,12 @@ public class RowFilterPeerGateTest extends CQLTester
         assertTrue(rangeWithContains.isFilteredBySAI());
         assertTrue(frozenEntry.isFilteredBySAI());
 
-        assertNotSerialized(rangeWithContains, MessagingService.VERSION_DS_21, RowFilter.MAP_ENTRY_RANGE_WITH_EQUALITY);
+        assertNotSerialized(rangeWithContains, MessagingService.VERSION_DS_22, RowFilter.MAP_ENTRY_RANGE_WITH_EQUALITY);
         Config.NewFeaturePeerVersionCheck previous = DatabaseDescriptor.getNewFeaturePeerVersionCheck();
         DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.none);
         try
         {
-            assertNotSerialized(rangeWithContains, MessagingService.VERSION_DS_21, RowFilter.MAP_ENTRY_RANGE_WITH_EQUALITY);
+            assertNotSerialized(rangeWithContains, MessagingService.VERSION_DS_22, RowFilter.MAP_ENTRY_RANGE_WITH_EQUALITY);
         }
         finally
         {
@@ -563,7 +563,7 @@ public class RowFilterPeerGateTest extends CQLTester
                 ReadCommand.serializer.serialize(command, out, MessagingService.VERSION_DS_30);
             }
         }
-        for (int version : new int[]{ MessagingService.VERSION_60, MessagingService.VERSION_DS_21 })
+        for (int version : new int[]{ MessagingService.VERSION_60, MessagingService.VERSION_DS_22 })
         {
             try (DataOutputBuffer out = new DataOutputBuffer())
             {
@@ -859,12 +859,12 @@ public class RowFilterPeerGateTest extends CQLTester
     }
 
     /**
-     * LIKE is refused while a read can contact a node below DS 21, such as a DataStax 5.0 node before 5.0.10 or an
+     * LIKE is refused while a read can contact a node below DS 22, such as a DataStax 5.0 node before 5.0.10 or an
      * Apache Cassandra 5.0 node, which may evaluate it with other semantics. Only the messaging version counts, not the
      * release, and at the LOCAL_* consistency levels only the nodes of this datacenter count.
      */
     @Test
-    public void testLikeBelowDS21() throws Throwable
+    public void testLikeBelowDS22() throws Throwable
     {
         String keyspace = replicatedTable.substring(0, replicatedTable.indexOf('.'));
         String table = keyspace + '.' + createTable(keyspace, "CREATE TABLE %s (k int PRIMARY KEY, t text)");
@@ -878,9 +878,9 @@ public class RowFilterPeerGateTest extends CQLTester
             {
                 MessagingService.instance().versions.set(peer, version);
                 assertThatThrownBy(() -> rowFilter(table, like, ConsistencyLevel.ONE)).isInstanceOf(InvalidRequestException.class)
-                                                                                     .hasMessageContaining("below DS 21");
+                                                                                     .hasMessageContaining("below DS 22");
             }
-            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_21);
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_22);
             rowFilter(table, like, ConsistencyLevel.ONE);
             removeFromRing(peer);
 
@@ -889,7 +889,7 @@ public class RowFilterPeerGateTest extends CQLTester
             rowFilter(table, like, ConsistencyLevel.LOCAL_ONE);
             rowFilter(table, like, ConsistencyLevel.LOCAL_QUORUM);
             assertThatThrownBy(() -> rowFilter(table, like, ConsistencyLevel.QUORUM)).isInstanceOf(InvalidRequestException.class)
-                                                                                    .hasMessageContaining("below DS 21");
+                                                                                    .hasMessageContaining("below DS 22");
         }
         finally
         {

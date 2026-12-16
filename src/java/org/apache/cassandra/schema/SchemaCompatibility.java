@@ -17,6 +17,7 @@
 package org.apache.cassandra.schema;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -42,6 +43,7 @@ import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.DateRangeType;
 import org.apache.cassandra.db.marshal.DurationType;
 import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.UTF8Type;
@@ -637,6 +639,15 @@ public final class SchemaCompatibility
 
     private void checkDataType(String element, AbstractType<?> type, List<String> incompatibilities)
     {
+        checkDataType(element, type, true, incompatibilities);
+    }
+
+    /**
+     * @param parsedAlone whether Apache parses {@code type} as a whole type stored in its schema tables, rather than
+     *                    inside a collection, tuple or vector, where it doesn't take counters as collection values
+     */
+    private void checkDataType(String element, AbstractType<?> type, boolean parsedAlone, List<String> incompatibilities)
+    {
         AbstractType<?> unwrapped = type.unwrap();
         if (unwrapped instanceof AbstractGeometricType || unwrapped instanceof DateRangeType ||
             (apache6 && unwrapped.isTuple() && unwrapped.isMultiCell()))
@@ -644,7 +655,8 @@ public final class SchemaCompatibility
             incompatibilities.add(String.format("%s: type %s", element, unwrapped.asCQL3Type()));
             return;
         }
-        // Apache checks collection types even when parsing fields of a user type from system_schema.
+        // CQL3Type.Raw.RawCollection#prepare and RawTuple#prepare, which also parse the types stored in the schema
+        // tables, even the fields of a user type
         if (unwrapped.isCollection())
         {
             if (unwrapped.isMultiCell())
@@ -658,13 +670,36 @@ public final class SchemaCompatibility
                     }
                 }
             }
-            if (unwrapped instanceof SetType && ((SetType<?>) unwrapped).getElementsType() == DurationType.instance)
+            AbstractType<?> keys = unwrapped instanceof MapType ? ((MapType<?, ?>) unwrapped).getKeysType().unwrap() : null;
+            AbstractType<?> values = unwrapped instanceof MapType ? ((MapType<?, ?>) unwrapped).getValuesType().unwrap()
+                                   : unwrapped instanceof SetType ? ((SetType<?>) unwrapped).getElementsType().unwrap()
+                                   : ((ListType<?>) unwrapped).getElementsType().unwrap();
+            if (unwrapped instanceof SetType && values instanceof DurationType)
                 incompatibilities.add(element + ": duration as a set element");
-            if (unwrapped instanceof MapType && ((MapType<?, ?>) unwrapped).getKeysType() == DurationType.instance)
+            if (keys instanceof DurationType)
                 incompatibilities.add(element + ": duration as a map key");
+            if (keys != null && keys.isCounter())
+                incompatibilities.add(element + ": counter as a map key");
+            if (!parsedAlone && values.isCounter())
+                incompatibilities.add(element + ": counter inside a nested collection");
         }
-        for (AbstractType<?> subType : unwrapped.subTypes())
-            checkDataType(element, subType, incompatibilities);
+        else if (unwrapped.isTuple())
+        {
+            for (AbstractType<?> subType : unwrapped.subTypes())
+            {
+                if (subType.unwrap().isCounter())
+                {
+                    incompatibilities.add(element + ": counter inside a tuple");
+                    break;
+                }
+            }
+        }
+
+        // Apache parses the fields of a user type alone; a vector stores its element type as it is, not frozen as in subTypes()
+        List<AbstractType<?>> subTypes = unwrapped instanceof VectorType ? Collections.singletonList(((VectorType<?>) unwrapped).elementType)
+                                                                         : unwrapped.subTypes();
+        for (AbstractType<?> subType : subTypes)
+            checkDataType(element, subType, unwrapped.isUDT(), incompatibilities);
     }
 
     /**

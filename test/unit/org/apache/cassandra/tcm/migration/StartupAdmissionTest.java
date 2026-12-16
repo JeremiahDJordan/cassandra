@@ -524,7 +524,7 @@ public class StartupAdmissionTest
         assertEquals(PeerKind.GOSSIP_MODE, StartupAdmission.classify(ring50()));
         assertEquals(PeerKind.GOSSIP_MODE, StartupAdmission.classify(ring60()));
         assertEquals(PeerKind.GOSSIP_MODE, StartupAdmission.classify(ring(null, MessagingService.VERSION_50, "5.0.4")));
-        assertEquals(PeerKind.GOSSIP_MODE, StartupAdmission.classify(ring(UUID.randomUUID(), MessagingService.VERSION_DS_21, "5.0.4")));
+        assertEquals(PeerKind.GOSSIP_MODE, StartupAdmission.classify(ring(UUID.randomUUID(), MessagingService.VERSION_DS_22, "5.0.4")));
         assertEquals(PeerKind.CMS, StartupAdmission.classify(cms(2)));
         assertEquals(PeerKind.INITIALIZING, StartupAdmission.classify(cms(1)));
         assertEquals(PeerKind.APACHE_GOSSIP_MODE, StartupAdmission.classify(apache60()));
@@ -558,7 +558,7 @@ public class StartupAdmissionTest
 
     private static EndpointState ring50()
     {
-        return ring(DIGEST, MessagingService.VERSION_DS_21, "5.0.4");
+        return ring(DIGEST, MessagingService.VERSION_DS_22, "5.0.4");
     }
 
     private static EndpointState ring60()

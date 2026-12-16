@@ -289,44 +289,34 @@ public class MutatorVetoTest extends CASTestBase
     }
 
 
-    /**
-     * As {@link #repairOnNode(int, String, int)}, with the repair's query and prepare messages to {@code excluded}
-     * dropped, so that its quorum includes the replica that has the commit and it takes the {@code REFRESH_COMMITTED}
-     * path. Commits are not filtered: the refresh still reaches {@code excluded}.
-     */
+    /** Runs a PaxosRepair for {@code pk} on {@code node} without {@code excluded} in its quorum; returns "OK" or "FAILURE: " + cause. */
     private static String repairOnNode(int node, int excluded, String tableName, int pk)
     {
         IMessageFilters.Filter excludeFromQuorum =
             cluster.filters().verbs(PAXOS2_REPAIR_REQ.id, PAXOS2_PREPARE_REQ.id).from(node).to(excluded).drop();
         try
         {
-            return repairOnNode(node, tableName, pk);
+            return cluster.get(node).callOnInstance(() -> {
+                TableMetadata schema = Keyspace.open(KEYSPACE).getColumnFamilyStore(tableName).metadata.get();
+                DecoratedKey key = schema.partitioner.decorateKey(Int32Type.instance.decompose(pk));
+                try
+                {
+                    AbstractPaxosRepair.Result result = PaxosRepair.create(SERIAL, key, null, schema).start().await();
+                    if (!(result instanceof AbstractPaxosRepair.Failure))
+                        return "OK";
+                    Throwable cause = ((AbstractPaxosRepair.Failure) result).failure;
+                    return "FAILURE: " + cause;
+                }
+                catch (InterruptedException e)
+                {
+                    throw new RuntimeException(e);
+                }
+            });
         }
         finally
         {
             excludeFromQuorum.off();
         }
-    }
-
-    /** Runs a PaxosRepair for {@code pk} on {@code node}; returns "OK", or the failure cause prefixed with "FAILURE: ". */
-    private static String repairOnNode(int node, String tableName, int pk)
-    {
-        return cluster.get(node).callOnInstance(() -> {
-            TableMetadata schema = Keyspace.open(KEYSPACE).getColumnFamilyStore(tableName).metadata.get();
-            DecoratedKey key = schema.partitioner.decorateKey(Int32Type.instance.decompose(pk));
-            try
-            {
-                AbstractPaxosRepair.Result result = PaxosRepair.create(SERIAL, key, null, schema).start().await();
-                if (!(result instanceof AbstractPaxosRepair.Failure))
-                    return "OK";
-                Throwable cause = ((AbstractPaxosRepair.Failure) result).failure;
-                return "FAILURE: " + cause;
-            }
-            catch (InterruptedException e)
-            {
-                throw new RuntimeException(e);
-            }
-        });
     }
 
     private static boolean hasRowInternally(int node, String tableName, int pk)
@@ -491,7 +481,7 @@ public class MutatorVetoTest extends CASTestBase
             // pending {4}: without this, {1, 2, 3} can answer first and the round is completed as
             // an in-progress repair instead. Excluding {1} from the prepare forces {2, 3, 4}.
             IMessageFilters.Filter excludeNodeOne =
-                cluster.filters().verbs(PAXOS2_PREPARE_REQ.id).from(3).to(1).drop();
+                cluster.filters().verbs(org.apache.cassandra.net.Verb.PAXOS2_PREPARE_REQ.id).from(3).to(1).drop();
             try
             {
                 cluster.coordinator(3)

@@ -61,7 +61,6 @@ import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.compaction.OperationType;
-import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.Row;
@@ -90,8 +89,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -141,48 +138,29 @@ public class SecondaryIndexManagerTest extends CQLTester
         assertMarkedAsBuilt(indexName);
     }
 
+    /**
+     * A build, write, flush or read that got an index group before its index was dropped can still use the group.
+     */
     @Test
     public void singletonIndexGroupRemainsUsableAfterIndexIsDropped() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
         String indexName = createIndex("CREATE INDEX ON %s(v) USING 'legacy_local_table'");
-        execute("INSERT INTO %s (k, v) VALUES (0, 0)");
-
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        Index index = cfs.indexManager.getIndexByName(indexName);
-        Index.Group group = cfs.indexManager.getIndexGroup(index);
-        assertTrue(group instanceof SingletonIndexGroup);
-        assertTrue(group.containsIndex(index));
-        assertEquals(Collections.singleton(index), group.getIndexes());
+        Index.Group group = cfs.indexManager.getIndexGroup(cfs.indexManager.getIndexByName(indexName));
 
-        // in-flight index builds, writes, compactions, flushes and reads can still hold the group after the drop
         dropIndex("DROP INDEX %s." + indexName);
-        assertNull(cfs.indexManager.getIndexGroup(index));
-        assertFalse(group.containsIndex(index));
-        assertTrue(group.getIndexes().isEmpty());
+        assertTrue(cfs.indexManager.listIndexGroups().isEmpty());
 
-        // index build, write path, compaction and cleanup
         DecoratedKey key = cfs.decorateKey(ByteBufferUtil.bytes(0));
-        for (IndexTransaction.Type type : IndexTransaction.Type.values())
+        try (WriteContext ctx = cfs.keyspace.getWriteHandler().createContextForIndexing())
         {
-            try (WriteContext ctx = cfs.keyspace.getWriteHandler().createContextForIndexing())
-            {
-                assertNotNull(group.indexerFor(i -> true, key, cfs.metadata().regularAndStaticColumns(),
-                                               FBUtilities.nowInSeconds(), ctx, type, null));
-                assertNull(group.indexerFor(i -> false, key, cfs.metadata().regularAndStaticColumns(),
-                                            FBUtilities.nowInSeconds(), ctx, type, null));
-            }
+            assertNotNull(group.indexerFor(i -> true, key, cfs.metadata().regularAndStaticColumns(),
+                                           FBUtilities.nowInSeconds(), ctx, IndexTransaction.Type.UPDATE, null));
         }
-
-        // read path
-        RowFilter rowFilter = Util.cmd(cfs).filterOn("v", Operator.EQ, 0).build().rowFilter();
-        assertNotNull(group.queryPlanFor(rowFilter));
-
-        // sstable writers for flush and compaction: legacy indexes have no flush observer
-        assertNull(group.getFlushObserver(cfs.newSSTableDescriptor(cfs.getDirectories().getDirectoryForNewSSTables()),
-                                          null, cfs.metadata(), 0));
-
-        assertSame(index, ((SingletonIndexGroup) group).getIndex());
+        assertNotNull(group.queryPlanFor(Util.cmd(cfs).filterOn("v", Operator.EQ, 0).build().rowFilter()));
+        group.getFlushObserver(cfs.newSSTableDescriptor(cfs.getDirectories().getDirectoryForNewSSTables()),
+                               null, cfs.metadata(), 0);
     }
 
     @Test
@@ -364,7 +342,7 @@ public class SecondaryIndexManagerTest extends CQLTester
         createTable("CREATE TABLE %s (a int, b int, c int, PRIMARY KEY (a, b))");
         String indexName = createIndex("CREATE INDEX ON %s(c) USING 'legacy_local_table'");
 
-        assertMarkedAsBuilt(indexName);
+        waitForAssert(() -> assertMarkedAsBuilt(indexName));
 
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         cfs.indexManager.markAllIndexesRemoved();

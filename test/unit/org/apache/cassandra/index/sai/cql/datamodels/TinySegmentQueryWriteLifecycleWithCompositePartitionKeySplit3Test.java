@@ -24,6 +24,6 @@ public class TinySegmentQueryWriteLifecycleWithCompositePartitionKeySplit3Test e
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params()
     {
-        return allIndexVersionsParams(SingleNodeQueryTester::compositePartitionKeyParams, 3, 3);
+        return allIndexVersionsParams(SingleNodeQueryTester::compositePartitionKeyParams, 3, 4);
     }
 }

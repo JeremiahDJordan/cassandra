@@ -140,7 +140,7 @@ public class AdmissionTest
     public void testRingAnswer() throws Exception
     {
         properties.set(TCM_SHADOW_ROUND_TIMEOUT, 60000);
-        answerOnceInShadowRound(Collections.singletonMap(peer, ring("5.0.4", MessagingService.VERSION_DS_21)));
+        answerOnceInShadowRound(Collections.singletonMap(peer, ring("5.0.4", MessagingService.VERSION_DS_22)));
         Admission.Admitted admitted = Admission.admit(admission(HCD_2, false), booted(null));
         assertEquals(StartupAdmission.Outcome.UPGRADE, admitted.decision.outcome);
         assertFalse(admitted.decision.fromStoredPeers);
@@ -241,7 +241,7 @@ public class AdmissionTest
         assertFalse(Admission.isDecided(admission(HCD_2, false), booted(null), covered, false));
         assertTrue(Admission.isDecided(admission(HCD_2, false), booted(null), covered, true));
 
-        StartupAdmission.Evidence ring = new StartupAdmission.Evidence(Collections.singletonMap(peer, ring("5.0.4", MessagingService.VERSION_DS_21)),
+        StartupAdmission.Evidence ring = new StartupAdmission.Evidence(Collections.singletonMap(peer, ring("5.0.4", MessagingService.VERSION_DS_22)),
                                                                        Collections.singleton(seed), Collections.singleton(seed),
                                                                        Collections.emptySet(), Collections.emptyList(), false);
         assertEquals(StartupAdmission.Outcome.GOSSIP_JOIN, admission(HCD_2, false).decide(fresh(), ring).outcome);
@@ -280,7 +280,7 @@ public class AdmissionTest
     public void testFreshNodeRefusedOnASeedsLaterAnswer()
     {
         properties.set(TCM_SHADOW_ROUND_TIMEOUT, 60000);
-        answerInShadowRound(seed, Collections.singletonMap(peer, ring("5.0.4", MessagingService.VERSION_DS_21)), 300);
+        answerInShadowRound(seed, Collections.singletonMap(peer, ring("5.0.4", MessagingService.VERSION_DS_22)), 300);
         assertThatThrownBy(() -> Admission.admit(admission(UPGRADING, false), fresh())).isInstanceOf(StartupException.class)
                                                                                        .hasMessageContaining("This node is new to a cluster");
         answerInShadowRound(seed, Collections.singletonMap(peer, apacheGossipMode()), 300);

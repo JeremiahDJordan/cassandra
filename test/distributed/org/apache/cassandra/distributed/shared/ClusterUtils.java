@@ -1315,11 +1315,16 @@ public class ClusterUtils
      */
     public static void recordOwnMessagingVersions(ICluster<? extends IInstance> cluster)
     {
-        cluster.stream().filter(reportTo -> !reportTo.isShutdown()).forEach(reportTo -> {
-            cluster.stream()
-                   .filter(reportFrom -> reportFrom != reportTo && !reportFrom.isShutdown())
-                   .forEach(reportFrom -> reportTo.setMessagingVersion(reportFrom.broadcastAddress(), reportFrom.getMessagingVersion()));
-        });
+        for (IInstance reportTo : cluster)
+        {
+            if (reportTo.isShutdown())
+                continue;
+            for (IInstance reportFrom : cluster)
+            {
+                if (reportFrom != reportTo && !reportFrom.isShutdown())
+                    reportTo.setMessagingVersion(reportFrom.broadcastAddress(), reportFrom.getMessagingVersion());
+            }
+        }
     }
 
     public static void awaitGossipSchemaMatch(ICluster<? extends  IInstance> cluster)

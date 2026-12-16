@@ -1249,8 +1249,7 @@ public class SecondaryIndexTest extends CQLTester
         ReadOnlyOnFailureIndex index = (ReadOnlyOnFailureIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(indexName);
         assertEquals(1, index.rowsInserted.size());
 
-        // Upon rebuild, both reads and writes still go through; the rebuild indexes the row again from the
-        // flushed sstable
+        // Upon rebuild, both reads and writes still go through, and the rebuild indexes the flushed row again
         getCurrentColumnFamilyStore().indexManager.rebuildIndexesBlocking(ImmutableSet.of(indexName));
         assertEquals(2, index.rowsInserted.size());
         execute("SELECT value FROM %s WHERE value = 1");
@@ -1288,8 +1287,7 @@ public class SecondaryIndexTest extends CQLTester
         WriteOnlyOnFailureIndex index = (WriteOnlyOnFailureIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(indexName);
         assertEquals(1, index.rowsInserted.size());
 
-        // Upon rebuild, both reads and writes still go through; the rebuild indexes the row again from the
-        // flushed sstable
+        // Upon rebuild, both reads and writes still go through, and the rebuild indexes the flushed row again
         getCurrentColumnFamilyStore().indexManager.rebuildIndexesBlocking(ImmutableSet.of(indexName));
         assertEquals(2, index.rowsInserted.size());
         execute("SELECT value FROM %s WHERE value = 1");

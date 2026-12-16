@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.nodes;
 
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -85,8 +87,16 @@ public class CC4UpgradeNodesPersistence extends NodesPersistence
         {
             List<PeerInfo> migrated = CC4NodesFileReader.tryReadPeers().collect(Collectors.toList());
             logger.info("Migrating {} peer entries from CC4 file-based store", migrated.size());
-            Set<InetAddressAndPort> addresses = migrated.stream().map(PeerInfo::getPeerAddressAndPort).collect(Collectors.toSet());
-            super.loadPeers().map(PeerInfo::getPeerAddressAndPort).filter(peer -> !addresses.contains(peer)).forEach(this::deletePeer);
+            Set<InetAddressAndPort> addresses = new HashSet<>();
+            for (PeerInfo peer : migrated)
+                addresses.add(peer.getPeerAddressAndPort());
+            Iterator<PeerInfo> existing = super.loadPeers().iterator();
+            while (existing.hasNext())
+            {
+                InetAddressAndPort peer = existing.next().getPeerAddressAndPort();
+                if (!addresses.contains(peer))
+                    deletePeer(peer);
+            }
             for (PeerInfo peer : migrated)
                 savePeer(peer);
         }

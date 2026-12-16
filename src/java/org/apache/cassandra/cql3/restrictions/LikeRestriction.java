@@ -53,7 +53,7 @@ public final class LikeRestriction
 {
     public static final String LIKE_UNSUPPORTED_BY_NODES_MESSAGE =
     "LIKE restriction on column %s isn't supported while the query can contact nodes on a messaging version " +
-    "below DS 21 (5.0.10): nodes %s may evaluate it with other LIKE semantics";
+    "below DS 22 (5.0.10): nodes %s may evaluate it with other LIKE semantics";
 
     /** The token of a {@code '%'} wildcard in {@link #tokenize}. */
     @VisibleForTesting
@@ -94,7 +94,7 @@ public final class LikeRestriction
     }
 
     /**
-     * Rejects a LIKE restriction on the given column while the read can contact a node below DS 21 (see
+     * Rejects a LIKE restriction on the given column while the read can contact a node below DS 22 (see
      * {@link DataStaxFeatureSupport#nodesNotSupportingRead}), unless {@link Config#new_feature_peer_version_check}
      * is {@code none}: such a node may evaluate the pattern with other semantics, and return wrong rows.
      */

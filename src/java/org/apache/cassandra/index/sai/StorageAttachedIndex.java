@@ -38,6 +38,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.SortedMap;
+import java.util.StringJoiner;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
@@ -167,7 +168,7 @@ public class StorageAttachedIndex implements Index
     "Cannot create index %s while a build of a dropped index of the same name is still running on this node; retry once it has stopped";
     public static final String BLOB_INDEX_UNSUPPORTED_BY_NODES_MESSAGE =
     "Cannot create a storage-attached index on the blob values of column %s while there are nodes before Apache " +
-    "Cassandra 6.0 or DataStax 5.0.10 (messaging version DS 21): nodes %s don't support it";
+    "Cassandra 6.0 or DataStax 5.0.10 (messaging version DS 22): nodes %s don't support it";
     public static final String EMPTY_CLUSTERING_FIELD_ERROR =
     "Cannot write a row whose clustering has an empty value, such as blobAsInt(0x), in a tuple or UDT field of a " +
     "type that orders it like a null value, to a table with storage-attached index %s: use null instead, or a range " +
@@ -225,9 +226,12 @@ public class StorageAttachedIndex implements Index
                                 // attached index. Otherwise, we override any pre-existent index.
                                 // A compaction result opened early is still being written, with its index
                                 // components, by the compaction, which adds it when it completes: never build it.
-                                Collection<SSTableReader> ss = sstablesToRebuild.stream()
-                                                                                .filter(s -> s.openReason != SSTableReader.OpenReason.EARLY)
-                                                                                .collect(Collectors.toList());
+                                Collection<SSTableReader> ss = new ArrayList<>();
+                                for (SSTableReader s : sstablesToRebuild)
+                                {
+                                    if (s.openReason != SSTableReader.OpenReason.EARLY)
+                                        ss.add(s);
+                                }
                                 if (!isFullRebuild)
                                 {
                                     ss = ss.stream()
@@ -263,11 +267,18 @@ public class StorageAttachedIndex implements Index
                         // are read once, after the failed reservation: whatever held the SSTable may have let go of it
                         // since. Cap the list so the message stays bounded.
                         Map<SSTableReader, SSTableStreamRebuildState.State> blocked = new LinkedHashMap<>();
-                        targets.values().stream().flatMap(Collection::stream).distinct().forEach(s -> {
-                            SSTableStreamRebuildState.State state = s.streamRebuildState().state();
-                            if (state != SSTableStreamRebuildState.State.NORMAL)
-                                blocked.put(s, state);
-                        });
+                        Set<SSTableReader> seen = new HashSet<>();
+                        for (Collection<SSTableReader> targetSSTables : targets.values())
+                        {
+                            for (SSTableReader s : targetSSTables)
+                            {
+                                if (!seen.add(s))
+                                    continue;
+                                SSTableStreamRebuildState.State state = s.streamRebuildState().state();
+                                if (state != SSTableStreamRebuildState.State.NORMAL)
+                                    blocked.put(s, state);
+                            }
+                        }
                         String reason;
                         if (blocked.containsValue(SSTableStreamRebuildState.State.ZCS_STREAMING))
                             reason = "Cannot build SAI index while entire SSTable streaming is in progress. ";
@@ -578,7 +589,13 @@ public class StorageAttachedIndex implements Index
         if (TypeUtil.isBytes(type))
             return true;
         if (TypeUtil.isComposite(type))
-            return type.subTypes().stream().anyMatch(TypeUtil::isBytes);
+        {
+            for (AbstractType<?> subType : type.subTypes())
+            {
+                if (TypeUtil.isBytes(subType))
+                    return true;
+            }
+        }
         return false;
     }
 
@@ -1245,7 +1262,7 @@ public class StorageAttachedIndex implements Index
                 return;
 
             logger.info(indexContext.logMessage("Building {} SSTables that are still without this index after its initial build: {}"),
-                        nonIndexed.size(), nonIndexed.stream().map(sstable -> sstable.descriptor).collect(Collectors.toList()));
+                        nonIndexed.size(), StorageAttachedIndexGroup.descriptors(nonIndexed));
             buildSSTables(group, nonIndexed);
         }
     }
@@ -1284,15 +1301,17 @@ public class StorageAttachedIndex implements Index
             toBuildBeforeQueryable.removeAll(sstables);
             handled.addAll(sstables);
 
-            List<SSTableReader> unindexed = group.unindexedLiveSSTables(this, sstables)
-                                                 .stream()
-                                                 .filter(sstable -> !IndexDescriptor.isIndexBuildCompleteOnDisk(sstable, indexContext))
-                                                 .collect(Collectors.toList());
+            List<SSTableReader> unindexed = new ArrayList<>();
+            for (SSTableReader sstable : group.unindexedLiveSSTables(this, sstables))
+            {
+                if (!IndexDescriptor.isIndexBuildCompleteOnDisk(sstable, indexContext))
+                    unindexed.add(sstable);
+            }
             if (unindexed.isEmpty())
                 continue;
 
             logger.info(indexContext.logMessage("Building {} SSTables added without this index during its initial build: {}"),
-                        unindexed.size(), unindexed.stream().map(sstable -> sstable.descriptor).collect(Collectors.toList()));
+                        unindexed.size(), StorageAttachedIndexGroup.descriptors(unindexed));
             buildSSTables(group, unindexed);
         }
 
@@ -1300,7 +1319,7 @@ public class StorageAttachedIndex implements Index
         if (!missing.isEmpty() && group.containsIndex(this))
             throw new IllegalStateException(indexContext.logMessage(
                 "SSTables added during the initial build are still missing from the index after building them: " +
-                missing.stream().map(sstable -> sstable.descriptor).collect(Collectors.toList())));
+                StorageAttachedIndexGroup.descriptors(missing)));
     }
 
     private void buildSSTables(StorageAttachedIndexGroup group, List<SSTableReader> sstables) throws Exception
@@ -1619,7 +1638,7 @@ public class StorageAttachedIndex implements Index
             if (!nonIndexed.isEmpty())
             {
                 logger.info(indexContext.logMessage("Not making index queryable during table truncation, as the kept SSTables {} are not indexed"),
-                            nonIndexed.stream().map(sstable -> sstable.descriptor).collect(Collectors.toList()));
+                            StorageAttachedIndexGroup.descriptors(nonIndexed));
                 return null;
             }
 
@@ -1980,13 +1999,15 @@ public class StorageAttachedIndex implements Index
 
         if (!failedToLoad.isEmpty())
         {
+            StringJoiner failedDescriptors = new StringJoiner(", ");
+            for (SSTableReader sstable : failedToLoad)
+                failedDescriptors.add(sstable.descriptor.toString());
             String message = String.format("Failed to load the index of %d SSTable(s) whose index components are " +
                                            "complete: %s. They are not rebuilt, as the failure isn't corruption " +
                                            "(see the errors above), and the index stays non-queryable. Once the " +
                                            "cause is fixed, restart the node, or rebuild the index.",
                                            failedToLoad.size(),
-                                           failedToLoad.stream().map(s -> s.descriptor.toString())
-                                                       .collect(Collectors.joining(", ")));
+                                           failedDescriptors);
             throw new IllegalStateException(indexContext.logMessage(message));
         }
 

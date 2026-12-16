@@ -807,7 +807,7 @@ public class MessagingServiceTest
                                 { MessagingService.VERSION_DS_11, false, true, false, false, true },
                                 { MessagingService.VERSION_DS_12, false, true, true, false, true },
                                 { MessagingService.VERSION_DS_20, false, true, true, true, true },
-                                { MessagingService.VERSION_DS_21, false, true, true, true, true },
+                                { MessagingService.VERSION_DS_22, false, true, true, true, true },
                                 { MessagingService.VERSION_DS_30, true, true, true, true, true },
                                 { MessagingService.VERSION_DSE_68, false, false, false, false, false } };
 

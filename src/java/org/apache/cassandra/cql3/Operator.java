@@ -1133,7 +1133,7 @@ public enum Operator
 
     private static boolean usesDataStax50Ids(int version)
     {
-        return version >= MessagingService.VERSION_DS_10 && version <= MessagingService.VERSION_DS_21;
+        return version >= MessagingService.VERSION_DS_10 && version <= MessagingService.VERSION_DS_22;
     }
 
     /**

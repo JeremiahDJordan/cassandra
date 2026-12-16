@@ -43,7 +43,6 @@ import org.apache.cassandra.distributed.api.QueryResult;
 import org.apache.cassandra.distributed.api.QueryResults;
 import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.service.ClientState;
-import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.tracing.Tracing;
@@ -236,15 +235,14 @@ public class Coordinator implements ICoordinator
     }
 
     /**
-     * Executes one page, handling the replica warnings as {@link CoordinatorHelper} does for an unpaged query. Each page
-     * sets up and clears the warning state of its own thread, as the later pages are fetched while the result is iterated.
+     * Executes one page with its own coordinator warnings state, as {@link CoordinatorHelper} does for an unpaged query:
+     * the pages after the first are fetched by whichever thread iterates the result.
      */
     private static ResultMessage.Rows executePage(SelectStatement statement,
                                                   QueryState queryState,
                                                   QueryOptions options,
                                                   Dispatcher.RequestTime requestTime)
     {
-        ClientWarn.instance.captureWarnings();
         CoordinatorWarnings.init();
         try
         {
@@ -260,7 +258,6 @@ public class Coordinator implements ICoordinator
         finally
         {
             CoordinatorWarnings.reset();
-            ClientWarn.instance.resetWarnings();
         }
     }
 }

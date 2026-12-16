@@ -18,7 +18,6 @@ package org.apache.cassandra.distributed.test.sai.features;
 
 import java.io.IOException;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 
@@ -42,7 +41,6 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
-import static org.awaitility.Awaitility.await;
 
 /**
  * Tests the availabilty of features in different versions of the SAI on-disk format in a multinode, multiversion cluster.
@@ -158,8 +156,6 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
 
     private void testANN(String keyspace, Version version)
     {
-        // the case of an earlier keyspace may have set the second node to the latest version
-        setTestedVersionsOnSecondNode();
         cluster.schemaChange("CREATE TABLE " + keyspace + ".ann (k int PRIMARY KEY, x int, v vector<float, 2>)");
 
         ICoordinator coordinator = cluster.coordinator(1);
@@ -181,6 +177,7 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
         // but there is still a non-vector index with components on the tested version.
         cluster.get(2).runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.LATEST));
         testANN(coordinator, keyspace, version, "The current sstables have other indexes using the on-disk format version");
+        setTestedVersionsOnSecondNode();
     }
 
     private void testANN(ICoordinator coordinator, String keyspace, Version version, String expectedErrorMessage)
@@ -190,27 +187,31 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
         String annSelectQuery = "SELECT k FROM " + keyspace + ".ann ORDER BY v ANN OF [2.5, 3.5] LIMIT 3";
         String geoSelectQuery = "SELECT k FROM " + keyspace + ".ann WHERE GEO_DISTANCE(v, [2.5, 3.5]) < 157000";
 
-        if (version.onOrAfter(Version.JVECTOR_EARLIEST))
+        try
         {
-            cluster.schemaChange(createIndexQuery);
-            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, keyspace);
-            Assertions.assertThat(coordinator.execute(annSelectQuery, ALL)).hasNumberOfRows(3);
-            Assertions.assertThat(coordinator.execute(geoSelectQuery, ALL)).hasNumberOfRows(2);
+            if (version.onOrAfter(Version.JVECTOR_EARLIEST))
+            {
+                cluster.schemaChange(createIndexQuery);
+                SAIUtil.waitForIndexQueryableOnAllNodes(cluster, keyspace);
+                Assertions.assertThat(coordinator.execute(annSelectQuery, ALL)).hasNumberOfRows(3);
+                Assertions.assertThat(coordinator.execute(geoSelectQuery, ALL)).hasNumberOfRows(2);
+            }
+            else
+            {
+                // The on-disk format version in node 2 is too old to support indexes on vector columns.
+                // That can be due to either the default version for new indexes in node 2 for the keyspace, or the
+                // existence of other indexes using an old version that forces the new index to use that same old version.
+                cluster.setUncaughtExceptionsFilter((i, t) -> i == 2 &&
+                                                              t.getClass().getName().contains(FeatureNeedsIndexRebuildException.class.getName()) &&
+                                                              t.getMessage().contains(expectedErrorMessage));
+                cluster.schemaChange(createIndexQuery);
+                SAIUtil.assertIndexBuildFailed(cluster.get(1), cluster.get(2), keyspace, "ann_idx");
+            }
         }
-        else
+        finally
         {
-            // The on-disk format version in node 2 is too old to support indexes on vector columns.
-            // That can be due to either the default version for new indexes in node 2 for the keyspace, or the
-            // existence of other indexes using an old version that forces the new index to use that same old version.
-            cluster.setUncaughtExceptionsFilter((i, t) -> i == 2 &&
-                                                          t.getClass().getName().contains(FeatureNeedsIndexRebuildException.class.getName()) &&
-                                                          t.getMessage().contains(expectedErrorMessage));
-            cluster.schemaChange(createIndexQuery);
-            await().dontCatchUncaughtExceptions()
-                   .atMost(60, TimeUnit.SECONDS)
-                   .untilAsserted(() -> SAIUtil.assertIndexBuildFailed(cluster.get(1), cluster.get(2), keyspace, "ann_idx"));
+            cluster.schemaChange("DROP INDEX IF EXISTS " + keyspace + ".ann_idx");
         }
-        cluster.schemaChange("DROP INDEX IF EXISTS " + keyspace + ".ann_idx");
     }
 
     /**

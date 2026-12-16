@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.SortedMap;
+import java.util.StringJoiner;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -1605,9 +1606,9 @@ public final class SchemaKeyspace
                                                                  UserFunction function,
                                                                  Mutation.SimpleBuilder builder)
     {
-        List<String> legacyArguments = function.argTypes().stream()
-                                               .map(SchemaKeyspace::legacySchemaString)
-                                               .collect(toList());
+        List<String> legacyArguments = new ArrayList<>(function.argTypes().size());
+        for (AbstractType<?> type : function.argTypes())
+            legacyArguments.add(legacySchemaString(type));
         if (!legacyArguments.equals(function.argumentsList()))
             builder.update(table).row(function.name().name, legacyArguments).delete();
     }
@@ -1632,9 +1633,12 @@ public final class SchemaKeyspace
             body = "map<" + legacySchemaString(((MapType<?, ?>) type).getKeysType()) + ", " +
                    legacySchemaString(((MapType<?, ?>) type).getValuesType()) + '>';
         else if (type.isTuple() && !type.isUDT())
-            body = type.subTypes().stream()
-                       .map(SchemaKeyspace::legacySchemaString)
-                       .collect(Collectors.joining(", ", "tuple<", ">"));
+        {
+            StringJoiner elements = new StringJoiner(", ", "tuple<", ">");
+            for (AbstractType<?> element : type.subTypes())
+                elements.add(legacySchemaString(element));
+            body = elements.toString();
+        }
         else
             return type.asCQL3Type().toSchemaString();
         return type.isMultiCell() ? body : "frozen<" + body + '>';

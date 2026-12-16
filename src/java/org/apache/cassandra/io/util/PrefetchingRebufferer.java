@@ -37,6 +37,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.metrics.DefaultNameFactory;
 import org.apache.cassandra.metrics.MetricNameFactory;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Throwables;
 
@@ -462,9 +463,7 @@ public class PrefetchingRebufferer implements Rebufferer
                         metrics.unused.mark();
                     }
 
-                    // We shouldn't fail, but we're also explicitly not using the result of that prefetch, so no reason
-                    // to do more than warn.
-                    if (error != null)
+                    if (error != null && !(error instanceof Error))
                         LOGGER.warn("Error during prefetching; but this prefetch is discarded", error);
                 }
                 catch (Throwable t)
@@ -472,6 +471,10 @@ public class PrefetchingRebufferer implements Rebufferer
                     // Erroring during release "could" be more problematic, so log a genuine error
                     LOGGER.error("Failed to release (discarded) prefetched buffer", t);
                 }
+
+                // No reader gets it, so it's handled as an uncaught exception of the prefetch task
+                if (error instanceof Error)
+                    JVMStabilityInspector.uncaughtException(Thread.currentThread(), error);
             }));
         }
 

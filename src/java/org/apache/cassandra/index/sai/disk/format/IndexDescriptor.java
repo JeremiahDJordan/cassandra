@@ -182,8 +182,8 @@ public class IndexDescriptor
 
     /**
      * The discovered per-index build of the index, or null if it can't be used: a per-index group is usable only if it
-     * is Apache's exactly when the per-sstable group is (their row ids differ), and if Apache's, only if it is readable
-     * and the index uses the Apache components on disk (see {@link IndexContext#usesApacheComponents}).
+     * is Apache's exactly when the per-sstable group is (their row ids differ), and if Apache's, only if the index uses
+     * the Apache components on disk (see {@link IndexContext#usesApacheComponents}).
      */
     private @Nullable ComponentsBuildId usablePerIndexBuild(IndexContext context, SSTableIndexComponentsState discovered)
     {
@@ -203,13 +203,6 @@ public class IndexDescriptor
         if (apacheIndex && !context.usesApacheComponents())
         {
             logger.info(logMessage("Not using the Apache Cassandra components of {} for SSTable {}: they were on disk before the index was created, so the index will be built"),
-                        context.getIndexName(), descriptor);
-            return null;
-        }
-
-        if (apacheIndex && !ApacheOnDiskFormat.instance.isReadable(context))
-        {
-            logger.info(logMessage("Cannot read the Apache Cassandra components of index {} for SSTable {}, so the index will be rebuilt"),
                         context.getIndexName(), descriptor);
             return null;
         }
@@ -240,6 +233,14 @@ public class IndexDescriptor
             // metadata and completion marker components. So we check what exists.
             expectedTypes.forEach(components::addIfExists);
             components.sealed = true;
+            // Apache's completion marker says whether the index is empty: one that doesn't needs the other components
+            if (context != null && buildId.version().isApache() && components.isComplete() && components.components.size() == 1
+                && !ApacheOnDiskFormat.isMarkedEmpty(components.get(components.completionMarkerComponent())))
+            {
+                logger.warn(logMessage("The per-index components of {} written by Apache Cassandra for SSTable {} have only a completion marker that doesn't say the index is empty, so the index will be rebuilt"),
+                            context.getIndexName(), descriptor);
+                return createEmptyGroup(context);
+            }
 
             // We'll still track the group if it is incomplete because that's what discovery gave us, and all code know
             // how to handle those, but this will mean some index won't be queriable because of this. A per-index group
@@ -922,6 +923,8 @@ public class IndexDescriptor
 
             private void create(byte[] content) throws IOException
             {
+                // a marker left on disk, such as one that discovery found unusable, may be longer
+                file().deleteIfExists();
                 // synced on close, as the other components are
                 try (IndexOutputWriter output = openOutput(false))
                 {

@@ -92,7 +92,7 @@ public class PartitionStreamWriterTest
     @Test
     public void testBigPaToDataStax50() throws Exception
     {
-        checkPartitions(COMPRESSED, BigFormat.getInstance().getVersion("pa"), MessagingService.VERSION_DS_21, "oa");
+        checkPartitions(COMPRESSED, BigFormat.getInstance().getVersion("pa"), MessagingService.VERSION_DS_22, "oa");
     }
 
     @Test
@@ -106,7 +106,7 @@ public class PartitionStreamWriterTest
     public void testBtiEaTo50() throws Exception
     {
         checkPartitions(COMPRESSED, BtiFormat.getInstance().getVersion("ea"), MessagingService.VERSION_50, "oa");
-        checkPartitions(COMPRESSED, BtiFormat.getInstance().getVersion("ea"), MessagingService.VERSION_DS_21, "oa");
+        checkPartitions(COMPRESSED, BtiFormat.getInstance().getVersion("ea"), MessagingService.VERSION_DS_22, "oa");
     }
 
     private static void checkPartitions(String table, Version source, int protocol, String expected) throws Exception

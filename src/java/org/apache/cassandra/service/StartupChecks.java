@@ -39,6 +39,7 @@ import java.util.Optional;
 import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -921,6 +922,10 @@ public class StartupChecks
                                                          DatabaseDescriptor.getStorageCompatibilityMode()));
 
             if (!newerThanCompatibilityMode.isEmpty())
+            {
+                Set<String> tables = new TreeSet<>();
+                for (Descriptor descriptor : newerThanCompatibilityMode)
+                    tables.add(descriptor.ksname + '.' + descriptor.cfname);
                 logger.warn("Found {} sstables of versions newer than a release of storage_compatibility_mode {} reads " +
                             "(big {}, bti {}), in {}. A downgrade to such a release isn't possible while they exist; see " +
                             "NEWS.txt for how to rewrite them",
@@ -928,7 +933,8 @@ public class StartupChecks
                             DatabaseDescriptor.getStorageCompatibilityMode(),
                             BigFormat.storageCompatibilityVersion(DatabaseDescriptor.getStorageCompatibilityMode()),
                             BtiFormat.storageCompatibilityVersion(DatabaseDescriptor.getStorageCompatibilityMode()),
-                            newerThanCompatibilityMode.stream().map(d -> d.ksname + '.' + d.cfname).distinct().sorted().collect(Collectors.joining(", ")));
+                            Joiner.on(", ").join(tables));
+            }
 
             Version btiVersion = BtiFormat.getInstance().getLatestVersion();
             if (btiVersion.isNewerThanStorageCompatibilityMode())

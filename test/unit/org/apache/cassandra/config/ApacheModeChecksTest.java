@@ -100,7 +100,7 @@ public class ApacheModeChecksTest
     @Test
     public void testApache50MessagingVersion()
     {
-        try (WithProperties properties = new WithProperties().set(DS_CURRENT_MESSAGING_VERSION, 111))
+        try (WithProperties properties = new WithProperties().set(DS_CURRENT_MESSAGING_VERSION, 112))
         {
             Config config = DatabaseDescriptor.loadConfig();
             config.storage_compatibility_mode = StorageCompatibilityMode.CASSANDRA_5;
@@ -108,7 +108,7 @@ public class ApacheModeChecksTest
             assertThatThrownBy(() -> DatabaseDescriptor.unsafeDaemonInitialization(() -> config))
             .isInstanceOf(ConfigurationException.class)
             .hasMessageContaining("flush_compression: adaptive")
-            .hasMessageContaining("-Dds.current_messaging_version=111")
+            .hasMessageContaining("-Dds.current_messaging_version=112")
             .hasMessageContaining("CASSANDRA_5")
             .hasMessageContaining("messaging version 13");
         }

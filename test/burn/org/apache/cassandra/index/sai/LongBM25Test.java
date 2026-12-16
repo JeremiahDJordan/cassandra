@@ -18,11 +18,7 @@
 
 package org.apache.cassandra.index.sai;
 
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -35,6 +31,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import com.google.common.io.Resources;
+
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -42,53 +40,42 @@ import org.slf4j.Logger;
 
 import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.cassandra.config.CassandraRelevantProperties.MEMTABLE_SHARD_COUNT;
 
 public class LongBM25Test extends SAITester
 {
     private static final Logger logger = org.slf4j.LoggerFactory.getLogger(LongBM25Test.class);
 
-    private static final List<String> documentLines = new ArrayList<>();
-
-    // Any multi-line English text works as a corpus: documents and queries are built from random lines of it
     private static final String CORPUS = "tokenization/adventures_of_huckleberry_finn_mark_twain.txt";
+    private static final List<String> documentLines;
 
     static
     {
-        try (InputStream in = LongBM25Test.class.getClassLoader().getResourceAsStream(CORPUS))
+        try
         {
-            if (in == null)
-                throw new RuntimeException("Could not find test resource " + CORPUS);
-
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8)))
-            {
-                reader.lines()
-                      .map(String::trim)
-                      .filter(line -> !line.isEmpty())
-                      .forEach(documentLines::add);
-            }
-            if (documentLines.isEmpty())
-                throw new RuntimeException("No document lines loaded from " + CORPUS);
+            documentLines = Resources.readLines(Resources.getResource(CORPUS), UTF_8)
+                                     .stream()
+                                     .map(String::trim)
+                                     .filter(line -> line.chars().anyMatch(Character::isAlphabetic))
+                                     .collect(Collectors.toList());
         }
         catch (IOException e)
         {
             throw new RuntimeException("Failed to load test documents", e);
         }
+        if (documentLines.isEmpty())
+            throw new RuntimeException("No document lines loaded from " + CORPUS);
     }
 
     KeySet keysInserted = new KeySet();
     private static final int threadCount = 12;
 
-    // Sized for the 1 GB heap of the test-burn JVM. The unit test config allocates memtables with heap_buffers, so
-    // every memtable shard pins a 1 MiB slab region, and the writers below keep about a dozen memtables in flight
-    // because each of them flushes at random. One shard per writer thread keeps that at ~150 MiB.
-    private static final int shardCount = threadCount;
-    private static final int numKeys = 100_000;
-
     @BeforeClass
     public static void setUpClass()
     {
-        MEMTABLE_SHARD_COUNT.setInt(shardCount);
+        // with heap_buffers each memtable shard pins a 1 MiB slab region, and about a dozen memtables are in flight
+        MEMTABLE_SHARD_COUNT.setInt(threadCount);
         SAITester.setUpClass();
     }
 
@@ -100,7 +87,7 @@ public class LongBM25Test extends SAITester
 
     public void testConcurrentOps(Op op) throws ExecutionException, InterruptedException
     {
-        Assert.assertEquals(shardCount, AbstractShardedMemtable.getDefaultShardCount());
+        Assert.assertEquals(threadCount, AbstractShardedMemtable.getDefaultShardCount());
         createTable("CREATE TABLE %s (key int primary key, value text)");
         // Create analyzed index following BM25Test pattern
         createIndex("CREATE CUSTOM INDEX ON %s(value) " +
@@ -115,7 +102,7 @@ public class LongBM25Test extends SAITester
         AtomicInteger counter = new AtomicInteger();
         long start = System.currentTimeMillis();
         var fjp = new ForkJoinPool(threadCount);
-        var keys = IntStream.range(0, numKeys).boxed().collect(Collectors.toList());
+        var keys = IntStream.range(0, 100_000).boxed().collect(Collectors.toList());
         Collections.shuffle(keys);
         var task = fjp.submit(() -> keys.stream().parallel().forEach(i ->
                                                                      {
@@ -152,7 +139,7 @@ public class LongBM25Test extends SAITester
 
         for (int i = 0; i < numLines; i++)
         {
-            selectedLines.add(randomQuery(R));
+            selectedLines.add(randomLine(R));
         }
 
         return String.join("\n", selectedLines);
@@ -181,20 +168,10 @@ public class LongBM25Test extends SAITester
             }
             else
             {
-                var line = randomQuery(R);
+                var line = randomLine(R);
                 execute("SELECT * FROM %s ORDER BY value BM25 OF ? LIMIT ?", line, R.nextInt(1, 100));
             }
         });
-    }
-
-    private static String randomQuery(ThreadLocalRandom R)
-    {
-        while (true)
-        {
-            var line = randomLine(R);
-            if (line.chars().anyMatch(Character::isAlphabetic))
-                return line;
-        }
     }
 
     @Test
@@ -210,7 +187,7 @@ public class LongBM25Test extends SAITester
             }
             else
             {
-                var line = randomQuery(R);
+                var line = randomLine(R);
                 execute("SELECT * FROM %s ORDER BY value BM25 OF ? LIMIT ?", line, R.nextInt(1, 100));
             }
         });

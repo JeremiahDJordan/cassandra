@@ -61,8 +61,6 @@ import junit.framework.AssertionFailedError; // checkstyle: permit this import
 import junit.framework.Test; // checkstyle: permit this import
 import junit.framework.TestSuite; // checkstyle: permit this import
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.SUN_JAVA_COMMAND;
-import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_CASSANDRA_SUITENAME;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_CASSANDRA_TESTTAG;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_FAIL_ON_FORBIDDEN_LOG_ENTRIES;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
@@ -83,12 +81,10 @@ public class CassandraXMLJUnitResultFormatter implements JUnitResultFormatter, X
     private static final String UNKNOWN = "unknown";
 
     /**
-     * Longer system-out and system-err are kept in the XML as their first {@link #OUTPUT_HEAD_CHARS} and last
-     * {@link #OUTPUT_TAIL_CHARS} characters, as the test report loads every XML of a run into memory. Logger output
-     * is also in the test's log files.
+     * Longer system-out and system-err keep only their start and end, as the test report loads every XML into memory.
      */
-    static final int OUTPUT_HEAD_CHARS = 1 << 20;
-    static final int OUTPUT_TAIL_CHARS = 4 << 20;
+    private static final int OUTPUT_HEAD_CHARS = 1 << 20;
+    private static final int OUTPUT_TAIL_CHARS = 4 << 20;
 
     private static DocumentBuilder getDocumentBuilder()
     {
@@ -104,20 +100,9 @@ public class CassandraXMLJUnitResultFormatter implements JUnitResultFormatter, X
 
     private static final String tag = TEST_CASSANDRA_TESTTAG.getString();
 
-    // the prefix of the runner argument that names a file of tests, as JUnitTestRunner gets it for several suites
-    private static final String TESTSFILE = "testsfile=";
-
-    /*
-     * Set the property for the test suite name so that log configuration can pick it up
-     * and log to a file specific to this test suite. A JVM that runs several suites gets the file that lists them
-     * instead of a suite name; startTestSuite sets the name of each.
-     */
     static
     {
-        String command = SUN_JAVA_COMMAND.getString();
-        String args[] = command.split(" ");
-        if (!args[1].startsWith(TESTSFILE))
-            TEST_CASSANDRA_SUITENAME.setString(args[1]);
+        LogbackStatusListener.SuiteName.set();
     }
 
     /**
@@ -239,7 +224,6 @@ public class CassandraXMLJUnitResultFormatter implements JUnitResultFormatter, X
     @Override
     public void startTestSuite(final JUnitTest suite)
     {
-        TEST_CASSANDRA_SUITENAME.setString(suite.getName());
         forbiddenLogEntriesFilter = ForbiddenLogEntriesFilter.getInstanceIfUsed();
         if (TEST_FAIL_ON_FORBIDDEN_LOG_ENTRIES.getBoolean() && forbiddenLogEntriesFilter != null)
             forbiddenLogEntriesFilter.setListener(this::onForbiddenLogEvent);
@@ -372,11 +356,8 @@ public class CassandraXMLJUnitResultFormatter implements JUnitResultFormatter, X
         rootElement.setAttribute(ATTR_SKIPPED, String.valueOf(suite.skipCount()));
         updateTime(rootElement, suite.getRunTime());
         // failedTests also holds the forbidden log entries, which suite.failureCount() doesn't count
-        if (!failedTests.isEmpty() || suite.errorCount() > 0)
-        {
-            if (systemOutputElement != null)
-                rootElement.appendChild(systemOutputElement);
-        }
+        if (systemOutputElement != null && (!failedTests.isEmpty() || suite.failureCount() > 0 || suite.errorCount() > 0))
+            rootElement.appendChild(systemOutputElement);
         if (out != null)
         {
             Writer wri = null;

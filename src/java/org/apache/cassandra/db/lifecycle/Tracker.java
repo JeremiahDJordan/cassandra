@@ -297,7 +297,12 @@ public class Tracker
     // hourly per table
     private void warnIfNewerThanStorageCompatibilityMode(Collection<SSTableReader> sstables)
     {
-        long newer = sstables.stream().filter(sstable -> sstable.descriptor.version.isNewerThanStorageCompatibilityMode()).count();
+        int newer = 0;
+        for (SSTableReader sstable : sstables)
+        {
+            if (sstable.descriptor.version.isNewerThanStorageCompatibilityMode())
+                newer++;
+        }
         if (newer > 0)
             NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, "newer sstables in " + cfstore.getKeyspaceName() + '.' + cfstore.name, 1, TimeUnit.HOURS,
                              "Added {} sstables to {}.{} of versions newer than a release of storage_compatibility_mode {} reads " +

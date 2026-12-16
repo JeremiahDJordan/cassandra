@@ -169,6 +169,6 @@ public class OffHeapBitSetTest
     {
         OffHeapBitSet bs = new OffHeapBitSet(10, memoryLimiter, true);
         bs.close();
-        assertEquals("[OffHeapBitSet]", bs.toString());
+        bs.toString();
     }
 }

@@ -25,6 +25,6 @@ public class LongQueryRowDeletionsUpgradeSplit4Test extends LongQueryRowDeletion
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params() throws Throwable
     {
-        return params(4, 5, 2);
+        return params(4, 8, 2);
     }
 }

@@ -33,6 +33,7 @@ import org.apache.cassandra.tcm.migration.GossipSchemaGate;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRUSTED_INDEX_IMPLEMENTATIONS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.UCS_TARGET_SSTABLE_SIZE;
+import static org.apache.cassandra.config.CassandraRelevantProperties.VECTOR_FLOAT_ONLY;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_5;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -138,6 +139,16 @@ public class SchemaCompatibilityTest extends CQLTester
         assertRefused("duration as a map key", holder + "(m map<duration, int>)");
         assertRefused("duration as a set element", "CREATE TABLE %s (k int PRIMARY KEY, s frozen<set<duration>>)");
         assertRefused("duration as a map key", "CREATE TABLE %s (k int PRIMARY KEY, m frozen<map<duration, int>>)");
+
+        String function = "CREATE FUNCTION " + KEYSPACE + ".f (a %s) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return 1;'";
+        checkStatement(String.format(function, "map<int, counter>"));
+        assertRefused("counter as a map key", String.format(function, "map<counter, int>"));
+        assertRefused("counter inside a tuple", String.format(function, "tuple<counter, int>"));
+        assertRefused("counter inside a nested collection", String.format(function, "list<frozen<list<counter>>>"));
+        try (WithProperties properties = new WithProperties().set(VECTOR_FLOAT_ONLY, false))
+        {
+            assertRefused("non-frozen type inside", String.format(function, "vector<list<list<int>>, 2>"));
+        }
     }
 
     @Test

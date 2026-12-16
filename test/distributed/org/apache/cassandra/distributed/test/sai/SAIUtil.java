@@ -310,18 +310,19 @@ public class SAIUtil
     }
 
     /**
-     * Checks if an index is known to have failed its build, by pulling index state from {@link SecondaryIndexManager}.
-     * Requires gossip.
+     * Waits for the coordinator to learn of the replica's index build failure through gossip.
      */
     public static void assertIndexBuildFailed(IInvokableInstance coordinator, IInvokableInstance replica, String keyspace, String index)
     {
         InetAddressAndPort nodeAddress = nodeAddress(replica.broadcastAddress());
 
-        coordinator.runOnInstance(() -> {
-            Index.Status status = IndexStatusManager.instance.getIndexStatus(nodeAddress, keyspace, index);
-            assert status == Index.Status.BUILD_FAILED
-                : "Index " + index + " not failed on node " + nodeAddress + " (status = " + status + ')';
-        });
+        await().dontCatchUncaughtExceptions()
+               .atMost(INDEX_BUILD_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+               .untilAsserted(() -> coordinator.runOnInstance(() -> {
+                   Index.Status status = IndexStatusManager.instance.getIndexStatus(nodeAddress, keyspace, index);
+                   assert status == Index.Status.BUILD_FAILED
+                       : "Index " + index + " not failed on node " + nodeAddress + " (status = " + status + ')';
+               }));
     }
 
     public static List<String> toStrings(Object[][] rows)

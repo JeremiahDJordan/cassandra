@@ -1491,7 +1491,7 @@ public class IndexHintsTest extends CQLTester
         IndexHints hints = IndexHints.create(included, excluded);
 
         ByteBuffer expected = null;
-        for (int version : new int[]{ MessagingService.VERSION_60, MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_21, MessagingService.VERSION_DS_30 })
+        for (int version : new int[]{ MessagingService.VERSION_60, MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
         {
             try (DataOutputBuffer out = new DataOutputBuffer())
             {

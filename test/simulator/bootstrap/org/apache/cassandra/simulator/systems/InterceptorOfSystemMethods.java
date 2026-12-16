@@ -186,9 +186,7 @@ public interface InterceptorOfSystemMethods
         }
 
         /**
-         * Replaces {@link Thread#yield()}. Code that yields is waiting for another thread to make progress, which a
-         * simulated thread can only do once this one is descheduled, so always give the scheduler the chance to run
-         * something else.
+         * Replaces {@link Thread#yield()}, so that a thread yielding until another makes progress lets that one run.
          */
         public static void yieldThread()
         {

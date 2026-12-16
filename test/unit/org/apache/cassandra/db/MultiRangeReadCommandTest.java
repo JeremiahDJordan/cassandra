@@ -280,7 +280,7 @@ public class MultiRangeReadCommandTest
                 .hasMessageContaining("Cannot serialize a multi-range read command for messaging version " + version);
             }
         }
-        for (int version : new int[]{ MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_21, MessagingService.current_version })
+        for (int version : new int[]{ MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_22, MessagingService.current_version })
         {
             try (DataOutputBuffer out = new DataOutputBuffer())
             {

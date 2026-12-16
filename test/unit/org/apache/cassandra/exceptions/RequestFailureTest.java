@@ -53,7 +53,7 @@ import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
-import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_22;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_30;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -136,7 +136,7 @@ public class RequestFailureTest
     @Test
     public void testIncludesFailure()
     {
-        for (int version : new int[]{ VERSION_40, VERSION_50, VERSION_DS_10, VERSION_DS_11, VERSION_DS_12, VERSION_DS_20, VERSION_DS_21, VERSION_DSE_68 })
+        for (int version : new int[]{ VERSION_40, VERSION_50, VERSION_DS_10, VERSION_DS_11, VERSION_DS_12, VERSION_DS_20, VERSION_DS_22, VERSION_DSE_68 })
             assertFalse(Integer.toString(version), RequestFailure.includesFailure(version));
         assertTrue(RequestFailure.includesFailure(VERSION_60));
         assertTrue(RequestFailure.includesFailure(VERSION_DS_30));
@@ -146,7 +146,7 @@ public class RequestFailureTest
     public void testSerializeReasonOnlyForDataStaxVersions() throws IOException
     {
         RequestFailure failure = new RequestFailure(RequestFailureReason.UNKNOWN_TABLE, new RuntimeException("test"));
-        for (int version : new int[]{ VERSION_DS_10, VERSION_DS_11, VERSION_DS_12, VERSION_DS_20, VERSION_DS_21 })
+        for (int version : new int[]{ VERSION_DS_10, VERSION_DS_11, VERSION_DS_12, VERSION_DS_20, VERSION_DS_22 })
         {
             byte[] bytes = serialize(failure, version);
             assertEquals(RequestFailure.serializer.serializedSize(failure, version), bytes.length);

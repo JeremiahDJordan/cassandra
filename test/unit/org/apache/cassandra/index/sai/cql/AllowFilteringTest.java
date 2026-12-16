@@ -882,7 +882,7 @@ public class AllowFilteringTest extends SAITester
             // ... but it is while alive: it's about to announce its version
             peer.alive(true);
             assertLikeRejected(peer);
-            peer.messagingVersion(MessagingService.VERSION_DS_21);
+            peer.messagingVersion(MessagingService.VERSION_DS_22);
             assertLikeAccepted();
 
             // Apache Cassandra, DS Converged Cassandra 4.0, DSE 6.8 and earlier DataStax 5.0 messaging versions, alive
@@ -901,8 +901,8 @@ public class AllowFilteringTest extends SAITester
                 }
             }
 
-            // DS 21 is enough
-            peer.messagingVersion(MessagingService.VERSION_DS_21);
+            // DS 22 is enough
+            peer.messagingVersion(MessagingService.VERSION_DS_22);
             for (String release : new String[]{ "5.0.7.0", "5.0.10", "5.0.10.0", "5.1.0" })
             {
                 peer.releaseVersion(release);
@@ -915,7 +915,7 @@ public class AllowFilteringTest extends SAITester
             assertLikeAccepted();
             peer.alive(true);
             assertLikeRejected(peer);
-            peer.messagingVersion(MessagingService.VERSION_DS_21);
+            peer.messagingVersion(MessagingService.VERSION_DS_22);
             assertLikeAccepted();
         }
     }
@@ -937,7 +937,7 @@ public class AllowFilteringTest extends SAITester
             assertLikeAccepted();
             peer.alive(true);
             assertLikeAccepted();
-            peer.messagingVersion(MessagingService.VERSION_DS_21);
+            peer.messagingVersion(MessagingService.VERSION_DS_22);
             assertLikeAccepted();
             // a version known to be unsupported still counts, alive or not
             peer.messagingVersion(MessagingService.VERSION_DS_20);

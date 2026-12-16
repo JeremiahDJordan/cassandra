@@ -132,7 +132,7 @@ public class CQLSSTableWriterConcurrencyTest extends CQLTester
         }
 
         pool.shutdown();
-        assertThat(pool.awaitTermination(1, TimeUnit.MINUTES)).as("all schema changes finished").isTrue();
+        assertThat(pool.awaitTermination(1, TimeUnit.MINUTES)).as("all workers finished").isTrue();
         int count = errorCount.get();
         assertThat(count).isEqualTo(0).describedAs(new Description()
         {

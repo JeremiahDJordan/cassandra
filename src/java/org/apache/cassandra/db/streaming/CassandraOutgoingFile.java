@@ -108,11 +108,17 @@ public class CassandraOutgoingFile implements OutgoingStream
         this.filename = sstable.getFilename();
         this.metadata = sstable.metadata();
 
-        // If the SSTable is currently being rebuilt, fall back to legacy streaming.
-        boolean entire = computeShouldStreamEntireSSTables() && sstable.streamRebuildState().tryBeginStreaming();
-        this.shouldStreamEntireSSTable = entire;
+        // If the SSTable is currently being rebuilt, fall back to legacy streaming. The receiver's checks read the SAI
+        // components, which a rebuild replaces, so they run once rebuilds are held off.
+        boolean entire = canStreamEntireSSTable() && sstable.streamRebuildState().tryBeginStreaming();
         try
         {
+            if (entire && !receiver.readsEntire(sstable, true))
+            {
+                sstable.streamRebuildState().endStreaming();
+                entire = false;
+            }
+            this.shouldStreamEntireSSTable = entire;
             this.header = makeHeader(sstable, receiver, entire ? ComponentManifest.create(sstable) : null);
         }
         catch (RuntimeException | Error e)
@@ -282,6 +288,11 @@ public class CassandraOutgoingFile implements OutgoingStream
     @VisibleForTesting
     public boolean computeShouldStreamEntireSSTables()
     {
+        return canStreamEntireSSTable() && receiver.readsEntire(ref.get(), true);
+    }
+
+    private boolean canStreamEntireSSTable()
+    {
         // don't stream if full sstable transfers are disabled, legacy counter shards are present,
         // or sstable uses old bloom filter format (pre-4.0) which is incompatible with zero-copy streaming
         if (!DatabaseDescriptor.streamEntireSSTables() ||
@@ -293,9 +304,6 @@ public class CassandraOutgoingFile implements OutgoingStream
         // is streamed by partitions, so the receiver writes the data in its own version
         Version version = ref.get().descriptor.version;
         if (version.version.compareTo(version.format.getLatestVersion().version) > 0)
-            return false;
-
-        if (!receiver.readsEntire(ref.get(), true))
             return false;
 
         return contained(sections, ref.get());
@@ -453,7 +461,7 @@ public class CassandraOutgoingFile implements OutgoingStream
 
             if (source.version.compareTo(BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION) <= 0)
                 return true;
-            return MessagingService.isDataStax21OrLater(version) && source.version.equals("da");
+            return MessagingService.isDataStax22OrLater(version) && source.version.equals("da");
         }
 
         private Version partitionVersion(Version source)

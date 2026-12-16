@@ -24,6 +24,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.schema.AlterSchemaStatement;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -43,6 +44,7 @@ import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.TRUSTED_INDEX_IMPLEMENTATIONS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.VECTOR_FLOAT_ONLY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -125,6 +127,16 @@ public class Apache60SchemaTest extends CQLTester
         executeNet("CREATE TABLE " + table + " (k int PRIMARY KEY, v inner_type, m map<int, duration>)");
         assertRefused("ALTER TABLE " + table + " ADD d frozen<map<duration, int>>", "duration as a map key");
         assertRefused("ALTER TABLE " + table + " DROP v", "cannot drop non-frozen user type column v");
+
+        String function = "CREATE FUNCTION " + KEYSPACE + ".f (a %s) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return 1;'";
+        assertRefused(String.format(function, "map<counter, int>"), "counter as a map key");
+        assertRefused(String.format(function, "tuple<counter, int>"), "counter inside a tuple");
+        assertRefused(String.format(function, "list<frozen<list<counter>>>"), "counter inside a nested collection");
+        try (WithProperties properties = new WithProperties().set(VECTOR_FLOAT_ONLY, false))
+        {
+            assertRefused(String.format(function, "vector<list<list<int>>, 2>"), "non-frozen type inside");
+        }
+        executeNet(String.format(function, "map<int, counter>"));
     }
 
     @Test

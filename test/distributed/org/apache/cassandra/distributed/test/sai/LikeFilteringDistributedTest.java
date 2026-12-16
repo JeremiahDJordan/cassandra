@@ -41,7 +41,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class LikeFilteringDistributedTest extends TestBaseImpl
 {
     static final String REJECTION = "isn't supported while the query can contact nodes on a messaging version " +
-                                    "below DS 21";
+                                    "below DS 22";
 
     /**
      * The queries and the keys they select with the DataStax semantics. With the Apache Cassandra 5.0 semantics, the

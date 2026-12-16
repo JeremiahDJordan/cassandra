@@ -88,7 +88,11 @@ public class EndpointGroupingRangeCommandIterator extends NonGroupingRangeComman
                 endpoints.add(replica.endpoint());
         }
 
-        if (!endpoints.stream().allMatch(EndpointGroupingRangeCommandIterator::canSendMultiRangeRead))
+        boolean grouping = true;
+        for (InetAddressAndPort endpoint : endpoints)
+            grouping = grouping && canSendMultiRangeRead(endpoint);
+
+        if (!grouping)
         {
             Tracing.trace("Not grouping range requests by endpoint, as a replica may be on a messaging version without multi-range reads");
             return sendNextRangeRequests(plans.iterator());

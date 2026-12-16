@@ -109,9 +109,7 @@ public class VectorCompactionBench extends SAITester
     @TearDown(Level.Trial)
     public void teardown() throws IOException, ExecutionException, InterruptedException
     {
-        // The last compaction's obsolete sstables and transaction log are deleted asynchronously, and the
-        // deletions write to system.sstable_activity: wait for them before deleting the directories and shutting
-        // the commit log down.
+        // before the commit log shuts down: the deletions write to system.sstable_activity
         LifecycleTransaction.waitForDeletions();
         CommitLog.instance.shutdownBlocking();
         ClusterMetadataService.instance().log().close();

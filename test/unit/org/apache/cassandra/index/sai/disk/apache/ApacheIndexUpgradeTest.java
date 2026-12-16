@@ -49,6 +49,7 @@ import org.apache.cassandra.db.marshal.InetAddressType;
 import org.apache.cassandra.db.marshal.IntegerType;
 import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
+import org.apache.cassandra.index.sai.disk.FileUtils;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
@@ -733,8 +734,15 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
         TableSnapshot snapshot = SnapshotManager.instance.takeSnapshot(SnapshotOptions.userSnapshot("apache", cfs.getKeyspaceTableName())).iterator().next();
         Set<String> snapshotFiles = new HashSet<>();
         for (File directory : snapshot.getDirectories())
-            Arrays.stream(directory.tryList()).map(File::name).forEach(snapshotFiles::add);
-        assertThat(snapshotFiles).containsAll(apacheFiles.stream().filter(f -> !f.contains("PartitionToSize")).collect(Collectors.toSet()));
+        {
+            for (File file : directory.tryList())
+                snapshotFiles.add(file.name());
+        }
+        for (String file : apacheFiles)
+        {
+            if (!file.contains("PartitionToSize"))
+                assertThat(snapshotFiles).contains(file);
+        }
 
         assertThat(execute("SELECT pk FROM %s WHERE t = 't7'")).isNotEmpty();
         assertThat(execute("SELECT pk FROM %s WHERE bi > 0 AND bi < 300000000")).isNotEmpty();
@@ -777,11 +785,11 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
         }
 
         // and nothing gets rebuilt again
-        var indexes = getIndexContext("wide_s").getView().getIndexes().stream().map(SSTableIndex::getSSTable).collect(Collectors.toSet());
+        Set<SSTableReader> indexes = indexedSSTables("wide_s");
         simulateNodeRestart();
         reloadSSTableIndexInPlace();
         simulateNodeRestart();
-        assertThat(getIndexContext("wide_s").getView().getIndexes().stream().map(SSTableIndex::getSSTable).collect(Collectors.toSet())).isEqualTo(indexes);
+        assertThat(indexedSSTables("wide_s")).isEqualTo(indexes);
         assertThat(runQueries(queries)).isEqualTo(before);
     }
 
@@ -861,6 +869,31 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
         simulateNodeRestart();
         assertNoApacheComponents("types_i", "types_t");
         assertThat(runQueries(queries)).isEqualTo(before);
+    }
+
+    /**
+     * An imported sstable whose Apache index has only its completion marker left, which says the index has data, gets
+     * that index rebuilt instead of read as empty.
+     */
+    @Test
+    public void testImportWithMissingIndexFiles() throws Throwable
+    {
+        createTable(WIDE);
+        disableCompaction();
+        createIndex("CREATE INDEX wide_s ON %s(s) USING 'sai'");
+        waitForTableIndexesQueryable();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        File dir = cfs.getDirectories().getDirectoryForNewSSTables();
+        FileUtils.copySSTablesAndIndexes(dir.toJavaIOFile(), "apache-aa/wide");
+        for (File file : dir.tryList())
+            if (file.name().startsWith("nb-1-big-" + APACHE_PREFIX + "wide_s+") && !file.name().endsWith("+ColumnComplete.db"))
+                file.delete();
+        cfs.loadNewSSTables();
+        waitForTableIndexesQueryable();
+
+        // each of the two sstables has 50 rows with s = 'w1'
+        assertRowCount(execute("SELECT pk, ck FROM %s WHERE s = 'w1'"), 100);
     }
 
     /**
@@ -946,7 +979,11 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
             assertThat(actual).hasSize(10);
             assertThat(vectors.keySet()).containsAll(actual); // no deleted row
             expected += exact.size();
-            found += (int) actual.stream().filter(exact::contains).count();
+            for (Integer pk : actual)
+            {
+                if (exact.contains(pk))
+                    found++;
+            }
         }
         assertThat((double) found / expected).isGreaterThanOrEqualTo(0.95);
     }
@@ -955,9 +992,19 @@ public class ApacheIndexUpgradeTest extends ApacheIndexTester
     {
         for (String index : indexes)
         {
-            int maxSegments = getIndexContext(index).getView().getIndexes().stream().mapToInt(i -> i.getSegments().size()).max().orElse(0);
+            int maxSegments = 0;
+            for (SSTableIndex sstableIndex : getIndexContext(index).getView().getIndexes())
+                maxSegments = Math.max(maxSegments, sstableIndex.getSegments().size());
             assertThat(maxSegments).as("segments of %s", index).isGreaterThan(1);
         }
+    }
+
+    private Set<SSTableReader> indexedSSTables(String index)
+    {
+        Set<SSTableReader> sstables = new HashSet<>();
+        for (SSTableIndex sstableIndex : getIndexContext(index).getView().getIndexes())
+            sstables.add(sstableIndex.getSSTable());
+        return sstables;
     }
 
     private List<float[]> vectors()

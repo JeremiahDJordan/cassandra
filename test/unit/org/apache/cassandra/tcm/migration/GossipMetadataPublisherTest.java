@@ -145,7 +145,7 @@ public class GossipMetadataPublisherTest
     public void testUnchangedPartsKept()
     {
         ClusterMetadata before = ClusterMetadata.current();
-        states.put(peer1, normalState(new UUID(0, 1), 10, MessagingService.VERSION_DS_21));
+        states.put(peer1, normalState(new UUID(0, 1), 10, MessagingService.VERSION_DS_22));
         ClusterMetadata published = publisher.runBlocking(p -> p.publish(null, () -> {}));
 
         assertNotSame(before.directory, published.directory);

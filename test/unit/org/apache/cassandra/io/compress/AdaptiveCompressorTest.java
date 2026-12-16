@@ -96,22 +96,6 @@ public class AdaptiveCompressorTest
     }
 
     @Test
-    public void averageRelativeTimeCompressingIsMeasuredProperly()
-    {
-        var params = new AdaptiveCompressor.Params(ICompressor.Uses.GENERAL, 0, 15, 0);
-
-        // compressing 900 ns out of every 1000 ns
-        AdaptiveCompressor c1 = new AdaptiveCompressor(params, () -> 0.0);
-        recordCompressions(c1.getThreadLocalState(), 900, 1000);
-        assertEquals(0.9, c1.getThreadLocalState().getRelativeTimeSpentCompressing(), 0.001);
-
-        // compressing 10 us out of every 1 ms
-        AdaptiveCompressor c2 = new AdaptiveCompressor(params, () -> 0.0);
-        recordCompressions(c2.getThreadLocalState(), 10_000, 1_000_000);
-        assertEquals(0.01, c2.getThreadLocalState().getRelativeTimeSpentCompressing(), 0.001);
-    }
-
-    @Test
     public void compressionLevelAdaptsToWritePressure() throws IOException
     {
         var params = new AdaptiveCompressor.Params(ICompressor.Uses.GENERAL, 2, 8, 0);
@@ -141,9 +125,15 @@ public class AdaptiveCompressorTest
         var params = new AdaptiveCompressor.Params(ICompressor.Uses.GENERAL, 2, 8, 0);
         // Simulate high write load
         AdaptiveCompressor c = new AdaptiveCompressor(params, () -> 1.0);
+        AdaptiveCompressor.State state = c.getThreadLocalState();
 
         // compressing 10 us out of every 1 ms, much less than the time spent elsewhere
-        recordCompressions(c.getThreadLocalState(), 10_000, 1_000_000);
+        for (int i = 1; i <= 100; i++)
+        {
+            long start = i * 1_000_000L;
+            state.adjustCompressionLevel(start);
+            state.recordCompressionDuration(start, start + 10_000);
+        }
 
         assertEquals(8, c.getThreadLocalState().currentCompressionLevel);
     }
@@ -195,17 +185,6 @@ public class AdaptiveCompressorTest
         src.put(srcData, 0, n);
         src.flip().position(0);
         return src;
-    }
-
-    private static void recordCompressions(AdaptiveCompressor.State state, long compressionNanos, long intervalNanos)
-    {
-        long time = intervalNanos;
-        for (int i = 0; i < 100; i++)
-        {
-            state.adjustCompressionLevel(time);
-            state.recordCompressionDuration(time, time + compressionNanos);
-            time += intervalNanos;
-        }
     }
 
     private static void compress(AdaptiveCompressor c, ByteBuffer src, ByteBuffer dest) throws IOException

@@ -100,7 +100,7 @@ public class RepairMessageSerializationsTest extends CassandraTestBase
         RepairJobDesc desc = buildRepairJobDesc();
         ValidationRequest keep = new ValidationRequest(desc, GC_BEFORE, true);
         ValidationRequest purge = new ValidationRequest(desc, GC_BEFORE, false);
-        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_DS_21 })
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_DS_22 })
         {
             Assert.assertThrows(IncompatibleMessagingVersionException.class,
                                 () -> ValidationRequest.serializer.serialize(keep, new DataOutputBuffer(), version));
@@ -228,7 +228,7 @@ public class RepairMessageSerializationsTest extends CassandraTestBase
     public void prepareMessageMixedMajorVersions()
     {
         PrepareMessage msg = buildPrepareMessage();
-        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_DS_21 })
+        for (int version : new int[]{ MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_DS_22 })
             Assert.assertThrows(IllegalArgumentException.class,
                                 () -> PrepareMessage.serializer.serialize(msg, new DataOutputBuffer(), version));
     }

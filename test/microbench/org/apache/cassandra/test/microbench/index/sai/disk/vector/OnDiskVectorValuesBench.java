@@ -58,8 +58,7 @@ import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
 @Warmup(iterations = 3, time = 3, timeUnit = TimeUnit.SECONDS)
 @Measurement(iterations = 5, time = 5, timeUnit = TimeUnit.SECONDS)
-// 128000 vectors of dimension 1536 are ~750MiB of float data held for the whole trial, too close to the 1GiB that the jmh
-// ant macro gives the forks by default (see .build/build-bench.xml)
+// 128000 vectors of dimension 1536 don't fit in the 1GiB that .build/build-bench.xml gives the forks
 @Fork(value = 1, jvmArgsAppend = "-Xmx2G")
 @Threads(1)
 @State(Scope.Benchmark)

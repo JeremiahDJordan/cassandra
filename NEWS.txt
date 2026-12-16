@@ -116,6 +116,7 @@ schema changes are refused, including on nodes in UPGRADING.
     - Geometric types, date ranges, non-frozen tuples, non-frozen user-defined types nested directly in
       another user-defined type, non-frozen collections or user-defined types inside a non-frozen collection,
       and duration as a set element or map key, even in a frozen collection.
+    - Counters as map keys, in tuples or in nested collections, including in function or aggregate types.
     - Keyspace names longer than 48 characters, DataStax-only replication strategies, memtable implementations,
       compressors, compaction strategies and options, including DSE compaction classes. Define the same
       memtable configurations on every node.
@@ -661,6 +662,7 @@ Upgrading
           frozen tuple and could no longer read its existing cells.
         - Non-frozen collections or user-defined types inside a non-frozen collection, including in fields
           of user-defined types. A set element or map key of type duration, even in a frozen collection.
+        - Counters as map keys, in tuples or in nested collections, including in function or aggregate types.
         - !=, `:`, NOT IN, NOT CONTAINS, NOT CONTAINS KEY, BETWEEN, OR, GEO_DISTANCE or grouped conditions
           in a materialized view's WHERE clause.
         - Compaction strategies, compressors or options Apache lacks, such as adaptive UCS, time-based scaling
@@ -904,7 +906,7 @@ Upgrading
       -Dds.current_messaging_version=110, don't apply. Leave that property unset. An older protocol can
       block startup in UPGRADING or NONE, metadata service initialization and queries that require a 6.0
       messaging version. DataStax 5.0 added the new LIKE semantics and SAI indexes on blob values in 5.0.10
-      (messaging version DS 21). See the entries below for how earlier messaging versions affect LIKE queries
+      (messaging version DS 22). See the entries below for how earlier messaging versions affect LIKE queries
       and the creation of blob indexes.
     - The sstable versions written by default follow storage_compatibility_mode. A node and its offline tools write
       big "nb" in CASSANDRA_4 and HCD_1, "oa" in CASSANDRA_5 and HCD_2, and "pa", the version of Apache Cassandra 6.0,
@@ -923,7 +925,7 @@ Upgrading
       in big "nb". The sender reads the data twice when the deletion time encoding changes, first to calculate
       the stream size. A stream to a node before 5.0 fails if a requested partition has an expiration or
       deletion time after 2038-01-19T03:14:06Z. Upgrade the receiver to 5.0 or later before retrying.
-      At DS 20 the partition header keeps bti "da" so the receiver writes bti. From DS 21 (DataStax 5.0.10)
+      At DS 20 the partition header keeps bti "da" so the receiver writes bti. From DS 22 (DataStax 5.0.10)
       it can receive "da" entire, including DataStax indexes. DataStax peers keep their compressed chunks
       when they support the compressor. Otherwise the sender decompresses and recompresses the data.
       A node plans an entire transfer to Apache Cassandra only with schema agreement, compatible checksums and
@@ -1039,7 +1041,7 @@ Upgrading
       during a rolling upgrade from them a query with these restrictions can return different rows depending on the
       nodes that serve it. Such queries aren't rejected while those nodes can be contacted.
     - LIKE restrictions, whether an index serves them or not, are rejected while the query can contact a node on a
-      messaging version below DS 21 (the messaging version of 5.0.10), counted as for the DataStax-only SELECT
+      messaging version below DS 22 (the messaging version of 5.0.10), counted as for the DataStax-only SELECT
       features above. Apache Cassandra 5.0 nodes, and DataStax 5.0 nodes before 5.0.10, filter a pattern without
       wildcards or with inner wildcards as a plain "contains" (LIKE 'abc' returns 'xabcx'). The
       new_feature_peer_version_check setting in cassandra.yaml can turn this check off, and the checks of the
@@ -1050,11 +1052,14 @@ Upgrading
       the DataStax-only SELECT features. Index hints are checked when the query runs, not when it is prepared.
     - SELECT queries with a function in GROUP BY, such as GROUP BY k, floor(c, 1h), are rejected with an
       InvalidRequestException while the query can contact a node on a messaging version before 5.0, counted as for
-      the DataStax-only SELECT features above: DataStax 4.0 (HCD 1.x) replicas can't read such a query and failed it.
+      the DataStax-only SELECT features above, and only this node at NODE_LOCAL: DataStax 4.0 (HCD 1.x) replicas
+      can't read such a query and failed it.
       new_feature_peer_version_check: none turns the check off; a read that then reaches such a node fails for that
       replica.
+    - During an upgrade from DataStax 4.0 (HCD 1.x), its nodes must announce their default messaging version: this
+      release recognizes them by it. Lowering it with -Dds.current_messaging_version is not supported.
     - CREATE INDEX of a storage-attached index on blob values (see New features) is rejected while any node, in any
-      datacenter, is on a messaging version below DS 21 other than Apache 6.0's version 14. The schema reaches every
+      datacenter, is on a messaging version below DS 22 other than Apache 6.0's version 14. The schema reaches every
       node and every node builds the index. A node whose messaging version isn't known counts even when it's down (or
       unknown to system.peers): after a restart of the coordinator, wait for all the nodes to be up. Before
       downgrading to Apache Cassandra 5.0 or to a version without blob indexes, drop them. (CASSANDRA-20012)
@@ -1070,7 +1075,9 @@ Upgrading
       an index build on an sstable with Apache files (CREATE INDEX, rebuild_index or recovery after corruption)
       replaces them for every index of the sstable. Compaction writes the current format. DROP INDEX deletes that
       index's Apache files. In modes that write DataStax formats, -Dcassandra.sai.read_apache_format=false
-      ignores Apache files and rebuilds them like missing ones.
+      ignores Apache files and rebuilds them like missing ones. An Apache index of an sstable that has only its
+      completion marker left is used as an empty index only if the marker says so; otherwise import and startup
+      rebuild it.
     - When writing Apache SAI files, a flush builds each vector graph again from the flushed rows. Allow extra
       heap and CPU for this work. Rewriting an sstable omits cosine vectors at or below DataStax's near-zero
       threshold from the index. Normalize or replace those vectors first.
@@ -1194,6 +1201,25 @@ Upgrading
       queries with a limit, a page size or a per-partition limit read their partition in steps instead. Replica
       filtering protection can also read a whole partition from a replica whose static row is older than the other
       replicas', even when that replica's index already returned the matching rows.
+    - A multi-column IN on clustering columns, such as (c2, c3) IN ((0, 2), (1, 3)), is no longer served by a
+      storage-attached index on one of its columns, which failed the query ("Multicolumn IN filters are not
+      supported"). A range read whose IN follows clustering columns restricted by equality runs with ALLOW FILTERING,
+      and an IN after an unrestricted clustering column is refused for that column ("PRIMARY KEY column ... cannot be
+      restricted as preceding column ... is not restricted") instead of asking for ALLOW FILTERING.
+    - When an earlier clustering column is restricted by equality through an index (SAI or legacy), the restrictions
+      on the following clustering columns are applied by the read's clustering filter, as without the index: with
+      c1 = '1' and an index on c1, (c2, c3) IN ((0, 2), (1, 3)) runs instead of failing ("Multicolumn IN filters are
+      not supported"), and, without an index on c2 or c3, a multi-column slice, != or NOT IN such as (c2, c3) > (0, 2)
+      runs instead of failing ("Multi-column slice restrictions cannot be used for filtering"). Range reads still need
+      ALLOW FILTERING and restrictions on a clustering prefix without gaps. These restrictions are no longer sent as
+      filters, so they no longer count for the query_filters_* guardrails or for the refusal of filters that nodes at
+      version 13 read differently: in CASSANDRA_5, with SAI on c1 only, c1 = '1' AND c2 != 0 ALLOW FILTERING now runs.
+    - In HCD_1, HCD_2 and CASSANDRA_4, where these negations keep the DataStax semantics (CASSANDRA_5 refuses them, see
+      above), queries with NOT CONTAINS, NOT CONTAINS KEY or m[k] != v at consistency levels that need reconciliation
+      no longer miss a row whose live elements are on one replica while another has only the deletion of an element,
+      such as s = {5, 7} on one replica and only the removal of 5 on the other for s NOT CONTAINS 5. In CASSANDRA_6,
+      UPGRADING and NONE, as in Apache Cassandra, a replica doesn't return a row without a live element for NOT
+      CONTAINS and NOT CONTAINS KEY, so such a row is still missed there.
     - Filtering queries at consistency levels that need reconciliation that restrict a static column and a
       clustering or regular column, without an index, no longer miss the rows whose match needs the static row of
       one replica and the rows of another, such as the rows after a page that ends with the last matching row of the
@@ -1208,6 +1234,11 @@ Upgrading
       reads with paxos_variant v2 are unchanged. With repaired_data_tracking_for_range_reads_enabled, these queries
       can report repaired data mismatches between replicas of this release and of earlier releases during an
       upgrade.
+    - A materialized view whose WHERE clause has NOT IN with values keeps them in system_schema.views, where earlier
+      DataStax 5.0 builds stored `NOT IN null`, which no build can load: the other nodes fail to apply such a view when
+      it is created, and every node fails to load it at a restart. Before restarting a node with such a view, save the
+      view's definition, drop the view and wait for schema agreement; create it again once every node runs this
+      release.
     - To take fewer round trips, short read protection asks the replicas of filtering queries for twice as many rows
       as the previous time, up to 4096 rows per request whatever their size, and each request also stops at the byte
       limit of the read, if it has one (a page size in bytes, or the page weight guardrail). This applies to the
@@ -1318,6 +1349,9 @@ Upgrading
       directories that own their token ranges, data and the tombstones that shadow it can be on different disks, so
       with disk_failure_policy: best_effort, losing the disk that holds such an sstable can bring back data it
       deleted.
+    - With read prefetching (-Dcassandra.read_prefetching_size_kb), an Error such as an FSReadError in the prefetch of
+      a page that the reader then discards is handled as an uncaught exception, so disk_failure_policy applies to it.
+      Before, it was only logged as a warning.
     - Creating a storage-attached index (CREATE INDEX) now also stops a running major compaction of the table, on
       every node, as it already did for other compactions: nodetool compact fails with a
       CompactionInterruptedException, and its work is discarded. The initial build of the index waits for the

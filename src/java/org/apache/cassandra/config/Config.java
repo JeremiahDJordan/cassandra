@@ -486,7 +486,7 @@ public class Config
     public static class SSTableConfig
     {
         // bti, or big in storage_compatibility_mode CASSANDRA_4, when not set
-        public String selected_format;
+        public String selected_format = "";
         public Map<String, Map<String, String>> format = new HashMap<>();
     }
 

@@ -219,6 +219,16 @@ public class TermsReader implements Closeable
                          : new ReverseTermsScanner(lower, upper, upperInclusive, null);
     }
 
+    /**
+     * Iterates, in the given order, the terms between the given terms as stored in the terms dictionary, both inclusive;
+     * a {@code null} bound is unbounded.
+     */
+    public TermsIterator rangeTerms(@Nullable ByteComparable lower, @Nullable ByteComparable upper, boolean ascending)
+    {
+        return ascending ? new TermsScanner(lower, upper, true, null)
+                         : new ReverseTermsScanner(lower, upper, true, null);
+    }
+
     public PostingList exactMatch(ByteComparable term, QueryEventListener.TrieIndexEventListener perQueryEventListener, QueryContext context)
     {
         perQueryEventListener.onSegmentHit();

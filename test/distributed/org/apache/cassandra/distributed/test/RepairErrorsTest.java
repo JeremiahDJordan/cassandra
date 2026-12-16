@@ -206,8 +206,7 @@ public class RepairErrorsTest extends TestBaseImpl
                                            .withInstanceInitializer(ByteBuddyHelper::installACNoSuchRepairSession)
                                            .start()))
         {
-            // One table per coordinator: after a failed repair, anticompaction can still leave sstables pending on
-            // node 1, and a second repair of the same table would log an unrelated ERROR.
+            // a table per coordinator: a failed session's anticompaction can briefly leave the table's sstables pending
             for (String table : new String[]{ "tbl1", "tbl2" })
             {
                 cluster.schemaChange("create table "+KEYSPACE+'.'+table+" (id int primary key, x int)");

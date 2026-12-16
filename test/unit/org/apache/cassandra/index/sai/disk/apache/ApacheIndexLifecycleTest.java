@@ -18,13 +18,12 @@ package org.apache.cassandra.index.sai.disk.apache;
 
 import java.nio.file.Files;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.Collectors;
 
 import org.junit.After;
 import org.junit.Test;
@@ -392,10 +391,7 @@ public class ApacheIndexLifecycleTest extends ApacheIndexTester
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         File dir = cfs.getDirectories().getDirectoryForNewSSTables();
         FileUtils.copySSTablesAndIndexes(dir.toJavaIOFile(), "apache-aa/skinny");
-        Set<String> before = Arrays.stream(dir.tryList())
-                                   .map(File::name)
-                                   .filter(n -> n.contains("-SAI"))
-                                   .collect(Collectors.toSet());
+        Set<String> before = saiFiles(dir);
         assertThat(before).isNotEmpty();
 
         ColumnFamilyStore loaded = loadTableAgain();
@@ -409,10 +405,7 @@ public class ApacheIndexLifecycleTest extends ApacheIndexTester
                 assertThat(index.getIndexContext().getView().getIndexes()).hasSize(2)
                                                                          .allMatch(i -> i.getVersion().isApache());
             }
-            Set<String> after = Arrays.stream(dir.tryList())
-                                      .map(File::name)
-                                      .filter(n -> n.contains("-SAI"))
-                                      .collect(Collectors.toSet());
+            Set<String> after = saiFiles(dir);
             assertThat(after).isEqualTo(before);
         }
         finally
@@ -576,7 +569,24 @@ public class ApacheIndexLifecycleTest extends ApacheIndexTester
 
     private Set<String> apacheFilesOf(String index)
     {
-        return apacheFiles().stream().filter(n -> n.contains('+' + index + '+')).collect(Collectors.toSet());
+        Set<String> files = new HashSet<>();
+        for (String name : apacheFiles())
+        {
+            if (name.contains('+' + index + '+'))
+                files.add(name);
+        }
+        return files;
+    }
+
+    private static Set<String> saiFiles(File dir)
+    {
+        Set<String> names = new HashSet<>();
+        for (File file : dir.tryList())
+        {
+            if (file.name().contains("-SAI"))
+                names.add(file.name());
+        }
+        return names;
     }
 
     /**

@@ -123,7 +123,7 @@ public class EndpointGroupingRangeCommandIteratorTest extends CQLTester
         }
 
         // DataStax 4.0, DataStax 5.0 and this release
-        for (int version : new int[]{ MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_21, MessagingService.current_version })
+        for (int version : new int[]{ MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_22, MessagingService.current_version })
         {
             MessagingService.instance().versions.set(endpoint, version);
             assertTrue(EndpointGroupingRangeCommandIterator.canSendMultiRangeRead(endpoint));

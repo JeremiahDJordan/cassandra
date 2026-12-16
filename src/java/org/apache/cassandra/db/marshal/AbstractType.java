@@ -950,7 +950,12 @@ public abstract class AbstractType<T> implements Comparator<ByteBuffer>, Assignm
 
     private int durations()
     {
-        return this instanceof DurationType ? 1 : subTypes().stream().mapToInt(AbstractType::durations).sum();
+        if (this instanceof DurationType)
+            return 1;
+        int durations = 0;
+        for (AbstractType<?> subType : subTypes())
+            durations += subType.durations();
+        return durations;
     }
 
     public final boolean referencesCounter()

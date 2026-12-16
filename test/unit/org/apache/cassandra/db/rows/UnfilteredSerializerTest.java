@@ -92,7 +92,7 @@ public class UnfilteredSerializerTest
                                       MessagingService.VERSION_DSE_68 })
             assertSetsRow(new SerializationHelper(header, version), version, INT_DELETION_TIME_ROW);
 
-        for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_21 })
+        for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_22 })
             assertSetsRow(new SerializationHelper(header, version), version, UINT_DELETION_TIME_ROW);
     }
 

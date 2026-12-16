@@ -40,9 +40,7 @@ public class MixedModeRepairTest extends UpgradeTestBase
     public static final String SELECT = withKeyspace("SELECT * FROM %s.t WHERE k=?");
 
     /**
-     * Test that repairs fail during a major upgrade. If the repaired node is upgraded, thanks to CASSANDRA-13944 there
-     * will be an informative message. Otherwise, the upgraded node refuses the prepare message with that message, and
-     * the repair fails.
+     * Repairs fail when the coordinator and participant use different messaging versions.
      */
     @Test
     public void testRepairDuringMajorUpgrade() throws Throwable
@@ -77,11 +75,11 @@ public class MixedModeRepairTest extends UpgradeTestBase
                 // nodetool output and logs (see CASSANDRA-13944), if MessagingService.currentVersion has changed
                 if (cluster.get(1).getMessagingVersion() != cluster.get(2).getMessagingVersion())
                 {
+                    // Repair is only not supported when MessagingService.current_version don't match
+                    //  but we keep the error message simple and user-facing
+                    String errorMessage = "Repair is not supported in mixed major version clusters";
                     if (repairedNode == UPGRADED_NODE)
                     {
-                        // Repair is only not supported when MessagingService.current_version don't match
-                        //  but we keep the error message simple and user-facing
-                        String errorMessage = "Repair is not supported in mixed major version clusters";
                         cluster.get(repairedNode)
                                .nodetoolResult("repair", "--full", KEYSPACE)
                                .asserts()
@@ -95,8 +93,7 @@ public class MixedModeRepairTest extends UpgradeTestBase
                                .nodetoolResult("repair", "--full", KEYSPACE)
                                .asserts()
                                .failure();
-                        assertLogHas(cluster, repairedNode, "Got negative replies from endpoints");
-                        cluster.get(UPGRADED_NODE).logs().watchFor(mark, Duration.ofMinutes(1), "Repair is not supported in mixed major version clusters");
+                        cluster.get(UPGRADED_NODE).logs().watchFor(mark, Duration.ofMinutes(1), errorMessage);
                     }
 
                     // verify that the previous failed repair hasn't repaired the data

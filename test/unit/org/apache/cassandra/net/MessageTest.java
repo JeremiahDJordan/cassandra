@@ -73,7 +73,7 @@ import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
-import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_22;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_30;
 import static org.apache.cassandra.net.NoPayload.noPayload;
 import static org.apache.cassandra.net.ParamType.RESPOND_TO;
@@ -154,7 +154,7 @@ public class MessageTest
                    .withExpiresAt(approxTime.now())
                    .build();
 
-        for (int version : new int[]{ VERSION_50, VERSION_60, VERSION_DS_21, VERSION_DS_30 })
+        for (int version : new int[]{ VERSION_50, VERSION_60, VERSION_DS_22, VERSION_DS_30 })
         {
             testInferMessageSize(msg, version);
             try (DataOutputBuffer out = new DataOutputBuffer())
@@ -170,7 +170,7 @@ public class MessageTest
         }
 
         // DataStax versions write the header of the Apache version with the same serialization changes
-        assertEquals(serialize(msg, VERSION_50), serialize(msg, VERSION_DS_21));
+        assertEquals(serialize(msg, VERSION_50), serialize(msg, VERSION_DS_22));
         assertEquals(serialize(msg, VERSION_60), serialize(msg, VERSION_DS_30));
     }
 
@@ -183,7 +183,7 @@ public class MessageTest
         Supplier<? extends IVersionedAsymmetricSerializer<?, ?>> original = Verb.MULTI_RANGE_RSP.unsafeSetSerializer(() -> NoPayload.serializer);
         try
         {
-            for (int version : new int[]{ VERSION_50, VERSION_DS_20, VERSION_DS_21 })
+            for (int version : new int[]{ VERSION_50, VERSION_DS_20, VERSION_DS_22 })
             {
                 assertEquals(67, wireVerbId(serialize(multiRange, version), version));
                 assertEquals(Verb.MULTI_RANGE_RSP, serializer.extractHeader(serialize(multiRange, version), from, approxTime.now(), version).verb);
@@ -221,7 +221,7 @@ public class MessageTest
                                         .withParam(ParamType.WRITE_SIZE_WARN, warnings)
                                         .build();
 
-        for (int version : new int[]{ VERSION_50, VERSION_DS_20, VERSION_DS_21, VERSION_60, VERSION_DS_30 })
+        for (int version : new int[]{ VERSION_50, VERSION_DS_20, VERSION_DS_22, VERSION_60, VERSION_DS_30 })
         {
             ByteBuffer bytes = serialize(msg, version);
             assertEquals(bytes.remaining(), msg.serializedSize(version));
@@ -231,8 +231,8 @@ public class MessageTest
             assertEquals(MessagingService.isVersion60OrLater(version) ? warnings : null, params.get(ParamType.WRITE_SIZE_WARN));
         }
 
-        assertEquals(18, ParamType.TRACE_KEYSPACE.idFor(VERSION_DS_21));
-        assertEquals(19, ParamType.REQUEST_VERB_NAME.idFor(VERSION_DS_21));
+        assertEquals(18, ParamType.TRACE_KEYSPACE.idFor(VERSION_DS_22));
+        assertEquals(19, ParamType.REQUEST_VERB_NAME.idFor(VERSION_DS_22));
         assertEquals(ParamType.TRACE_KEYSPACE.id, ParamType.TRACE_KEYSPACE.idFor(VERSION_DS_30));
         assertEquals(18, ParamType.WRITE_SIZE_WARN.idFor(VERSION_60));
     }
@@ -270,7 +270,7 @@ public class MessageTest
                                         .withParam(ParamType.SNAPSHOT_RANGES, ranges)
                                         .build();
 
-        for (int version : new int[]{ VERSION_40, VERSION_50, VERSION_DS_20, VERSION_DS_21, VERSION_60, VERSION_DS_30 })
+        for (int version : new int[]{ VERSION_40, VERSION_50, VERSION_DS_20, VERSION_DS_22, VERSION_60, VERSION_DS_30 })
         {
             ByteBuffer bytes = serialize(msg, version);
             assertEquals(bytes.remaining(), msg.serializedSize(version));
@@ -278,7 +278,7 @@ public class MessageTest
             assertEquals(MessagingService.isVersion60OrLater(version) ? null : ranges, params.get(ParamType.SNAPSHOT_RANGES));
         }
 
-        assertEquals(15, ParamType.SNAPSHOT_RANGES.idFor(VERSION_DS_21));
+        assertEquals(15, ParamType.SNAPSHOT_RANGES.idFor(VERSION_DS_22));
         assertEquals(-1, ParamType.SNAPSHOT_RANGES.idFor(VERSION_60));
         assertEquals(-1, ParamType.SNAPSHOT_RANGES.idFor(VERSION_DS_30));
     }
@@ -290,8 +290,8 @@ public class MessageTest
                                             new Range<>(new BytesToken(new byte[]{ 4, 5 }), new BytesToken(new byte[]{ 6, 7, 8, 9 })));
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
-            RangesSerializer.serializer.serialize(ranges, out, VERSION_DS_21);
-            assertEquals(out.getLength(), RangesSerializer.serializer.serializedSize(ranges, VERSION_DS_21));
+            RangesSerializer.serializer.serialize(ranges, out, VERSION_DS_22);
+            assertEquals(out.getLength(), RangesSerializer.serializer.serializedSize(ranges, VERSION_DS_22));
         }
     }
 
@@ -455,6 +455,12 @@ public class MessageTest
             Message<RequestFailure> received = serializer.deserialize(new DataInputBuffer(out.buffer(), false), FBUtilities.getBroadcastAddressAndPort(), version);
             assertEquals(Map.of(ParamType.TRACE_KEYSPACE, "ks", ParamType.REQUEST_VERB_NAME, Verb.READ_REQ.name()), received.header.params());
         }
+
+        // DataStax 5.0 has the ids of this version and the tombstone params
+        DataOutputBuffer out = new DataOutputBuffer();
+        serializer.serialize(sent, out, VERSION_DS_20);
+        Message<RequestFailureReason> received = serializer.deserialize(new DataInputBuffer(out.buffer(), false), FBUtilities.getBroadcastAddressAndPort(), VERSION_DS_20);
+        assertEquals(sent.header.params(), received.header.params());
     }
 
     /**

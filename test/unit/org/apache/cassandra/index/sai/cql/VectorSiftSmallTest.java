@@ -53,9 +53,8 @@ public class VectorSiftSmallTest extends VectorTester.Versioned
 {
     private static final String DATASET = "siftsmall"; // change to "sift" for larger dataset. requires manual download
 
-    // Recall bounds for testCompaction. With 100 queries, recall@1 is asserted as the number of queries that may miss
-    // their exact nearest neighbour: a few do, varying between runs as the graphs are built concurrently, and NVQ
-    // loses near-ties such as queries 16 and 68.
+    // recall@1 over 100 queries moves in steps of 0.01, so it is bounded as a number of misses. A healthy index loses
+    // a few near-ties (more with NVQ), varying with concurrent graph builds; recall@100 is stable.
     private static final int MAX_MISSES_AT_1_BEFORE_COMPACTION = 4;
     private static final int MAX_MISSES_AT_1_AFTER_COMPACTION = 5;
     private static final int MAX_MISSES_AT_1_AFTER_COMPACTION_NVQ = 8;
@@ -258,10 +257,6 @@ public class VectorSiftSmallTest extends VectorTester.Versioned
         assertCompactionRecall("Post-refinement", maxMissesAt1, queryVectors, groundTruth);
     }
 
-    /**
-     * Asserts recall@1 (at most {@code maxMissesAt1} of the queries may miss their nearest neighbour) and recall@100
-     * for {@link #testCompaction}.
-     */
     private void assertCompactionRecall(String stage, int maxMissesAt1,
                                         List<float[]> queryVectors, List<List<Integer>> groundTruth)
     {
@@ -403,6 +398,7 @@ public class VectorSiftSmallTest extends VectorTester.Versioned
                 }
 
                 UntypedResultSet result = execute(query.toString());
+                assertEquals(topK, result.size());
                 var gt = groundTruth.get(i);
                 assert topK <= gt.size();
                 // we don't care about order within the topK but we do need to restrict the size first

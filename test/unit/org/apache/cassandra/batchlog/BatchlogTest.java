@@ -176,8 +176,8 @@ public class BatchlogTest
                                            .add(new RowUpdateBuilder(ints, FBUtilities.timestampMicros(), 0).add("v", 0).buildUpdate())
                                            .add(setsUpdate)
                                            .build();
-            Batch batch = receive(Collections.singletonList(standardMutation), MessagingService.VERSION_DS_21);
-            assertEquals(Collections.singletonList(serialize(standardMutation, MessagingService.VERSION_DS_21)), batch.getEncodedMutations());
+            Batch batch = receive(Collections.singletonList(standardMutation), MessagingService.VERSION_DS_22);
+            assertEquals(Collections.singletonList(serialize(standardMutation, MessagingService.VERSION_DS_22)), batch.getEncodedMutations());
             assertEquals(Collections.emptyList(), batch.getDecodedMutations());
 
             // the mutations of a 6.0 peer serialize differently at the storage version
@@ -185,7 +185,7 @@ public class BatchlogTest
             assertEquals(Collections.emptyList(), batch.getEncodedMutations());
             assertEquals(1, batch.getDecodedMutations().size());
 
-            batch = receive(Arrays.asList(standardMutation, intsAndSetsMutation), MessagingService.VERSION_DS_21);
+            batch = receive(Arrays.asList(standardMutation, intsAndSetsMutation), MessagingService.VERSION_DS_22);
             assertEquals(Collections.emptyList(), batch.getEncodedMutations());
             assertEquals(2, batch.getDecodedMutations().size());
 
@@ -194,9 +194,9 @@ public class BatchlogTest
                                                  .addRegularColumn("v", Int32Type.instance)
                                                  .build();
             Mutation unknownMutation = new RowUpdateBuilder(unknown, FBUtilities.timestampMicros(), 0).add("v", 0).build();
-            assertThrows(UnknownTableException.class, () -> receive(Collections.singletonList(unknownMutation), MessagingService.VERSION_DS_21));
+            assertThrows(UnknownTableException.class, () -> receive(Collections.singletonList(unknownMutation), MessagingService.VERSION_DS_22));
 
-            batch = receive(Arrays.asList(setsMutation, standardMutation), MessagingService.VERSION_DS_21);
+            batch = receive(Arrays.asList(setsMutation, standardMutation), MessagingService.VERSION_DS_22);
             assertEquals(Collections.emptyList(), batch.getEncodedMutations());
             BatchlogManager.store(batch);
 

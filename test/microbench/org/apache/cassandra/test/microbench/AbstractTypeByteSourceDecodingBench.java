@@ -70,7 +70,7 @@ public class AbstractTypeByteSourceDecodingBench
     @Param({"UTF8Type", "BytesType", "IntegerType", "DecimalType"})
     private String abstractTypeName;
 
-    // No LEGACY: it is not a revertible format (IntegerType, CompositeType, etc. reject decoding it)
+    // LEGACY can't be decoded for every type
     @Param({"OSS41", "OSS50"})
     private static ByteComparable.Version version = ByteComparable.Version.OSS50;
 

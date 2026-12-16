@@ -70,7 +70,7 @@ import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
-import static org.apache.cassandra.net.MessagingService.VERSION_DS_21;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_22;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_30;
 import static org.apache.cassandra.net.MessagingService.isVersion60OrLater;
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
@@ -493,7 +493,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
                     serializedSizeDS12 = (int) serializer.serializedSize(this, VERSION_DS_12);
                 return serializedSizeDS12;
             case VERSION_DS_20:
-            case VERSION_DS_21: // serialized as VERSION_DS_20
+            case VERSION_DS_22: // serialized as VERSION_DS_20
                 if (serializedSizeDS20 == 0)
                     serializedSizeDS20 = (int) serializer.serializedSize(this, VERSION_DS_20);
                 return serializedSizeDS20;
@@ -652,7 +652,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
         }
 
         /**
-         * {@link MessagingService#VERSION_DS_21} shares the cached serialization of the version it's serialized as, as
+         * {@link MessagingService#VERSION_DS_22} shares the cached serialization of the version it's serialized as, as
          * it shares its cached sizes (see {@link Mutation#serializedSize(int)}). The cached serialization of a received
          * mutation is the bytes it was received as, which may differ from what the mutation serializes to.
          */

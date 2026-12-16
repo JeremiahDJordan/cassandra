@@ -238,7 +238,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         VERSION_DS_11(MessagingService.VERSION_DS_11, false),
         VERSION_DS_12(MessagingService.VERSION_DS_12, false), // adds index hints (CNDB-13129)
         VERSION_DS_20(MessagingService.VERSION_DS_20, true), // DS Converged Cassandra 5.0
-        VERSION_DS_21(MessagingService.VERSION_DS_21, true), // adds LIKE semantics and blob indexes
+        VERSION_DS_22(MessagingService.VERSION_DS_22, true), // adds LIKE semantics and blob indexes
         VERSION_DS_30(MessagingService.VERSION_DS_30, true), // DS 6.0: VERSION_60 plus the DataStax features
         VERSION_DSE_68(MessagingService.VERSION_DSE_68, false), // DSE 6.8
         ;
@@ -304,7 +304,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public static final int VERSION_DS_11 = 101; // adds ann_options (CNDB-12456)
     public static final int VERSION_DS_12 = 102; // adds index hints (CNDB-13129)
     public static final int VERSION_DS_20 = 110; // DS Converged Cassandra 5.0
-    public static final int VERSION_DS_21 = 111; // adds LIKE semantics and blob indexes
+    public static final int VERSION_DS_22 = 112; // adds LIKE semantics and blob indexes
     public static final int VERSION_DS_30 = 120; // DS 6.0: VERSION_60 plus the DataStax features
     public static final int minimum_version = VERSION_40;
     public static final int maximum_version = VERSION_DS_30;
@@ -382,7 +382,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
      * (cluster metadata epochs and ids, and the other additions of Apache Cassandra 6.0).
      * <p>
      * As for {@link #isVersion50OrLater}, a plain {@code version >= VERSION_60} check is wrong: the DataStax 5.0-based
-     * versions ({@link #VERSION_DS_20}, {@link #VERSION_DS_21}) and the older DataStax versions are numbered above
+     * versions ({@link #VERSION_DS_20}, {@link #VERSION_DS_22}) and the older DataStax versions are numbered above
      * {@link #VERSION_60} but don't know these changes. {@link #VERSION_DS_30} and later DataStax versions do.
      *
      * @param version the serialization version
@@ -511,32 +511,32 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
-     * Whether the given messaging version is {@link #VERSION_DS_21} (the messaging version of 5.0.10) or a later
+     * Whether the given messaging version is {@link #VERSION_DS_22} (the messaging version of 5.0.10) or a later
      * DataStax version, whose nodes support the features that need every node of a request on DataStax 5.0.10 or later
      * (see {@link org.apache.cassandra.gms.DataStaxFeatureSupport}).
      */
-    public static boolean isDataStax21OrLater(int version)
+    public static boolean isDataStax22OrLater(int version)
     {
-        return version >= VERSION_DS_21 && isDataStax50OrLater(version);
+        return version >= VERSION_DS_22 && isDataStax50OrLater(version);
     }
 
     /**
      * Whether nodes on the given messaging version support SAI indexes on blob values (CASSANDRA-20012): Apache
-     * Cassandra 6.0 nodes ({@link #VERSION_60}) and DataStax nodes on {@link #VERSION_DS_21} or a later DataStax version.
+     * Cassandra 6.0 nodes ({@link #VERSION_60}) and DataStax nodes on {@link #VERSION_DS_22} or a later DataStax version.
      */
     public static boolean supportsBlobIndexes(int version)
     {
-        return version == VERSION_60 || isDataStax21OrLater(version);
+        return version == VERSION_60 || isDataStax22OrLater(version);
     }
 
     /**
-     * The messaging version whose serialization the given one uses: {@link #VERSION_DS_21} only tells what a node
+     * The messaging version whose serialization the given one uses: {@link #VERSION_DS_22} only tells what a node
      * supports, and serializes everything as {@link #VERSION_DS_20}. So data that is written for storage, and the
      * checks that need the same serialization on both sides, use this version.
      */
     public static int serializationVersion(int version)
     {
-        return version == VERSION_DS_21 ? VERSION_DS_20 : version;
+        return version == VERSION_DS_22 ? VERSION_DS_20 : version;
     }
 
     /**

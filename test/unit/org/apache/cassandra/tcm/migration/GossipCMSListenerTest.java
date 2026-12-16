@@ -79,7 +79,7 @@ public class GossipCMSListenerTest
         EndpointState epState = Gossiper.instance.getEndpointStateForEndpoint(peer);
 
         GossipCMSListener listener = new GossipCMSListener();
-        VersionedValue pinned = vvf.networkVersion(MessagingService.VERSION_DS_21);
+        VersionedValue pinned = vvf.networkVersion(MessagingService.VERSION_DS_22);
         epState.addApplicationState(ApplicationState.NET_VERSION, pinned);
         listener.onChange(peer, ApplicationState.NET_VERSION, pinned);
         awaitPublication();
@@ -106,7 +106,7 @@ public class GossipCMSListenerTest
             if (state.getKey() != ApplicationState.RELEASE_VERSION)
                 restarted.addApplicationState(state.getKey(), state.getValue());
         }
-        restarted.addApplicationState(ApplicationState.NET_VERSION, vvf.networkVersion(MessagingService.VERSION_DS_21));
+        restarted.addApplicationState(ApplicationState.NET_VERSION, vvf.networkVersion(MessagingService.VERSION_DS_22));
 
         Gossiper.instance.endpointStateMap.put(peer, restarted);
         new GossipCMSListener().onJoin(peer, restarted);
@@ -149,7 +149,7 @@ public class GossipCMSListenerTest
         });
 
         Gossiper.runInGossipStageBlocking(() -> {
-            VersionedValue pinned = vvf.networkVersion(MessagingService.VERSION_DS_21);
+            VersionedValue pinned = vvf.networkVersion(MessagingService.VERSION_DS_22);
             epState.addApplicationState(ApplicationState.NET_VERSION, pinned);
             listener.onChange(peer, ApplicationState.NET_VERSION, pinned);
         });
@@ -209,7 +209,7 @@ public class GossipCMSListenerTest
             });
 
             Gossiper.runInGossipStageBlocking(() -> {
-                VersionedValue pinned = vvf.networkVersion(MessagingService.VERSION_DS_21);
+                VersionedValue pinned = vvf.networkVersion(MessagingService.VERSION_DS_22);
                 epState.addApplicationState(ApplicationState.NET_VERSION, pinned);
                 listener.onChange(peer, ApplicationState.NET_VERSION, pinned);
             });

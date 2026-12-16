@@ -171,8 +171,7 @@ public abstract class AbstractOnDiskBench
             summaryPosition = writer.write(postingList);
             writer.complete();
         }
-        // SAI component groups are immutable: a new group only replaces the index descriptor's (empty) one once
-        // marked complete, so without this perIndexComponents(indexContext) has no POSTING_LISTS
+        // a component group replaces the index descriptor's only once complete
         components.markComplete();
         return summaryPosition;
     }

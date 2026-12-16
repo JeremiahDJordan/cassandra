@@ -70,7 +70,6 @@ import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.apache.cassandra.concurrent.ImmediateExecutor;
 import org.apache.cassandra.concurrent.NamedThreadFactory;
 import org.apache.cassandra.concurrent.ScheduledExecutors;
-import org.apache.cassandra.concurrent.ScheduledThreadPoolExecutorPlus;
 import org.apache.cassandra.concurrent.SharedExecutorPool;
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -1105,14 +1104,15 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             }
             error = parallelRun(error, executor, () -> GossipMetadataPublisher.instance.shutdownAndWait(1L, MINUTES));
 
+            // trigger init early or else it could try to init and touch a thread pool that got shutdown
+            HintsService hints = HintsService.instance;
+
             // Optional tasks can write (the default role setup, the size estimates), and a write that comes after the
             // stages and the commit log are down never completes: stop them first. Drain shuts them down first too.
             error = parallelRun(error, executor, () -> ExecutorUtils.shutdownNowAndWait(1L, MINUTES, ScheduledExecutors.optionalTasks));
 
             error = parallelRun(error, executor, StorageService.instance::disableAutoCompaction);
 
-            // trigger init early or else it could try to init and touch a thread pool that got shutdown
-            HintsService hints = HintsService.instance;
             ThrowingRunnable shutdownBatchlogAndHints = () -> {
                 // this is to allow shutdown in the case hints were halted already
                 try
@@ -1220,6 +1220,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             // SystemKeyspace.clearSSTableReadMeter)
             error = parallelRun(error, executor, () -> ScheduledExecutors.shutdownNowAndWait(1L, MINUTES));
 
+            // before the commit log, which its writes go through
+            error = parallelRun(error, executor, () -> Nodes.getInstance().shutdownNowAndWait(1L, MINUTES));
+
             // CommitLog must shut down after Stage, or threads from the latter may attempt to use the former.
             // (ex. A Mutation stage thread may attempt to add a mutation to the CommitLog.)
             error = parallelRun(error, executor, CommitLog.instance::shutdownBlocking);
@@ -1229,10 +1232,6 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
 
             // ScheduledExecutors shuts down after MessagingService, as MessagingService may issue tasks to it.
             error = parallelRun(error, executor, () -> ScheduledExecutors.shutdownNowAndWait(1L, MINUTES));
-
-            // Nodes persists the local and peers information on its own executor, which the gossip stage and the
-            // scheduled tasks submit to: stop it after them.
-            error = parallelRun(error, executor, () -> Nodes.getInstance().shutdownAndWait(1L, MINUTES));
             
             error = parallelRun(error, executor, this::stopJmx);
 
@@ -1269,11 +1268,6 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                 super.shutdown();
                 startedAt.set(0L);
                 //withThreadLeakCheck();
-
-                // when the instance is eventually stopped, we need to release buffer pools manually
-                // they are assumed to gone along with JVM, but this is not the case in dtests
-                BufferPools.forNetworking().unsafeReset(true);
-                BufferPools.forChunkCache().unsafeReset(true);
             }
         });
     }
@@ -1567,10 +1561,8 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     {
         if (ScheduledExecutors.nonPeriodicTasks.isShutdown())
             return;
-        // Under the simulator the executors are simulated (its executor factory replaces ScheduledThreadPoolExecutorPlus),
-        // tasks run only when the simulation schedules them and its file system is in memory, so a timed wait here
-        // can expire even though nothing is stuck. Only wait on a real executor.
-        if (!(ScheduledExecutors.nonPeriodicTasks instanceof ScheduledThreadPoolExecutorPlus))
+        // the simulator's executors run tasks only when the simulation schedules them, so a timed wait can expire there
+        if (ScheduledExecutors.nonPeriodicTasks.getClass().getName().startsWith("org.apache.cassandra.simulator."))
             return;
         Future<?> barrier = ScheduledExecutors.nonPeriodicTasks.schedule(Runnables.doNothing(), 0, TimeUnit.MILLISECONDS);
         try

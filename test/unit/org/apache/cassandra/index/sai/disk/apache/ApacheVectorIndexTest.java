@@ -20,7 +20,6 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.function.IntPredicate;
-import java.util.stream.Collectors;
 
 import org.junit.Test;
 
@@ -78,9 +77,7 @@ public class ApacheVectorIndexTest extends ApacheIndexTester
         for (int pk = 0; pk < 100; pk++)
             if (filter.test(pk))
                 pks.add(pk);
-        return pks.stream()
-                  .sorted(Comparator.comparingDouble((Integer pk) -> -cosine(query, new float[]{ pk, pk % 7, 1 })).thenComparing(pk -> pk))
-                  .limit(limit)
-                  .collect(Collectors.toList());
+        pks.sort(Comparator.comparingDouble((Integer pk) -> -cosine(query, new float[]{ pk, pk % 7, 1 })).thenComparing(pk -> pk));
+        return new ArrayList<>(pks.subList(0, Math.min(limit, pks.size())));
     }
 }

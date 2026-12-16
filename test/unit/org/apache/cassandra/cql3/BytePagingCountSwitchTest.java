@@ -122,16 +122,16 @@ public class BytePagingCountSwitchTest extends CQLTester
 
         try (SimpleClient client = newSimpleClient(ProtocolVersion.CURRENT))
         {
-            switchVersion(MessagingService.VERSION_DS_30, MessagingService.VERSION_DS_21);
+            switchVersion(MessagingService.VERSION_DS_30, MessagingService.VERSION_DS_22);
             assertThat(readAll(client, "SELECT * FROM %s WHERE pk = 0")).isEqualTo(ROWS);
 
-            switchVersion(MessagingService.VERSION_DS_30, MessagingService.VERSION_DS_21);
+            switchVersion(MessagingService.VERSION_DS_30, MessagingService.VERSION_DS_22);
             assertThat(readAll(client, "SELECT * FROM %s WHERE pk IN (0, 1)")).isEqualTo(2 * ROWS);
 
             // the reads of all the partitions of the first page count as DataStax 5.0, as without the switch
-            switchVersion(MessagingService.VERSION_DS_21, MessagingService.VERSION_DS_21);
+            switchVersion(MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_22);
             int firstPage = firstPage(client, "SELECT * FROM %s WHERE pk IN (0, 1)");
-            switchVersion(MessagingService.VERSION_DS_21, MessagingService.VERSION_DS_30);
+            switchVersion(MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30);
             assertThat(firstPage(client, "SELECT * FROM %s WHERE pk IN (0, 1)")).isEqualTo(firstPage).isEqualTo(2 * ROWS);
 
             // all the subpages of an aggregation count as DataStax 5.0, as without the switch
@@ -139,7 +139,7 @@ public class BytePagingCountSwitchTest extends CQLTester
             assertSubPagesAsWithoutSwitch(commands, () -> count(client), ROWS);
             assertSubPagesAsWithoutSwitch(commands, () -> groups(client), ROWS);
 
-            switchVersion(MessagingService.VERSION_DS_30, MessagingService.VERSION_DS_21);
+            switchVersion(MessagingService.VERSION_DS_30, MessagingService.VERSION_DS_22);
             assertThat(count(client)).isEqualTo(ROWS);
         }
     }
@@ -159,11 +159,11 @@ public class BytePagingCountSwitchTest extends CQLTester
     /** The aggregation reads the same subpages when the peer stops announcing DataStax 5.0 during it. */
     private static void assertSubPagesAsWithoutSwitch(Injections.Counter commands, LongSupplier aggregation, long result)
     {
-        switchVersion(MessagingService.VERSION_DS_21, MessagingService.VERSION_DS_21);
+        switchVersion(MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_22);
         commands.reset();
         assertThat(aggregation.getAsLong()).isEqualTo(result);
         long subPages = commands.get();
-        switchVersion(MessagingService.VERSION_DS_21, MessagingService.VERSION_DS_30);
+        switchVersion(MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30);
         commands.reset();
         assertThat(aggregation.getAsLong()).isEqualTo(result);
         assertThat(commands.get()).isEqualTo(subPages);

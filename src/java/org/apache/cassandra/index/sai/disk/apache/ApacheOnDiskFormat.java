@@ -193,12 +193,24 @@ public class ApacheOnDiskFormat extends V9OnDiskFormat
     }
 
     /**
-     * Whether we can read the Apache per-index components of the index; a group we can't read is treated as missing
-     * (see {@link IndexDescriptor}). All the kinds Apache Cassandra 5.0 writes are readable.
+     * Whether the completion marker of a group of Apache per-index components says the index is empty: Apache writes
+     * that flag after the header. A marker that says otherwise, or that doesn't pass its checksum, needs the other
+     * components.
      */
-    public boolean isReadable(IndexContext context)
+    public static boolean isMarkedEmpty(IndexComponent.ForRead marker)
     {
-        return true;
+        try (IndexInput input = marker.openInput())
+        {
+            SAICodecUtils.validateChecksum(input, Version.APACHE_AA);
+            // the checksum is read through a clone that shares the input's position
+            input.seek(0);
+            SAICodecUtils.checkHeader(input, Version.APACHE_AA);
+            return input.readByte() == 1;
+        }
+        catch (IOException | RuntimeException e)
+        {
+            return false;
+        }
     }
 
     /**
@@ -232,8 +244,6 @@ public class ApacheOnDiskFormat extends V9OnDiskFormat
     @Override
     public IndexSearcher newIndexSearcher(SSTableContext sstableContext, IndexContext indexContext, PerIndexFiles indexFiles, SegmentMetadata segmentMetadata) throws IOException
     {
-        if (!isReadable(indexContext))
-            throw new UnsupportedOperationException("Cannot read the Apache Cassandra SAI components of " + indexContext);
         // Apache's vector indexes are read by the searcher of our CA version: jvector reads their graphs and PQ
         // through its compatibility paths, and their postings have the CA layout.
         if (indexContext.isVector())
@@ -328,22 +338,20 @@ public class ApacheOnDiskFormat extends V9OnDiskFormat
             else
                 SAICodecUtils.validate(input, Version.APACHE_AA);
         }
-        catch (Throwable e)
+        catch (Exception e)
         {
             logger.warn(component.parent().logMessage("{} failed for Apache Cassandra index component {} on SSTable {}"),
                         checksum ? "Checksum validation" : "Validation",
                         component,
                         component.parent().descriptor(),
                         e);
-            // Any failure means the component can't be read (e.g. a bad header or segment metadata, or a missing
-            // component), so report it as corruption, which makes the caller rebuild the index.
-            if (e instanceof Error && !(e instanceof AssertionError))
-                throw (Error) e;
             if (e instanceof IOException)
                 throw new UncheckedIOException((IOException) e);
             if (e.getCause() instanceof IOException)
                 throw new UncheckedIOException((IOException) e.getCause());
-            throw new UncheckedIOException(new IOException("Invalid Apache Cassandra index component " + component, e));
+            if (e instanceof RuntimeException)
+                throw (RuntimeException) e;
+            throw new RuntimeException(e);
         }
     }
 
@@ -373,15 +381,25 @@ public class ApacheOnDiskFormat extends V9OnDiskFormat
     {
         IndexComponents.ForRead parent = component.parent();
         IndexContext context = parent.context();
-        List<SegmentMetadata> segments = ApacheSegmentMetadata.load(MetadataSource.loadMetadata(parent), context, null);
-        boolean payloadOnly = context.isVector();
         String name = component.fileNamePart();
+        List<SegmentMetadata> segments;
+        try
+        {
+            segments = ApacheSegmentMetadata.load(MetadataSource.loadMetadata(parent), context, null);
+        }
+        catch (RuntimeException e)
+        {
+            throw new CorruptIndexException("Cannot read the segment metadata", name, e);
+        }
+        boolean payloadOnly = context.isVector();
 
         long fileLength = input.length();
         long frameStart = 0;
         for (SegmentMetadata segment : segments)
         {
-            SegmentMetadata.ComponentMetadata metadata = segment.componentMetadatas.get(component.componentType());
+            SegmentMetadata.ComponentMetadata metadata = segment.componentMetadatas.getOptional(component.componentType());
+            if (metadata == null)
+                throw new CorruptIndexException("The segment metadata has no " + component.componentType(), name + '@' + frameStart);
             long frameEnd = payloadOnly ? metadata.offset + metadata.length + CodecUtil.footerLength()
                                         : metadata.offset + metadata.length;
             if (frameEnd > fileLength || frameEnd < frameStart)

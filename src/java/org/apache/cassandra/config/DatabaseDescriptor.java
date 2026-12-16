@@ -2682,8 +2682,7 @@ public class DatabaseDescriptor
 
     public static IFailureDetector newFailureDetector()
     {
-        // the config may not be loaded yet
-        return newFailureDetector == null ? createFailureDetector("FailureDetector") : newFailureDetector.get();
+        return newFailureDetector.get();
     }
 
     public static void setDefaultFailureDetector()

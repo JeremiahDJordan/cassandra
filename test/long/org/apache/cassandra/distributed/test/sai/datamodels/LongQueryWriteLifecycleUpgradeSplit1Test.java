@@ -25,6 +25,6 @@ public class LongQueryWriteLifecycleUpgradeSplit1Test extends LongQueryWriteLife
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params() throws Throwable
     {
-        return params(1, 4);
+        return params(1, 8, 2);
     }
 }

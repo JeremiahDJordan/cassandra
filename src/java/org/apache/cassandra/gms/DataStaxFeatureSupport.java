@@ -15,6 +15,7 @@
  */
 package org.apache.cassandra.gms;
 
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.function.IntPredicate;
@@ -42,7 +43,7 @@ import org.apache.cassandra.utils.FBUtilities;
  * or later, such as a query or a schema change that older nodes would reject or mis-evaluate. Such a request is only
  * accepted when no node is returned.
  * <p>
- * A node supports the features if it speaks {@link MessagingService#VERSION_DS_21} or a later DataStax version (or,
+ * A node supports the features if it speaks {@link MessagingService#VERSION_DS_22} or a later DataStax version (or,
  * for the methods that take them, the given messaging versions), as it announced it and on every connection we have
  * to it, whatever it runs. A node whose messaging version isn't known counts as not supporting them while it's alive,
  * or always if the caller asks (a schema change also reaches the nodes that are down); a node that {@link Nodes}
@@ -83,15 +84,17 @@ public final class DataStaxFeatureSupport
 
     private static Set<InetAddressAndPort> checkRead(String keyspace, @Nullable String datacenter)
     {
-        return nodesNotSupporting(readEndpoints(keyspace, datacenter), MessagingService::isDataStax21OrLater, false);
+        return nodesNotSupporting(readEndpoints(keyspace, datacenter), MessagingService::isDataStax22OrLater, false);
     }
 
     /**
      * As {@link #nodesNotSupportingRead}, for the nodes that aren't on a 5.0 messaging version (see
-     * {@link MessagingService#isVersion50OrLater}).
+     * {@link MessagingService#isVersion50OrLater}). At NODE_LOCAL only this node is checked.
      */
     public static Set<InetAddressAndPort> nodesBefore50ForRead(String keyspace, ConsistencyLevel consistency)
     {
+        if (consistency == ConsistencyLevel.NODE_LOCAL)
+            return nodesNotSupporting(Collections.emptySet(), MessagingService::isVersion50OrLater, false);
         return read50Checks.get(keyspace, consistency);
     }
 

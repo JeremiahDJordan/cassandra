@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.index.sai.virtual;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
@@ -32,6 +33,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.marshal.MapType;
@@ -248,7 +250,10 @@ public class SegmentsSystemViewTest extends SAITester
 
     private static List<String> columns(UntypedResultSet rows)
     {
-        return rows.metadata().stream().map(c -> c.name + " " + c.type.asCQL3Type()).collect(Collectors.toList());
+        List<String> columns = new ArrayList<>();
+        for (ColumnSpecification column : rows.metadata())
+            columns.add(column.name + " " + column.type.asCQL3Type());
+        return columns;
     }
 
     private HashMap<String, Long> indexFileLengths(String table) throws Exception

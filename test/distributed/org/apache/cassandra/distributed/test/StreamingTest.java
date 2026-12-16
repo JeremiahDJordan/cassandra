@@ -160,9 +160,7 @@ public class StreamingTest extends TestBaseImpl
         }
     }
 
-    /**
-     * Records mismatches instead of throwing them, as a throw from inside the stream session leaves it unfinished.
-     */
+    /** Records mismatches instead of throwing them: a throw inside the stream session leaves it unfinished. */
     @VisibleForTesting
     public static class MessageStateSinkImpl implements StreamSession.MessageStateSink, Serializable
     {

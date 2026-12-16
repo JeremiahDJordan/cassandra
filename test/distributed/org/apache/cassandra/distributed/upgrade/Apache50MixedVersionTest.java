@@ -193,7 +193,7 @@ public class Apache50MixedVersionTest extends UpgradeTestBase
             // b has no index: a LIKE on a column with an analyzed index is refused whatever the nodes
             Assertions.assertThatThrownBy(() -> cluster.coordinator(node).execute(String.format("SELECT k FROM %s.t WHERE b LIKE 'app%%' ALLOW FILTERING", RF2),
                                                                                   ConsistencyLevel.ALL))
-                      .hasMessageContaining("isn't supported while the query can contact nodes on a messaging version below DS 21");
+                      .hasMessageContaining("isn't supported while the query can contact nodes on a messaging version below DS 22");
 
             for (Map.Entry<String, List<Integer>> query : APACHE_QUERIES.entrySet())
             {

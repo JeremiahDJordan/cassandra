@@ -31,8 +31,11 @@ import org.junit.Test;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.V1SearchableIndex;
 import org.apache.cassandra.inject.ActionBuilder;
@@ -247,6 +250,25 @@ public class Cassandra5ModeIndexLifecycleTest extends Cassandra5ModeIndexTester
         assertThat(componentNames(sstable)).doesNotContain(APACHE_PREFIX + index + "+TermsData.db");
         assertThat(componentNames(sstable)).contains(APACHE_PREFIX + index + "+ColumnComplete.db");
         assertRowCount(execute("SELECT pk FROM %s WHERE s = 's'"), 0);
+    }
+
+    /**
+     * An index written empty is read again as a complete, empty index.
+     */
+    @Test
+    public void testEmptyIndexReadAgain() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, s text, n int)");
+        String index = createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, n) VALUES (1, 1)");
+        flush();
+
+        SSTableReader sstable = Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
+        IndexContext context = getIndexContext(index);
+        IndexComponents.ForRead components = IndexDescriptor.load(sstable, Set.of(context)).perIndexComponents(context);
+        assertThat(components.version()).isEqualTo(Version.APACHE_AA);
+        assertThat(components.isComplete()).isTrue();
+        assertThat(components.isEmpty()).isTrue();
     }
 
     /** Fails the next index writer when it completes. */

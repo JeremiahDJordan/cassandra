@@ -1190,9 +1190,6 @@
             description="Assemble DSE DB JAR files">
     </target>
 
-    <!--
-        The db-all-jar target copies the main jar to its db-all name, the name the deb and rpm packages install.
-    -->
     <target name="db-all-jar" depends="jar" description="Assemble DSE DB JAR files, and copy the main jar to its db-all name">
       <copy file="${build.dir}/${final.name}.jar" tofile="${build.dir}/${new.artifact.name}.jar"/>
     </target>
@@ -1226,7 +1223,7 @@
       </jar>
     </target>
 
-    <target name="_artifacts-init" depends="jar">
+    <target name="_artifacts-init" depends="db-all-jar">
       <!-- gen-doc should be depended on, but it requires antora and pandoc installed,
             so for now it's seperated to artifacts-with-docs -->
       <mkdir dir="${dist.dir}"/>
@@ -1392,11 +1389,6 @@
       <!-- Copy parent POM -->
       <copy file="${build.dir}/${final.name}-parent.pom"
           tofile="${build.dir}/${new.artifact.name}-parent.pom"
-          failonerror="false"/>
-
-      <!-- Copy main jar -->
-      <copy file="${build.dir}/${final.name}.jar"
-          tofile="${build.dir}/${new.artifact.name}.jar"
           failonerror="false"/>
 
       <!-- Copy sources jar -->

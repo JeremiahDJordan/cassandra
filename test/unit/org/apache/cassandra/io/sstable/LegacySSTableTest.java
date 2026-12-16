@@ -167,25 +167,37 @@ public class LegacySSTableTest
     // Get all versions the node reads, which depends on the storage compatibility mode (C18301)
     private static String[] getValidLegacyVersions()
     {
-        return getShippedLegacyVersions().stream()
-                                         .filter(v -> getLegacyFormat(v).getVersion(v).isCompatible())
-                                         .toArray(String[]::new);
+        List<String> versions = new ArrayList<>();
+        for (String version : getShippedLegacyVersions())
+        {
+            if (getLegacyFormat(version).getVersion(version).isCompatible())
+                versions.add(version);
+        }
+        return versions.toArray(new String[0]);
     }
 
     private static List<String> getShippedLegacyVersions()
     {
-        return ALL_VERSIONS.stream()
-                           .filter(v -> new File(LEGACY_SSTABLE_ROOT, v + "/" + LEGACY_TABLES_KEYSPACE).isDirectory())
-                           .collect(Collectors.toList());
+        List<String> versions = new ArrayList<>();
+        for (String version : ALL_VERSIONS)
+        {
+            if (new File(LEGACY_SSTABLE_ROOT, version + "/" + LEGACY_TABLES_KEYSPACE).isDirectory())
+                versions.add(version);
+        }
+        return versions;
     }
 
     // the shipped versions of a later major version than the releases of storage compatibility mode HCD_1 read in
     // their format: big nb, bti cc
     private static List<String> getNewerLegacyVersions()
     {
-        return getShippedLegacyVersions().stream()
-                                         .filter(v -> v.charAt(0) > (BigFormat.is(getLegacyFormat(v)) ? BigFormat.STORAGE_COMPATIBILITY_4_VERSION : BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION).charAt(0))
-                                         .collect(Collectors.toList());
+        List<String> versions = new ArrayList<>();
+        for (String version : getShippedLegacyVersions())
+        {
+            if (version.charAt(0) > (BigFormat.is(getLegacyFormat(version)) ? BigFormat.STORAGE_COMPATIBILITY_4_VERSION : BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION).charAt(0))
+                versions.add(version);
+        }
+        return versions;
     }
 
     // the legacy sstables of versions aa to da are bti sstables, those of versions ma to oa big sstables
@@ -900,9 +912,12 @@ public class LegacySSTableTest
             ((ch.qos.logback.classic.Logger) LoggerFactory.getLogger(Tracker.class)).detachAppender(warnings);
             warnings.stop();
         }
-        List<ColumnFamilyStore> tables = Keyspace.open(LEGACY_TABLES_KEYSPACE).getColumnFamilyStores().stream()
-                                                 .filter(cfs -> !cfs.getLiveSSTables().isEmpty())
-                                                 .collect(Collectors.toList());
+        List<ColumnFamilyStore> tables = new ArrayList<>();
+        for (ColumnFamilyStore cfs : Keyspace.open(LEGACY_TABLES_KEYSPACE).getColumnFamilyStores())
+        {
+            if (!cfs.getLiveSSTables().isEmpty())
+                tables.add(cfs);
+        }
         assertThat(tables).isNotEmpty();
         for (ColumnFamilyStore cfs : tables)
         {
@@ -941,7 +956,7 @@ public class LegacySSTableTest
         try
         {
             assertOutgoingStream(cfs, FBUtilities.getBroadcastAddressAndPort(), entire);
-            versions.set(peer, MessagingService.VERSION_DS_21);
+            versions.set(peer, MessagingService.VERSION_DS_22);
             assertOutgoingStream(cfs, peer, entire);
             for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_20,
                                           MessagingService.VERSION_DS_12, MessagingService.VERSION_DSE_68 })
@@ -972,6 +987,7 @@ public class LegacySSTableTest
             assertThat(streams).hasSize(1);
             CassandraOutgoingFile stream = (CassandraOutgoingFile) streams.iterator().next();
             assertThat(stream.computeShouldStreamEntireSSTables()).describedAs(peer.toString()).isEqualTo(entire);
+            assertThat(stream.getNumFiles() > 1).describedAs(peer.toString()).isEqualTo(entire);
         }
         finally
         {
@@ -1148,14 +1164,10 @@ public class LegacySSTableTest
         {
             for (String legacyVersion : legacyVersions)
             {
-                // re-add the columns with the types createTables gave them
-                boolean allFrozen = legacyVersion.startsWith("m");
                 alterTableAddColumn(legacyVersion, "val frozen<tuple<set<int>,set<text>>>");
-                alterTableAddColumn(legacyVersion, allFrozen ? "val2 frozen<tuple<set<int>,set<text>>>"
-                                                             : "val2 tuple<set<int>,set<text>>");
+                alterTableAddColumn(legacyVersion, "val2 tuple<set<int>,set<text>>");
                 alterTableAddColumn(legacyVersion, String.format("val3 frozen<legacy_%s_tuple_udt>", legacyVersion));
-                alterTableAddColumn(legacyVersion, String.format(allFrozen ? "val4 frozen<legacy_%s_tuple_udt>"
-                                                                           : "val4 legacy_%s_tuple_udt", legacyVersion));
+                alterTableAddColumn(legacyVersion, String.format(legacyVersion.startsWith("m") ? "val4 frozen<legacy_%s_tuple_udt>" : "val4 legacy_%s_tuple_udt", legacyVersion));
             }
         }
     }

@@ -25,11 +25,9 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
@@ -40,7 +38,6 @@ import java.util.zip.GZIPInputStream;
 
 import com.google.common.base.Charsets;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Multimaps;
 import com.google.common.collect.Sets;
@@ -74,18 +71,15 @@ import static org.apache.cassandra.db.marshal.AbstractTypeTest.isValueCompatible
 import static org.apache.cassandra.utils.AbstractTypeGenerators.forEachTypesPair;
 
 /**
- * Compares the type relations of this version against the compatibility files of older versions, in both directions
- * where a rollback is supported. Split from {@link AbstractTypeTest} so that these comparisons, each a walk over every type
- * pair, have their own test timeout; type relations do not depend on {@link AbstractTypeTest}'s row implementation
- * parameter, so this class is not parameterised.
+ * Compares the type relations of this version with the compatibility files of older versions. Separate from
+ * {@link AbstractTypeTest} to stay within the per-class test timeout.
  */
 @SuppressWarnings({ "unchecked", "rawtypes" })
 public class AbstractTypeMigrationTest
 {
-    /**
-     * The three relations between types that the compatibility files record. For each, {@code left} is the new type and
-     * {@code right} the previous one.
-     */
+    private static final Logger logger = LoggerFactory.getLogger(AbstractTypeMigrationTest.class);
+
+    /** The relations the compatibility files record; {@code left} is the new type, {@code right} the previous one. */
     enum TypeRelation
     {
         COMPATIBLE(AbstractType::isCompatibleWith),
@@ -121,21 +115,14 @@ public class AbstractTypeMigrationTest
     }
 
     /**
-     * A documented place where one version answers {@code false} for a relation that the other answered {@code true}
-     * for: an upgrade difference, where the current version is the stricter one, or a downgrade difference, where it is
-     * more permissive than a version a rollback must still be able to use. These relations decide whether new DDL and CQL
-     * is accepted; on stored data, {@code isValueCompatibleWith} picks between two versions of a column when rows are
-     * merged ({@link org.apache.cassandra.db.rows.ColumnMetadataVersionComparator}).
-     * <p>
-     * Each constant matches only top-level pairs for which its rule is the sole reason for the different answer, so that
-     * anything else, including a nested variant of a rule, still fails the test.
+     * A deliberate difference, where one version answers {@code false} for a relation the other answers {@code true}
+     * for. Each matches only the pairs for which its rule is the sole reason, so any other difference fails the test.
      */
     enum UpgradeDifference
     {
         /**
-         * A frozen tuple or UDT against a non-frozen UDT: this version requires the same frozen-ness
-         * ({@link MultiCellCapableType#isCompatibleWith}), as a frozen value is a single cell and a non-frozen UDT has one
-         * cell per field. The frozen-ness of a column cannot be changed by DDL, so no stored schema depends on this.
+         * A frozen tuple or UDT against a non-frozen UDT: Apache ignores frozen-ness here, this version requires the
+         * same frozen-ness, as the DataStax 4.0 line and DSE 6.8 do.
          */
         FROZEN_AND_NON_FROZEN_UDTS_ARE_DISTINCT(TypeRelation.COMPATIBLE, TypeRelation.VALUE_COMPATIBLE)
         {
@@ -150,9 +137,8 @@ public class AbstractTypeMigrationTest
         },
 
         /**
-         * Non-frozen collections, tuples and UDTs: the part stored in the cell value (a map's values, a list's elements,
-         * the fields of a tuple or UDT) must be serialization-compatible, not only value-compatible, because a fixed-length
-         * and a variable-length type are framed differently in a cell ({@code CollectionType.isCompatibleWithMultiCell}).
+         * Non-frozen collections, tuples and UDTs: the parts stored in cell values must be serialization-compatible,
+         * not only value-compatible (CASSANDRA-18760, as in Apache 5.0).
          */
         MULTI_CELL_VALUES_MUST_BE_SERIALIZATION_COMPATIBLE(TypeRelation.COMPATIBLE, TypeRelation.VALUE_COMPATIBLE)
         {
@@ -175,9 +161,7 @@ public class AbstractTypeMigrationTest
         },
 
         /**
-         * Frozen maps and sets: the keys (the elements of a set) must be compatible including for sorting, not only
-         * value-compatible, because a frozen map or set is stored sorted by its keys
-         * ({@code CollectionType.isValueCompatibleWithFrozen}).
+         * Frozen maps and sets: the keys must be compatible for sorting, not only value-compatible, as in Apache 5.0.
          */
         FROZEN_MAP_KEYS_AND_SET_ELEMENTS_MUST_BE_COMPATIBLE(TypeRelation.VALUE_COMPATIBLE)
         {
@@ -199,10 +183,8 @@ public class AbstractTypeMigrationTest
         },
 
         /**
-         * A downgrade difference: a UDT against a plain tuple with the same frozen-ness, which this version relates as the
-         * tuple of the UDT's field types, while the DataStax 4.0 line requires the same class. Re-adding a dropped column
-         * with the other type persists such a pair; a frozen tuple and a frozen UDT with the same fields have the same
-         * bytes, and the DataStax 4.0 line reads a live column with the schema's type, so a rollback still reads it.
+         * A downgrade difference: this version relates a UDT to the tuple of its field types with the same
+         * frozen-ness, the DataStax 4.0 line requires the same class.
          */
         UDTS_AND_TUPLES_ARE_INTERCHANGEABLE(TypeRelation.COMPATIBLE, TypeRelation.VALUE_COMPATIBLE)
         {
@@ -213,8 +195,7 @@ public class AbstractTypeMigrationTest
                     || left.isUDT() == right.isUDT() || left.isMultiCell() != right.isMultiCell())
                     return false;
 
-                // the stricter version relates the pair once the UDT is written as the tuple of its field types; the
-                // compatibility files do not record that a type is related to itself
+                // the compatibility files do not record that a type is related to itself
                 AbstractType<?> leftTuple = asPlainTuple(left);
                 AbstractType<?> rightTuple = asPlainTuple(right);
                 return leftTuple.equals(rightTuple) || relation.expected(stricterVersion, leftTuple, rightTuple);
@@ -228,11 +209,7 @@ public class AbstractTypeMigrationTest
             this.relations = EnumSet.of(first, rest);
         }
 
-        /**
-         * Whether {@code stricterVersion} answers {@code false} for {@code relation} between these types because of this
-         * rule alone. For an upgrade difference, the stricter version is the current one, whose relations are the
-         * {@link AbstractType} methods themselves.
-         */
+        /** Whether {@code stricterVersion} answers {@code false} for {@code relation} because of this rule alone. */
         abstract boolean matches(TypeRelation relation, AbstractType<?> left, AbstractType<?> right, TypesCompatibility stricterVersion);
 
         private static AbstractType<?> asPlainTuple(AbstractType<?> type)
@@ -250,10 +227,7 @@ public class AbstractTypeMigrationTest
             return (type.isTuple() || type.isUDT()) && !type.isMultiCell();
         }
 
-        /**
-         * Whether every element of {@code previous} is value-compatible with the matching element of {@code current}, and at
-         * least one of them is not serialization-compatible.
-         */
+        /** Whether every element is value-compatible with the previous one and at least one isn't serialization-compatible. */
         private static boolean isValueButNotSerializationCompatible(List<AbstractType<?>> current, List<AbstractType<?>> previous)
         {
             if (current.size() < previous.size())
@@ -281,17 +255,14 @@ public class AbstractTypeMigrationTest
         private final Set<Class<? extends AbstractType>> multiCellSupportingTypesForReading;
         private final Set<AbstractType<?>> primitiveTypes;
         private final SoftAssertions loadAssertions = new SoftAssertionsWithLimit(100);
-        private final Set<String> excludedTypes;
         private final UnaryOperator<AbstractType<?>> typeNormalizer;
 
         private <T> Function<Object, Stream<T>> safeParse(ThrowingFunction<String, T, Exception> consumer)
         {
             return obj -> {
                 String typeName = (String) obj;
-                if (refersExcludedType(typeName))
-                    return Stream.empty();
                 try
-        {
+                {
                     return Stream.of(consumer.apply(typeName));
                 }
                 catch (InterruptedException ex)
@@ -305,14 +276,6 @@ public class AbstractTypeMigrationTest
                 }
                 return Stream.empty();
             };
-        }
-
-        private boolean refersExcludedType(String typeName)
-        {
-            for (String unsupportedType : excludedTypes)
-                if (typeName.contains(unsupportedType))
-                    return true;
-            return false;
         }
 
         private Set<Class<? extends AbstractType>> getTypesArray(Object json)
@@ -339,22 +302,17 @@ public class AbstractTypeMigrationTest
             return typeNormalizer.apply(TypeParser.parse(typeName));
         }
 
-        private LoadedTypesCompatibility(Path path, Set<String> excludedTypes) throws IOException
+        private LoadedTypesCompatibility(Path path) throws IOException
         {
-            this(path, excludedTypes, UnaryOperator.identity());
+            this(path, UnaryOperator.identity());
         }
 
-        /**
-         * @param typeNormalizer applied to every type parsed from the file, to read a file written by a version whose type
-         *                       strings mean something different here; see {@link #freezeImplicitlyFrozenTuples}.
-         */
-        private LoadedTypesCompatibility(Path path, Set<String> excludedTypes, UnaryOperator<AbstractType<?>> typeNormalizer) throws IOException
+        private LoadedTypesCompatibility(Path path, UnaryOperator<AbstractType<?>> typeNormalizer) throws IOException
         {
             super(path.getFileName().toString());
 
-            this.excludedTypes = ImmutableSet.copyOf(excludedTypes);
             this.typeNormalizer = typeNormalizer;
-            logger.info("Loading types compatibility from {} skipping {} as unsupported", path.toAbsolutePath(), excludedTypes);
+            logger.info("Loading types compatibility from {}", path.toAbsolutePath());
             try (GZIPInputStream in = new GZIPInputStream(Files.newInputStream(path)))
             {
                 JSONObject json = (JSONObject) new JSONParser().parse(new InputStreamReader(in, Charsets.UTF_8));
@@ -384,6 +342,7 @@ public class AbstractTypeMigrationTest
         {
             loadAssertions.assertAll();
         }
+
         @Override
         public boolean expectCompatibleWith(AbstractType left, AbstractType right)
         {
@@ -433,8 +392,6 @@ public class AbstractTypeMigrationTest
         }
     }
 
-    private static final Logger logger = LoggerFactory.getLogger(AbstractTypeMigrationTest.class);
-
     static
     {
         configureTypeGenerators();
@@ -449,22 +406,11 @@ public class AbstractTypeMigrationTest
     private static LoadedTypesCompatibility cc40TypesCompatibility;
     private static LoadedTypesCompatibility cc50TypesCompatibility;
 
-    /**
-     * Where the current version is deliberately stricter than Apache Cassandra 4.0, 4.1 and 5.0. The DataStax 4.0 line and
-     * DSE 6.8 have the same rule.
-     */
     private static final Set<UpgradeDifference> APACHE_UPGRADE_DIFFERENCES = Sets.immutableEnumSet(UpgradeDifference.FROZEN_AND_NON_FROZEN_UDTS_ARE_DISTINCT);
 
-    /**
-     * Where the current version is deliberately stricter than the DataStax 4.0 line (the cc-4.0 and legacy-cc-4.0 files)
-     * and DSE 6.8 as used by CNDB (the dse-6.8-cndb file). Apache 5.0 has both rules.
-     */
     private static final Set<UpgradeDifference> DATASTAX_4_0_UPGRADE_DIFFERENCES = Sets.immutableEnumSet(UpgradeDifference.MULTI_CELL_VALUES_MUST_BE_SERIALIZATION_COMPATIBLE,
                                                                                                    UpgradeDifference.FROZEN_MAP_KEYS_AND_SET_ELEMENTS_MUST_BE_COMPATIBLE);
 
-    /**
-     * Where the current version is deliberately more permissive than the DataStax 4.0 line, which HCD 1.x is based on.
-     */
     private static final Set<UpgradeDifference> HCD_1_DOWNGRADE_DIFFERENCES = Sets.immutableEnumSet(UpgradeDifference.UDTS_AND_TUPLES_ARE_INTERCHANGEABLE);
 
     /**
@@ -476,13 +422,13 @@ public class AbstractTypeMigrationTest
     public static void beforeClass() throws IOException
     {
         DatabaseDescriptor.daemonInitialization();
-        cassandra40TypesCompatibility = new LoadedTypesCompatibility(compatibilityFile(CassandraVersion.CASSANDRA_4_0.toMajorMinorString()), Set.of(), AbstractTypeMigrationTest::freezeImplicitlyFrozenTuples);
-        cassandra41TypesCompatibility = new LoadedTypesCompatibility(compatibilityFile(CassandraVersion.CASSANDRA_4_1.toMajorMinorString()), Set.of(), AbstractTypeMigrationTest::freezeImplicitlyFrozenTuples);
-        cassandra50TypesCompatibility = new LoadedTypesCompatibility(compatibilityFile(CassandraVersion.CASSANDRA_5_0.toMajorMinorString()), Set.of(), AbstractTypeMigrationTest::freezeImplicitlyFrozenTuples);
-        dse68cndbTypesCompatibility = new LoadedTypesCompatibility(compatibilityFile("dse-6.8-cndb"), ImmutableSet.of());
-        legacyCC40TypesCompatibility = new LoadedTypesCompatibility(compatibilityFile("legacy-cc-4.0"), ImmutableSet.of());
-        cc40TypesCompatibility = new LoadedTypesCompatibility(compatibilityFile("cc-4.0"), ImmutableSet.of());
-        cc50TypesCompatibility = new LoadedTypesCompatibility(compatibilityFile("cc-5.0"), ImmutableSet.of());
+        cassandra40TypesCompatibility = new LoadedTypesCompatibility(compatibilityFile(CassandraVersion.CASSANDRA_4_0.toMajorMinorString()), AbstractTypeMigrationTest::freezeImplicitlyFrozenTuples);
+        cassandra41TypesCompatibility = new LoadedTypesCompatibility(compatibilityFile(CassandraVersion.CASSANDRA_4_1.toMajorMinorString()), AbstractTypeMigrationTest::freezeImplicitlyFrozenTuples);
+        cassandra50TypesCompatibility = new LoadedTypesCompatibility(compatibilityFile(CassandraVersion.CASSANDRA_5_0.toMajorMinorString()), AbstractTypeMigrationTest::freezeImplicitlyFrozenTuples);
+        dse68cndbTypesCompatibility = new LoadedTypesCompatibility(compatibilityFile("dse-6.8-cndb"));
+        legacyCC40TypesCompatibility = new LoadedTypesCompatibility(compatibilityFile("legacy-cc-4.0"));
+        cc40TypesCompatibility = new LoadedTypesCompatibility(compatibilityFile("cc-4.0"));
+        cc50TypesCompatibility = new LoadedTypesCompatibility(compatibilityFile("cc-5.0"));
         currentTypesCompatibility = new CurrentTypesCompatibility();
     }
 
@@ -536,11 +482,9 @@ public class AbstractTypeMigrationTest
     }
 
     /**
-     * {@code storage_compatibility_mode: HCD_1}, the default, keeps a rollback to the DataStax 4.0 line possible, so it
-     * must relate every pair this version relates, except for the {@link #HCD_1_DOWNGRADE_DIFFERENCES}.
-     * {@link LegacyTimeUUIDType} is left out: it is not a CQL type, and the DataStax 4.0 line does not have it. As in the
-     * upgrade tests against the DataStax 4.0 files, the serialization relation is not compared. The
-     * {@link #VIRTUAL_TABLE_TYPES} are left out of both downgrades.
+     * {@code storage_compatibility_mode: HCD_1} keeps a rollback to the DataStax 4.0 line possible. LegacyTimeUUIDType
+     * is not a CQL type and that line does not have it. The DataStax 4.0 files record no isSerializationCompatibleWith
+     * relations. The {@link #VIRTUAL_TABLE_TYPES} are left out of both downgrades.
      */
     @Test
     public void testMigrationFromCurrentToCC40()
@@ -557,26 +501,19 @@ public class AbstractTypeMigrationTest
         testBackwardCompatibility(cc50TypesCompatibility, currentTypesCompatibility, true, VIRTUAL_TABLE_TYPES, EnumSet.noneOf(UpgradeDifference.class));
     }
 
-    private static void testBackwardCompatibility(TypesCompatibility upgradeTo, TypesCompatibility upgradeFrom, boolean serializationCompatibleWithSupported)
-    {
-        testBackwardCompatibility(upgradeTo, upgradeFrom, serializationCompatibleWithSupported, EnumSet.noneOf(UpgradeDifference.class));
-    }
-
     private static void testBackwardCompatibility(TypesCompatibility upgradeTo, TypesCompatibility upgradeFrom, boolean serializationCompatibleWithSupported, Set<UpgradeDifference> expectedDifferences)
     {
         testBackwardCompatibility(upgradeTo, upgradeFrom, serializationCompatibleWithSupported, Set.of(), expectedDifferences);
     }
 
     /**
-     * Checks that every relation {@code upgradeFrom} answers {@code true} for is still {@code true} in {@code upgradeTo},
-     * except for the pairs covered by {@code expectedDifferences}, which document places where {@code upgradeTo} is
-     * deliberately stricter. Each expected difference must match at least one pair, so that an exception which no
-     * longer applies is noticed and removed. Types that refer to one of {@code excludedTypes} anywhere are skipped.
+     * Every relation {@code upgradeFrom} answers {@code true} for must stay {@code true} in {@code upgradeTo}, except for
+     * the pairs of {@code expectedDifferences}, each of which must match at least one pair.
      */
     private static void testBackwardCompatibility(TypesCompatibility upgradeTo, TypesCompatibility upgradeFrom, boolean serializationCompatibleWithSupported, Set<Class<? extends AbstractType>> excludedTypes, Set<UpgradeDifference> expectedDifferences)
     {
         SoftAssertions assertions = new SoftAssertionsWithLimit(100);
-        Map<UpgradeDifference, Integer> observedDifferences = new EnumMap<>(UpgradeDifference.class);
+        Set<UpgradeDifference> observedDifferences = EnumSet.noneOf(UpgradeDifference.class);
 
         assertions.assertThat(upgradeTo.knownTypes()).containsAll(Sets.difference(upgradeFrom.knownTypes(), excludedTypes));
         assertions.assertThat(upgradeTo.primitiveTypes()).containsAll(upgradeFrom.primitiveTypes().stream().filter(t -> !refersTo(t, excludedTypes)).collect(Collectors.toSet()));
@@ -599,20 +536,19 @@ public class AbstractTypeMigrationTest
                           .describedAs(isValueCompatibleWithDesc(l, r)).isTrue();
         });
 
-        logger.info("Expected differences between {} and {}: {}", upgradeFrom, upgradeTo, observedDifferences);
-        assertions.assertThat(observedDifferences.keySet())
+        assertions.assertThat(observedDifferences)
                   .describedAs("expected differences between %s and %s that no type pair shows any more", upgradeFrom, upgradeTo)
                   .containsAll(expectedDifferences);
         assertions.assertAll();
     }
 
-    private static boolean isExpectedDifference(TypeRelation relation, AbstractType<?> left, AbstractType<?> right, TypesCompatibility stricterVersion, Set<UpgradeDifference> expectedDifferences, Map<UpgradeDifference, Integer> observedDifferences)
+    private static boolean isExpectedDifference(TypeRelation relation, AbstractType<?> left, AbstractType<?> right, TypesCompatibility stricterVersion, Set<UpgradeDifference> expectedDifferences, Set<UpgradeDifference> observedDifferences)
     {
         for (UpgradeDifference difference : expectedDifferences)
         {
             if (difference.relations.contains(relation) && difference.matches(relation, left, right, stricterVersion))
             {
-                observedDifferences.merge(difference, 1, Integer::sum);
+                observedDifferences.add(difference);
                 return true;
             }
         }
@@ -625,12 +561,8 @@ public class AbstractTypeMigrationTest
     }
 
     /**
-     * Apache Cassandra has no multi-cell plain tuples: a tuple is always frozen, and Apache prints it as {@code TupleType(...)}
-     * without a {@code FrozenType} wrapper. The DataStax type model also has multi-cell tuples, and its parser reads a bare
-     * {@code TupleType(...)} as one. Sstable headers written by Apache have the same problem, and
-     * {@link SerializationHeader.Component#tryFix} repairs them when they are loaded. Apply the same repair to the types read
-     * from Apache's compatibility files, so that they are compared as the types Apache meant. Only for Apache's files: in the
-     * DataStax files a bare {@code TupleType(...)} really is multi-cell.
+     * Apache prints a frozen tuple as a bare {@code TupleType(...)}, which this version parses as multi-cell; repair it
+     * as {@link SerializationHeader.Component#tryFix} repairs Apache sstable headers.
      */
     private static AbstractType<?> freezeImplicitlyFrozenTuples(AbstractType<?> type)
     {

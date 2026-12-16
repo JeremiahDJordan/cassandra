@@ -25,6 +25,6 @@ public class LongQueryCellDeletionsUpgradeSplit1Test extends LongQueryCellDeleti
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params() throws Throwable
     {
-        return params(1, 5, 2);
+        return params(1, 8, 2);
     }
 }

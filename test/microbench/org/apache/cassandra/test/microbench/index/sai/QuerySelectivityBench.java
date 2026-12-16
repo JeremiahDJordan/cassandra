@@ -100,8 +100,7 @@ public class QuerySelectivityBench extends CQLTester
         CQLTester.setUpClass();
         beforeTest();
         DatabaseDescriptor.setAutoSnapshot(false);
-        // test/conf/cassandra.yaml enables read size thresholds (a 4MiB coordinator failure threshold), which rangeQuery's
-        // up to 5000 rows of ~1KB exceed; they are disabled by default
+        // rangeQuery's results exceed the test yaml's read size failure threshold
         DatabaseDescriptor.setReadThresholdsEnabled(false);
 
         // create the schema

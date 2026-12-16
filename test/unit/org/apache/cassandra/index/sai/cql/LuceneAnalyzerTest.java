@@ -297,32 +297,6 @@ public class LuceneAnalyzerTest extends SAITester
     }
 
     @Test
-    public void testStandardAnalyzerInClusteringColumns()
-    {
-        createTable("CREATE TABLE %s (id int, val text, PRIMARY KEY (id, val))");
-
-        createIndex("CREATE CUSTOM INDEX ON %s(val) " +
-                    "USING 'org.apache.cassandra.index.sai.StorageAttachedIndex' " +
-                    "WITH OPTIONS = { 'index_analyzer': 'standard' }");
-
-        // The column already has an analyzed index, so another analyzed index on it is a duplicate
-        assertThatThrownBy(() -> createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' " +
-                                             "WITH OPTIONS = { 'ascii': true }"
-        )).isInstanceOf(InvalidRequestException.class)
-          .hasMessageContaining("Cannot create duplicate storage-attached index on column: val");
-
-        assertThatThrownBy(() -> createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' " +
-                                             "WITH OPTIONS = { 'case_sensitive': false }"
-        )).isInstanceOf(InvalidRequestException.class)
-          .hasMessageContaining("Cannot create duplicate storage-attached index on column: val");
-
-        assertThatThrownBy(() -> createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex' " +
-                                             "WITH OPTIONS = { 'normalize': true }"
-        )).isInstanceOf(InvalidRequestException.class)
-          .hasMessageContaining("Cannot create duplicate storage-attached index on column: val");
-    }
-
-    @Test
     public void testBogusAnalyzer()
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY, val text)");

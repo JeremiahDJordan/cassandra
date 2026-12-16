@@ -30,6 +30,7 @@ import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -102,8 +103,10 @@ public class MixedVersionWideRowsTest extends SAITester
 
         ColumnFamilyStore cfs = getColumnFamilyStore(KEYSPACE, indexed);
         StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
-        assertThat(cfs.getLiveSSTables().stream().map(s -> group.descriptorFor(s).perSSTableComponents().version()))
-        .containsAll(versions);
+        List<Version> written = new ArrayList<>();
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+            written.add(group.descriptorFor(sstable).perSSTableComponents().version());
+        assertThat(written).containsAll(versions);
 
         List<String> queries = new ArrayList<>();
         String select = "SELECT pk, ck FROM %s WHERE ";

@@ -16,10 +16,10 @@
 
 package org.apache.cassandra.distributed.test.sai;
 
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.stream.Stream;
 
 import org.junit.Test;
 
@@ -70,9 +70,9 @@ public class ApacheSAIEntireSSTableStreamingTest extends TestBaseImpl
             sender.runOnInstance(() -> {
                 ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(TABLE);
                 Path target = cfs.getDirectories().getDirectoryForNewSSTables().toPath();
-                try (Stream<Path> files = Files.list(Paths.get("test/data/legacy-sai/apache-aa/wide")))
+                try (DirectoryStream<Path> files = Files.newDirectoryStream(Paths.get("test/data/legacy-sai/apache-aa/wide")))
                 {
-                    for (Path file : (Iterable<Path>) files::iterator)
+                    for (Path file : files)
                         Files.copy(file, target.resolve(file.getFileName()));
                 }
                 catch (Exception e)

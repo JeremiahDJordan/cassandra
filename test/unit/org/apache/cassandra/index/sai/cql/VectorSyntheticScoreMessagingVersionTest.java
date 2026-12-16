@@ -19,7 +19,6 @@ package org.apache.cassandra.index.sai.cql;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
-import java.util.stream.Collectors;
 
 import org.assertj.core.api.Assertions;
 import org.junit.Before;
@@ -66,10 +65,13 @@ public class VectorSyntheticScoreMessagingVersionTest extends SAITester
     public static Collection<Object[]> data()
     {
         // the versions that use synthetic scores
-        return Version.ALL.stream()
-                          .filter(v -> v.onOrAfter(Version.ED))
-                          .map(v -> new Object[]{ v })
-                          .collect(Collectors.toList());
+        List<Object[]> versions = new ArrayList<>();
+        for (Version v : Version.ALL)
+        {
+            if (v.onOrAfter(Version.ED))
+                versions.add(new Object[]{ v });
+        }
+        return versions;
     }
 
     @Before

@@ -25,10 +25,6 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_FAI
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
-/**
- * Without the {@code cassandra.custom_failure_detector_class} system property, {@link IFailureDetector#instance} is the
- * failure detector configured with {@code failure_detector} in cassandra.yaml (the simulator relies on this).
- */
 public class ConfiguredFailureDetectorTest
 {
     @BeforeClass

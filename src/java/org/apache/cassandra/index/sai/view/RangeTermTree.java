@@ -198,9 +198,8 @@ public class RangeTermTree implements TermTree
             return TypeUtil.compare(term, o.term, comparator, version);
         }
 
-        // IntervalTree checks, with its expensive checks enabled (cassandra.test.interval_tree_expensive_checks), that
-        // the center of a node equals the endpoint at the same position in the sorted endpoints, which can be an equal
-        // endpoint of another interval (CASSANDRA-20866).
+        // as compareTo, for which different bytes can be equal (e.g. 1.0 and 1.00 in a map entry), so hashCode leaves
+        // out the term
         @Override
         public boolean equals(Object other)
         {
@@ -209,7 +208,6 @@ public class RangeTermTree implements TermTree
             if (other == null || getClass() != other.getClass())
                 return false;
             Term otherTerm = (Term) other;
-            // as compareTo, which takes some terms with different bytes as equal (e.g. 1.0 and 1.00 in a map entry)
             return Objects.equals(comparator, otherTerm.comparator)
                    && Objects.equals(version, otherTerm.version)
                    && compareTo(otherTerm) == 0;
