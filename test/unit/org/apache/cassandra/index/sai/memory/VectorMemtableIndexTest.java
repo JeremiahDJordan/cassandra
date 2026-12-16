@@ -119,7 +119,7 @@ public class VectorMemtableIndexTest extends SAITester
     public void randomQueryTest()
     {
         var memtable = cfs.getCurrentMemtable();
-        memtableIndex = new VectorMemtableIndex(indexContext, memtable);
+        memtableIndex = new VectorMemtableIndex(indexContext, memtable, indexContext.version());
 
         // insert rows
         int rowCount = ThreadLocalRandom.current().nextInt(1000, 5000);

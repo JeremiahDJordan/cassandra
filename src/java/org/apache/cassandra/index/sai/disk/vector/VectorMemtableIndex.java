@@ -33,7 +33,6 @@ import java.util.concurrent.atomic.LongAdder;
 import java.util.function.ToIntFunction;
 import javax.annotation.Nullable;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.Runnables;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -95,12 +94,6 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     private PrimaryKey maximumKey;
 
     private final NavigableSet<PrimaryKey> primaryKeys = new ConcurrentSkipListSet<>();
-
-    @VisibleForTesting
-    public VectorMemtableIndex(IndexContext indexContext, Memtable mt)
-    {
-        this(indexContext, mt, indexContext.version());
-    }
 
     public VectorMemtableIndex(IndexContext indexContext, Memtable mt, Version version)
     {
