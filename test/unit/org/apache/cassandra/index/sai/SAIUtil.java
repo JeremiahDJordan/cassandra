@@ -87,7 +87,7 @@ public class SAIUtil
             {
                 StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
                 if (group != null)
-                    group.currentVersion(group.getIndexes());
+                    group.currentVersion();
             }
         }
     }
