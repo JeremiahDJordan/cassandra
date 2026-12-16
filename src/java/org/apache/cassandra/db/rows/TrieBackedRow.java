@@ -1145,35 +1145,38 @@ public class TrieBackedRow extends AbstractRow
     {
         BTreeRow.Builder builder = BTreeRow.sortedBuilder();
         builder.newRow(clustering);
-        builder.addPrimaryKeyLivenessInfo(getLivenessInfo(data));
-        // Same row deletion as computed by create(), as a plain DeletionTime rather than the trie's marker state.
-        TrieTombstoneMarker deletionRoot = data.deletionAtRoot();
-        TrieTombstoneMarker.Covering rowDeletionTime = deletionRoot != null ? deletionRoot.applicableToPointForward() : null;
-        if (rowDeletionTime != null)
-            builder.addRowDeletion(Deletion.regular(DeletionTime.build(rowDeletionTime.markedForDeleteAt(), rowDeletionTime.localDeletionTime())));
-
         Columns columns = metadata.regularAndStaticColumns().columns(clustering == Clustering.STATIC_CLUSTERING);
-        return data.mergedTrie(TrieBackedRow::cellOrComplexDeletion)
+        return data.mergedTrie(TrieBackedRow::rowContent)
                    .process(Direction.FORWARD, new BTreeRowCopier(columns, builder, cloner));
     }
 
-    /// Combine data in the live and deletion branches to find the cells and the complex column deletions of a row.
-    private static Object cellOrComplexDeletion(Object content, TrieTombstoneMarker marker)
+    /// Combine data in the live and deletion branches to find the liveness and deletion of a row, at its root, and its
+    /// cells and the markers of its complex column deletions.
+    private static Object rowContent(Object content, TrieTombstoneMarker marker)
     {
         if (content instanceof CellData)
             return content;
-        if (marker == null)
-            return null;
-        // A complex column deletion is introduced by a marker at the column's root. Other markers (row deletion at
-        // the row root, ends of deletion ranges) are not needed: the row deletion is given separately.
-        TrieTombstoneMarker.Covering introducedDeletion = marker.succedingState(Direction.FORWARD);
-        if (introducedDeletion != null && introducedDeletion.deletionKind() == TrieTombstoneMarker.Kind.COLUMN)
-            return introducedDeletion;
-        return null;
+        boolean hasMarker = marker != null && marker.isBoundary();
+        if (content instanceof LivenessInfo)
+            return hasMarker ? new LivenessAndDeletion((LivenessInfo) content, marker) : content;
+        return hasMarker ? marker : null;
     }
 
-    /// Walker over the result of [#cellOrComplexDeletion], adding every cell (cloned) and complex column deletion to a
-    /// [BTreeRow.Builder].
+    /// The liveness and the deletion marker of a row that has both.
+    private static class LivenessAndDeletion
+    {
+        final LivenessInfo liveness;
+        final TrieTombstoneMarker deletion;
+
+        LivenessAndDeletion(LivenessInfo liveness, TrieTombstoneMarker deletion)
+        {
+            this.liveness = liveness;
+            this.deletion = deletion;
+        }
+    }
+
+    /// Walker over the result of [#rowContent], adding the row's liveness and deletion, every cell (cloned) and every
+    /// complex column deletion to a [BTreeRow.Builder].
     private static class BTreeRowCopier extends TrieEntriesWalker<Object, BTreeRow>
     {
         private final Columns columns;
@@ -1192,8 +1195,41 @@ public class TrieBackedRow extends AbstractRow
         {
             if (content instanceof CellData)
                 builder.addCell(cellFromCellData((CellData<?, ?>) content, bytes, byteLength, columns, cloner));
+            else if (byteLength == 0)
+                addLivenessAndDeletion(content);
             else
-                builder.addComplexDeletion(columnMetadataFromPath(bytes, byteLength, columns), (DeletionTime) content);
+                addComplexDeletion((TrieTombstoneMarker) content, bytes, byteLength);
+        }
+
+        private void addLivenessAndDeletion(Object content)
+        {
+            TrieTombstoneMarker deletion;
+            if (content instanceof LivenessAndDeletion)
+            {
+                builder.addPrimaryKeyLivenessInfo(((LivenessAndDeletion) content).liveness);
+                deletion = ((LivenessAndDeletion) content).deletion;
+            }
+            else if (content instanceof LivenessInfo)
+            {
+                builder.addPrimaryKeyLivenessInfo((LivenessInfo) content);
+                return;
+            }
+            else
+                deletion = (TrieTombstoneMarker) content;
+
+            // Same row deletion as computed by create(), as a plain DeletionTime rather than the trie's marker state.
+            TrieTombstoneMarker.Covering rowDeletionTime = deletion.applicableToPointForward();
+            if (rowDeletionTime != null)
+                builder.addRowDeletion(Deletion.regular(DeletionTime.build(rowDeletionTime.markedForDeleteAt(), rowDeletionTime.localDeletionTime())));
+        }
+
+        /// A complex column deletion is introduced by a marker at the column's root. Other markers (ends of deletion
+        /// ranges) are not needed.
+        private void addComplexDeletion(TrieTombstoneMarker marker, byte[] bytes, int byteLength)
+        {
+            TrieTombstoneMarker.Covering introducedDeletion = marker.succedingState(Direction.FORWARD);
+            if (introducedDeletion != null && introducedDeletion.deletionKind() == TrieTombstoneMarker.Kind.COLUMN)
+                builder.addComplexDeletion(columnMetadataFromPath(bytes, byteLength, columns), introducedDeletion);
         }
 
         @Override
