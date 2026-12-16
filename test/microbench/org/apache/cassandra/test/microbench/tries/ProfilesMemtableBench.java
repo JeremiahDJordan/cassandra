@@ -33,6 +33,8 @@ import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.partitions.TriePartitionUpdate;
+import org.apache.cassandra.db.partitions.TriePartitionUpdateStage2;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.Row;
@@ -60,7 +62,8 @@ import org.openjdk.jmh.infra.Blackhole;
 
 /// Puts and reads of user-profile rows (a map and two sets per row) in a memtable that holds many partitions, each
 /// loaded with a full insert, i.e. with complex deletions of its collections. Updates are built as the CQL layer
-/// builds them and applied with `Memtable.put`, so a put includes the memtable's conversion of the update.
+/// builds them and applied with `Memtable.put`. The memtable is not one the table flushes, so the memtable space must
+/// hold it below the cleanup threshold (e.g. `offheap_objects` with a few GiB of `memtable_offheap_space`).
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 @Warmup(iterations = 5, time = 1)
@@ -104,6 +107,11 @@ public class ProfilesMemtableBench extends CQLTester
     @Param({ "trie" })
     String memtableConfig;
 
+    /// If true, the updates are trie updates. Otherwise they are [TriePartitionUpdateStage2] updates, the form writes
+    /// create in storage compatibility mode, which the memtable merges through their trie view.
+    @Param({ "true", "false" })
+    boolean trieUpdates;
+
     ColumnFamilyStore cfs;
     TableMetadata metadata;
     PartitionUpdate.Factory factory;
@@ -125,7 +133,7 @@ public class ProfilesMemtableBench extends CQLTester
         cfs = Keyspace.open(keyspace).getColumnFamilyStore(table);
         cfs.disableAutoCompaction();
         metadata = cfs.metadata();
-        factory = metadata.partitionUpdateFactory();
+        factory = trieUpdates ? TriePartitionUpdate.FACTORY : TriePartitionUpdateStage2.FACTORY;
         name = column("name");
         email = column("email");
         attributes = column("attributes");
