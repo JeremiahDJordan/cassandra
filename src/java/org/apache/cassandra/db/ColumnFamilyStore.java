@@ -1425,7 +1425,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                 finally
                 {
                     if (!cfs.getTracker().getView().flushingMemtables.contains(memtable))
-                        reclaim(memtable);
+                        reclaim(cfs, memtable);
                 }
             }
             long start = System.nanoTime();
@@ -1546,7 +1546,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             finally
             {
                 if (!cfs.getTracker().getView().flushingMemtables.contains(memtable))
-                    reclaim(memtable);
+                    reclaim(cfs, memtable);
             }
             cfs.strategyFactory.getCompactionLogger().flush(sstables);
             if (logger.isTraceEnabled())
@@ -1561,9 +1561,15 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             return sstables;
         }
 
-        private void reclaim(final Memtable memtable)
+        private void reclaim(final ColumnFamilyStore cfs, final Memtable memtable)
         {
-            // issue a read barrier for reclaiming the memory, and offload the wait to another thread
+            // issue a read barrier for reclaiming the memory, and offload the wait to another thread; an index table's
+            // memtable may be read under its own table's read ordering or this (base) table's, so wait for both. Index
+            // reads start the base ordering first, so issuing the index barrier first waits for no read that the base
+            // barrier doesn't.
+            final OpOrder.Barrier indexReadBarrier = cfs == ColumnFamilyStore.this ? null : cfs.readOrdering.newBarrier();
+            if (indexReadBarrier != null)
+                indexReadBarrier.issue();
             final OpOrder.Barrier readBarrier = readOrdering.newBarrier();
             readBarrier.issue();
             postFlushTask.addListener(new WrappedRunnable()
@@ -1571,6 +1577,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
                 public void runMayThrow()
                 {
                     readBarrier.await();
+                    if (indexReadBarrier != null)
+                        indexReadBarrier.await();
                     memtable.discard();
                 }
             }, reclaimExecutor());
