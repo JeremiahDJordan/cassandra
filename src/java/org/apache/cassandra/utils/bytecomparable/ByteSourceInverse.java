@@ -304,7 +304,63 @@ public final class ByteSourceInverse
      */
     public static byte[] getUnescapedBytes(ByteSource.Peekable byteSource)
     {
-        return byteSource == null ? null : readBytes(unescape(byteSource));
+        if (byteSource == null)
+            return null;
+        if (!(byteSource instanceof ByteSource.Duplicatable))
+            return readBytes(unescape(byteSource));
+
+        // Count the bytes on a copy of the source to decode them straight into an array of their size.
+        byte[] bytes = new byte[unescape(((ByteSource.Duplicatable) byteSource).duplicate(), null)];
+        unescape(byteSource, bytes);
+        return bytes;
+    }
+
+    /**
+     * Decodes the variable-length sequence of the given source as {@link #unescape(ByteSource.Peekable)} does, writing
+     * the bytes to the given array if it is not null, and returns their number. Leaves the source where reading the
+     * unescaped source to its end does.
+     */
+    private static int unescape(ByteSource.Peekable byteSource, byte[] dest)
+    {
+        int length = 0;
+        boolean escaped = false;
+        while (true)
+        {
+            if (!escaped)
+            {
+                int data = byteSource.next();
+                if (data > ByteSource.ESCAPE)
+                {
+                    if (dest != null)
+                        dest[length] = (byte) data;
+                    ++length;
+                    continue;
+                }
+
+                assert data != ByteSource.END_OF_STREAM : "Invalid escaped byte sequence";
+                escaped = true;
+            }
+
+            int next = byteSource.peek();
+            switch (next)
+            {
+                case ByteSource.END_OF_STREAM:
+                    byteSource.next();
+                    return length;
+                case ByteSource.ESCAPED_0_CONT:
+                case ByteSource.ESCAPED_0_DONE:
+                    // A 0 byte, the last of its run if DONE.
+                    escaped = next == ByteSource.ESCAPED_0_CONT;
+                    byteSource.next();
+                    if (dest != null)
+                        dest[length] = ByteSource.ESCAPE;
+                    ++length;
+                    break;
+                default:
+                    assert next >= ByteSource.MIN_SEPARATOR && next <= ByteSource.MAX_SEPARATOR : next;
+                    return length;
+            }
+        }
     }
 
     /**
