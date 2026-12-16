@@ -39,6 +39,9 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.BatchStatement;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestValidationException;
+import org.apache.cassandra.inject.Injection;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
@@ -93,6 +96,27 @@ public class TransportTest extends CQLTester
         }
     }
 
+    @Test
+    public void testAsyncTransportResponseCompletedBeforeCallback() throws Throwable
+    {
+        // the async stage completes the response before the request thread adds its callbacks
+        Injection delayAfterExecute = Injections.newPause("DelayAfterRequestExecute", 500)
+                                                .add(InvokePointBuilder.newInvokePoint()
+                                                                       .onClass(Dispatcher.class)
+                                                                       .onMethod("processRequest")
+                                                                       .after("INVOKE execute"))
+                                                .build();
+        Injections.inject(delayAfterExecute);
+        try
+        {
+            testAsyncTransport();
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+    }
+
     private void doTestTransport() throws Throwable
     {
         try (SimpleClient client = new SimpleClient(nativeAddr.getHostAddress(), nativePort))
@@ -105,8 +129,8 @@ public class TransportTest extends CQLTester
             // Please don't tell me we're not using var. Making final copies is worse. Hardcoding the values is also worse.
             var ref = new Object()
             {
-                long expectedCoordinateReadTasks = 1;
-                long expectedExecuteReadTasks = 1;
+                long expectedCoordinateReadTasks = Stage.COORDINATE_READ.getCompletedTaskCount() + 1;
+                long expectedExecuteReadTasks = Stage.READ.getCompletedTaskCount() + 1;
                 int expectedCoordinateMutationTasks = 1;
                 int expectedExecuteMutationTasks = 1;
             };
