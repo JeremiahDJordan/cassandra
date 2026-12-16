@@ -61,10 +61,7 @@ import org.apache.cassandra.db.partitions.TriePartitionUpdaterLegacyIndex;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
-import org.apache.cassandra.db.rows.ColumnData;
-import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.EncodingStats;
-import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -309,34 +306,51 @@ public class TrieMemtable extends AbstractShardedMemtable
         return total;
     }
 
-    /// The size of a row measured the way [TriePartitionUpdater] adds to [#getLiveDataSize]: the primary key liveness
-    /// (unless it is [LivenessInfo#EMPTY], which the updater does not count), the deletions and the cells without their
-    /// paths. Keys (clustering, cell paths) are part of the trie and are not counted. Rows are read back as `BTreeRow`s
-    /// (CNDB-19778), whose [Row#dataSize] also counts the clustering, the cell paths and a live row deletion
-    /// (13 bytes); using it would make [Memtable#estimateRowCount] underestimate.
+    /// Samples the rows like [MemtableAverageRowSize], measuring each by walking its branch of the trie with a
+    /// [TriePartitionUpdater.DataSizeWalker], which counts what the updater adds to [#getLiveDataSize]: the primary key
+    /// liveness, the deletions and the cells, but not the keys (clustering, cell paths), which are part of the trie.
     @Override
-    protected long rowDataSizeForEstimate(Row row)
+    MemtableAverageRowSize sampleAverageRowSize()
     {
-        LivenessInfo liveness = row.primaryKeyLivenessInfo();
-        long size = liveness.isEmpty() ? 0 : liveness.dataSize();
-        if (!row.deletion().isLive())
-            size += row.deletion().time().dataSize();
-        for (ColumnData cd : row)
+        long rowCount = 0;
+        long totalSize = 0;
+        try (OpOrder.Group protectData = readOrdering().start())
         {
-            if (cd.column().isSimple())
+            Iterator<Map.Entry<ByteComparable.Preencoded, DeletionAwareTrie<Object, TrieTombstoneMarker>>> partitions =
+                mergedTrie.tailTries(Direction.FORWARD, TrieBackedPartition.IS_PARTITION_BOUNDARY).iterator();
+            while (partitions.hasNext() && rowCount < MemtableAverageRowSize.MAX_ROWS)
             {
-                size += ((Cell<?>) cd).dataSizeWithoutPath();
+                RowBranches rows = new RowBranches(partitions.next().getValue());
+                while (rows.hasNext() && rowCount < MemtableAverageRowSize.MAX_ROWS)
+                {
+                    rowCount++;
+                    totalSize += rows.next().process(Direction.FORWARD, new TriePartitionUpdater.DataSizeWalker());
+                }
             }
-            else
-            {
-                ComplexColumnData complex = (ComplexColumnData) cd;
-                if (!complex.complexDeletion().isLive())
-                    size += complex.complexDeletion().dataSize();
-                for (Cell<?> cell : complex)
-                    size += cell.dataSizeWithoutPath();
-            }
+            return new MemtableAverageRowSize(rowCount > 0 ? totalSize / rowCount : 0, operationCount());
         }
-        return size;
+    }
+
+    /// The branches of the rows of a partition, without the static row and without covering deletions.
+    static class RowBranches
+    extends TrieTailsIterator.DeletionAware<Object, TrieTombstoneMarker, Object, DeletionAwareTrie<Object, TrieTombstoneMarker>>
+    {
+        RowBranches(DeletionAwareTrie<Object, TrieTombstoneMarker> partition)
+        {
+            super(partition.subtrie(TrieBackedPartition.BOTTOM_PATH, null),
+                  Direction.FORWARD,
+                  TrieBackedPartition::rowMarker,
+                  false);
+        }
+
+        @Override
+        protected DeletionAwareTrie<Object, TrieTombstoneMarker> mapContent(Object content,
+                                                                            DeletionAwareTrie<Object, TrieTombstoneMarker> tailTrie,
+                                                                            byte[] bytes,
+                                                                            int byteLength)
+        {
+            return tailTrie;
+        }
     }
 
     @Override

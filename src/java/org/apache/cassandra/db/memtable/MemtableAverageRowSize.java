@@ -30,10 +30,16 @@ import org.apache.cassandra.utils.concurrent.OpOrder;
 
 class MemtableAverageRowSize
 {
-    private final static long MAX_ROWS = 100;
+    final static long MAX_ROWS = 100;
 
     public final long rowSize;
     public final long operations;
+
+    MemtableAverageRowSize(long rowSize, long operations)
+    {
+        this.rowSize = rowSize;
+        this.operations = operations;
+    }
 
     /**
      * @param rowDataSize the size of a row, which must be measured the same way as {@link Memtable#getLiveDataSize()},

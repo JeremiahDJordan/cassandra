@@ -20,6 +20,7 @@ package org.apache.cassandra.db.partitions;
 
 import javax.annotation.Nullable;
 
+import org.agrona.DirectBuffer;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.memtable.TrieMemtable;
@@ -29,6 +30,7 @@ import org.apache.cassandra.db.rows.Cells;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.memtable.TrieCellData;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
+import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.InMemoryDeletionAwareTrie;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
@@ -105,7 +107,7 @@ public class TriePartitionUpdater
         return liveness.isEmpty() ? 0 : liveness.dataSize();
     }
 
-    long dataSizeOfMarker(TrieTombstoneMarker marker)
+    static long dataSizeOfMarker(TrieTombstoneMarker marker)
     {
         if (!marker.isBoundary())
             return 0;
@@ -115,6 +117,53 @@ public class TriePartitionUpdater
             return 0;
         else
             return rightSide.dataSize();
+    }
+
+    /// Sums the data size of the content and deletion markers of a trie the way this updater counts them in the
+    /// memtable's live data size.
+    public static class DataSizeWalker
+    implements DeletionAwareCursor.DeletionAwareWalker<Object, TrieTombstoneMarker, Long>
+    {
+        private long dataSize = 0;
+
+        @Override
+        public void content(Object content)
+        {
+            if (content instanceof CellData)
+                dataSize += ((CellData<?, ?>) content).dataSizeWithoutPath();
+            else if (content instanceof LivenessInfo)
+                dataSize += dataSizeOfLiveness((LivenessInfo) content);
+        }
+
+        @Override
+        public void deletionMarker(TrieTombstoneMarker marker)
+        {
+            dataSize += dataSizeOfMarker(marker);
+        }
+
+        @Override
+        public Long complete()
+        {
+            return dataSize;
+        }
+
+        @Override
+        public void addPathByte(int nextByte)
+        {
+            // the path is not needed
+        }
+
+        @Override
+        public void addPathBytes(DirectBuffer buffer, int pos, int count)
+        {
+            // the path is not needed
+        }
+
+        @Override
+        public void resetPathLength(int newLength)
+        {
+            // the path is not needed
+        }
     }
 
     /// Merge an incoming tombstone with existing deletions.

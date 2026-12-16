@@ -19,13 +19,8 @@ package org.apache.cassandra.db.memtable;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;
-import org.apache.cassandra.db.ColumnFamilyStore;
-import org.apache.cassandra.db.DataRange;
-import org.apache.cassandra.db.filter.ColumnFilter;
-import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.db.rows.Unfiltered;
-import org.apache.cassandra.db.rows.UnfilteredRowIterator;
-import org.apache.cassandra.io.sstable.SSTableReadsListener;
+import org.apache.cassandra.db.partitions.TriePartitionUpdater;
+import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -33,9 +28,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * {@link Memtable#estimateRowCount} divides {@link Memtable#getLiveDataSize()} by
  * {@link Memtable#getEstimatedAverageRowSize()}, so both must measure a row the same way. {@link TrieMemtable} does not
- * count keys (clustering, cell paths) in its live data size, but reads rows back as {@code BTreeRow}s whose
- * {@code dataSize()} does (CNDB-19778), which made the estimate shrink as the keys grew. The SAI query planner and the
- * EstimatedRowCount table metric use this estimate.
+ * count keys (clustering, cell paths) in its live data size, so the tables here have long clustering and map keys.
+ * The SAI query planner and the EstimatedRowCount table metric use this estimate.
  */
 public class TrieMemtableRowCountEstimateTest extends CQLTester
 {
@@ -226,35 +220,16 @@ public class TrieMemtableRowCountEstimateTest extends CQLTester
 
     private void assertEstimatedRowCount()
     {
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        Memtable memtable = cfs.getCurrentMemtable();
+        Memtable memtable = getCurrentColumnFamilyStore().getCurrentMemtable();
         assertThat(memtable).isInstanceOf(TrieMemtable.class);
 
-        // the size of every row, measured the way the estimate does, is what the live data size counts
-        long rowCount = 0;
-        long totalSize = 0;
-        try (OpOrder.Group ignored = memtable.readOrdering().start();
-             var partitions = memtable.partitionIterator(ColumnFilter.all(cfs.metadata()),
-                                                         DataRange.allData(cfs.getPartitioner()),
-                                                         SSTableReadsListener.NOOP_LISTENER))
+        // the estimate measures rows the way the live data size counts the whole memtable
+        long totalSize;
+        try (OpOrder.Group ignored = memtable.readOrdering().start())
         {
-            while (partitions.hasNext())
-            {
-                try (UnfilteredRowIterator rows = partitions.next())
-                {
-                    while (rows.hasNext())
-                    {
-                        Unfiltered unfiltered = rows.next();
-                        if (unfiltered.isRow())
-                        {
-                            rowCount++;
-                            totalSize += ((TrieMemtable) memtable).rowDataSizeForEstimate((Row) unfiltered);
-                        }
-                    }
-                }
-            }
+            totalSize = ((TrieMemtable) memtable).mergedTrie.process(Direction.FORWARD,
+                                                                     new TriePartitionUpdater.DataSizeWalker());
         }
-        assertThat(rowCount).isEqualTo(ROWS);
         assertThat(totalSize).isEqualTo(memtable.getLiveDataSize());
 
         long estimate = Memtable.estimateRowCount(memtable);
