@@ -159,7 +159,7 @@ public abstract class AbstractAllocatorMemtable extends AbstractMemtableWithComm
     @Override
     public long getEstimatedAverageRowSize()
     {
-        if (estimatedAverageRowSize == null || currentOperations.get() > estimatedAverageRowSize.operations * 1.5)
+        if (estimatedAverageRowSize == null || operationCount() > estimatedAverageRowSize.operations * 1.5)
             estimatedAverageRowSize = sampleAverageRowSize();
         return estimatedAverageRowSize.rowSize;
     }

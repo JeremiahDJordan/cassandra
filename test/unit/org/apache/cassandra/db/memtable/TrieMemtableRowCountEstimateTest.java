@@ -332,6 +332,25 @@ public class TrieMemtableRowCountEstimateTest extends CQLTester
         assertEstimatedRowCount();
     }
 
+    @Test
+    public void testAverageRowSizeFollowsWrites() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        Memtable memtable = currentMemtable();
+        assertThat(memtable.getEstimatedAverageRowSize()).isEqualTo(0);
+
+        for (int ck = 0; ck < ROWS_PER_PARTITION; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, ?, ?)", ck, ByteBuffer.allocate(10));
+        assertThat(memtable.getEstimatedAverageRowSize()).isEqualTo(28 + 10);
+        assertThat(Memtable.estimateRowCount(memtable)).isEqualTo(ROWS_PER_PARTITION);
+
+        for (int ck = 0; ck < ROWS_PER_PARTITION; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, ?, ?)", ck, ByteBuffer.allocate(1000));
+        assertThat(memtable.getEstimatedAverageRowSize()).isEqualTo(28 + 1000);
+        assertThat(Memtable.estimateRowCount(memtable)).isEqualTo(ROWS_PER_PARTITION);
+    }
+
     private void assertSizes(long expectedRowSize, long expectedLiveDataSize)
     {
         Memtable memtable = currentMemtable();
