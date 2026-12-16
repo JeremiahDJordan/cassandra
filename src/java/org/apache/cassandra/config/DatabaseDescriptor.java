@@ -262,7 +262,7 @@ public class DatabaseDescriptor
     private static long indexSummaryCapacityInMiB;
 
     private static volatile long nativeTransportMaxMessageSizeInBytes;
-    private static volatile boolean nativeTransportMaxMessageSizeConfiguredExplicitly;
+    private static volatile Long nativeTransportMaxMessageSizeConfiguredInBytes;
 
     private static EncryptionContext encryptionContext;
     private static boolean hasLoggedConfig;
@@ -1122,11 +1122,11 @@ public class DatabaseDescriptor
 
         if (conf.native_transport_max_message_size == null)
         {
+            nativeTransportMaxMessageSizeConfiguredInBytes = null;
             conf.native_transport_max_message_size = new DataStorageSpec.LongBytesBound(calculateDefaultNativeTransportMaxMessageSizeInBytes());
         }
         else
         {
-            nativeTransportMaxMessageSizeConfiguredExplicitly = true;
             long maxCqlMessageSize = conf.native_transport_max_message_size.toBytes();
             if (maxCqlMessageSize > conf.native_transport_max_request_data_in_flight.toBytes())
                 throw new ConfigurationException("native_transport_max_message_size must not exceed native_transport_max_request_data_in_flight", false);
@@ -1134,6 +1134,7 @@ public class DatabaseDescriptor
             if (maxCqlMessageSize > conf.native_transport_max_request_data_in_flight_per_ip.toBytes())
                 throw new ConfigurationException("native_transport_max_message_size must not exceed native_transport_max_request_data_in_flight_per_ip", false);
 
+            nativeTransportMaxMessageSizeConfiguredInBytes = maxCqlMessageSize;
         }
         nativeTransportMaxMessageSizeInBytes = conf.native_transport_max_message_size.toBytes();
 
@@ -3894,6 +3895,16 @@ public class DatabaseDescriptor
         nativeTransportMaxMessageSizeInBytes = conf.native_transport_max_message_size.toBytes();
     }
 
+    private static synchronized void updateNativeTransportMaxMessageSizeInBytes()
+    {
+        long newNativeTransportMaxMessageSizeInBytes = nativeTransportMaxMessageSizeConfiguredInBytes == null
+                                                       ? calculateDefaultNativeTransportMaxMessageSizeInBytes()
+                                                       : Math.min(nativeTransportMaxMessageSizeConfiguredInBytes,
+                                                                  Math.min(conf.native_transport_max_request_data_in_flight.toBytes(),
+                                                                           conf.native_transport_max_request_data_in_flight_per_ip.toBytes()));
+        setNativeTransportMaxMessageSizeInBytes(newNativeTransportMaxMessageSizeInBytes);
+    }
+
     private static long calculateDefaultNativeTransportMaxMessageSizeInBytes()
     {
         return Math.min(conf.max_mutation_size.toBytes(),
@@ -4035,10 +4046,7 @@ public class DatabaseDescriptor
             maxRequestDataInFlightInBytes = Runtime.getRuntime().maxMemory() / 40;
 
         conf.native_transport_max_request_data_in_flight_per_ip = new DataStorageSpec.LongBytesBound(maxRequestDataInFlightInBytes);
-        long newNativeTransportMaxMessageSizeInBytes = nativeTransportMaxMessageSizeConfiguredExplicitly
-                                                       ? Math.min(maxRequestDataInFlightInBytes, getNativeTransportMaxMessageSizeInBytes())
-                                                       : calculateDefaultNativeTransportMaxMessageSizeInBytes();
-        setNativeTransportMaxMessageSizeInBytes(newNativeTransportMaxMessageSizeInBytes);
+        updateNativeTransportMaxMessageSizeInBytes();
     }
 
     public static long getNativeTransportMaxRequestDataInFlightInBytes()
@@ -4052,10 +4060,7 @@ public class DatabaseDescriptor
             maxRequestDataInFlightInBytes = Runtime.getRuntime().maxMemory() / 10;
 
         conf.native_transport_max_request_data_in_flight = new DataStorageSpec.LongBytesBound(maxRequestDataInFlightInBytes);
-        long newNativeTransportMaxMessageSizeInBytes = nativeTransportMaxMessageSizeConfiguredExplicitly
-                                                       ? Math.min(maxRequestDataInFlightInBytes, getNativeTransportMaxMessageSizeInBytes())
-                                                       : calculateDefaultNativeTransportMaxMessageSizeInBytes();
-        setNativeTransportMaxMessageSizeInBytes(newNativeTransportMaxMessageSizeInBytes);
+        updateNativeTransportMaxMessageSizeInBytes();
     }
 
     public static int getNativeTransportMaxRequestsPerSecond()
