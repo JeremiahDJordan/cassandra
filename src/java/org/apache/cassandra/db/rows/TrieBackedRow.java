@@ -755,12 +755,19 @@ public class TrieBackedRow extends AbstractRow
 
     public static Cell<?> cellFromCellData(CellData<?, ?> value, byte[] bytes, int byteLength, Columns columns)
     {
+        return cellFromCellData(value, bytes, byteLength, columns, null);
+    }
+
+    /// As above, cloning the cell with the given cloner if it is not null.
+    static Cell<?> cellFromCellData(CellData<?, ?> value, byte[] bytes, int byteLength, Columns columns, Cloner cloner)
+    {
         if (value instanceof Cell)
-            return (Cell<?>) value;
+            return cloner != null ? ((Cell<?>) value).clone(cloner) : (Cell<?>) value;
         ByteSource.Peekable pathBytes = ByteSource.preencoded(bytes, 0, byteLength);
         long columnIdx = ByteSourceInverse.getVariableLengthUnsignedInteger(pathBytes);
         ColumnMetadata column = columns.getSimple((int) columnIdx);
-        return value.toCell(column, column.isComplex() ? cellPath(column, pathBytes) : null);
+        CellPath path = column.isComplex() ? cellPath(column, pathBytes) : null;
+        return cloner != null ? value.toClonedCell(column, path, cloner) : value.toCell(column, path);
     }
 
     /// Count the columns in the provided data trie (a row or a partition trie). This includes simple and complex
@@ -1184,7 +1191,7 @@ public class TrieBackedRow extends AbstractRow
         protected void content(Object content, byte[] bytes, int byteLength)
         {
             if (content instanceof CellData)
-                builder.addCell(cellFromCellData((CellData<?, ?>) content, bytes, byteLength, columns).clone(cloner));
+                builder.addCell(cellFromCellData((CellData<?, ?>) content, bytes, byteLength, columns, cloner));
             else
                 builder.addComplexDeletion(columnMetadataFromPath(bytes, byteLength, columns), (DeletionTime) content);
         }
