@@ -504,8 +504,9 @@ Upgrading
       UPGRADING or NONE is refused ("This node is new to a cluster whose cluster metadata service isn't initialized
       ..."), and so is a new node with -Dcassandra.join_ring=false or -Dcassandra.write_survey=true.
     - Upgrading from Apache Cassandra 5.0. Finish the Apache upgrade first, with every node in
-      storage_compatibility_mode NONE. Use Apache Cassandra 5.0.9 or later. Check schema agreement and take a
-      backup. Keep the cluster name, topology, tokens, data directories, memtable configurations and
+      storage_compatibility_mode NONE. Use Apache Cassandra 5.0.9 or later. A node in CASSANDRA_5 refuses to start
+      beside a node at messaging version 12 (Apache Cassandra 4.x, or 5.0 in CASSANDRA_4). Check schema agreement and
+      take a backup. Keep the cluster name, topology, tokens, data directories, memtable configurations and
       -Dcassandra.autorepair.enable setting. Check the differences for SAI and vectors above.
         1. Drain and restart one node at a time on this release in CASSANDRA_5. Wait for the node to rejoin and
            for schema agreement before moving on. Set CASSANDRA_5 explicitly for new nodes and offline tools.

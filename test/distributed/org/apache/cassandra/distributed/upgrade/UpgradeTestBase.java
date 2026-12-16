@@ -521,6 +521,17 @@ public class UpgradeTestBase extends DistributedTestBase
                         configConsumer.accept(c);
                     DataStaxUpgradeTestBase.removeSettings40Rejects(c);
                 };
+                // the upgrade from Apache 5.0 starts with every Apache node in NONE
+                if (!upgrade.upgrade.isEmpty() && upgrade.modes.get(0) == null && upgrade.initial.version.getMajor() == 5
+                    && upgrade.upgrade.get(0).version.getMajor() == 6)
+                {
+                    Consumer<IInstanceConfig> testConfig = config;
+                    config = c -> {
+                        c.set("storage_compatibility_mode", "NONE");
+                        if (testConfig != null)
+                            testConfig.accept(c);
+                    };
+                }
                 try (UpgradeableCluster cluster = init(UpgradeableCluster.create(nodeCount, upgrade.initial, config, builder, tokenSupplier, nodeIdTopology)))
                 {
                     setup.run(cluster);

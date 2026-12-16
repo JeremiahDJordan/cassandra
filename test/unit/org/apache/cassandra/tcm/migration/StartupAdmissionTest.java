@@ -447,6 +447,21 @@ public class StartupAdmissionTest
     }
 
     @Test
+    public void testCassandra5NextToVersion12()
+    {
+        Evidence seen = evidence().state(seed1, ring(DIGEST, MessagingService.VERSION_50, "5.0.9"))
+                                  .state(peer, ring(DIGEST, MessagingService.VERSION_40, "5.0.9"))
+                                  .build();
+        for (LocalState local : new LocalState[]{ fresh(), booted(CASSANDRA_5) })
+        {
+            Decision decision = admission(CASSANDRA_5).decide(local, seen);
+            assertRefused(Refusal.PEERS_AT_VERSION_12, decision);
+            assertContains(decision, peer.toString());
+        }
+        assertEquals(Outcome.UPGRADE, admission(CASSANDRA_4).decide(booted(CASSANDRA_4), seen).outcome);
+    }
+
+    @Test
     public void testFreshNone()
     {
         // fresh nodes answer each other's shadow round with empty acknowledgements and are only discovery candidates

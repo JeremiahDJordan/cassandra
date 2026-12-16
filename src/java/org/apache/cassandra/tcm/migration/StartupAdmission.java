@@ -94,6 +94,7 @@ public class StartupAdmission
         PRE_6_MODE_WITH_CMS,
         APACHE_GOSSIP_MODE,
         APACHE_6_WITHOUT_CMS,
+        PEERS_AT_VERSION_12,
         OLDER_PEERS,
         UNKNOWN_EVIDENCE,
         FRESH_INTO_GOSSIP_RING,
@@ -340,6 +341,22 @@ public class StartupAdmission
         }
 
         Map<InetAddressAndPort, EndpointState> gossipMode = members.get(PeerKind.GOSSIP_MODE);
+        // only Apache nodes speak 12: Apache Cassandra 4.x, or 5.0 in CASSANDRA_4
+        if (mode == CASSANDRA_5)
+        {
+            Map<InetAddressAndPort, EndpointState> atVersion12 = new HashMap<>();
+            for (Map.Entry<InetAddressAndPort, EndpointState> entry : gossipMode.entrySet())
+            {
+                if (Integer.valueOf(MessagingService.VERSION_40).equals(messagingVersion(entry.getValue())))
+                    atVersion12.put(entry.getKey(), entry.getValue());
+            }
+            if (!atVersion12.isEmpty())
+                return Decision.refused(Refusal.PEERS_AT_VERSION_12,
+                                        "Nodes at messaging version 12 are in the cluster: %s; storage_compatibility_mode CASSANDRA_5 " +
+                                        "starts from Apache Cassandra 5.0.9 or later in storage_compatibility_mode NONE",
+                                        describe(atVersion12));
+        }
+
         Map<InetAddressAndPort, EndpointState> ring = gossipMode.entrySet()
                                                                 .stream()
                                                                 .filter(e -> isRingMember(e.getValue()))
