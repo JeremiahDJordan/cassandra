@@ -33,9 +33,11 @@ import org.apache.cassandra.inject.Expression;
 import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
+import org.apache.cassandra.schema.TableId;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 public class FlushingTest extends SAITester
 {
@@ -114,8 +116,6 @@ public class FlushingTest extends SAITester
 
         execute("INSERT INTO %s (id1, v1) VALUES (?, ?)", pkValue, indexedValue);
 
-        long oldCommitLogSize = CommitLog.instance.getActiveContentSize();
-
         // The Byteman rule will cause the SAI part of the flush to fail
         assertThrows(RuntimeException.class, this::flush);
 
@@ -131,6 +131,10 @@ public class FlushingTest extends SAITester
         // Make sure no sstable has been created:
         assertEquals(0, getCurrentColumnFamilyStore().getLiveSSTables().size());
         verifySSTableIndexes(indexName, 0, 0);
-        assertEquals(oldCommitLogSize, CommitLog.instance.getActiveContentSize());
+
+        // Make sure the commit log still holds the write.
+        TableId tableId = getCurrentColumnFamilyStore().metadata().id;
+        assertTrue(CommitLog.instance.getSegmentManager().getActiveSegments().stream()
+                              .anyMatch(segment -> segment.getDirtyTableIds().contains(tableId)));
     }
 }
