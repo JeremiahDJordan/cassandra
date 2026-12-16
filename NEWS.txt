@@ -153,7 +153,7 @@ Upgrading
       - After the selected version changed to aa, an ORDER BY on a regular column could return the first row of a
         partition instead of the row an index identified; the query now reads the row the index identified.
       - To upgrade the SAI files of a table, on every replica: select the version (ca or later for vector indexes, ec
-        or later for BM25, ga to upgrade from aa), run nodetool flush for the table, then nodetool upgradesstables -a.
+        or later for BM25, ba or later to upgrade from aa), run nodetool flush for the table, then nodetool upgradesstables -a.
 
 5.0.7
 ======
