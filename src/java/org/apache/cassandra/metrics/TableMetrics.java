@@ -741,22 +741,10 @@ public class TableMetrics
             public Long loadValue()
             {
                 long memtableRows = 0;
-                OpOrder.Group readGroup = null;
-                try
+                try (OpOrder.Group readGroup = cfs.readOrdering.start())
                 {
                     for (Memtable memtable : cfs.getTracker().getView().getAllMemtables())
-                    {
-                        if (readGroup == null)
-                        {
-                            readGroup = memtable.readOrdering().start();
-                        }
                         memtableRows += Memtable.estimateRowCount(memtable);
-                    }
-                }
-                finally
-                {
-                    if (readGroup != null)
-                        readGroup.close();
                 }
 
                 long sstableRows = 0;
