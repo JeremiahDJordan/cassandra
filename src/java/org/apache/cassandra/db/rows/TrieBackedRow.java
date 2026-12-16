@@ -1131,13 +1131,14 @@ public class TrieBackedRow extends AbstractRow
     }
 
     /// Materializes the given row branch of a trie (e.g. a memtable row) directly as a [BTreeRow], cloning every cell
-    /// with the given cloner.
+    /// with the given cloner, or with a null cloner leaving the cells referencing the trie's memory.
     ///
     /// The result has the same content as `BTreeRow.asBTreeRow(TrieBackedRow.create(metadata, clustering, data).clone(cloner))`,
     /// but is made with a single walk over the cells and complex column deletions of the trie, without building an
     /// intermediate trie. It is meant for the memtable read path, where the returned row must not reference memtable
-    /// memory and is usually converted to a [BTreeRow] anyway. Unlike `clone`, the clustering is used as given: it
-    /// must not reference memory that may be recycled.
+    /// memory and is usually converted to a [BTreeRow] anyway, and for flushes, which hold the memtable and walk each
+    /// row several times. Unlike `clone`, the clustering is used as given: it must not reference memory that may be
+    /// recycled.
     public static BTreeRow toBTreeRow(TableMetadata metadata,
                                       Clustering<?> clustering,
                                       DeletionAwareTrie<Object, TrieTombstoneMarker> data,
@@ -1175,8 +1176,8 @@ public class TrieBackedRow extends AbstractRow
         }
     }
 
-    /// Walker over the result of [#rowContent], adding the row's liveness and deletion, every cell (cloned) and every
-    /// complex column deletion to a [BTreeRow.Builder].
+    /// Walker over the result of [#rowContent], adding the row's liveness and deletion, every cell (cloned if a cloner
+    /// is given) and every complex column deletion to a [BTreeRow.Builder].
     private static class BTreeRowCopier extends TrieEntriesWalker<Object, BTreeRow>
     {
         private final Columns columns;
