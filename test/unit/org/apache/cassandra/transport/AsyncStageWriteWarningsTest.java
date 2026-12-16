@@ -32,7 +32,6 @@ import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
@@ -46,15 +45,13 @@ import org.apache.cassandra.transport.messages.QueryMessage;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.triggers.ITrigger;
 import org.apache.cassandra.utils.ByteArrayUtil;
-import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.NATIVE_TRANSPORT_ASYNC_READ_WRITE_ENABLED;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Coordinator write warnings of a write that the native transport executes on the coordinator's mutation stage, for
- * each request message that can do so: they are reported from the stage thread, and the thread that dispatched the
- * request keeps no state of the request.
+ * each request message that can do so: the stage thread reports them before it completes the response.
  */
 public class AsyncStageWriteWarningsTest extends CQLTester
 {
@@ -108,11 +105,6 @@ public class AsyncStageWriteWarningsTest extends CQLTester
 
             request.execute(QueryState.forInternalCalls(), Dispatcher.RequestTime.forImmediateExecution()).get();
             assertThat(ClientWarn.instance.getWarnings()).hasSize(1);
-
-            // a warning for the request on this thread is dropped
-            TableMetadata table = currentTableMetadata();
-            WarningTrigger.warn(new Mutation(PartitionUpdate.emptyUpdate(table, table.partitioner.decorateKey(ByteBufferUtil.bytes(1)))));
-            assertThat(ClientWarn.instance.getWarnings()).hasSize(1);
         }
         finally
         {
@@ -127,17 +119,10 @@ public class AsyncStageWriteWarningsTest extends CQLTester
     {
         public Collection<Mutation> augment(Partition partition)
         {
-            warn(new Mutation(PartitionUpdate.emptyUpdate(partition.metadata(), partition.partitionKey())));
-            // as the Dispatcher's callback does on the stage thread, which runs no callback here
-            CoordinatorWarnings.done();
-            return null;
-        }
-
-        static void warn(Mutation mutation)
-        {
-            WriteThresholdCounter size = WriteThresholdCounter.create(Collections.singletonMap(mutation.getTableIds().iterator().next(), 1L << 30));
+            Mutation mutation = new Mutation(PartitionUpdate.emptyUpdate(partition.metadata(), partition.partitionKey()));
+            WriteThresholdCounter size = WriteThresholdCounter.create(Collections.singletonMap(partition.metadata().id, 1L << 30));
             CoordinatorWriteWarnings.update(mutation, WriteWarningsSnapshot.create(size, WriteThresholdCounter.empty()));
-            CoordinatorWriteWarnings.done();
+            return null;
         }
     }
 }

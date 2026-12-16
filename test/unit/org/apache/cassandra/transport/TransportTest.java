@@ -20,6 +20,7 @@ package org.apache.cassandra.transport;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 
@@ -33,6 +34,9 @@ import org.junit.Test;
 
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DataStorageSpec;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.cql3.BatchQueryOptions;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.CQLTester;
@@ -40,8 +44,15 @@ import org.apache.cassandra.cql3.QueryHandler;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.BatchStatement;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.LongType;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestValidationException;
+import org.apache.cassandra.inject.Injection;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
@@ -54,15 +65,39 @@ import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.MD5Digest;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_QUERY_HANDLER_CLASS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.NATIVE_TRANSPORT_ASYNC_READ_WRITE_ENABLED;
+import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.KIBIBYTES;
+import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.MEBIBYTES;
 
 public class TransportTest extends CQLTester
 {
+    private static boolean writeThresholdsEnabled;
+    private static DataStorageSpec.LongBytesBound writeSizeWarnThreshold;
+    private static DurationSpec.LongMillisecondsBound coordinatorWriteWarnInterval;
+    private static boolean readThresholdsEnabled;
+    private static DataStorageSpec.LongBytesBound localReadSizeWarnThreshold;
+
     @BeforeClass
     public static void setUpClass()
     {
         CUSTOM_QUERY_HANDLER_CLASS.setString("org.apache.cassandra.transport.TransportTest$TestQueryHandler");
         CQLTester.setUpClass();
         CQLTester.requireNetwork();
+        writeThresholdsEnabled = DatabaseDescriptor.getWriteThresholdsEnabled();
+        writeSizeWarnThreshold = DatabaseDescriptor.getWriteSizeWarnThreshold();
+        coordinatorWriteWarnInterval = DatabaseDescriptor.getCoordinatorWriteWarnInterval();
+        readThresholdsEnabled = DatabaseDescriptor.getReadThresholdsEnabled();
+        localReadSizeWarnThreshold = DatabaseDescriptor.getLocalReadSizeWarnThreshold();
+    }
+
+    @After
+    public void restoreThresholds()
+    {
+        DatabaseDescriptor.setWriteThresholdsEnabled(writeThresholdsEnabled);
+        DatabaseDescriptor.setWriteSizeWarnThreshold(writeSizeWarnThreshold);
+        DatabaseDescriptor.setCoordinatorWriteWarnInterval(coordinatorWriteWarnInterval);
+        DatabaseDescriptor.setReadThresholdsEnabled(readThresholdsEnabled);
+        DatabaseDescriptor.setLocalReadSizeWarnThreshold(localReadSizeWarnThreshold);
     }
 
     @After
@@ -94,6 +129,109 @@ public class TransportTest extends CQLTester
         }
     }
 
+    @Test
+    public void testAsyncTransportResponseCompletedBeforeCallback() throws Throwable
+    {
+        Injections.inject(delayAfterRequestExecute());
+        try
+        {
+            testAsyncTransport();
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+    }
+
+    @Test
+    public void testAsyncCoordinatorWarningsInTheirOwnResponse() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v blob)");
+        execute("INSERT INTO %s (k, v) VALUES (2, ?)", ByteBuffer.allocate(4096));
+        flush();
+        trackLargePartition(currentTable(), Int32Type.instance.decompose(1));
+        enableThresholds();
+
+        Injections.inject(delayAfterRequestExecute());
+        try (WithProperties properties = new WithProperties().set(NATIVE_TRANSPORT_ASYNC_READ_WRITE_ENABLED, true);
+             SimpleClient client = new SimpleClient(nativeAddr.getHostAddress(), nativePort))
+        {
+            client.connect(false);
+
+            List<String> warnings = executeQuery(client, "INSERT INTO %s (k, v) VALUES (1, 0x00)");
+            Assert.assertEquals(warnings.toString(), 2, warnings.size());
+            Assert.assertTrue(warnings.get(1), warnings.get(1).contains("write_size_warn_threshold"));
+            Assert.assertEquals(Collections.singletonList("async-process"), executeQuery(client, "INSERT INTO %s (k, v) VALUES (3, 0x00)"));
+
+            warnings = executeQuery(client, "SELECT * FROM %s WHERE k = 2");
+            Assert.assertEquals(warnings.toString(), 2, warnings.size());
+            Assert.assertTrue(warnings.get(1), warnings.get(1).contains("local_read_size_warn_threshold"));
+            Assert.assertEquals(Collections.singletonList("async-process"), executeQuery(client, "SELECT * FROM %s WHERE k = 3"));
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+    }
+
+    @Test
+    public void testBatchWithWriteWarningsOnTablesOfDifferentKeyTypes() throws Throwable
+    {
+        // publishing the batch's write warnings fails: it formats the bigint table's key with the int table's key
+        // (key 2 orders the int table's mutation first)
+        String intTable = createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        String bigintTable = createTable("CREATE TABLE %s (k bigint PRIMARY KEY, v int)");
+        trackLargePartition(intTable, Int32Type.instance.decompose(2));
+        trackLargePartition(bigintTable, LongType.instance.decompose(2L));
+        enableThresholds();
+
+        for (boolean async : new boolean[]{ false, true })
+        {
+            try (WithProperties properties = new WithProperties().set(NATIVE_TRANSPORT_ASYNC_READ_WRITE_ENABLED, async);
+                 SimpleClient client = new SimpleClient(nativeAddr.getHostAddress(), nativePort))
+            {
+                client.connect(false);
+                BatchMessage batch = new BatchMessage(BatchStatement.Type.UNLOGGED,
+                                                      Arrays.asList("INSERT INTO " + KEYSPACE + '.' + intTable + " (k, v) VALUES (2, 2)",
+                                                                    "INSERT INTO " + KEYSPACE + '.' + bigintTable + " (k, v) VALUES (2, 2)"),
+                                                      Arrays.asList(ByteArrayUtil.EMPTY_ARRAY_OF_BYTE_ARRAYS, ByteArrayUtil.EMPTY_ARRAY_OF_BYTE_ARRAYS),
+                                                      QueryOptions.DEFAULT);
+                Assert.assertEquals(Message.Type.RESULT, client.execute(batch).type);
+            }
+        }
+    }
+
+    private List<String> executeQuery(SimpleClient client, String query)
+    {
+        return client.execute(new QueryMessage(formatQuery(query), QueryOptions.DEFAULT)).getWarnings();
+    }
+
+    private void trackLargePartition(String table, ByteBuffer key)
+    {
+        ColumnFamilyStore cfs = getColumnFamilyStore(KEYSPACE, table);
+        cfs.topPartitions.topSizes().track(cfs.decorateKey(key), 1L << 30);
+    }
+
+    private static void enableThresholds()
+    {
+        DatabaseDescriptor.setWriteThresholdsEnabled(true);
+        DatabaseDescriptor.setWriteSizeWarnThreshold(new DataStorageSpec.LongBytesBound(10, MEBIBYTES));
+        DatabaseDescriptor.setCoordinatorWriteWarnInterval(new DurationSpec.LongMillisecondsBound("0ms"));
+        DatabaseDescriptor.setReadThresholdsEnabled(true);
+        DatabaseDescriptor.setLocalReadSizeWarnThreshold(new DataStorageSpec.LongBytesBound(1, KIBIBYTES));
+    }
+
+    // the async stage completes the response before the request thread adds its callbacks
+    private static Injection delayAfterRequestExecute()
+    {
+        return Injections.newPause("DelayAfterRequestExecute", 500)
+                         .add(InvokePointBuilder.newInvokePoint()
+                                                .onClass(Dispatcher.class)
+                                                .onMethod("processRequest")
+                                                .after("INVOKE execute"))
+                         .build();
+    }
+
     private void doTestTransport() throws Throwable
     {
         try (SimpleClient client = new SimpleClient(nativeAddr.getHostAddress(), nativePort))
@@ -106,8 +244,8 @@ public class TransportTest extends CQLTester
             // Please don't tell me we're not using var. Making final copies is worse. Hardcoding the values is also worse.
             var ref = new Object()
             {
-                long expectedCoordinateReadTasks = 1;
-                long expectedExecuteReadTasks = 1;
+                long expectedCoordinateReadTasks = Stage.COORDINATE_READ.getCompletedTaskCount() + 1;
+                long expectedExecuteReadTasks = Stage.READ.getCompletedTaskCount() + 1;
                 int expectedCoordinateMutationTasks = 1;
                 int expectedExecuteMutationTasks = 1;
             };

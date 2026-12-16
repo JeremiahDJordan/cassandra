@@ -32,6 +32,8 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.concurrent.ExecutorLocals;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
+import org.apache.cassandra.service.writes.thresholds.CoordinatorWriteWarnings;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Envelope.Header.Flag;
 import org.apache.cassandra.transport.messages.AuthChallenge;
@@ -245,6 +247,40 @@ public abstract class Message
         protected boolean isTrackable()
         {
             return false;
+        }
+
+        /**
+         * Publishes the coordinator warnings this thread collected for a trackable request to its client warnings, then
+         * clears them. A failure to publish is logged and doesn't change the response.
+         */
+        protected void publishCoordinatorWarnings()
+        {
+            try
+            {
+                if (isTrackable())
+                {
+                    publish(CoordinatorWarnings::done);
+                    publish(CoordinatorWriteWarnings::done);
+                }
+            }
+            finally
+            {
+                CoordinatorWarnings.reset();
+                CoordinatorWriteWarnings.reset();
+            }
+        }
+
+        private static void publish(Runnable done)
+        {
+            try
+            {
+                done.run();
+            }
+            catch (Throwable t)
+            {
+                JVMStabilityInspector.inspectThrowable(t);
+                logger.error("Failed to publish coordinator warnings", t);
+            }
         }
 
         protected abstract Future<Response> maybeExecuteAsync(QueryState queryState, Dispatcher.RequestTime requestTime, boolean traceRequest);

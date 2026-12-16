@@ -466,17 +466,16 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
 
             Message.logger.trace("Received: {}, v={}", request, connection.getVersion());
             ExecutorLocals executorLocals = ExecutorLocals.current();
-            return request.execute(qstate, requestTime).addCallback((result, ignored) -> {
+            Future<Message.Response> response = request.execute(qstate, requestTime);
+            // A request executed on another stage has published its coordinator warnings there; the callback
+            // below can run on either thread.
+            request.publishCoordinatorWarnings();
+
+            return response.addCallback((result, ignored) -> {
                 // If the request was executed on a different Stage, we need to restore the ExecutorLocals
                 // on the current thread. See CNDB-13432 and CNDB-10759.
                 try (Closeable close = executorLocals.get())
                 {
-                    if (request.isTrackable())
-                    {
-                        CoordinatorWarnings.done();
-                        CoordinatorWriteWarnings.done();
-                    }
-
                     if (result != null)
                     {
                         result.setWarnings(ClientWarn.instance.getWarnings());
@@ -486,18 +485,19 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
                 }
                 finally
                 {
-                    CoordinatorWarnings.reset();
-                    CoordinatorWriteWarnings.reset();
                     ClientWarn.instance.resetWarnings();
                 }
             });
         }
         catch (Throwable t)
         {
-            CoordinatorWarnings.reset();
-            CoordinatorWriteWarnings.reset();
             ClientWarn.instance.resetWarnings();
             return ImmediateFuture.failure(t);
+        }
+        finally
+        {
+            CoordinatorWarnings.reset();
+            CoordinatorWriteWarnings.reset();
         }
     }
 
