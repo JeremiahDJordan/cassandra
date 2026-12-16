@@ -2162,6 +2162,31 @@ public class SelectMultiColumnRelationTest extends CQLTester
     }
 
     @Test
+    public void testMultiColumnRestrictionsWithSAIIndexOnPrecedingClusteringColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, c1 text, c2 int, c3 int, v int, primary key(pk, c1, c2, c3))");
+        createIndex("CREATE CUSTOM INDEX ON %s (c1) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, c1, c2, c3, v) values (?, ?, ?, ?, ?)", 1, "0", 0, 2, 3);
+        execute("INSERT INTO %s (pk, c1, c2, c3, v) values (?, ?, ?, ?, ?)", 1, "1", 0, 2, 4);
+        execute("INSERT INTO %s (pk, c1, c2, c3, v) values (?, ?, ?, ?, ?)", 1, "1", 0, 3, 5);
+        execute("INSERT INTO %s (pk, c1, c2, c3, v) values (?, ?, ?, ?, ?)", 1, "1", 1, 3, 6);
+
+        String query = "SELECT * FROM %s WHERE c1 = ? AND (c2, c3) IN ((?, ?), (?, ?)) ALLOW FILTERING";
+        assertRows(execute(query, "1", 0, 2, 1, 3),
+                   row(1, "1", 0, 2, 4),
+                   row(1, "1", 1, 3, 6));
+
+        assertRows(execute("SELECT * FROM %s WHERE c1 = ? AND (c2, c3) > (?, ?) ALLOW FILTERING", "1", 0, 2),
+                   row(1, "1", 0, 3, 5),
+                   row(1, "1", 1, 3, 6));
+
+        createIndex("CREATE CUSTOM INDEX ON %s (c3) USING 'StorageAttachedIndex'");
+        assertRows(execute(query, "1", 0, 2, 1, 3),
+                   row(1, "1", 0, 2, 4),
+                   row(1, "1", 1, 3, 6));
+    }
+
+    @Test
     public void testInRestrictionsWithIndex() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, c1 text, c2 int, c3 int, v int, primary key(pk, c1, c2, c3))");
