@@ -27,6 +27,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.netty.util.concurrent.FastThreadLocal;
+import org.apache.cassandra.concurrent.ExecutionFailure;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.metrics.TableMetrics;
@@ -103,6 +104,22 @@ public class CoordinatorWarnings
 
         // reset the state to block from double publishing
         clearState();
+    }
+
+    /**
+     * {@link #done()}, handling what it throws as an uncaught exception, so that publishing the warnings doesn't fail a
+     * request that has been executed.
+     */
+    public static void doneQuietly()
+    {
+        try
+        {
+            done();
+        }
+        catch (Throwable t)
+        {
+            ExecutionFailure.handle(t);
+        }
     }
 
     private static Map<ReadCommand, WarningsSnapshot> mutable()
