@@ -357,8 +357,8 @@ public class TrieBackedPartitionStage2 implements Partition
     {
         // skip static row if present - the static clustering sorts before BOTTOM so that it's never included in
         // any slices (we achieve this by using the byte ByteSource.EXCLUDED for its representation, which is lower
-        // than BOTTOM's ByteSource.LT_NEXT_COMPONENT).
-        return trie.subtrie(BOTTOM_PATH, null);
+        // than BOTTOM's ByteSource.LT_NEXT_COMPONENT). Without a static row the whole trie needs no intersection.
+        return hasStaticRow() ? trie.subtrie(BOTTOM_PATH, null) : trie;
     }
 
     public Iterator<Row> rowIterator()
@@ -473,6 +473,9 @@ public class TrieBackedPartitionStage2 implements Partition
 
     private Iterator<Row> slice(ClusteringBound start, ClusteringBound end, boolean reversed)
     {
+        if ((start == null || start.isBottom()) && end == null)
+            return rowIterator(nonStaticSubtrie(), Direction.fromBoolean(reversed));
+
         ByteComparable endPath = end != null ? path(end) : null;
         // use BOTTOM as bound to skip over static rows
         ByteComparable startPath = start != null ? path(start) : BOTTOM_PATH;
