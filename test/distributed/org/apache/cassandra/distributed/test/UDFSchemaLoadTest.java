@@ -39,6 +39,7 @@ import static org.apache.cassandra.distributed.api.ConsistencyLevel.ALL;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
@@ -158,13 +159,14 @@ public class UDFSchemaLoadTest extends TestBaseImpl
         {
             cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, v double)"));
             cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.t (k, v) VALUES (1, 2)"), ALL);
+            long mark = cluster.get(2).logs().mark();
             cluster.get(2).shutdown().get();
             createFunctions(cluster);
 
             // node 2 was down for the schema changes, so it pulls them when it starts
             startWithBytecodeSandbox(cluster.get(2));
             await().atMost(1, MINUTES).until(() -> schemaVersion(cluster.get(1)).equals(schemaVersion(cluster.get(2))));
-            assertRejectedFunctionBroken(cluster, 2);
+            assertRejectedFunctionBroken(cluster, 2, mark);
             assertFalse(isBroken(cluster.get(1), "rejected"));
         }
     }
@@ -181,8 +183,9 @@ public class UDFSchemaLoadTest extends TestBaseImpl
             cluster.get(1).executeInternal(withKeyspace("INSERT INTO %s.t (k, v) VALUES (1, 2)"));
             createFunctions(cluster);
 
+            long mark = cluster.get(1).logs().mark();
             restartWithBytecodeSandbox(cluster.get(1));
-            assertRejectedFunctionBroken(cluster, 1);
+            assertRejectedFunctionBroken(cluster, 1, mark);
         }
     }
 
@@ -215,7 +218,7 @@ public class UDFSchemaLoadTest extends TestBaseImpl
         assertEquals(UDFSecurityMechanism.BYTECODE.name(), mechanism(node));
     }
 
-    private static void assertRejectedFunctionBroken(Cluster cluster, int node)
+    private static void assertRejectedFunctionBroken(Cluster cluster, int node, long logMark)
     {
         assertTrue(isBroken(cluster.get(node), "rejected"));
         assertFalse(isBroken(cluster.get(node), "accepted"));
@@ -223,6 +226,8 @@ public class UDFSchemaLoadTest extends TestBaseImpl
         assertThatThrownBy(() -> cluster.coordinator(node).execute(withKeyspace("SELECT %1$s.rejected(v) FROM %1$s.t WHERE k = 1"), ALL))
         .hasMessageContaining(NOT_LOADED)
         .hasMessageContaining("Java UDF validation failed");
+        // the per-function error; in-JVM instances do not log CassandraDaemon's startup summary
+        assertThat(cluster.get(node).logs().grep(logMark, "Cannot load function '" + KEYSPACE + "\\.rejected' from schema").getResult()).isNotEmpty();
     }
 
     private static void assertTableExists(IInvokableInstance node, String table)
