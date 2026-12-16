@@ -127,12 +127,14 @@ final class ClusteringColumnRestrictions extends RestrictionSetWrapper
 
         for (SingleRestriction restriction : restrictions())
         {
+            boolean inFilter = handleInFilter(restriction, position);
             // We ignore all the clustering columns that can be handled by slices.
-            if (handleInFilter(restriction, position) || restriction.hasSupportingIndex(indexRegistry, indexHints))
+            if (inFilter || restriction.hasSupportingIndex(indexRegistry, indexHints))
             {
                 restriction.addToRowFilter(filter, indexRegistry, options, annOptions, indexHints);
             }
-            else if (!restriction.isSlice())
+
+            if (!inFilter && !restriction.isSlice())
             {
                 position = restriction.getLastColumn().position() + 1;
             }
