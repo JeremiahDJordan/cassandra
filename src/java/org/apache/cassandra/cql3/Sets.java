@@ -154,7 +154,7 @@ public abstract class Sets
 
             // We've parsed empty maps as a set literal to break the ambiguity so
             // handle that case now
-            if (receiver.type instanceof MapType && elements.isEmpty())
+            if (receiver.type.unwrap() instanceof MapType && elements.isEmpty())
                 return new Maps.Value(Collections.emptySortedMap());
 
             ColumnSpecification valueSpec = Sets.valueSpecOf(receiver);
@@ -239,7 +239,7 @@ public abstract class Sets
                 Set<T> s = type.getSerializer().deserialize(value, ByteBufferAccessor.instance);
                 SortedSet<ByteBuffer> elements = new TreeSet<>(type.getElementsType());
                 for (T element : s)
-                    elements.add(type.getElementsType().decomposeUntyped(element));
+                    elements.add(Terms.sortSetsAndMaps(type.getElementsType(), type.getElementsType().decomposeUntyped(element)));
                 return new Value(elements);
             }
             catch (MarshalException e)

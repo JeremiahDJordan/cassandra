@@ -19,10 +19,13 @@
 package org.apache.cassandra.distributed.test;
 
 import java.io.IOException;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 
+import com.google.common.collect.Iterators;
 import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.Before;
@@ -30,12 +33,20 @@ import org.junit.BeforeClass;
 import org.junit.Ignore;
 import org.junit.Test;
 
+import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICoordinator;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.exceptions.CasWriteTimeoutException;
+import org.apache.cassandra.exceptions.ReadTimeoutException;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.paxos.PaxosRepair;
+import org.apache.cassandra.service.paxos.PaxosState;
+import org.apache.cassandra.service.paxos.uncommitted.UncommittedPaxosKey;
+import org.apache.cassandra.utils.CloseableIterator;
 
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -51,6 +62,8 @@ import static org.apache.cassandra.net.Verb.PAXOS2_COMMIT_AND_PREPARE_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS2_PREPARE_REFRESH_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS2_PREPARE_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS2_PROPOSE_REQ;
+import static org.apache.cassandra.net.Verb.PAXOS2_PROPOSE_RSP;
+import static org.apache.cassandra.net.Verb.PAXOS2_REPAIR_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS_COMMIT_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS_PREPARE_REQ;
 import static org.apache.cassandra.net.Verb.PAXOS_PROPOSE_REQ;
@@ -180,6 +193,93 @@ public class CASTest extends CASCommonTestCases
 
         drop(THREE_NODES, 1, to(2), to(), to());
         assertRows(THREE_NODES.coordinator(1).execute("SELECT * FROM " + fullTableName + " WHERE pk = 1", SERIAL));
+    }
+
+    /**
+     * A read that skips its proposal must not miss a write that can still be completed:
+     *  - A Promised by {1, 2}, Accepted by {1}
+     *  - Read B Promised by {2, 3}, proposes empty, Accepted by {2}
+     *  - Read C Promised by {2, 3} -> witnesses B on 2 only, not A
+     *  - Read D Promised by {1, 3} -> must not witness A
+     */
+    @Test
+    public void testReadAfterMinorityEmptyProposalSeesNoOlderWrite() throws Throwable
+    {
+        String fullTableName = KEYSPACE + "." + tableName();
+        THREE_NODES.schemaChange("CREATE TABLE " + fullTableName + " (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+
+        try (AutoCloseable drop = drop(THREE_NODES, 1, to(3), to(2, 3), to()))
+        {
+            THREE_NODES.coordinator(1).execute("INSERT INTO " + fullTableName + " (pk, ck, v) VALUES (1, 1, 1) IF NOT EXISTS", QUORUM);
+            fail();
+        }
+        catch (Throwable t)
+        {
+            if (!t.getClass().getName().equals(CasWriteTimeoutException.class.getName()))
+                throw t;
+        }
+
+        try (AutoCloseable drop = drop(THREE_NODES, 2, to(1), to(1, 3), to()))
+        {
+            THREE_NODES.coordinator(2).execute("SELECT * FROM " + fullTableName + " WHERE pk = 1", SERIAL);
+            fail();
+        }
+        catch (Throwable t)
+        {
+            if (!t.getClass().getName().equals(ReadTimeoutException.class.getName()))
+                throw t;
+        }
+
+        try (AutoCloseable drop = drop(THREE_NODES, 3, to(1), to(), to()))
+        {
+            assertRows(THREE_NODES.coordinator(3).execute("SELECT * FROM " + fullTableName + " WHERE pk = 1", SERIAL));
+        }
+
+        try (AutoCloseable drop = drop(THREE_NODES, 1, to(2), to(), to()))
+        {
+            assertRows(THREE_NODES.coordinator(1).execute("SELECT * FROM " + fullTableName + " WHERE pk = 1", SERIAL));
+        }
+    }
+
+    /**
+     * A read whose prepare quorum all accepted the same empty proposal skips its own proposal:
+     *  - A Promised by {1, 2, 3}, Accepted by none
+     *  - Read B Promised by {1, 2, 3}, proposes empty, Accepted by {1, 2}
+     *  - Read C Promised by {1, 2} -> proposes nothing
+     */
+    @Test
+    public void testReadAfterQuorumEmptyProposalSkipsProposal() throws Throwable
+    {
+        String fullTableName = KEYSPACE + "." + tableName();
+        THREE_NODES.schemaChange("CREATE TABLE " + fullTableName + " (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+
+        try (AutoCloseable drop = drop(THREE_NODES, 1, to(), to(1, 2, 3), to()))
+        {
+            THREE_NODES.coordinator(1).execute("INSERT INTO " + fullTableName + " (pk, ck, v) VALUES (1, 1, 1) IF NOT EXISTS", QUORUM);
+            fail();
+        }
+        catch (Throwable t)
+        {
+            if (!t.getClass().getName().equals(CasWriteTimeoutException.class.getName()))
+                throw t;
+        }
+
+        try (AutoCloseable drop = drop(THREE_NODES, 2, to(), to(3), to()))
+        {
+            assertRows(THREE_NODES.coordinator(2).execute("SELECT * FROM " + fullTableName + " WHERE pk = 1", SERIAL));
+        }
+
+        AtomicInteger proposals = new AtomicInteger();
+        IMessageFilters.Filter countProposals = THREE_NODES.filters().verbs(PAXOS2_PROPOSE_REQ.id).messagesMatching((from, to, message) -> {
+            proposals.incrementAndGet();
+            return false;
+        }).drop();
+        try (AutoCloseable drop = drop(THREE_NODES, 3, to(3), to(), to()))
+        {
+            assertRows(THREE_NODES.coordinator(3).execute("SELECT * FROM " + fullTableName + " WHERE pk = 1", SERIAL));
+        }
+        countProposals.off();
+        Assert.assertEquals(0, proposals.get());
     }
 
     private static int[] paxosAndReadVerbs()
@@ -678,6 +778,84 @@ public class CASTest extends CASCommonTestCases
         FOUR_NODES.filters().verbs(PAXOS2_PROPOSE_REQ.id, PAXOS_PROPOSE_REQ.id).from(3).to(2).drop();
         assertRows(FOUR_NODES.coordinator(3).execute("INSERT INTO " + KEYSPACE + "." + tableName + " (pk, ck, v2) VALUES (?, 1, 2) IF NOT EXISTS", ONE, pk),
                    expectRow);
+    }
+
+    /**
+     *  - Promised by {3}
+     *  - W accepted by {1, 2} at a newer ballot, not committed
+     *  - {1} truncates, {2} has yet to truncate
+     *  - {3} repairs the key without reaching {2}
+     *  - Read from {2, 3} doesn't complete W
+     */
+    @Test
+    public void testPaxosRepairOfProposalAcceptedBeforeTruncate() throws Throwable
+    {
+        String tableName = tableName("tbl");
+        THREE_NODES.schemaChange("CREATE TABLE " + KEYSPACE + "." + tableName + " (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+
+        try (AutoCloseable drop = drop(THREE_NODES, 3, to(1, 2), to(), to()))
+        {
+            THREE_NODES.coordinator(3).execute("INSERT INTO " + KEYSPACE + "." + tableName + " (pk, ck, v) VALUES (1, 1, 1) IF NOT EXISTS", QUORUM);
+            fail();
+        }
+        catch (Throwable t)
+        {
+            if (!t.getClass().getName().equals(CasWriteTimeoutException.class.getName()))
+                throw t;
+        }
+
+        IMessageFilters.Filter dropAccept = THREE_NODES.filters().verbs(PAXOS2_PROPOSE_RSP.id).to(1).drop();
+        try (AutoCloseable drop = drop(THREE_NODES, 1, to(3), to(3), to()))
+        {
+            THREE_NODES.coordinator(1).execute("INSERT INTO " + KEYSPACE + "." + tableName + " (pk, ck, v) VALUES (1, 1, 2) IF NOT EXISTS", QUORUM);
+            fail();
+        }
+        catch (Throwable t)
+        {
+            if (!t.getClass().getName().equals(CasWriteTimeoutException.class.getName()))
+                throw t;
+        }
+        finally
+        {
+            dropAccept.off();
+        }
+        UUID tableId = THREE_NODES.get(3).callOnInstance(() -> Keyspace.open(KEYSPACE).getColumnFamilyStore(tableName).metadata.id.asUUID());
+        String selectBallot = "SELECT proposal_ballot FROM system.paxos WHERE row_key = ? AND cf_id = ?";
+        Object ballot = THREE_NODES.get(2).executeInternal(selectBallot, Int32Type.instance.decompose(1), tableId)[0][0];
+        Assert.assertNotNull(ballot);
+        Assert.assertEquals(ballot, THREE_NODES.get(1).executeInternal(selectBallot, Int32Type.instance.decompose(1), tableId)[0][0]);
+        THREE_NODES.get(1).runOnInstance(() -> Keyspace.open(KEYSPACE).getColumnFamilyStore(tableName).truncateBlocking());
+
+        IMessageFilters.Filter dropTo2 = THREE_NODES.filters().verbs(PAXOS2_REPAIR_REQ.id, PAXOS2_PREPARE_REQ.id, PAXOS2_PROPOSE_REQ.id).from(3).to(2).drop();
+        try
+        {
+            THREE_NODES.get(3).runOnInstance(() -> {
+                TableMetadata table = Keyspace.open(KEYSPACE).getColumnFamilyStore(tableName).metadata();
+                try (CloseableIterator<UncommittedPaxosKey> keys = PaxosState.uncommittedTracker().uncommittedKeyIterator(table.id, null))
+                {
+                    UncommittedPaxosKey key = Iterators.getOnlyElement(keys);
+                    assertTrue(PaxosRepair.create(key.getConsistencyLevel(), key.getKey(), key.ballot(), table).start().await().wasSuccessful());
+                }
+                catch (InterruptedException e)
+                {
+                    throw new AssertionError(e);
+                }
+            });
+        }
+        finally
+        {
+            dropTo2.off();
+        }
+
+        // {3} holds the repair's no-op at a ballot other than W's
+        Object repairBallot = THREE_NODES.get(3).executeInternal(selectBallot, Int32Type.instance.decompose(1), tableId)[0][0];
+        Assert.assertNotNull(repairBallot);
+        Assert.assertNotEquals(ballot, repairBallot);
+
+        try (AutoCloseable drop = drop(THREE_NODES, 2, to(1), to(1), to(1)))
+        {
+            assertRows(THREE_NODES.coordinator(2).execute("SELECT * FROM " + KEYSPACE + "." + tableName + " WHERE pk = 1", SERIAL));
+        }
     }
 
     // TODO: RF changes

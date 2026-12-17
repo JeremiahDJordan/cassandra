@@ -20,6 +20,8 @@ package org.apache.cassandra.repair.autorepair;
 
 import java.net.UnknownHostException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -658,6 +660,37 @@ public class AutoRepairUtilsTest extends CQLTester
     }
 
     @Test
+    public void testAddPriorityHostRejectsUnknownHost() throws UnknownHostException
+    {
+        InetAddressAndPort unknownHost = InetAddressAndPort.getByName("127.0.0.250");
+        assertThatThrownBy(() -> AutoRepairUtils.addPriorityHosts(repairType, ImmutableSet.of(localEndpoint, unknownHost)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining(unknownHost.toString());
+
+        UntypedResultSet result = QueryProcessor.executeInternal(String.format(
+        "SELECT * FROM %s.%s WHERE repair_type = '%s'",
+        SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, SystemDistributedKeyspace.AUTO_REPAIR_PRIORITY,
+        repairType.toString()));
+        assertTrue(result.isEmpty());
+    }
+
+    @Test
+    public void testMyTurnToRunRepairRemovesEmptyPriorityHost()
+    {
+        long currentMillis = System.currentTimeMillis();
+        AutoRepairUtils.insertNewRepairHistory(repairType, hostId, currentMillis - 100, currentMillis);
+        // an empty element, as written for a host id that couldn't be resolved
+        Set<UUID> priority = new HashSet<>(Arrays.asList(null, hostId));
+        QueryProcessor.executeInternal(String.format(
+        "UPDATE %s.%s SET repair_priority = repair_priority + ? WHERE repair_type = ?",
+        SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, SystemDistributedKeyspace.AUTO_REPAIR_PRIORITY),
+        priority, repairType.toString());
+
+        assertEquals(AutoRepairUtils.RepairTurn.MY_TURN_DUE_TO_PRIORITY, AutoRepairUtils.myTurnToRunRepair(repairType, hostId));
+        assertEquals(ImmutableSet.of(hostId), AutoRepairUtils.getPriorityHostIds(repairType));
+    }
+
+    @Test
     public void testRemovePriorityStatus()
     {
         QueryProcessor.executeInternal(String.format(
@@ -731,7 +764,7 @@ public class AutoRepairUtilsTest extends CQLTester
     @Test
     public void testMyTurnToRunRepairShouldReturnMyTurnWhenRepairOngoing()
     {
-        UUID myID = UUID.randomUUID();
+        UUID myID = hostId;
         UUID otherID = UUID.randomUUID();
         DatabaseDescriptor.getAutoRepairConfig().setParallelRepairCount(repairType, 5);
         long currentMillis = System.currentTimeMillis();
@@ -741,6 +774,27 @@ public class AutoRepairUtilsTest extends CQLTester
         AutoRepairUtils.insertNewRepairHistory(repairType, otherID, currentMillis, currentMillis + 100);
 
         assertEquals(AutoRepairUtils.RepairTurn.MY_TURN, AutoRepairUtils.myTurnToRunRepair(repairType, myID));
+    }
+
+    @Test
+    public void testMyTurnToRunRepairIgnoresHostsThatLeft()
+    {
+        int parallelRepairCount = DatabaseDescriptor.getAutoRepairConfig().getParallelRepairCount(repairType);
+        DatabaseDescriptor.getAutoRepairConfig().setParallelRepairCount(repairType, 1);
+        try
+        {
+            long currentMillis = System.currentTimeMillis();
+            AutoRepairUtils.insertNewRepairHistory(repairType, hostId, currentMillis - 1000, currentMillis - 500);
+            // hosts that have left the cluster, one with the oldest finished repair and one with a repair in progress
+            AutoRepairUtils.insertNewRepairHistory(repairType, UUID.randomUUID(), currentMillis - 100_000, currentMillis - 90_000);
+            AutoRepairUtils.insertNewRepairHistory(repairType, UUID.randomUUID(), currentMillis - 1000, currentMillis - 200_000);
+
+            assertEquals(AutoRepairUtils.RepairTurn.MY_TURN, AutoRepairUtils.myTurnToRunRepair(repairType, hostId));
+        }
+        finally
+        {
+            DatabaseDescriptor.getAutoRepairConfig().setParallelRepairCount(repairType, parallelRepairCount);
+        }
     }
 
     @Test

@@ -23,6 +23,7 @@ package org.apache.cassandra.service.paxos;
 import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
@@ -46,6 +47,8 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.WriteOptions;
 import org.apache.cassandra.db.WriteOrigin;
 import org.apache.cassandra.db.WriteType;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RequestTimeoutException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
@@ -61,6 +64,8 @@ import org.apache.cassandra.service.paxos.uncommitted.PaxosUncommittedTracker;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.Nemesis;
 
+import static java.util.concurrent.TimeUnit.MICROSECONDS;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.PAXOS_DISABLE_COORDINATOR_LOCKING;
 import static org.apache.cassandra.config.Config.PaxosStatePurging.gc_grace;
@@ -274,11 +279,19 @@ public class PaxosState implements PaxosOperationLock
                 isCommittedExpired |= committed.ballot.unixMicros() < expireOlderThan;
             }
 
-            if (!isAcceptedExpired && !isCommittedExpired)
+            // a proposal from before the table's last truncation is not committed (see applyCommit), and re-proposing
+            // it under a newer ballot would apply it; its ballot is kept so that an older proposal accepted by another
+            // replica isn't re-proposed in its place
+            boolean isAcceptedTruncated = !isAcceptedExpired && accepted != null && !accepted.update.isEmpty()
+                                          && accepted.ballot.unix(MILLISECONDS) < SystemKeyspace.getTruncatedAt(accepted.update.metadata().id);
+
+            if (!isAcceptedExpired && !isAcceptedTruncated && !isCommittedExpired)
                 return this;
 
             return new Snapshot(promised, promisedWrite,
-                                isAcceptedExpired ? null : accepted,
+                                isAcceptedExpired ? null
+                                                  : isAcceptedTruncated ? new Accepted(accepted.ballot, PartitionUpdate.emptyUpdate(accepted.update.metadata(), accepted.update.partitionKey()))
+                                                                        : accepted,
                                 isCommittedExpired
                                     ? Committed.none(committed.update.partitionKey(), committed.update.metadata())
                                     : committed);
@@ -350,8 +363,10 @@ public class PaxosState implements PaxosOperationLock
     @Nemesis private volatile Snapshot current;
     @Nemesis private volatile Thread lockedBy;
     @Nemesis private volatile int waiting;
+    @Nemesis private volatile int unsavedAccepts; // accepts that may be visible in current but are not yet saved
 
     private static final AtomicReferenceFieldUpdater<PaxosState, Thread> lockedByUpdater = AtomicReferenceFieldUpdater.newUpdater(PaxosState.class, Thread.class, "lockedBy");
+    private static final AtomicIntegerFieldUpdater<PaxosState> unsavedAcceptsUpdater = AtomicIntegerFieldUpdater.newUpdater(PaxosState.class, "unsavedAccepts");
 
     private PaxosState(Key key, Snapshot current)
     {
@@ -541,7 +556,7 @@ public class PaxosState implements PaxosOperationLock
                 return cur;
 
             Snapshot stash = cur.current;
-            if (stash != null && stash.getClass() == Snapshot.class)
+            if (stash != null && stash.getClass() == Snapshot.class && cur.unsavedAccepts == 0)
                 RECENT.put(key, stash);
             return null;
         });
@@ -643,6 +658,23 @@ public class PaxosState implements PaxosOperationLock
      */
     public Ballot acceptIfLatest(Proposal proposal)
     {
+        unsavedAcceptsUpdater.incrementAndGet(this);
+        Ballot result = acceptIfLatestInternal(proposal);
+        // if the accept throws, it may be visible but unsaved, so the count stays raised while this state is active
+        unsavedAcceptsUpdater.decrementAndGet(this);
+        return result;
+    }
+
+    /**
+     * @return true if an accepted proposal visible in the current snapshot may not have been saved yet
+     */
+    public boolean hasUnsavedAccept()
+    {
+        return unsavedAccepts > 0;
+    }
+
+    private Ballot acceptIfLatestInternal(Proposal proposal)
+    {
         if (paxosStatePurging() == legacy && !(proposal instanceof AcceptedWithTTL))
             proposal = AcceptedWithTTL.withDefaultTTL(proposal);
 
@@ -738,7 +770,7 @@ public class PaxosState implements PaxosOperationLock
             // TODO: run Paxos Repair before truncate so we can excise this
             // The table may have been truncated since the proposal was initiated. In that case, we
             // don't want to perform the mutation and potentially resurrect truncated data
-            if (commit.ballot.unixMicros() >= SystemKeyspace.getTruncatedAt(commit.update.metadata().id))
+            if (commit.ballot.unix(MILLISECONDS) >= SystemKeyspace.getTruncatedAt(commit.update.metadata().id))
             {
                 Tracing.trace("Committing proposal {}", commit);
                 // The mutation is manufactured here, replica-side, from the commit -- it never travelled
@@ -774,6 +806,24 @@ public class PaxosState implements PaxosOperationLock
         {
             Keyspace.openAndGetStore(commit.update.metadata()).metric.casCommit.addNano(nanoTime() - start);
         }
+    }
+
+    /**
+     * Whether a Paxos commit received as a mutation predates the last truncation of its table, as checked in
+     * {@link #applyCommit}. Its update keeps the timestamp of the ballot it was first proposed with.
+     */
+    public static boolean predatesTruncation(Mutation mutation)
+    {
+        for (PartitionUpdate update : mutation.getPartitionUpdates())
+        {
+            // maxTimestamp() leaves out row deletions
+            long timestamp = update.maxTimestamp();
+            for (Row row : update.rows())
+                timestamp = Math.max(timestamp, row.deletion().time().markedForDeleteAt());
+            if (MICROSECONDS.toMillis(timestamp) < SystemKeyspace.getTruncatedAt(update.metadata().id))
+                return true;
+        }
+        return false;
     }
 
     public static PrepareResponse legacyPrepare(Commit toPrepare)
@@ -833,6 +883,7 @@ public class PaxosState implements PaxosOperationLock
                 unsafeState.maybeLoad();
                 assert unsafeState.current != null;
 
+                unsavedAcceptsUpdater.incrementAndGet(unsafeState);
                 while (true)
                 {
                     Snapshot realBefore = unsafeState.current;
@@ -847,12 +898,14 @@ public class PaxosState implements PaxosOperationLock
                         {
                             Tracing.trace("Accepting proposal {}", proposal);
                             SystemKeyspace.savePaxosProposal(proposal);
+                            unsavedAcceptsUpdater.decrementAndGet(unsafeState);
                             return true;
                         }
                     }
                     else
                     {
                         Tracing.trace("Rejecting proposal for {} because inProgress is now {}", proposal, before.promised);
+                        unsavedAcceptsUpdater.decrementAndGet(unsafeState);
                         return false;
                     }
                 }

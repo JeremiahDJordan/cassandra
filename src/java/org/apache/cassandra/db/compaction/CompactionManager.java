@@ -776,10 +776,15 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             public void execute(LifecycleTransaction txn)
             {
                 logger.debug("Garbage collecting {}", txn.originals());
-                AbstractCompactionTask task = CompactionTask.forGarbageCollection(cfStore,
-                                                                                  txn,
-                                                                                  getDefaultGcBefore(cfStore, FBUtilities.nowInSeconds()),
-                                                                                  tombstoneOption);
+                long gcBefore = getDefaultGcBefore(cfStore, FBUtilities.nowInSeconds());
+                AbstractCompactionTask task = cfStore.getCompactionStrategy().createCompactionTask(txn, gcBefore, Long.MAX_VALUE);
+                if (task instanceof CompactionTask)
+                    ((CompactionTask) task).setGarbageCollection(tombstoneOption);
+                else
+                {
+                    active.removeTaskFromScheduled(task);
+                    task = CompactionTask.forGarbageCollection(cfStore, txn, gcBefore, tombstoneOption);
+                }
                 task.execute(active);
             }
         }, jobs, OperationType.GARBAGE_COLLECT, TableOperation.StopTrigger.GARBAGE_COLLECT);
@@ -1827,7 +1832,8 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         logger.info("Anticompacting {} in {}.{} for {}", txn.originals(), cfs.getKeyspaceName(), cfs.getTableName(), pendingRepair);
         Set<SSTableReader> sstableAsSet = txn.originals();
 
-        File destination = cfs.getDirectories().getWriteableLocationAsFile(cfs.getExpectedCompactedFileSize(sstableAsSet, OperationType.ANTICOMPACTION));
+        File destination = cfs.getDirectories().getWriteableLocationAsFile(Iterables.transform(sstableAsSet, sstable -> sstable.descriptor),
+                                                                          cfs.getExpectedCompactedFileSize(sstableAsSet, OperationType.ANTICOMPACTION));
         long nowInSec = FBUtilities.nowInSeconds();
         RateLimiter limiter = getRateLimiter();
 
@@ -2110,6 +2116,9 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         return viewBuildExecutor.submitIfRunning(() -> {
             try(Closeable c = activeCompactions.onOperationStart(task))
             {
+                // forceShutdown stops only the operations it finds running, so a task it left queued stops itself
+                if (viewBuildExecutor.isShutdown())
+                    task.stop(TableOperation.StopTrigger.SHUTDOWN);
                 return task.call();
             }
         }, "view build");
@@ -2623,6 +2632,19 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                                           boolean interruptValidation,
                                           TableOperation.StopTrigger trigger)
     {
+        return interruptCompactionFor(columnFamilies, sstablePredicate, interruptValidation, true, trigger);
+    }
+
+    /**
+     * As {@link #interruptCompactionFor(Iterable, Predicate, boolean, TableOperation.StopTrigger)}, but leaves the
+     * builds of materialized views unless interruptViewBuilds is true.
+     */
+    public boolean interruptCompactionFor(Iterable<TableMetadata> columnFamilies,
+                                          Predicate<SSTableReader> sstablePredicate,
+                                          boolean interruptValidation,
+                                          boolean interruptViewBuilds,
+                                          TableOperation.StopTrigger trigger)
+    {
         assert columnFamilies != null;
 
         // interrupt in-progress compactions
@@ -2631,6 +2653,9 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         {
             TableOperation.Progress info = operationSource.getProgress();
             if ((info.operationType() == OperationType.VALIDATION) && !interruptValidation)
+                continue;
+
+            if ((info.operationType() == OperationType.VIEW_BUILD) && !interruptViewBuilds)
                 continue;
 
             if (info.metadata() == null || Iterables.contains(columnFamilies, info.metadata()))
@@ -2678,11 +2703,20 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                                           boolean interruptValidation,
                                           TableOperation.StopTrigger trigger)
     {
+        interruptCompactionForCFs(cfss, sstablePredicate, interruptValidation, true, trigger);
+    }
+
+    public void interruptCompactionForCFs(Iterable<ColumnFamilyStore> cfss,
+                                          Predicate<SSTableReader> sstablePredicate,
+                                          boolean interruptValidation,
+                                          boolean interruptViewBuilds,
+                                          TableOperation.StopTrigger trigger)
+    {
         List<TableMetadata> metadata = new ArrayList<>();
         for (ColumnFamilyStore cfs : cfss)
             metadata.add(cfs.metadata());
 
-        interruptCompactionFor(metadata, sstablePredicate, interruptValidation, trigger);
+        interruptCompactionFor(metadata, sstablePredicate, interruptValidation, interruptViewBuilds, trigger);
     }
 
     public void waitForCessation(Iterable<ColumnFamilyStore> cfss, Predicate<SSTableReader> sstablePredicate)
@@ -2704,6 +2738,15 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                                  boolean interruptValidation,
                                  @Nullable TableOperation.StopTrigger trigger)
     {
+        waitForCessation(cfss, sstablePredicate, interruptValidation, true, trigger);
+    }
+
+    public void waitForCessation(Iterable<ColumnFamilyStore> cfss,
+                                 Predicate<SSTableReader> sstablePredicate,
+                                 boolean interruptValidation,
+                                 boolean interruptViewBuilds,
+                                 @Nullable TableOperation.StopTrigger trigger)
+    {
         long start = nanoTime();
         long delay = TimeUnit.SECONDS.toNanos(CESSATION_WAIT_SECONDS);
 
@@ -2715,7 +2758,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             if (trigger != null)
             {
                 active.cancelScheduledTasksAffecting(cfss, sstablePredicate, trigger);
-                interruptCompactionForCFs(cfss, sstablePredicate, interruptValidation, trigger);
+                interruptCompactionForCFs(cfss, sstablePredicate, interruptValidation, interruptViewBuilds, trigger);
             }
             Uninterruptibles.sleepUninterruptibly(1, TimeUnit.MILLISECONDS);
         }

@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+import com.google.common.collect.Iterables;
 import org.junit.Assume;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -31,6 +32,7 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.SSTableReaderWithFilter;
 import org.apache.cassandra.io.sstable.metadata.ZeroCopyMetadata;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -50,10 +52,10 @@ public class LoadingBuilderTest extends CQLTester
     public void testFilterKeys()
     {
         ByteBuffer key = ByteBufferUtil.bytes("k");
-        // not a zero-copy slice: the total rows
+        // not a zero-copy slice: the partition count
         assertEquals(1000, BtiTableReaderLoadingBuilder.filterKeys(ZeroCopyMetadata.EMPTY, 1000));
         assertEquals(1000, BtiTableReaderLoadingBuilder.filterKeys(new ZeroCopyMetadata(0, 0, 0, 42, key, key), 1000));
-        // a zero-copy slice: its key estimate, or the total rows if the estimate is not positive
+        // a zero-copy slice: its key estimate, or the partition count if the estimate is not positive
         assertEquals(42, BtiTableReaderLoadingBuilder.filterKeys(new ZeroCopyMetadata(10, 20, 0, 42, key, key), 1000));
         assertEquals(1000, BtiTableReaderLoadingBuilder.filterKeys(new ZeroCopyMetadata(10, 20, 0, 0, key, key), 1000));
     }
@@ -107,5 +109,51 @@ public class LoadingBuilderTest extends CQLTester
         Boolean preload = preloadsMap.get(partitionIndexFile.path());
         assertNotNull(partitionIndexFile.toString(), preload);
         assertEquals(disableBloomFilter, preload.booleanValue());
+    }
+
+    @Test
+    public void testRebuiltFilterSizeWithWidePartitions()
+    {
+        Assume.assumeTrue(BtiFormat.isSelected());
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+        for (int pk = 0; pk < 1000; pk++)
+            for (int ck = 0; ck < 10; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, ck, ck);
+        assertRebuiltFilterSize();
+    }
+
+    @Test
+    public void testRebuiltFilterSizeWithPartitionDeletionsOnly()
+    {
+        Assume.assumeTrue(BtiFormat.isSelected());
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+        for (int pk = 0; pk < 1000; pk++)
+            execute("DELETE FROM %s WHERE pk = ?", pk);
+        assertRebuiltFilterSize();
+    }
+
+    /**
+     * Reopens the flushed sstable without its filter, and checks that the rebuilt filter has the size of the one
+     * written at flush, which is sized for the partitions of the memtable.
+     */
+    private void assertRebuiltFilterSize()
+    {
+        disableCompaction();
+        flush();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+        long flushedSize = ((SSTableReaderWithFilter) sstable).getFilterSerializedSize();
+
+        sstable.descriptor.fileFor(BtiFormat.Components.FILTER).delete();
+        SSTableReader reopened = SSTableReader.open(cfs, sstable.descriptor);
+        try
+        {
+            assertTrue(sstable.descriptor.fileFor(BtiFormat.Components.FILTER).exists());
+            assertEquals(flushedSize, ((SSTableReaderWithFilter) reopened).getFilterSerializedSize());
+        }
+        finally
+        {
+            reopened.selfRef().release();
+        }
     }
 }

@@ -527,6 +527,12 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         return new SingletonUnfilteredPartitionIterator(partition);
     }
 
+    @Override
+    protected void updateMinOldestUnrepairedTombstone(ColumnFamilyStore cfs, ReadExecutionController controller)
+    {
+        controller.updateMinOldestUnrepairedTombstone(cfs.select(View.select(SSTableSet.LIVE, partitionKey())));
+    }
+
     /**
      * Fetch the rows requested if in cache; if not, read it from disk and cache it.
      * <p>
@@ -542,6 +548,11 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         assert cfs.isRowCacheEnabled() : String.format("Row cache is not enabled on table [%s]", cfs.name);
 
         RowCacheKey key = new RowCacheKey(metadata(), partitionKey());
+
+        // A cached partition doesn't record which of its tombstones are repaired, so take the bound from the sources
+        // before the lookup, and again on a hit for a partition cached in between
+        if (cfs.onlyPurgeRepairedTombstones())
+            updateMinOldestUnrepairedTombstone(cfs, executionController);
 
         // Attempt a sentinel-read-cache sequence.  if a write invalidates our sentinel, we'll return our
         // (now potentially obsolete) data, but won't cache it. see CASSANDRA-3862
@@ -562,6 +573,8 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
             {
                 cfs.metric.rowCacheHit.inc();
                 Tracing.trace("Row cache hit");
+                if (cfs.onlyPurgeRepairedTombstones())
+                    updateMinOldestUnrepairedTombstone(cfs, executionController);
                 UnfilteredRowIterator unfilteredRowIterator = clusteringIndexFilter().getUnfilteredRowIterator(columnFilter(), cachedPartition);
                 cfs.metric.updateSSTableIterated(0, 0, 0);
                 return unfilteredRowIterator;
@@ -753,6 +766,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
 
         view.sstables.sort(SSTableReader.maxTimestampDescending);
         ClusteringIndexFilter filter = clusteringIndexFilter();
+        ColumnFilter sourceColumnFilter = sourceColumnFilter(view, controller);
         long minTimestamp = Long.MAX_VALUE;
         long mostRecentPartitionTombstone = Long.MIN_VALUE;
         InputCollector<UnfilteredRowIterator> inputCollector = iteratorsForPartition(view, controller);
@@ -760,9 +774,10 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         {
             SSTableReadMetricsCollector metricsCollector = new SSTableReadMetricsCollector();
 
+            boolean onlyPurgeRepairedTombstones = cfs.onlyPurgeRepairedTombstones();
             for (Memtable memtable : view.memtables)
             {
-                UnfilteredRowIterator iter = memtable.rowIterator(partitionKey(), filter.getSlices(metadata()), columnFilter(), filter.isReversed(), metricsCollector);
+                UnfilteredRowIterator iter = memtable.rowIterator(partitionKey(), filter.getSlices(metadata()), sourceColumnFilter, filter.isReversed(), metricsCollector);
                 if (iter == null)
                     continue;
 
@@ -773,7 +788,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                     iter = Transformation.apply(iter, rowTransformer.apply(memtable));
 
                 // Memtable data is always considered unrepaired
-                controller.updateMinOldestUnrepairedTombstone(memtable.getMinLocalDeletionTime());
+                controller.updateMinOldestUnrepairedTombstone(memtable, onlyPurgeRepairedTombstones);
                 inputCollector.addMemtableIterator(RTBoundValidator.validate(iter, RTBoundValidator.Stage.MEMTABLE, false));
 
                 mostRecentPartitionTombstone = Math.max(mostRecentPartitionTombstone,
@@ -829,8 +844,8 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                         controller.updateMinOldestUnrepairedTombstone(sstable.getMinLocalDeletionTime());
 
                     // 'iter' is added to iterators which is closed on exception, or through the closing of the final merged iterator
-                    iter = intersects ? makeRowIteratorWithLowerBound(cfs, sstable, metricsCollector)
-                                                            : makeRowIteratorWithSkippedNonStaticContent(cfs, sstable, metricsCollector);
+                    iter = intersects ? makeRowIteratorWithLowerBound(cfs, sstable, sourceColumnFilter, metricsCollector)
+                                                            : makeRowIteratorWithSkippedNonStaticContent(cfs, sstable, sourceColumnFilter, metricsCollector);
                 }
                 else
                 {
@@ -842,7 +857,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                     // an iterator figure out that (see `StatsMetadata.hasPartitionLevelDeletions`)
 
                     // 'iter' is added to iterators which is closed on exception, or through the closing of the final merged iterator
-                    iter = makeRowIteratorWithSkippedNonStaticContent(cfs, sstable, metricsCollector);
+                    iter = makeRowIteratorWithSkippedNonStaticContent(cfs, sstable, sourceColumnFilter, metricsCollector);
 
                     // if the sstable contains a partition delete, then we must include it regardless of whether it
                     // shadows any other data seen locally as we can't guarantee that other replicas have seen it
@@ -904,13 +919,14 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
 
     private UnfilteredRowIteratorWithLowerBound makeRowIteratorWithLowerBound(ColumnFamilyStore cfs,
                                                                               SSTableReader sstable,
+                                                                              ColumnFilter columnFilter,
                                                                               SSTableReadsListener listener)
     {
         return StorageHook.instance.makeRowIteratorWithLowerBound(cfs,
                                                                   sstable,
                                                                   partitionKey(),
                                                                   clusteringIndexFilter(),
-                                                                  columnFilter(),
+                                                                  columnFilter,
                                                                   listener);
 
     }
@@ -918,26 +934,28 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
     private UnfilteredRowIterator makeRowIterator(ColumnFamilyStore cfs,
                                                   SSTableReader sstable,
                                                   ClusteringIndexNamesFilter clusteringIndexFilter,
+                                                  ColumnFilter columnFilter,
                                                   SSTableReadsListener listener)
     {
         return StorageHook.instance.makeRowIterator(cfs,
                                                     sstable,
                                                     partitionKey(),
                                                     clusteringIndexFilter.getSlices(cfs.metadata()),
-                                                    columnFilter(),
+                                                    columnFilter,
                                                     clusteringIndexFilter.isReversed(),
                                                     listener);
     }
 
     private UnfilteredRowIterator makeRowIteratorWithSkippedNonStaticContent(ColumnFamilyStore cfs,
                                                                              SSTableReader sstable,
+                                                                             ColumnFilter columnFilter,
                                                                              SSTableReadsListener listener)
     {
         return StorageHook.instance.makeRowIterator(cfs,
                                                     sstable,
                                                     partitionKey(),
                                                     Slices.NONE,
-                                                    columnFilter(),
+                                                    columnFilter,
                                                     clusteringIndexFilter().isReversed(),
                                                     listener);
     }
@@ -985,14 +1003,46 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         return Transformation.apply(iterator, new UpdateSstablesIterated());
     }
 
-    private boolean queriesMulticellType()
+    /**
+     * A read by name stops at the first sstable older than the live primary key liveness info and the queried cells of
+     * each requested row (see {@link #queryMemtableAndSSTablesInTimestampOrder}), so whether its response has the data
+     * of a row older than all of those depends on the max timestamps of the replica's sstables. Its digest leaves that
+     * data out: replicas whose responses differ only by it return the same result. Of such a row whose liveness info has
+     * no TTL, it also leaves out the cells of the not queried columns older than that liveness info, as
+     * {@link ReadCommand#digestedData} does, whatever the digest version: earlier versions filter the merged rows of a
+     * read by name with its column filter, which drops those cells.
+     */
+    @Override
+    UnfilteredPartitionIterator digestedData(UnfilteredPartitionIterator data)
     {
-        for (ColumnMetadata column : columnFilter().queriedColumns())
+        if (!(clusteringIndexFilter() instanceof ClusteringIndexNamesFilter) || queriesMulticellType())
+            return super.digestedData(data);
+        if (hasTransientReplicas())
+            return data;
+
+        return withDigestedRows(data, this::withoutDataOlderThanQueriedData);
+    }
+
+    private Row withoutDataOlderThanQueriedData(Row row)
+    {
+        LivenessInfo liveness = row.primaryKeyLivenessInfo();
+        if (liveness.isEmpty() || !liveness.isLive(nowInSec()))
+            return row;
+
+        long oldest = liveness.timestamp();
+        for (ColumnMetadata column : columnFilter().queriedColumns().regulars)
         {
-            if (column.type.isMultiCell())
-                return true;
+            if (column.isSynthetic())
+                continue;
+
+            // a queried cell without a value digests like a not queried one, whose value the sources skip, so those
+            // that tell them apart stay in the digest
+            Cell<?> cell = row.getCell(column);
+            if (cell == null || cell.valueSize() == 0)
+                return row;
+            oldest = Math.min(oldest, cell.timestamp());
         }
-        return false;
+        return withoutNotQueriedCellsOlderThanLiveness(row).purgeDataOlderThan(oldest, metadata().enforceStrictLiveness());
     }
 
     /**
@@ -1011,24 +1061,33 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
 
         ImmutableBTreePartition result = null;
         SSTableReadMetricsCollector metricsCollector = new SSTableReadMetricsCollector();
+        ColumnFilter sourceColumnFilter = sourceColumnFilter(view, controller);
+        // The sources applied the column filter: a filter that drops not queried cells would drop them from the merged
+        // rows against their merged liveness info, which isn't the liveness info of each source
+        ColumnFilter mergedRowsFilter = columnFilter().allFetchedColumnsAreQueried()
+                                        ? columnFilter()
+                                        : ColumnFilter.selection(columnFilter().fetchedColumns());
 
         if (Tracing.traceSinglePartitions())
             Tracing.trace("Merging memtable contents");
 
+        boolean onlyPurgeRepairedTombstones = cfs.onlyPurgeRepairedTombstones();
         for (Memtable memtable : view.memtables)
         {
-            try (UnfilteredRowIterator iter = memtable.rowIterator(partitionKey, filter.getSlices(metadata()), columnFilter(), isReversed(), metricsCollector))
+            try (UnfilteredRowIterator iter = memtable.rowIterator(partitionKey, filter.getSlices(metadata()), sourceColumnFilter, isReversed(), metricsCollector))
             {
                 if (iter == null)
                     continue;
+
+                // Memtable data is always considered unrepaired
+                controller.updateMinOldestUnrepairedTombstone(memtable, onlyPurgeRepairedTombstones);
 
                 UnfilteredRowIterator wrapped = rowTransformer != null ? Transformation.apply(iter, rowTransformer.apply(memtable))
                                                                        : iter;
                 result = add(RTBoundValidator.validate(wrapped, RTBoundValidator.Stage.MEMTABLE, false),
                              result,
                              filter,
-                             false,
-                             controller);
+                             mergedRowsFilter);
             }
         }
 
@@ -1063,10 +1122,12 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                     continue; // no tombstone at all, we can skip that sstable
 
                 // We need to get the partition deletion and include it if it's live. In any case though, we're done with that sstable.
-                try (UnfilteredRowIterator iter = makeRowIteratorWithSkippedNonStaticContent(cfs, sstable, metricsCollector))
+                try (UnfilteredRowIterator iter = makeRowIteratorWithSkippedNonStaticContent(cfs, sstable, sourceColumnFilter, metricsCollector))
                 {
                     if (!iter.partitionLevelDeletion().isLive())
                     {
+                        if (!sstable.isRepaired())
+                            controller.updateMinOldestUnrepairedTombstone(sstable.getMinLocalDeletionTime());
                         result = add(UnfilteredRowIterators.noRowsIterator(iter.metadata(),
                                                                            iter.partitionKey(),
                                                                            Rows.EMPTY_STATIC_ROW,
@@ -1074,36 +1135,37 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                                                                            filter.isReversed()),
                                      result,
                                      filter,
-                                     sstable.isRepaired(),
-                                     controller);
+                                     mergedRowsFilter);
                     }
                     else
                     {
                         UnfilteredRowIterator wrapped = rowTransformer != null ? Transformation.apply(iter, rowTransformer.apply(sstable.getId()))
                                                                                : iter;
 
+                        if (!sstable.isRepaired())
+                            controller.updateMinOldestUnrepairedTombstone(sstable.getMinLocalDeletionTime());
                         result = add(RTBoundValidator.validate(wrapped, RTBoundValidator.Stage.SSTABLE, false),
                                      result,
                                      filter,
-                                     sstable.isRepaired(),
-                                     controller);
+                                     mergedRowsFilter);
                     }
                 }
 
                 continue;
             }
 
-            try (UnfilteredRowIterator iter = makeRowIterator(cfs, sstable, filter, metricsCollector))
+            try (UnfilteredRowIterator iter = makeRowIterator(cfs, sstable, filter, sourceColumnFilter, metricsCollector))
             {
                 if (iter.isEmpty())
                     continue;
                 UnfilteredRowIterator wrapped = rowTransformer != null ? Transformation.apply(iter, rowTransformer.apply(sstable.getId()))
                                                                        : iter;
+                if (!sstable.isRepaired())
+                    controller.updateMinOldestUnrepairedTombstone(sstable.getMinLocalDeletionTime());
                 result = add(RTBoundValidator.validate(wrapped, RTBoundValidator.Stage.SSTABLE, false),
                      result,
                      filter,
-                     sstable.isRepaired(),
-                     controller);
+                     mergedRowsFilter);
             }
         }
 
@@ -1117,21 +1179,19 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         cfs.metric.topReadPartitionSSTableCount.addSample(key.getKey(), metricsCollector.getMergedSSTables());
         StorageHook.instance.reportRead(cfs.metadata.id, partitionKey());
 
-        UnfilteredRowIterator iterator = result.unfilteredIterator(columnFilter(), Slices.ALL, clusteringIndexFilter().isReversed());
+        UnfilteredRowIterator iterator = result.unfilteredIterator(mergedRowsFilter, Slices.ALL, clusteringIndexFilter().isReversed());
         return withSSTablesIterated(iterator, controller, view.sstables.size(), cfs.metric, metricsCollector, startTimeNanos);
 
     }
 
-    private ImmutableBTreePartition add(UnfilteredRowIterator iter, ImmutableBTreePartition result, ClusteringIndexNamesFilter filter, boolean isRepaired, ReadExecutionController controller)
+    private ImmutableBTreePartition add(UnfilteredRowIterator iter, ImmutableBTreePartition result, ClusteringIndexNamesFilter filter, ColumnFilter mergedRowsFilter)
     {
-        if (!isRepaired)
-            controller.updateMinOldestUnrepairedTombstone(iter.stats().minLocalDeletionTime);
-
         int maxRows = Math.max(filter.requestedRows().size(), 1);
         if (result == null)
             return ImmutableBTreePartition.create(iter, maxRows);
 
-        try (UnfilteredRowIterator merged = UnfilteredRowIterators.merge(Arrays.asList(iter, result.unfilteredIterator(columnFilter(), Slices.ALL, filter.isReversed()))))
+        // the merged rows are kept as merged, as at the end of the read (see queryMemtableAndSSTablesInTimestampOrder)
+        try (UnfilteredRowIterator merged = UnfilteredRowIterators.merge(Arrays.asList(iter, result.unfilteredIterator(mergedRowsFilter, Slices.ALL, filter.isReversed()))))
         {
             return ImmutableBTreePartition.create(merged, maxRows);
         }
@@ -1145,8 +1205,8 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         // According to the CQL semantics a row exists if at least one of its columns is not null (including the primary key columns).
         // Having the queried columns not null is unfortunately not enough to prove that a row exists as some column deletion
         // for the queried columns can exist on another node.
-        // For CQL tables it is enough to have the primary key liveness and the queried columns as the primary key liveness prove that
-        // the row exists even if all the other columns are deleted.
+        // For CQL tables it is enough to have a live primary key liveness and the queried columns as the live primary key liveness
+        // proves that the row exists even if all the other columns are deleted.
         // COMPACT tables do not have primary key liveness and by consequence we are forced to get  all the fetched columns to ensure that
         // we can return the correct result if the queried columns are deleted on another node but one of the non-queried columns is not.
         RegularAndStaticColumns columns = metadata().isCompactTable() ? columnFilter().fetchedColumns() : columnFilter().queriedColumns();
@@ -1242,7 +1302,8 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                 return true;
 
             // Note that compact tables will always have an empty primary key liveness info.
-            if (!metadata().isCompactTable() && (row.primaryKeyLivenessInfo().isEmpty() || row.primaryKeyLivenessInfo().timestamp() <= sstableTimestamp))
+            // An expired primary key liveness info doesn't prove the row exists; older cells may still keep it alive.
+            if (!metadata().isCompactTable() && (!row.primaryKeyLivenessInfo().isLive(nowInSec()) || row.primaryKeyLivenessInfo().timestamp() <= sstableTimestamp))
                 return false;
         }
 
