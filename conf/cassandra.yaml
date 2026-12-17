@@ -688,7 +688,7 @@ commitlog_segment_size: 32MiB
 #   compressed or encrypted or mmap otherwise)
 # - mmap: use memory mapped I/O - available only when the commitlog is neither compressed nor encrypted
 # - direct: use direct I/O - available only when the commitlog is neither compressed nor encrypted
-# - standard: use standard I/O - available only when the commitlog is compressed or encrypted
+# - standard: use standard I/O - the only mode available when the commitlog is compressed or encrypted
 # The default setting is legacy when the storage compatibility is set to 4 or auto otherwise.
 commitlog_disk_access_mode: legacy
 
@@ -811,7 +811,7 @@ memtable:
     trie:
       class_name: TrieMemtable
     default:
-      inherits: skiplist
+      inherits: trie
 
 # Total permitted memory to use for memtables. Cassandra will stop
 # accepting writes when the limit is exceeded until a flush completes,
@@ -2332,6 +2332,10 @@ drop_compact_storage_enabled: false
 # before emitting a failure (defaults to -1 to disable)
 #sai_sstable_indexes_per_query_fail_threshold: -1
 
+# The fail thresholds of the three SAI term size guardrails below are also the maximum size of a term SAI indexes:
+# larger terms written by superusers or internally, which guardrails don't apply to, are not indexed. String and frozen
+# terms are never indexed over 32766 bytes, the most the index files can hold: client writes of larger ones are rejected
+# whatever the fail threshold.
 # Guardrail specifying warn/fail thresholds for the size of string terms written to an SAI index
 # sai_string_term_size_warn_threshold: 1KiB
 # sai_string_term_size_fail_threshold: 8KiB

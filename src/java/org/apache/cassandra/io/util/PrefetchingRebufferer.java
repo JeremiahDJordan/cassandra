@@ -36,6 +36,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.metrics.DefaultNameFactory;
 import org.apache.cassandra.metrics.MetricNameFactory;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Throwables;
 
@@ -161,8 +162,7 @@ public class PrefetchingRebufferer implements Rebufferer
     public BufferHolder rebuffer(long position)
     {
         // Only now do we know it is safe to reuse the rebufferer from the previous call to this method.
-        if (lastReturnedRebufferer != null)
-            unusedRebufferers.add(lastReturnedRebufferer);
+        releaseLastReturnedRebufferer();
 
         if (position >= fileLength())
         {
@@ -191,9 +191,7 @@ public class PrefetchingRebufferer implements Rebufferer
             if (!entry.isReady())
                 metrics.notReady.mark();
 
-            BufferHolder holder = entry.get();
-            lastReturnedRebufferer = entry.forReuse();
-            return holder;
+            return get(entry);
         }
 
         // We get here in 2 cases:
@@ -235,9 +233,23 @@ public class PrefetchingRebufferer implements Rebufferer
         // Note that we don't increment the `notReady` metric here, because we just triggered the read, so we know
         // it's not going to be ready (unless we're extremely lucky) and if this is due to prior seek, we're already
         // recorded it (and if it's just the first call to `rebuffer`, it's normal, we don't need to track it).
-        BufferHolder holder = entry.get();
-        lastReturnedRebufferer = entry.forReuse();
+        return get(entry);
+    }
 
+    private BufferHolder get(PrefetchedEntry entry)
+    {
+        BufferHolder holder;
+        try
+        {
+            holder = entry.get();
+        }
+        catch (Throwable t)
+        {
+            // No buffer is returned, so the rebufferer can be reused (or closed) right away
+            unusedRebufferers.add(entry.forReuse());
+            throw t;
+        }
+        lastReturnedRebufferer = entry.forReuse();
         return holder;
     }
 
@@ -351,17 +363,37 @@ public class PrefetchingRebufferer implements Rebufferer
     @Override
     public void closeReader()
     {
-        // First, release any inflight prefetch (moving the rebuffer to `unusedRebufferers` temporarily)
+        releaseLastReturnedRebufferer();
+
+        // Release any inflight prefetch (moving the rebuffer to `unusedRebufferers` temporarily)
         queue.forEach(entry -> unusedRebufferers.add(entry.release()));
         queue.clear();
 
+        // Wait for the discarded prefetches: they read the file, which the caller may close once this returns
         unusedRebufferers.forEach(r -> {
-            if (r.prevUseFuture == null)
-                r.rebufferer.closeReader();
-            else
-                r.prevUseFuture.whenComplete((_1, _2) -> r.rebufferer.closeReader());
+            if (r.prevUseFuture != null)
+            {
+                try
+                {
+                    r.prevUseFuture.join();
+                }
+                catch (Exception e)
+                {
+                    // Already handled (and logged) within `PrefetchedEntry#release`.
+                }
+            }
+            r.rebufferer.closeReader();
         });
         unusedRebufferers.clear();
+    }
+
+    private void releaseLastReturnedRebufferer()
+    {
+        if (lastReturnedRebufferer != null)
+        {
+            unusedRebufferers.add(lastReturnedRebufferer);
+            lastReturnedRebufferer = null;
+        }
     }
 
     @Override
@@ -396,14 +428,14 @@ public class PrefetchingRebufferer implements Rebufferer
             {
                 future.complete(rebufferer.rebuffer(position));
             }
-            catch (Exception e)
+            catch (Throwable t)
             {
-                future.completeExceptionally(e);
+                future.completeExceptionally(t);
             }
         }
 
-        /// Must only be called after a successfull [#get] (when the prefetched entry has been consumed and the
-        /// buffer returned); returns a [ReusedRebufferer] ready for reuse.
+        /// Must only be called after [#get] (when the prefetched entry has been consumed, and the buffer returned or
+        /// the read failed); returns a [ReusedRebufferer] ready for reuse.
         ReusedRebufferer forReuse()
         {
             assert !reused;
@@ -430,9 +462,7 @@ public class PrefetchingRebufferer implements Rebufferer
                         metrics.unused.mark();
                     }
 
-                    // We shouldn't fail, but we're also explicitly not using the result of that prefetch, so no reason
-                    // to do more than warn.
-                    if (error != null)
+                    if (error != null && !(error instanceof Error))
                         LOGGER.warn("Error during prefetching; but this prefetch is discarded", error);
                 }
                 catch (Throwable t)
@@ -440,6 +470,10 @@ public class PrefetchingRebufferer implements Rebufferer
                     // Erroring during release "could" be more problematic, so log a genuine error
                     LOGGER.error("Failed to release (discarded) prefetched buffer", t);
                 }
+
+                // No reader gets it, so it's handled as an uncaught exception of the prefetch task
+                if (error instanceof Error)
+                    JVMStabilityInspector.uncaughtException(Thread.currentThread(), error);
             }));
         }
 
@@ -457,7 +491,7 @@ public class PrefetchingRebufferer implements Rebufferer
             catch (Throwable t)
             {
                 // Remove `CompletionException` and any other wrapping as code upstream may not expect them.
-                throw Throwables.cleaned(t);
+                throw Throwables.throwAsUncheckedException(Throwables.unwrapped(t));
             }
         }
 

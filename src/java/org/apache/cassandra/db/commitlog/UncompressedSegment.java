@@ -27,12 +27,12 @@ import net.openhft.chronicle.core.util.ThrowingFunction;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.compress.BufferType;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.SimpleCachedBufferPool;
-import org.apache.cassandra.utils.SyncUtil;
 
 /**
  * Uncompressed commit log segment. Provides an in-memory buffer for the mutation threads. On sync writes anything
- * unwritten to disk and waits for the writes to materialize.
+ * unwritten to disk and, when the sync flushes, waits for the writes to materialize.
  *
  * The format of the uncompressed commit log is as follows:
  * - standard commit log header (as written by {@link CommitLogDescriptor#writeHeader(ByteBuffer, CommitLogDescriptor)})
@@ -65,13 +65,14 @@ public class UncompressedSegment extends FileDirectSegment
             ByteBuffer inputBuffer = buffer.duplicate();
             inputBuffer.limit(nextMarker).position(startMarker);
 
+            int size = inputBuffer.remaining();
+
             // Only one thread can be here at a given time.
             // Protected by synchronization on CommitLogSegment.sync().
-            manager.addSize(inputBuffer.remaining());
-            channel.write(inputBuffer);
+            // Buffer offsets are file offsets, so a retry after a failed write rewrites the same range.
+            FileUtils.writeFully(channel, inputBuffer, inputBuffer.position());
+            manager.addSize(size);
             lastWrittenPos = nextMarker;
-            assert channel.position() == nextMarker;
-            SyncUtil.force(channel, true);
         }
         catch (Exception e)
         {

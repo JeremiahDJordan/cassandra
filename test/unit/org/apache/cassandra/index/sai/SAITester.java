@@ -33,6 +33,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -87,15 +89,18 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.index.sai.plan.Plan;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.ResourceLeakDetector;
+import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Expression;
 import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -267,6 +272,35 @@ public class SAITester extends CQLTester
         Injections.deleteAll();
     }
 
+    /** Set by tests whose row count estimates fail on purpose. */
+    protected boolean expectEstimateFailures = false;
+
+    /**
+     * Fails the test if a row count estimate failed, unless {@link #expectEstimateFailures} is set.
+     */
+    @After
+    public void checkNoEstimateFailed()
+    {
+        if (expectEstimateFailures || Schema.instance.getKeyspaceInstance(KEYSPACE) == null)
+            return;
+
+        for (ColumnFamilyStore cfs : Keyspace.open(KEYSPACE).getColumnFamilyStores())
+            assertEquals("Row count estimates failed in the queries of " + cfs.name +
+                         " (see the warnings of QueryController)", 0, estimateFailures(cfs));
+    }
+
+    /**
+     * Returns the TotalEstimateFailures table query metric of the table, 0 if it has no SAI index.
+     */
+    protected static long estimateFailures(ColumnFamilyStore cfs)
+    {
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+        TableQueryMetrics metrics = group == null ? null : group.queryMetrics();
+        TableQueryMetrics.PerTable all =
+            metrics == null ? null : metrics.perTableMetrics.get(TableQueryMetrics.QueryKind.ALL);
+        return all == null ? 0 : all.totalEstimateFailures.getCount();
+    }
+
     /**
      * Enable external execution of all queries because we want to use reconciliation in SELECT queries so that we can
      * simulate the application of the entire row filter in the coordinator node, even if unit tests are not multinode.
@@ -371,10 +405,20 @@ public class SAITester extends CQLTester
     {
         ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(currentTable());
         cfs.indexManager.listIndexes().forEach(index -> ((StorageAttachedIndexGroup)cfs.indexManager.getIndexGroup(index)).reset());
+        // as a node starts, its indexes are building from before their initial builds (SecondaryIndexManager#createIndex)
+        Set<Index> notBuilding = cfs.indexManager.listIndexes()
+                                                 .stream()
+                                                 .filter(index -> !cfs.indexManager.isIndexBuilding(index.getIndexMetadata().name))
+                                                 .collect(Collectors.toSet());
+        cfs.indexManager.markIndexesBuilding(notBuilding, true, true);
         cfs.indexManager.listIndexes().forEach(cfs.indexManager::buildIndex);
         cfs.indexManager.executePreJoinTasksBlocking(true);
         if (wait)
         {
+            // the pre-join task can make an index queryable before its initial build is over
+            waitForAssert(() -> assertTrue(cfs.indexManager.listIndexes()
+                                                           .stream()
+                                                           .noneMatch(index -> cfs.indexManager.isIndexBuilding(index.getIndexMetadata().name))));
             waitForTableIndexesQueryable();
         }
     }
@@ -930,6 +974,38 @@ public class SAITester extends CQLTester
         ColumnFamilyStore.rebuildSecondaryIndex(KEYSPACE, currentTable(), indexes);
     }
 
+    protected static CompletableFuture<Throwable> rebuildAsync(ColumnFamilyStore cfs, String index)
+    {
+        return CompletableFuture.supplyAsync(() -> {
+            try
+            {
+                cfs.indexManager.rebuildIndexesBlocking(Collections.singleton(index));
+                return null;
+            }
+            catch (Throwable t)
+            {
+                return t;
+            }
+        });
+    }
+
+    /** Builds the provided index on the provided SSTable as a partial build, and returns what it threw, if anything. */
+    protected static Throwable partialBuild(StorageAttachedIndexGroup group, SSTableReader sstable, String indexName)
+    {
+        try
+        {
+            StorageAttachedIndex index = (StorageAttachedIndex) group.table().indexManager.getIndexByName(indexName);
+            TreeMap<SSTableReader, Set<StorageAttachedIndex>> sstables = new TreeMap<>(SSTableReader.idComparator);
+            sstables.put(sstable, Set.of(index));
+            new StorageAttachedIndexBuilder(group, sstables, false, false, false).build();
+            return null;
+        }
+        catch (Throwable t)
+        {
+            return t;
+        }
+    }
+
     protected void reloadSSTableIndex()
     {
         ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(currentTable());
@@ -986,12 +1062,77 @@ public class SAITester extends CQLTester
         assertEquals(expected, rs.all().size());
     }
 
+    /**
+     * Returns the values of the int column (pk by default) of the rows of the query, sorted.
+     */
+    protected List<Integer> keys(String column, String query)
+    {
+        List<Integer> keys = new ArrayList<>();
+        for (UntypedResultSet.Row row : execute(query))
+            keys.add(row.getInt(column));
+        keys.sort(Integer::compareTo);
+        return keys;
+    }
+
+    protected List<Integer> keys(String query)
+    {
+        return keys("pk", query);
+    }
+
+    protected void assertKeys(String query, Integer... expected)
+    {
+        assertEquals(query, List.of(expected), keys(query));
+    }
+
+    /**
+     * {@link #assertRows(UntypedResultSet, Object[]...)} with the message in front of the failure's.
+     */
+    public static void assertRows(String message, UntypedResultSet result, Object[]... rows)
+    {
+        try
+        {
+            assertRows(result, rows);
+        }
+        catch (AssertionError e)
+        {
+            throw new AssertionError(message + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * {@link #assertRowsIgnoringOrder(UntypedResultSet, Object[]...)} with the message in front of the failure's.
+     */
+    public static void assertRowsIgnoringOrder(String message, UntypedResultSet result, Object[]... rows)
+    {
+        try
+        {
+            assertRowsIgnoringOrder(result, rows);
+        }
+        catch (AssertionError e)
+        {
+            throw new AssertionError(message + ": " + e.getMessage(), e);
+        }
+    }
+
     protected static Injection newFailureOnEntry(String name, Class<?> invokeClass, String method, Class<? extends Throwable> exception)
     {
         return Injections.newCustom(name)
                          .add(newInvokePoint().onClass(invokeClass).onMethod(method))
                          .add(newActionBuilder().actions().doThrow(exception, quote("Injected failure!")))
                          .build();
+    }
+
+    /** Makes {@code TypeUtil.canonicalize} return its argument, to write the terms of an earlier version. */
+    protected static Injection injectTermsAsWritten(String name) throws Throwable
+    {
+        Injection injection = Injections.newCustom(name)
+                                        .add(InvokePointBuilder.newInvokePoint().onClass(TypeUtil.class)
+                                                               .onMethod("canonicalize").atEntry())
+                                        .add(ActionBuilder.newActionBuilder().actions().doReturn("$1"))
+                                        .build();
+        Injections.inject(injection);
+        injection.enable();
+        return injection;
     }
 
     protected int snapshot(String snapshotName) throws IOException
@@ -1358,6 +1499,39 @@ public class SAITester extends CQLTester
                                   .filter(v -> v.onDiskFormat().indexFeatureSet().isRowAware())
                                   .map(v -> new Object[]{ v })
                                   .collect(Collectors.toList());
+            }
+        }
+
+        /**
+         * {@link Versioned} with and without immutable components: AA, and DC and {@link Version#LATEST} each with and
+         * without them.
+         */
+        public abstract static class WithImmutableComponents extends Versioned
+        {
+            @Parameterized.Parameter(1)
+            public boolean immutableComponents;
+
+            @Parameterized.Parameters(name = "{0} immutable_components={1}")
+            public static Collection<Object[]> data()
+            {
+                List<Object[]> parameters = new ArrayList<>();
+                parameters.add(new Object[]{ Version.AA, false });
+                for (Version version : new Version[]{ Version.DC, Version.LATEST })
+                    for (boolean immutable : new boolean[]{ false, true })
+                        parameters.add(new Object[]{ version, immutable });
+                return parameters;
+            }
+
+            @Before
+            public void setImmutableComponents()
+            {
+                CassandraRelevantProperties.IMMUTABLE_SAI_COMPONENTS.setBoolean(immutableComponents);
+            }
+
+            @After
+            public void resetImmutableComponents()
+            {
+                CassandraRelevantProperties.IMMUTABLE_SAI_COMPONENTS.setBoolean(false);
             }
         }
     }

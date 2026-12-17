@@ -43,8 +43,8 @@ import org.apache.cassandra.index.sai.disk.apache.ApacheSegmentMetadata;
 import org.apache.cassandra.index.sai.disk.apache.ApacheTermType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
-import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v5.V5OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorPostingsWriter;
 import org.apache.cassandra.index.sai.disk.vector.CassandraDiskAnn;
@@ -55,6 +55,7 @@ import org.apache.cassandra.index.sai.utils.NamedMemoryLimiter;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.storage.StorageProvider;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Throwables;
 
@@ -120,8 +121,12 @@ public class SSTableIndexWriter implements PerIndexWriter
 
         // This is to avoid duplicates (and also reduce space taken by indexes on static columns).
         // An index on a static column indexes static rows only.
-        // An index on a non-static column indexes regular rows only.
-        if (indexContext.getDefinition().isStatic() != row.isStatic())
+        // An index on a clustering or regular column indexes regular rows only.
+        // An index on a partition key column indexes both: a partition can consist of a static row alone, and it
+        // would be missed if its static row wasn't indexed. This matches what the memtable index and memtable flush
+        // write, and what Apache Cassandra writes.
+        ColumnMetadata column = indexContext.getDefinition();
+        if (!column.isPartitionKey() && column.isStatic() != row.isStatic())
             return;
 
         boolean addedRow = false;
@@ -153,7 +158,7 @@ public class SSTableIndexWriter implements PerIndexWriter
     private ByteBuffer indexTerm(ByteBuffer value)
     {
         // as Apache Cassandra does: map entries, frozen values and varints as written
-        return apacheTermType != null ? apacheTermType.asIndexBytes(value) : TypeUtil.asIndexBytes(value, indexContext.getValidator());
+        return apacheTermType != null ? apacheTermType.asIndexBytes(value) : indexContext.asIndexTerm(value);
     }
 
     @Override
@@ -203,7 +208,14 @@ public class SSTableIndexWriter implements PerIndexWriter
             }
 
             writeSegmentsMetadata();
+
+            // No completion marker once the index is dropped: an index of the same name created since may have
+            // deleted some of these files (see StorageAttachedIndex#onAddedToExistingTable). Checked again after the
+            // marker is written, which deletes it with the other files if the index was dropped in between.
+            if (maybeAbort())
+                return;
             perIndexComponents.markComplete();
+            maybeAbort();
         }
         finally
         {
@@ -223,7 +235,11 @@ public class SSTableIndexWriter implements PerIndexWriter
 
         aborted = true;
 
-        logger.warn("Aborting SSTable index flush for {}...", perIndexComponents.descriptor(), cause);
+        // Without a cause, this is a normal abort of the SSTable write (e.g. an interrupted compaction), not an error.
+        if (cause == null)
+            logger.debug("Aborting SSTable index flush for {}...", perIndexComponents.descriptor());
+        else
+            logger.warn("Aborting SSTable index flush for {}...", perIndexComponents.descriptor(), cause);
 
         // It's possible for the current builder to be unassigned after we flush a final segment.
         if (currentBuilder != null)
@@ -273,7 +289,9 @@ public class SSTableIndexWriter implements PerIndexWriter
 
     private boolean addTerm(ByteBuffer term, PrimaryKey key, long sstableRowId, AbstractType<?> type) throws IOException
     {
-        if (!indexContext.validateMaxTermSize(key.partitionKey(), term))
+        // The size of literal values is checked term by term once they're analyzed (see SegmentBuilder#analyzeAndAdd),
+        // as the memtable index does: a value may be larger than the max term size, but not its terms.
+        if (!TypeUtil.isLiteral(type) && !indexContext.validateMaxTermSize(key.partitionKey(), term))
             return false;
 
         if (currentBuilder == null)
@@ -447,10 +465,12 @@ public class SSTableIndexWriter implements PerIndexWriter
     {
         for (SSTableIndex index : indexContext.getView().getIndexes())
         {
+            // V2 postings don't tell missing rows from shared vectors, so we err on the side of being optimistic.
+            // See comments in CompactionGraph
+            if (!V5OnDiskFormat.writeV5VectorPostings(index.getVersion()))
+                continue;
             for (Segment segment : index.getSegments())
             {
-                if (segment.getIndexSearcher() instanceof  V2VectorIndexSearcher)
-                    return true; // V2 doesn't know, so we err on the side of being optimistic.  See comments in CompactionGraph
                 var searcher = (V5VectorIndexSearcher) segment.getIndexSearcher();
                 var structure = searcher.getPostingsStructure();
                 if (structure == V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY)

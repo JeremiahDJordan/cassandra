@@ -285,6 +285,53 @@ public class ShardManagerTest
         assertEquals(ImmutableList.of(new Range<>(disks.get(0), tokenAt(0.75))), actual);
     }
 
+    @Test
+    public void testSplitSSTablesInShardsInputBeforeFirstShard()
+    {
+        CompactionRealm realm = Mockito.mock(CompactionRealm.class);
+        when(realm.getPartitioner()).thenReturn(partitioner);
+        SortedLocalRanges sortedRanges = SortedLocalRanges.forTesting(realm, ImmutableList.of(new Splitter.WeightedRange(1.0, range(0.5, 0.9))));
+        ShardManager shardManager = new ShardManagerNoDisks(sortedRanges);
+        CompactionSSTable table = mockedTable(0.1, 0.95, Double.NaN);
+
+        List<Range<Token>> ranges = shardManager.splitSSTablesInShards(ImmutableList.of(table), 4, (sstables, range) -> range);
+        assertEquals(4, ranges.size());
+        assertEquals(minimumToken, ranges.get(0).left);
+
+        List<Range<Token>> capped = shardManager.splitSSTablesInShardsLimited(ImmutableList.of(table), null, 4, 4, 2, (sstables, range) -> range);
+        assertEquals(2, capped.size());
+        assertEquals(minimumToken, capped.get(0).left);
+        // the tasks group the shards by their spans, not by the widened first range
+        assertEquals(ranges.get(2).right, capped.get(0).right);
+    }
+
+    @Test
+    public void testSplitSSTablesInShardsWithOperationRange()
+    {
+        CompactionRealm realm = Mockito.mock(CompactionRealm.class);
+        when(realm.getPartitioner()).thenReturn(partitioner);
+        SortedLocalRanges sortedRanges = SortedLocalRanges.forTesting(realm, ImmutableList.of(new Splitter.WeightedRange(1.0, range(0.5, 0.9))));
+        ShardManager shardManager = new ShardManagerNoDisks(sortedRanges);
+        CompactionSSTable table = mockedTable(0.1, 0.95, Double.NaN);
+
+        checkTaskRanges(shardManager, table, range(0.55, 0.75));
+        // the first group of a capped split, split again
+        Range<Token> firstGroup = shardManager.splitSSTablesInShardsLimited(ImmutableList.of(table), null, 4, 4, 2, (sstables, range) -> range).get(0);
+        checkTaskRanges(shardManager, table, firstGroup);
+    }
+
+    private void checkTaskRanges(ShardManager shardManager, CompactionSSTable table, Range<Token> operationRange)
+    {
+        for (List<Range<Token>> ranges : ImmutableList.of(shardManager.splitSSTablesInShards(ImmutableList.of(table), operationRange, 4, (sstables, range) -> range),
+                                                          shardManager.splitSSTablesInShardsLimited(ImmutableList.of(table), operationRange, 4, 4, 2, (sstables, range) -> range)))
+        {
+            assertEquals(operationRange.left, ranges.get(0).left);
+            assertEquals(operationRange.right, ranges.get(ranges.size() - 1).right);
+            for (int i = 1; i < ranges.size(); ++i)
+                assertEquals(ranges.get(i - 1).right, ranges.get(i).left);
+        }
+    }
+
     Token tokenAt(double pos)
     {
         return partitioner.split(minimumToken, minimumToken, pos);

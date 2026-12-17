@@ -204,6 +204,9 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
         int toQuery = command.limits().count() != DataLimits.NO_LIMIT
                       ? command.limits().count() - mergedResultCounter.counted()
                       : command.limits().perPartitionCount();
+        // a GROUP BY without a limit has no number of groups to aim for: ask for as many rows as the read's row limit
+        if (toQuery == DataLimits.NO_LIMIT)
+            toQuery = command.limits().rows();
 
         ColumnFamilyStore.metricsFor(command.metadata().id).shortReadProtectionRequests.mark();
         Tracing.trace("Requesting {} extra rows from {} for short read protection", toQuery, source);
@@ -220,6 +223,17 @@ public class ShortReadPartitionsProtection extends Transformation<UnfilteredRowI
     public boolean rangeExhausted()
     {
         return !partitionsFetched;
+    }
+
+    /**
+     * Returns whether the replica stopped because it reached the limits of the command, so that it may have more data,
+     * including in ranges it didn't get to (see {@code EndpointGroupingCoordinator.EndpointShortReadResponseProtection}).
+     * Unlike {@link DataLimits.Counter#isDone()}, this counts the GROUP BY group that is still open (see
+     * {@link DataLimits#isReplicaExhausted}).
+     */
+    protected boolean replicaReachedLimits()
+    {
+        return !command.limits().isReplicaExhausted(singleResultCounter);
     }
 
     private UnfilteredPartitionIterator makeAndExecuteFetchAdditionalPartitionReadCommand(int toQuery)

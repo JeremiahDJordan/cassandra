@@ -235,6 +235,35 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
     }
 
     /**
+     * Whether {@link #put} applies each update atomically and completes its index transaction before the next write to
+     * the partition: a {@code put} that throws leaves none of the update's rows and deletions and ends the transaction
+     * with {@link UpdateTransaction#abort}, and {@code put} ends the transaction while it holds the lock that
+     * serializes writes to the partition. The secondary index manager then holds the index events of an update until
+     * {@code commit()} and drops them on {@code abort()}; otherwise it delivers them as the update is merged (but see
+     * {@link #appliesUpdatesAtomicallyOnRequest}). An indexer that throws in {@code commit()} misses its event, and the
+     * write fails. The flag is inherited: a subclass that overrides {@link #put}, or a memtable that wraps another one,
+     * must re-evaluate or forward it.
+     */
+    default boolean appliesUpdatesAtomically()
+    {
+        return false;
+    }
+
+    /**
+     * Whether {@link #put} applies an update atomically for the indexers that need it, when its index transaction asks
+     * for that with {@link UpdateTransaction#requiresAtomicApply}. Only asked if {@link #appliesUpdatesAtomically} is
+     * false. For such a transaction, {@code put} merges the update and makes it visible under a partition lock that
+     * every such update takes, calls {@link UpdateTransaction#onAttemptLost} for each merge it doesn't apply and {@link
+     * UpdateTransaction#onApplied} for the one it applies before releasing the lock, and calls neither for an update it
+     * fails to apply. The flag is inherited: once {@code put} has asked and been told true, the held events of an
+     * update that it doesn't report applied are dropped.
+     */
+    default boolean appliesUpdatesAtomicallyOnRequest()
+    {
+        return false;
+    }
+
+    /**
      * Get the partition for the specified key. Returns null if no such partition is present.
      */
     Partition getPartition(DecoratedKey key);
@@ -514,6 +543,16 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
      * is also used to define a shared commit log bound as the upper for this memtable and lower for the next.
      */
     boolean accepts(OpOrder.Group opGroup, CommitLogPosition commitLogPosition);
+
+    /**
+     * Whether the given update has to go to a memtable created now, because it can have columns that were added to
+     * the table (or added and dropped again), or values of types that were altered, after this memtable was created.
+     * Called for every write, see {@code ColumnFamilyStore.switchMemtableIfOutdatedFor}.
+     */
+    default boolean predatesColumnsOf(PartitionUpdate update)
+    {
+        return false;
+    }
 
     /** Approximate commit log lower bound, <= getCommitLogLowerBound, used as a time stamp for ordering */
     CommitLogPosition getApproximateCommitLogLowerBound();

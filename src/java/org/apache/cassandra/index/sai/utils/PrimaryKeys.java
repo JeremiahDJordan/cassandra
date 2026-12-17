@@ -19,8 +19,10 @@ package org.apache.cassandra.index.sai.utils;
 
 import java.util.Comparator;
 import java.util.Iterator;
-import java.util.SortedSet;
+import java.util.Map;
+import java.util.NavigableSet;
 import java.util.concurrent.ConcurrentSkipListMap;
+import javax.annotation.Nullable;
 
 import com.google.common.collect.Iterators;
 
@@ -40,25 +42,12 @@ public class PrimaryKeys implements Iterable<MemoryIndex.PkWithFrequency>
     private static final long MAP_ENTRY_OVERHEAD = 40 + Integer.BYTES;
 
     /**
-     * Comparator for the internal map. It extends the natural {@link PrimaryKey} order with one extra rule:
-     * when a STATIC key and a WIDE key (one with real clustering values) compare as equal via
-     * {@code compareTo} — because {@code hasClustering()} is {@code false} for both — the STATIC key
-     * sorts before the WIDE key. This prevents the two from being treated as duplicates in the map
-     * while leaving the natural ordering used by iterators and {@code skipTo} completely unchanged.
-     * <p>
-     * Static row keys sort before all wide-row keys in the same partition.
+     * Comparator for the internal map: the natural {@link PrimaryKey} order, with a STATIC key before the WIDE keys
+     * (with real clustering values) of its partition, which it compares equal to via {@code compareTo}. This prevents
+     * the two from being treated as duplicates in the map while leaving the natural ordering used by iterators and
+     * {@code skipTo} unchanged.
      */
-    static final Comparator<PrimaryKey> KEY_COMPARATOR = (a, b) -> {
-        int cmp = a.compareTo(b);
-        if (cmp != 0)
-            return cmp;
-        // Break the STATIC-vs-WIDE tie: STATIC < WIDE, STATIC == no-clustering, WIDE == WIDE.
-        if (a.isStaticRow() && b.hasClustering())
-            return -1;
-        if (b.isStaticRow() && a.hasClustering())
-            return 1;
-        return 0;
-    };
+    static final Comparator<PrimaryKey> KEY_COMPARATOR = PrimaryKey.STATIC_BEFORE_ROWS;
 
     private final ConcurrentSkipListMap<PrimaryKey, Integer> keys = new ConcurrentSkipListMap<>(KEY_COMPARATOR);
 
@@ -81,24 +70,62 @@ public class PrimaryKeys implements Iterable<MemoryIndex.PkWithFrequency>
      */
     public long addAndResetFrequency(PrimaryKey key)
     {
-        Object prev = keys.put(key, 1);
-        return prev == null ? MAP_ENTRY_OVERHEAD : 0;
+        return keys.put(key, 1) == null ? MAP_ENTRY_OVERHEAD : 0;
     }
 
     /**
-     * Removes the specified {@link PrimaryKey}.
+     * Removes the specified {@link PrimaryKey}, whatever its frequency.
      *
-     * @param key the key to remove
-     * @return
+     * @param key a primary key
+     * @return the (negative) bytes released if the key was removed, 0 otherwise
      */
     public long remove(PrimaryKey key)
     {
         return keys.remove(key) != null ? -MAP_ENTRY_OVERHEAD : 0;
     }
 
-    public SortedSet<PrimaryKey> keys()
+    /**
+     * Removes an occurrence of the specified {@link PrimaryKey}, decrementing its frequency, and removes the key with
+     * its last occurrence.
+     *
+     * @param key a primary key
+     * @return the (negative) bytes released if the key was removed, 0 otherwise
+     */
+    public long decrementFrequency(PrimaryKey key)
+    {
+        // Compare and set, rather than computeIfPresent, so as not to allocate a capturing lambda per removed term
+        while (true)
+        {
+            Integer frequency = keys.get(key);
+            if (frequency == null)
+                return 0;
+            if (frequency > 1)
+            {
+                if (keys.replace(key, frequency, frequency - 1))
+                    return 0;
+            }
+            else if (keys.remove(key, frequency))
+            {
+                return -MAP_ENTRY_OVERHEAD;
+            }
+        }
+    }
+
+    public NavigableSet<PrimaryKey> keys()
     {
         return keys.keySet();
+    }
+
+    public @Nullable PrimaryKey first()
+    {
+        Map.Entry<PrimaryKey, Integer> entry = keys.firstEntry();
+        return entry == null ? null : entry.getKey();
+    }
+
+    public @Nullable PrimaryKey last()
+    {
+        Map.Entry<PrimaryKey, Integer> entry = keys.lastEntry();
+        return entry == null ? null : entry.getKey();
     }
 
     public int size()

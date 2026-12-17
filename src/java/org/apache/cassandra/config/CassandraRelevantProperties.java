@@ -857,10 +857,9 @@ public enum CassandraRelevantProperties
     SAI_HNSW_VECTOR_CACHE_BYTES("cassandra.sai.vector_search.vector_cache_bytes", String.valueOf(4 * 1024 * 1024)),
 
     /**
-     * If true, a non-initial SAI index build that is stopped always fails by throwing
-     * {@link org.apache.cassandra.db.compaction.CompactionInterruptedException}, instead of possibly returning
-     * normally as if it had completed. Set by processes that rely on a stopped index build failing in order to retry it,
-     * such as CNDB compactors.
+     * Not read: a stopped SAI index build always fails by throwing
+     * {@link org.apache.cassandra.db.compaction.CompactionInterruptedException}. Processes that set it, such as CNDB
+     * compactors, get that behaviour without it.
      */
     SAI_INDEX_BUILD_FAIL_ON_STOP("cassandra.sai.index_build.fail_on_stop", "false"),
 
@@ -1009,6 +1008,15 @@ public enum CassandraRelevantProperties
 
     /** Whether to validate terms that will be SAI indexed at the coordinator */
     SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR("cassandra.sai.validate_max_term_size_at_coordinator"),
+
+    /**
+     * Whether a partial SAI index build (one that doesn't rebuild every index of the table, e.g. the initial build of an
+     * index created on an existing table, or the build of the indexes missing on streamed or imported SSTables)
+     * validates the checksums of the complete per-SSTable components it would otherwise reuse, and if they fail,
+     * rewrites them and rebuilds every index of the SSTable, as Apache Cassandra does (CASSANDRA-18490). On by
+     * default; it reads all the per-SSTable components of every SSTable built.
+     */
+    SAI_VALIDATE_PER_SSTABLE_CHECKSUM_ON_PARTIAL_BUILD("cassandra.sai.validate_per_sstable_checksum_on_partial_build", "true"),
 
     /** Whether to validate terms that will be SAI indexed at the coordinator */
     SAI_VALIDATE_TERMS_AT_COORDINATOR("cassandra.sai.validate_terms_at_coordinator", "true"),

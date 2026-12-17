@@ -285,6 +285,8 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         final boolean[] silentColumnAt;
         Clustering<?> lastClustering;
         boolean populated;
+        // whether rows to fetch were added since the last populate
+        boolean fetchesToPopulate;
 
         PartitionMergeListerner(DecoratedKey partitionKey, List<UnfilteredRowIterator> versions)
         {
@@ -335,6 +337,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
                 {
                     builders.get(i).addToFetch(merged);
                     complete = false;
+                    fetchesToPopulate = true;
                 }
             }
 
@@ -399,17 +402,36 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         public void populate()
         {
             populated = true;
+            fetchesToPopulate = false;
             for (int i = 0; i < sources.size(); i++)
                 builders.get(i).closeOpenMarker(lastClustering);
 
             if (command.rowFilter().hasStaticExpression())
             {
+                fetchWhereOnlyStaticRowIsReturned();
                 fetchWhereStaticRowIsStricter();
                 completeFetchedPartitions();
             }
 
             for (int i = 0; i < sources.size(); i++)
                 originalPartitions.get(i).add(builders.get(i));
+        }
+
+        /**
+         * Fetches the entire partition from each replica that returned it without rows while another replica returned
+         * rows of it. A read that returns static candidates gets a partition without matching rows as its static row
+         * alone from a replica whose static row satisfies a static expression (see ReadCommand#returnsStaticCandidates),
+         * and that replica can still have rows that match with the columns of other replicas, which it would have been
+         * read for in full had it returned nothing.
+         */
+        private void fetchWhereOnlyStaticRowIsReturned()
+        {
+            if (!command.returnsStaticCandidates() || !Iterables.any(builders, builder -> builder.returnedRows))
+                return;
+
+            for (PartitionBuilder builder : builders)
+                if (builder.returnedPartition && !builder.returnedRows)
+                    builder.fetchEntirePartition();
         }
 
         /**
@@ -553,13 +575,21 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         }
 
         /**
-         * Populates the current partition if the first phase discarded it before populate was called: with an
-         * expression on a static column, a replica that didn't return it can have rows that its static row selects.
+         * Populates the current partition if the first phase discarded what it read of it since it was last populated:
+         * with an expression on a static column, a replica that didn't return it can have rows that its static row
+         * selects, and a row to fetch can match once reconciled, such as a row that a replica returned with only
+         * deletions, as a negation selects it, while the replica that has its live data left it out.
          */
         public void populateDiscarded()
         {
-            if (currentListener != null && !currentListener.populated && command.rowFilter().hasStaticExpression())
+            if (currentListener != null
+                && (hasFetchesToPopulate() || (!currentListener.populated && command.rowFilter().hasStaticExpression())))
                 currentListener.populate();
+        }
+
+        public boolean hasFetchesToPopulate()
+        {
+            return currentListener != null && currentListener.fetchesToPopulate;
         }
     }
 
@@ -671,6 +701,8 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
                             // Take the next filtered partition from the merged partition iterator.
                             if (merged.hasNext())
                                 currentRowIterator = merged.next();
+                            else
+                                mergeListener.populateDiscarded();
                         }
 
                         if (currentRowIterator != null)
@@ -686,8 +718,9 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
                                 i++;
                             }
 
-                            // If we actually consumed a row, checkpoint to populate the builders.
-                            if (i > 0)
+                            // If we actually consumed a row, or rows to fetch were found on the way, checkpoint to
+                            // populate the builders.
+                            if (i > 0 || mergeListener.hasFetchesToPopulate())
                                 mergeListener.populate();
                         }
                     }
@@ -723,9 +756,6 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
     private class CompleteRows
     {
         private final DataLimits.Counter counter;
-        // the partition-level (static and partition key) and row-level parts of the row filter, as RowFilter#filter does
-        private final RowFilter.FilterElement partitionLevelFilter;
-        private final RowFilter.FilterElement rowLevelFilter;
         private final boolean filtersRows;
 
         private DecoratedKey partitionKey;
@@ -740,11 +770,8 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         private CompleteRows(DataLimits.Counter counter)
         {
             this.counter = counter;
-            RowFilter rowFilter = command.rowFilter();
             // key columns are immutable and never need to participate in replica filtering
-            this.filtersRows = rowFilter.hasNonKeyExpression();
-            this.partitionLevelFilter = rowFilter.root().partitionLevelTree();
-            this.rowLevelFilter = rowFilter.root().rowLevelTree();
+            this.filtersRows = command.rowFilter().hasNonKeyExpression();
         }
 
         private void startPartition(DecoratedKey key)
@@ -823,15 +850,12 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
             if (!filtersRows)
                 return true;
 
-            TableMetadata metadata = command.metadata();
-            long nowInSec = command.nowInSec();
-            if (!partitionLevelFilter.isSatisfiedBy(metadata, partitionKey, staticRow, nowInSec))
-                return false;
-
-            // a partition without rows is dropped if the filter has row-level expressions
+            // the whole tree, with the values of static columns from the static row, as RowFilter#filter does for a
+            // disjunction of static and other columns; a partition without rows matches if its static row alone does
+            RowFilter.FilterElement filter = command.rowFilter().root();
             return row == null
-                   ? rowLevelFilter.isEmpty()
-                   : rowLevelFilter.isSatisfiedBy(metadata, partitionKey, row, nowInSec);
+                   ? filter.isSatisfiedByStaticRow(command.metadata(), partitionKey, staticRow, command.nowInSec())
+                   : filter.isSatisfiedBy(command.metadata(), partitionKey, row, staticRow, command.nowInSec());
         }
     }
 
@@ -853,6 +877,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
         private boolean unresolvedStatic = false;
         private ReadResponse fetched;
         private final boolean returnedPartition;
+        private boolean returnedRows;
 
         private PartitionBuilder(DecoratedKey key, Replica source, RegularAndStaticColumns columns, EncodingStats stats, boolean returned)
         {
@@ -885,6 +910,7 @@ public class ReplicaFilteringProtection<E extends Endpoints<E>>
             }
             else
             {
+                returnedRows = true;
                 addReopenMarker();
                 contents.add(row);
             }

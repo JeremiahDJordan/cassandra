@@ -25,7 +25,6 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
-import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SAITester;
@@ -211,6 +210,24 @@ public class FilterThenSortBoundsTest extends SAITester
     }
 
     @Test
+    public void testSwitchCountsTheRowsOfWholePartitionKeys()
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, num int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(num) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, s) VALUES (0, 0)");
+        for (int ck = 0; ck < 5; ck++)
+            execute("INSERT INTO %s (pk, ck, num) VALUES (0, ?, ?)", ck, ck);
+        String query = "SELECT pk, ck FROM %s WHERE s = 0 ORDER BY num LIMIT 2" + FILTER_THEN_SORT;
+
+        // one matching key, of the static row, which stands for the 5 rows of its partition
+        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(5);
+        assertSwitch(false, query, row(0, 0), row(0, 1));
+        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(4);
+        assertSwitch(true, query, row(0, 0), row(0, 1));
+    }
+
+    @Test
     public void testSwitchKeepsRestrictionOnOrderingColumn()
     {
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, val int, num int)");
@@ -303,10 +320,8 @@ public class FilterThenSortBoundsTest extends SAITester
         Injections.Counter skips = timeOutAt(newInvokePoint().onClass(StorageAttachedIndexSearcher.ScoreOrderedResultRetriever.class)
                                                              .onMethod("isInRange"));
 
-        // the ordered scan returns the 6 keys of partition 1 first; a single partition read reports the aborted local
-        // read as a failure
-        assertThatThrownBy(() -> execute("SELECT pk, ck FROM %s WHERE pk = 0 AND val = 0 ORDER BY str_val LIMIT 3" + SORT_THEN_FILTER))
-        .isInstanceOf(ReadFailureException.class);
+        // the ordered scan returns the 6 keys of partition 1 first
+        assertTimesOut("SELECT pk, ck FROM %s WHERE pk = 0 AND val = 0 ORDER BY str_val LIMIT 3" + SORT_THEN_FILTER);
         assertThat(skips.get()).isLessThan(6);
     }
 

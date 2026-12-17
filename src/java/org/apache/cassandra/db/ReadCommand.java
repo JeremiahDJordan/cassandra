@@ -20,7 +20,9 @@ package org.apache.cassandra.db;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -29,6 +31,7 @@ import java.util.function.LongPredicate;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 import javax.annotation.Nullable;
 
@@ -59,6 +62,7 @@ import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
+import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.LocalReadSizeTooLargeException;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
@@ -75,6 +79,7 @@ import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Rows;
+import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.transform.RTBoundCloser;
@@ -84,8 +89,10 @@ import org.apache.cassandra.db.transform.StoppingTransformation;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.exceptions.UnknownIndexException;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -131,6 +138,17 @@ public abstract class ReadCommand extends AbstractReadQuery
     protected static final Logger logger = LoggerFactory.getLogger(ReadCommand.class);
     public static final IVersionedSerializer<ReadCommand> serializer = new Serializer();
 
+    /**
+     * The key of the custom message parameter that coordinators add to the reads that return static candidates (see
+     * {@link #returnsStaticCandidates()}), to tell the replicas that the coordinator filters the reconciled rows and
+     * counts those partitions as the replicas do, so that the replicas can return them (see
+     * {@link ReadCommandVerbHandler#coordinatorAsksForStaticCandidates}). Nodes that don't know it ignore it.
+     */
+    public static final String STATIC_CANDIDATES_PARAM = "ds.static.candidates";
+    private static final byte[] STATIC_CANDIDATES_PARAM_VALUE = { 1 };
+    private static final Map<String, byte[]> STATIC_CANDIDATES_PARAMS =
+        Collections.singletonMap(STATIC_CANDIDATES_PARAM, STATIC_CANDIDATES_PARAM_VALUE);
+
     // Expose the active command running so transitive calls can lookup this command.
     // This is useful for a few reasons, but mainly because the CQL query is here.
     private static final FastThreadLocal<ReadCommand> COMMAND = new FastThreadLocal<>();
@@ -143,6 +161,21 @@ public abstract class ReadCommand extends AbstractReadQuery
     private int digestVersion;
 
     private boolean trackWarnings;
+
+    /**
+     * Whether this replica must not return static candidates (see {@link #returnsStaticCandidates()}), because the
+     * coordinator doesn't ask for them. This isn't serialized: commands received from other nodes have it until
+     * {@link ReadCommandVerbHandler} finds that their coordinator asks for them.
+     */
+    private boolean staticCandidatesWithheld;
+
+    /**
+     * Whether this node is missing an index that this command was built with: the index the command names, an index its
+     * hints include, or an index for an expression of its row filter that only an index can evaluate (see
+     * {@link RowFilter#hasIndexOnlyOperator()}).
+     * This isn't serialized: {@link Serializer#deserialize} sets it.
+     */
+    private boolean missingIndex;
 
     protected final DataRange dataRange;
 
@@ -305,6 +338,46 @@ public abstract class ReadCommand extends AbstractReadQuery
     public boolean isTrackingWarnings()
     {
         return trackWarnings;
+    }
+
+    /**
+     * Stops this replica from returning static candidates, because the coordinator that sent the command doesn't ask
+     * for them.
+     */
+    public void withholdStaticCandidates()
+    {
+        staticCandidatesWithheld = true;
+    }
+
+    /**
+     * Lets this replica return static candidates, because the coordinator that sent the command asks for them.
+     */
+    public void allowStaticCandidates()
+    {
+        staticCandidatesWithheld = false;
+    }
+
+    /**
+     * Returns whether this read returns, from each replica, the partitions without matching rows whose static row
+     * satisfies a static expression, as their static row alone, and counts them as rows in its limits (see
+     * {@link RowFilter#canReturnStaticCandidates()}). Reads with an index query plan don't. The coordinator of such a
+     * read asks the replicas for them with {@link #STATIC_CANDIDATES_PARAM}, filters the reconciled rows, counts those
+     * partitions in each replica's response as the replica does, and asks a replica that stopped at its limit for more,
+     * also when it reads a single replica; replicas that don't know the parameter filter strictly, and return none.
+     * Those partitions have no rows, so the responses of single-partition reads can be compared by digest.
+     */
+    public boolean returnsStaticCandidates()
+    {
+        return indexQueryPlan == null && !staticCandidatesWithheld && rowFilter().canReturnStaticCandidates();
+    }
+
+    /**
+     * Whether the limits of this read count a partition with only a static row as a row: if the read selects full
+     * partitions, or if it returns static candidates.
+     */
+    public boolean countsPartitionsWithOnlyStaticData()
+    {
+        return selectsFullPartition() || returnsStaticCandidates();
     }
 
     /**
@@ -488,7 +561,7 @@ public abstract class ReadCommand extends AbstractReadQuery
     
     public DataLimits.Counter createLimitedCounter(boolean assumeLiveData)
     {
-        return limits().newCounter(nowInSec(), assumeLiveData, selectsFullPartition(), metadata().enforceStrictLiveness()).onlyCount();
+        return limits().newCounter(nowInSec(), assumeLiveData, countsPartitionsWithOnlyStaticData(), metadata().enforceStrictLiveness()).onlyCount();
     }
 
     public DataLimits.Counter createUnlimitedCounter(boolean assumeLiveData)
@@ -567,6 +640,12 @@ public abstract class ReadCommand extends AbstractReadQuery
                                             .map(i -> i.getIndexMetadata().name)
                                             .collect(Collectors.joining(",")));
             }
+            // a read must use all its included indexes, and other indexes may evaluate it differently
+            else if (rowFilter().indexHints.includesUnknownIndex
+                     || (missingIndex ? rowFilter().hasIndexOnlyOperator() : rowFilter().requiresIndex()))
+            {
+                throw new IndexNotAvailableException(metadata());
+            }
 
             Context context = Context.from(this);
 
@@ -591,7 +670,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                 iterator = withQueryCancellation(iterator);
                 iterator = withReadObserver(iterator);
                 iterator = RTBoundValidator.validate(withoutPurgeableTombstones(iterator, cfs, executionController), Stage.PURGED, false);
-                iterator = withMetricsRecording(iterator, cfs.metric, startTimeNanos);
+                iterator = withMetricsRecording(iterator, cfs.metric, startTimeNanos, executionController);
                 if (executionInfo != null)
                     iterator = executionInfo.countFetched(iterator, nowInSec());
 
@@ -605,7 +684,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                  * would be more efficient (the sooner we discard stuff we know we don't care, the less useless
                  * processing we do on it).
                  */
-                iterator = filter.filter(iterator, nowInSec());
+                iterator = filter.filter(iterator, nowInSec(), returnsStaticCandidates());
 
                 // GROUP BY limits can read a row that they don't return, RTBoundCloser needs to know about it
                 RTBoundCloser.LastReadRow lastReadRow = null;
@@ -622,7 +701,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                 if (executionController.isTrackingRepairedStatus())
                 {
                     DataLimits.Counter limit =
-                    limits().newCounter(nowInSec(), false, selectsFullPartition(), metadata().enforceStrictLiveness());
+                    limits().newCounter(nowInSec(), false, countsPartitionsWithOnlyStaticData(), metadata().enforceStrictLiveness());
                     iterator = limit.applyTo(iterator);
                     // ensure that a consistent amount of repaired data is read on each replica. This causes silent
                     // overreading from the repaired data set, up to limits(). The extra data is not visible to
@@ -631,7 +710,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                 }
                 else
                 {
-                    iterator = limits().filter(iterator, nowInSec(), selectsFullPartition());
+                    iterator = limits().filter(iterator, nowInSec(), countsPartitionsWithOnlyStaticData());
                 }
 
                 // because of the above, we need to append an artifical end bound if the source iterator was stopped short by a counter.
@@ -750,12 +829,49 @@ public abstract class ReadCommand extends AbstractReadQuery
     }
 
     /**
+     * The number of tombstones that the read counts for a row, static or not, or a range tombstone marker
+     * ({@link #withMetricsRecording}): one for each cell of a row that isn't live, or, for a row without such cells and
+     * without live data, one for its deletion or expired primary key liveness; one for a marker.
+     */
+    public static int countedTombstones(Unfiltered unfiltered, long nowInSec, boolean enforceStrictLiveness)
+    {
+        if (!unfiltered.isRow())
+            return 1;
+
+        Row row = (Row) unfiltered;
+        return countedRowTombstones(row, nowInSec, row.hasLiveData(nowInSec, enforceStrictLiveness));
+    }
+
+    private static int countedRowTombstones(Row row, long nowInSec, boolean hasLiveData)
+    {
+        int tombstones = 0;
+        for (Cell<?> cell : row.cells())
+            if (!cell.isLive(nowInSec))
+                tombstones++;
+
+        // a row without tombstone cells counts one for its primary key deletion
+        if (tombstones == 0
+            && !hasLiveData
+            && !row.primaryKeyLivenessInfo().isLive(nowInSec)
+            && row.hasDeletion(nowInSec))
+            tombstones = 1;
+
+        return tombstones;
+    }
+
+    /**
      * Wraps the provided iterator so that metrics on what is scanned by the command are recorded.
      * This also log warning/trow TombstoneOverwhelmingException if appropriate.
+     * <p>
+     * It also counts the tombstones that an index searcher scans and doesn't return
+     * ({@link ReadExecutionController#scannedTombstones()}), so that the thresholds and metrics see one total.
      */
-    private UnfilteredPartitionIterator withMetricsRecording(UnfilteredPartitionIterator iter, final TableMetrics metric, final long startTimeNanos)
+    private UnfilteredPartitionIterator withMetricsRecording(UnfilteredPartitionIterator iter,
+                                                             final TableMetrics metric,
+                                                             final long startTimeNanos,
+                                                             ReadExecutionController executionController)
     {
-        class MetricRecording extends Transformation<UnfilteredRowIterator>
+        class MetricRecording extends Transformation<UnfilteredRowIterator> implements ReadExecutionController.ScannedTombstones
         {
             private final boolean enforceStrictLiveness = metadata().enforceStrictLiveness();
 
@@ -765,6 +881,12 @@ public abstract class ReadCommand extends AbstractReadQuery
             private long lastReportedTombstones = 0;
 
             private DecoratedKey currentKey;
+            private boolean inPartition;
+
+            // tombstones dropped by the searcher for a partition the read hasn't seen yet: reported with that
+            // partition if the searcher returns it, otherwise on their own
+            private DecoratedKey droppedKey;
+            private long droppedTombstones;
 
             private Threshold.GuardedCounter createTombstoneCounter()
             {
@@ -777,12 +899,27 @@ public abstract class ReadCommand extends AbstractReadQuery
             private MetricRecording()
             {
                 recordReadRequest(metric);
+                executionController.setScannedTombstones(this);
             }
 
             @Override
             public UnfilteredRowIterator applyToPartition(UnfilteredRowIterator iter)
             {
+                if (droppedKey != null)
+                {
+                    if (droppedKey.equals(iter.partitionKey()))
+                    {
+                        // dropped before the searcher returned the partition: reported with it
+                        droppedKey = null;
+                        droppedTombstones = 0;
+                    }
+                    else
+                    {
+                        reportDropped();
+                    }
+                }
                 currentKey = iter.partitionKey();
+                inPartition = true;
                 return Transformation.apply(iter, this);
             }
 
@@ -795,25 +932,13 @@ public abstract class ReadCommand extends AbstractReadQuery
             @Override
             public Row applyToRow(Row row)
             {
-                boolean hasTombstones = false;
-                for (Cell<?> cell : row.cells())
-                {
-                    if (!cell.isLive(ReadCommand.this.nowInSec()))
-                    {
-                        countTombstone(row.clustering());
-                        hasTombstones = true; // allows to avoid counting an extra tombstone if the whole row expired
-                    }
-                }
+                boolean hasLiveData = row.hasLiveData(ReadCommand.this.nowInSec(), enforceStrictLiveness);
+                int rowTombstones = countedRowTombstones(row, ReadCommand.this.nowInSec(), hasLiveData);
+                for (int i = 0; i < rowTombstones; i++)
+                    countTombstone(currentKey, row.clustering());
 
-                if (row.hasLiveData(ReadCommand.this.nowInSec(), enforceStrictLiveness))
+                if (hasLiveData)
                     ++liveRows;
-                else if (!row.primaryKeyLivenessInfo().isLive(ReadCommand.this.nowInSec())
-                        && row.hasDeletion(ReadCommand.this.nowInSec())
-                        && !hasTombstones)
-                {
-                    // We're counting primary key deletions only here.
-                    countTombstone(row.clustering());
-                }
 
                 return row;
             }
@@ -821,11 +946,42 @@ public abstract class ReadCommand extends AbstractReadQuery
             @Override
             public RangeTombstoneMarker applyToMarker(RangeTombstoneMarker marker)
             {
-                countTombstone(marker.clustering());
+                countTombstone(currentKey, marker.clustering());
                 return marker;
             }
 
-            private void countTombstone(ClusteringPrefix<?> clustering)
+            @Override
+            public void countDropped(DecoratedKey partitionKey, Unfiltered dropped)
+            {
+                int droppedNow = countedTombstones(dropped, ReadCommand.this.nowInSec(), enforceStrictLiveness);
+                if (droppedNow == 0)
+                    return;
+
+                if (!inPartition || !partitionKey.equals(currentKey))
+                {
+                    if (droppedKey != null && !droppedKey.equals(partitionKey))
+                        reportDropped();
+                    droppedKey = partitionKey;
+                    droppedTombstones += droppedNow;
+                }
+                for (int i = 0; i < droppedNow; i++)
+                    countTombstone(partitionKey, dropped.clustering());
+            }
+
+            @Override
+            public void checkHeld(DecoratedKey partitionKey, Unfiltered held, long heldTombstones)
+            {
+                try
+                {
+                    tombstones.checkIncrement(heldTombstones);
+                }
+                catch (InvalidRequestException e)
+                {
+                    throw failOnTombstones(partitionKey, held.clustering());
+                }
+            }
+
+            private void countTombstone(DecoratedKey partitionKey, ClusteringPrefix<?> clustering)
             {
                 try
                 {
@@ -833,20 +989,38 @@ public abstract class ReadCommand extends AbstractReadQuery
                 }
                 catch (InvalidRequestException e)
                 {
-                    metric.tombstoneFailures.inc();
-                    throw new TombstoneOverwhelmingException(tombstones.get(),
-                                                             ReadCommand.this.toCQLString(Redaction.REDACT),
-                                                             ReadCommand.this.metadata(),
-                                                             currentKey,
-                                                             clustering);
+                    throw failOnTombstones(partitionKey, clustering);
                 }
+            }
+
+            private TombstoneOverwhelmingException failOnTombstones(DecoratedKey partitionKey, ClusteringPrefix<?> clustering)
+            {
+                metric.tombstoneFailures.inc();
+                return new TombstoneOverwhelmingException(tombstones.get(),
+                                                          ReadCommand.this.toCQLString(Redaction.REDACT),
+                                                          ReadCommand.this.metadata(),
+                                                          partitionKey,
+                                                          clustering);
+            }
+
+            /**
+             * Reports the tombstones that the searcher dropped of a partition that it didn't return.
+             */
+            private void reportDropped()
+            {
+                if (droppedTombstones > 0)
+                    metric.topReadPartitionTombstoneCount.addSample(droppedKey.getKey(), droppedTombstones);
+                lastReportedTombstones += droppedTombstones;
+                droppedKey = null;
+                droppedTombstones = 0;
             }
 
             @Override
             protected void onPartitionClose()
             {
                 int lr = liveRows - lastReportedLiveRows;
-                long ts = tombstones.get() - lastReportedTombstones;
+                // what was dropped of another partition meanwhile is that partition's
+                long ts = tombstones.get() - droppedTombstones - lastReportedTombstones;
 
                 if (lr > 0)
                     metric.topReadPartitionRowCount.addSample(currentKey.getKey(), lr);
@@ -855,12 +1029,16 @@ public abstract class ReadCommand extends AbstractReadQuery
                     metric.topReadPartitionTombstoneCount.addSample(currentKey.getKey(), ts);
 
                 lastReportedLiveRows = liveRows;
-                lastReportedTombstones = tombstones.get();
+                lastReportedTombstones = tombstones.get() - droppedTombstones;
+                inPartition = false;
             }
 
             @Override
             public void onClose()
             {
+                if (droppedKey != null)
+                    reportDropped();
+
                 recordReadLatency(metric, nanoTime() - startTimeNanos);
 
                 metric.incLiveRows(liveRows);
@@ -1065,10 +1243,26 @@ public abstract class ReadCommand extends AbstractReadQuery
         if (trackRepairedData)
             flags.add(MessageFlag.TRACK_REPAIRED_DATA);
 
-        return Message.outWithFlags(verb(),
-                                    this,
-                                    requestTime,
-                                    flags);
+        Message<ReadCommand> message = Message.outWithFlags(verb(),
+                                                            this,
+                                                            requestTime,
+                                                            flags);
+        return returnsStaticCandidates() ? withStaticCandidatesParam(message) : message;
+    }
+
+    /**
+     * Adds {@link #STATIC_CANDIDATES_PARAM} to the custom parameters of the given message, to ask the replicas for the
+     * static candidates of the read (see {@link ReadCommandVerbHandler#coordinatorAsksForStaticCandidates}).
+     */
+    private static Message<ReadCommand> withStaticCandidatesParam(Message<ReadCommand> message)
+    {
+        Map<String, byte[]> existing = message.header.customParams();
+        if (existing == null || existing.isEmpty())
+            return message.withParam(ParamType.CUSTOM_MAP, STATIC_CANDIDATES_PARAMS);
+
+        Map<String, byte[]> customParams = new HashMap<>(existing);
+        customParams.putAll(STATIC_CANDIDATES_PARAMS);
+        return message.withParam(ParamType.CUSTOM_MAP, customParams);
     }
 
     protected abstract boolean intersects(SSTableReader sstable);
@@ -1233,28 +1427,50 @@ public abstract class ReadCommand extends AbstractReadQuery
                                                                      ColumnFamilyStore cfs,
                                                                      ReadExecutionController controller)
     {
-        class WithoutPurgeableTombstones extends PurgeFunction
+        return Transformation.apply(iterator, new WithoutPurgeableTombstones(cfs, controller));
+    }
+
+    /**
+     * The purge of {@link #withoutPurgeableTombstones} for one partition at a time, for an index searcher that holds,
+     * drops or counts deletions before the read's own purge: a tombstone the read would purge isn't one it would count.
+     * It must be created before the read starts. The function returns {@code null}, after closing the partition, if
+     * nothing is left of it.
+     */
+    public UnaryOperator<UnfilteredRowIterator> partitionPurger(ColumnFamilyStore cfs, ReadExecutionController controller)
+    {
+        WithoutPurgeableTombstones purge = new WithoutPurgeableTombstones(cfs, controller);
+        return purge::applyToPartition;
+    }
+
+    private class WithoutPurgeableTombstones extends PurgeFunction
+    {
+        private final ReadExecutionController controller;
+
+        private WithoutPurgeableTombstones(ColumnFamilyStore cfs, ReadExecutionController controller)
         {
-            public WithoutPurgeableTombstones()
-            {
-                super(nowInSec(), cfs.gcBefore(nowInSec()), controller.oldestUnrepairedTombstone(),
-                      cfs.onlyPurgeRepairedTombstones(),
-                      iterator.metadata().enforceStrictLiveness());
-            }
-
-            // Index searches, and writes to the memtables the read opened, lower the controller's value after this is created
-            @Override
-            protected long oldestUnrepairedTombstone()
-            {
-                return controller.oldestUnrepairedTombstone();
-            }
-
-            protected LongPredicate getPurgeEvaluator()
-            {
-                return time -> true;
-            }
+            super(nowInSec(), cfs.gcBefore(nowInSec()), controller.oldestUnrepairedTombstone(),
+                  cfs.onlyPurgeRepairedTombstones(),
+                  metadata().enforceStrictLiveness());
+            this.controller = controller;
         }
-        return Transformation.apply(iterator, new WithoutPurgeableTombstones());
+
+        // Index searches, and writes to the memtables the read opened, lower the controller's value after this is created
+        @Override
+        protected long oldestUnrepairedTombstone()
+        {
+            return controller.oldestUnrepairedTombstone();
+        }
+
+        protected LongPredicate getPurgeEvaluator()
+        {
+            return time -> true;
+        }
+
+        @Override
+        protected UnfilteredRowIterator applyToPartition(UnfilteredRowIterator partition)
+        {
+            return super.applyToPartition(partition);
+        }
     }
 
     /**
@@ -1561,19 +1777,83 @@ public abstract class ReadCommand extends AbstractReadQuery
             DataLimits limits = DataLimits.serializer.deserialize(in, version,  metadata);
 
             Index.QueryPlan indexQueryPlan = null;
-            if (hasIndex)
+            IndexMetadata index = hasIndex ? deserializeIndexMetadata(in, version, metadata) : null;
+            boolean missingIndex = rowFilter.indexHints.includesUnknownIndex;
+            if (hasIndex && !missingIndex)
             {
-                IndexMetadata index = deserializeIndexMetadata(in, version, metadata);
-                if (index != null)
+                SecondaryIndexManager indexManager = Keyspace.openAndGetStore(metadata).indexManager;
+                Index.Group indexGroup = index == null ? null : indexManager.getIndexGroup(index);
+                // a plan without the index of an expression that only an index can evaluate would drop the expression,
+                // or fail to order by it
+                if (indexGroup == null || !hasIndexesForIndexOnlyExpressions(rowFilter, indexManager, indexGroup))
                 {
-                    Index.Group indexGroup = Keyspace.openAndGetStore(metadata).indexManager.getIndexGroup(index);
-                    if (indexGroup != null)
-                        indexQueryPlan = indexGroup.queryPlanFor(rowFilter);
+                    missingIndex = true;
+                }
+                else
+                {
+                    indexQueryPlan = indexGroup.queryPlanFor(rowFilter);
+                    if (indexQueryPlan != null && !evaluatesIndexOnlyExpressions(indexQueryPlan, rowFilter, indexGroup))
+                    {
+                        indexQueryPlan = null;
+                        missingIndex = true;
+                    }
                 }
             }
 
-            return kind.selectionDeserializer.deserialize(in, version, isDigest, digestVersion, acceptsTransient, 
-                                                          metadata, nowInSec, columnFilter, rowFilter, limits, indexQueryPlan);
+            ReadCommand command = kind.selectionDeserializer.deserialize(in, version, isDigest, digestVersion, acceptsTransient,
+                                                                         metadata, nowInSec, columnFilter, rowFilter, limits, indexQueryPlan);
+            command.withholdStaticCandidates();
+            command.missingIndex = missingIndex;
+            return command;
+        }
+
+        private static boolean hasIndexesForIndexOnlyExpressions(RowFilter rowFilter, SecondaryIndexManager indexManager, Index.Group indexGroup)
+        {
+            for (RowFilter.Expression expression : rowFilter.expressions())
+            {
+                if (!expression.hasIndexOnlyOperator())
+                    continue;
+
+                // the plan of the named index's group orders the results, so that group must have an index for it
+                boolean hasIndex = expression.isOrderingExpression()
+                                   ? hasIndexInGroup(indexGroup, expression, rowFilter.indexHints)
+                                   : indexManager.getBestIndexFor(expression, rowFilter.indexHints, Index.class).isPresent();
+                if (!hasIndex)
+                    return false;
+            }
+            return true;
+        }
+
+        /**
+         * Whether the plan can evaluate each ":" expression: one it leaves to the row filter if the expression it leaves
+         * has an analyzer, and any other with an index of the plan's group.
+         */
+        private static boolean evaluatesIndexOnlyExpressions(Index.QueryPlan plan, RowFilter rowFilter, Index.Group indexGroup)
+        {
+            List<RowFilter.Expression> postIndexExpressions = plan.postIndexQueryFilter().expressions();
+            for (RowFilter.Expression expression : rowFilter.expressions())
+            {
+                if (!expression.hasIndexOnlyOperator() || expression.isOrderingExpression())
+                    continue;
+
+                int residual = postIndexExpressions.indexOf(expression);
+                boolean evaluated = residual >= 0
+                                    ? !postIndexExpressions.get(residual).requiresIndex()
+                                    : hasIndexInGroup(indexGroup, expression, rowFilter.indexHints);
+                if (!evaluated)
+                    return false;
+            }
+            return true;
+        }
+
+        private static boolean hasIndexInGroup(Index.Group indexGroup, RowFilter.Expression expression, IndexHints hints)
+        {
+            for (Index index : indexGroup.getIndexes())
+            {
+                if (!hints.excludes(index) && index.supportsExpression(expression))
+                    return true;
+            }
+            return false;
         }
 
         /**
@@ -1591,7 +1871,8 @@ public abstract class ReadCommand extends AbstractReadQuery
                 logger.info("Couldn't find a defined index on {}.{} with the id {}. " +
                             "If an index was just created, this is likely due to the schema not " +
                             "being fully propagated. Local read will proceed without using the " +
-                            "index. Please wait for schema agreement after index creation.",
+                            "index, or fail as index not available if one of its expressions needs " +
+                            "the index. Please wait for schema agreement after index creation.",
                             metadata.keyspace, metadata.name, e.indexId);
                 return null;
             }

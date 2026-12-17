@@ -37,7 +37,9 @@ import org.apache.cassandra.db.SchemaCQLHelper;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.ViewMetadata;
 import org.apache.cassandra.serializers.SimpleDateSerializer;
 import org.apache.cassandra.serializers.TimeSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -644,6 +646,32 @@ public class ViewSchemaTest extends ViewAbstractTest
     }
 
     @Test
+    public void testCreateMVWithFilteringOnNonPkVectorColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v vector<float, 2>)");
+
+        String createView = "CREATE MATERIALIZED VIEW " + keyspace() + ".mv AS SELECT * FROM %s " +
+                            "WHERE k IS NOT NULL AND v = [1.0, 2.0] PRIMARY KEY (k, v)";
+        assertInvalidMessage("Non-primary key columns can only be restricted with 'IS NOT NULL'", createView);
+
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        assertInvalidMessage("Non-primary key columns can only be restricted with 'IS NOT NULL'", createView);
+    }
+
+    @Test
+    public void testCreateMVWithIndexRestrictions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+
+        String createView = "CREATE MATERIALIZED VIEW " + keyspace() + ".mv AS SELECT * FROM %s " +
+                            "WHERE k IS NOT NULL AND v IS NOT NULL AND ";
+        assertInvalidThrow(InvalidRequestException.class, createView + "v : 'a' PRIMARY KEY (v, k)");
+
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        assertInvalidThrow(InvalidRequestException.class, createView + "v : 'a' PRIMARY KEY (v, k)");
+    }
+
+    @Test
     public void testViewTokenRestrictions() throws Throwable
     {
         createTable("CREATE TABLE %s (a int, b int, c int, d int, PRIMARY KEY(a))");
@@ -840,6 +868,18 @@ public class ViewSchemaTest extends ViewAbstractTest
         testViewMetadataCQL(createBase,
                             createView,
                             expectedViewSnapshot);
+    }
+
+    @Test
+    public void testNotInRestrictionsReloaded() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+        String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
+                                 "WHERE k IS NOT NULL AND c IS NOT NULL AND c NOT IN (1, 2) AND (c) NOT IN ((3)) PRIMARY KEY (c, k)");
+
+        // the view as a restart reads it from the schema tables
+        ViewMetadata reloaded = SchemaKeyspace.fetchNonSystemKeyspaces().getNullable(keyspace()).views.getNullable(view);
+        Assert.assertEquals("k IS NOT NULL AND c IS NOT NULL AND c NOT IN (1, 2) AND (c) NOT IN ((3))", reloaded.whereClause.toCQLString());
     }
 
     @Test

@@ -32,6 +32,7 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.context.CounterContext;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.CounterColumnType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.MapType;
@@ -252,6 +253,22 @@ public class TrieBackedRowTest
     private final ColumnMetadata sMetadata = complexMetadata.getColumn(ByteBufferUtil.bytes("s"));
     private final ColumnMetadata mMetadata = complexMetadata.getColumn(ByteBufferUtil.bytes("m"));
 
+    /// Filtering for a dropped column removes the column's cells older than the drop and keeps the newer ones.
+    @Test
+    public void testFilterDroppedColumn()
+    {
+        Cell<?> older = BufferCell.live(mMetadata, 10, ByteBufferUtil.bytes("a"), CellPath.create(ByteBufferUtil.bytes(1)));
+        Cell<?> newer = BufferCell.live(mMetadata, 30, ByteBufferUtil.bytes("b"), CellPath.create(ByteBufferUtil.bytes(2)));
+        TrieBackedRow.Builder builder = new TrieBackedRow.Builder(complexMetadata.regularColumns());
+        builder.newRow(Util.clustering(complexMetadata.comparator, 1));
+        builder.addCell(older);
+        builder.addCell(newer);
+        TableMetadata dropped = complexMetadata.unbuild().recordColumnDrop(mMetadata, 20).build();
+
+        Row filtered = builder.build().filter(ColumnFilter.all(complexMetadata), dropped);
+        assertEquals(List.of(newer), cells(filtered.getComplexColumnData(mMetadata)));
+    }
+
     /// Updating the timestamps makes deletions with the same local deletion time equal, which removes the boundaries
     /// between them (e.g. between the row deletion and a complex column deletion). This must not leave invalid complex
     /// columns in the updated row.
@@ -376,6 +393,36 @@ public class TrieBackedRowTest
     {
         DeletionTime rowDeletion = row.deletion().time();
         return ccd != null && ccd.complexDeletion().supersedes(rowDeletion) ? ccd.complexDeletion() : rowDeletion;
+    }
+
+    @Test
+    public void testPurgeOfEveryCellOfComplexColumnLeavesNoEmptyColumn()
+    {
+        long nowInSec = FBUtilities.nowInSeconds();
+        Row.Builder builder = new TrieBackedRow.Builder(complexMetadata.regularColumns());
+        builder.newRow(Util.clustering(complexMetadata.comparator, 1));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(10, nowInSec));
+        builder.addCell(BufferCell.live(vMetadata, 10, ByteBufferUtil.bytes(1)));
+        builder.addCell(BufferCell.tombstone(mMetadata, 10, nowInSec - 7200, CellPath.create(ByteBufferUtil.bytes(1))));
+        Row purged = builder.build().purge((timestamp, localDeletionTime) -> localDeletionTime < nowInSec - 3600, nowInSec, false);
+        assertEquals(1, purged.columnCount());
+        assertEquals(List.of(vMetadata), Lists.newArrayList(purged.columns()));
+    }
+
+    @Test
+    public void testPurgeOfEveryCellOfComplexColumnKeepsItsDeletion()
+    {
+        long nowInSec = FBUtilities.nowInSeconds();
+        Row.Builder builder = new TrieBackedRow.Builder(complexMetadata.regularColumns());
+        builder.newRow(Util.clustering(complexMetadata.comparator, 1));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(10, nowInSec));
+        builder.addCell(BufferCell.live(vMetadata, 10, ByteBufferUtil.bytes(1)));
+        builder.addComplexDeletion(mMetadata, DeletionTime.build(5, nowInSec));
+        builder.addCell(BufferCell.tombstone(mMetadata, 10, nowInSec - 7200, CellPath.create(ByteBufferUtil.bytes(1))));
+        Row purged = builder.build().purge((timestamp, localDeletionTime) -> localDeletionTime < nowInSec - 3600, nowInSec, false);
+        assertEquals(2, purged.columnCount());
+        assertEquals(List.of(vMetadata, mMetadata), Lists.newArrayList(purged.columns()));
+        assertEquals(DeletionTime.build(5, nowInSec), purged.getComplexColumnData(mMetadata).complexDeletion());
     }
 
     private static List<Cell<?>> cells(ComplexColumnData ccd)
