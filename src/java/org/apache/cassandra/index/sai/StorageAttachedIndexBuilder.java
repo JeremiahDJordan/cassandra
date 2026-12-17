@@ -1034,7 +1034,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         // The key reader already knows the data position of each partition. Looking it up with sstable#getPosition would
         // read the key of partitions without a row index entry (BTI) from the data file through the chunk cache, which a
         // scan must not populate.
-        try (KeyReader keys = sstable.keyReader())
+        try (KeyReader keys = sstable.keyReaderForScan())
         {
             while (!keys.isExhausted())
             {
@@ -1095,7 +1095,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
 
         OnDiskFormat format = components.onDiskFormat();
         PrimaryKey.Factory keyFactory = format.newPrimaryKeyFactory(metadata.comparator);
-        try (KeyReader keys = sstable.keyReader();
+        try (KeyReader keys = sstable.keyReaderForScan();
              PrimaryKeyMap.Factory mapFactory = format.newPrimaryKeyMapFactory(components, keyFactory, sstable);
              PrimaryKeyMap map = mapFactory.newPerSSTablePrimaryKeyMap())
         {
