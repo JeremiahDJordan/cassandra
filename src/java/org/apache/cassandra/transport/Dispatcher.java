@@ -367,7 +367,7 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
                     {
                         toFlush = toFlushItem(forFlusher, param, channel, request, response);
 
-                        if (logger.isTraceEnabled())
+                        if (Message.logger.isTraceEnabled())
                             Message.logger.trace("Responding: {}, v={}", response.toString(Redaction.REDACT), connection.getVersion());
                     }
                     else
@@ -451,7 +451,7 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
         {
             QueryState qstate = connection.validateNewMessage(request.type, connection.getVersion());
 
-            if (logger.isTraceEnabled())
+            if (Message.logger.isTraceEnabled())
                 Message.logger.trace("Received: {}, v={}", request.toString(Redaction.REDACT), connection.getVersion());
 
             connection.requests.inc();
@@ -501,7 +501,7 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
 
             QueryState qstate = connection.validateNewMessage(request.type, connection.getVersion());
 
-            if (logger.isTraceEnabled())
+            if (Message.logger.isTraceEnabled())
                 Message.logger.trace("Received: {}, v={}", request.toString(Redaction.REDACT), connection.getVersion());
 
             connection.requests.inc();
