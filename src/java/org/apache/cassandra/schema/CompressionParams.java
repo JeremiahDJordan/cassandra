@@ -527,7 +527,7 @@ public final class CompressionParams
             return compressorName;
     }
 
-    private static String expandCompressorName(String className)
+    public static String expandCompressorName(String className)
     {
         return className.contains(".") ? className : "org.apache.cassandra.io.compress." + className;
     }

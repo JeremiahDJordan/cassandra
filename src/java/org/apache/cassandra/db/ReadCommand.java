@@ -457,13 +457,29 @@ public abstract class ReadCommand extends AbstractReadQuery
 
     public ReadResponse createResponse(UnfilteredPartitionIterator iterator, RepairedDataInfo rdi)
     {
+        return createResponse(iterator, rdi, false);
+    }
+
+    private ReadResponse createResponse(UnfilteredPartitionIterator iterator, RepairedDataInfo rdi, boolean localRead)
+    {
         // validate that the sequence of RT markers is correct: open is followed by close, deletion times for both
         // ends equal, and there are no dangling RT bound in any partition.
         iterator = RTBoundValidator.validate(iterator, Stage.PROCESSED, true);
 
-        return isDigestQuery()
-               ? ReadResponse.createDigestResponse(iterator, this)
+        if (isDigestQuery())
+            return ReadResponse.createDigestResponse(iterator, this);
+
+        return localRead
+               ? ReadResponse.createLocalReadResponse(iterator, this, rdi)
                : ReadResponse.createDataResponse(iterator, this, rdi);
+    }
+
+    /**
+     * The response to a coordinator's read of its own data.
+     */
+    public ReadResponse createLocalResponse(UnfilteredPartitionIterator iterator, RepairedDataInfo rdi)
+    {
+        return createResponse(iterator, rdi, true);
     }
 
     public ReadResponse createEmptyResponse()

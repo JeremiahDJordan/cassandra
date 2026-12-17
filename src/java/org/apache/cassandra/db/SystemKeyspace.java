@@ -87,6 +87,7 @@ import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.RestorableMeter;
 import org.apache.cassandra.metrics.TopPartitionTracker;
+import org.apache.cassandra.nodes.DseTruncationRecords;
 import org.apache.cassandra.nodes.INodeInfo;
 import org.apache.cassandra.nodes.IPeerInfo;
 import org.apache.cassandra.nodes.Nodes;
@@ -804,6 +805,7 @@ public final class SystemKeyspace
     public static void saveTruncationRecord(TableId tableId, long truncatedAt, CommitLogPosition position)
     {
         Nodes.local().update(info -> info.addTruncationRecord(tableId.asUUID(), new TruncationRecord(position, truncatedAt)), true);
+        DseTruncationRecords.mirror();
     }
 
     /**

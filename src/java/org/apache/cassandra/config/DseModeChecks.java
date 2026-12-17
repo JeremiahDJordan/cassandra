@@ -18,33 +18,68 @@ package org.apache.cassandra.config;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
+import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableSet;
+
+import org.apache.cassandra.auth.AllowAllCIDRAuthorizer;
+import org.apache.cassandra.auth.AllowAllNetworkAuthorizer;
+import org.apache.cassandra.auth.AuthKeyspace;
+import org.apache.cassandra.auth.MutualTlsAuthenticator;
+import org.apache.cassandra.auth.MutualTlsWithPasswordFallbackAuthenticator;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.PageSize;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.io.compress.DeflateCompressor;
+import org.apache.cassandra.io.compress.LZ4Compressor;
+import org.apache.cassandra.io.compress.SnappyCompressor;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.IMMUTABLE_SAI_COMPONENTS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.INDEX_UNKNOWN_IGNORE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_CURRENT_VERSION;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VERSION_SELECTOR_CLASS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_CHECKSUM_TYPE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_COMPRESSION_SELECTOR_CLASS;
 
 /**
- * Checks of a node in {@link StorageCompatibilityMode#DSE_6_8} or {@link StorageCompatibilityMode#DSE_6_9}, made
- * before it writes anything: settings with which it would write sstables DSE doesn't read, run a Paxos variant other
- * than the one DSE runs or encrypt internode connections as DSE 6 nodes don't accept.
+ * Checks of a node in {@link StorageCompatibilityMode#DSE_6_8} or {@link StorageCompatibilityMode#DSE_6_9}: settings
+ * with which it would write sstables, commit log segments or hints DSE doesn't read, run a Paxos variant other than the
+ * one DSE runs or encrypt internode connections as DSE 6 nodes don't accept, and, at start, what it can't keep beside
+ * DSE's schema and system_auth.
  */
 public final class DseModeChecks
 {
+    // what DSE's RESTRICT, row-level grants and RESTRICT ROWS leave in system_auth and the schema
+    private static final String DSE_RESTRICTED = "restricted";
+    private static final String DSE_ROWS_RESOURCE = "rows/";
+    private static final String DSE_ROW_LEVEL_ACCESS_CONTROL = "DSE_RLACA";
+    // the compressors DSE has
+    private static final Set<String> DSE_COMPRESSORS = ImmutableSet.of(LZ4Compressor.class.getName(),
+                                                                       SnappyCompressor.class.getName(),
+                                                                       DeflateCompressor.class.getName());
+
     private DseModeChecks()
     {
     }
 
     /**
      * Throws if the configuration encrypts internode connections as DSE 6 nodes don't accept or, naming each setting,
-     * if it makes the node write sstables DSE doesn't read or run another Paxos variant than v1.
+     * if it makes the node write sstables, commit log segments or hints DSE doesn't read or run another Paxos variant
+     * than v1.
      */
     static void validateConfiguration(Config conf)
     {
@@ -74,13 +109,107 @@ public final class DseModeChecks
             if (!(format instanceof BigFormat || format instanceof BtiFormat))
                 refused.add("sstable format " + format.name() + " of " + format.getClass().getName());
         }
+        if (conf.commitlog_compression != null && !Strings.isNullOrEmpty(conf.commitlog_compression.class_name)
+            && !isDseCompressor(conf.commitlog_compression))
+            refused.add("commitlog_compression: " + conf.commitlog_compression.class_name);
+        // unlike the commit log, hints don't treat a compressor without a class as no compression
+        if (conf.hints_compression != null && Strings.isNullOrEmpty(conf.hints_compression.class_name))
+            refused.add("hints_compression: no compressor class");
+        else if (conf.hints_compression != null && !isDseCompressor(conf.hints_compression))
+            refused.add("hints_compression: " + conf.hints_compression.class_name);
+        if (conf.transparent_data_encryption_options.enabled)
+            refused.add("transparent_data_encryption_options.enabled: true");
         if (conf.paxos_variant != Config.PaxosVariant.v1)
             refused.add("paxos_variant: " + conf.paxos_variant);
 
         if (!refused.isEmpty())
             throw new ConfigurationException(String.format("storage_compatibility_mode %s doesn't allow settings with which this node would " +
-                                                           "write sstables DSE can't read or run another Paxos variant than DSE's v1: %s",
+                                                           "write sstables, commit log segments or hints DSE can't read or run another " +
+                                                           "Paxos variant than DSE's v1: %s",
                                                            DatabaseDescriptor.getStorageCompatibilityMode(), String.join("; ", refused)),
+                                             false);
+    }
+
+    private static boolean isDseCompressor(ParameterizedClass compression)
+    {
+        return DSE_COMPRESSORS.contains(CompressionParams.expandCompressorName(compression.class_name));
+    }
+
+    /**
+     * Throws, naming each, if a node on the DSE upgrade path (see {@link ApacheUpgradePath#isOnDsePath()}) starting
+     * after its schema has loaded, before it opens its tables and replays its commit log, has a materialized view
+     * (this release can't read the hidden columns of DSE's views), a network or CIDR authorizer or a mutual TLS
+     * authenticator (their tables are added in NONE), or ignores index classes it doesn't have (the indexes DSE maintains
+     * would stop being maintained).
+     * It also refuses auto-repair scheduling, as schema changes would write its table option, which DSE doesn't have.
+     */
+    public static void validateStart()
+    {
+        if (!ApacheUpgradePath.isOnDsePath())
+            return;
+
+        List<String> refused = new ArrayList<>();
+        for (KeyspaceMetadata keyspace : Schema.instance.distributedKeyspaces())
+            keyspace.views.forEach(view -> refused.add("materialized view " + keyspace.name + '.' + view.name()));
+        if (!(DatabaseDescriptor.getNetworkAuthorizer() instanceof AllowAllNetworkAuthorizer))
+            refused.add("network_authorizer " + DatabaseDescriptor.getNetworkAuthorizer().getClass().getName());
+        if (!(DatabaseDescriptor.getCIDRAuthorizer() instanceof AllowAllCIDRAuthorizer))
+            refused.add("cidr_authorizer " + DatabaseDescriptor.getCIDRAuthorizer().getClass().getName());
+        if (DatabaseDescriptor.getAuthenticator() instanceof MutualTlsAuthenticator || DatabaseDescriptor.getAuthenticator() instanceof MutualTlsWithPasswordFallbackAuthenticator)
+            refused.add("authenticator " + DatabaseDescriptor.getAuthenticator().getClass().getName());
+        if (INDEX_UNKNOWN_IGNORE.getBoolean())
+            refused.add(String.format("-D%s=true", INDEX_UNKNOWN_IGNORE.getKey()));
+        if (DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
+            refused.add("auto_repair.enabled: true");
+
+        if (!refused.isEmpty())
+            throw new ConfigurationException(String.format("%s doesn't start with %s: drop views before the upgrade and create them " +
+                                                           "again, set these authorizers and authenticators, ignore unknown index classes and " +
+                                                           "schedule auto-repair only once every node runs in storage_compatibility_mode NONE",
+                                                           ApacheUpgradePath.dsePathDescription(), String.join("; ", refused)),
+                                             false);
+    }
+
+    /**
+     * Throws, naming each, if a node in a DSE mode starting after its commit log replay finds DSE access restrictions in
+     * its replica of system_auth or in its schema, which this release doesn't enforce: a RESTRICT, a row-level grant or
+     * a table restricted to rows.
+     */
+    public static void validateAccessControls()
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (!mode.isDse())
+            return;
+
+        List<String> found = new ArrayList<>();
+        TableMetadata permissions = Schema.instance.getTableMetadata(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
+        if (permissions != null && permissions.getColumn(ColumnIdentifier.getInterned(DSE_RESTRICTED, true)) != null)
+        {
+            String query = String.format("SELECT role, resource, permissions, %s FROM %s.%s",
+                                         DSE_RESTRICTED, SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
+            for (UntypedResultSet.Row row : QueryProcessor.executeInternalWithPaging(query, PageSize.inRows(1000)))
+            {
+                String grant = " on " + row.getString("resource") + " of role " + row.getString("role");
+                if (row.has(DSE_RESTRICTED) && !row.getSet(DSE_RESTRICTED, UTF8Type.instance).isEmpty())
+                    found.add("RESTRICT " + String.join(", ", row.getSet(DSE_RESTRICTED, UTF8Type.instance)) + grant);
+                if (row.getString("resource").startsWith(DSE_ROWS_RESOURCE) && row.has("permissions") && !row.getSet("permissions", UTF8Type.instance).isEmpty())
+                    found.add("row-level grant of " + String.join(", ", row.getSet("permissions", UTF8Type.instance)) + grant);
+            }
+        }
+        for (KeyspaceMetadata keyspace : Schema.instance.distributedKeyspaces())
+        {
+            for (TableMetadata table : keyspace.tables)
+            {
+                if (table.params.extensions.containsKey(DSE_ROW_LEVEL_ACCESS_CONTROL))
+                    found.add("RESTRICT ROWS on " + table);
+            }
+        }
+
+        if (!found.isEmpty())
+            throw new ConfigurationException(String.format("storage_compatibility_mode %s doesn't start while DSE access restrictions, which this release " +
+                                                           "doesn't enforce, are in system_auth or the schema: remove them on DSE with UNRESTRICT, " +
+                                                           "REVOKE ... ROWS and UNRESTRICT ROWS before the upgrade: %s",
+                                                           mode, String.join("; ", found)),
                                              false);
     }
 

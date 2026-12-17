@@ -102,27 +102,29 @@ public final class CompactionParams
         }
     }
 
-    // Apache Cassandra 5.0's default when default_compaction is unset (origin/cassandra-5.0 CompactionParams)
-    private static final CompactionParams CASSANDRA_5_DEFAULT = new CompactionParams(SizeTieredCompactionStrategy.class,
+    // the default of Apache Cassandra 5.0 when default_compaction is unset (origin/cassandra-5.0 CompactionParams), and
+    // of DSE 6.8 and 6.9, which don't load UnifiedCompactionStrategy by default
+    private static final CompactionParams SIZE_TIERED_DEFAULT = new CompactionParams(SizeTieredCompactionStrategy.class,
                                                                                      DEFAULT_THRESHOLDS,
                                                                                      DEFAULT_ENABLED,
                                                                                      DEFAULT_PROVIDE_OVERLAPPING_TOMBSTONES_PROPERTY_VALUE);
 
     /**
-     * The compaction of a table defined without one: {@link #DEFAULT}, or Apache Cassandra 5.0's default while the
-     * Apache upgrade path is active and default_compaction is unset.
+     * The compaction of a table defined without one: {@link #DEFAULT}, or, when default_compaction is unset, the
+     * default of Apache Cassandra 5.0 while the Apache upgrade path is active, and of DSE 6.8 and 6.9 while schema
+     * changes are checked against them (see {@link ApacheUpgradePath#mayHaveDseModeNodes()}).
      */
     public static CompactionParams defaultCompaction()
     {
-        return !DEFAULT_CONFIGURED && ApacheUpgradePath.isActive() ? CASSANDRA_5_DEFAULT : DEFAULT;
+        return !DEFAULT_CONFIGURED && (ApacheUpgradePath.isActive() || ApacheUpgradePath.mayHaveDseModeNodes()) ? SIZE_TIERED_DEFAULT : DEFAULT;
     }
 
     /**
-     * Whether {@code params} is a default compaction, this node's or Apache Cassandra 5.0's.
+     * Whether {@code params} is a default compaction, this node's or that of Apache Cassandra 5.0 and DSE.
      */
     public static boolean isDefault(CompactionParams params)
     {
-        return params.equals(DEFAULT) || params.equals(CASSANDRA_5_DEFAULT);
+        return params.equals(DEFAULT) || params.equals(SIZE_TIERED_DEFAULT);
     }
 
     private final CompactionStrategyOptions strategyOptions;

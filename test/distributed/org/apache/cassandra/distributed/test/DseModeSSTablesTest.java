@@ -36,9 +36,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A node in storage_compatibility_mode DSE_6_8 writes sstables DSE reads (bti bb, numeric generations, deletion times
- * capped at 2038), stores batches, hints and Paxos state at messaging version 12, and doesn't start with settings that
- * would write what DSE can't read; a node in UPGRADING writes bti da sstables with UUID generations, and stores batches,
- * hints and Paxos state at a later messaging version.
+ * capped at 2038), stores batches and Paxos state at messaging version 12 and its commit log and hints at 11, and
+ * doesn't start with settings that would write what DSE can't read; a node in UPGRADING writes bti da sstables with
+ * UUID generations, and stores batches and Paxos state, its commit log and hints at a later messaging version.
  */
 public class DseModeSSTablesTest extends TestBaseImpl
 {
@@ -50,7 +50,7 @@ public class DseModeSSTablesTest extends TestBaseImpl
             IInvokableInstance node = cluster.get(1);
             writeAndCompact(node);
             assertThat(sstables(node)).containsExactly("bb numeric");
-            assertThat(storage(node)).containsExactly(MessagingService.VERSION_40, CommitLogDescriptor.VERSION_40, 1);
+            assertThat(storage(node)).containsExactly(MessagingService.VERSION_40, CommitLogDescriptor.VERSION_30, 1);
 
             node.shutdown().get();
             node.config().set("paxos_variant", "v2");
@@ -63,7 +63,7 @@ public class DseModeSSTablesTest extends TestBaseImpl
             IInvokableInstance node = cluster.get(1);
             writeAndCompact(node);
             assertThat(sstables(node)).containsExactly("da uuid");
-            assertThat(storage(node)).doesNotContain(MessagingService.VERSION_40, CommitLogDescriptor.VERSION_40);
+            assertThat(storage(node)).doesNotContain(MessagingService.VERSION_40, CommitLogDescriptor.VERSION_40, CommitLogDescriptor.VERSION_30);
         }
     }
 

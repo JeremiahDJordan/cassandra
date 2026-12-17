@@ -17,7 +17,10 @@
  */
 package org.apache.cassandra.cql3.statements;
 
+import java.util.Collections;
 import java.util.Set;
+
+import com.google.common.collect.Sets;
 
 import org.apache.cassandra.auth.*;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -32,6 +35,9 @@ import org.apache.commons.lang3.builder.ToStringStyle;
 
 public abstract class PermissionsManagementStatement extends AuthorizationStatement
 {
+    // DSE doesn't have them, and doesn't authorize a role granted one
+    static final Set<Permission> NOT_IN_DSE = Sets.immutableEnumSet(Permission.UNMASK, Permission.SELECT_MASKED);
+
     protected final Set<Permission> permissions;
     protected IResource resource;
     protected final RoleResource grantee;
@@ -41,6 +47,14 @@ public abstract class PermissionsManagementStatement extends AuthorizationStatem
         this.permissions = permissions;
         this.resource = resource;
         this.grantee = RoleResource.role(grantee.getName());
+    }
+
+    /**
+     * The permissions that ALL leaves out: in DSE_6_8 and DSE_6_9, UNMASK and SELECT_MASKED.
+     */
+    public static Set<Permission> notInAll()
+    {
+        return DatabaseDescriptor.getStorageCompatibilityMode().isDse() ? NOT_IN_DSE : Collections.emptySet();
     }
 
     @Override

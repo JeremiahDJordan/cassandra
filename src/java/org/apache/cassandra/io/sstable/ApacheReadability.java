@@ -67,7 +67,7 @@ public final class ApacheReadability
         else if (components.contains(Components.DIGEST_CRC64NVME))
             reasons.add("checksum type CRC64NVME");
         if (compression != null)
-            reasons.addAll(SchemaCompatibility.compressionIncompatibilities("compression", compression));
+            reasons.addAll(SchemaCompatibility.compressionIncompatibilities(SchemaCompatibility.Target.APACHE_5_0, "compression", compression));
         return reasons;
     }
 

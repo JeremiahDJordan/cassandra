@@ -52,8 +52,9 @@ public enum StorageCompatibilityMode
     HCD_1(4, BigFormat.STORAGE_COMPATIBILITY_4_VERSION, BtiFormat.STORAGE_COMPATIBILITY_HCD_1_VERSION, null),
 
     /**
-     * Write the sstables and system tables DSE 6.8 reads, so that a cluster upgraded in place from DSE 6.8 can go back
-     * to it as NEWS.txt describes. Use it to upgrade from DSE 6.8, then move to {@link #UPGRADING} and {@link #NONE}.
+     * Write the sstables, system tables, commit log segments and hints DSE 6.8 reads, so that a cluster upgraded in
+     * place from DSE 6.8 can go back to it as NEWS.txt describes. Use it to upgrade from DSE 6.8, then move to
+     * {@link #UPGRADING} and {@link #NONE}.
      */
     DSE_6_8(4, BigFormat.STORAGE_COMPATIBILITY_DSE_VERSION, BtiFormat.STORAGE_COMPATIBILITY_DSE_VERSION, "aa"),
 
@@ -154,7 +155,8 @@ public enum StorageCompatibilityMode
     }
 
     /**
-     * Returns the messaging version to use for on-disk storage formats (commit log, hints, batch logs).
+     * Returns the messaging version to use for on-disk storage formats (batch logs, Paxos state and, through
+     * {@link #commitLogAndHintsMessagingVersion()}, the commit log and hints).
      * When a compatibility mode is set (e.g., HCD_1), this ensures that on-disk formats are written
      * in a way that older versions can read.
      *
@@ -176,5 +178,19 @@ public enum StorageCompatibilityMode
             default:
                 return MessagingService.serializationVersion(MessagingService.current_version);
         }
+    }
+
+    /**
+     * Returns the messaging version of the mutations in the commit log segments and hints files this node writes:
+     * {@link #storageMessagingVersion()}, but {@link MessagingService#VERSION_3014} in the DSE modes, so that the
+     * segments (commit log version 6) and hints files (version 1) are those DSE 6.8 and 6.9 read after the node goes
+     * back to DSE. It is the version this node speaks to DSE nodes, so a mutation sent to them and logged is serialized
+     * once.
+     *
+     * @return the messaging version of the commit log and of the hints
+     */
+    public int commitLogAndHintsMessagingVersion()
+    {
+        return isDse() ? MessagingService.VERSION_3014 : storageMessagingVersion();
     }
 }

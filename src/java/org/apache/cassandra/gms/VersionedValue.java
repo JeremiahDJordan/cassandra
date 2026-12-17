@@ -327,6 +327,11 @@ public class VersionedValue implements Comparable<VersionedValue>
             return new VersionedValue(modes);
         }
 
+        public VersionedValue dseSchemaCompatibilityVersion(String version)
+        {
+            return new VersionedValue(version);
+        }
+
         @VisibleForTesting
         public VersionedValue networkVersion(int version)
         {

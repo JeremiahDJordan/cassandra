@@ -25,11 +25,23 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Stream;
 
+import com.google.common.collect.ImmutableMap;
+
+import org.apache.cassandra.auth.AuthKeyspace;
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.db.marshal.SetType;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.paxos.Ballot;
 import org.apache.cassandra.utils.Hex;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -134,6 +146,95 @@ public final class DseFixtures
     public static Path schemaDataDirectory()
     {
         return existing(ROOT.resolve("schema").resolve(DseVersion.DSE_6_8_65.dir).resolve("sstables"));
+    }
+
+    /**
+     * The single DSE nodes, of cluster {@code dse_fixture}, DC {@code dc1}, rack {@code rack1} and one token, whose
+     * files {@link #nodeDirectory} holds, with the schema version each gossiped and kept in {@code nodes/local} when it
+     * was drained.
+     */
+    public enum DseNode
+    {
+        DSE_6_8_66("dse-6.8.66", "3f0179e5-7392-3511-b750-42d27289ad9a", "-6861081860080457808"),
+        DSE_6_9_26("dse-6.9.26", "3da32da5-2169-3944-a3b5-3d6fe59047a7", "7474621833036052821");
+
+        public final String dir;
+        public final UUID schemaVersion;
+        public final String token;
+
+        DseNode(String dir, String schemaVersion, String token)
+        {
+            this.dir = dir;
+            this.schemaVersion = UUID.fromString(schemaVersion);
+            this.token = token;
+        }
+    }
+
+    /**
+     * What a single DSE node left after a drain: the data directories of its {@code system_schema},
+     * {@code system_auth} and of the test keyspace {@code ks}, and {@code nodes/local} of its metadata directory. The
+     * schema has no view and no DSE Graph keyspace.
+     */
+    public static Path nodeDirectory(DseNode node)
+    {
+        return existing(ROOT.resolve("node").resolve(node.dir));
+    }
+
+    /** The data directory of a keyspace in {@link #nodeDirectory}. */
+    public static Path nodeKeyspaceDirectory(DseNode node, String keyspace)
+    {
+        return existing(nodeDirectory(node).resolve(keyspace));
+    }
+
+    /**
+     * Gives {@code system_auth.role_permissions} the columns DSE's has, {@code restricted} and {@code grantables}, as
+     * on a node that loaded DSE's schema.
+     */
+    public static void addDseRolePermissionsColumns()
+    {
+        TableMetadata table = Schema.instance.getTableMetadata(SchemaConstants.AUTH_KEYSPACE_NAME, AuthKeyspace.ROLE_PERMISSIONS);
+        if (table.getColumn(ColumnIdentifier.getInterned("grantables", true)) != null)
+            return;
+        TableMetadata dse = table.unbuild()
+                                 .addRegularColumn("restricted", SetType.getInstance(UTF8Type.instance, true))
+                                 .addRegularColumn("grantables", SetType.getInstance(UTF8Type.instance, true))
+                                 .build();
+        Schema.instance.transform(schema -> {
+            KeyspaceMetadata keyspace = schema.getNullable(SchemaConstants.AUTH_KEYSPACE_NAME);
+            return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.tables.withSwapped(dse)));
+        });
+    }
+
+    /**
+     * The releases of {@link #copyKilledNodeFiles} and the mode of each: node 1 of a two-node DSE cluster killed holding
+     * writes it had not flushed and hints for node 2, which was down (README, {@code killed/}).
+     */
+    public static final Map<String, StorageCompatibilityMode> KILLED_NODE_RELEASES =
+        ImmutableMap.of("dse-6.8.66", StorageCompatibilityMode.DSE_6_8, "dse-6.9.26", StorageCompatibilityMode.DSE_6_9);
+
+    /** Copies the {@code commitlog} or {@code hints} files node 1 of a release of {@link #KILLED_NODE_RELEASES} left. */
+    public static void copyKilledNodeFiles(String release, String files, Path directory) throws IOException
+    {
+        try (Stream<Path> s = Files.list(existing(ROOT.resolve("killed").resolve(release).resolve(files))))
+        {
+            for (Path file : (Iterable<Path>) s::iterator)
+                Files.copy(file, directory.resolve(file.getFileName()));
+        }
+    }
+
+    /** The id of {@code clh.t} in the files of {@link #copyKilledNodeFiles}. */
+    public static final UUID KILLED_NODE_TABLE_ID = UUID.fromString("5a1e0000-0000-4000-8000-000000000001");
+
+    /**
+     * Removes {@code system_auth.resource_role_permissons_index}, which DSE doesn't have, as on a node that loaded DSE's
+     * schema and doesn't run in NONE yet.
+     */
+    public static void dropResourceRoleIndex()
+    {
+        Schema.instance.transform(schema -> {
+            KeyspaceMetadata keyspace = schema.getNullable(SchemaConstants.AUTH_KEYSPACE_NAME);
+            return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.tables.without(AuthKeyspace.RESOURCE_ROLE_INDEX)));
+        });
     }
 
     /** {@code system_auth.role_permissions}, in {@link #schemaDataDirectory()}. */

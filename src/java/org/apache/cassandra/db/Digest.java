@@ -25,6 +25,7 @@ import com.google.common.hash.Hashing;
 
 import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.marshal.ValueAccessor;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.FastByteOperations;
 
 public class Digest
@@ -32,6 +33,10 @@ public class Digest
     private static final ThreadLocal<byte[]> localBuffer = ThreadLocal.withInitial(() -> new byte[4096]);
 
     private final Hasher hasher;
+    // whether frozen UDT values are digested as DSE 6.8 and 6.9 do (see UserType#padWithNullFields)
+    private final boolean padsUdtValues;
+    // whether partitions are digested as DSE 6.8 and 6.9 do (see UnfilteredRowIterators#digestBeforeRows)
+    private final boolean digestsAsDse;
     private long inputBytes = 0;
 
     @SuppressWarnings("deprecation")
@@ -42,7 +47,16 @@ public class Digest
 
     public static Digest forReadResponse()
     {
-        return new Digest(md5());
+        boolean dse = ApacheUpgradePath.mayHaveDseModeNodes();
+        return new Digest(md5(), dse, dse);
+    }
+
+    /**
+     * As {@link #forReadResponse()}, digesting frozen UDT values as stored.
+     */
+    public static Digest forReadResponseWithoutUdtPadding()
+    {
+        return new Digest(md5(), false, ApacheUpgradePath.mayHaveDseModeNodes());
     }
 
     public static Digest forSchema()
@@ -84,7 +98,24 @@ public class Digest
 
     Digest(Hasher hasher)
     {
+        this(hasher, false, false);
+    }
+
+    private Digest(Hasher hasher, boolean padsUdtValues, boolean digestsAsDse)
+    {
         this.hasher = hasher;
+        this.padsUdtValues = padsUdtValues;
+        this.digestsAsDse = digestsAsDse;
+    }
+
+    public boolean padsUdtValues()
+    {
+        return padsUdtValues;
+    }
+
+    public boolean digestsAsDse()
+    {
+        return digestsAsDse;
     }
 
     public Digest update(byte[] input, int offset, int len)

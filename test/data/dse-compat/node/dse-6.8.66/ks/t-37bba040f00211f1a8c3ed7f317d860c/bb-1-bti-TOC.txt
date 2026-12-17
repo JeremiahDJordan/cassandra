@@ -1,0 +1,16 @@
+SAI_t_v_PostingLists.db
+Data.db
+SAI_GroupComplete.db
+TOC.txt
+Statistics.db
+SAI_TokenValues.db
+SAI_t_v_TermsData.db
+Filter.db
+SAI_t_v_Meta.db
+SAI_OffsetsValues.db
+Rows.db
+SAI_GroupMeta.db
+Partitions.db
+SAI_t_v_ColumnComplete.db
+Digest.crc32
+CompressionInfo.db

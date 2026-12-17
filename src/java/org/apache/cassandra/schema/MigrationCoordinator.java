@@ -791,10 +791,20 @@ public class MigrationCoordinator
 
     private boolean shouldPushSchemaTo(InetAddressAndPort endpoint)
     {
-        // only push schema to nodes with known versions we exchange schema with
+        // only push schema to nodes with known versions that take it
         if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()) || !messagingService.versions.knows(endpoint))
             return false;
-        return exchangesSchemaWith(endpoint, messagingService.versions.getRaw(endpoint));
+        int version = messagingService.versions.getRaw(endpoint);
+        return exchangesSchemaWith(endpoint, version) || pushesSchemaToDse(version);
+    }
+
+    /**
+     * Whether this node, in DSE_6_8 or DSE_6_9, pushes schema to a peer at {@code version}, a DSE 6 node: DSE takes the
+     * pushes of a node that advertises its schema compatibility version, but never answers its pulls.
+     */
+    private static boolean pushesSchemaToDse(int version)
+    {
+        return version == MessagingService.VERSION_3014 && DatabaseDescriptor.getStorageCompatibilityMode().isDse();
     }
 
     /**

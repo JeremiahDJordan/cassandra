@@ -601,7 +601,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             params.validate();
             if (DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_5)
             {
-                List<String> incompatibilities = SchemaCompatibility.compressionIncompatibilities(metadata().toString(), params);
+                List<String> incompatibilities = SchemaCompatibility.compressionIncompatibilities(SchemaCompatibility.Target.APACHE_5_0, metadata().toString(), params);
                 if (!incompatibilities.isEmpty())
                     throw new IllegalArgumentException(String.format("storage_compatibility_mode %s doesn't allow compression Apache Cassandra 5.0 can't read: %s",
                                                                      StorageCompatibilityMode.CASSANDRA_5, String.join("; ", incompatibilities)));

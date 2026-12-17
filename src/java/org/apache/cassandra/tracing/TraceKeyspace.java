@@ -36,6 +36,7 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.Tables;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static java.lang.String.format;
@@ -114,6 +115,13 @@ public final class TraceKeyspace
                                        Tables.of(Sessions, Events));
     }
 
+    // not while a node older than 4.0 may be in the cluster, nor on the DSE upgrade path, where system_traces keeps DSE's
+    // definition, which has no port columns
+    private static boolean writesPortColumns()
+    {
+        return !Gossiper.instance.hasMajorVersion3OrUnknownNodes() && !ApacheUpgradePath.isOnDsePath();
+    }
+
     static Mutation makeStartSessionMutation(ByteBuffer sessionId,
                                              InetAddress client,
                                              Map<String, String> parameters,
@@ -127,7 +135,7 @@ public final class TraceKeyspace
         rb.ttl(ttl)
           .add("client", client)
           .add("coordinator", FBUtilities.getBroadcastAddressAndPort().getAddress());
-        if (!Gossiper.instance.hasMajorVersion3OrUnknownNodes())
+        if (writesPortColumns())
             rb.add("coordinator_port", FBUtilities.getBroadcastAddressAndPort().getPort());
         rb.add("request", request)
           .add("started_at", new Date(startedAt))
@@ -154,7 +162,7 @@ public final class TraceKeyspace
 
         rowBuilder.add("activity", message)
                   .add("source", FBUtilities.getBroadcastAddressAndPort().getAddress());
-        if (!Gossiper.instance.hasMajorVersion3OrUnknownNodes())
+        if (writesPortColumns())
             rowBuilder.add("source_port", FBUtilities.getBroadcastAddressAndPort().getPort());
         rowBuilder.add("thread", threadName);
 

@@ -26,6 +26,7 @@ import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CollectionType;
 import org.apache.cassandra.db.marshal.MultiCellCapableType;
+import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.marshal.ValueAccessor;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.serializers.MarshalException;
@@ -113,6 +114,8 @@ public abstract class AbstractCell<V> extends Cell<V>
     {
         if (isCounterCell())
             digest.updateWithCounterContext(value(), accessor());
+        else if (digest.padsUdtValues() && column.type.isUDT() && !column.type.isMultiCell() && !isTombstone())
+            digest.update(((UserType) column.type).padWithNullFields(value(), accessor()), accessor());
         else
             digest.update(value(), accessor());
 

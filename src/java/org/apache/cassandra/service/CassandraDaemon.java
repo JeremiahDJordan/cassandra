@@ -43,6 +43,7 @@ import org.apache.cassandra.audit.AuditLogManager;
 import org.apache.cassandra.auth.AuthCacheService;
 import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DseModeChecks;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
@@ -62,6 +63,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.metrics.DefaultNameFactory;
 import org.apache.cassandra.net.StartupClusterConnectivityChecker;
+import org.apache.cassandra.nodes.DseTruncationRecords;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaCompatibility;
@@ -305,6 +307,8 @@ public class CassandraDaemon
             throw e;
         }
 
+        DseModeChecks.validateStart();
+
         setupVirtualKeyspaces();
 
         try
@@ -366,10 +370,13 @@ public class CassandraDaemon
             throw new RuntimeException(e);
         }
 
+        DseModeChecks.validateAccessControls();
         SchemaCompatibility.reportStoredSchemaInCassandra5Mode();
         RollbackEligibility.warnInCassandra5Mode();
 
         Nodes.getInstance().reload();
+        // a truncation record saved without reaching DSE's file
+        DseTruncationRecords.mirror();
 
         // Re-populate token metadata after commit log recover (new peers might be loaded onto system keyspace #10293)
         StorageService.instance.populateTokenMetadata();

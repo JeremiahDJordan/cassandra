@@ -29,6 +29,7 @@ import org.apache.cassandra.auth.IResource;
 import org.apache.cassandra.auth.Permission;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.RoleName;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
@@ -36,6 +37,7 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 public class GrantPermissionsStatement extends PermissionsManagementStatement
 {
@@ -59,6 +61,11 @@ public class GrantPermissionsStatement extends PermissionsManagementStatement
                                                 "this operation is not permitted");
             }
         }
+
+        // ALL leaves them out
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (mode.isDse() && !Collections.disjoint(permissions, NOT_IN_DSE))
+            throw new InvalidRequestException(String.format("Granting UNMASK and SELECT_MASKED is refused in storage_compatibility_mode %s, as DSE doesn't have them", mode));
     }
 
     public ResultMessage execute(ClientState state) throws RequestValidationException, RequestExecutionException

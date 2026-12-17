@@ -207,7 +207,7 @@ final class CC4NodesFileReader
         }
     }
 
-    private static Path getCC4NodesDirectory()
+    static Path getCC4NodesDirectory()
     {
         try
         {
@@ -231,7 +231,7 @@ final class CC4NodesFileReader
      * Handle CC4's transactional file recovery: if a .old backup exists,
      * it means a transaction was interrupted. Restore from .old.
      */
-    private static void maybeRecoverTransaction(Path originalPath, Path backupPath, Path tempPath)
+    static void maybeRecoverTransaction(Path originalPath, Path backupPath, Path tempPath)
     {
         try
         {
