@@ -55,4 +55,23 @@ abstract class LongMultiNodeQueryTester extends MultiNodeQueryTester
 
         return scenarios;
     }
+
+    /**
+     * Every {@code splits}-th scenario, starting from the {@code split}-th, where each data model is run as
+     * {@code setSplits} scenarios that each run every {@code setSplits}-th query set, for a class split into
+     * {@code splits} classes to stay within the per-class test timeout.
+     */
+    protected static List<Object[]> params(int split, int splits, int setSplits) throws Throwable
+    {
+        List<Object[]> all = new LinkedList<>();
+
+        for (Object[] scenario : params())
+        {
+            List<?> sets = (List<?>) scenario[2];
+            for (int i = 1; i <= setSplits; i++)
+                all.add(new Object[]{ scenario[0] + "-sets" + i + "of" + setSplits, scenario[1], every(sets, i, setSplits) });
+        }
+
+        return every(all, split, splits);
+    }
 }

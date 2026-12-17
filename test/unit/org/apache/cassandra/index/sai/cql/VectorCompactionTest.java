@@ -345,7 +345,7 @@ abstract public class VectorCompactionTest extends VectorTester
                 }
 
                 Vector<Float> v;
-                if (R.nextDouble() < duplicateChance && !vectorsInserted.isEmpty())
+                if ((R.nextDouble() < duplicateChance || vectorsInserted.size() >= vectorsPerSstable) && !vectorsInserted.isEmpty())
                 {
                     // insert a duplicate
                     v = vectorsInserted.get(R.nextIntBetween(0, vectorsInserted.size() - 1));
@@ -494,21 +494,17 @@ abstract public class VectorCompactionTest extends VectorTester
                 // When we have a row with a null vector, it is valid for the missing row vector(s) to be at the
                 // start or end of the sstable, and in that case, we actually skip them within the segment.
                 var postingsStructure = searcher.getPostingsStructure();
-                if (!nullValueObserved
-                    && isMissingRows
-                    && expectedStructure != V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY)
+                if (!nullValueObserved && isMissingRows)
                 {
+                    // versions before V5 postings and synthetic ordinals write ZERO_OR_ONE_TO_MANY instead of ONE_TO_MANY
                     var struct = hasUniqueVectors
                                  ? V5VectorPostingsWriter.Structure.ONE_TO_ONE
-                                 : syntheticOrdinals || V5VectorPostingsWriter.tooManyOrdinalMappingHoles(searcher.graph.size(), numRows)
+                                 : !V5OnDiskFormat.writeV5VectorPostings(version)
+                                   || syntheticOrdinals
+                                   || V5VectorPostingsWriter.tooManyOrdinalMappingHoles(searcher.graph.size(), numRows)
                                    ? V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY
                                    : V5VectorPostingsWriter.Structure.ONE_TO_MANY;
                     assertEquals(struct, postingsStructure);
-                }
-                else if (!nullValueObserved && expectedStructure == V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY)
-                {
-                    assertTrue(postingsStructure == V5VectorPostingsWriter.Structure.ZERO_OR_ONE_TO_MANY
-                               || postingsStructure == V5VectorPostingsWriter.Structure.ONE_TO_MANY);
                 }
                 else
                 {
@@ -534,7 +530,7 @@ abstract public class VectorCompactionTest extends VectorTester
             while (vectorsInserted.size() < vectorsPerSstable || !duplicateExists)
             {
                 Vector<Float> v;
-                if (R.nextDouble() < duplicateChance && !vectorsInserted.isEmpty())
+                if ((R.nextDouble() < duplicateChance || vectorsInserted.size() >= vectorsPerSstable) && !vectorsInserted.isEmpty())
                 {
                     v = vectorsInserted.get(R.nextIntBetween(0, vectorsInserted.size() - 1));
                     duplicateExists = true;

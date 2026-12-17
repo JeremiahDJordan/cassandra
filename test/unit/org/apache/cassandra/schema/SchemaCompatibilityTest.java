@@ -43,6 +43,7 @@ import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -323,6 +324,25 @@ public class SchemaCompatibilityTest extends CQLTester
     private static List<String> withCustomIndex(TableMetadata table, String indexClass)
     {
         IndexMetadata index = IndexMetadata.fromSchemaMetadata("i", IndexMetadata.Kind.CUSTOM, Map.of(IndexTarget.CUSTOM_INDEX_OPTION_NAME, indexClass));
+        KeyspaceMetadata keyspace = KeyspaceMetadata.create(KEYSPACE, KeyspaceParams.simple(1), Tables.of(table.withSwapped(Indexes.of(index))));
+        return SchemaCompatibility.incompatibilities(Keyspaces.none(), Keyspaces.of(keyspace));
+    }
+
+    @Test
+    public void testIndexesOnBlobValues()
+    {
+        TableMetadata table = CreateTableStatement.parse("CREATE TABLE t (k int PRIMARY KEY, b blob, l list<blob>, fl frozen<list<blob>>, mb map<int, blob>)", KEYSPACE).build();
+
+        assertThat(withStorageAttachedIndex(table, "full(fl)")).isEmpty();
+        assertThat(withStorageAttachedIndex(table, "b")).containsExactly("table " + KEYSPACE + ".t index i: index on blob values of column b");
+        assertThat(withStorageAttachedIndex(table, "values(l)")).containsExactly("table " + KEYSPACE + ".t index i: index on blob values of column l");
+        assertThat(withStorageAttachedIndex(table, "entries(mb)")).containsExactly("table " + KEYSPACE + ".t index i: index on blob values of column mb");
+    }
+
+    private static List<String> withStorageAttachedIndex(TableMetadata table, String target)
+    {
+        IndexMetadata index = IndexMetadata.fromSchemaMetadata("i", IndexMetadata.Kind.CUSTOM, Map.of(IndexTarget.CUSTOM_INDEX_OPTION_NAME, StorageAttachedIndex.class.getName(),
+                                                                                                       IndexTarget.TARGET_OPTION_NAME, target));
         KeyspaceMetadata keyspace = KeyspaceMetadata.create(KEYSPACE, KeyspaceParams.simple(1), Tables.of(table.withSwapped(Indexes.of(index))));
         return SchemaCompatibility.incompatibilities(Keyspaces.none(), Keyspaces.of(keyspace));
     }

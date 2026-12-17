@@ -63,13 +63,13 @@ Cassandra currently comes with three memtable implementations:
 - `ShardedSkipListMemtable` splits the partition skip-list into several independent skip-lists each covering a roughly
   equal part of the token space served by this node. This reduces congestion of the skip-list from concurrent writes and
   can lead to improved write throughput. Its configuration takes two parameters:
-  - `shards`: the number of shards to split into, defaulting to the number of CPU cores on the machine.
+  - `shards`: the number of shards to split into, defaulting to four per available processor.
   - `serialize_writes`: if false (default), each shard may serve multiple writes in parallel; if true, writes to each
     shard are synchronized.
 - `TrieMemtable` is a novel solution that organizes partitions into an in-memory trie which places the partition
   indexing structure in a buffer, off-heap if desired, which significantly improves garbage collection efficiency. It
   also improves the memtable's space efficiency and lookup performance. Its configuration can take a single parameter
-  `shards` as above.
+  `shards`, the number of shards to split into, defaulting to eight per available processor.
 
 ## Memtable selection
 
@@ -135,10 +135,6 @@ implementations) are provided as the `AbstractMemtable` (statistics tracking), `
 commit log span tracking) and `AbstractAllocatorMemtable` (adds memory management via the `Allocator` class, together
 with flush triggering on memory use and time interval expiration).
 
-A memtable that serializes writes, for example per shard, can say so through `limitsConcurrentWritesTo()`. Secondary
-indexes whose implementation limits the number of concurrent writers use this to skip their own bounding when the
-memtable already provides it. The default answer is false.
-
 The memtable API also gives the memtable some control over flushing and the functioning of the commit log. The former
 is there to permit memtables that operate long-term and/or can handle some events internally, without a need to flush.
 The latter enables memtables that have an internal durability mechanism, such as ones using persistent memory or a
@@ -191,8 +187,8 @@ the token space served by the node into roughly equal regions and uses a separat
 spreads the write concurrency among these independent skip lists, reducing congestion and can lead to significantly
 improved write throughput.
 
-This implementation takes two parameters, `shards` which specifies the number of shards to split into (by default, the
-number of CPU threads available to the process) and `serialize_writes`, which, if set to `true` causes writes to the
+This implementation takes two parameters, `shards` which specifies the number of shards to split into (by default, four
+per CPU thread available to the process) and `serialize_writes`, which, if set to `true` causes writes to the
 memtable to be synchronized. The latter can be useful to minimize space and time wasted for unsuccesful lockless 
 partition modification where a new copy of the partition would be prepared but not used due to concurrent modification.
 Regardless of the setting, reads can always execute in parallel, including concurrently with writes.

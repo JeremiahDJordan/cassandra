@@ -26,6 +26,9 @@ import org.apache.commons.lang3.StringUtils;
 
 import org.apache.cassandra.cql3.ReservedKeywords;
 import org.apache.cassandra.exceptions.CassandraException;
+import org.apache.cassandra.utils.Shared;
+
+import static org.apache.cassandra.utils.Shared.Scope.SIMULATION;
 
 /**
  * Utility class for redacting sensitive data values while preserving some orientative size information.
@@ -193,6 +196,7 @@ public final class RedactionUtil
     /**
      * Something providing a redacted message suitable to be printed in logs or any other unsafe place.
      */
+    @Shared(scope = SIMULATION)
     public interface WithRedactedMessage
     {
         @Nullable

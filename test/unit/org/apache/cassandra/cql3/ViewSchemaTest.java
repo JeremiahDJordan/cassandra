@@ -31,9 +31,11 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import com.datastax.driver.core.exceptions.InvalidQueryException;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SchemaCQLHelper;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -43,6 +45,7 @@ import org.apache.cassandra.schema.ViewMetadata;
 import org.apache.cassandra.serializers.SimpleDateSerializer;
 import org.apache.cassandra.serializers.TimeSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.assertj.core.api.Assertions;
 
 import static org.junit.Assert.assertTrue;
@@ -665,9 +668,11 @@ public class ViewSchemaTest extends ViewAbstractTest
 
         String createView = "CREATE MATERIALIZED VIEW " + keyspace() + ".mv AS SELECT * FROM %s " +
                             "WHERE k IS NOT NULL AND v IS NOT NULL AND ";
+        assertInvalidThrow(InvalidRequestException.class, createView + "v LIKE 'a%%' PRIMARY KEY (v, k)");
         assertInvalidThrow(InvalidRequestException.class, createView + "v : 'a' PRIMARY KEY (v, k)");
 
         createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        assertInvalidThrow(InvalidRequestException.class, createView + "v LIKE 'a%%' PRIMARY KEY (v, k)");
         assertInvalidThrow(InvalidRequestException.class, createView + "v : 'a' PRIMARY KEY (v, k)");
     }
 
@@ -904,5 +909,36 @@ public class ViewSchemaTest extends ViewAbstractTest
                                                             keyspace(),
                                                             base,
                                                             mv.metadata().id)));
+    }
+
+    @Test
+    public void testAutoSnapshotAndIncrementalBackupsRefusedInHCD1() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+        String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s WHERE k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (c, k)");
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_1);
+            for (String option : new String[]{ "allow_auto_snapshot", "incremental_backups" })
+            {
+                String message = option + " = false is not supported while storage_compatibility_mode is HCD_1";
+                assertInvalidThrowMessage(message, ConfigurationException.class,
+                                          "CREATE TABLE " + KEYSPACE + ".refused (k int PRIMARY KEY) WITH " + option + " = false");
+                assertInvalidThrowMessage(message, ConfigurationException.class,
+                                          "ALTER TABLE %s WITH " + option + " = false");
+                assertInvalidThrowMessage(message, ConfigurationException.class,
+                                          "CREATE MATERIALIZED VIEW " + KEYSPACE + ".refused AS SELECT * FROM %s " +
+                                          "WHERE k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (c, k) WITH " + option + " = false");
+                assertInvalidThrowMessage(message, ConfigurationException.class,
+                                          "ALTER MATERIALIZED VIEW " + KEYSPACE + '.' + view + " WITH " + option + " = false");
+                execute("ALTER TABLE %s WITH " + option + " = true");
+                execute("ALTER MATERIALIZED VIEW " + KEYSPACE + '.' + view + " WITH " + option + " = true");
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 }

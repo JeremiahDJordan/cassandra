@@ -168,6 +168,8 @@ public class ImportTest extends CQLTester
             // a flush writes with a fast compressor, a compaction with the table's
             flush();
             compact();
+            // so that loading doesn't list the flushed sstable while it is deleted
+            LifecycleTransaction.waitForDeletions();
         }
         finally
         {

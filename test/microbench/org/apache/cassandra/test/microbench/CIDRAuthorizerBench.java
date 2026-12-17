@@ -33,9 +33,10 @@ import java.util.concurrent.TimeUnit;
 
 import org.apache.cassandra.auth.AuthTestUtils;
 import org.apache.cassandra.auth.AuthenticatedUser;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CIDR;
 import org.apache.cassandra.cql3.CQLTester;
-import org.apache.cassandra.exceptions.UnauthorizedException;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -71,30 +72,32 @@ public class CIDRAuthorizerBench extends CQLTester
     @Setup(Level.Trial)
     public void setup() throws IOException
     {
+        // the CIDR auth tables are 5.0 tables, which exist only from storage compatibility mode UPGRADING on
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
         CQLTester.setUpClass();
         CQLTester.requireAuthentication();
 
         byte[] ipParts = new byte[4];
-        int numEntries = 100;
-
-        while (numEntries > 0)
+        for (int i = 0; i < 100; i++)
         {
             ipParts[0] = (byte) random.nextInt(256);
             ipParts[1] = (byte) random.nextInt(256);
-            ipParts[2] = (byte) random.nextInt(256);
+            ipParts[2] = (byte) i;
             InetAddress ip = InetAddress.getByAddress(ipParts);
             ipList.add(ip);
 
-            String cidrGroupName = "cidrGroup" + numEntries;
+            String cidrGroupName = "cidrGroup" + i;
             cidrsMapping.put(cidrGroupName, Collections.singletonList(new CIDR(ip, (short)24)));
 
-            String userName = "user" + numEntries;
-            usersList.put(userName, Collections.singletonList(cidrGroupName));
-            numEntries--;
+            usersList.put("user" + i, Collections.singletonList(cidrGroupName));
         }
 
         AuthTestUtils.createUsersWithCidrAccess(usersList);
         AuthTestUtils.insertCidrsMappings(cidrsMapping);
+
+        InetSocketAddress ip0 = new InetSocketAddress(ipList.get(0), 0);
+        if (!new AuthenticatedUser("user0").hasAccessFromIp(ip0) || new AuthenticatedUser("user1").hasAccessFromIp(ip0))
+            throw new IllegalStateException("CIDR authorizer doesn't accept user0 and reject user1 from user0's IP");
     }
 
     @TearDown(Level.Trial)
@@ -131,26 +134,19 @@ public class CIDRAuthorizerBench extends CQLTester
             int randIndex = random.nextInt(usersList.size());
 
             ipAddr = new InetSocketAddress(ipList.get(randIndex), 0);
-            user = new AuthenticatedUser("user" + (randIndex == 0 ? randIndex + 1 : randIndex - 1));
+            user = new AuthenticatedUser("user" + ((randIndex + 1) % usersList.size()));
         }
     }
 
     @Benchmark
-    public void benchCidrAuthorizer_ValidLogin(StateForValidLogin state)
+    public boolean benchCidrAuthorizer_ValidLogin(StateForValidLogin state)
     {
-        state.user.hasAccessFromIp(state.ipAddr);
+        return state.user.hasAccessFromIp(state.ipAddr);
     }
 
     @Benchmark
-    public void benchCidrAuthorizer_InvalidLogin(StateForInvalidLogin state)
+    public boolean benchCidrAuthorizer_InvalidLogin(StateForInvalidLogin state)
     {
-        try
-        {
-            state.user.hasAccessFromIp(state.ipAddr);
-        }
-        catch (UnauthorizedException e)
-        {
-            // Exception expected for invalid login, do nothing here
-        }
+        return state.user.hasAccessFromIp(state.ipAddr);
     }
 }

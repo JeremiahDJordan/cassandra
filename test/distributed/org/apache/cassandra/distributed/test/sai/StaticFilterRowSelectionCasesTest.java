@@ -18,11 +18,14 @@ package org.apache.cassandra.distributed.test.sai;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
@@ -44,8 +47,10 @@ import static org.junit.Assert.assertTrue;
  * <p>
  * One partition per case, three replicas (RF 3), read at ALL, with and without indexes, with a partition restriction
  * and over the whole table, with LIMIT 1 and PER PARTITION LIMIT 1, unpaged and paged by 1, 2 and 100, in clustering
- * order and, without indexes, in reverse order, from memtables and SSTables.
+ * order and, without indexes, in reverse order, from memtables and SSTables. The tests run with non-strict replica
+ * filtering disabled and enabled.
  */
+@RunWith(Parameterized.class)
 public class StaticFilterRowSelectionCasesTest extends TestBaseImpl
 {
     private static final String SCHEMA = " (pk int, ck int, v int, w int, r set<int>, st int static, sx int static, " +
@@ -54,6 +59,15 @@ public class StaticFilterRowSelectionCasesTest extends TestBaseImpl
     private static final String ST0 = "INSERT INTO %s (pk, st, sx) VALUES ($PK, 0, 1) USING TIMESTAMP 1";
     private static final String ST5_ALL = "123: INSERT INTO %s (pk, st, sx) VALUES ($PK, 5, 1) USING TIMESTAMP 1";
     private static final String PARTITION_DELETION = "DELETE FROM %s USING TIMESTAMP 2 WHERE pk = $PK";
+
+    @Parameterized.Parameter
+    public boolean nonStrict;
+
+    @Parameterized.Parameters(name = "nonStrict={0}")
+    public static Collection<Object[]> parameters()
+    {
+        return SAIUtil.nonStrictReplicaFilteringModes();
+    }
 
     private static String row(int ck, int v, int ts)
     {
@@ -88,6 +102,8 @@ public class StaticFilterRowSelectionCasesTest extends TestBaseImpl
         // identical static rows; a row whose columns are on two replicas that return nothing, deleted on the third
         { "X1", "st = 5 AND v = 1 AND w = 1", "2",
           ST5_ALL, "1: " + set("v = 1", 1, 1), "2: " + set("w = 1", 1, 1), "3: " + del(1, 2), "3: " + full(2, 1) },
+        { "X1b", "(st = 5 AND v = 1 AND w = 1) OR v = 9", "2",
+          ST5_ALL, "1: " + set("v = 1", 1, 1), "2: " + set("w = 1", 1, 1), "3: " + del(1, 2), "3: " + full(2, 1) },
         { "X1c", "st = 5 AND r CONTAINS 1 AND r CONTAINS 2", "2",
           ST5_ALL, "1: " + set("r = r + {1}", 1, 1), "2: " + set("r = r + {2}", 1, 1), "3: " + del(1, 2),
           "3: " + full(2, 1) },
@@ -114,6 +130,9 @@ public class StaticFilterRowSelectionCasesTest extends TestBaseImpl
         { "X2e", "st = 5 AND v = 1 AND r NOT CONTAINS 3", "2",
           ST5_ALL, "123: " + set("r = {3}", 1, 1), "23: DELETE FROM %s USING TIMESTAMP 2 WHERE pk = $PK AND ck <= 1",
           "23: " + full(2, 3), "123: " + set("v = 1", 1, 5), "23: " + del(1, 6) },
+        { "X2f", "(st = 5 AND v = 1 AND r NOT CONTAINS 3) OR v = 9", "2",
+          "123: " + set("r = {3}", 1, 1), "23: " + PARTITION_DELETION, "123: " + st(5, 3), "23: " + full(2, 3),
+          "123: " + set("v = 1", 1, 5), "23: " + del(1, 6) },
         // the deletion that makes the row match is on a second replica that returns nothing
         { "X3", "st = 5 AND v = 1 AND r NOT CONTAINS 3", "2",
           ST5_ALL, "1: " + set("r = {3}", 1, 1), "1: " + set("v = 1", 1, 5),
@@ -138,10 +157,31 @@ public class StaticFilterRowSelectionCasesTest extends TestBaseImpl
         { "H2o", "sr NOT CONTAINS 3 AND v = 1 AND w = 1", "3",
           "12: INSERT INTO %s (pk, sr) VALUES ($PK, {3}) USING TIMESTAMP 1", "1: " + set("v = 1", 1, 3), "2: " + set("w = 1", 1, 3),
           "3: " + PARTITION_DELETION, "3: " + full(3, 3), "3: " + del(1, 4) },
-        // a replica that lacks the matching rows, read in both orders
+        // a replica that lacks the matching rows, and static rows that differ, read in both orders
         { "X11", "st = 5 AND v = 1", "1,2",
           ST5_ALL, "12: " + row(1, 1, 1), "12: " + row(2, 1, 1), "3: " + row(3, 2, 1), "3: " + row(4, 2, 1),
           "3: " + row(5, 2, 1) },
+        { "X12", "st = 5 OR v = 1", "2,4",
+          "1: " + ST0, "1: " + row(1, 1, 1), "1: " + row(3, 2, 1), "23: " + st(7, 2), "23: " + del(1, 2), "23: " + row(2, 1, 1), "23: " + row(4, 1, 1) },
+        { "X13", "st = 5 OR v = 1", "3,5",
+          "1: INSERT INTO %s (pk, st, sx) VALUES ($PK, 5, 1) USING TIMESTAMP 1", "1: " + row(1, 2, 1), "1: " + row(2, 1, 1), "1: " + row(4, 2, 1),
+          "23: " + st(0, 2), "23: " + del(2, 3), "23: " + row(3, 1, 1), "23: " + row(5, 1, 1) },
+        // a match split between replicas under an AND. X9: the only static row is on a replica without matching rows;
+        // X10: the two static columns of the AND are newer on different replicas (see KNOWN_GAP_CASES)
+        { "X9", "(st = 5 AND v = 1) OR v = 2", "1,2",
+          "1: INSERT INTO %s (pk, st) VALUES ($PK, 5) USING TIMESTAMP 1", "2: " + row(1, 1, 1), "2: " + row(2, 2, 1) },
+        { "X10", "(st = 5 AND sx = 5) OR v = 1", "1,2",
+          "1: INSERT INTO %s (pk, st) VALUES ($PK, 5) USING TIMESTAMP 2", "1: INSERT INTO %s (pk, sx) VALUES ($PK, 0) USING TIMESTAMP 1",
+          "1: " + row(1, 2, 1), "23: INSERT INTO %s (pk, st) VALUES ($PK, 0) USING TIMESTAMP 1",
+          "23: INSERT INTO %s (pk, sx) VALUES ($PK, 5) USING TIMESTAMP 2", "23: " + row(2, 2, 1) },
+    };
+
+    /**
+     * Cases whose rows no read returns, pinned (with indexes the right rows are accepted too): the match needs static
+     * columns that are newer on different replicas under an AND, so no replica returns the partition.
+     */
+    private static final String[][] KNOWN_GAP_CASES = {
+        { "X10", "" },
     };
 
     /**
@@ -172,7 +212,8 @@ public class StaticFilterRowSelectionCasesTest extends TestBaseImpl
     {
         try (Cluster cluster = init(Cluster.build(3)
                                            .withConfig(config ->
-                                                       config.set("hinted_handoff_enabled", false)
+                                                       SAIUtil.withNonStrictReplicaFiltering(config, nonStrict)
+                                                              .set("hinted_handoff_enabled", false)
                                                               .set("read_request_timeout", "60s")
                                                               .set("range_request_timeout", "60s")
                                                               .with(GOSSIP).with(NETWORK))
@@ -217,13 +258,21 @@ public class StaticFilterRowSelectionCasesTest extends TestBaseImpl
                 for (String query : queries(testCase[1], c, table))
                 {
                     List<String> expected = rowsOf(all, query);
+                    List<String> gap = null;
+                    for (String[] gapCase : KNOWN_GAP_CASES)
+                        if (gapCase[0].equals(testCase[0]))
+                            gap = rowsOf(gapCase[1].isEmpty() ? Collections.emptyList() : Arrays.asList(gapCase[1].split(",")), query);
                     for (int pageSize : new int[]{ 0, 1, 2, 100 })
                     {
                         String select = "SELECT pk, ck FROM " + KEYSPACE + '.' + table + " WHERE " + query + " ALLOW FILTERING";
                         List<String> actual = rows(cluster, select, pageSize, c);
-                        if (!actual.equals(expected))
-                            failures.add(String.format("[%s %s %s %s] %s: expected %s but got %s", testCase[0], source, table,
-                                                       pageSize == 0 ? "unpaged" : "page size " + pageSize, query, expected, actual));
+                        boolean rightAccepted = table.equals("indexed") || !query.startsWith("pk = ");
+                        boolean right = gap == null ? actual.equals(expected)
+                                                    : actual.equals(gap) || (rightAccepted && actual.equals(expected));
+                        if (!right)
+                            failures.add(String.format("[%s %s %s %s] %s: expected %s%s but got %s", testCase[0], source, table,
+                                                       pageSize == 0 ? "unpaged" : "page size " + pageSize, query,
+                                                       gap == null ? expected : gap, gap == null ? "" : " (known gap)", actual));
                     }
                 }
             }

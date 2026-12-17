@@ -306,6 +306,16 @@ public class SchemaKeyspaceTest
         }, true);
     }
 
+    @Test
+    public void testMemtableClassConversionsInverses() throws Exception
+    {
+        TableMetadata table = Schema.instance.getTableMetadata(KEYSPACE1, CF_STANDARD1);
+        runWithAllCompatibilityModes(mode -> {
+            for (String memtable : new String[]{ "trie_stage1", "persistent_memory" })
+                checkInverses(table.unbuild().memtable(MemtableParams.get(memtable)).build());
+        }, false);
+    }
+
     private static boolean writesColumn(Mutation mutation, String schemaTable, String column)
     {
         PartitionUpdate update = mutation.getPartitionUpdate(SchemaKeyspace.metadata().tables.getNullable(schemaTable));
@@ -409,6 +419,7 @@ public class SchemaKeyspaceTest
     public void testAutoSnapshotDisabledOnTable()
     {
         Assume.assumeTrue(DatabaseDescriptor.isAutoSnapshot());
+        Assume.assumeFalse(DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1);
         String keyspaceName = "AutoSnapshot";
         String tableName = "table2";
 

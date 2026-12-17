@@ -57,11 +57,16 @@ public final class RTBoundCloser extends Transformation<UnfilteredRowIterator>
      */
     public static UnfilteredPartitionIterator close(UnfilteredPartitionIterator partitions, LastReadRow lastReadRow)
     {
+        // a table without clustering columns has no range tombstones
+        if (partitions.metadata().comparator.size() == 0)
+            return partitions;
         return Transformation.apply(partitions, new RTBoundCloser(lastReadRow));
     }
 
     public static UnfilteredRowIterator close(UnfilteredRowIterator partition)
     {
+        if (partition.metadata().comparator.size() == 0)
+            return partition;
         return close(partition, null);
     }
 

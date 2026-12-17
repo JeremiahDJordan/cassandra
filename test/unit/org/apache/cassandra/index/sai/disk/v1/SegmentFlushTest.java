@@ -20,7 +20,6 @@ package org.apache.cassandra.index.sai.disk.v1;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -138,8 +137,20 @@ public class SegmentFlushTest
 
     private void testFlushBetweenRowIds(long sstableRowId1, long sstableRowId2, int segments) throws Exception
     {
-        Path tmpDir = Files.createTempDirectory("SegmentFlushTest");
-        IndexDescriptor indexDescriptor = IndexDescriptor.empty(new Descriptor(new File(tmpDir.toFile()), "ks", "cf", new SequenceBasedSSTableId(1)));
+        File tmpDir = new File(Files.createTempDirectory("SegmentFlushTest"));
+        try
+        {
+            testFlushBetweenRowIds(tmpDir, sstableRowId1, sstableRowId2, segments);
+        }
+        finally
+        {
+            tmpDir.deleteRecursive();
+        }
+    }
+
+    private void testFlushBetweenRowIds(File tmpDir, long sstableRowId1, long sstableRowId2, int segments) throws Exception
+    {
+        IndexDescriptor indexDescriptor = IndexDescriptor.empty(new Descriptor(tmpDir, "ks", "cf", new SequenceBasedSSTableId(1)));
 
         ColumnMetadata column = ColumnMetadata.regularColumn("sai", "internal", "column", UTF8Type.instance);
         IndexMetadata config = IndexMetadata.fromSchemaMetadata("index_name", IndexMetadata.Kind.CUSTOM, null);

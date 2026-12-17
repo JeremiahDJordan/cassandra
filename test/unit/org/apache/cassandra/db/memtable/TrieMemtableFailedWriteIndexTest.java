@@ -44,8 +44,10 @@ import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMRules;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VECTOR_DEFERRED_GRAPH_INSERT_ENABLED;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -94,8 +96,13 @@ import static org.junit.Assert.fail;
 })
 public class TrieMemtableFailedWriteIndexTest extends CQLTester
 {
+    static
+    {
+        SAI_VECTOR_DEFERRED_GRAPH_INSERT_ENABLED.setBoolean(true);
+    }
+
     /// The memtables that apply updates atomically, which must not deliver the index events of a failed write.
-    private static final ImmutableList<String> ATOMIC_MEMTABLES = ImmutableList.of("trie", "trie_stage1", "trie_stage2", "trie_stage3");
+    private static final List<String> ATOMIC_MEMTABLES = writableMemtables("trie", "trie_stage1", "trie_stage2", "trie_stage3");
 
     private static final String FAILURE_MESSAGE = "Injected memtable failure";
     private static final String FIVE_ROWS_BATCH = "BEGIN UNLOGGED BATCH USING TIMESTAMP 20 " +
@@ -301,6 +308,22 @@ public class TrieMemtableFailedWriteIndexTest extends CQLTester
         }
     }
 
+    /// An OutOfMemoryError from an indexer once the memtable is done with an update that failed after it was applied
+    /// is thrown, rather than added to the update's failure.
+    @Test
+    public void testAfterPutOutOfMemoryErrorIsRethrown()
+    {
+        for (String memtable : ATOMIC_MEMTABLES)
+        {
+            OutOfMemoryError oom = new OutOfMemoryError("Java heap space");
+            Throwable failure = writeWithScriptedIndexes(memtable, (index, event) ->
+                                                                   index.equals("pa") && event.equals("row#2") ? new RuntimeException("pa row")
+                                                                   : index.equals("pb") && event.equals("afterPut#1") ? oom
+                                                                   : null);
+            assertSame(memtable + ": " + failure, oom, failure);
+        }
+    }
+
     /// Creates a table on the given memtable with [ScriptedIndex] indexes "pa" on `v` and "pb" on `w`, writes five rows,
     /// then updates all five in one batch while the indexes follow the given script, and returns what the update
     /// threw. Fails if it threw nothing.
@@ -421,6 +444,12 @@ public class TrieMemtableFailedWriteIndexTest extends CQLTester
                 {
                     indexer.finish();
                     maybeFail(name, "finish");
+                }
+
+                public void afterPut()
+                {
+                    indexer.afterPut();
+                    maybeFail(name, "afterPut");
                 }
             };
         }

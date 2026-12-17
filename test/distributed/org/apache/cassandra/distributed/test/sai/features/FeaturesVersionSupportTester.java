@@ -83,9 +83,7 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
         // The first node, which will be the coordinator in all tests, uses the latest version for all keyspaces
         cluster.get(1).runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.LATEST));
 
-        // The second node will use the tested version as the default, and specific versions for known keyspaces
-        String versionString = version.toString();
-        cluster.get(2).runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.parse(versionString), VERSIONS_PER_KEYSPACE));
+        setTestedVersionsOnSecondNode();
 
 
         // Set a comprehensive exception filter that covers all expected exceptions.
@@ -114,6 +112,13 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
 
             return false;
         });
+    }
+
+    /** The second node uses the tested version as the default, and specific versions for known keyspaces. */
+    private static void setTestedVersionsOnSecondNode()
+    {
+        String versionString = version.toString();
+        cluster.get(2).runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.parse(versionString), VERSIONS_PER_KEYSPACE));
     }
 
     @AfterClass
@@ -152,7 +157,7 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
 
         // The second node is on the tested version, so it would accept or reject the index creation depending on
         // whether that version supports it.
-        testANN(coordinator, keyspace, "does not support vector indexes");
+        testANN(coordinator, keyspace, version, "does not support vector indexes");
 
         // Create a non-vector index with the tested version, so there are some per-sstable components around
         cluster.schemaChange("CREATE CUSTOM INDEX ON " + keyspace + ".ann(x) USING 'StorageAttachedIndex'");
@@ -161,10 +166,11 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
         // Set the version of the second node to the latest version, so all nodes are in the latest version,
         // but there is still a non-vector index with components on the tested version.
         cluster.get(2).runOnInstance(() -> org.apache.cassandra.index.sai.SAIUtil.setCurrentVersion(Version.LATEST));
-        testANN(coordinator, keyspace, "The current sstables have other indexes using the on-disk format version");
+        testANN(coordinator, keyspace, version, "The current sstables have other indexes using the on-disk format version");
+        setTestedVersionsOnSecondNode();
     }
 
-    private void testANN(ICoordinator coordinator, String keyspace, String expectedErrorMessage)
+    private void testANN(ICoordinator coordinator, String keyspace, Version version, String expectedErrorMessage)
     {
         String createIndexQuery = "CREATE CUSTOM INDEX ann_idx ON " + keyspace + ".ann(v) USING 'StorageAttachedIndex' " +
                                   "WITH OPTIONS = {'similarity_function' : 'euclidean'}";
@@ -172,26 +178,32 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
         String annSelectQuery2 = "SELECT k FROM " + keyspace + ".ann ORDER BY v ANN OF [3.1, 4.1] LIMIT 3";
         String geoSelectQuery = "SELECT k FROM " + keyspace + ".ann WHERE GEO_DISTANCE(v, [2.5, 3.5]) < 157000";
 
-        if (version.onOrAfter(Version.JVECTOR_EARLIEST))
+        try
         {
-            cluster.schemaChange(createIndexQuery);
-            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, keyspace);
-            Assertions.assertThat(coordinator.execute(annSelectQuery, ALL)).hasNumberOfRows(3);
-            assertRows(coordinator.execute(annSelectQuery2, ALL), row(2), row(3), row(1));
-            Assertions.assertThat(coordinator.execute(geoSelectQuery, ALL)).hasNumberOfRows(2);
+            if (version.onOrAfter(Version.JVECTOR_EARLIEST))
+            {
+                cluster.schemaChange(createIndexQuery);
+                SAIUtil.waitForIndexQueryableOnAllNodes(cluster, keyspace);
+                Assertions.assertThat(coordinator.execute(annSelectQuery, ALL)).hasNumberOfRows(3);
+                assertRows(coordinator.execute(annSelectQuery2, ALL), row(2), row(3), row(1));
+                Assertions.assertThat(coordinator.execute(geoSelectQuery, ALL)).hasNumberOfRows(2);
+            }
+            else
+            {
+                // The on-disk format version in node 2 is too old to support indexes on vector columns.
+                // That can be due to either the default version for new indexes in node 2 for the keyspace, or the
+                // existence of other indexes using an old version that forces the new index to use that same old version.
+                cluster.setUncaughtExceptionsFilter((i, t) -> i == 2 &&
+                                                              t.getClass().getName().contains(FeatureNeedsIndexRebuildException.class.getName()) &&
+                                                              t.getMessage().contains(expectedErrorMessage));
+                cluster.schemaChange(createIndexQuery);
+                SAIUtil.assertIndexBuildFailed(cluster.get(1), cluster.get(2), keyspace, "ann_idx");
+            }
         }
-        else
+        finally
         {
-            // The on-disk format version in node 2 is too old to support indexes on vector columns.
-            // That can be due to either the default version for new indexes in node 2 for the keyspace, or the
-            // existence of other indexes using an old version that forces the new index to use that same old version.
-            cluster.setUncaughtExceptionsFilter((i, t) -> i == 2 &&
-                                                          t.getClass().getName().contains(FeatureNeedsIndexRebuildException.class.getName()) &&
-                                                          t.getMessage().contains(expectedErrorMessage));
-            cluster.schemaChange(createIndexQuery);
-            SAIUtil.assertIndexBuildFailed(cluster.get(1), cluster.get(2), keyspace, "ann_idx");
+            cluster.schemaChange("DROP INDEX IF EXISTS " + keyspace + ".ann_idx");
         }
-        cluster.schemaChange("DROP INDEX IF EXISTS " + keyspace + ".ann_idx");
     }
 
     /**

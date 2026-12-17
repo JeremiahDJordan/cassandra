@@ -447,12 +447,13 @@ public abstract class QueryOptions
      */
     static class OptionsWithColumnSpecifications extends QueryOptionsWrapper
     {
-        private final ImmutableList<ColumnSpecification> columnSpecs;
+        private final List<ColumnSpecification> columnSpecs;
+        private ImmutableList<ColumnSpecification> immutableColumnSpecs;
 
         OptionsWithColumnSpecifications(QueryOptions wrapped, List<ColumnSpecification> columnSpecs)
         {
             super(wrapped);
-            this.columnSpecs = ImmutableList.copyOf(columnSpecs);
+            this.columnSpecs = columnSpecs;
         }
 
         @Override
@@ -464,7 +465,10 @@ public abstract class QueryOptions
         @Override
         public ImmutableList<ColumnSpecification> getColumnSpecifications()
         {
-            return columnSpecs;
+            // copied only when asked for, as most requests never read them
+            if (immutableColumnSpecs == null)
+                immutableColumnSpecs = ImmutableList.copyOf(columnSpecs);
+            return immutableColumnSpecs;
         }
     }
 

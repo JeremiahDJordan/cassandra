@@ -23,7 +23,9 @@ import java.util.concurrent.TimeUnit;
 
 import com.google.common.collect.Lists;
 
+import com.codahale.metrics.Clock;
 import com.codahale.metrics.Counter;
+import com.codahale.metrics.Histogram;
 import com.codahale.metrics.Reservoir;
 import com.codahale.metrics.Snapshot;
 import com.codahale.metrics.Timer;
@@ -183,7 +185,7 @@ public class LatencyMetrics
 
         public LatencyMetricsTimer(Reservoir reservoir) 
         {
-            super(reservoir);
+            super(TimerMovingAverages.meter(), new Histogram(reservoir), Clock.defaultClock());
         }
 
         @Override

@@ -19,35 +19,62 @@
 package org.apache.cassandra.db;
 
 import java.nio.ByteBuffer;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.NoSuchProviderException;
 
 import com.google.common.hash.Hasher;
 import com.google.common.hash.Hashing;
 
 import org.apache.cassandra.db.context.CounterContext;
 import org.apache.cassandra.db.marshal.ValueAccessor;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.FastByteOperations;
 
 public class Digest
 {
     private static final ThreadLocal<byte[]> localBuffer = ThreadLocal.withInitial(() -> new byte[4096]);
 
+    // The JDK's own MD5 is a HotSpot intrinsic from JDK 16; the preferred provider (Amazon Corretto) copies all input
+    // to the heap and hashes it in native code at the end.
+    private static final MessageDigest md5Prototype = jdkMD5();
+
     private final Hasher hasher;
+    private final MessageDigest messageDigest;
     private long inputBytes = 0;
 
-    @SuppressWarnings("deprecation")
-    private static Hasher md5()
+    private static MessageDigest jdkMD5()
     {
-        return Hashing.md5().newHasher();
+        try
+        {
+            return MessageDigest.getInstance("MD5", "SUN");
+        }
+        catch (NoSuchAlgorithmException | NoSuchProviderException e)
+        {
+            return FBUtilities.newMessageDigest("MD5");
+        }
+    }
+
+    private static Digest md5()
+    {
+        try
+        {
+            return new Digest((MessageDigest) md5Prototype.clone());
+        }
+        catch (CloneNotSupportedException e)
+        {
+            return new Digest(FBUtilities.newMessageDigest("MD5"));
+        }
     }
 
     public static Digest forReadResponse()
     {
-        return new Digest(md5());
+        return md5();
     }
 
     public static Digest forSchema()
     {
-        return new Digest(md5());
+        return md5();
     }
 
     public static Digest forValidator()
@@ -85,11 +112,26 @@ public class Digest
     Digest(Hasher hasher)
     {
         this.hasher = hasher;
+        this.messageDigest = null;
+    }
+
+    private Digest(MessageDigest messageDigest)
+    {
+        this.hasher = null;
+        this.messageDigest = messageDigest;
+    }
+
+    private void putBytes(byte[] input, int offset, int len)
+    {
+        if (messageDigest != null)
+            messageDigest.update(input, offset, len);
+        else
+            hasher.putBytes(input, offset, len);
     }
 
     public Digest update(byte[] input, int offset, int len)
     {
-        hasher.putBytes(input, offset, len);
+        putBytes(input, offset, len);
         inputBytes += len;
         return this;
     }
@@ -124,7 +166,7 @@ public class Digest
         {
             byte[] b = input.array();
             int ofs = input.arrayOffset();
-            hasher.putBytes(b, ofs + pos, len);
+            putBytes(b, ofs + pos, len);
             inputBytes += len;
         }
         else
@@ -134,7 +176,7 @@ public class Digest
             {
                 int chunk = Math.min(len, tempArray.length);
                 FastByteOperations.copy(input, pos, tempArray, 0, chunk);
-                hasher.putBytes(tempArray, 0, chunk);
+                putBytes(tempArray, 0, chunk);
                 len -= chunk;
                 pos += chunk;
                 inputBytes += chunk;
@@ -164,6 +206,13 @@ public class Digest
 
     public Digest updateWithByte(int val)
     {
+        if (messageDigest != null)
+        {
+            byte[] buffer = localBuffer.get();
+            buffer[0] = (byte) (val & 0xFF);
+            return update(buffer, 0, 1);
+        }
+
         hasher.putByte((byte) (val & 0xFF));
         inputBytes++;
         return this;
@@ -171,6 +220,16 @@ public class Digest
 
     public Digest updateWithInt(int val)
     {
+        if (messageDigest != null)
+        {
+            byte[] buffer = localBuffer.get();
+            buffer[0] = (byte) ((val >>> 24) & 0xFF);
+            buffer[1] = (byte) ((val >>> 16) & 0xFF);
+            buffer[2] = (byte) ((val >>>  8) & 0xFF);
+            buffer[3] = (byte) ((val >>> 0) & 0xFF);
+            return update(buffer, 0, 4);
+        }
+
         hasher.putByte((byte) ((val >>> 24) & 0xFF));
         hasher.putByte((byte) ((val >>> 16) & 0xFF));
         hasher.putByte((byte) ((val >>>  8) & 0xFF));
@@ -181,6 +240,20 @@ public class Digest
 
     public Digest updateWithLong(long val)
     {
+        if (messageDigest != null)
+        {
+            byte[] buffer = localBuffer.get();
+            buffer[0] = (byte) ((val >>> 56) & 0xFF);
+            buffer[1] = (byte) ((val >>> 48) & 0xFF);
+            buffer[2] = (byte) ((val >>> 40) & 0xFF);
+            buffer[3] = (byte) ((val >>> 32) & 0xFF);
+            buffer[4] = (byte) ((val >>> 24) & 0xFF);
+            buffer[5] = (byte) ((val >>> 16) & 0xFF);
+            buffer[6] = (byte) ((val >>>  8) & 0xFF);
+            buffer[7] = (byte) ((val >>> 0) & 0xFF);
+            return update(buffer, 0, 8);
+        }
+
         hasher.putByte((byte) ((val >>> 56) & 0xFF));
         hasher.putByte((byte) ((val >>> 48) & 0xFF));
         hasher.putByte((byte) ((val >>> 40) & 0xFF));
@@ -201,7 +274,7 @@ public class Digest
 
     public byte[] digest()
     {
-        return hasher.hash().asBytes();
+        return messageDigest != null ? messageDigest.digest() : hasher.hash().asBytes();
     }
 
     public long inputBytes()

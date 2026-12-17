@@ -15,23 +15,39 @@
  */
 package org.apache.cassandra.io.sstable;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Collection;
+import java.util.Collections;
 
+import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.RateLimiter;
+import org.junit.AfterClass;
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.cache.ChunkCache;
+import org.apache.cassandra.config.Config;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.compaction.IteratorFromCursor;
 import org.apache.cassandra.io.sstable.compaction.SortedStringTableCursor;
 import org.apache.cassandra.io.sstable.format.ForwardingSSTableReader;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.utils.OutputHandler;
 
@@ -39,10 +55,49 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 /**
- * Compaction, verification and key reads read sstables with scan readers, which bypass the chunk cache; range reads use it.
+ * Compaction, verification, key iteration for a scan, filter rebuilds and index builds read sstables with scan readers,
+ * which bypass the chunk cache; range reads and BIG key readers use it. Index files are read through the chunk
+ * cache too (standard access mode), and the table has partitions with and without a row index entry.
  */
+@RunWith(Parameterized.class)
 public class ScanReaderChunkCacheTest extends CQLTester
 {
+    private static Config.DiskAccessMode savedIndexAccessMode;
+    private static SSTableFormat<?, ?> savedSSTableFormat;
+
+    @Parameterized.Parameters(name = "format={0}")
+    public static Collection<Object> generateParameters()
+    {
+        // We need to set up the class here, as the parameterized test runner will not call the @BeforeClass method
+        paramaterizedSetUpClass();
+
+        return Lists.newArrayList(DatabaseDescriptor.getSSTableFormats().values());
+    }
+
+    public static void paramaterizedSetUpClass()
+    {
+        CQLTester.setUpClass();
+        savedIndexAccessMode = DatabaseDescriptor.getIndexAccessMode();
+        savedSSTableFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        DatabaseDescriptor.setIndexAccessMode(Config.DiskAccessMode.standard);
+    }
+
+    @BeforeClass
+    public static void setUpClass() // override CQLTester's setUpClass
+    {
+        // No-op, as initialization was done in paramaterizedSetUpClass, and we don't want to call CQLTester.setUpClass again
+    }
+
+    @AfterClass
+    public static void restoreConfiguration()
+    {
+        DatabaseDescriptor.setIndexAccessMode(savedIndexAccessMode);
+        DatabaseDescriptor.setSelectedSSTableFormat(savedSSTableFormat);
+    }
+
+    @Parameterized.Parameter
+    public SSTableFormat<?, ?> format = DatabaseDescriptor.getSelectedSSTableFormat();
+
     private ColumnFamilyStore cfs;
     private SSTableReader sstable;
 
@@ -50,17 +105,21 @@ public class ScanReaderChunkCacheTest extends CQLTester
     public void createSSTable() throws Throwable
     {
         assertTrue(ChunkCache.instance.isEnabled());
+        DatabaseDescriptor.setSelectedSSTableFormat(format);
         createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck)) " +
                     "WITH compression = {'class': 'LZ4Compressor', 'chunk_length_in_kb': 16}");
         cfs = getCurrentColumnFamilyStore();
         cfs.disableAutoCompaction();
-        // partitions smaller than column_index_size, so they have no row index and key reads read the data file
-        for (int pk = 0; pk < 1000; pk++)
-            for (int ck = 0; ck < 5; ck++)
+        for (int pk = 0; pk < 100; pk++)
+            for (int ck = 0; ck < 50; ck++)
                 execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, ck, ByteBuffer.wrap(new byte[200]));
+        for (int pk = 100; pk < 400; pk++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, 0, ByteBuffer.wrap(new byte[200]));
         flush();
         sstable = cfs.getLiveSSTables().iterator().next();
+        assertEquals(format, sstable.descriptor.version.format);
         ChunkCache.instance.invalidateFileNow(sstable.getDataFile());
+        ChunkCache.instance.invalidateFileNow(indexFile());
     }
 
     @Test
@@ -80,23 +139,26 @@ public class ScanReaderChunkCacheTest extends CQLTester
     @Test
     public void testVerifierBypassesChunkCache()
     {
-        try (IVerifier verifier = sstable.getVerifier(cfs, new OutputHandler.LogOutput(), false,
-                                                      IVerifier.options().extendedVerification(true).build()))
+        Token min = sstable.getPartitioner().getMinimumToken();
+        IVerifier.Options options = IVerifier.options()
+                                             .extendedVerification(true)
+                                             .checkOwnsTokens(true)
+                                             .tokenLookup(keyspace -> Collections.singletonList(new Range<>(min, min)))
+                                             .build();
+        try (IVerifier verifier = sstable.getVerifier(cfs, new OutputHandler.LogOutput(), false, options))
         {
             verifier.verify();
         }
         assertEquals(0, ChunkCache.instance.sizeOfFile(sstable.getDataFile()));
+        assertEquals(0, ChunkCache.instance.sizeOfFile(indexFile()));
     }
 
     @Test
-    public void testKeyReaderBypassesChunkCache() throws Exception
+    public void testKeyReaderForScanBypassesChunkCache() throws IOException
     {
-        try (KeyReader keys = sstable.keyReader())
-        {
-            //noinspection StatementWithEmptyBody
-            while (keys.advance());
-        }
+        assertEquals(400, readAll(sstable.keyReaderForScan()));
         assertEquals(0, ChunkCache.instance.sizeOfFile(sstable.getDataFile()));
+        assertEquals(0, ChunkCache.instance.sizeOfFile(indexFile()));
     }
 
     @Test
@@ -116,17 +178,83 @@ public class ScanReaderChunkCacheTest extends CQLTester
     }
 
     @Test
+    public void testFilterRebuildOnLoadBypassesChunkCache()
+    {
+        sstable.descriptor.fileFor(SSTableFormat.Components.FILTER).delete();
+        if (format instanceof BigFormat)
+            sstable.descriptor.fileFor(BigFormat.Components.SUMMARY).delete();
+        SSTableReader reopened = SSTableReader.open(cfs, sstable.descriptor);
+        try
+        {
+            assertTrue(sstable.descriptor.fileFor(SSTableFormat.Components.FILTER).exists());
+            assertEquals(0, ChunkCache.instance.sizeOfFile(sstable.getDataFile()));
+            assertEquals(0, ChunkCache.instance.sizeOfFile(indexFile()));
+        }
+        finally
+        {
+            reopened.selfRef().release();
+        }
+    }
+
+    @Test
+    public void testIndexBuildBypassesChunkCache()
+    {
+        createIndex("CREATE CUSTOM INDEX ON %s(ck) USING 'StorageAttachedIndex'");
+        assertEquals(0, ChunkCache.instance.sizeOfFile(sstable.getDataFile()));
+        assertEquals(0, ChunkCache.instance.sizeOfFile(indexFile()));
+    }
+
+    @Test
+    public void testIndexBuildOverExistingComponentsWithStaticColumnBypassesChunkCache()
+    {
+        // the second build reads the sstable to find how the existing per-SSTable components number empty static rows
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, v int, b blob, PRIMARY KEY (pk, ck)) " +
+                    "WITH compression = {'class': 'LZ4Compressor', 'chunk_length_in_kb': 16}");
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        table.disableAutoCompaction();
+        for (int pk = 0; pk < 400; pk++)
+            execute("INSERT INTO %s (pk, ck, s, v, b) VALUES (?, ?, ?, ?, ?)", pk, 0, pk, pk, ByteBuffer.wrap(new byte[200]));
+        flush();
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        SSTableReader reader = table.getLiveSSTables().iterator().next();
+        assertEquals(format, reader.descriptor.version.format);
+        ChunkCache.instance.invalidateFileNow(reader.getDataFile());
+        ChunkCache.instance.invalidateFileNow(indexFile(reader));
+
+        createIndex("CREATE CUSTOM INDEX ON %s(ck) USING 'StorageAttachedIndex'");
+        assertEquals(0, ChunkCache.instance.sizeOfFile(reader.getDataFile()));
+        assertEquals(0, ChunkCache.instance.sizeOfFile(indexFile(reader)));
+    }
+
+    @Test
     public void testRangeReadUsesChunkCache()
     {
-        try (UnfilteredPartitionIterator partitions = sstable.partitionIterator(ColumnFilter.all(sstable.metadata()),
-                                                                                DataRange.allData(sstable.getPartitioner()),
-                                                                                SSTableReadsListener.NOOP_LISTENER))
+        readAll(sstable.partitionIterator(ColumnFilter.all(sstable.metadata()),
+                                          DataRange.allData(sstable.getPartitioner()),
+                                          SSTableReadsListener.NOOP_LISTENER));
+        assertTrue(ChunkCache.instance.sizeOfFile(sstable.getDataFile()) > 0);
+    }
+
+    private File indexFile()
+    {
+        return indexFile(sstable);
+    }
+
+    private File indexFile(SSTableReader reader)
+    {
+        return reader.descriptor.fileFor(format instanceof BigFormat ? BigFormat.Components.PRIMARY_INDEX
+                                                                     : BtiFormat.Components.ROW_INDEX);
+    }
+
+    private static int readAll(KeyReader reader) throws IOException
+    {
+        int keys = 0;
+        try (reader)
         {
-            // the first partition's key is read before any of its rows
-            assertTrue(partitions.hasNext());
-            assertTrue(ChunkCache.instance.sizeOfFile(sstable.getDataFile()) > 0);
-            Util.consume(partitions);
+            for (boolean more = !reader.isExhausted(); more; more = reader.advance())
+                keys++;
         }
+        return keys;
     }
 
     private static void readAll(UnfilteredPartitionIterator partitions)

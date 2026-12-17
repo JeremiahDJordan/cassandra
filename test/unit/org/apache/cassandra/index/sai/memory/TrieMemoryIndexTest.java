@@ -127,7 +127,7 @@ public class TrieMemoryIndexTest
     private static void update(TrieMemoryIndex index, DecoratedKey key, String oldValue, String newValue)
     {
         index.update(key, Clustering.EMPTY, UTF8Type.instance.decompose(oldValue), UTF8Type.instance.decompose(newValue),
-                     allocatedBytes -> {}, allocatedBytes -> {});
+                     allocatedBytes -> {}, allocatedBytes -> {}, null);
     }
 
     /** Keys added to a term after an exact match read its bounds are not returned outside them. */

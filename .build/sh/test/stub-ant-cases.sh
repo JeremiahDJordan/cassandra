@@ -82,8 +82,9 @@ chmod +x "${STUB_DIR}/bin/ant"
 export PATH="${STUB_DIR}/bin:${PATH}"
 
 # the project must look built, or run-tests.sh stops early
+project_name="$(grep '<project\s*basedir=' "${CASSANDRA_DIR}/build.xml" | sed -ne 's/.*name="\([^"]*\)".*/\1/p')"
 version="$(grep 'property\s*name="base.version"' "${CASSANDRA_DIR}/build.xml" | sed -ne 's/.*value="\([^"]*\)".*/\1/p')"
-touch "${DIST_DIR}/apache-cassandra-${version}-SNAPSHOT.jar"
+touch "${DIST_DIR}/${project_name}-${version}-SNAPSHOT.jar"
 
 ################################
 #
@@ -172,6 +173,26 @@ expect_out "run-tests.sh explains the rejected split" "does not support splits"
 reset_stub
 run_case "${CASSANDRA_DIR}/.build/run-tests.sh" -a test -c 2/4 -t StorageServiceServerTest
 expect_rc "run-tests.sh allows a split on test" 0
+
+################################
+#
+# Cases: repeated runs
+#
+################################
+
+reset_stub
+run_case "${CASSANDRA_DIR}/.build/run-tests.sh" -a test-repeat -t StorageServiceServerTest -e REPEATED_TESTS_COUNT=2
+expect_rc "run-tests.sh allows a repeated run without a split" 0
+if [ "$(grep -c 'testclasslist ' "${STUB_INVOCATIONS}")" -eq 2 ]; then
+  pass "run-tests.sh runs the repeated test REPEATED_TESTS_COUNT times"
+else
+  fail "run-tests.sh runs the repeated test REPEATED_TESTS_COUNT times"
+fi
+
+reset_stub
+run_case "${CASSANDRA_DIR}/.build/run-tests.sh" -a test-repeat -c 2/4 -t StorageServiceServerTest -e REPEATED_TESTS_COUNT=2
+expect_rc "run-tests.sh rejects a split on a repeated run" 1
+expect_out "run-tests.sh explains the rejected split on a repeated run" "Repeated tests not valid with splits"
 
 ################################
 #
@@ -324,7 +345,7 @@ reset_stub
 SPACED_DIR="${STUB_DIR}/spaced dist"
 SENTINEL="${STUB_DIR}/spaced"
 mkdir -p "${SPACED_DIR}/test/output" "${SPACED_DIR}/test/logs" "${SENTINEL}"
-touch "${SPACED_DIR}/apache-cassandra-${version}-SNAPSHOT.jar"
+touch "${SPACED_DIR}/${project_name}-${version}-SNAPSHOT.jar"
 touch "${SPACED_DIR}/test/output/TEST-stale.xml" "${SPACED_DIR}/test/logs/stale.log"
 touch "${SENTINEL}/keep-me"
 run_case env DIST_DIR="${SPACED_DIR}" "${CASSANDRA_DIR}/.build/run-tests.sh" -a test -t StorageServiceServerTest

@@ -164,14 +164,14 @@ public class Context
     }
 
     /**
-     * Creates a table-level context from the given {@link TableMetadata}.
+     * Returns the table-level context of the given {@link TableMetadata}.
      *
-     * @param table the table metadata used to build the context
+     * @param table the table metadata whose context is returned
      * @return a table-level context identifying the keyspace, table name, and table id
      */
     public static Context from(TableMetadata table)
     {
-        return new Context(table.keyspace, table.name, table.id.toString());
+        return table.sensorsContext();
     }
 
     /**

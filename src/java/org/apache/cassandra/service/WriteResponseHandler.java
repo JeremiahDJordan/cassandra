@@ -68,15 +68,26 @@ public class WriteResponseHandler<T> extends AbstractWriteResponseHandler<T>
     @Override
     public void onResponse(Message<T> m)
     {
+        countResponse(m);
+        //Must be last after all subclass processing
+        //The two current subclasses both assume logResponseToIdealCLDelegate is called
+        //here.
+        logResponseToIdealCLDelegate(m);
+    }
+
+    @Override
+    public void onHintWritten()
+    {
+        countResponse(null);
+    }
+
+    private void countResponse(Message<T> m)
+    {
         execTimeAccumulator.onResponse(requestSensors);
 
         trackReplicaResponseSize(m);
         if (responsesUpdater.decrementAndGet(this) == 0)
             signal();
-        //Must be last after all subclass processing
-        //The two current subclasses both assume logResponseToIdealCLDelegate is called
-        //here.
-        logResponseToIdealCLDelegate(m);
     }
 
     public int ackCount()

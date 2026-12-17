@@ -40,11 +40,9 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
-import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static java.lang.String.format;
@@ -433,13 +431,6 @@ public class IndexHints
             throw new InvalidRequestException(CONFLICTING_INDEXES_ERROR + IndexMetadata.joinNames(conflictingIndexes));
         }
 
-        // Ensure that all nodes in the cluster are in a version that supports index hints, including this one
-        Set<InetAddressAndPort> badNodes = MessagingService.instance().endpointsWithConnectionsOnVersionBelow(table.keyspace, MessagingService.VERSION_DS_12);
-        if (MessagingService.featureVersion() < MessagingService.VERSION_DS_12)
-            badNodes.add(FBUtilities.getBroadcastAddressAndPort());
-        if (!badNodes.isEmpty())
-            throw new InvalidRequestException("Index hints are not supported in clusters below DS 12.");
-
         return hints;
     }
 
@@ -588,9 +579,12 @@ public class IndexHints
                 throw new IOException("Found unsupported index hints, likely due to the index hints containing " +
                                       "new types of hint that are not supported by this node.");
 
+            if (flags == 0)
+                return IndexHints.NONE;
+
             // read included and excluded indexes
-            Set<IndexMetadata> included = new HashSet<>();
-            Set<IndexMetadata> excluded = new HashSet<>();
+            Set<IndexMetadata> included = hasIncluded(flags) ? new HashSet<>() : Collections.emptySet();
+            Set<IndexMetadata> excluded = hasExcluded(flags) ? new HashSet<>() : Collections.emptySet();
             boolean knowsIncluded = !hasIncluded(flags) || indexSetSerializer.deserialize(in, version, table, included);
             if (!included.isEmpty())
             {

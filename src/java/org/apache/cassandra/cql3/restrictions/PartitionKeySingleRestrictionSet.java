@@ -76,8 +76,12 @@ final class PartitionKeySingleRestrictionSet extends RestrictionSetWrapper imple
     @Override
     public List<ByteBuffer> values(QueryOptions options, ClientState state)
     {
-        MultiClusteringBuilder builder = MultiClusteringBuilder.create(comparator);
         List<SingleRestriction> restrictions = restrictions();
+        // the key of a single column partition key restricted by = is the column's value
+        if (comparator.size() == 1 && restrictions.size() == 1 && restrictions.get(0) instanceof SingleColumnRestriction.EQRestriction)
+            return Collections.singletonList(((SingleColumnRestriction.EQRestriction) restrictions.get(0)).value(options));
+
+        MultiClusteringBuilder builder = MultiClusteringBuilder.create(comparator);
         for (int i = 0; i < restrictions.size(); i++)
         {
             SingleRestriction r = restrictions.get(i);
@@ -145,7 +149,19 @@ final class PartitionKeySingleRestrictionSet extends RestrictionSetWrapper imple
             return false;
 
         // slice or has unrestricted key component
-        return hasUnrestrictedPartitionKeyComponents(table) || hasSlice() || hasContains();
+        return hasUnrestrictedPartitionKeyComponents(table) || hasSlice() || hasContains() || hasLike();
+    }
+
+    // LIKE doesn't select partition keys: like a slice, it's either served by an index or filtered
+    private boolean hasLike()
+    {
+        List<SingleRestriction> restrictions = restrictions();
+        for (int i = 0; i < restrictions.size(); i++)
+        {
+            if (restrictions.get(i).isLIKE())
+                return true;
+        }
+        return false;
     }
 
     @Override

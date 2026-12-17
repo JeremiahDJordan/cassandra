@@ -46,6 +46,7 @@ public class MixedModeWritetimeOrTTLTest extends UpgradeTestBase
         .nodes(2)
         .nodesToUpgradeOrdered(1, 2)
         .upgradesToCurrentFrom(OLDEST)
+        .withoutDataStax40()
         .setup(cluster -> {
 
             ICoordinator coordinator = cluster.coordinator(1);

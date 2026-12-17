@@ -28,6 +28,7 @@ import java.util.NavigableSet;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import com.vdurmont.semver4j.Semver;
@@ -40,11 +41,15 @@ import org.junit.BeforeClass;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.UpgradeableCluster;
 import org.apache.cassandra.distributed.api.ICluster;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.api.IUpgradeableInstance;
+import org.apache.cassandra.distributed.shared.ClusterUtils;
 import org.apache.cassandra.distributed.shared.DistributedTestBase;
 import org.apache.cassandra.distributed.shared.ThrowingRunnable;
 import org.apache.cassandra.distributed.shared.Versions;
@@ -52,10 +57,15 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.SimpleGraph;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_DATASTAX_40_DTEST_JAR_DIR;
+import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.shared.Versions.Version;
 import static org.apache.cassandra.distributed.shared.Versions.find;
 import static org.apache.cassandra.utils.SimpleGraph.sortedVertices;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.HCD_1;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.NONE;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
 
 public class UpgradeTestBase extends DistributedTestBase
 {
@@ -109,16 +119,35 @@ public class UpgradeTestBase extends DistributedTestBase
         final List<Version> upgrade;
         final List<Semver> upgradeVersions;
         final List<StorageCompatibilityMode> modes;
+        final List<StorageCompatibilityMode> restartModes;
+        final Predicate<String> sharedClasses;
 
         public TestVersions(Version initial, List<Version> upgrade)
+        {
+            this(initial,
+                 upgrade,
+                 upgrade.stream().map(v -> defaultMode(initial, v)).collect(Collectors.toList()),
+                 Collections.emptyList(),
+                 null);
+        }
+
+        /**
+         * @param modes the storage_compatibility_mode of each upgrade, null entries to leave it unset
+         * @param restartModes the modes of the rolling restarts after the last upgrade, if it upgrades every node
+         * @param sharedClasses the classes the nodes share, or null for the default
+         */
+        public TestVersions(Version initial,
+                            List<Version> upgrade,
+                            List<StorageCompatibilityMode> modes,
+                            List<StorageCompatibilityMode> restartModes,
+                            Predicate<String> sharedClasses)
         {
             this.initial = initial;
             this.upgrade = upgrade;
             this.upgradeVersions = upgrade.stream().map(v -> v.version).collect(Collectors.toList());
-            List<StorageCompatibilityMode> modes = new ArrayList<>(upgrade.size());
-            for (Version version : upgrade)
-                modes.add(defaultMode(initial, version));
             this.modes = modes;
+            this.restartModes = restartModes;
+            this.sharedClasses = sharedClasses;
         }
 
         /**
@@ -135,13 +164,16 @@ public class UpgradeTestBase extends DistributedTestBase
             if (this == o) return true;
             if (o == null || getClass() != o.getClass()) return false;
             TestVersions that = (TestVersions) o;
-            return Objects.equals(initial.version, that.initial.version) && Objects.equals(upgradeVersions, that.upgradeVersions) && Objects.equals(modes, that.modes);
+            return Objects.equals(initial.version, that.initial.version)
+                   && Objects.equals(upgradeVersions, that.upgradeVersions)
+                   && Objects.equals(modes, that.modes)
+                   && Objects.equals(restartModes, that.restartModes);
         }
 
         @Override
         public int hashCode()
         {
-            return Objects.hash(initial.version, upgradeVersions, modes);
+            return Objects.hash(initial.version, upgradeVersions, modes, restartModes);
         }
 
         @Override
@@ -158,6 +190,8 @@ public class UpgradeTestBase extends DistributedTestBase
                     break;
                 }
             }
+            if (!restartModes.isEmpty())
+                sb.append(" then ").append(restartModes);
             return sb.toString();
         }
     }
@@ -175,6 +209,7 @@ public class UpgradeTestBase extends DistributedTestBase
         private final Set<Integer> nodesToUpgrade = new LinkedHashSet<>();
         private Consumer<IInstanceConfig> configConsumer;
         private Consumer<UpgradeableCluster.Builder> builderConsumer;
+        private boolean fromDataStax40 = true;
 
         public TestCase()
         {
@@ -290,6 +325,66 @@ public class UpgradeTestBase extends DistributedTestBase
             return this;
         }
 
+        /**
+         * Doesn't add the upgrade from DataStax 4.0 to a test case that upgrades from Apache Cassandra 4.0 to CURRENT
+         * (see {@link #run}), for a test whose subject doesn't apply to DataStax 4.0.
+         */
+        public TestCase withoutDataStax40()
+        {
+            this.fromDataStax40 = false;
+            return this;
+        }
+
+        /**
+         * The upgrade from DataStax 4.0 along the upgrade procedure, if this test case upgrades from Apache Cassandra
+         * 4.0 to CURRENT and the DataStax 4.0 dtest jar is configured: a rolling restart to CURRENT in HCD_1, then, if
+         * every node is upgraded, rolling restarts to UPGRADING and to NONE, each followed by
+         * {@link #runAfterNodeUpgrade}, before {@link #runAfterClusterUpgrade}.
+         */
+        private List<TestVersions> withDataStax40(List<TestVersions> upgrades)
+        {
+            Semver current = versions.getLatest(CURRENT).version;
+            if (!fromDataStax40
+                || upgrades.stream().anyMatch(u -> !u.restartModes.isEmpty())
+                || upgrades.stream().noneMatch(u -> sameMinor(u.initial.version, v40) && u.upgradeVersions.contains(current)))
+                return upgrades;
+
+            String jarDir = TEST_DATASTAX_40_DTEST_JAR_DIR.getString();
+            if (jarDir == null || jarDir.isEmpty())
+            {
+                logger.info("Not testing the upgrade from DataStax 4.0 without -D{}", TEST_DATASTAX_40_DTEST_JAR_DIR.getKey());
+                return upgrades;
+            }
+
+            List<TestVersions> withDataStax40 = new ArrayList<>(upgrades);
+            withDataStax40.add(dataStax40Upgrade());
+            return withDataStax40;
+        }
+
+        /**
+         * Upgrades from DataStax 4.0 only, for a test whose upgrades from Apache Cassandra 4.0 fail on purpose, which
+         * ends {@link #run} before the upgrade from DataStax 4.0. Skips the test without a DataStax 4.0 dtest jar.
+         */
+        public TestCase upgradesToCurrentFromDataStax40()
+        {
+            this.upgrade.add(dataStax40Upgrade());
+            return this;
+        }
+
+        private TestVersions dataStax40Upgrade()
+        {
+            return new TestVersions(DataStax40UpgradeTestBase.dataStax40Version(),
+                                    Collections.singletonList(versions.getLatest(CURRENT)),
+                                    Collections.singletonList(HCD_1),
+                                    Arrays.asList(UPGRADING, NONE),
+                                    DataStax40UpgradeTestBase.SHARED_CLASSES);
+        }
+
+        private static boolean sameMinor(Semver a, Semver b)
+        {
+            return a.getMajor().equals(b.getMajor()) && a.getMinor().equals(b.getMinor());
+        }
+
         public TestCase setup(RunOnCluster setup)
         {
             this.setup = setup;
@@ -352,11 +447,17 @@ public class UpgradeTestBase extends DistributedTestBase
                 for (int n = 1; n <= nodeCount; n++)
                     nodesToUpgrade.add(n);
 
+            List<TestVersions> upgrades = withDataStax40(this.upgrade);
             int offset = 0;
-            for (TestVersions upgrade : this.upgrade)
+            for (TestVersions upgrade : upgrades)
             {
                 logger.info("testing upgrade {}", upgrade);
-                try (UpgradeableCluster cluster = init(UpgradeableCluster.create(nodeCount, upgrade.initial, configConsumer, builderConsumer)))
+                Consumer<UpgradeableCluster.Builder> builder = upgrade.sharedClasses == null ? builderConsumer : b -> {
+                    b.withSharedClasses(upgrade.sharedClasses);
+                    if (builderConsumer != null)
+                        builderConsumer.accept(b);
+                };
+                try (UpgradeableCluster cluster = init(UpgradeableCluster.create(nodeCount, upgrade.initial, configConsumer, builder)))
                 {
                     setup.run(cluster);
 
@@ -364,6 +465,7 @@ public class UpgradeTestBase extends DistributedTestBase
                     {
                         Version nextVersion = upgrade.upgrade.get(step);
                         StorageCompatibilityMode mode = upgrade.modes.get(step);
+                        boolean gossip = cluster.get(1).config().has(GOSSIP);
                         try
                         {
                             runBeforeClusterUpgrade.run(cluster);
@@ -380,13 +482,33 @@ public class UpgradeTestBase extends DistributedTestBase
                                 runAfterNodeUpgrade.run(cluster, n);
                             }
 
+                            if (step == upgrade.upgrade.size() - 1 && nodesToUpgrade.size() == nodeCount)
+                            {
+                                for (StorageCompatibilityMode restartMode : upgrade.restartModes)
+                                {
+                                    if (gossip)
+                                        cluster.forEach(ClusterUtils::awaitRingHealthy);
+                                    mode = restartMode;
+                                    for (int n : nodesToUpgrade)
+                                    {
+                                        cluster.get(n).shutdown().get();
+                                        triggerGC();
+                                        cluster.get(n).config().set("storage_compatibility_mode", restartMode.toString());
+                                        cluster.get(n).startup();
+                                        if (gossip)
+                                            cluster.forEach(ClusterUtils::awaitRingHealthy);
+                                        runAfterNodeUpgrade.run(cluster, n);
+                                    }
+                                }
+                            }
+
                             runAfterClusterUpgrade.run(cluster);
 
                             cluster.checkAndResetUncaughtExceptions();
                         }
                         catch (Throwable t)
                         {
-                            throw new AssertionError(String.format("Error in test '%s' while upgrading to '%s'%s; successful upgrades %s", upgrade, nextVersion.version, mode == null ? "" : " in " + mode, this.upgrade.stream().limit(offset).collect(Collectors.toList())), t);
+                            throw new AssertionError(String.format("Error in test '%s' while upgrading to '%s'%s; successful upgrades %s", upgrade, nextVersion.version, mode == null ? "" : " in " + mode, upgrades.stream().limit(offset).collect(Collectors.toList())), t);
                         }
                     }
                 }
@@ -454,5 +576,11 @@ public class UpgradeTestBase extends DistributedTestBase
     protected static int nextNode(int current, int numNodes)
     {
         return current == numNodes ? 1 : current + 1;
+    }
+
+    /** The storage compatibility mode the given running node of this release runs in. */
+    protected static String storageCompatibilityMode(IUpgradeableInstance node)
+    {
+        return ((IInvokableInstance) node).callOnInstance(() -> DatabaseDescriptor.getStorageCompatibilityMode().name());
     }
 }

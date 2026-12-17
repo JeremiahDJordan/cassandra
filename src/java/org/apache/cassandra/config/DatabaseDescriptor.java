@@ -2683,6 +2683,16 @@ public class DatabaseDescriptor
         return conf == null ? -1 : conf.available_processors;
     }
 
+    public static boolean isCompactionLowThreadPriorityEnabled()
+    {
+        return conf.compaction_low_thread_priority_enabled;
+    }
+
+    public static void setCompactionLowThreadPriorityEnabled(boolean enabled)
+    {
+        conf.compaction_low_thread_priority_enabled = enabled;
+    }
+
     public static int getConcurrentCompactors()
     {
         return conf.concurrent_compactors;
@@ -5621,6 +5631,16 @@ public class DatabaseDescriptor
         conf.sai_options.prioritize_over_legacy_index = value;
     }
 
+    public static boolean getSAINonStrictReplicaFilteringEnabled()
+    {
+        return conf.sai_options.non_strict_replica_filtering_enabled;
+    }
+
+    public static void setSAINonStrictReplicaFilteringEnabled(boolean value)
+    {
+        conf.sai_options.non_strict_replica_filtering_enabled = value;
+    }
+
     public static boolean getForceOptimizedIndexStatusFormat()
     {
         return conf.force_optimized_index_status_format;
@@ -5629,6 +5649,16 @@ public class DatabaseDescriptor
     public static void setForceOptimizedIndexStatusFormat(boolean value)
     {
         conf.force_optimized_index_status_format = value;
+    }
+
+    public static Config.NewFeaturePeerVersionCheck getNewFeaturePeerVersionCheck()
+    {
+        return conf.new_feature_peer_version_check;
+    }
+
+    public static void setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck value)
+    {
+        conf.new_feature_peer_version_check = Objects.requireNonNull(value);
     }
 
     public static RepairRetrySpec getRepairRetrySpec()

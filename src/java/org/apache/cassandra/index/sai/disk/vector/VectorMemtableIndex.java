@@ -158,9 +158,12 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
      * apply order (see {@link org.apache.cassandra.index.Index.Indexer#requiresAtomicUpdates}), so the row is only in
      * the postings of that vector. A memtable that applies updates neither atomically nor atomically on request passes
      * the update of every merge attempt, and a lost attempt can leave the row under its vector.
+     *
+     * @param graphInserts where the graph inserts are left for the caller, or null to do them here, see
+     *                     {@link CassandraOnHeapGraph#addAbsent(ByteBuffer, Object, CassandraOnHeapGraph.PendingInserts)}
      */
     public void updateRowVector(DecoratedKey key, Clustering clustering, @Nullable ByteBuffer value, Memtable memtable,
-                                OpOrder.Group opGroup)
+                                OpOrder.Group opGroup, @Nullable CassandraOnHeapGraph.PendingInserts graphInserts)
     {
         PrimaryKey primaryKey = indexContext.keyFactory().create(key, clustering);
         VectorFloat<?> oldVector = graph.vectorForKey(primaryKey);
@@ -174,7 +177,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
             // index at all
             updateKeyBounds(primaryKey);
             primaryKeys.add(primaryKey);
-            memtable.markExtraOnHeapUsed(graph.add(value, primaryKey), opGroup);
+            memtable.markExtraOnHeapUsed(graph.addAbsent(value, primaryKey, graphInserts), opGroup);
             if (oldVector == null)
                 writeCount.increment();
             else

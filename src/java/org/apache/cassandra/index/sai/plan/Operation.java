@@ -22,8 +22,10 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ArrayListMultimap;
@@ -319,6 +321,31 @@ public class Operation
         }
     }
 
+    /**
+     * Returns the mutable (non-primary key) columns of the given expressions with expressions that aren't served by
+     * index scans, either because their column isn't indexed, or because the user-provided hints exclude its index.
+     * Those columns might have been updated on different replicas, whether their indexed counterparts are repaired or
+     * not (CASSANDRA-20189). Only non-strict filtering uses them, so a strict tree gets none.
+     */
+    private static Set<ColumnMetadata> unindexedColumns(QueryController controller, ListMultimap<ColumnMetadata, Expression> expressions, boolean isStrict)
+    {
+        if (isStrict)
+            return Collections.emptySet();
+
+        Set<ColumnMetadata> unindexed = null;
+        for (Map.Entry<ColumnMetadata, Expression> entry : expressions.entries())
+        {
+            ColumnMetadata column = entry.getKey();
+            if (column.isPrimaryKeyColumn() || controller.isIndexScanned(entry.getValue()))
+                continue;
+
+            if (unindexed == null)
+                unindexed = new HashSet<>();
+            unindexed.add(column);
+        }
+        return unindexed == null ? Collections.emptySet() : unindexed;
+    }
+
     public static abstract class Node
     {
         ListMultimap<ColumnMetadata, Expression> expressionMap;
@@ -348,7 +375,11 @@ public class Operation
          */
         abstract void analyze(QueryController controller);
 
-        abstract FilterTree filterTree();
+        /**
+         * @param controller the controller of the query
+         * @param isStrict whether the intersections can be strictly evaluated (see {@link QueryController#usesStrictFiltering()})
+         */
+        abstract FilterTree filterTree(QueryController controller, boolean isStrict);
 
         abstract Plan.KeysIteration plan(QueryController controller);
 
@@ -459,8 +490,14 @@ public class Operation
         @VisibleForTesting
         FilterTree buildFilter(QueryController controller)
         {
+            return buildFilter(controller, controller.usesStrictFiltering());
+        }
+
+        @VisibleForTesting
+        FilterTree buildFilter(QueryController controller, boolean isStrict)
+        {
             analyze(controller);
-            return filterTree();
+            return filterTree(controller, isStrict);
         }
 
         /**
@@ -509,13 +546,13 @@ public class Operation
         }
 
         @Override
-        FilterTree filterTree()
+        FilterTree filterTree(QueryController controller, boolean isStrict)
         {
             assert expressionMap != null;
-            var tree = new FilterTree(operationType(), expressionMap);
+            var tree = new FilterTree(operationType(), expressionMap, isStrict, controller.queryContext(), unindexedColumns(controller, expressionMap, isStrict));
             for (Node child : children())
                 if (child.canFilter())
-                    tree.addChild(child.filterTree());
+                    tree.addChild(child.filterTree(controller, isStrict));
             return tree;
         }
 
@@ -544,6 +581,20 @@ public class Operation
         protected Plan.Builder planBuilder(QueryController controller)
         {
             return controller.planFactory.intersectionBuilder();
+        }
+
+        @Override
+        Plan.KeysIteration plan(QueryController controller)
+        {
+            if (controller.usesStrictFiltering())
+                return super.plan(controller);
+
+            // The intersection can't be strictly evaluated on local data (CASSANDRA-19018)
+            List<Plan.KeysIteration> childPlans = new ArrayList<>(children.size());
+            for (Node child : children)
+                if (child.canFilter())
+                    childPlans.add(child.plan(controller));
+            return controller.buildNonStrictIntersectionPlan(expressionMap.values(), childPlans);
         }
 
         @Override
@@ -612,10 +663,10 @@ public class Operation
         }
 
         @Override
-        FilterTree filterTree()
+        FilterTree filterTree(QueryController controller, boolean isStrict)
         {
             assert expressionMap != null;
-            return new FilterTree(OperationType.AND, expressionMap);
+            return new FilterTree(OperationType.AND, expressionMap, isStrict, controller.queryContext(), unindexedColumns(controller, expressionMap, isStrict));
         }
 
         public ExpressionNode(RowFilter.Expression expression)
@@ -648,7 +699,7 @@ public class Operation
     public static class EmptyNode extends Node
     {
         // A FilterTree that filters out all rows
-        private static final FilterTree EMPTY_TREE = new FilterTree(OperationType.OR, ArrayListMultimap.create());
+        private static final FilterTree EMPTY_TREE = new FilterTree(OperationType.OR, ArrayListMultimap.create(), true, null, Collections.emptySet());
 
         @Override
         boolean canFilter()
@@ -662,7 +713,7 @@ public class Operation
         }
 
         @Override
-        FilterTree filterTree()
+        FilterTree filterTree(QueryController controller, boolean isStrict)
         {
             return EMPTY_TREE;
         }

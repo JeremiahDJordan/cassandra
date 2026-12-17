@@ -47,7 +47,6 @@ import com.google.common.collect.ConcurrentHashMultiset;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 
-import org.apache.cassandra.io.sstable.KeyReader;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.TimeUUID;
 import org.slf4j.Logger;
@@ -75,6 +74,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.view.View;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.KeyReader;
 import org.apache.cassandra.io.sstable.SSTableIdentityIterator;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -1034,7 +1034,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         // The key reader already knows the data position of each partition. Looking it up with sstable#getPosition would
         // read the key of partitions without a row index entry (BTI) from the data file through the chunk cache, which a
         // scan must not populate.
-        try (KeyReader keys = sstable.keyReader())
+        try (KeyReader keys = sstable.keyReaderForScan())
         {
             while (!keys.isExhausted())
             {
@@ -1070,10 +1070,9 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                         indexWriter.nextUnfilteredCluster(partition.next());
                 }
 
-                bytesProcessed += position - previousBytesRead;
-                previousBytesRead = position;
-
-                keys.advance();
+                long bytesRead = keys.advance() ? keys.dataPosition() : sstable.uncompressedLength();
+                bytesProcessed += bytesRead - previousBytesRead;
+                previousBytesRead = bytesRead;
             }
         }
     }
@@ -1095,7 +1094,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
 
         OnDiskFormat format = components.onDiskFormat();
         PrimaryKey.Factory keyFactory = format.newPrimaryKeyFactory(metadata.comparator);
-        try (KeyReader keys = sstable.keyReader();
+        try (KeyReader keys = sstable.keyReaderForScan();
              PrimaryKeyMap.Factory mapFactory = format.newPrimaryKeyMapFactory(components, keyFactory, sstable);
              PrimaryKeyMap map = mapFactory.newPerSSTablePrimaryKeyMap())
         {

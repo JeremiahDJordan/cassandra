@@ -17,7 +17,6 @@
 package org.apache.cassandra.db.memtable;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.NavigableSet;
@@ -57,7 +56,7 @@ public class TrieMemtableStaticRowSelectionTest extends CQLTester
     @Parameterized.Parameters(name = "{0}")
     public static Collection<Object[]> data()
     {
-        return Arrays.asList(new Object[]{ "default" },
+        return writableMemtables(new Object[]{ "default" },
                              new Object[]{ "trie" },
                              new Object[]{ "trie_stage1" },
                              new Object[]{ "trie_stage2" },

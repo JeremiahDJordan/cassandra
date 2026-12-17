@@ -47,7 +47,6 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -201,6 +200,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JMXServerUtils;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 import org.assertj.core.api.Assertions;
 import org.awaitility.Awaitility;
@@ -271,7 +271,7 @@ public abstract class CQLTester
     protected static MBeanServerConnection jmxConnection;
 
     protected static int nativePort;
-    private static Randomization random;
+    private static volatile Randomization random;
 
     protected static final InetAddress nativeAddr;
     protected static final Set<InetAddressAndPort> remoteAddrs = new HashSet<>();
@@ -452,7 +452,7 @@ public abstract class CQLTester
         return new JMXServiceURL(String.format("service:jmx:rmi:///jndi/rmi://%s:%d/jmxrmi", jmxHost, jmxPort));
     }
 
-    public static Randomization getRandom()
+    public static synchronized Randomization getRandom()
     {
         if (random == null)
             random = new Randomization();
@@ -1696,6 +1696,29 @@ public abstract class CQLTester
             expectedSchemaValue = expectedSchemaMap;
         }
         assertSchemaOption("memtable", expectedSchemaValue);
+    }
+
+    /**
+     * Whether tables can use the memtable configuration in the storage compatibility mode the test runs in: the map
+     * form of HCD_1, the test default, has no trie_stage2, trie_stage3 or sharded memtables, see
+     * MemtableParams.asSchemaValueMap.
+     */
+    public static boolean isMemtableWritable(String memtable)
+    {
+        return DatabaseDescriptor.getStorageCompatibilityMode() != StorageCompatibilityMode.HCD_1
+               || !(memtable.matches("trie_stage[23]") || memtable.contains("sharded"));
+    }
+
+    /**
+     * The given memtable configurations, or parameter arrays that start with one, that tables can use, see
+     * {@link #isMemtableWritable}.
+     */
+    @SafeVarargs
+    public static <T> List<T> writableMemtables(T... memtables)
+    {
+        return Stream.of(memtables)
+                     .filter(m -> isMemtableWritable(String.valueOf(m instanceof Object[] ? ((Object[]) m)[0] : m)))
+                     .collect(Collectors.toList());
     }
 
     protected static void assertWarningsContain(Message.Response response, String message)
@@ -3105,8 +3128,7 @@ public abstract class CQLTester
     /** @return a normalized vector with the given dimension */
     public static float[] randomVector(int dimension)
     {
-        // this can be called from concurrent threads so don't use getRandom()
-        ThreadLocalRandom R = ThreadLocalRandom.current();
+        Random R = getRandom().getRandom();
 
         float[] vector = new float[dimension];
         for (int i = 0; i < dimension; i++)

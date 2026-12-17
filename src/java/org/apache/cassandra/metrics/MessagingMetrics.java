@@ -129,7 +129,9 @@ public class MessagingMetrics implements InboundMessageHandlers.GlobalMetricCall
             // We need to potentially compute absent entries if this is a custom verb
             // that is not present in the Verb.getValues() list because it was
             // instantiated after the Messaging metrics was created.
-            Timer latency = internalLatency.computeIfAbsent(verb, v -> Metrics.timer(factory.createMetricName(v + "-WaitLatency")));
+            Timer latency = internalLatency.get(verb);
+            if (latency == null)
+                latency = internalLatency.computeIfAbsent(verb, v -> Metrics.timer(factory.createMetricName(v + "-WaitLatency")));
             latency.update(timeTaken, units);
         }
     }

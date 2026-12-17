@@ -511,7 +511,7 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
         out.writeInt(states.size());
         for (Map.Entry<ApplicationState, VersionedValue> state : states)
         {
-            out.writeInt(state.getKey().ordinal());
+            out.writeInt(onWire(state.getKey(), version).ordinal());
             VersionedValue.serializer.serialize(state.getValue(), out, version);
         }
     }
@@ -526,7 +526,7 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
         {
             int key = in.readInt();
             VersionedValue value = VersionedValue.serializer.deserialize(in, version);
-            states.put(Gossiper.STATES[key], value);
+            states.put(onWire(Gossiper.STATES[key], version), value);
         }
 
         return new EndpointState(hbState, filterIncomingStates(states, version));
@@ -543,6 +543,26 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
             size += VersionedValue.serializer.serializedSize(state.getValue(), version);
         }
         return size;
+    }
+
+    /**
+     * DataStax 4.0 ({@link MessagingService#VERSION_DS_10} to {@link MessagingService#VERSION_DS_12}) has
+     * {@link ApplicationState#DISK_USAGE} and {@link ApplicationState#SSTABLE_VERSIONS} in the opposite order, so the
+     * two are swapped both ways for its nodes.
+     */
+    private static ApplicationState onWire(ApplicationState state, int version)
+    {
+        if (!MessagingService.isDataStax40(version))
+            return state;
+        switch (state)
+        {
+            case DISK_USAGE:
+                return ApplicationState.SSTABLE_VERSIONS;
+            case SSTABLE_VERSIONS:
+                return ApplicationState.DISK_USAGE;
+            default:
+                return state;
+        }
     }
 
     @VisibleForTesting
@@ -706,8 +726,18 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
                         filteredStates.put(state.getKey(), vv);
                 }
             }
-            return filteredStates;
+            states = filteredStates;
         }
+        // a bare port relayed by a DataStax 4.0 node that stored a port state of a node before 4.0 as an address
+        if (isPortOnly(states.get(ApplicationState.NATIVE_ADDRESS_AND_PORT)))
+            states.remove(ApplicationState.NATIVE_ADDRESS_AND_PORT);
+        if (isPortOnly(states.get(ApplicationState.INTERNAL_ADDRESS_AND_PORT)))
+            states.remove(ApplicationState.INTERNAL_ADDRESS_AND_PORT);
         return states;
+    }
+
+    private static boolean isPortOnly(VersionedValue vv)
+    {
+        return vv != null && vv.value.indexOf(':') < 0;
     }
 }

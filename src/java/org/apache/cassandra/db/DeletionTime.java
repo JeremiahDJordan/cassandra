@@ -171,6 +171,11 @@ public class DeletionTime implements Comparable<DeletionTime>, IMeasurableMemory
         return deletes(info.timestamp());
     }
 
+    public boolean deletes(Cell<?> cell)
+    {
+        return deletes(cell.timestamp());
+    }
+
     public boolean deletes(CellData<?, ?> cell)
     {
         return deletes(cell.timestamp());

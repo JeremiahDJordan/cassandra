@@ -28,13 +28,13 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import java.util.List;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
-import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -57,9 +57,9 @@ public class SingleRestrictionEstimatedRowCountTest extends SAITester
     public String memtableDef;
 
     @Parameterized.Parameters(name = "{0}")
-    public static String[] memtableClasses()
+    public static List<String> memtableClasses()
     {
-        return new String[]{ "trie", "trie_stage2", "trie_stage1" };
+        return writableMemtables("trie", "trie_stage2", "trie_stage1");
     }
 
     static protected Map<Map.Entry<Version, CQL3Type.Native>, ColumnFamilyStore> tables = new HashMap<>();
@@ -131,7 +131,7 @@ public class SingleRestrictionEstimatedRowCountTest extends SAITester
                 // lazy search on the first shard only; in this scenario each shard iterator will report at least one row,
                 // even if none are matching. We could have run the search on all shards to get more accurate estimates,
                 // but search is expensive, so we accept less accurate estimates for older formats.
-                int maxExpectedRows = useTermStats ? 1 : TrieMemtable.getDefaultShardCount() * 2;
+                int maxExpectedRows = useTermStats ? 1 : AbstractShardedMemtable.getDefaultShardCount() * 2;
                 test.doTest(version, INT, 1, maxExpectedRows);
                 test.doTest(version, DECIMAL, 1, maxExpectedRows);
                 test.doTest(version, VARINT, 1, maxExpectedRows);

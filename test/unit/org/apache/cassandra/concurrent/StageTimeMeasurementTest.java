@@ -152,6 +152,11 @@ public class StageTimeMeasurementTest
     {
         int NUM_TASKS = 10;
 
+        // the first task through a submission path counts that path's class loading and lambda linking as queue time
+        runnableRunner.accept(() -> {});
+        Awaitility.await().until(() -> callback.executionTimes.size() == 1 && TESTED_STAGE.getActiveTaskCount() == 0);
+        reset();
+
         for (int i = 0; i < NUM_TASKS; i++)
         {
             ForkJoinPool.commonPool().execute(() -> runnableRunner.accept(new LongRunnable()));

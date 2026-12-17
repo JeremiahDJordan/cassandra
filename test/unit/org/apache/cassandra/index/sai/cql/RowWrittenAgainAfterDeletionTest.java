@@ -53,7 +53,7 @@ public class RowWrittenAgainAfterDeletionTest extends SAITester
     @Parameterized.Parameters(name = "{0} {1}")
     public static Collection<Object[]> data()
     {
-        return Arrays.stream(new String[]{ "trie", "trie_stage3", "skiplist" })
+        return writableMemtables("trie", "trie_stage3", "skiplist").stream()
                      .flatMap(memtable -> Arrays.stream(new String[]{ "range", "partition" }).map(deletion -> new Object[]{ memtable, deletion }))
                      .collect(Collectors.toList());
     }

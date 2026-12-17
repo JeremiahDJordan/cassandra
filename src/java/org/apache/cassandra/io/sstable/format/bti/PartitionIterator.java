@@ -229,7 +229,7 @@ class PartitionIterator extends PartitionIndex.IndexPosIterator implements KeyRe
     private void seekIndexInput(long pos) throws IOException
     {
         if (indexInput == null)
-            indexInput = rowIndexFile.createReader(pos);
+            indexInput = forScan ? rowIndexFile.createReaderForScan(pos) : rowIndexFile.createReader(pos);
         else
             indexInput.seek(pos);
     }
