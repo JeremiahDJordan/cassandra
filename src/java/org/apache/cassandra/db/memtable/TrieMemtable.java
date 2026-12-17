@@ -309,7 +309,7 @@ public class TrieMemtable extends AbstractAllocatorMemtable
     @Override
     public long getEstimatedAverageRowSize()
     {
-        if (estimatedAverageRowSize == null || currentOperations.get() > estimatedAverageRowSize.operations * 1.5)
+        if (estimatedAverageRowSize == null || getOperations() > estimatedAverageRowSize.operations * 1.5)
             estimatedAverageRowSize = sampleAverageRowSize();
         return estimatedAverageRowSize.rowSize;
     }

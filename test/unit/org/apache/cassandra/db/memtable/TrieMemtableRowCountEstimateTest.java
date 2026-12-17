@@ -16,6 +16,8 @@
 
 package org.apache.cassandra.db.memtable;
 
+import java.nio.ByteBuffer;
+
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;
@@ -28,6 +30,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * {@link Memtable#getEstimatedAverageRowSize()}, so both must measure a row the same way. {@link TrieMemtable} does not
  * count the clustering in its live data size, but reads rows back as {@code BTreeRow}s whose {@code dataSize()} does.
  * The SAI query planner and the EstimatedRowCount table metric use this estimate.
+ * <p>
+ * The live data size counts 8 bytes for a primary key liveness, 12 bytes for a row deletion, also when they are empty,
+ * and 16 bytes plus the value for a cell.
  */
 public class TrieMemtableRowCountEstimateTest extends CQLTester
 {
@@ -79,6 +84,25 @@ public class TrieMemtableRowCountEstimateTest extends CQLTester
         // the rows all have the same size
         Memtable memtable = getCurrentColumnFamilyStore().getTracker().getView().getCurrentMemtable();
         assertThat(memtable.getEstimatedAverageRowSize()).isEqualTo(memtable.getLiveDataSize() / ROWS);
+    }
+
+    @Test
+    public void testAverageRowSizeFollowsWrites() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck)) WITH memtable = {'class': 'TrieMemtable'}");
+        disableCompaction();
+        Memtable memtable = getCurrentColumnFamilyStore().getTracker().getView().getCurrentMemtable();
+        assertThat(memtable.getEstimatedAverageRowSize()).isEqualTo(0);
+
+        for (int ck = 0; ck < ROWS_PER_PARTITION; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, ?, ?)", ck, ByteBuffer.allocate(10));
+        assertThat(memtable.getEstimatedAverageRowSize()).isEqualTo(36 + 10);
+        assertThat(Memtable.estimateRowCount(memtable)).isEqualTo(ROWS_PER_PARTITION);
+
+        for (int ck = 0; ck < ROWS_PER_PARTITION; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, ?, ?)", ck, ByteBuffer.allocate(1000));
+        assertThat(memtable.getEstimatedAverageRowSize()).isEqualTo(36 + 1000);
+        assertThat(Memtable.estimateRowCount(memtable)).isEqualTo(ROWS_PER_PARTITION);
     }
 
     private void assertEstimatedRowCount()
