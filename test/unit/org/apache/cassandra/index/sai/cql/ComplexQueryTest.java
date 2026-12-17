@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.index.sai.cql;
 
+import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -33,6 +35,9 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.serializers.CollectionSerializer;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
@@ -343,5 +348,114 @@ public class ComplexQueryTest extends SAITester
             assertRowsIgnoringOrder(execute("SELECT ck FROM %s WHERE pk = 1 AND a = 10"), row(1), row(3));
             assertRowsIgnoringOrder(execute("SELECT ck FROM %s WHERE pk = 1 AND a = 15"), row(2));
         });
+    }
+
+    /**
+     * A null element of IN matches nothing on a regular or a static column, with or without an index, and on a filtered
+     * primary key column; it is rejected where the restriction selects the partitions or the clustering.
+     */
+    @Test
+    public void testInWithNullElements() throws Throwable
+    {
+        // list(1, null) would bind a zero-length element
+        ByteBuffer oneAndNull = CollectionSerializer.pack(Arrays.asList(ByteBufferUtil.bytes(1), null), 2, ProtocolVersion.CURRENT);
+        for (String schema : new String[]{ "CREATE TABLE %s (pk int, ck int, v int, u int, PRIMARY KEY (pk, ck))",
+                                           "CREATE TABLE %s (pk int, ck int, v int static, u int static, PRIMARY KEY (pk, ck))" })
+        {
+            // the unindexed column u holds the same values as the indexed column v
+            createTable(schema);
+            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+            for (int i = 0; i < 3; i++)
+                execute("INSERT INTO %s (pk, ck, v, u) VALUES (?, 0, ?, ?)", i, i, i);
+            execute("INSERT INTO %s (pk, ck) VALUES (3, 0)");
+
+            beforeAndAfterFlush(() -> {
+                for (String column : new String[]{ "v", "u" })
+                {
+                    String select = "SELECT pk FROM %s WHERE " + column;
+                    String filtering = " ALLOW FILTERING";
+                    assertRows(execute(select + " IN (?, ?)" + filtering, 1, null), row(1));
+                    assertRows(execute(select + " IN (?, ?)" + filtering, null, null));
+                    assertRows(execute(select + " IN (1, null)" + filtering), row(1));
+                    assertRows(execute(select + " IN ?" + filtering, oneAndNull), row(1));
+                    assertRows(execute(select + " IN (?, ?) AND pk = 1" + filtering, 1, null), row(1));
+                    assertRows(execute(select + " IN (?, ?) AND pk = 2" + filtering, 1, null));
+                    assertRowsIgnoringOrder(execute(select + " IN (?, ?, ?) OR " + column + " = 2" + filtering, null, 0, null), row(0), row(2));
+                }
+                // the index serves IN without ALLOW FILTERING
+                assertRows(execute("SELECT pk FROM %s WHERE v IN (?, ?)", null, 2), row(2));
+                assertRows(execute("SELECT pk FROM %s WHERE v IN (?, ?)", null, null));
+            });
+        }
+
+        // On a primary key column, a null element is rejected where the restriction selects the partitions or the
+        // clustering, and matches nothing where the column is filtered.
+        String invalid = "Invalid null value in condition for column ";
+        createTable("CREATE TABLE %s (pk int, c1 int, c2 int, v int, PRIMARY KEY (pk, c1, c2))");
+        execute("INSERT INTO %s (pk, c1, c2, v) VALUES (1, 1, 1, 1)");
+        execute("INSERT INTO %s (pk, c1, c2, v) VALUES (1, 2, 2, 2)");
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT c2 FROM %s WHERE c2 IN (?, ?) ALLOW FILTERING", 1, null), row(1));
+            assertRows(execute("SELECT c2 FROM %s WHERE c2 IN (?, ?) ALLOW FILTERING", null, 2), row(2));
+            assertRows(execute("SELECT c2 FROM %s WHERE pk = 1 AND c2 IN (?, ?) ALLOW FILTERING", 1, null), row(1));
+            assertInvalidMessage(invalid + "c1", "SELECT * FROM %s WHERE pk = 1 AND c1 IN (?, ?)", 1, null);
+            assertInvalidMessage(invalid + "c2", "SELECT * FROM %s WHERE pk = 1 AND c1 = 1 AND c2 IN (?, ?)", 1, null);
+        });
+
+        createTable("CREATE TABLE %s (p1 int, p2 int, v int, PRIMARY KEY ((p1, p2)))");
+        execute("INSERT INTO %s (p1, p2, v) VALUES (1, 1, 1)");
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT p1 FROM %s WHERE p1 IN (?, ?) ALLOW FILTERING", 1, null), row(1));
+            assertRows(execute("SELECT p1 FROM %s WHERE p2 IN (?, ?) ALLOW FILTERING", null, 1), row(1));
+            assertInvalidMessage(invalid + "p2", "SELECT * FROM %s WHERE p1 = 1 AND p2 IN (?, ?)", 1, null);
+        });
+
+        // an IN on the first clustering column selects the clustering, with or without an index on it
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(ck) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 1)");
+        assertInvalidMessage(invalid + "ck", "SELECT * FROM %s WHERE ck IN (?, ?)", 1, null);
+        assertInvalidMessage(invalid + "ck", "SELECT * FROM %s WHERE ck IN (?, ?) ALLOW FILTERING", null, 1);
+        assertInvalidMessage(invalid + "ck", "SELECT * FROM %s WHERE pk = 1 AND ck IN (?, ?)", 1, null);
+    }
+
+    /**
+     * A null element of a filtered (c) IN ((x), (y)) matches no row, also when an index serves a restriction of the
+     * query, and the other elements are matched.
+     */
+    @Test
+    public void testMultiColumnInWithNullElement() throws Throwable
+    {
+        for (String type : new String[]{ "int", "text" })
+        {
+            Object[] values = type.equals("int") ? new Object[]{ 0, 1, 2 } : new Object[]{ "a", "b", "c" };
+            String literal = type.equals("int") ? "1" : "'b'";
+            for (String indexed : new String[]{ "v", "c2" })
+            {
+                createTable("CREATE TABLE %s (pk int, c1 int, c2 " + type + ", v int, u int, PRIMARY KEY (pk, c1, c2))");
+                createIndex("CREATE CUSTOM INDEX ON %s(" + indexed + ") USING 'StorageAttachedIndex'");
+                for (int i = 0; i < 3; i++)
+                    execute("INSERT INTO %s (pk, c1, c2, v, u) VALUES (?, ?, ?, ?, ?)", i, i, values[i], i, i);
+
+                beforeAndAfterFlush(() -> {
+                    // v is indexed or not, u is never indexed
+                    for (String column : new String[]{ "v", "u" })
+                    {
+                        String select = "SELECT pk FROM %s WHERE (c2) IN ";
+                        String eq = " AND " + column + " = 1 ALLOW FILTERING";
+                        String gt = " AND " + column + " >= 0 ALLOW FILTERING";
+                        assertRows(execute(select + "((?), (?))" + eq, null, values[1]), row(1));
+                        assertRows(execute(select + "((?), (?))" + eq, values[1], null), row(1));
+                        assertRowsIgnoringOrder(execute(select + "((?), (?), (?))" + gt, values[1], null, values[2]), row(1), row(2));
+                        assertRows(execute(select + "((?), (?))" + gt, null, null));
+                        assertRows(execute(select + "((null), (" + literal + "))" + eq), row(1));
+                        assertRows(execute(select + "?" + eq, list(tuple(new Object[]{ null }), tuple(values[1]))), row(1));
+                        assertRows(execute("SELECT pk FROM %s WHERE pk = 1 AND (c2) IN ((?), (?))" + eq, null, values[1]), row(1));
+                    }
+                    assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE (c2) IN ((?), (?), (?)) ALLOW FILTERING", null, values[0], values[2]),
+                                            row(0), row(2));
+                });
+            }
+        }
     }
 }

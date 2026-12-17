@@ -46,18 +46,24 @@ import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.commitlog.CommitLog;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.dht.*;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Injection;
+import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaTransformations;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.*;
 
+import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -956,6 +962,53 @@ public class CQLSSTableWriterTest
             UntypedResultSet.Row row = iter.next();
             assertEquals(i, row.getInt("k"));
         }
+    }
+
+    @Test
+    public void testTableCreatedConcurrentlyWithBuild() throws Throwable
+    {
+        String schema = "CREATE TABLE " + qualifiedTable + " (k bigint PRIMARY KEY, v int)";
+        String concurrentSchema = "CREATE TABLE " + qualifiedTable + " (k int PRIMARY KEY, v int)";
+        Injection injection = Injections.newCustom("create_table_concurrently_with_build")
+                                        .add(newInvokePoint().onClass(CQLSSTableWriter.Builder.class)
+                                                             .onMethod("build")
+                                                             .atInvoke("SchemaTransformations.addTable"))
+                                        .add(ActionBuilder.newActionBuilder()
+                                                          .actions()
+                                                          .doAction(CQLSSTableWriterTest.class.getName() +
+                                                                    ".createTableForBytemanInjections(\"" + keyspace + "\", \"" + concurrentSchema + "\")"))
+                                        .build();
+        Injections.inject(injection);
+        CQLSSTableWriter writer;
+        List<SSTableReader> produced = new ArrayList<>();
+        try
+        {
+            writer = CQLSSTableWriter.builder()
+                                     .inDirectory(dataDir)
+                                     .forTable(schema)
+                                     .using("INSERT INTO " + qualifiedTable + " (k, v) VALUES (?, ?)")
+                                     .openSSTableOnProduced()
+                                     .withSSTableProducedListener(produced::addAll)
+                                     .build();
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+
+        assertEquals(Int32Type.instance, Schema.instance.getTableMetadata(keyspace, table).partitionKeyType);
+        writer.addRow(1, 2);
+        writer.close();
+
+        assertEquals(1, produced.size());
+        assertEquals(Int32Type.instance, produced.get(0).header.keyType());
+        produced.forEach(reader -> reader.selfRef().release());
+    }
+
+    // Called by the Byteman rule of testTableCreatedConcurrentlyWithBuild
+    public static void createTableForBytemanInjections(String keyspace, String cql)
+    {
+        Schema.instance.transform(SchemaTransformations.addTable(CreateTableStatement.parse(cql, keyspace).build(), true));
     }
 
     @Test

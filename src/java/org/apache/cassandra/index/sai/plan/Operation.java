@@ -86,6 +86,20 @@ public class Operation
             IndexContext indexContext = controller.getContext(e);
             List<Expression> perColumn = analyzed.get(e.column());
 
+            // filtered as it is (see FilterTree), without the CompositeType terms of an entries index
+            if (e instanceof RowFilter.MapComparisonExpression && !indexContext.isIndexed())
+            {
+                perColumn.add(Expression.unindexedMapEntry(indexContext, (RowFilter.MapComparisonExpression) e));
+                continue;
+            }
+
+            // filtered as it is (see FilterTree), with the analyzer of the = it negates, for a != that no index serves
+            if (e.operator() == Operator.NEQ && e.analyzer() != null)
+            {
+                perColumn.add(Expression.unindexed(indexContext, e));
+                continue;
+            }
+
             AbstractAnalyzer.AnalyzerFactory analyzerFactory = indexContext.getQueryAnalyzerFactory();
             AbstractAnalyzer analyzer = analyzerFactory.create();
             try
@@ -131,7 +145,27 @@ public class Operation
                 {
                     if (!analyzer.hasNext())
                     {
-                        perColumn.add(new Expression(indexContext).add(e.operator(), ByteBuffer.allocate(0)));
+                        perColumn.add(Expression.withoutTerms(indexContext, e.operator()));
+                    }
+                    else if (e.operator() == Operator.NOT_CONTAINS || e.operator() == Operator.NOT_CONTAINS_KEY)
+                    {
+                        // The negation of a value of several terms is one expression holding all of them, not one
+                        // per term: those would be ANDed, excluding the rows holding any of the terms
+                        List<ByteBuffer> terms = remainingTerms(analyzer);
+                        Expression negation = new Expression(indexContext).add(e.operator(), terms.get(0));
+                        perColumn.add(terms.size() == 1 ? negation : negation.addAllTerms(terms));
+                    }
+                    else if (e.operator() == Operator.CONTAINS || e.operator() == Operator.CONTAINS_KEY)
+                    {
+                        // One expression per term, so that the index intersects the rows of the terms (in a
+                        // disjunction too, see buildExpression), but each of them accepts only an element holding all
+                        // the terms: the rows holding the terms in different elements don't hold the value
+                        List<ByteBuffer> terms = remainingTerms(analyzer);
+                        for (ByteBuffer term : terms)
+                        {
+                            Expression expression = new Expression(indexContext).add(e.operator(), term);
+                            perColumn.add(terms.size() == 1 ? expression : expression.addAllTerms(terms));
+                        }
                     }
                     else
                     {
@@ -212,6 +246,17 @@ public class Operation
         }
 
         return analyzed;
+    }
+
+    private static List<ByteBuffer> remainingTerms(AbstractAnalyzer analyzer)
+    {
+        List<ByteBuffer> terms = new ArrayList<>();
+        do
+        {
+            terms.add(analyzer.next().duplicate());
+        }
+        while (analyzer.hasNext());
+        return terms;
     }
 
     private static int getPriority(org.apache.cassandra.cql3.Operator op)
@@ -306,15 +351,18 @@ public class Operation
                 int offset = ListSerializer.sizeOfCollectionSize(size, ProtocolVersion.V3);
                 for (int index = 0; index < size; index++)
                 {
-                    node.add(new ExpressionNode(new RowFilter.SimpleExpression(expression.column(),
-                                                                               Operator.EQ,
-                                                                               ListSerializer.readValue(expression.getIndexValue(),
-                                                                                                        ByteBufferAccessor.instance,
-                                                                                                        offset,
-                                                                                                        ProtocolVersion.V3),
-                                                                               expression.analyzer(),
-                                                                               expression.annOptions())));
-                    offset += TypeSizes.INT_SIZE + ByteBufferAccessor.instance.getInt(expression.getIndexValue(), offset);
+                    // a null element (which a coordinator of another version can send) matches nothing
+                    int length = ByteBufferAccessor.instance.getInt(expression.getIndexValue(), offset);
+                    if (length >= 0)
+                        node.add(new ExpressionNode(new RowFilter.SimpleExpression(expression.column(),
+                                                                                   Operator.EQ,
+                                                                                   ListSerializer.readValue(expression.getIndexValue(),
+                                                                                                            ByteBufferAccessor.instance,
+                                                                                                            offset,
+                                                                                                            ProtocolVersion.V3),
+                                                                                   expression.analyzer(),
+                                                                                   expression.annOptions())));
+                    offset += TypeSizes.INT_SIZE + Math.max(0, length);
                 }
                 if (node.children().size() == 1)
                     return node.children().get(0);
@@ -323,10 +371,12 @@ public class Operation
                 return node;
             }
             else if (isDisjunction && (expression.operator() == Operator.ANALYZER_MATCHES ||
-                                       expression.operator() == Operator.EQ && controller.getContext(expression).isAnalyzed()))
+                                       (expression.operator() == Operator.EQ ||
+                                        expression.operator() == Operator.CONTAINS ||
+                                        expression.operator() == Operator.CONTAINS_KEY) && controller.getContext(expression).isAnalyzed()))
             {
                 // In case of having a tokenizing query_analyzer (such as NGram) with OR, we need to split the
-                // expression into multiple expressions and intersect them.
+                // expression into multiple expressions and intersect them (for CONTAINS, see analyzeGroup).
                 // The additional node in case of no tokenization will be taken care of in Plan.Factory#intersection()
                 OperatorNode node = new AndNode();
                 node.add(new ExpressionNode(expression));

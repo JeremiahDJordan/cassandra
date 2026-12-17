@@ -1096,13 +1096,12 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
             }
         }
 
-        cfs.metric.updateSSTableIterated(metricsCollector.getMergedSSTables(), view.sstables.size(), System.nanoTime() - startTimeNanos);
-
         if (result == null || result.isEmpty())
+        {
+            cfs.metric.updateSSTableIterated(metricsCollector.getMergedSSTables(), view.sstables.size(), System.nanoTime() - startTimeNanos);
             return EmptyIterators.unfilteredRow(metadata(), partitionKey(), false);
+        }
 
-        DecoratedKey key = result.partitionKey();
-        cfs.metric.topReadPartitionFrequency.addSample(key.getKey(), 1);
         StorageHook.instance.reportRead(cfs.metadata.id, partitionKey());
 
         var iterator = result.unfilteredIterator(mergedRowsFilter, Slices.ALL, clusteringIndexFilter().isReversed());
@@ -1250,7 +1249,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         if (metadata().isStaticCompactTable())
             return true;
 
-        return clusteringIndexFilter.selectsAllPartition() && !rowFilter().hasExpressionOnClusteringOrRegularColumns();
+        return clusteringIndexFilter.selectsAllPartition() && rowFilter().canKeepPartitionsWithOnlyStaticData();
     }
 
     @Override

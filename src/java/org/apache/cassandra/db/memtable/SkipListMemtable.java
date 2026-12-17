@@ -47,6 +47,7 @@ import org.apache.cassandra.db.partitions.BTreePartitionUpdater;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
@@ -196,12 +197,20 @@ public class SkipListMemtable extends AbstractAllocatorMemtable
         // visible, for the reads that purge the tombstones older than it
         if (update.stats().minLocalDeletionTime != EncodingStats.NO_STATS.minLocalDeletionTime)
             minLocalDeletionTime.accumulateAndGet(update.stats().minLocalDeletionTime, Math::min);
-        BTreePartitionUpdater updater = previous.addAll(BTreePartitionUpdate.asBTreeUpdate(update), cloner, opGroup, indexer);
-        updateMin(minTimestamp, previous.stats().minTimestamp);
+        BTreePartitionUpdater updater;
+        try
+        {
+            updater = previous.addAll(BTreePartitionUpdate.asBTreeUpdate(update), cloner, opGroup, indexer);
+        }
+        finally
+        {
+            // addAll can fail after applying the update (in Indexer#finish), so record its columns and stats anyway
+            updateMin(minTimestamp, previous.stats().minTimestamp);
+            columnsCollector.update(update.columns());
+            statsCollector.update(update.stats());
+            currentOperations.addAndGet(update.operationCount());
+        }
         liveDataSize.addAndGet(initialSize + updater.dataSize);
-        columnsCollector.update(update.columns());
-        statsCollector.update(update.stats());
-        currentOperations.addAndGet(update.operationCount());
         return updater.colUpdateTimeDelta;
     }
 
@@ -214,7 +223,7 @@ public class SkipListMemtable extends AbstractAllocatorMemtable
     public long getEstimatedAverageRowSize()
     {
         if (estimatedAverageRowSize == null || currentOperations.get() > estimatedAverageRowSize.operations * 1.5)
-            estimatedAverageRowSize = new MemtableAverageRowSize(this);
+            estimatedAverageRowSize = new MemtableAverageRowSize(this, Row::dataSize);
         return estimatedAverageRowSize.rowSize;
     }
 

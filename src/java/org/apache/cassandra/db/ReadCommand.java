@@ -29,6 +29,7 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.LongPredicate;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -43,6 +44,7 @@ import org.apache.cassandra.cql3.statements.SelectOptions;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
+import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.db.marshal.Redaction;
@@ -55,6 +57,7 @@ import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.transform.BasePartitions;
@@ -71,7 +74,9 @@ import org.apache.cassandra.guardrails.DefaultGuardrail;
 import org.apache.cassandra.guardrails.Guardrails;
 import org.apache.cassandra.guardrails.Threshold;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -121,6 +126,14 @@ public abstract class ReadCommand extends AbstractReadQuery
 
     @Nullable
     protected final Index.QueryPlan indexQueryPlan;
+
+    /**
+     * Whether this node is missing an index that this command was built with: the index the command names, an index its
+     * hints include, or an index for an expression of its row filter that only an index can evaluate (see
+     * {@link RowFilter#hasIndexOnlyOperator()}).
+     * This isn't serialized: {@link Serializer#deserialize} sets it.
+     */
+    private boolean missingIndex;
 
     private Supplier<ExecutionInfo> executionInfoSupplier = ExecutionInfo.EMPTY_SUPPLIER;
 
@@ -475,6 +488,12 @@ public abstract class ReadCommand extends AbstractReadQuery
                 }
             }
         }
+        // a read must use all its included indexes, and other indexes may evaluate it differently
+        else if (rowFilter().indexHints.includesUnknownIndex
+                 || (missingIndex ? rowFilter().hasIndexOnlyOperator() : rowFilter().requiresIndex()))
+        {
+            throw new IndexNotAvailableException(metadata());
+        }
 
         Context context = Context.from(this);
 
@@ -498,7 +517,7 @@ public abstract class ReadCommand extends AbstractReadQuery
             iterator = withQueryCancellation(iterator);
             iterator = withReadObserver(iterator);
             iterator = RTBoundValidator.validate(withoutPurgeableTombstones(iterator, cfs, executionController), Stage.PURGED, false);
-            iterator = withMetricsRecording(iterator, cfs.metric, startTimeNanos);
+            iterator = withMetricsRecording(iterator, cfs.metric, startTimeNanos, executionController);
             if (executionInfo != null)
                 iterator = executionInfo.countFetched(iterator, nowInSec());
 
@@ -652,12 +671,49 @@ public abstract class ReadCommand extends AbstractReadQuery
     }
 
     /**
+     * The number of tombstones that the read counts for a row, static or not, or a range tombstone marker
+     * ({@link #withMetricsRecording}): one for each cell of a row that isn't live, or, for a row without such cells and
+     * without live data, one for its deletion or expired primary key liveness; one for a marker.
+     */
+    public static int countedTombstones(Unfiltered unfiltered, int nowInSec, boolean enforceStrictLiveness)
+    {
+        if (!unfiltered.isRow())
+            return 1;
+
+        Row row = (Row) unfiltered;
+        return countedRowTombstones(row, nowInSec, row.hasLiveData(nowInSec, enforceStrictLiveness));
+    }
+
+    private static int countedRowTombstones(Row row, int nowInSec, boolean hasLiveData)
+    {
+        int tombstones = 0;
+        for (Cell<?> cell : row.cells())
+            if (!cell.isLive(nowInSec))
+                tombstones++;
+
+        // a row without tombstone cells counts one for its primary key deletion
+        if (tombstones == 0
+            && !hasLiveData
+            && !row.primaryKeyLivenessInfo().isLive(nowInSec)
+            && row.hasDeletion(nowInSec))
+            tombstones = 1;
+
+        return tombstones;
+    }
+
+    /**
      * Wraps the provided iterator so that metrics on what is scanned by the command are recorded.
      * This also log warning/trow TombstoneOverwhelmingException if appropriate.
+     * <p>
+     * It also counts the tombstones that an index searcher scans and doesn't return
+     * ({@link ReadExecutionController#scannedTombstones()}), so that the thresholds and metrics see one total.
      */
-    private UnfilteredPartitionIterator withMetricsRecording(UnfilteredPartitionIterator iter, final TableMetrics metric, final long startTimeNanos)
+    private UnfilteredPartitionIterator withMetricsRecording(UnfilteredPartitionIterator iter,
+                                                             final TableMetrics metric,
+                                                             final long startTimeNanos,
+                                                             ReadExecutionController executionController)
     {
-        class MetricRecording extends Transformation<UnfilteredRowIterator>
+        class MetricRecording extends Transformation<UnfilteredRowIterator> implements ReadExecutionController.ScannedTombstones
         {
             private final boolean enforceStrictLiveness = metadata().enforceStrictLiveness();
 
@@ -677,6 +733,7 @@ public abstract class ReadCommand extends AbstractReadQuery
             private MetricRecording()
             {
                 recordReadRequest(metric);
+                executionController.setScannedTombstones(this);
             }
 
             @Override
@@ -695,25 +752,13 @@ public abstract class ReadCommand extends AbstractReadQuery
             @Override
             public Row applyToRow(Row row)
             {
-                boolean hasTombstones = false;
-                for (Cell<?> cell : row.cells())
-                {
-                    if (!cell.isLive(ReadCommand.this.nowInSec()))
-                    {
-                        countTombstone(row.clustering());
-                        hasTombstones = true; // allows to avoid counting an extra tombstone if the whole row expired
-                    }
-                }
+                boolean hasLiveData = row.hasLiveData(ReadCommand.this.nowInSec(), enforceStrictLiveness);
+                int rowTombstones = countedRowTombstones(row, ReadCommand.this.nowInSec(), hasLiveData);
+                for (int i = 0; i < rowTombstones; i++)
+                    countTombstone(currentKey, row.clustering());
 
-                if (row.hasLiveData(ReadCommand.this.nowInSec(), enforceStrictLiveness))
+                if (hasLiveData)
                     ++liveRows;
-                else if (!row.primaryKeyLivenessInfo().isLive(ReadCommand.this.nowInSec())
-                        && row.hasDeletion(ReadCommand.this.nowInSec())
-                        && !hasTombstones)
-                {
-                    // We're counting primary key deletions only here.
-                    countTombstone(row.clustering());
-                }
 
                 return row;
             }
@@ -721,11 +766,32 @@ public abstract class ReadCommand extends AbstractReadQuery
             @Override
             public RangeTombstoneMarker applyToMarker(RangeTombstoneMarker marker)
             {
-                countTombstone(marker.clustering());
+                countTombstone(currentKey, marker.clustering());
                 return marker;
             }
 
-            private void countTombstone(ClusteringPrefix<?> clustering)
+            @Override
+            public void countDropped(DecoratedKey partitionKey, Unfiltered dropped)
+            {
+                int droppedNow = countedTombstones(dropped, ReadCommand.this.nowInSec(), enforceStrictLiveness);
+                for (int i = 0; i < droppedNow; i++)
+                    countTombstone(partitionKey, dropped.clustering());
+            }
+
+            @Override
+            public void checkHeld(DecoratedKey partitionKey, Unfiltered held, long heldTombstones)
+            {
+                try
+                {
+                    tombstones.checkIncrement(heldTombstones);
+                }
+                catch (InvalidRequestException e)
+                {
+                    throw failOnTombstones(partitionKey, held.clustering());
+                }
+            }
+
+            private void countTombstone(DecoratedKey partitionKey, ClusteringPrefix<?> clustering)
             {
                 try
                 {
@@ -733,13 +799,18 @@ public abstract class ReadCommand extends AbstractReadQuery
                 }
                 catch (InvalidRequestException e)
                 {
-                    metric.tombstoneFailures.inc();
-                    throw new TombstoneOverwhelmingException(tombstones.get(),
-                                                             ReadCommand.this.toCQLString(Redaction.REDACT),
-                                                             ReadCommand.this.metadata(),
-                                                             currentKey,
-                                                             clustering);
+                    throw failOnTombstones(partitionKey, clustering);
                 }
+            }
+
+            private TombstoneOverwhelmingException failOnTombstones(DecoratedKey partitionKey, ClusteringPrefix<?> clustering)
+            {
+                metric.tombstoneFailures.inc();
+                return new TombstoneOverwhelmingException(tombstones.get(),
+                                                          ReadCommand.this.toCQLString(Redaction.REDACT),
+                                                          ReadCommand.this.metadata(),
+                                                          partitionKey,
+                                                          clustering);
             }
 
             @Override
@@ -913,28 +984,50 @@ public abstract class ReadCommand extends AbstractReadQuery
                                                                      ColumnFamilyStore cfs,
                                                                      ReadExecutionController controller)
     {
-        class WithoutPurgeableTombstones extends PurgeFunction
+        return Transformation.apply(iterator, new WithoutPurgeableTombstones(cfs, controller));
+    }
+
+    /**
+     * The purge of {@link #withoutPurgeableTombstones} for one partition at a time, for an index searcher that holds,
+     * drops or counts deletions before the read's own purge: a tombstone the read would purge isn't one it would count.
+     * It must be created before the read starts. The function returns {@code null}, after closing the partition, if
+     * nothing is left of it.
+     */
+    public UnaryOperator<UnfilteredRowIterator> partitionPurger(ColumnFamilyStore cfs, ReadExecutionController controller)
+    {
+        WithoutPurgeableTombstones purge = new WithoutPurgeableTombstones(cfs, controller);
+        return purge::applyToPartition;
+    }
+
+    private class WithoutPurgeableTombstones extends PurgeFunction
+    {
+        private final ReadExecutionController controller;
+
+        private WithoutPurgeableTombstones(ColumnFamilyStore cfs, ReadExecutionController controller)
         {
-            public WithoutPurgeableTombstones()
-            {
-                super(nowInSec(), cfs.gcBefore(nowInSec()), controller.oldestUnrepairedTombstone(),
-                      cfs.onlyPurgeRepairedTombstones(),
-                      iterator.metadata().enforceStrictLiveness());
-            }
-
-            // Index searches, and writes to the memtables the read opened, lower the controller's value after this is created
-            @Override
-            protected int oldestUnrepairedTombstone()
-            {
-                return controller.oldestUnrepairedTombstone();
-            }
-
-            protected LongPredicate getPurgeEvaluator()
-            {
-                return time -> true;
-            }
+            super(nowInSec(), cfs.gcBefore(nowInSec()), controller.oldestUnrepairedTombstone(),
+                  cfs.onlyPurgeRepairedTombstones(),
+                  metadata().enforceStrictLiveness());
+            this.controller = controller;
         }
-        return Transformation.apply(iterator, new WithoutPurgeableTombstones());
+
+        // Index searches, and writes to the memtables the read opened, lower the controller's value after this is created
+        @Override
+        protected int oldestUnrepairedTombstone()
+        {
+            return controller.oldestUnrepairedTombstone();
+        }
+
+        protected LongPredicate getPurgeEvaluator()
+        {
+            return time -> true;
+        }
+
+        @Override
+        protected UnfilteredRowIterator applyToPartition(UnfilteredRowIterator partition)
+        {
+            return super.applyToPartition(partition);
+        }
     }
 
     @SuppressWarnings("resource") // resultant iterators are closed by their callers
@@ -1214,18 +1307,81 @@ public abstract class ReadCommand extends AbstractReadQuery
             RowFilter rowFilter = RowFilter.serializer.deserialize(in, version, metadata);
             DataLimits limits = DataLimits.serializer.deserialize(in, version,  metadata.comparator);
             Index.QueryPlan indexQueryPlan = null;
-            if (hasIndex)
+            IndexMetadata index = hasIndex ? deserializeIndexMetadata(in, version, metadata) : null;
+            boolean missingIndex = rowFilter.indexHints.includesUnknownIndex;
+            if (hasIndex && !missingIndex)
             {
-                IndexMetadata index = deserializeIndexMetadata(in, version, metadata);
-                if (index != null)
+                SecondaryIndexManager indexManager = Keyspace.openAndGetStore(metadata).indexManager;
+                Index.Group indexGroup = index == null ? null : indexManager.getIndexGroup(index);
+                // a plan without the index of an expression that only an index can evaluate would drop the expression,
+                // or fail to order by it
+                if (indexGroup == null || !hasIndexesForIndexOnlyExpressions(rowFilter, indexManager, indexGroup))
                 {
-                    Index.Group indexGroup = Keyspace.openAndGetStore(metadata).indexManager.getIndexGroup(index);
-                    if (indexGroup != null)
-                        indexQueryPlan = indexGroup.queryPlanFor(rowFilter);
+                    missingIndex = true;
+                }
+                else
+                {
+                    indexQueryPlan = indexGroup.queryPlanFor(rowFilter);
+                    if (indexQueryPlan != null && !evaluatesIndexOnlyExpressions(indexQueryPlan, rowFilter, indexGroup))
+                    {
+                        indexQueryPlan = null;
+                        missingIndex = true;
+                    }
                 }
             }
 
-            return kind.selectionDeserializer.deserialize(in, version, isDigest, digestVersion, acceptsTransient, metadata, nowInSec, columnFilter, rowFilter, limits, indexQueryPlan);
+            ReadCommand command = kind.selectionDeserializer.deserialize(in, version, isDigest, digestVersion, acceptsTransient, metadata, nowInSec, columnFilter, rowFilter, limits, indexQueryPlan);
+            command.missingIndex = missingIndex;
+            return command;
+        }
+
+        private static boolean hasIndexesForIndexOnlyExpressions(RowFilter rowFilter, SecondaryIndexManager indexManager, Index.Group indexGroup)
+        {
+            for (RowFilter.Expression expression : rowFilter.expressions())
+            {
+                if (!expression.hasIndexOnlyOperator())
+                    continue;
+
+                // the plan of the named index's group orders the results, so that group must have an index for it
+                boolean hasIndex = expression.isOrderingExpression()
+                                   ? hasIndexInGroup(indexGroup, expression, rowFilter.indexHints)
+                                   : indexManager.getBestIndexFor(expression, rowFilter.indexHints, Index.class).isPresent();
+                if (!hasIndex)
+                    return false;
+            }
+            return true;
+        }
+
+        /**
+         * Whether the plan can evaluate each ":" expression: one it leaves to the row filter if the expression it leaves
+         * has an analyzer, and any other with an index of the plan's group.
+         */
+        private static boolean evaluatesIndexOnlyExpressions(Index.QueryPlan plan, RowFilter rowFilter, Index.Group indexGroup)
+        {
+            List<RowFilter.Expression> postIndexExpressions = plan.postIndexQueryFilter().expressions();
+            for (RowFilter.Expression expression : rowFilter.expressions())
+            {
+                if (!expression.hasIndexOnlyOperator() || expression.isOrderingExpression())
+                    continue;
+
+                int residual = postIndexExpressions.indexOf(expression);
+                boolean evaluated = residual >= 0
+                                    ? !postIndexExpressions.get(residual).requiresIndex()
+                                    : hasIndexInGroup(indexGroup, expression, rowFilter.indexHints);
+                if (!evaluated)
+                    return false;
+            }
+            return true;
+        }
+
+        private static boolean hasIndexInGroup(Index.Group indexGroup, RowFilter.Expression expression, IndexHints hints)
+        {
+            for (Index index : indexGroup.getIndexes())
+            {
+                if (!hints.excludes(index) && index.supportsExpression(expression))
+                    return true;
+            }
+            return false;
         }
 
         private @Nullable IndexMetadata deserializeIndexMetadata(DataInputPlus in, int version, TableMetadata metadata) throws IOException
@@ -1239,7 +1395,8 @@ public abstract class ReadCommand extends AbstractReadQuery
                 logger.info("Couldn't find a defined index on {}.{} with the id {}. " +
                             "If an index was just created, this is likely due to the schema not " +
                             "being fully propagated. Local read will proceed without using the " +
-                            "index. Please wait for schema agreement after index creation.",
+                            "index, or fail as index not available if one of its expressions needs " +
+                            "the index. Please wait for schema agreement after index creation.",
                             metadata.keyspace, metadata.name, e.indexId);
                 return null;
             }

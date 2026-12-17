@@ -21,7 +21,10 @@ import java.lang.invoke.MethodHandles;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -47,10 +50,12 @@ import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.IndexerFailures;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
@@ -59,6 +64,7 @@ import org.apache.cassandra.index.sai.metrics.IndexGroupMetrics;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.index.sai.metrics.TableStateMetrics;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
+import org.apache.cassandra.index.sai.view.View;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -218,6 +224,10 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                                 .filter(Objects::nonNull)
                                 .collect(Collectors.toSet());
 
+        // Only a memtable that applies updates atomically delivers events for an update it has already applied. On any
+        // other memtable an indexer failure fails the update before it is applied, so stop at the first one.
+        final boolean deliverToAll = memtable != null && memtable.appliesUpdatesAtomically();
+
         return indexers.isEmpty() ? null : new StorageAttachedIndex.IndexerAdapter()
         {
             @Override
@@ -250,9 +260,32 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                 forEach(indexer -> indexer.rangeTombstone(tombstone));
             }
 
+            // On a memtable that applies updates atomically, delivers the event to every SAI index, then throws the
+            // first failure; otherwise stops at the first failure, which fails the update before it is applied.
             private void forEach(Consumer<Index.Indexer> action)
             {
-                indexers.forEach(action);
+                if (!deliverToAll)
+                {
+                    indexers.forEach(action);
+                    return;
+                }
+
+                IndexerFailures failures = null;
+                for (Index.Indexer indexer : indexers)
+                {
+                    try
+                    {
+                        action.accept(indexer);
+                    }
+                    catch (Throwable t)
+                    {
+                        if (failures == null)
+                            failures = new IndexerFailures(baseCfs);
+                        failures.add(t);
+                    }
+                }
+                if (failures != null)
+                    failures.maybeFail();
             }
         };
     }
@@ -393,7 +426,8 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     public synchronized Set<StorageAttachedIndex> onSSTableChanged(Collection<SSTableReader> removed, Iterable<SSTableReader> added,
                                                             Set<StorageAttachedIndex> indexes, boolean validate)
     {
-        Optional<Set<SSTableContext>> optValid = contextManager.update(removed, added, validate, indices);
+        Map<StorageAttachedIndex, Set<SSTableReader>> unloadable = new HashMap<>();
+        Optional<Set<SSTableContext>> optValid = contextManager.update(removed, added, validate, indices, unloadable);
         if (optValid.isEmpty())
         {
             // This means at least one sstable had invalid per-sstable components, so mark all indexes non-queryable.
@@ -414,7 +448,50 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                 incomplete.add(index);
             }
         }
+
+        // Indexes with complete components on an SSTable that can't be loaded, as its per-SSTable components are
+        // incomplete (see SSTableContextManager#update). Those that still have the SSTable in their view (now that the
+        // views are updated) go on serving it from the components they have open: that is every other index of the
+        // table while a full rebuild of one index rewrites the per-SSTable components, when something loads the
+        // SSTables of the table (e.g. the initial build of a new index). Those that don't can't serve it, so they
+        // can't stay queryable: their rebuild (rebuild_index, or the initial build at the next start) brings them back.
+        for (Map.Entry<StorageAttachedIndex, Set<SSTableReader>> entry : unloadable.entrySet())
+        {
+            StorageAttachedIndex index = entry.getKey();
+            View view = index.getIndexContext().getView();
+            List<Descriptor> missing = entry.getValue()
+                                            .stream()
+                                            .filter(sstable -> !view.containsSSTableIndex(sstable.descriptor))
+                                            .map(sstable -> sstable.descriptor)
+                                            .collect(Collectors.toList());
+            if (missing.isEmpty())
+                continue;
+            logger.warn(index.getIndexContext().logMessage("Index has complete components on {} SSTable(s) whose per-SSTable index " +
+                                                           "components are incomplete, so it can't serve them: making it " +
+                                                           "non-queryable until it is rebuilt (nodetool rebuild_index {} {} {}): {}"),
+                        missing.size(), baseCfs.keyspace.getName(), baseCfs.name, index.getIndexContext().getIndexName(),
+                        missing.stream().limit(10).collect(Collectors.toList()));
+            index.makeIndexNonQueryable();
+            // a build of the SSTables for this index must fail, rather than make the index queryable again
+            if (indexes.contains(index))
+                incomplete.add(index);
+        }
         return incomplete;
+    }
+
+    /**
+     * A vector index doesn't support splitting a flush into several SSTables: the memtable index builds its on-disk
+     * graph once, for the whole memtable (CASSANDRA-19661).
+     */
+    @Override
+    public boolean supportsL0Shards()
+    {
+        for (StorageAttachedIndex index : indices)
+        {
+            if (index.getIndexContext().isVector())
+                return false;
+        }
+        return true;
     }
 
     /**
@@ -545,7 +622,9 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         StorageAttachedIndexGroup indexGroup = StorageAttachedIndexGroup.getIndexGroup(baseCfs);
         assert indexGroup != null;
         Version minVersion = null;
-        for (SSTableReader sstable : baseCfs.getLiveSSTables())
+        // The canonical set: the sources of a running compaction, which have their components, rather than its
+        // results opened early, which may not have them yet.
+        for (SSTableReader sstable : baseCfs.getSSTables(SSTableSet.CANONICAL))
         {
             IndexDescriptor indexDescriptor = indexGroup.descriptorFor(sstable);
             assert indexDescriptor != null;

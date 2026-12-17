@@ -161,6 +161,16 @@ public class File implements Comparable<File>
     }
 
     /**
+     * This file will be deleted if it exists, with any other failures being reported with an FSError
+     * @throws FSWriteError if cannot be deleted
+     */
+    public void deleteIfExists()
+    {
+        if (path != null)
+            PathUtils.deleteIfExists(path);
+    }
+
+    /**
      * This file will be deleted, obeying the provided rate limiter.
      * @throws FSWriteError if cannot be deleted
      */

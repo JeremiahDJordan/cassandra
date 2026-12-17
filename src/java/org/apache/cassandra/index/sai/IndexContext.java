@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.index.sai;
 
+import java.io.EOFException;
 import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -39,6 +40,7 @@ import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
@@ -53,6 +55,7 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UUIDType;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -62,6 +65,7 @@ import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
+import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.disk.vector.VectorValidation;
 import org.apache.cassandra.index.sai.iterators.KeyRangeAntiJoinIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
@@ -76,6 +80,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.index.sai.view.IndexViewManager;
 import org.apache.cassandra.index.sai.view.View;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -86,6 +91,7 @@ import org.apache.cassandra.utils.MonotonicClock;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.OpOrder;
+import org.apache.lucene.index.CorruptIndexException;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_INDEX_METRICS_ENABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_INDEX_READS_DISABLED;
@@ -289,9 +295,18 @@ public class IndexContext
 
         long start = System.nanoTime();
 
-        if (isNonFrozenCollection())
+        // Read the cells regardless of their liveness, as update() reads the old row: an expired cell left out of the
+        // index would come back as the old value of a later update, which would then remove a term the index never held.
+        // An expired value in the index only costs a candidate that post-filtering rejects.
+        if (indexesVectorCells())
         {
-            Iterator<ByteBuffer> bufferIterator = getValuesOf(row, FBUtilities.nowInSeconds());
+            Cell<?> cell = vectorCell(row);
+            if (cell != null)
+                ((VectorMemtableIndex) target).update(key, row.clustering(), cell, memtable, opGroup);
+        }
+        else if (isNonFrozenCollection())
+        {
+            Iterator<ByteBuffer> bufferIterator = getValuesOf(row, 0);
             if (bufferIterator != null)
             {
                 while (bufferIterator.hasNext())
@@ -303,7 +318,7 @@ public class IndexContext
         }
         else
         {
-            ByteBuffer value = getValueOf(key, row, FBUtilities.nowInSeconds());
+            ByteBuffer value = getValueOf(key, row, 0);
             target.index(key, row.clustering(), value, memtable, opGroup);
         }
         indexMetrics.flatMap(metrics -> metrics.memtableIndexWriteLatency).ifPresent(timer ->
@@ -426,22 +441,54 @@ public class IndexContext
         if (target == null)
             return;
 
+        if (indexesVectorCells())
+        {
+            // The rows passed here only hold the cells the write changed, so the vector index gets the cell of every
+            // write and reconciles it itself, see VectorMemtableIndex#update(..., Cell, ...).
+            Cell<?> cell = vectorCell(newRow);
+            if (cell != null)
+                ((VectorMemtableIndex) target).update(key, newRow.clustering(), cell, memtable, opGroup);
+            return;
+        }
+
         // Use 0 for nowInSecs to get the value(s) from the oldRow regardless of its liveness status. To get to this point,
         // C* has already determined this is the current represntation of the oldRow in the memtable, and that means
         // we need to add the newValue to the index and remove the oldValue from it, even if it has already expired via
-        // TTL.
+        // TTL. The new values are read the same way, for the reason given in index().
         if (isNonFrozenCollection())
         {
             Iterator<ByteBuffer> oldValues = getValuesOf(oldRow, 0);
-            Iterator<ByteBuffer> newValues = getValuesOf(newRow, FBUtilities.nowInSeconds());
+            Iterator<ByteBuffer> newValues = getValuesOf(newRow, 0);
             target.update(key, oldRow.clustering(), oldValues, newValues, memtable, opGroup);
         }
         else
         {
             ByteBuffer oldValue = getValueOf(key, oldRow, 0);
-            ByteBuffer newValue = getValueOf(key, newRow, FBUtilities.nowInSeconds());
+            ByteBuffer newValue = getValueOf(key, newRow, 0);
             target.update(key, oldRow.clustering(), oldValue, newValue, memtable, opGroup);
         }
+    }
+
+    private boolean indexesVectorCells()
+    {
+        return isVector()
+               && !isNonFrozenCollection()
+               && (column.kind == ColumnMetadata.Kind.REGULAR || column.kind == ColumnMetadata.Kind.STATIC);
+    }
+
+    // the vector cell of the row or, if it has none, a tombstone for its row deletion, which may shadow the vector
+    private Cell<?> vectorCell(Row row)
+    {
+        // the cell of a static column is only in the static row, and a row deletion doesn't delete it
+        if (column.isStatic() != row.isStatic())
+            return null;
+
+        Cell<?> cell = row.getCell(column);
+        if (cell != null || row.deletion().isLive())
+            return cell;
+
+        DeletionTime deletion = row.deletion().time();
+        return BufferCell.tombstone(column, deletion.markedForDeleteAt(), deletion.localDeletionTime());
     }
 
     public void renewMemtable(Memtable renewed)
@@ -465,13 +512,22 @@ public class IndexContext
     }
 
     // Returns an iterator for NEQ, NOT_CONTAINS_KEY, NOT_CONTAINS_VALUE, which
-    // 1. Either includes everything if the column type values can be truncated and
-    // thus the keys cannot be matched precisely,
+    // 1. Either includes everything if the column type values can be truncated, or are inet addresses (an IPv4
+    // address and its IPv4-mapped IPv6 address have the same index term), and thus the keys cannot be matched precisely,
     // 2. or includes everything minus the keys matching the expression
     // if the column type values cannot be truncated, i.e., matching the keys is always precise.
     // (not matching precisely will lead to false negatives)
+    // 3. or includes everything if the expression is of a value without terms, which matches no indexed value
+    // (see Expression#isWithoutTerms).
+    // 4. or includes everything if the expression's value is an empty value that the index doesn't store, which
+    // matches no indexed value (see Expression#hasUnindexedEmptyValue).
+    // The negations on a collection index (NOT CONTAINS, NOT CONTAINS KEY and m[k] != v) include everything, because
+    // the index can match keys whose collection no longer holds the value (see IndexContext#canSubtractMatches).
     //
     // keys k such that row(k) not contains v = (all keys) \ (keys k such that row(k) contains v)
+    //
+    // For an index on a static column, all keys are the keys of the static rows of all partitions, which match the
+    // whole partitions, including those with only a static row and those without one.
     //
     // Note that rows in other indexes are not matched, so this can return false positives,
     // but they are not a problem as post-filtering would get rid of them.
@@ -480,7 +536,12 @@ public class IndexContext
     private KeyRangeIterator getNonEqIterator(QueryContext context, Collection<MemtableIndex> memtables, Expression expression, AbstractBounds<PartitionPosition> keyRange)
     {
         KeyRangeIterator allKeys = scanMemtable(keyRange, memtables);
-        if (TypeUtil.supportsRounding(expression.validator) || !version.onDiskFormat().indexFeatureSet().isRowAware())
+        if (TypeUtil.supportsRounding(expression.validator)
+            || TypeUtil.isInetAddress(expression.validator)
+            || !version.onDiskFormat().indexFeatureSet().isRowAware()
+            || !canSubtractMatches(expression)
+            || expression.isWithoutTerms()
+            || expression.hasUnindexedEmptyValue())
         {
             return allKeys;
         }
@@ -490,6 +551,16 @@ public class IndexContext
             KeyRangeIterator matchedKeys = searchMemtable(context, memtables, negExpression, keyRange);
             return KeyRangeAntiJoinIterator.create(allKeys, matchedKeys);
         }
+    }
+
+    /**
+     * Whether the rows an index matches with the negation of a non-equality expression can be subtracted from all its
+     * rows. Not for collection element, key and entry indexes: their entries can be stale (expired by a TTL, shadowed
+     * by a deletion in another SSTable, or overwritten elements the memtable index wasn't given) until compaction.
+     */
+    public static boolean canSubtractMatches(Expression expression)
+    {
+        return !expression.context.isNonFrozenCollection();
     }
 
     public KeyRangeIterator searchMemtable(QueryContext context, Collection<MemtableIndex> memtables, Expression expression, AbstractBounds<PartitionPosition> keyRange)
@@ -534,7 +605,7 @@ public class IndexContext
             for (MemtableIndex memtableIndex : memtables)
             {
                 Memtable memtable = memtableIndex.getMemtable();
-                KeyRangeIterator memtableIterator = new MemtableKeyRangeIterator(memtable, primaryKeyFactory, keyRange);
+                KeyRangeIterator memtableIterator = new MemtableKeyRangeIterator(memtable, primaryKeyFactory, keyRange, getDefinition().isStatic());
                 builder.add(memtableIterator);
             }
 
@@ -605,6 +676,12 @@ public class IndexContext
     public String getIndexName()
     {
         return this.config == null ? null : config.name;
+    }
+
+    @Nullable
+    public IndexMetadata getIndexMetadata()
+    {
+        return config;
     }
 
     public int getIntOption(String name, int defaultValue)
@@ -726,7 +803,8 @@ public class IndexContext
         if (op == Operator.BM25) return isAnalyzed && !isCollection();
 
         // If the column is analyzed and the operator is EQ, we need to check if the analyzer supports it.
-        if (op == Operator.EQ && isAnalyzed && !analyzerFactory.supportsEquals())
+        // IN is a disjunction of EQs.
+        if ((op == Operator.EQ || op == Operator.IN) && isAnalyzed && !analyzerFactory.supportsEquals())
             return false;
 
         // ANN is only supported against vectors.
@@ -745,7 +823,9 @@ public class IndexContext
                    && !(column.type instanceof InetAddressType  // Possible, but need to add decoding logic based on
                                                                  // SAI's TypeUtil.encode method.
                          || column.type instanceof DecimalType   // Currently truncates to 24 bytes
-                         || column.type instanceof IntegerType); // Currently truncates to 20 bytes
+                         || column.type instanceof IntegerType   // Currently truncates to 20 bytes
+                         || TypeUtil.isCompositeOrFrozen(column.type)); // Terms don't sort in the type's order,
+                                                                        // or differ from the cell value
 
         Expression.Op operator = Expression.Op.valueOf(op);
         if (isNonFrozenCollection())
@@ -764,7 +844,7 @@ public class IndexContext
         AbstractType<?> validator = getValidator();
         if (operator == Expression.Op.IN)
             return true;
-        if (operator != Expression.Op.EQ && EQ_ONLY_TYPES.contains(validator)) return false;
+        if (operator != Expression.Op.EQ && TypeUtil.isIn(validator, EQ_ONLY_TYPES)) return false;
         // RANGE only applicable to non-literal indexes
         return (operator != null) && !(TypeUtil.isLiteral(validator) && operator == Expression.Op.RANGE);
     }
@@ -798,6 +878,25 @@ public class IndexContext
             default:
                 return null;
         }
+    }
+
+    /**
+     * Whether this context evaluates expressions on the keys or values of a frozen collection, which only an unindexed
+     * context does (see {@link org.apache.cassandra.index.sai.plan.QueryController#determineIndexTargetType}).
+     */
+    public boolean isFrozenCollectionElements()
+    {
+        return TypeUtil.isFrozenCollection(column.type)
+               && (indexType == IndexTarget.Type.KEYS || indexType == IndexTarget.Type.VALUES);
+    }
+
+    /**
+     * @return the keys or values of the frozen collection of the row, see {@link #isFrozenCollectionElements()}
+     */
+    public Iterator<ByteBuffer> getFrozenCollectionElementsOf(DecoratedKey key, Row row, int nowInSecs)
+    {
+        ByteBuffer value = getValueOf(key, row, nowInSecs);
+        return value == null ? null : TypeUtil.frozenCollectionIterator(column.type, value, indexType);
     }
 
     public Iterator<ByteBuffer> getValuesOf(Row row, int nowInSecs)
@@ -945,6 +1044,19 @@ public class IndexContext
 
             var perSSTableComponents = context.usedPerSSTableComponents();
             var perIndexComponents = perSSTableComponents.indexDescriptor().perIndexComponents(this);
+            if (!perSSTableComponents.isComplete() && perIndexComponents.isComplete())
+            {
+                // Our components are complete, but the per-SSTable components they go with are gone since the context
+                // was created (without immutable components, a full rebuild of another index deletes them before it
+                // writes them again): we can't serve the SSTable, and must not stay queryable without it (see
+                // SSTableContextManager#update for the same when the context is created).
+                logger.warn(logMessage("The per-SSTable index components of SSTable {} are gone (a full rebuild of another index " +
+                                       "deletes them, without immutable components), so the index can't serve it: it is " +
+                                       "non-queryable until it is rebuilt (nodetool rebuild_index {} {} {})"),
+                            context.descriptor(), keyspace, table, getIndexName());
+                invalid.add(context);
+                return;
+            }
             if (!perSSTableComponents.isComplete() || !perIndexComponents.isComplete())
             {
                 logger.debug(logMessage("An on-disk index build for SSTable {} has not completed (per-index components={})."), context.descriptor(), perIndexComponents.all());
@@ -985,12 +1097,44 @@ public class IndexContext
             }
             catch (Throwable e)
             {
+                // Components that pass validation but turn out to be corrupt when loaded are invalidated, so the
+                // index is rebuilt for this SSTable. Other failures say nothing about the components: the SSTable is
+                // left out of the view, and the initial build fails (see StorageAttachedIndex#findNonIndexedSSTables).
+                if (!(e instanceof Error) && isCorruption(e))
+                {
+                    try
+                    {
+                        perIndexComponents.invalidate(context.sstable, cfs.getTracker());
+                    }
+                    catch (Throwable t)
+                    {
+                        e.addSuppressed(t);
+                    }
+                }
                 logger.error(logMessage("Failed to update per-column components for SSTable {}"), context.descriptor(), e);
                 invalid.add(context);
             }
         });
 
         return Pair.create(valid, invalid);
+    }
+
+    /**
+     * @return whether the failure to open index components, or one of its causes, means they are corrupt: a
+     * {@link CorruptIndexException}, an {@link EOFException} (truncated) or a {@link CorruptSSTableException}
+     */
+    private static boolean isCorruption(Throwable failure)
+    {
+        for (Throwable t = failure; t != null; t = t.getCause())
+        {
+            if (t instanceof CorruptIndexException
+                || t instanceof EOFException
+                || t instanceof CorruptSSTableException)
+                return true;
+            if (t.getCause() == t)
+                break;
+        }
+        return false;
     }
 
     /**

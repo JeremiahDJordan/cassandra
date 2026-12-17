@@ -106,8 +106,8 @@ public class V1SearchableIndex implements SearchableIndex
             this.maxKey = metadatas.get(metadatas.size() - 1).maxKey.partitionKey();
 
             var version = perIndexComponents.version();
-            this.minTerm = metadatas.stream().map(m -> m.minTerm).min(TypeUtil.comparator(indexContext.getValidator(), version)).orElse(null);
-            this.maxTerm = metadatas.stream().map(m -> m.maxTerm).max(TypeUtil.comparator(indexContext.getValidator(), version)).orElse(null);
+            this.minTerm = metadatas.stream().map(m -> m.minTerm).reduce((a, b) -> TypeUtil.min(a, b, indexContext.getValidator(), version)).orElse(null);
+            this.maxTerm = metadatas.stream().map(m -> m.maxTerm).reduce((a, b) -> TypeUtil.max(a, b, indexContext.getValidator(), version)).orElse(null);
 
             this.numRows = metadatas.stream().mapToLong(m -> m.numRows).sum();
 
@@ -116,8 +116,8 @@ public class V1SearchableIndex implements SearchableIndex
         }
         catch (Throwable t)
         {
+            // The SSTableContext is shared with the other indexes of the group: don't close it.
             FileUtils.closeQuietly(indexFiles);
-            FileUtils.closeQuietly(sstableContext);
             throw Throwables.unchecked(t);
         }
     }
@@ -218,8 +218,8 @@ public class V1SearchableIndex implements SearchableIndex
                 if (segment.intersects(keyRange))
                 {
                     context.addSegmentsHit(1);
-                    // Note that the proportionality is not used when the user supplies a rerank_k value in the
-                    // ANN_OPTIONS map.
+                    // Note that a rerank_k value in the ANN_OPTIONS map is not scaled by the proportionality; a positive
+                    // one is only raised to the segment limit.
                     var segmentLimit = segment.proportionalAnnLimit(limit, totalRows);
                     iterators.add(segment.orderBy(orderer, slice, keyRange, context, segmentLimit));
                 }

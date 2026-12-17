@@ -206,16 +206,18 @@ Upgrading
       gone, and the CommitLog MBean's RestorePointInTime is in microseconds.
     - The short option of nodetool import --copy-data is -cd instead of -p, which also meant --port
       (CASSANDRA-20214).
-    - The classes named in the schema and in the configuration (custom indexes, compaction strategies,
-      compressors, types, triggers, replication strategies, authenticators, authorizers, role managers, network
-      authorizers and internode authenticators) are checked to be of the expected type before they are initialized
-      (CASSANDRA-21525), so the static initializer of a wrong class doesn't run. Some of the errors for a wrong class
-      change, e.g. to "... must extend or implement ..." for a custom index.
+    - The classes named in the schema and in the configuration (custom indexes, compaction strategies, compressors,
+      types, memtables, triggers, replication strategies, authenticators, authorizers, role managers, network
+      authorizers, internode authenticators and key provider factories) are checked to be of the expected type before
+      they are initialized (CASSANDRA-21525), so the static initializer of a wrong class doesn't run. Some of the errors
+      for a wrong class change, e.g. to "... must extend or implement ..." for a custom index.
     - cqlsh prints "ATTENTION: All commands will be saved to history file ..." when it starts on a terminal; use
       --disable-history or disabled = true in the [history] section of cqlshrc to keep no history
       (CASSANDRA-21180). It also prints "WARNING: cqlsh was built against ..., but this server is ..." when the
       server's release version isn't the one cqlsh was built with (CASSANDRA-18745). Scripts that compare cqlsh's
       output may need updating.
+    - cqlsh supports Python 3.8-3.13 (CASSANDRA-20997). Python 3.6 and 3.7 are deprecated: bin/cqlsh runs cqlsh with
+      them and prints "Warning: using deprecated version of Python" (CASSANDRA-19467). Python 2.7 is not supported.
     - Two non-frozen collections are compatible only if their values are serialization-compatible, not only
       value-compatible (CASSANDRA-16905): for example, a non-frozen map<int, varint> is no longer compatible with a
       map<int, bigint>. This applies where the type of a column is checked against an earlier type of the column,
@@ -308,6 +310,163 @@ Upgrading
       sender's schema version, and the sender keeps the hint and sends it again later; it used to be acknowledged and
       deleted. While the schema versions differ, a hint for a dropped table waits, with the hints after it, until the
       versions agree or the hints expire, and a decommission whose hint transfer keeps failing fails.
+    - An IN restriction on a partition key column with a storage-attached index, in a query that doesn't restrict the
+      whole partition key (e.g. WHERE pk1 IN (0, 2) ALLOW FILTERING for PRIMARY KEY ((pk1, pk2))), is accepted and
+      served by the index instead of being refused with "Select on indexed columns and with IN clause for the
+      PRIMARY KEY are not supported".
+    - A null element of an IN restriction that filters rows (on a regular or static column, on a clustering column
+      after an unrestricted one, or on a component of a partition key) matches no value, as in Apache Cassandra 5.0:
+      v IN (1, null) returns the rows with v = 1 instead of failing with a server error or a read failure.
+    - ANN, BM25 and ORDER BY queries on storage-attached indexes that restrict the whole partition key may restrict
+      clustering columns without an index (CASSANDRA-19544), when those restrictions don't need filtering; they were
+      refused.
+    - Filtering with IN and NOT IN now compares the values with the column type, as = does. A 4-byte IPv4 address and
+      its 16-byte IPv4-mapped IPv6 form (::ffff:a.b.c.d) used to match each other, and decimals that differ only in
+      their scale, like 1.0 and 1.00, used not to. Until every node runs this release, the replicas of an earlier
+      release, and the coordinators of an earlier release that filter the rows they get from the replicas, still filter
+      IN as before.
+    - Collection literals and generic native functions in a selection accept a mix of frozen and non-frozen values of
+      a UDT, as Apache Cassandra 5.0 does (e.g. SELECT [v, fv] or toJson([v, fv]) for v t and fv frozen<t>); they were
+      refused.
+    - A collection literal in a selection takes the type of its first element when that type can read the values of
+      the others, as in Apache Cassandra 5.0: SELECT [vi, i] for a varint vi and an int i returns a list<varint>
+      instead of being refused.
+    - DROP TYPE is refused while a vector column uses the type, ALTER TYPE reaches the vector columns of the type, and
+      dropping a vector column of a user type no longer stops the keyspace's schema from loading at the next start.
+      Don't alter such types until every node runs this release: earlier releases refuse the change.
+    - ALTER TYPE ... ADD is refused for a type used in a clustering column of a table with a storage-attached index,
+      or in the values a legacy secondary index is keyed by, as it is for a type used in a partition key; such
+      indexes stopped working after the change. Drop the indexes, alter the type and create them again.
+    - TRUNCATE and other operations that pause a table's compactions interrupt an upgradesstables, scrub, cleanup or
+      other operation that runs one task per sstable of the table, instead of waiting for it to finish.
+    - With snapshot_before_compaction, the snapshot of each compaction task is named <millis>-compact-<compaction id>,
+      so the tasks of a parallel compaction take one each. Before, it was named <millis>-compact-<table>.
+    - After a background compaction task fails, other than by interruption, the compaction checks of its table wait
+      10 seconds, instead of starting the same compaction again at once.
+    - With disk_access_mode: standard and an uncompressed commit log, a segment is fsynced only when a sync flushes,
+      as compressed and encrypted ones are, not each time a sync marker is written (about every 100 ms in periodic
+      mode), as earlier DataStax 4.0 builds did.
+    - cqlsh accepts the --credentials option (CASSANDRA-16983), which names the credentials file.
+    - Storage-attached indexes (SAI) on a clustering column ordered DESC now behave as on the same column ordered ASC,
+      as Apache Cassandra 5.0's do. An index on a DESC text, varchar, ascii or boolean clustering column, or on a DESC
+      frozen tuple or UDT clustering column, indexes the empty value, so c = '' or c IN ('', 'a') find the rows whose
+      clustering value is empty. Indexes built by earlier versions lack those entries until they are rebuilt
+      or their SSTables compacted: if you query such columns for the empty value, rebuild those indexes on each node
+      after upgrading it, with nodetool rebuild_index. The index on a DESC text, varchar, ascii, boolean or uuid
+      clustering column doesn't serve != and NOT IN, nor range restrictions on uuid, like the index on an ASC column:
+      such queries need ALLOW FILTERING or another index.
+    - SAI ORDER BY queries on a table with clustering columns are refused while an index the query uses has
+      SSTables of the on-disk version AA (e.g. from DSE 6.8), whose keys don't name rows: they returned one row per
+      partition. The error names cassandra.sai.latest.version and nodetool upgradesstables, which rewrite them.
+    - Non-analyzed storage-attached indexes (SAI) on text, varchar, ascii, boolean, frozen tuple and frozen UDT
+      columns, and on the elements of collections of those types, now index the empty value written by an update of
+      a row already in the memtable, e.g. UPDATE ... SET v = '' on a row that had another value or none. Earlier
+      versions skipped it, so restrictions such as v = '' missed the row, from the memtable and from the SSTable it
+      was flushed to. If you query such columns for the empty value, rebuild those indexes on each node after
+      upgrading it, with nodetool rebuild_index: the SSTables flushed before the upgrade keep missing such rows until
+      then, or until compacted.
+    - nodetool rebuild_index flushes the table before it rebuilds the indexes, also when they were already writable,
+      so that the rebuild repairs an index that missed a write still in the memtable, such as an index whose indexer
+      failed when it finished an update that the trie memtable applied. A write that fails this way while the rebuild
+      runs is missed again, and needs another rebuild. On a memtable that doesn't flush for index builds, a rebuild
+      can't repair such a row.
+    - A read that needs an index the replica doesn't know or hasn't registered yet (ANN, BM25, SAI ORDER BY, the :
+      operator, or an index named in the query's index hints), as right after CREATE INDEX, fails on that replica
+      with an index-not-available error instead of an internal error or rows that don't match the query.
+    - Storage-attached index (SAI) queries on inet columns now match a 4-byte IPv4 address and its 16-byte
+      IPv4-mapped IPv6 form (::ffff:a.b.c.d) as different values, and order inet values as the column type does, by
+      their bytes. Range restrictions on a column that holds both IPv4 and IPv6 addresses used to miss rows. Ranges
+      on a DESC inet clustering column are searched as before. The index files don't change and need no rebuild.
+      Until every replica runs this release, the replicas of an earlier release still select rows as before.
+    - The completion marker of the files of a storage-attached index (SAI) on an sstable now holds a digest of the index
+      definition (its kind and options), and an index doesn't use files whose marker holds the digest of another
+      definition: it builds the sstable from the data instead. So the files written for a dropped index, e.g. by a
+      flush, compaction or stream that completes after CREATE INDEX of the same name or after a restart, are no longer
+      used by a new index of that name and another column or other options. Markers written before the upgrade are
+      empty, and their files are used as before; an index created on an existing table (CREATE CUSTOM INDEX ... USING
+      'StorageAttachedIndex') deletes the files of its name on the table's sstables that weren't built for its
+      definition, so that it also builds over such files from the data. Files written before the upgrade can still be
+      used by an index of the same name and another definition on sstables imported once it exists, on a node that
+      receives DROP INDEX and CREATE INDEX as one schema change (e.g. it was down), on a node that crashes after
+      persisting a schema change that replaces the index with a new index of the same name and before applying it, and
+      after a restart that follows a CREATE INDEX that couldn't list the sstable files (an error is logged): run
+      nodetool rebuild_index on the nodes concerned. Older versions ignore the content of the marker. CREATE CUSTOM
+      INDEX of a storage-attached index is rejected while a build of a dropped index of the same name on the table is
+      still running on the node that runs the statement: retry once the build has stopped.
+    - CREATE INDEX of an SAI index whose analyzer uses an n-gram tokenizer or filter named "nGram" or with another
+      case of "ngram" now gets the n-gram client warning that "ngram" gets.
+    - An IN restriction on a column with an analyzed storage-attached index (e.g. a text column indexed with
+      index_analyzer) is served as the disjunction of the analyzed equalities of its values, as v = 'a' OR v = 'b'
+      would be, and logs the same client warning as = on such a column. With both an analyzed and a non-analyzed
+      index on the column, IN is refused unless index hints choose one of them, as = is.
+    - Storage-attached indexes (SAI) on a component of a composite partition key (e.g. pk1 in
+      PRIMARY KEY ((pk1, pk2), ck)) now index static rows when they are built and when sstables are compacted, as
+      Apache Cassandra does. Before, an index written by an index build or a compaction missed partitions that
+      contain only a static row, and queries on that index returned fewer rows than the same query with
+      ALLOW FILTERING (indexes flushed from memtables were not affected). There is no new index version or
+      messaging change, but sstable indexes written before this release stay incomplete until their sstable is
+      compacted again. On tables with static columns, rebuild such indexes with
+      nodetool rebuild_index <keyspace> <table> <index>:
+        - only once every node runs this release, because streaming whole sstables copies their SAI files as they
+          are, so an incomplete index can come back from a node that wasn't upgraded yet;
+        - on one node at a time, because the index can't be queried on a node while it rebuilds it.
+      Such a rebuild may also rebuild the other SAI indexes of the table, see below.
+    - A nodetool rebuild_index of SAI indexes, on any table, now waits for the other SAI index builds of each
+      sstable it rebuilds (e.g. of a CREATE INDEX) to finish, and they wait for it, since it rewrites the SAI files
+      that all the indexes of the sstable share. It still repairs those files when they are damaged on disk: when
+      it can't read them, it rebuilds every SAI index of the table on that sstable.
+    - Creating an SAI index on a table with static columns no longer fails, with the index never becoming
+      queryable, when the sstables already have SAI files for another index of the table.
+    - The per-SSTable SAI files, which number the rows of an sstable for all its SAI indexes, were written by the
+      index builds of earlier releases (the first index created on existing sstables, or any nodetool rebuild_index)
+      with a row ID for the empty static row of each partition without one, in tables with static columns. They stay
+      in use: a CREATE INDEX that reuses them numbers its rows the same way, and a nodetool rebuild_index that
+      replaces them rebuilds every SAI index of the table on that sstable, which also repairs indexes that an earlier
+      rebuild_index of other indexes left pointing to the wrong rows. A rebuild_index also rebuilds every SAI index of
+      the table on the sstables holding data older than the drop of one of its columns, even once compacted, so
+      rebuilding one index of such a table can take as long as rebuilding all of them, and if it fails they all become
+      non-queryable on the node. An index build that finds per-SSTable files whose row count doesn't match the rows it
+      numbered fails, and the index stays non-queryable: then rebuild all the SAI indexes of the table in one command,
+      nodetool rebuild_index <keyspace> <table> <index> [<index> ...].
+    - Writes and deletions of rows of a table with a storage-attached index are refused when their clustering has an
+      empty value of a fixed-length type (e.g. blobAsInt(0x)) in a field of a tuple or UDT clustering column: SAI
+      can't tell such a field from a null one, and such rows failed the flushes and compactions of the table. Rows
+      written before keep failing them, now with an error that names the row; delete them with a range deletion.
+    - SAI ORDER BY on a tuple or UDT column is refused, as on varint and decimal columns: with a LIMIT it returned
+      rows out of the order of the type. So is SAI ORDER BY on custom CompositeType and DynamicCompositeType columns.
+    - CREATE INDEX of a storage-attached index on a vector whose elements aren't floats, which only exists with
+      -Dcassandra.float_only_vectors=false, is refused, as in Apache Cassandra 5.0: such indexes returned wrong results
+      or failed. An index created on such a column by an earlier release stays in the schema; drop it.
+    - A table with an SAI vector index flushes each memtable to a single SSTable, also on a node with several data
+      directories or with unified_compaction.l0_shards_enabled, as in CASSANDRA-19661: such flushes failed. Until
+      compaction moves them, the data of such a table can be in another data directory than its token range's.
+    - ANN queries ordered by a static vector column return every live row of each matching partition, with the
+      partition's score, as Apache Cassandra does (CASSANDRA-20086); they returned only the first row of each
+      partition.
+    - ANN queries (ORDER BY v ANN OF [...]) on a storage-attached index on a vector in the partition key, e.g. v in
+      PRIMARY KEY ((k, v), c), of a table with static columns now return every live row of a matching partition, and a
+      partition left with its static row alone. An index flushed from a memtable by an earlier release kept, for each
+      partition, only the key of its static row or only the keys of its rows, whichever was written first: plain ANN
+      queries, and those the planner runs by sorting first, are right on such indexes without a rebuild, but queries
+      that filter first and then sort by the vector (e.g. WHERE s = 1 ORDER BY v ANN OF [...] with an index on s,
+      which the planner can choose) miss the rows of partitions whose static row was written before their rows, and
+      partitions left with their static row alone whose earlier rows were deleted or expired, until the sstable is
+      compacted. Unless every sstable of the table has been compacted since the upgrade, rebuild such indexes with
+      nodetool rebuild_index once every node runs this release, one node at a time.
+    - CREATE INDEX of a storage-attached index on the elements, keys or values of a collection whose elements, keys
+      or values are vectors is refused: every write of such a column failed once the index existed. An index created
+      on such a column by an earlier release still fails those writes; drop it.
+    - An explicit rerank_k smaller than the number of rows an ANN search asks a replica for (when it filters with
+      other restrictions) is raised to that number; such queries failed.
+    - A query that combines a static column and a regular column in an OR, e.g. WHERE v = 1 OR s = 2, now returns
+      the rows that satisfy either side, with or without indexes, including the static row of a partition without
+      other rows if it satisfies the OR. Before, it only returned rows that satisfied both sides without indexes,
+      and with SAI it could return fewer rows with LIMIT or paging than without. Run such queries only once every
+      node runs this release, because each replica filters the rows it returns.
+    - The filter of a materialized view compares raw values with = and IN on a column with an analyzed SAI index, as
+      Apache Cassandra does: such views failed every base table write they applied to and their builds. CREATE
+      MATERIALIZED VIEW no longer warns about such an =, nor refuses it as ambiguous when the column also has a
+      non-analyzed index; UPDATE and DELETE with = on a non-key column fail without that warning or ambiguity error.
 
 4.0.20
 ======

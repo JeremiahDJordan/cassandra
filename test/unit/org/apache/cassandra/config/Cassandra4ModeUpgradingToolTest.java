@@ -59,7 +59,7 @@ public class Cassandra4ModeUpgradingToolTest
         finally
         {
             Config.setOverrideLoadConfig(null);
-            new File(DatabaseDescriptor.getMetadataDirectory(), ApacheUpgradePath.FILE).tryDelete();
+            new File(DatabaseDescriptor.getMetadataDirectory(), ApacheUpgradePath.FILE).deleteIfExists();
         }
     }
 }

@@ -262,6 +262,16 @@ public interface Index
     }
 
     /**
+     * Called by {@link SecondaryIndexManager} when this index is created on a table that already exists, before it is
+     * registered and before {@link #getInitializationTask()}; not when the index is added with its table or reloaded.
+     * Index data already on disk for the table's sstables predates the index, even if it is named after it (e.g. left
+     * by a dropped index of the same name). The default does nothing.
+     */
+    default void onAddedToExistingTable()
+    {
+    }
+
+    /**
      * Return a task to perform any initialization work when a new index instance is created.
      * This may involve costly operations such as (re)building the index, and is performed asynchronously
      * by SecondaryIndexManager
@@ -630,6 +640,11 @@ public interface Index
      * order. This can also include duplicate calls, in cases where a memtable partition is under contention from
      * several updates. In that scenario, the same set of events may be delivered to the Indexer as memtable update
      * which failed due to contention is re-applied.
+     * </p>
+     * On a memtable that applies updates atomically (see {@link Memtable#appliesUpdatesAtomically()}), the events of an
+     * update are delivered together when its transaction commits, after the update is visible and before the next write
+     * to the partition, and not at all if the memtable fails to apply it. On other memtables they are delivered while
+     * the memtable merges the update.
      */
     interface Indexer
     {
@@ -976,6 +991,15 @@ public interface Index
         default boolean supportsDisjunction()
         {
             return false;
+        }
+
+        /**
+         * Whether this index group supports sharding when flushing memtables, e.g. level 0 of UCS.
+         * @return true iff all indexes in the group support L0 sharding.
+         */
+        default boolean supportsL0Shards()
+        {
+            return true;
         }
     }
 

@@ -129,6 +129,31 @@ public class V5OnDiskOrdinalsMapTest extends VectorTester
     }
 
     @Test
+    public void testOneToManyWithZeroHolesAllowed() throws Exception
+    {
+        double originalValue = V5VectorPostingsWriter.GLOBAL_HOLES_ALLOWED;
+        try
+        {
+            V5VectorPostingsWriter.GLOBAL_HOLES_ALLOWED = 0.0;
+
+            var vv = generateVectors(4);
+            Map<VectorFloat<?>, VectorPostings<String>> postingsMap = emptyPostingsMap();
+            // 0 -> B
+            // 1 -> C, A  (one hole)
+            // 2 -> D
+            postingsMap.put(vv.getVector(0), createPostings(0, "B"));
+            postingsMap.put(vv.getVector(1), createPostings(1, "C", "A"));
+            postingsMap.put(vv.getVector(2), createPostings(2, "D"));
+            computeRowIds(postingsMap);
+            validate(Structure.ZERO_OR_ONE_TO_MANY, postingsMap, vv);
+        }
+        finally
+        {
+            V5VectorPostingsWriter.GLOBAL_HOLES_ALLOWED = originalValue;
+        }
+    }
+
+    @Test
     public void testGeneric() throws Exception
     {
         var vv = generateVectors(4);

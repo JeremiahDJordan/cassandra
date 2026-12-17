@@ -24,21 +24,25 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NavigableSet;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.ToIntFunction;
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.Runnables;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.github.jbellis.jvector.graph.SearchResult;
 import io.github.jbellis.jvector.util.Bits;
+import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -47,7 +51,19 @@ import org.agrona.collections.IntHashSet;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.Slice;
+import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.partitions.Partition;
+import org.apache.cassandra.db.rows.BufferCell;
+import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.Cells;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Unfiltered;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
@@ -64,9 +80,13 @@ import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RangeUtil;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.AbstractIterator;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.SortingIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -82,6 +102,12 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     private static final Logger logger = LoggerFactory.getLogger(VectorMemtableIndex.class);
     private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
     public static int GLOBAL_BRUTE_FORCE_ROWS = Integer.MAX_VALUE; // not final so test can inject its own setting
+    // an IndexedCell and its entry in indexedCells (a ConcurrentHashMap node and its slot in the table)
+    private static final long INDEXED_CELL_BYTES = ObjectSizes.measure(new IndexedCell())
+                                                   + RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_OBJECT_HEADER
+                                                                                       + 3L * RamUsageEstimator.NUM_BYTES_OBJECT_REF
+                                                                                       + Integer.BYTES)
+                                                   + RamUsageEstimator.NUM_BYTES_OBJECT_REF;
 
     private final ColumnQueryMetrics.VectorIndexMetrics columnQueryMetrics;
     private final CassandraOnHeapGraph<PrimaryKey> graph;
@@ -89,22 +115,38 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     private final LongAdder overwriteCount = new LongAdder();
     private final LongAdder removedCount = new LongAdder();
 
-    private PrimaryKey minimumKey;
-    private PrimaryKey maximumKey;
+    // Written only under updateKeyBounds()'s lock. A single volatile immutable holder, so the lock-free readers always
+    // see a consistent (minimum, maximum) pair; null until the first key is indexed (as upstream's VectorMemoryIndex,
+    // CASSANDRA-21160). The minimum only ever decreases and the maximum only ever increases.
+    private volatile KeyBounds keyBounds;
 
-    private final NavigableSet<PrimaryKey> primaryKeys = new ConcurrentSkipListSet<>();
+    // With a vector in a partition key column the static row and the rows of a partition are all indexed: keep their
+    // keys apart (a static key compares equal to the row keys of its partition)
+    private final NavigableSet<PrimaryKey> primaryKeys = new ConcurrentSkipListSet<>(PrimaryKey.STATIC_BEFORE_ROWS);
+
+    // the cell each row is indexed for, see update(DecoratedKey, Clustering, Cell, Memtable, OpOrder.Group)
+    private final ConcurrentMap<PrimaryKey, IndexedCell> indexedCells = new ConcurrentHashMap<>();
+    private final LongAdder indexedCellsBytes = new LongAdder();
+    private final VectorType.VectorSerializer serializer;
 
     public VectorMemtableIndex(IndexContext indexContext, Memtable mt)
     {
         super(indexContext, mt);
         this.columnQueryMetrics = (ColumnQueryMetrics.VectorIndexMetrics) indexContext.getColumnQueryMetrics();
         this.graph = new CassandraOnHeapGraph<>(indexContext, true, mt);
+        this.serializer = (VectorType.VectorSerializer) indexContext.getValidator().getSerializer();
     }
 
     @Override
     public Memtable getMemtable()
     {
         return memtable;
+    }
+
+    @VisibleForTesting
+    public CassandraOnHeapGraph<PrimaryKey> getGraph()
+    {
+        return graph;
     }
 
     @Override
@@ -129,6 +171,91 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
         writeCount.increment();
         primaryKeys.add(primaryKey);
         return graph.add(value, primaryKey);
+    }
+
+    /**
+     * Indexes the row of a vector on a regular or static column under the vector of the given cell, if the cell
+     * supersedes the cell indexed for that row so far (see {@link Cells#reconcile}); a tombstone or an expired cell
+     * leaves the row indexed under no vector. The cells of a row can arrive in any order and more than once, as an
+     * {@link org.apache.cassandra.db.partitions.AtomicBTreePartition} write passes the row of each merge attempt.
+     *
+     * @param cell the cell of the indexed column of the row, or a tombstone at the time of a deletion of the row
+     */
+    public void update(DecoratedKey key, Clustering clustering, Cell<?> cell, Memtable memtable, OpOrder.Group opGroup)
+    {
+        PrimaryKey primaryKey = indexContext.keyFactory().create(key, clustering);
+
+        long bytesUsed = 0;
+        IndexedCell indexed = indexedCells.get(primaryKey);
+        if (indexed == null)
+        {
+            IndexedCell created = new IndexedCell();
+            indexed = indexedCells.putIfAbsent(primaryKey, created);
+            if (indexed == null)
+            {
+                indexed = created;
+                bytesUsed += INDEXED_CELL_BYTES;
+                indexedCellsBytes.add(INDEXED_CELL_BYTES);
+            }
+        }
+
+        boolean changed = false;
+        synchronized (indexed)
+        {
+            if (indexed.isSupersededBy(cell, serializer))
+            {
+                ByteBuffer value = cell.isLive(FBUtilities.nowInSeconds()) ? cell.buffer() : null;
+                if (value != null && value.remaining() == 0)
+                    value = null;
+
+                VectorFloat<?> oldVector = indexed.vector;
+                VectorFloat<?> newVector = null;
+                if (value != null)
+                {
+                    if (oldVector != null && oldVector.equals(vts.createFloatVector(serializer.deserializeFloatArray(value))))
+                    {
+                        newVector = oldVector;
+                    }
+                    else
+                    {
+                        // add the new vector before removing the old one, so we don't have a window where the row is
+                        // not in the index at all
+                        updateKeyBounds(primaryKey);
+                        primaryKeys.add(primaryKey);
+                        bytesUsed += graph.add(value, primaryKey);
+                        if (oldVector == null)
+                            writeCount.increment();
+                        else
+                            overwriteCount.increment();
+
+                        // the graph ignores an invalid vector during commit log replay, and then keeps the old one
+                        VectorFloat<?> added = graph.vectorForKey(primaryKey);
+                        newVector = added == oldVector ? null : added;
+                        changed = true;
+                    }
+                }
+
+                if (oldVector != null && newVector != oldVector)
+                {
+                    graph.remove(oldVector, primaryKey);
+                    changed = true;
+                }
+
+                // remove primary key if it's no longer indexed
+                if (newVector == null && changed)
+                {
+                    primaryKeys.remove(primaryKey);
+                    if (oldVector != null)
+                        removedCount.increment();
+                }
+
+                indexed.set(cell, newVector);
+            }
+        }
+
+        memtable.markExtraOnHeapUsed(bytesUsed, opGroup);
+        if (changed)
+            onIndexUpdated();
     }
 
     @Override
@@ -160,6 +287,9 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
             // make the changes in this order so we don't have a window where the row is not in the index at all
             if (newRemaining > 0)
             {
+                // the row may not have had a vector before, so its key may not be in primaryKeys yet, which key
+                // restricted searches use
+                primaryKeys.add(primaryKey);
                 graph.add(newValue, primaryKey);
                 overwriteCount.increment();
             }
@@ -183,15 +313,12 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
         throw new UnsupportedOperationException("Vector index does not support multi-value updates");
     }
 
-    private void updateKeyBounds(PrimaryKey primaryKey) {
-        if (minimumKey == null)
-            minimumKey = primaryKey;
-        else if (primaryKey.compareTo(minimumKey) < 0)
-            minimumKey = primaryKey;
-        if (maximumKey == null)
-            maximumKey = primaryKey;
-        else if (primaryKey.compareTo(maximumKey) > 0)
-            maximumKey = primaryKey;
+    // Synchronized because index()/update() are called concurrently by writers (they are not serialized per
+    // memtable), and an unsynchronized read-compare-write of the bounds can lose an update, which would make
+    // orderResultsBy() drop keys that are in this memtable (CASSANDRA-21160).
+    private synchronized void updateKeyBounds(PrimaryKey primaryKey) {
+        KeyBounds bounds = keyBounds;
+        keyBounds = bounds == null ? new KeyBounds(primaryKey, primaryKey) : bounds.withUpdated(primaryKey);
     }
 
     @Override
@@ -213,7 +340,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
 
         if (keyQueue.size() == 0)
             return KeyRangeIterator.empty();
-        return new ReorderingKeyRangeIterator(keyQueue.build(Comparator.naturalOrder()), keyQueue.size());
+        return new ReorderingKeyRangeIterator(keyBounds, keyQueue.build(Comparator.naturalOrder()), keyQueue.size());
     }
 
     @Override
@@ -270,19 +397,24 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
             if (resultKeys.isEmpty())
                 return CloseableIterator.emptyIterator();
 
-            int bruteForceRows = maxBruteForceRows(rerankK, resultKeys.size(), graph.size());
+            // The size of a view of a skip list is counted by walking it, so count it once
+            int rangeSize = resultKeys.size();
+            int bruteForceRows = maxBruteForceRows(rerankK, rangeSize, graph.size());
             logger.trace("Search range covers {} rows; max brute force rows is {} for memtable index with {} nodes, rerankK {}, LIMIT {}",
-                         resultKeys.size(), bruteForceRows, graph.size(), rerankK, limit);
+                         rangeSize, bruteForceRows, graph.size(), rerankK, limit);
             Tracing.trace("Search range covers {} rows; max brute force rows is {} for memtable index with {} nodes, rerankK {}, LIMIT {}",
-                          resultKeys.size(), bruteForceRows, graph.size(), rerankK, limit);
-            if (resultKeys.size() <= bruteForceRows)
+                          rangeSize, bruteForceRows, graph.size(), rerankK, limit);
+            if (rangeSize <= bruteForceRows)
             {
+                // A copy: resultKeys is a view of primaryKeys, which writes change concurrently, and the brute
+                // force sizes its arrays from the number of keys.
+                List<PrimaryKey> keys = new ArrayList<>(resultKeys);
                 // When we have a threshold, we only need to filter the results, not order them, because it means we're
                 // evaluating a boolean predicate in the SAI pipeline that wants to collate by PK
                 if (threshold > 0)
-                    return filterByBruteForce(queryVector, threshold, resultKeys);
+                    return filterByBruteForce(queryVector, threshold, keys);
                 else
-                    return orderByBruteForce(queryVector, resultKeys);
+                    return orderByBruteForce(queryVector, keys);
             }
             else
             {
@@ -298,16 +430,16 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     @Override
     public CloseableIterator<PrimaryKeyWithSortKey> orderResultsBy(QueryContext context, List<PrimaryKey> keys, Orderer orderer, int limit)
     {
-        if (minimumKey == null)
-            // This case implies maximumKey is empty too.
+        KeyBounds bounds = keyBounds;
+        if (bounds == null)
             return CloseableIterator.emptyIterator();
 
         assert orderer.isANN() : "Only ANN is supported for vector search, received " + orderer;
         // Compute the keys that exist in the current memtable and their corresponding graph ordinals
-        var keysInGraph = new HashSet<PrimaryKey>();
+        var keysInGraph = new TreeSet<PrimaryKey>(PrimaryKey.STATIC_BEFORE_ROWS);
         var relevantOrdinals = new IntHashSet();
 
-        var keysInRange = PrimaryKeyListUtil.getKeysInRange(keys, minimumKey, maximumKey);
+        var keysInRange = PrimaryKeyListUtil.getKeysInRange(keys, bounds.minimum, bounds.maximum);
         boolean isStatic = indexContext.getDefinition().isStatic();
 
         keysInRange.forEach(k ->
@@ -357,7 +489,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
      * @param keys the keys to filter
      * @return an iterator over the keys that pass the filter in PK order
      */
-    private CloseableIterator<PrimaryKeyWithSortKey> filterByBruteForce(VectorFloat<?> queryVector, float threshold, NavigableSet<PrimaryKey> keys)
+    private CloseableIterator<PrimaryKeyWithSortKey> filterByBruteForce(VectorFloat<?> queryVector, float threshold, Collection<PrimaryKey> keys)
     {
         columnQueryMetrics.onBruteForceNodesReranked(keys.size());
         // Keys are already ordered in ascending PK order, so just use an ArrayList to collect the results.
@@ -459,7 +591,32 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     /** returns true if the index is non-empty and should be flushed */
     public boolean preFlush(ToIntFunction<PrimaryKey> ordinalMapper)
     {
-        return graph.preFlush(ordinalMapper);
+        return graph.preFlush(ordinalMapper, this::flushedValue);
+    }
+
+    // The indexed value of the key's row in this memtable, or null. An expired value counts (as in
+    // IndexContext#update); shadowing deletions are not applied, so queries discard the posting when they read the row.
+    private ByteBuffer flushedValue(PrimaryKey key)
+    {
+        Partition data = memtable.getPartition(key.partitionKey());
+        if (data == null)
+            return null;
+
+        ColumnMetadata column = indexContext.getDefinition();
+        Slices slices = column.isStatic() ? Slices.NONE : Slices.with(indexContext.comparator(), Slice.make(key.clustering()));
+        ColumnFilter columnFilter = ColumnFilter.selection(RegularAndStaticColumns.of(column));
+        try (UnfilteredRowIterator partition = data.unfilteredIterator(columnFilter, slices, false))
+        {
+            if (column.isStatic())
+                return indexContext.getValueOf(key.partitionKey(), partition.staticRow(), 0);
+            while (partition.hasNext())
+            {
+                Unfiltered unfiltered = partition.next();
+                if (unfiltered.isRow())
+                    return indexContext.getValueOf(key.partitionKey(), (Row) unfiltered, 0);
+            }
+            return null;
+        }
     }
 
     @Override
@@ -492,7 +649,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     @Override
     public long estimatedOnHeapMemoryUsed()
     {
-        return graph.ramBytesUsed();
+        return graph.ramBytesUsed() + indexedCellsBytes.sum();
     }
 
     @Override
@@ -546,9 +703,9 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     {
         private final SortingIterator<PrimaryKey> keyQueue;
 
-        ReorderingKeyRangeIterator(SortingIterator<PrimaryKey> keyQueue, int expectedSize)
+        ReorderingKeyRangeIterator(KeyBounds bounds, SortingIterator<PrimaryKey> keyQueue, int expectedSize)
         {
-            super(minimumKey, maximumKey, expectedSize);
+            super(bounds.minimum, bounds.maximum, expectedSize);
             this.keyQueue = keyQueue;
         }
 
@@ -615,5 +772,71 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
     public void cleanup()
     {
         graph.cleanup();
+    }
+
+    private static final class KeyBounds
+    {
+        final PrimaryKey minimum;
+        final PrimaryKey maximum;
+
+        KeyBounds(PrimaryKey minimum, PrimaryKey maximum)
+        {
+            this.minimum = minimum;
+            this.maximum = maximum;
+        }
+
+        KeyBounds withUpdated(PrimaryKey key)
+        {
+            PrimaryKey newMin = minimum.compareTo(key) > 0 ? key : minimum;
+            PrimaryKey newMax = maximum.compareTo(key) < 0 ? key : maximum;
+
+            // Avoid allocation if nothing changed
+            return newMin == minimum && newMax == maximum ? this : new KeyBounds(newMin, newMax);
+        }
+    }
+
+    /**
+     * What the index knows of the cell a row is indexed for: enough to reconcile it with another cell of that row.
+     * Guarded by its own monitor.
+     */
+    private static final class IndexedCell
+    {
+        private boolean isSet;
+        private long timestamp;
+        private int ttl;
+        private int localDeletionTime;
+        // the vector the row is indexed under, the instance held by the graph for the row, or null if none
+        private VectorFloat<?> vector;
+
+        boolean isSupersededBy(Cell<?> cell, VectorType.VectorSerializer serializer)
+        {
+            if (!isSet)
+                return true;
+            if (cell.timestamp() != timestamp)
+                return cell.timestamp() > timestamp;
+
+            // Same timestamp: reconcile as the memtable does, with the vector the row is indexed under as the value.
+            // Only a cell that is not indexed under any vector has a value other than its own here, an empty one.
+            ByteBuffer value = vector == null ? ByteBufferUtil.EMPTY_BYTE_BUFFER : serializer.serializeFloatArray(toFloatArray(vector));
+            Cell<?> current = new BufferCell(cell.column(), timestamp, ttl, localDeletionTime, value, null);
+            return Cells.reconcile(current, cell) != current;
+        }
+
+        void set(Cell<?> cell, VectorFloat<?> vector)
+        {
+            isSet = true;
+            timestamp = cell.timestamp();
+            ttl = cell.ttl();
+            localDeletionTime = cell.localDeletionTime();
+            this.vector = vector;
+        }
+
+        private static float[] toFloatArray(VectorFloat<?> vector)
+        {
+            float[] values = new float[vector.length()];
+            for (int i = 0; i < values.length; i++)
+                values[i] = vector.get(i);
+            return values;
+        }
     }
 }

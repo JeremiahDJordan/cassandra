@@ -26,11 +26,16 @@ import java.util.ListIterator;
 import com.google.common.collect.ListMultimap;
 
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionPurger;
+import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.ColumnMetadata.Kind;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.index.sai.plan.Operation.OperationType;
@@ -63,14 +68,31 @@ public class FilterTree
 
     public boolean isSatisfiedBy(DecoratedKey key, Unfiltered currentCluster, Row staticRow)
     {
-        boolean result = localSatisfiedBy(key, currentCluster, staticRow);
+        return isSatisfiedBy(key, currentCluster, staticRow, false);
+    }
+
+    /**
+     * Whether the static row of a partition without other matching rows satisfies this tree, as the only row of the
+     * partition: an expression on a regular or clustering column is never satisfied, since that row has no value for
+     * them, as in {@link org.apache.cassandra.db.filter.RowFilter.FilterElement#isSatisfiedByStaticRow}. Evaluated on
+     * the static row, a negation on such a column, like {@code r NOT CONTAINS 2}, would be satisfied by the missing
+     * value, and the partition would be returned for its static row although none of its rows matches.
+     */
+    public boolean isSatisfiedByStaticRow(DecoratedKey key, Row staticRow)
+    {
+        return isSatisfiedBy(key, staticRow, staticRow, true);
+    }
+
+    private boolean isSatisfiedBy(DecoratedKey key, Unfiltered currentCluster, Row staticRow, boolean staticRowOnly)
+    {
+        boolean result = localSatisfiedBy(key, currentCluster, staticRow, staticRowOnly);
 
         if (shouldReturnNow(result))
             return result;
 
         for (FilterTree child : children)
         {
-            result = op.apply(result, child.isSatisfiedBy(key, currentCluster, staticRow));
+            result = op.apply(result, child.isSatisfiedBy(key, currentCluster, staticRow, staticRowOnly));
             if (shouldReturnNow(result))
                 return result;
         }
@@ -78,7 +100,7 @@ public class FilterTree
         return result;
     }
 
-    private boolean localSatisfiedBy(DecoratedKey key, Unfiltered currentCluster, Row staticRow)
+    private boolean localSatisfiedBy(DecoratedKey key, Unfiltered currentCluster, Row staticRow, boolean staticRowOnly)
     {
         if (currentCluster == null || !currentCluster.isRow())
             return false;
@@ -103,22 +125,59 @@ public class FilterTree
             {
                 Expression filter = filterIterator.previous();
 
-                if (TypeUtil.isNonFrozenCollection(column.type))
-                {
-                    Iterator<ByteBuffer> valueIterator = filter.context.getValuesOf(row, now);
-                    result = op.apply(result, filter.isSatisfiedBy(valueIterator));
-                }
-                else
-                {
-                    ByteBuffer value = filter.context.getValueOf(key, row, now);
-                    result = op.apply(result, filter.isSatisfiedBy(value));
-                }
+                result = op.apply(result, !neverSatisfied(column, staticRowOnly) && isSatisfiedBy(key, row, column, filter, now));
 
                 if (shouldReturnNow(result))
                     return result;
             }
         }
         return result;
+    }
+
+    private static boolean neverSatisfied(ColumnMetadata column, boolean staticRowOnly)
+    {
+        return staticRowOnly && (column.kind == Kind.REGULAR || column.kind == Kind.CLUSTERING);
+    }
+
+    private static boolean isSatisfiedBy(DecoratedKey key, Row row, ColumnMetadata column, Expression filter, int now)
+    {
+        // RowFilter would match a static row alone on any regular column
+        if (filter.unindexedMapEntry != null && row != null && row.isStatic() == column.isStatic())
+        {
+            return isSatisfiedBy(filter.unindexedMapEntry, filter.context.columnFamilyStore().metadata(), key, row, now);
+        }
+        else if (filter.unindexed != null)
+        {
+            // the row filter expression reads the cells of a purged row, as RowFilter#isSatisfiedBy gives it
+            TableMetadata metadata = filter.context.columnFamilyStore().metadata();
+            Row purged = row == null ? null : row.purge(DeletionPurger.PURGE_ALL, now, metadata.enforceStrictLiveness());
+            return purged != null && filter.unindexed.isSatisfiedBy(metadata, key, purged);
+        }
+        else if (TypeUtil.isNonFrozenCollection(column.type))
+        {
+            Iterator<ByteBuffer> valueIterator = filter.context.getValuesOf(row, now);
+            return filter.isSatisfiedBy(valueIterator);
+        }
+        else if (filter.context.isFrozenCollectionElements())
+        {
+            return filter.isSatisfiedBy(filter.context.getFrozenCollectionElementsOf(key, row, now));
+        }
+        else
+        {
+            ByteBuffer value = filter.context.getValueOf(key, row, now);
+            return filter.isSatisfiedBy(value);
+        }
+    }
+
+    /**
+     * Evaluates the map entry comparison on the live cells of the row, as {@link RowFilter} expects.
+     */
+    private static boolean isSatisfiedBy(RowFilter.MapComparisonExpression mapEntry, TableMetadata metadata, DecoratedKey key, Row row, int now)
+    {
+        Row live = row.purge(DeletionPurger.PURGE_ALL, now, metadata.enforceStrictLiveness());
+        if (live == null)
+            live = row.isStatic() ? Rows.EMPTY_STATIC_ROW : BTreeRow.emptyRow(row.clustering());
+        return mapEntry.isSatisfiedBy(metadata, key, live);
     }
 
     /**

@@ -90,6 +90,11 @@ public class GuardrailQueryFiltersTest extends GuardrailTester
         assertFails("SELECT * FROM %s WHERE x = '1 2 3 4 5'", 5);
         assertFails("SELECT * FROM %s WHERE x = '1 2 3 4 5 6'", 6);
 
+        // single column, != and NOT IN (analyzed)
+        assertValid("SELECT * FROM %s WHERE x != '1 2' ALLOW FILTERING");
+        assertWarns("SELECT * FROM %s WHERE x != '1 2 3' ALLOW FILTERING", 3);
+        assertFails("SELECT * FROM %s WHERE x NOT IN ('1', '2 3 4 5') ALLOW FILTERING", 5);
+
         // single column, single expression (not analyzed)
         assertValid("SELECT * FROM %s WHERE z = '1'");
         assertValid("SELECT * FROM %s WHERE z = '1 2'");
@@ -111,6 +116,13 @@ public class GuardrailQueryFiltersTest extends GuardrailTester
         assertWarns("SELECT * FROM %s WHERE x = '1' OR x = '2 3 4'", 4);
         assertFails("SELECT * FROM %s WHERE x = '1' OR x = '2 3 4 5'", 5);
         assertFails("SELECT * FROM %s WHERE x = '1' OR x = '2 3 4 5 6'", 6);
+
+        // single column, IN (analyzed)
+        assertValid("SELECT * FROM %s WHERE x IN ('1', '2')");
+        assertValid("SELECT * FROM %s WHERE x IN ('1', '" + "2".repeat(128) + "')");
+        assertWarns("SELECT * FROM %s WHERE x IN ('1', '2 3')", 3);
+        assertWarns("SELECT * FROM %s WHERE x IN ('1', '2 3 4')", 4);
+        assertFails("SELECT * FROM %s WHERE x IN ('1', '2 3 4 5')", 5);
 
         // multiple columns (analyzed, AND)
         assertValid("SELECT * FROM %s WHERE x = '1' AND y = '2'");

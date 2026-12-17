@@ -25,6 +25,7 @@ import java.util.Iterator;
 import java.util.List;
 
 import org.apache.cassandra.db.marshal.*;
+import org.apache.cassandra.serializers.ListSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 public enum Operator
@@ -115,8 +116,8 @@ public enum Operator
 
         public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
         {
-            List<?> inValues = ListType.getInstance(type, false).getSerializer().deserialize(rightOperand);
-            return inValues.contains(type.getSerializer().deserialize(leftOperand));
+            ListSerializer<?> serializer = ListType.getInstance(type, false).getSerializer();
+            return serializer.anyMatch(rightOperand, r -> type.compareForCQL(leftOperand, r) == 0);
         }
     },
     CONTAINS(5)
@@ -163,6 +164,12 @@ public enum Operator
         {
             return type.compareForCQL(leftOperand, rightOperand) != 0;
 
+        }
+
+        @Override
+        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
+        {
+            return !EQ.isSatisfiedByAnalyzed(type, leftTokens, rightTokens);
         }
     },
     IS_NOT(9)
@@ -396,6 +403,10 @@ public enum Operator
         @Override
         public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
         {
+            // a value the analyzer makes no terms of, such as stop words, matches no row, as with the index
+            if (rightTokens.isEmpty())
+                return false;
+
             Iterator<ByteBuffer> it = rightTokens.iterator();
 
             do
@@ -620,5 +631,15 @@ public enum Operator
     public boolean isIN()
     {
         return this == IN;
+    }
+
+    /**
+     * Checks if only an index can evaluate this operator: ANN, BM25, ORDER BY and the analyzer match operator, whose
+     * {@link #isSatisfiedBy} throws.
+     * @return {@code true} if a filter with this operator can't be applied without an index, {@code false} otherwise.
+     */
+    public boolean requiresIndex()
+    {
+        return this == ANN || this == BM25 || this == ORDER_BY_ASC || this == ORDER_BY_DESC || this == ANALYZER_MATCHES;
     }
 }

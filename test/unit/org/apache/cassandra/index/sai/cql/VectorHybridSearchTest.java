@@ -252,4 +252,42 @@ public class VectorHybridSearchTest extends VectorTester.VersionedWithChecksums
         result = execute("SELECT pk FROM %s WHERE val < ? ORDER BY vec ANN OF ? LIMIT 10 with ann_options = { 'rerank_k': -1 }", MIN_PQ_ROWS / 5, randomVectorBoxed(128));
         assertRowCount(result, 10);
     }
+
+    @Test
+    public void testSortThenFilterWithRerankKBelowSearchLimit() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val int, vec vector<float, 2>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        String vectorIndex = createVectorIndex("%s", "vec");
+
+        for (int pk = 0; pk < 200; pk++)
+            execute("INSERT INTO %s (pk, val, vec) VALUES (?, ?, ?)", pk, pk % 4, vector(pk, 1));
+
+        // The ANN scan under the val filter asks the index for about LIMIT / selectivity rows, more than rerank_k
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT pk FROM %s WHERE val = 0 ORDER BY vec ANN OF [0, 1] LIMIT 3 " +
+                                                     "WITH included_indexes = {" + vectorIndex + "} " +
+                                                     "AND ann_options = {'rerank_k': 3}"),
+                                             row(0), row(4), row(8)));
+    }
+
+    @Test
+    public void testSortThenFilterWithRerankKBelowSearchLimitBruteForce()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val int, vec vector<float, 128>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        String vectorIndex = createVectorIndex("%s", "vec");
+
+        IntStream.range(0, MIN_PQ_ROWS * 2).parallel().forEach(i -> {
+            execute("INSERT INTO %s (pk, val, vec) VALUES (?, ?, ?)", i, i % 4, randomVectorBoxed(128));
+        });
+
+        flush();
+
+        // The token range is small enough to brute force the compressed vectors of the sstable
+        setMaxBruteForceRows(MIN_PQ_ROWS * 2);
+        var result = execute("SELECT pk FROM %s WHERE val = 0 AND token(pk) > 8000000000000000000 ORDER BY vec ANN OF ? LIMIT 10 " +
+                             "WITH included_indexes = {" + vectorIndex + "} AND ann_options = {'rerank_k': 10}",
+                             randomVectorBoxed(128));
+        assertRowCount(result, 10);
+    }
 }

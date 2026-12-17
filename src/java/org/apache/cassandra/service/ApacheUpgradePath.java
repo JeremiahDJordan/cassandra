@@ -381,11 +381,7 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
         if (!recordChanged)
             return;
         if (lastCompatibilityMode == null)
-        {
-            File file = file();
-            if (file.exists())
-                file.delete();
-        }
+            file().deleteIfExists();
         else
             FileUtils.writeAtomically(file(), Collections.singletonList(lastCompatibilityMode.name()));
         recordChanged = false;

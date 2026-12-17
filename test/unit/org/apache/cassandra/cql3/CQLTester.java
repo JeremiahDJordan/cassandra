@@ -708,6 +708,14 @@ public abstract class CQLTester
             store.forceMajorCompaction();
     }
 
+    public void compact(String keyspaceName, String table1, String... tables)
+    {
+        tables = ArrayUtils.add(tables, table1);
+        Keyspace keyspace = Keyspace.open(keyspaceName);
+        for (String tableName : tables)
+            keyspace.getColumnFamilyStore(tableName).forceMajorCompaction();
+    }
+
     public void compact(String keyspace)
     {
         ColumnFamilyStore store = getCurrentColumnFamilyStore(keyspace);
