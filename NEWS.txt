@@ -658,6 +658,40 @@ Upgrading
       their bytes, as filtering without an index does. Range restrictions on a column that holds both IPv4 and IPv6
       addresses used to miss rows. The index files don't change and need no rebuild. Until every replica runs this
       release, the replicas of an earlier release still select rows as before.
+    - Storage-attached indexes (SAI) of new SSTables are written at the on-disk version "ga" instead of "ec" in
+      storage_compatibility_mode UPGRADING and NONE, by nodes and by the tools and clients that write for these modes
+      (see the entry about what they write). HCD_1 and CASSANDRA_4 still write "ec", which every HCD 1.2 release reads,
+      and CASSANDRA_5 writes Apache Cassandra 5.0's "aa". -Dcassandra.sai.latest.version sets the version in every mode
+      but CASSANDRA_5 and the DSE 6 modes. nodetool rebuild_index
+      keeps the version of the existing indexes of an sstable, except Apache Cassandra's "aa" files outside
+      CASSANDRA_5 (see above); compaction and nodetool upgradesstables -a write the new one. BM25 scores
+      use the average document length of all the indexes a query reads once none of its SSTable indexes is older than
+      "ed", instead of the average length of the matching rows of each index segment and memtable: the scores, and
+      the order of rows with close scores, change once the older indexes are rewritten.
+    - RowFilter.Expression#toCQLString(boolean) is removed. Implementations of RowFilter.UserExpression must override
+      toCQLString(Redaction) instead: one that overrides only toCQLString(boolean) is printed as an empty string in the
+      CQL text of queries, logs and traces.
+    - Server logs hold fewer values of CQL queries. These are logged redacted: prepared statements stored or failing to
+      be recreated, unparseable statements, the statements processed and the requests and responses logged at TRACE
+      (by org.apache.cassandra.transport.Message), read size warnings, failures of user-defined functions, and the
+      server log copies of the trace events of statement parsing, SAI query plans and replica filtering protection.
+      Clients get the same results, error messages and trace events as before. Other trace events, such as the current
+      values of a conditional update whose condition fails, are still logged as they are when the query is traced.
+    - With request sensors enabled (a sensors factory and a cost calculator set with -Dcassandra.sensors_factory_class
+      and -Dcassandra.cost_calculator_class), SERIAL and LOCAL_SERIAL reads record the WRITE_COST of their Paxos
+      writes, and the cost calculator computes their TOTAL_COST from it and their READ_COST. With
+      -Dcassandra.sensors_via_native_protocol=true their responses to clients on native protocol v4 or later carry it
+      when it isn't zero.
+    - Batchlog replay keeps a batch of system.batches stored at a messaging version the node doesn't decode, written by
+      another version of the software, without replaying it, and logs an error with the recovery steps.
+      `nodetool replaybatchlog` replays the other batches, then fails while such batches are kept, naming them, and a
+      decommission is refused before it starts. A batch at a version the node decodes that fails to deserialize (for
+      example one naming a column that a schema change hasn't added on this node yet) stops the replay at it, after
+      the batches before it are replayed, and the next replay tries it again: `nodetool replaybatchlog` fails with one
+      error that holds the batch id, what to do if it keeps failing, the decoding error with its causes, and the kept
+      batches, and a decommission whose batchlog replay fails at such a batch reports the same error. As before, the
+      mutations of a dropped table are left out of the replay of their batch, and a batch that fails with an I/O
+      error, such as a truncated one, is skipped and deleted.
 
 5.0.9
 =====
