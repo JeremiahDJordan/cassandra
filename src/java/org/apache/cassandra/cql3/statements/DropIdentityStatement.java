@@ -51,7 +51,7 @@ public class DropIdentityStatement extends AuthenticationStatement
     public void authorize(ClientState state)
     {
         // before the lookup, which reads identity_to_role
-        ApacheUpgradePath.refuseOnDsePath("DROP IDENTITY is");
+        ApacheUpgradePath.refuseOnDsePath("DROP IDENTITY");
         String roleForIdentity = DatabaseDescriptor.getRoleManager().roleForIdentity(identity);
 
         if (roleForIdentity == null)
@@ -78,7 +78,7 @@ public class DropIdentityStatement extends AuthenticationStatement
     @Override
     public void validate(ClientState state)
     {
-        ApacheUpgradePath.refuseOnDsePath("DROP IDENTITY is");
+        ApacheUpgradePath.refuseOnDsePath("DROP IDENTITY");
 
         state.ensureNotAnonymous();
 

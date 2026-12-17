@@ -593,7 +593,7 @@ public class NodeTool
 
         }
 
-        private String readUserPasswordFromFile(String username, String passwordFilePath) {
+        static String readUserPasswordFromFile(String username, String passwordFilePath) {
             String password = EMPTY;
 
             File passwordFile = new File(passwordFilePath);

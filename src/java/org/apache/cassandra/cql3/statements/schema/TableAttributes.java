@@ -41,6 +41,7 @@ import org.apache.cassandra.schema.CachingParams;
 import org.apache.cassandra.schema.CompactionParams;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.DroppedColumn;
+import org.apache.cassandra.schema.DseClasses;
 import org.apache.cassandra.schema.MemtableParams;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableParams;
@@ -60,14 +61,6 @@ public final class TableAttributes extends PropertyDefinitions
         "nodesync",
         "dse_vertex_label_property",
         "dse_edge_label_property"
-    );
-
-    private static final Set<String> DSE_COMPACTION_STRATEGIES = ImmutableSet.of(
-        "org.apache.cassandra.db.compaction.TieredCompactionStrategy",
-        "TieredCompactionStrategy",
-        "org.apache.cassandra.db.compaction.MemoryOnlyStrategy",
-        "MemoryOnlyStrategy",
-        "com.datastax.bdp.hadoop.cfs.compaction.CFSCompactionStrategy"
     );
 
     static
@@ -98,7 +91,7 @@ public final class TableAttributes extends PropertyDefinitions
         // DataStax 4.0 nodes, which share a cluster with nodes in HCD_1, don't have them
         if (hasOption(Option.COMPACTION) && !hasUnsupportedDseCompaction()
             && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1
-            && DSE_COMPACTION_STRATEGIES.contains(getMap(Option.COMPACTION).get(CompactionParams.Option.CLASS.toString())))
+            && DseClasses.isTableFeatureStrategy(getMap(Option.COMPACTION).get(CompactionParams.Option.CLASS.toString())))
             throw new ConfigurationException(getMap(Option.COMPACTION).get(CompactionParams.Option.CLASS.toString())
                                              + " is not supported while storage_compatibility_mode is HCD_1; set storage_compatibility_mode to UPGRADING or NONE");
 
@@ -141,8 +134,7 @@ public final class TableAttributes extends PropertyDefinitions
             return;
         Map<String, String> compaction = getMap(Option.COMPACTION);
         if (compaction.containsKey(TimeWindowCompactionStrategyOptions.SPLIT_DURING_FLUSH_KEY))
-            throw new ConfigurationException(String.format("%s is a DSE option, which this release ignores in the tables DSE created with it",
-                                                           TimeWindowCompactionStrategyOptions.SPLIT_DURING_FLUSH_KEY));
+            throw new ConfigurationException(DseClasses.onlyForDseTables(TimeWindowCompactionStrategyOptions.SPLIT_DURING_FLUSH_KEY));
         CompactionParams.checkNoNewDseStrategy(compaction.get(CompactionParams.Option.CLASS.toString()), current);
         CompactionParams.validateOptionsForChange(compaction);
     }
@@ -180,7 +172,7 @@ public final class TableAttributes extends PropertyDefinitions
         {
             Map<String, String> compactionOptions = getMap(Option.COMPACTION);
             String strategy = compactionOptions.get(CompactionParams.Option.CLASS.toString());
-            return !DatabaseDescriptor.isDseTableFeaturesEnabled() && DSE_COMPACTION_STRATEGIES.contains(strategy);
+            return !DatabaseDescriptor.isDseTableFeaturesEnabled() && DseClasses.isTableFeatureStrategy(strategy);
         }
         else
         {

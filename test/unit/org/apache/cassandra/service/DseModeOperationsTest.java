@@ -93,7 +93,7 @@ public class DseModeOperationsTest extends CQLTester
             StreamResultFuture rebuild = new StreamPlan(StreamOperation.REBUILD).requestRanges(InetAddressAndPort.getByName("127.0.0.10"), "ks", none, none).execute();
             assertThatThrownBy(() -> rebuild.get(1, TimeUnit.MINUTES)).hasCauseInstanceOf(StreamException.class);
             assertThat(Iterables.getOnlyElement(rebuild.getCurrentState().sessions()).failureReason)
-                .startsWith("Rebuild stream isn't available in storage_compatibility_mode " + dseMode + ", as " + DseModeChecks.STREAMS_ONLY_FOR_REPAIR);
+                .startsWith("Rebuild stream isn't available in storage_compatibility_mode " + dseMode + " until every node runs in storage_compatibility_mode NONE, as " + DseModeChecks.STREAMS_ONLY_FOR_REPAIR);
             assertThatThrownBy(() -> DseModeChecks.refuseStartInDseMode("Bootstrap")).isInstanceOf(ConfigurationException.class)
                                                                                      .hasMessageStartingWith("Bootstrap isn't available in storage_compatibility_mode " + dseMode);
         }
@@ -113,7 +113,7 @@ public class DseModeOperationsTest extends CQLTester
     {
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
         assertThatThrownBy(call).isInstanceOf(UnsupportedOperationException.class)
-                                .hasMessageStartingWith(operation + " isn't available in storage_compatibility_mode " + mode + ", as " + reason)
-                                .hasMessageEndingWith("run it once every node runs in storage_compatibility_mode NONE");
+                                .hasMessageStartingWith(operation + " isn't available in storage_compatibility_mode " + mode +
+                                                        " until every node runs in storage_compatibility_mode NONE, as " + reason);
     }
 }

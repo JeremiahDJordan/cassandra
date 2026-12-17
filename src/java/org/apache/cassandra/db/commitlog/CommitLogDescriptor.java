@@ -27,13 +27,17 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Map;
+import java.util.Optional;
 import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.CRC32;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Objects;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Sets;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.ParameterizedClass;
@@ -42,6 +46,7 @@ import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileInputStreamPlus;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.security.EncryptionContext;
 import org.apache.cassandra.utils.JsonUtils;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -173,6 +178,66 @@ public class CommitLogDescriptor
 
     public static CommitLogDescriptor readHeader(DataInput input, EncryptionContext encryptionContext) throws IOException
     {
+        return readHeader(input, (version, id, parameters) -> new CommitLogDescriptor(version, id, parseCompression(parameters),
+                                                                                      EncryptionContext.createFromMap(parameters, encryptionContext)));
+    }
+
+    /**
+     * Why this release can't replay the segment {@code file}, found from its header without building its compression
+     * or encryption: a version it doesn't read, encryption, a compressor it doesn't have or parameters it doesn't know;
+     * null if it can, or if the file has no header yet.
+     *
+     * @throws IOException if the header can't be read or doesn't match its checksum
+     */
+    @Nullable
+    public static String replayProblem(File file) throws IOException
+    {
+        try (FileInputStreamPlus in = new FileInputStreamPlus(file))
+        {
+            if (file.length() < Integer.BYTES || in.readInt() == 0)
+                return null;
+        }
+        try (FileInputStreamPlus in = new FileInputStreamPlus(file))
+        {
+            Optional<String> problem = readHeader(in, (version, id, parameters) -> Optional.ofNullable(replayProblem(version, parameters)));
+            if (problem == null)
+                throw new IOException("commit log header checksum mismatch in " + file);
+            return problem.orElse(null);
+        }
+        catch (IllegalArgumentException e)
+        {
+            return e.getMessage();
+        }
+    }
+
+    @Nullable
+    private static String replayProblem(int version, Map<?, ?> parameters)
+    {
+        try
+        {
+            getMessagingVersion(version);
+        }
+        catch (IllegalStateException e)
+        {
+            return "commit log version " + version + ", which this release doesn't read";
+        }
+        if (parameters == null)
+            return null;
+        if (parameters.containsKey(EncryptionContext.ENCRYPTION_CIPHER))
+            return "encrypted";
+        if (!Sets.difference(parameters.keySet(), ImmutableSet.of(COMPRESSION_CLASS_KEY, COMPRESSION_PARAMETERS_KEY)).isEmpty())
+            return "parameters this release doesn't know: " + parameters.keySet();
+        ParameterizedClass compression = parseCompression(parameters);
+        return compression == null ? null : CompressionParams.dseCompressorProblem(compression.class_name);
+    }
+
+    private interface HeaderReader<T>
+    {
+        T read(int version, long id, Map<?, ?> parameters);
+    }
+
+    private static <T> T readHeader(DataInput input, HeaderReader<T> reader) throws IOException
+    {
         CRC32 checkcrc = new CRC32();
         int version = input.readInt();
         if (version < VERSION_30)
@@ -192,10 +257,7 @@ public class CommitLogDescriptor
         int crc = input.readInt();
 
         if (crc == (int) checkcrc.getValue())
-        {
-            Map<?, ?> map = (Map<?, ?>) JsonUtils.decodeJson(parametersBytes);
-            return new CommitLogDescriptor(version, id, parseCompression(map), EncryptionContext.createFromMap(map, encryptionContext));
-        }
+            return reader.read(version, id, (Map<?, ?>) JsonUtils.decodeJson(parametersBytes));
         return null;
     }
 

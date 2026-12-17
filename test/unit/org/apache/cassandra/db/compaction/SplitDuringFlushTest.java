@@ -81,16 +81,16 @@ public class SplitDuringFlushTest extends CQLTester
     public void testRefusedInCql()
     {
         assertThatThrownBy(() -> createTable("CREATE TABLE %s (k int PRIMARY KEY) WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'split_during_flush': 'true'}"))
-        .hasStackTraceContaining("split_during_flush is a DSE option, which this release ignores in the tables DSE created with it");
+        .hasStackTraceContaining("split_during_flush is only for the tables DSE created with it");
         createTable("CREATE TABLE %s (k int PRIMARY KEY)");
         assertThatThrownBy(() -> execute("ALTER TABLE %s WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'split_during_flush': 'false'}"))
-        .hasMessageContaining("split_during_flush is a DSE option");
+        .hasMessageContaining("split_during_flush is only for the tables DSE created with it");
         assertThat(CompactionParams.fromMap(ImmutableMap.of("class", "TimeWindowCompactionStrategy", "split_during_flush", "true")).klass())
         .isEqualTo(TimeWindowCompactionStrategy.class);
 
         String tiered = "CREATE TABLE %s (k int PRIMARY KEY) WITH compaction = {'class': 'TieredCompactionStrategy', " +
                         "'tiering_strategy': 'TimeWindowStorageStrategy', 'config': 'strategy1', 'max_tier_ages': '3600', 'split_during_flush': 'true'}";
-        assertThatThrownBy(() -> createTable(tiered)).hasStackTraceContaining("split_during_flush is a DSE option");
+        assertThatThrownBy(() -> createTable(tiered)).hasStackTraceContaining("split_during_flush is only for the tables DSE created with it");
 
         // unless the strategy is replaced with the default compaction
         DatabaseDescriptor.setDseTableFeaturesEnabled(false);

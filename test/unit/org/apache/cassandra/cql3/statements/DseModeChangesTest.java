@@ -149,15 +149,15 @@ public class DseModeChangesTest extends CQLTester
             executeNet(change);
         // statements on tables that DSE's system_auth doesn't have
         assertThatThrownBy(() -> executeNet("ADD IDENTITY 'spiffe://dse' TO ROLE 'dse_role'")).isInstanceOf(InvalidQueryException.class)
-                                                                                               .hasMessage(refusal("ADD IDENTITY is", mode));
+                                                                                               .hasMessage(refusal("ADD IDENTITY", mode));
         assertThatThrownBy(() -> executeNet("DROP IDENTITY 'spiffe://dse'")).isInstanceOf(InvalidQueryException.class)
-                                                                             .hasMessage(refusal("DROP IDENTITY is", mode));
+                                                                             .hasMessage(refusal("DROP IDENTITY", mode));
         for (String change : Arrays.asList("CREATE ROLE dse_other_role WITH ACCESS FROM CIDRS {'region1'}", "ALTER ROLE dse_role WITH ACCESS FROM CIDRS {'region1'}"))
             assertThatThrownBy(() -> executeNet(change)).isInstanceOf(InvalidQueryException.class)
-                                                        .hasMessage(refusal("ACCESS FROM CIDRS is", mode));
+                                                        .hasMessage(refusal("ACCESS FROM CIDRS", mode));
         for (String change : Arrays.asList("CREATE ROLE dse_other_role WITH ACCESS TO DATACENTERS {'datacenter1'}", "ALTER ROLE dse_role WITH ACCESS TO DATACENTERS {'datacenter1'}"))
             assertThatThrownBy(() -> executeNet(change)).isInstanceOf(InvalidQueryException.class)
-                                                        .hasMessage(refusal("ACCESS TO DATACENTERS is", mode));
+                                                        .hasMessage(refusal("ACCESS TO DATACENTERS", mode));
         executeNet("CREATE ROLE dse_other_role WITH ACCESS TO ALL DATACENTERS AND ACCESS FROM ALL CIDRS");
         executeNet("DROP ROLE dse_other_role");
 
@@ -174,7 +174,7 @@ public class DseModeChangesTest extends CQLTester
 
     private static String refusal(String refused, String mode)
     {
-        return refused + " refused in " + mode + " until every node runs in storage_compatibility_mode NONE";
+        return refused + " isn't available in " + mode + " until every node runs in storage_compatibility_mode NONE";
     }
 
     private static List<String> changes(String table)
