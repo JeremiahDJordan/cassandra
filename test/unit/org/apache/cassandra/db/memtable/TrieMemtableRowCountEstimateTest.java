@@ -28,11 +28,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * {@link Memtable#estimateRowCount} divides {@link Memtable#getLiveDataSize()} by
  * {@link Memtable#getEstimatedAverageRowSize()}, so both must measure a row the same way. {@link TrieMemtable} does not
- * count the clustering in its live data size, but reads rows back as {@code BTreeRow}s whose {@code dataSize()} does.
+ * count the clustering in its live data size, so a table here has a long clustering key.
  * The SAI query planner and the EstimatedRowCount table metric use this estimate.
  * <p>
  * The live data size counts 8 bytes for a primary key liveness, 12 bytes for a row deletion, also when they are empty,
- * and 16 bytes plus the value for a cell.
+ * and 16 bytes plus the value and the cell path for a cell.
  */
 public class TrieMemtableRowCountEstimateTest extends CQLTester
 {
@@ -87,21 +87,52 @@ public class TrieMemtableRowCountEstimateTest extends CQLTester
     }
 
     @Test
-    public void testAverageRowSizeFollowsWrites() throws Throwable
+    public void testRowsUnderPartitionDeletion() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck)) WITH memtable = {'class': 'TrieMemtable'}");
+        disableCompaction();
+
+        // Half of the partitions have large rows and are then deleted; the live data size keeps their rows
+        for (int pk = 0; pk < PARTITIONS; pk++)
+        {
+            boolean deleted = pk % 2 == 0;
+            for (int ck = 0; ck < ROWS_PER_PARTITION; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?)", pk, ck, ByteBuffer.allocate(deleted ? 1000 : 10));
+            if (deleted)
+                execute("DELETE FROM %s WHERE pk = ?", pk);
+        }
+
+        assertEstimatedRowCount();
+    }
+
+    @Test
+    public void testAverageRowSizeFollowsWrites() throws Throwable
+    {
+        testAverageRowSizeFollowsWrites("TrieMemtable");
+    }
+
+    @Test
+    public void testAverageRowSizeFollowsWritesStage1() throws Throwable
+    {
+        testAverageRowSizeFollowsWrites("TrieMemtableStage1");
+    }
+
+    private void testAverageRowSizeFollowsWrites(String memtableClass) throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v blob, PRIMARY KEY (pk, ck)) WITH memtable = {'class': '" + memtableClass + "'}");
         disableCompaction();
         Memtable memtable = getCurrentColumnFamilyStore().getTracker().getView().getCurrentMemtable();
         assertThat(memtable.getEstimatedAverageRowSize()).isEqualTo(0);
 
+        // the rows of each round all have the same size
         for (int ck = 0; ck < ROWS_PER_PARTITION; ck++)
             execute("INSERT INTO %s (pk, ck, v) VALUES (0, ?, ?)", ck, ByteBuffer.allocate(10));
-        assertThat(memtable.getEstimatedAverageRowSize()).isEqualTo(36 + 10);
+        assertThat(memtable.getEstimatedAverageRowSize()).isEqualTo(memtable.getLiveDataSize() / ROWS_PER_PARTITION);
         assertThat(Memtable.estimateRowCount(memtable)).isEqualTo(ROWS_PER_PARTITION);
 
         for (int ck = 0; ck < ROWS_PER_PARTITION; ck++)
             execute("INSERT INTO %s (pk, ck, v) VALUES (0, ?, ?)", ck, ByteBuffer.allocate(1000));
-        assertThat(memtable.getEstimatedAverageRowSize()).isEqualTo(36 + 1000);
+        assertThat(memtable.getEstimatedAverageRowSize()).isEqualTo(memtable.getLiveDataSize() / ROWS_PER_PARTITION);
         assertThat(Memtable.estimateRowCount(memtable)).isEqualTo(ROWS_PER_PARTITION);
     }
 
