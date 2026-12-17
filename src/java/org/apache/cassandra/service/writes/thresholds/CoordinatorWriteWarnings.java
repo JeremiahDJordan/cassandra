@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.service.writes.thresholds;
 
+import java.nio.ByteBuffer;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -32,6 +33,7 @@ import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.IMutation;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
@@ -129,15 +131,7 @@ public class CoordinatorWriteWarnings
                 continue;
             }
 
-            TableMetadata metadata = cfs.metadata();
-            String partitionKey = metadata.partitionKeyType.toCQLString(warnings.partitionKey.getKey());
-            String msg = String.format("Write to %s.%s partition %s: %s",
-                                       metadata.keyspace,
-                                       metadata.name,
-                                       partitionKey,
-                                       WriteWarningsSnapshot.writeSizeWarnMessage(entry.getValue()));
-            ClientWarn.instance.warn(msg);
-            logger.warn(msg);
+            warn(cfs.metadata(), warnings.partitionKey, WriteWarningsSnapshot.writeSizeWarnMessage(entry.getValue()));
             cfs.metric.writeSizeWarnings.mark();
         }
 
@@ -151,17 +145,22 @@ public class CoordinatorWriteWarnings
                 continue;
             }
 
-            TableMetadata metadata = cfs.metadata();
-            String partitionKey = metadata.partitionKeyType.toCQLString(warnings.partitionKey.getKey());
-            String msg = String.format("Write to %s.%s partition %s: %s",
-                                       metadata.keyspace,
-                                       metadata.name,
-                                       partitionKey,
-                                       WriteWarningsSnapshot.writeTombstoneWarnMessage(entry.getValue()));
-            ClientWarn.instance.warn(msg);
-            logger.warn(msg);
+            warn(cfs.metadata(), warnings.partitionKey, WriteWarningsSnapshot.writeTombstoneWarnMessage(entry.getValue()));
             cfs.metric.writeTombstoneWarnings.mark();
         }
+    }
+
+    /**
+     * Sends the warning to the client with the partition key, and logs it with the key redacted.
+     */
+    private static void warn(TableMetadata metadata, DecoratedKey partitionKey, String warning)
+    {
+        String format = "Write to %s.%s partition %s: %s";
+        ByteBuffer key = partitionKey.getKey();
+        ClientWarn.instance.warn(String.format(format, metadata.keyspace, metadata.name,
+                                               metadata.partitionKeyType.toCQLString(key), warning));
+        logger.warn(String.format(format, metadata.keyspace, metadata.name,
+                                  metadata.partitionKeyType.toCQLString(key, Redaction.REDACT), warning));
     }
 
     /**

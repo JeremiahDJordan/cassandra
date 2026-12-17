@@ -24,6 +24,7 @@ import java.util.stream.Collectors;
 import com.datastax.driver.core.BatchStatement;
 import com.datastax.driver.core.PreparedStatement;
 import com.datastax.driver.core.QueryTrace;
+import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Session;
 import com.datastax.driver.core.SimpleStatement;
 import com.datastax.driver.core.Statement;
@@ -37,15 +38,21 @@ import org.slf4j.Logger;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICoordinator;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static java.util.regex.Pattern.quote;
 import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.KIBIBYTES;
+import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.MEBIBYTES;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
@@ -456,6 +463,38 @@ public class RedactionTest extends TestBaseImpl
         long mark = node.logs().mark();
         Assertions.assertThatThrownBy(() -> coordinator.execute(format(cql), ConsistencyLevel.ONE)).isNotNull();
         assertNoSecretsInLogs(mark, "has exceeded the size failure threshold .* with query " + quote(format(redactedCql)));
+    }
+
+    /// Verify that the warn-level log messages about writes to large partitions and to partitions with many tombstones
+    /// use redaction, while the client warnings name the partition.
+    @Test
+    public void testWriteThresholdWarnings()
+    {
+        table = "write_threshold_warnings";
+        cluster.schemaChange(format("CREATE TABLE %s.%s (k text PRIMARY KEY, v text)"));
+        String keyspace = KEYSPACE;
+        String name = table;
+        node.runOnInstance(() -> {
+            DatabaseDescriptor.setWriteThresholdsEnabled(true);
+            DatabaseDescriptor.setWriteSizeWarnThreshold(new DataStorageSpec.LongBytesBound(1, MEBIBYTES));
+            DatabaseDescriptor.setWriteTombstoneWarnThreshold(5000);
+            DatabaseDescriptor.setCoordinatorWriteWarnInterval(new DurationSpec.LongMillisecondsBound("0ms"));
+            ColumnFamilyStore cfs = Keyspace.open(keyspace).getColumnFamilyStore(name);
+            DecoratedKey key = cfs.getPartitioner().decorateKey(ByteBufferUtil.bytes("secret_k"));
+            cfs.topPartitions.topSizes().track(key, 2L * 1024 * 1024);
+            cfs.topPartitions.topTombstones().track(key, 10000);
+        });
+
+        long mark = node.logs().mark();
+        ResultSet result = driverSession.execute(format("INSERT INTO %s.%s (k, v) VALUES ('secret_k', 'secret_v')"));
+        Assertions.assertThat(result.getExecutionInfo().getWarnings())
+                  .anyMatch(warning -> warning.contains("partition 'secret_k'") && warning.contains("estimated size"))
+                  .anyMatch(warning -> warning.contains("partition 'secret_k'") && warning.contains("many tombstones"));
+        assertNoSecretsInLogs(mark,
+                              quote(format("Write to %s.%s partition ?: ")) + ".*estimated size",
+                              quote(format("Write to %s.%s partition ?: ")) + ".*many tombstones",
+                              quote("partition ? triggered size warning"),
+                              quote("partition ? triggered tombstone warning"));
     }
 
     private void assertNoSecretsInLogs(long mark, String... expected)

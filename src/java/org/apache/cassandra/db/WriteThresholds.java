@@ -27,6 +27,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.metrics.TopPartitionTracker;
 import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.schema.Schema;
@@ -85,7 +86,7 @@ public class WriteThresholds
                     sizeWarnings.put(tableId, estimatedSize);
                     noSpamLogger.warn("Write to {} partition {} triggered size warning; " +
                                       "estimated size is {} bytes, threshold is {} bytes (see write_size_warn_threshold)",
-                                      metadata, metadata.partitionKeyType.toCQLString(key.getKey()), estimatedSize, sizeWarnBytes);
+                                      metadata, metadata.partitionKeyType.toCQLString(key.getKey(), Redaction.REDACT), estimatedSize, sizeWarnBytes);
                 }
             }
 
@@ -99,7 +100,7 @@ public class WriteThresholds
                     tombstoneWarnings.put(tableId, estimatedTombstones);
                     noSpamLogger.warn("Write to {} partition {} triggered tombstone warning; " +
                                       "estimated tombstone count is {}, threshold is {} (see write_tombstone_warn_threshold)",
-                                      metadata, metadata.partitionKeyType.toCQLString(key.getKey()), estimatedTombstones, tombstoneWarnThreshold);
+                                      metadata, metadata.partitionKeyType.toCQLString(key.getKey(), Redaction.REDACT), estimatedTombstones, tombstoneWarnThreshold);
                 }
             }
         }
