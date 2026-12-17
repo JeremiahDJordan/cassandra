@@ -31,6 +31,7 @@ import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
@@ -162,12 +163,14 @@ public enum RequestFailureReason
         /**
          * Apache Cassandra nodes (messaging versions below {@code VERSION_DS_10}) don't know
          * {@link #UNKNOWN_COLUMN} and {@link #UNKNOWN_TABLE}, and report their exceptions as {@link #INCOMPATIBLE_SCHEMA}.
-         * Below {@code VERSION_40}, DSE 6's codes (see {@link #PRE40_CODES}).
+         * Below {@code VERSION_40}, DSE 6's codes (see {@link #PRE40_CODES}), of which DSE 5.1 reads only 0 and 1.
          */
         private static int codeFor(RequestFailureReason reason, int version)
         {
             if (version < VERSION_40)
-                return PRE40_CODES.inverse().getOrDefault(reason, UNKNOWN.code);
+                return reason == READ_TOO_MANY_TOMBSTONES || !MessagingService.isDse51Version(version)
+                       ? PRE40_CODES.inverse().getOrDefault(reason, UNKNOWN.code)
+                       : UNKNOWN.code;
             if (version < VERSION_DS_10 && (reason == UNKNOWN_COLUMN || reason == UNKNOWN_TABLE))
                 return INCOMPATIBLE_SCHEMA.code;
             return reason.code;

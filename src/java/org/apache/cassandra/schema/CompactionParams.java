@@ -87,7 +87,7 @@ public final class CompactionParams
         ImmutableMap.of(Option.MIN_THRESHOLD.toString(), Integer.toString(CompactionStrategyOptions.DEFAULT_MIN_THRESHOLD),
                         Option.MAX_THRESHOLD.toString(), Integer.toString(CompactionStrategyOptions.DEFAULT_MAX_THRESHOLD));
 
-    // the strategies of src/dse/java, which exist only for the tables DSE 6.8 and 6.9 created with them
+    // the strategies of src/dse/java, which exist only for the tables DSE created with them
     private static final Set<String> DSE_TABLE_STRATEGIES = ImmutableSet.of("org.apache.cassandra.db.compaction.DateTieredCompactionStrategy");
 
     public static final CompactionParams DEFAULT;
@@ -119,12 +119,12 @@ public final class CompactionParams
 
     /**
      * The compaction of a table defined without one: {@link #DEFAULT}, or, when default_compaction is unset, the
-     * default of Apache Cassandra 5.0 while the Apache upgrade path is active, and of DSE 6.8 and 6.9 while schema
-     * changes are checked against them (see {@link ApacheUpgradePath#mayHaveDseModeNodes()}).
+     * default of Apache Cassandra 5.0 while the Apache upgrade path is active, and of DSE while nodes in a DSE mode may
+     * share the cluster (see {@link ApacheUpgradePath#dseModeInRing()}).
      */
     public static CompactionParams defaultCompaction()
     {
-        return !DEFAULT_CONFIGURED && (ApacheUpgradePath.isActive() || ApacheUpgradePath.mayHaveDseModeNodes()) ? SIZE_TIERED_DEFAULT : DEFAULT;
+        return !DEFAULT_CONFIGURED && (ApacheUpgradePath.isActive() || ApacheUpgradePath.dseModeInRing().isAnyDse()) ? SIZE_TIERED_DEFAULT : DEFAULT;
     }
 
     /**
@@ -258,7 +258,7 @@ public final class CompactionParams
             return;
         String className = fullClassName(name);
         if (DSE_TABLE_STRATEGIES.contains(className) && (current == null || !current.klass().getName().equals(className)))
-            throw new ConfigurationException(format("%s is only for the tables DSE 6.8 and 6.9 created with it", name));
+            throw new ConfigurationException(format("%s is only for the tables DSE created with it", name));
     }
 
     /**

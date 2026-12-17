@@ -256,20 +256,23 @@ public class DseModeStartChecksTest extends CQLTester
             assertThatCode(DseModeChecks::validateDseTableFeatures).doesNotThrowAnyException();
 
             DatabaseDescriptor.setDseTableFeaturesEnabled(false);
-            for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE })
+            for (StorageCompatibilityMode dseMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_5_1 })
             {
-                start(mode);
-                String description = mode == StorageCompatibilityMode.DSE_6_8 ? "DSE_6_8" : mode + " after DSE_6_8";
-                assertThatThrownBy(DseModeChecks::validateDseTableFeatures).isInstanceOf(ConfigurationException.class)
-                                                                           .hasMessageStartingWith("storage_compatibility_mode " + description + " doesn't start with ")
-                                                                           .hasMessageContaining("MemoryOnlyStrategy table " + KEYSPACE + '.' + mos)
-                                                                           .hasMessageContaining("MemoryOnlyStrategy view " + KEYSPACE + '.' + view)
-                                                                           .hasMessageContaining("SASI index " + KEYSPACE + ".dse_sasi")
-                                                                           .hasMessageContaining("without dse_table_features_enabled: true");
+                for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ dseMode, StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE })
+                {
+                    start(mode);
+                    String description = mode == dseMode ? dseMode.name() : mode + " after " + dseMode;
+                    assertThatThrownBy(DseModeChecks::validateDseTableFeatures).isInstanceOf(ConfigurationException.class)
+                                                                               .hasMessageStartingWith("storage_compatibility_mode " + description + " doesn't start with ")
+                                                                               .hasMessageContaining("MemoryOnlyStrategy table " + KEYSPACE + '.' + mos)
+                                                                               .hasMessageContaining("MemoryOnlyStrategy view " + KEYSPACE + '.' + view)
+                                                                               .hasMessageContaining("SASI index " + KEYSPACE + ".dse_sasi")
+                                                                               .hasMessageContaining("without dse_table_features_enabled: true");
+                }
+                // the first start in NONE deleted the record
+                start(StorageCompatibilityMode.NONE);
+                assertThatCode(DseModeChecks::validateDseTableFeatures).doesNotThrowAnyException();
             }
-            // the first start in NONE deleted the record
-            start(StorageCompatibilityMode.NONE);
-            assertThatCode(DseModeChecks::validateDseTableFeatures).doesNotThrowAnyException();
         }
         finally
         {

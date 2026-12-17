@@ -103,6 +103,22 @@ public class CompressedSequentialWriter extends SequentialWriter
                                       CompressionParams parameters,
                                       MetadataCollector sstableMetadataCollector)
     {
+        this(file, offsetsFile, digestFile, checksumType, option, parameters, sstableMetadataCollector, true);
+    }
+
+    /**
+     * @param hasMaxCompressedLength whether the sstable version stores the maximum compressed length of a chunk; without
+     * it every chunk is compressed, as the readers of those versions expect
+     */
+    public CompressedSequentialWriter(File file,
+                                      File offsetsFile,
+                                      File digestFile,
+                                      ChecksumType checksumType,
+                                      SequentialWriterOption option,
+                                      CompressionParams parameters,
+                                      MetadataCollector sstableMetadataCollector,
+                                      boolean hasMaxCompressedLength)
+    {
         super(file, SequentialWriterOption.newBuilder()
                                           .bufferSize(parameters.chunkLength())
                                           .bufferType(parameters.getSstableCompressor().preferredBufferType())
@@ -118,7 +134,7 @@ public class CompressedSequentialWriter extends SequentialWriter
         // buffer for compression should be the same size as buffer itself
         compressed = compressor.preferredBufferType().allocate(compressor.initialCompressedBufferLength(buffer.capacity()));
 
-        maxCompressedLength = parameters.maxCompressedLength();
+        maxCompressedLength = hasMaxCompressedLength ? parameters.maxCompressedLength() : Integer.MAX_VALUE;
         if (this.compressor.encryptionOnly() != null)
         {
             // This should have already been verified by CompressionParams. Make sure the invalid setting didn't somehow get through.
@@ -128,7 +144,7 @@ public class CompressedSequentialWriter extends SequentialWriter
         }
 
         /* Index File (-CompressionInfo.db component) and it's header */
-        metadataWriter = CompressionMetadata.Writer.open(parameters, offsetsFile);
+        metadataWriter = CompressionMetadata.Writer.open(parameters, offsetsFile, hasMaxCompressedLength);
 
         this.sstableMetadataCollector = sstableMetadataCollector;
         crcMetadata = new ChecksumWriter(new DataOutputStream(Channels.newOutputStream(channel)), checksumType);

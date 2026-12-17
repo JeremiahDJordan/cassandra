@@ -129,7 +129,7 @@ public class DigestResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRea
         // TODO: should also not calculate if only one full node
         if (!digestsMatch(snapshot, false))
             // rely on the fact that only single partition queries use digests
-            return ApacheUpgradePath.mayHaveDseModeNodes()
+            return ApacheUpgradePath.dseModeInRing().isDse()
                    && ReadResponse.hasFrozenUdtColumn(command.metadata())
                    && digestsMatch(snapshot, true);
 

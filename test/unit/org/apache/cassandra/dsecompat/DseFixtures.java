@@ -150,13 +150,16 @@ public final class DseFixtures
 
     /**
      * The single DSE nodes, of cluster {@code dse_fixture}, DC {@code dc1}, rack {@code rack1} and one token, whose
-     * files {@link #nodeDirectory} holds, with the schema version each gossiped and kept in {@code nodes/local} when it
-     * was drained.
+     * files {@link #nodeDirectory} holds, with the schema version each gossiped and kept in {@code nodes/local}, or
+     * {@code system.local} on DSE 5.1, when it was drained.
      */
     public enum DseNode
     {
         DSE_6_8_66("dse-6.8.66", "3f0179e5-7392-3511-b750-42d27289ad9a", "-6861081860080457808"),
-        DSE_6_9_26("dse-6.9.26", "3da32da5-2169-3944-a3b5-3d6fe59047a7", "7474621833036052821");
+        DSE_6_9_26("dse-6.9.26", "3da32da5-2169-3944-a3b5-3d6fe59047a7", "7474621833036052821"),
+        DSE_5_1_51("dse-5.1.51", "c316bafa-02ec-375c-ad58-849458c03c6c", "-9000000000000000000"),
+        // of cluster Test Cluster, which ran Analytics and Graph: see the README
+        DSE_5_1_51_FEATURES("dse-5.1.51-features", "734fb5a2-7e7a-393c-95e6-ba9d328b9989", "0");
 
         public final String dir;
         public final UUID schemaVersion;
@@ -173,7 +176,9 @@ public final class DseFixtures
     /**
      * What a single DSE node left after a drain: the data directories of its {@code system_schema},
      * {@code system_auth} and of the test keyspace {@code ks}, and {@code nodes/local} of its metadata directory. The
-     * schema has no view and no DSE Graph keyspace.
+     * schema has no view and no DSE Graph keyspace. DSE 5.1.51's also has the keyspaces {@code ks_nts} and {@code v},
+     * with legacy views, and the {@code system} tables {@code local}, {@code peers}, {@code built_views},
+     * {@code views_builds_in_progress} and {@code IndexInfo}, and no {@code nodes} directory.
      */
     public static Path nodeDirectory(DseNode node)
     {
@@ -198,8 +203,7 @@ public final class DseFixtures
         DSE_6_9_26("views", "dse-6.9.26", "72d6cd33-3d0a-3de8-987c-bd8abaf8ec84", "1054942250772450058"),
         FILTERED_DSE_6_8_66("views-filtered", "dse-6.8.66", "c391bbdd-978a-3356-a3c4-e69d672d0f73", "1198511599491486965"),
         FILTERED_DSE_6_9_26("views-filtered", "dse-6.9.26", "c167a0ab-4341-3d86-abf2-e69c4f9fde12", "1521647563984483274"),
-        ANALYZED_DSE_6_8_66("views-analyzed", "dse-6.8.66", "54ca3d66-1c0f-305f-9cf3-8551af1ce0be", "-4029876375561503780"),
-        ANALYZED_DSE_6_9_26("views-analyzed", "dse-6.9.26", "cd44ea66-5548-381f-b834-5377c4d80315", "-8081376001022851187");
+        FILTERED_DSE_5_1_51("views-filtered", "dse-5.1.51", "332864a9-3ea8-3653-ae52-c8251b0b2f1b", "-9000000000000000000");
 
         public final String fixture;
         public final String dir;
@@ -280,7 +284,8 @@ public final class DseFixtures
      * writes it had not flushed and hints for node 2, which was down (README, {@code killed/}).
      */
     public static final Map<String, StorageCompatibilityMode> KILLED_NODE_RELEASES =
-        ImmutableMap.of("dse-6.8.66", StorageCompatibilityMode.DSE_6_8, "dse-6.9.26", StorageCompatibilityMode.DSE_6_9);
+        ImmutableMap.of("dse-6.8.66", StorageCompatibilityMode.DSE_6_8, "dse-6.9.26", StorageCompatibilityMode.DSE_6_9,
+                        "dse-5.1.51", StorageCompatibilityMode.DSE_5_1);
 
     /** Copies the {@code commitlog} or {@code hints} files node 1 of a release of {@link #KILLED_NODE_RELEASES} left. */
     public static void copyKilledNodeFiles(String release, String files, Path directory) throws IOException

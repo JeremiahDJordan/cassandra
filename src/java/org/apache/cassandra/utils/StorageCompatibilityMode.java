@@ -64,6 +64,13 @@ public enum StorageCompatibilityMode
     DSE_6_9(4, BigFormat.STORAGE_COMPATIBILITY_DSE_VERSION, BtiFormat.STORAGE_COMPATIBILITY_DSE_VERSION, "ca", "6.9"),
 
     /**
+     * As {@link #DSE_6_8}, for a cluster upgraded in place from DSE 5.1: the sstables (big {@code me}), system tables,
+     * commit log segments and hints DSE 5.1 reads, and messaging version {@link MessagingService#VERSION_3014} for
+     * storage.
+     */
+    DSE_5_1(4, BigFormat.STORAGE_COMPATIBILITY_DSE_VERSION, null, null, "5.1.51"),
+
+    /**
      * Write only what Apache Cassandra 5.0 reads, and talk to the other nodes as Apache Cassandra 5.0 does, so that
      * Apache Cassandra 5.0 nodes can share the cluster and every node can go back to Apache Cassandra 5.0: messaging
      * version {@link MessagingService#VERSION_50} for storage and internode connections, and Apache Cassandra 5.0's
@@ -88,15 +95,16 @@ public enum StorageCompatibilityMode
     public final int major;
 
     /**
-     * The newest big and bti sstable versions the releases of HCD_1 or a DSE mode read.
+     * The newest big and bti sstable versions the releases of HCD_1 or a DSE mode read; no bti version in DSE_5_1, whose
+     * release reads no bti sstable.
      */
     public final String newestBigVersion;
     public final String newestBtiVersion;
 
-    /** The newest SAI version the DSE release of a DSE mode reads, which the mode writes. */
+    /** The newest SAI version the DSE release of a DSE mode reads, which the mode writes; none in DSE_5_1. */
     public final String saiVersion;
 
-    /** The DSE release of a DSE mode: 6.8 and 6.9 for any of their patch releases. */
+    /** The DSE release of a DSE mode: 6.8 and 6.9 for any of their patch releases, and 5.1.51. */
     public final String dseRelease;
 
     StorageCompatibilityMode(int major)
@@ -129,11 +137,19 @@ public enum StorageCompatibilityMode
     }
 
     /**
-     * Whether this is the mode of a cluster upgraded from DSE: {@link #DSE_6_8} or {@link #DSE_6_9}.
+     * Whether this is the mode of a cluster upgraded from DSE 6: {@link #DSE_6_8} or {@link #DSE_6_9}.
      */
     public boolean isDse()
     {
         return this == DSE_6_8 || this == DSE_6_9;
+    }
+
+    /**
+     * Whether this is the mode of a cluster upgraded from DSE: {@link #DSE_5_1}, {@link #DSE_6_8} or {@link #DSE_6_9}.
+     */
+    public boolean isAnyDse()
+    {
+        return isDse() || this == DSE_5_1;
     }
 
     /**
@@ -151,8 +167,8 @@ public enum StorageCompatibilityMode
     public void validateSstableFormat(SSTableFormat<?, ?> selectedFormat)
     {
         boolean bti = selectedFormat.name().equals(BtiFormat.NAME);
-        // DSE writes and reads bti bb, and reads big only up to m*
-        if (bti && this == StorageCompatibilityMode.CASSANDRA_4 || !bti && isDse())
+        // DSE 6 writes and reads bti bb, and reads big only up to m*; DSE 5.1 reads big only
+        if (bti && (this == StorageCompatibilityMode.CASSANDRA_4 || this == DSE_5_1) || !bti && isDse())
             throw new ConfigurationException(String.format("Selected sstable format '%s' is not available when in storage compatibility mode '%s'.",
                                                            selectedFormat.name(),
                                                            this));
@@ -175,6 +191,8 @@ public enum StorageCompatibilityMode
             case DSE_6_8:
             case DSE_6_9:
                 return MessagingService.VERSION_40;
+            case DSE_5_1:
+                return MessagingService.VERSION_3014;
             case CASSANDRA_5:
                 return MessagingService.VERSION_50;
             case UPGRADING:
@@ -187,14 +205,13 @@ public enum StorageCompatibilityMode
     /**
      * Returns the messaging version of the mutations in the commit log segments and hints files this node writes:
      * {@link #storageMessagingVersion()}, but {@link MessagingService#VERSION_3014} in the DSE modes, so that the
-     * segments (commit log version 6) and hints files (version 1) are those DSE 6.8 and 6.9 read after the node goes
-     * back to DSE. It is the version this node speaks to DSE nodes, so a mutation sent to them and logged is serialized
-     * once.
+     * segments (commit log version 6) and hints files (version 1) are those DSE reads after the node goes back to it.
+     * It is the version this node speaks to DSE nodes, so a mutation sent to them and logged is serialized once.
      *
      * @return the messaging version of the commit log and of the hints
      */
     public int commitLogAndHintsMessagingVersion()
     {
-        return isDse() ? MessagingService.VERSION_3014 : storageMessagingVersion();
+        return isAnyDse() ? MessagingService.VERSION_3014 : storageMessagingVersion();
     }
 }

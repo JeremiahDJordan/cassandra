@@ -29,6 +29,8 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
@@ -47,6 +49,7 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.dsecompat.DseFixtures;
+import org.apache.cassandra.dsecompat.DseFixtures.DseNode;
 import org.apache.cassandra.dsecompat.DseFixtures.DseVersion;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
@@ -204,7 +207,7 @@ public class ImportTest extends CQLTester
                          "CREATE CUSTOM INDEX ON %s(d) USING 'StorageAttachedIndex'");
         String version = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next().descriptor.version.version;
         getCurrentColumnFamilyStore().clearUnsafe();
-        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9 })
+        for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_5_1, StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_6_9 })
         {
             assertThatThrownBy(() -> loadNewSSTablesIn(mode)).isInstanceOf(IllegalStateException.class)
                                                              .hasMessageContaining("storage_compatibility_mode " + mode + " doesn't import")
@@ -244,6 +247,21 @@ public class ImportTest extends CQLTester
                 }
             }
         }
+    }
+
+    @Test
+    public void testDse51ModeImportsWhatDse51Reads() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k text PRIMARY KEY, v blob)");
+        File directory = getCurrentColumnFamilyStore().getDirectories().getDirectoryForNewSSTables();
+        try (Stream<Path> tables = Files.list(DseFixtures.nodeKeyspaceDirectory(DseNode.DSE_5_1_51, "ks_nts"));
+             Stream<Path> components = Files.list(tables.findFirst().get()))
+        {
+            for (Path component : components.collect(Collectors.toList()))
+                Files.copy(component, new File(directory, component.getFileName().toString()).toPath());
+        }
+        loadNewSSTablesIn(StorageCompatibilityMode.DSE_5_1);
+        assertRows(execute("SELECT count(*) FROM %s"), row(20L));
     }
 
     @Test

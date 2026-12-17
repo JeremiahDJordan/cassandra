@@ -326,8 +326,8 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     static Map<Integer, Integer> versionOrdinalMap = Arrays.stream(Version.values()).collect(Collectors.toMap(v -> v.value, Enum::ordinal));
 
     /**
-     * The version a pre-4.0 handshake carries for {@code version}: in the DSE modes, 12 for {@link #VERSION_3014}, at
-     * which DSE 6 also carries repair messages and sends its column filters and failure reasons as at 12 (see
+     * The version a pre-4.0 handshake carries for {@code version}: in DSE_6_8 and DSE_6_9, 12 for {@link #VERSION_3014},
+     * at which DSE 6 also carries repair messages and sends its column filters and failure reasons as at 12 (see
      * {@link org.apache.cassandra.db.filter.ColumnFilter.Serializer}, {@link RequestFailureReason.Serializer}); every
      * other message keeps the 3.0.14 layout.
      */
@@ -358,7 +358,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
      */
     public static int featureVersion()
     {
-        if (DatabaseDescriptor.getStorageCompatibilityMode() != null && DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+        if (DatabaseDescriptor.getStorageCompatibilityMode() != null && DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse())
             return VERSION_3014;
         return ApacheUpgradePath.isActive() ? VERSION_50 : current_version;
     }
@@ -666,6 +666,14 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
+     * Whether a peer at {@code version} is a DSE 5.1 node: this node runs in DSE_5_1, and the version is before 4.0.
+     */
+    public static boolean isDse51Version(int version)
+    {
+        return version < VERSION_40 && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.DSE_5_1;
+    }
+
+    /**
      * Whether {@code peer} is a DSE 6 node (see {@link #isDse6Version}); a peer of unknown version isn't.
      */
     public boolean isDse6Node(InetAddressAndPort peer)
@@ -673,9 +681,17 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         return isDse6Version(versions.get(peer));
     }
 
+    /**
+     * Whether {@code peer} is a DSE 5.1 node (see {@link #isDse51Version}); a peer of unknown version isn't.
+     */
+    public boolean isDse51Node(InetAddressAndPort peer)
+    {
+        return isDse51Version(versions.get(peer));
+    }
+
     private void doSend(Message message, InetAddressAndPort to, ConnectionType specifyConnection)
     {
-        if (DatabaseDescriptor.getStorageCompatibilityMode().isDse() && !message.verb().existsInPre40Dialect())
+        if (DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse() && !message.verb().existsInPre40Dialect())
         {
             int version = versions.get(to);
             if (version < VERSION_40)
@@ -810,7 +826,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         // the connections to a peer of unknown version use the current one
         int previous = versions.get(endpoint);
         versions.set(endpoint, version);
-        if ((previous < VERSION_40) != (version < VERSION_40) && DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+        if ((previous < VERSION_40) != (version < VERSION_40) && DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse())
         {
             OutboundConnections connections = channelManagers.get(endpoint);
             if (connections != null)

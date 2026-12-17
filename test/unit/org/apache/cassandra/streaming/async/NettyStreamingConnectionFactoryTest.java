@@ -48,10 +48,13 @@ public class NettyStreamingConnectionFactoryTest
         assertThat(NettyStreamingConnectionFactory.sslFallbacks(settings)).containsExactly(SslFallbackConnectionType.values());
 
         StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
         try
         {
-            assertThat(NettyStreamingConnectionFactory.sslFallbacks(settings)).containsExactly(SslFallbackConnectionType.SERVER_CONFIG);
+            for (StorageCompatibilityMode dseMode : new StorageCompatibilityMode[]{ StorageCompatibilityMode.DSE_6_8, StorageCompatibilityMode.DSE_5_1 })
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(dseMode);
+                assertThat(NettyStreamingConnectionFactory.sslFallbacks(settings)).containsExactly(SslFallbackConnectionType.SERVER_CONFIG);
+            }
         }
         finally
         {

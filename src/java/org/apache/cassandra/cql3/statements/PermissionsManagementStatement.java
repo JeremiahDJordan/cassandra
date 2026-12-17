@@ -50,11 +50,11 @@ public abstract class PermissionsManagementStatement extends AuthorizationStatem
     }
 
     /**
-     * The permissions that ALL leaves out: in DSE_6_8 and DSE_6_9, UNMASK and SELECT_MASKED.
+     * The permissions that ALL leaves out: in the DSE modes, UNMASK and SELECT_MASKED.
      */
     public static Set<Permission> notInAll()
     {
-        return DatabaseDescriptor.getStorageCompatibilityMode().isDse() ? NOT_IN_DSE : Collections.emptySet();
+        return DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse() ? NOT_IN_DSE : Collections.emptySet();
     }
 
     @Override

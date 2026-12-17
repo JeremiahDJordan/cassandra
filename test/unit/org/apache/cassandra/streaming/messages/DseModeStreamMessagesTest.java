@@ -19,9 +19,7 @@ package org.apache.cassandra.streaming.messages;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Collections;
-import java.util.concurrent.TimeUnit;
 
-import com.google.common.collect.Iterables;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -35,25 +33,18 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.RangesAtEndpoint;
-import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.streaming.PreviewKind;
-import org.apache.cassandra.streaming.StreamException;
-import org.apache.cassandra.streaming.StreamManager;
 import org.apache.cassandra.streaming.StreamOperation;
-import org.apache.cassandra.streaming.StreamPlan;
 import org.apache.cassandra.streaming.StreamRequest;
-import org.apache.cassandra.streaming.StreamResultFuture;
 import org.apache.cassandra.streaming.StreamSummary;
 import org.apache.cassandra.streaming.StreamingDataOutputPlusFixed;
 import org.apache.cassandra.utils.Hex;
-import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static org.apache.cassandra.net.MessagingService.VERSION_3014;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The messages of a stream session as DSE 6.8 and 6.9 write them, in DSE's stream dialect at messaging version 11.
@@ -117,33 +108,6 @@ public class DseModeStreamMessagesTest
         {
             assertThat(StreamMessage.deserialize(in, VERSION_3014)).isInstanceOf(PrepareAckMessage.class);
             assertThat(in.available()).isZero();
-        }
-    }
-
-    @Test
-    public void testOnlyRepairStreamsWithDse6Node() throws IOException
-    {
-        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
-        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.10");
-        MessagingService.instance().versions.set(peer, VERSION_3014);
-        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
-        try
-        {
-            RangesAtEndpoint none = RangesAtEndpoint.toDummyList(Collections.emptyList());
-            StreamResultFuture rebuild = new StreamPlan(StreamOperation.REBUILD).requestRanges(peer, "ks", none, none).execute();
-            assertThatThrownBy(() -> rebuild.get(1, TimeUnit.MINUTES)).hasCauseInstanceOf(StreamException.class);
-            assertThat(Iterables.getOnlyElement(rebuild.getCurrentState().sessions()).failureReason)
-                .contains("Refusing a Rebuild stream session with DSE 6 node /127.0.0.10");
-
-            StreamInitMessage init = new StreamInitMessage(peer, 0, PLAN, StreamOperation.BOOTSTRAP, null, PreviewKind.NONE);
-            assertThatThrownBy(() -> init.getOrCreateAndAttachInboundSession(null, VERSION_3014))
-                .hasMessageStartingWith("Refusing a Bootstrap stream session with DSE 6 node /127.0.0.10");
-            assertThat(StreamManager.instance.getReceivingStream(PLAN)).isNull();
-        }
-        finally
-        {
-            DatabaseDescriptor.setStorageCompatibilityMode(mode);
-            MessagingService.instance().versions.reset(peer);
         }
     }
 

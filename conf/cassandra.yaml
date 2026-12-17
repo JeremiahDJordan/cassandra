@@ -408,7 +408,8 @@ partitioner: org.apache.cassandra.dht.Murmur3Partitioner
 #                 - /mnt2
 
 # Whether DSE's table features load: SASI indexes DSE created as indexes that maintain nothing, and DSE's
-# TieredCompactionStrategy and MemoryOnlyStrategy in CREATE and ALTER TABLE, which otherwise get the default compaction.
+# TieredCompactionStrategy, MemoryOnlyStrategy and CFSCompactionStrategy in CREATE and ALTER TABLE, which otherwise get
+# the default compaction.
 # A cluster upgraded from DSE with such tables or indexes sets it before the first node starts in a DSE mode and keeps
 # it after the upgrade.
 # dse_table_features_enabled: false
@@ -1316,7 +1317,7 @@ sstable_preemptive_open_interval: 50MiB
 # not readable by previous Cassandra versions. At some point, this option will become true by default
 # and eventually get removed from the configuration.
 # In Converged Cassandra, we enable this option by default
-# storage_compatibility_mode DSE_6_8 and DSE_6_9 ignore it and write numeric generations, as DSE reads them.
+# The DSE storage_compatibility_modes ignore it and write numeric generations, as DSE reads them.
 uuid_sstable_identifiers_enabled: true
 
 # When enabled, permits Cassandra to zero-copy stream entire eligible
@@ -2430,6 +2431,9 @@ drop_compact_storage_enabled: false
 #                      of these modes, schema changes that the DSE release doesn't load are refused; in the mode, ALL
 #                      in GRANT and REVOKE leaves out UNMASK and SELECT_MASKED. With SAI indexes, every DSE node needs
 #                      -Ddse.disable_endpoint_group_range_reads=true before the first node moves (see NEWS.txt).
+# ** DSE_5_1: For upgrading from DSE 5.1 in place and going back to it, then moving to UPGRADING and NONE. Writes big
+#             me sstables, with sstable.selected_format big, and what else DSE 5.1 reads, and exchanges schema with
+#             DSE 5.1 nodes.
 # ** UPGRADING:   The cluster monitors the version of each node during this interim stage. This has a cost but ensures
 #                all new features, formats, versions, etc. are enabled safely.
 # ** NONE:        Start with all the new features and formats enabled.

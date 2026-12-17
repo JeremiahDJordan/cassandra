@@ -246,6 +246,15 @@ public class Nodes
         this.peers.load();
     }
 
+    /**
+     * Reloads the peers, forgetting those that are no longer persisted.
+     */
+    public void reloadPeers()
+    {
+        peers.internalMap.clear();
+        peers.load();
+    }
+
     public Peers getPeers()
     {
         return peers;

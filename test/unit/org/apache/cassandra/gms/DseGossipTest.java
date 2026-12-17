@@ -17,15 +17,25 @@
 package org.apache.cassandra.gms;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.HashMap;
 import java.util.Map;
 
+import com.google.common.collect.ImmutableMap;
+
+import org.junit.After;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.dsecompat.DseFixtures;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.Message;
+import org.apache.cassandra.utils.Hex;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.net.MessagingService.VERSION_3014;
 import static org.apache.cassandra.net.MessagingService.current_version;
@@ -41,10 +51,24 @@ public class DseGossipTest
                                                    "\"partitioner_name\":\"org.apache.cassandra.dht.Murmur3Partitioner\",\"workloads\":\"Cassandra\"," +
                                                    "\"workload\":\"Cassandra\",\"server_id\":\"28-A4-4A-CB-3D-F1\",\"health\":0.6}";
 
+    private StorageCompatibilityMode mode;
+
     @BeforeClass
     public static void setUpClass()
     {
         DatabaseDescriptor.daemonInitialization();
+    }
+
+    @Before
+    public void saveMode()
+    {
+        mode = DatabaseDescriptor.getStorageCompatibilityMode();
+    }
+
+    @After
+    public void restoreMode()
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(mode);
     }
 
     /** The endpoint state of a DSE 6.9.26 node, by DSE ordinal, plus DSE's last padding state. */
@@ -178,6 +202,86 @@ public class DseGossipTest
         assertThat(serialize(state).get(0).value).isEqualTo("BOOT_REPLACE,127.0.0.3");
         state.addApplicationState(ApplicationState.STATUS_WITH_PORT, value("BOOT_REPLACE,[2001:db8::1]:7000", 3));
         assertThat(serialize(state).get(0).value).isEqualTo("BOOT_REPLACE,2001:db8::1");
+    }
+
+    /**
+     * DSE 5.1.51's states, from the GOSSIP_DIGEST_ACK node 127.0.51.11 sent (messages/dse-5.1.51/gossip-digest-ack.txt), read
+     * in DSE_5_1 and relayed back unchanged at DSE 5.1's ordinals.
+     */
+    @Test
+    public void testDse51NodeStates() throws IOException
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
+        String line = Files.readAllLines(DseFixtures.ROOT.resolve("messages").resolve("dse-5.1.51").resolve("gossip-digest-ack.txt"))
+                           .stream().filter(l -> l.startsWith("states ")).findFirst().get();
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.51.11");
+        GossipDigestAck ack;
+        try (DataInputBuffer in = new DataInputBuffer(Hex.hexToBytes(line.substring(line.lastIndexOf(' ') + 1))))
+        {
+            ack = (GossipDigestAck) Message.serializer.deserialize(in, peer, VERSION_3014).payload;
+        }
+        assertThat(ack.epStateMap).hasSize(3);
+        for (Map.Entry<InetAddressAndPort, EndpointState> node : ack.epStateMap.entrySet())
+        {
+            EndpointState state = node.getValue();
+            assertThat(state.getApplicationState(ApplicationState.NET_VERSION).value).isEqualTo("11");
+            assertThat(state.getApplicationState(ApplicationState.RELEASE_VERSION).value).isEqualTo("3.11.3.5151");
+            assertThat(state.getApplicationState(ApplicationState.STATUS_WITH_PORT)).isEqualTo(state.getApplicationState(ApplicationState.STATUS));
+            assertThat(state.getApplicationState(ApplicationState.NATIVE_ADDRESS_AND_PORT).value)
+            .isEqualTo(state.getApplicationState(ApplicationState.RPC_ADDRESS).value + ':' + DatabaseDescriptor.getNativeTransportPort());
+            assertThat(state.getApplicationState(ApplicationState.X_11_PADDING).value).contains("\"dse_version\":\"5.1.51\"");
+
+            Map<Integer, VersionedValue> relayed = serialize(state);
+            assertThat(relayed.keySet()).allMatch(ordinal -> ordinal < 21);
+            assertThat(relayed.get(ApplicationState.STATUS.ordinal())).isEqualTo(state.getApplicationState(ApplicationState.STATUS));
+            assertThat(relayed.get(ApplicationState.NET_VERSION.ordinal()).value).isEqualTo("11");
+        }
+    }
+
+    @Test
+    public void testOwnStatesForDse51() throws IOException
+    {
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
+        EndpointState state = new EndpointState(new HeartBeatState(1, 1));
+        Map<ApplicationState, VersionedValue> states = new HashMap<>();
+        states.put(ApplicationState.STATUS_WITH_PORT, value("NORMAL,-660323125693613959", 30));
+        states.put(ApplicationState.INTERNAL_ADDRESS_AND_PORT, value("127.0.0.2:7000", 2));
+        states.put(ApplicationState.NATIVE_ADDRESS_AND_PORT, value("127.0.0.2:9042", 3));
+        states.put(ApplicationState.RELEASE_VERSION, value("5.0.0.1", 4));
+        states.put(ApplicationState.NET_VERSION, value(Integer.toString(current_version), 5));
+        states.put(ApplicationState.SSTABLE_VERSIONS, value("big-me", 6));
+        states.put(ApplicationState.INDEX_STATUS, value("{}", 8));
+        states.put(ApplicationState.X10, value("mode=DSE_5_1;compat=DSE_5_1", 9));
+        states.put(ApplicationState.HOST_ID, value("55771b40-b5c1-4123-94e5-8af8ce644812", 10));
+        state.addApplicationStates(states);
+
+        // nothing past DSE 5.1's 25 states; NET_VERSION as 11, with the real one beside it
+        Map<Integer, VersionedValue> expected = new HashMap<>();
+        expected.put(0, value("NORMAL,-660323125693613959", 30));
+        expected.put(7, value("127.0.0.2", 2));
+        expected.put(8, value("127.0.0.2", 3));
+        expected.put(5, value("5.0.0.1", 4));
+        expected.put(11, value("11", 5));
+        expected.put(12, value("55771b40-b5c1-4123-94e5-8af8ce644812", 10));
+        expected.put(15, value("127.0.0.2:7000", 2));
+        expected.put(16, value("127.0.0.2:9042", 3));
+        expected.put(17, value("NORMAL,-660323125693613959", 30));
+        expected.put(18, value("big-me", 6));
+        expected.put(20, value("{}", 8));
+        expected.put(21, value("mode=DSE_5_1;compat=DSE_5_1", 9));
+        expected.put(22, value(Integer.toString(current_version), 5));
+        assertThat(serialize(state)).isEqualTo(expected);
+
+        // read back by another node of this software through a DSE 5.1 node
+        assertThat(deserialize(expected).states()).containsExactlyInAnyOrderElementsOf(states.entrySet());
+
+        // a part of the states, as gossip sends those newer than a peer has
+        EndpointState netVersion = new EndpointState(new HeartBeatState(1, 1));
+        netVersion.addApplicationState(ApplicationState.NET_VERSION, value(Integer.toString(current_version), 11));
+        assertThat(serialize(netVersion)).isEqualTo(ImmutableMap.of(11, value("11", 11), 22, value(Integer.toString(current_version), 11)));
+        // DSE 5.1 marks a node of this software shut down in the STATUS it relays
+        expected.put(0, value("shutdown,true", 40));
+        assertThat(deserialize(expected).getApplicationState(ApplicationState.STATUS_WITH_PORT)).isEqualTo(value("shutdown,true", 40));
     }
 
     private static VersionedValue value(String value, int version)

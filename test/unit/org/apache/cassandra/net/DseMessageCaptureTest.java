@@ -37,9 +37,11 @@ import org.apache.cassandra.repair.messages.PrepareMessage;
 import org.apache.cassandra.repair.messages.ValidationResponse;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Hex;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static org.apache.cassandra.net.MessagingService.VERSION_3014;
@@ -308,6 +310,34 @@ public class DseMessageCaptureTest
                 assertThat(Message.serializer.deserialize(in, peer, VERSION_3014).payload).isNull();
                 assertThat(Message.serializer.deserialize(in, peer, VERSION_3014).verb()).isEqualTo(Verb.FAILED_SESSION_MSG);
             }
+        }
+    }
+
+    /**
+     * In DSE_5_1, repair with DSE 5.1 nodes is refused before a PREPARE goes to one.
+     */
+    @Test
+    public void testRepairWithDse51Refused() throws Exception
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        InetAddressAndPort dse51 = InetAddressAndPort.getByName("127.0.51.11");
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
+        try
+        {
+            MessagingService.instance().versions.reset(dse51);
+            assertThat(ApacheUpgradePath.repairRefusal(dse51)).contains("has an unknown messaging version");
+            MessagingService.instance().versions.set(dse51, VERSION_3014);
+            assertThat(ApacheUpgradePath.repairRefusal(dse51)).contains("127.0.51.11").contains("is a DSE 5.1 node, with which this release doesn't repair");
+            assertThat(MessagingService.instance().isDse51Node(dse51)).isTrue();
+
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+            assertThat(ApacheUpgradePath.repairRefusal(dse51)).isNull();
+            assertThat(MessagingService.instance().isDse51Node(dse51)).isFalse();
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+            MessagingService.instance().versions.reset(dse51);
         }
     }
 

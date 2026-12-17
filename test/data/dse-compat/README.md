@@ -1,13 +1,15 @@
 # Files written by real DataStax Enterprise nodes
 
-The tests of `storage_compatibility_mode` `DSE_6_8` and `DSE_6_9` read these files through
-`org.apache.cassandra.dsecompat.DseFixtures`. Each was written by a DSE node and copied unchanged.
+The tests of the DSE values of `storage_compatibility_mode` read these files through
+`org.apache.cassandra.dsecompat.DseFixtures`. Each was written by a DSE node and copied unchanged, unless its section
+says otherwise.
 
 | Directory suffix | DSE build | `RELEASE_VERSION` |
 |---|---|---|
 | `dse-6.8.65` | 6.8.65, the public release | `4.0.0.6865` |
 | `dse-6.9.26` | 6.9.26 (commit `0c77b67`) | `4.0.0.6926` |
 | `dse-6.8.66` | 6.8.66, the public release | `4.0.0.6866` |
+| `dse-5.1.51` | 5.1.51, the public release | `3.11.3.5151` |
 
 The 6.8.65 files come from a three-node test cluster `dse-lab` (192.168.57.11-13, DC `dc1`). The 6.9.26
 files come from three clusters: `nodes/dse-6.9.26/` from a two-node cluster on the loopback interface
@@ -238,20 +240,25 @@ read, on the `dse-*` node after the last of these CQL files and before the drain
 ## `views-filtered/`
 
 Single DSE nodes with legacy materialized views that filter on columns outside their primary key, in keyspace `v`, for
-the tests of such views in `DSE_6_8` and `DSE_6_9`. Each node was the `docker.io/datastax/dse-server` image of its
-release, started with `-Dcassandra.mv.create_legacy_schema=true`, `CLUSTER_NAME=dse_fixture`, `NUM_TOKENS=1`, `DC=dc1`
-and `RACK=rack1` on 2026-12-07, given `schema.cql` and then `writes.cql` with `cqlsh -f` (a `-- flush` line was
-`nodetool flush v`, a `-- sleep <seconds>` line a pause), and drained. Every view has DSE's legacy format
-(`system_schema.views.version` 0). `rf` and its views, the twins of `f` and its views, were left empty. Copied as for
-`views/`.
+the tests of such views in the DSE modes. Each DSE 6 node was the `docker.io/datastax/dse-server` image of its release,
+started with `-Dcassandra.mv.create_legacy_schema=true`, `CLUSTER_NAME=dse_fixture`, `NUM_TOKENS=1`, `DC=dc1` and
+`RACK=rack1` on 2026-12-07, given `schema.cql` and then `writes.cql` with `cqlsh -f` (a `-- flush` line was `nodetool
+flush v`, a `-- sleep <seconds>` line a pause), and drained. Every view of the DSE 6 nodes has DSE's legacy format
+(`system_schema.views.version` 0), the only one DSE 5.1 has. `rf` and its views, the twins of `f` and its views, were
+left empty. Copied as for `views/`.
 
 | Directory | `RELEASE_VERSION` | Schema version | Host id | Token |
 |---|---|---|---|---|
 | `dse-6.8.66` | `4.0.0.6866` | `c391bbdd-978a-3356-a3c4-e69d672d0f73` | `9f1a750a-2937-4854-a25d-c25c388b6703` | `1198511599491486965` |
 | `dse-6.9.26` | `4.0.0.6926` | `c167a0ab-4341-3d86-abf2-e69c4f9fde12` | `7dc38e3d-ea86-4fb4-b639-d65c968ac721` | `1521647563984483274` |
+| `dse-5.1.51` | `3.11.3.5151` | `332864a9-3ea8-3653-ae52-c8251b0b2f1b` | `f3741f0d-1c78-479b-8b4c-f9f76ae4eb4b` | `-9000000000000000000` |
 
-`dse-6.8.66-rows.txt`, `dse-6.9.26-rows.txt`: what `cqlsh` printed for `SELECT * FROM v.<view>` of the views of `f`, on
-the `dse-*` node after `writes.cql` and before the drain.
+`dse-5.1.51` was set up as the DSE 5.1.51 nodes below are, started with
+`-Dcassandra.mv.allow_filtering_nonkey_columns_unsafe=true`, which DSE 5.1 needs to create such views, and given the
+same files. Copied as for `views/`, with `system.local` and `system.peers` instead of `nodes`.
+
+`dse-6.8.66-rows.txt`, `dse-6.9.26-rows.txt`, `dse-5.1.51-rows.txt`: what `cqlsh` printed for `SELECT * FROM v.<view>`
+of the views of `f`, on the `dse-*` node after `writes.cql` and before the drain. DSE 5.1.51 gave the rows DSE 6.8.66 gave.
 
 ## `repair/<version>/`
 
@@ -264,3 +271,72 @@ the node sent for one table, without the repair type byte: the `RepairJobDesc`, 
 trees, in hex. The node sent it to a test peer that, at messaging version 12, prepared a full repair session
 and asked it to validate the whole ring, `(-9000000000000000000, -9000000000000000000]`, at `nowInSec`
 1796571787.
+
+## DSE 5.1.51 (`*/dse-5.1.51*`)
+
+The `docker.io/datastax/dse-server:5.1.51` image, nodes started in the container with `bin/dse cassandra` on
+127.0.0.1 (and 127.0.0.2), cluster `dse_fixture`, `GossipingPropertyFileSnitch` (`dc1`, `rack1`), one token each, on
+2026-12-07, Thrift off. DSE 5.1 keeps node metadata in `system.local` and `system.peers`, and writes big `me` sstables,
+commit log segments of version 6 and hints files of version 1.
+
+`node/dse-5.1.51/`: a single node (token `-9000000000000000000`, host id `a3857277-1d1c-41d5-9aa3-8aa06159c1a1`) with
+DSE's internal authentication and authorization on, given the statements below, then `schema-legacy.cql` of `views/`
+and `writes.cql` of `views/` with `v.t1` replaced by `v.lt` (`-- flush` and `-- sleep` as there), as `cassandra`;
+then `nodetool flush` and `nodetool drain`. `system.local` gave the schema version
+`c316bafa-02ec-375c-ad58-849458c03c6c`, which `nodetool describecluster` showed too. Copied: the data directories
+of `system_schema`, `system_auth`, `ks`, `ks_nts` and `v`, and those of `system.local`, `system.peers` (empty: the
+node had no peer), `system.built_views`, `system.views_builds_in_progress` and `system."IndexInfo"` (backups left
+out).
+
+```
+CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};
+CREATE KEYSPACE ks_nts WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 1};
+CREATE TYPE ks.addr (street text, zip int);
+CREATE TABLE ks.t (id int, ck text, v text, n int, u frozen<addr>, l list<int>, m map<text, int>, s int static,
+    gone text, PRIMARY KEY (id, ck)) WITH comment = 'fixture';
+ALTER TABLE ks.t DROP gone;
+CREATE INDEX t_n ON ks.t (n);
+CREATE TABLE ks.c (k int PRIMARY KEY, c counter);
+CREATE TABLE ks_nts.kv (k text PRIMARY KEY, v blob) WITH compaction = {'class': 'LeveledCompactionStrategy'}
+    AND gc_grace_seconds = 3600;
+CREATE TABLE ks.me (k int, c int, v text, st set<int>, m map<int, text>, u frozen<addr>, s int static,
+    PRIMARY KEY (k, c)) WITH ID = 5a1e0000-0000-4000-8000-000000000051;
+CREATE ROLE app WITH PASSWORD = 'app' AND LOGIN = true;
+CREATE ROLE ops WITH LOGIN = false;
+GRANT ops TO app;
+GRANT SELECT ON ks.t TO app;
+GRANT MODIFY ON KEYSPACE ks_nts TO app;
+GRANT ALTER ON ROLE ops TO app;
+GRANT EXECUTE ON ALL FUNCTIONS IN KEYSPACE ks TO ops;
+GRANT PROXY.LOGIN ON ROLE ops TO app;
+GRANT EXECUTE ON INTERNAL SCHEME TO app;
+```
+
+then, for i in 1..20, the writes of `node/<version>/` to `ks.t`, `ks.c` and `ks_nts.kv`, and `INSERT INTO ks.me (k, s)
+VALUES (<i>, <7 * i>) USING TIMESTAMP <1000 + i>` and, for c in 1..50, `INSERT INTO ks.me (k, c, v, st, m, u) VALUES
+(<i>, <c>, 'value <i> <c>', {<c>, <c + 1>}, {<c>: 'm<c>'}, {street: 'S<c>', zip: <c>}) USING TIMESTAMP
+<100000 + 100 * i + c>`. DSE gave the creator `cassandra` `PROXY.EXECUTE` and `PROXY.LOGIN` on the roles it created, and
+`system_auth.role_permissions` holds `app`'s grant on `authentication_schemes/INTERNAL`.
+
+`killed/dse-5.1.51/`: as `killed/<version>/` with two DSE 5.1.51 nodes in one container and 1 MB commit log segments
+(host ids `b4032b4b-60a9-46a2-91a2-159f361f2671` and `9c6abae5-73a4-463e-9527-6edc2d45ba7f`). The two segments of
+version 6 are cut after their last written byte and 8 zero bytes (DSE preallocates them to 1 MB of zeros).
+
+`node/dse-5.1.51-features/`: a single node of cluster `Test Cluster` (token `0`, host id
+`256e6bfb-c5fb-441d-91dd-9bf22f8ca27b`, Thrift on, DSEFS on) started with `-k -g` (Analytics and Graph), given a classic
+graph `g1` (two vertices and an edge), a Spark SQL table `feat.t1`, a DSEFS file and the CFS file `cfs:///feat/hosts`
+(`/etc/hosts` of the container, written with `dse hadoop fs -put`), then restarted with every feature off (workload
+`Cassandra`, DSEFS and Thrift off) and drained. `system.local` gave the schema version
+`734fb5a2-7e7a-393c-95e6-ba9d328b9989`. Copied: the data directories of `system_schema`, `cfs` and `cfs_archive`,
+with their `sblocks` tables on DSE's `CFSCompactionStrategy` as DSE created them, and those of `system.local` (its
+`me-28` holds the workloads `Analytics`, `Cassandra` and `Graph` and the graph flag on, `me-29` and `me-30` the workload
+`Cassandra` after the restart), `system.peers` (empty) and `system."IndexInfo"` (backups left out). The other keyspaces
+of the schema, among them `g1`, `g1_system`, `g1_pvt`, `dsefs`, `HiveMetaStore` and `spark_system`, have no data here.
+
+From HCD-608's DSE 5.1.51 fixtures, taken on a three-node cluster (cluster `Test Cluster`, `DseSimpleSnitch`,
+broadcast addresses 127.0.51.11-13) through a relay that recorded every byte of the storage-port connections:
+`handshake/dse-5.1.51.txt`, the handshake of two connections at the restart of node 3 (`msg1` the pre-4.0 first
+message at version 11, `msg2` the answer 11, `msg3` the version 11 and the connecting node's address, `message1` the
+first message, a `GOSSIP_DIGEST_SYN`); `messages/dse-5.1.51/gossip-digest-ack.txt`, the `GOSSIP_DIGEST_ACK` node 1
+sent to node 3 then, with the states of the three nodes (one line per message: name, verb, sender, receiver, hex).
+Lines starting with `#` were written by the extraction.

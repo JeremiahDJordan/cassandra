@@ -425,6 +425,8 @@ public class MessagingServiceTest
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
             assertTrue(DseModeChecks.listensOnSslStoragePort(serverEncryptionOptions));
             listen(serverEncryptionOptions, false);
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_5_1);
+            assertTrue(DseModeChecks.listensOnSslStoragePort(serverEncryptionOptions));
 
             // in UPGRADING after a DSE mode, whose record the listeners are set up before the node reads
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
@@ -433,6 +435,9 @@ public class MessagingServiceTest
             FileUtils.write(record, Collections.singletonList(StorageCompatibilityMode.DSE_6_8.name()));
             assertTrue(DseModeChecks.listensOnSslStoragePort(serverEncryptionOptions));
             listen(serverEncryptionOptions, false);
+            record.delete();
+            FileUtils.write(record, Collections.singletonList(StorageCompatibilityMode.DSE_5_1.name()));
+            assertTrue(DseModeChecks.listensOnSslStoragePort(serverEncryptionOptions));
         }
         finally
         {

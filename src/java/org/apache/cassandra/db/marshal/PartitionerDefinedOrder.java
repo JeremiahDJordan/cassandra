@@ -30,6 +30,7 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.serializers.TypeSerializer;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable.Version;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
@@ -160,7 +161,9 @@ public class PartitionerDefinedOrder extends AbstractType<ByteBuffer>
     @Override
     public String toString(boolean ignoreFreezing)
     {
-        if (partitionKeyType != null && !DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5))
+        // the tools of DSE_5_1 write the sstables of secondary indexes with the type DSE 5.1 reads
+        if (partitionKeyType != null && !DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5)
+            && DatabaseDescriptor.getStorageCompatibilityModeForWrites() != StorageCompatibilityMode.DSE_5_1)
         {
             // TODO Partition key is always frozen, though - should we pass ignoreFreezing to partitionKeyType.toString()? The default toString assumed ignoreFreezing=false so leaving that way for now
             return String.format("%s(%s:%s)", getClass().getName(), partitioner.getClass().getName(), partitionKeyType.toString(false));

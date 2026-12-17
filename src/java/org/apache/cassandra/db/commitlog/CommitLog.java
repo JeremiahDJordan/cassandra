@@ -285,14 +285,17 @@ public class CommitLog implements CommitLogMBean
     }
 
     /**
-     * Whether {@code segment} was written by DSE 6.8 or 6.9 and this node runs in a DSE mode: its mutations of tables
-     * this node doesn't know are of DSE-only tables, so the segment isn't kept for them, which would replay it at every
-     * start, after the deletions of what it holds may have been purged.
+     * Whether {@code segment} was written by DSE 6.8 or 6.9 and this node runs in DSE_6_8 or DSE_6_9, or may have been
+     * written by DSE 5.1, of the version of this node's own segments, and this node runs in DSE_5_1: its mutations of
+     * tables this node doesn't know are of DSE-only tables, so the segment isn't kept for them, which would replay it at
+     * every start, after the deletions of what it holds may have been purged.
      */
     private static boolean isDseSegmentInDseMode(File segment)
     {
-        return StorageCompatibilityMode.current().isDse()
-               && CommitLogDescriptor.fromFileName(segment.name()).version == CommitLogDescriptor.VERSION_DSE_68;
+        StorageCompatibilityMode mode = StorageCompatibilityMode.current();
+        int version = CommitLogDescriptor.fromFileName(segment.name()).version;
+        return mode.isDse() && version == CommitLogDescriptor.VERSION_DSE_68
+               || mode == StorageCompatibilityMode.DSE_5_1 && version == CommitLogDescriptor.VERSION_30;
     }
 
     /**

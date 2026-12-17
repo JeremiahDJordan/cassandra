@@ -40,8 +40,8 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * The commit log segments of DSE 6.8 and 6.9 that a node in a DSE mode replays, and those it writes, which DSE replays
- * after the node goes back to DSE.
+ * The commit log segments of DSE that a node in a DSE mode replays, and those it writes, which DSE replays after the
+ * node goes back to DSE.
  */
 public class DseModeCommitLogTest extends CQLTester
 {
@@ -119,7 +119,7 @@ public class DseModeCommitLogTest extends CQLTester
                     DseFixtures.copyKilledNodeFiles(release.getKey(), "commitlog", directory.toPath());
                     Map<Keyspace, Integer> replayed = CommitLog.instance.recoverSegmentsOnDiskNoArchive(ColumnFamilyStore.FlushReason.STARTUP, directory.tryList());
                     assertThat(replayed.get(Keyspace.open("clh"))).isEqualTo(14);
-                    assertThat(directory.tryListNames()).hasSize(replayMode.isDse() ? 0 : 1);
+                    assertThat(directory.tryListNames()).hasSize(replayMode.isAnyDse() ? 0 : 1);
                 }
                 finally
                 {

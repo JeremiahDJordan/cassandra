@@ -415,7 +415,7 @@ public class OutboundConnectionInitiator<SuccessType extends OutboundConnectionI
                 else if (requestMessagingVersion >= VERSION_40)
                 {
                     // a DSE 6 node answered our 4.0 first message with its own version: it speaks the 3.0.14 dialect to us
-                    result = type.isMessaging() && DatabaseDescriptor.getStorageCompatibilityMode().isDse()
+                    result = type.isMessaging() && DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse()
                              ? retry(VERSION_3014)
                              : incompatible(-1, peerMessagingVersion);
                 }

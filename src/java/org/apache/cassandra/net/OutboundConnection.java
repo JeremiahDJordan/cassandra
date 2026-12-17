@@ -1234,7 +1234,7 @@ public class OutboundConnection
                 // read first, so that a version recorded after it fails the check of a retry
                 attemptedRawVersion = MessagingService.instance().versions.getRawIfKnown(template.to);
                 // in the DSE modes a peer's version can cross 12 after this connection copied the versions
-                int knownMessagingVersion = DatabaseDescriptor.getStorageCompatibilityMode().isDse()
+                int knownMessagingVersion = DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse()
                                             ? MessagingService.instance().versions.get(template.to)
                                             : messagingVersion();
                 if (knownMessagingVersion != messagingVersion)
@@ -1257,16 +1257,16 @@ public class OutboundConnection
                 // For outbound connections, if the authentication fails, we should fall back to other SSL strategies
                 // while talking to older nodes in the cluster which are configured to make NON-SSL connections
                 SslFallbackConnectionType[] fallBackSslFallbackConnectionTypes = SslFallbackConnectionType.values();
-                // DSE 6 nodes accept no plain text where they expect TLS
+                // DSE nodes accept no plain text where they expect TLS
                 int index = sslFallbackEnabled && settings.withEncryption() && settings.encryption.getOptional()
-                            && !DatabaseDescriptor.getStorageCompatibilityMode().isDse() ?
+                            && !DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse() ?
                             (int) (connectionAttempts - 1) % fallBackSslFallbackConnectionTypes.length : 0;
                 if (fallBackSslFallbackConnectionTypes[index] != SslFallbackConnectionType.SERVER_CONFIG)
                 {
                     logger.info("ConnectionId {} is falling back to {} reconnect strategy for retry", id(), fallBackSslFallbackConnectionTypes[index]);
                 }
                 // the pre-4.0 handshake is only spoken in the DSE modes
-                int requestMessagingVersion = messagingVersion < VERSION_40 && !DatabaseDescriptor.getStorageCompatibilityMode().isDse()
+                int requestMessagingVersion = messagingVersion < VERSION_40 && !DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse()
                                               ? VERSION_40 : messagingVersion;
                 initiateMessaging(eventLoop, type, fallBackSslFallbackConnectionTypes[index], settings, requestMessagingVersion, result)
                 .addListener(future -> {

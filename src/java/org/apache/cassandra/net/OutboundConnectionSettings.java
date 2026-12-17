@@ -448,7 +448,7 @@ public class OutboundConnectionSettings
      */
     public OutboundConnectionSettings withLegacyPortIfNecessary()
     {
-        if (!withEncryption() || !DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+        if (!withEncryption() || !DatabaseDescriptor.getStorageCompatibilityMode().isAnyDse())
             return this;
         return withConnectTo(connectTo().withPort(DatabaseDescriptor.getSSLStoragePort()));
     }

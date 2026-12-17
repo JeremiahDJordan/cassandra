@@ -167,7 +167,7 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         }
 
         if (attrs.isCustom && NoopIndex.isDseStandIn(IndexMetadata.expandAliases(attrs.customClass)) && !INDEX_UNKNOWN_IGNORE.getBoolean())
-            throw new ConfigurationException(String.format("%s is only for the indexes DSE 6.8 and 6.9 created with it, and maintains nothing", attrs.customClass));
+            throw new ConfigurationException(String.format("%s is only for the indexes DSE created with it, and maintains nothing", attrs.customClass));
 
         attrs.maybeApplyDefaultIndex();
         attrs.validate();

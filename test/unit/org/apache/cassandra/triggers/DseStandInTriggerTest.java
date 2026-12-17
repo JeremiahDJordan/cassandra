@@ -43,6 +43,6 @@ public class DseStandInTriggerTest extends CQLTester
         assertRows(execute("SELECT k, v FROM %s"), row(1, "one"));
 
         assertThatThrownBy(() -> execute("CREATE TRIGGER t ON %s USING '" + TRIGGER + "'"))
-        .hasMessageContaining(TRIGGER + " is only for the tables DSE 6.8 and 6.9 created with it");
+        .hasMessageContaining(TRIGGER + " is only for the tables DSE created with it");
     }
 }
