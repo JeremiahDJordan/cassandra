@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.cql;
 
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.After;
@@ -204,10 +205,10 @@ public class VersionPerTableTest extends VectorTester
         CompletableFuture<Void> drop = CompletableFuture.runAsync(() -> dropIndex("DROP INDEX %s." + vectorIndex));
         try
         {
-            await().atMost(1, TimeUnit.MINUTES).until(() -> indexReload.getCount() == 1);
+            long heldSince = awaitHeld(indexReload, drop);
             execute("INSERT INTO %s (k, n, v) VALUES (1, 0, [2.0, 3.0])");
             flush();
-            assertThat(drop).isNotDone();
+            assertStillHeld(heldSince, drop);
         }
         finally
         {
@@ -230,8 +231,8 @@ public class VersionPerTableTest extends VectorTester
         execute("INSERT INTO %s (pk, ck, n, m) VALUES (0, 1, 1, 1)");
         flush();
 
-        // the table writes ga from its next memtable on, while its aa sstables keep their version
-        setVersion(Version.GA);
+        // the table writes the latest version from its next memtable on, while its aa sstables keep their version
+        setVersion(Version.LATEST);
         createIndex("CREATE INDEX ON %s(m) USING 'sai'");
         execute("INSERT INTO %s (pk, ck, n, m) VALUES (0, 2, 0, 1)");
         execute("INSERT INTO %s (pk, ck, n, m) VALUES (0, 3, 1, 1)");
@@ -239,7 +240,7 @@ public class VersionPerTableTest extends VectorTester
         flush();
         assertScalarRows();
         upgradeSSTables();
-        verifySAIVersionInUse(Version.GA);
+        verifySAIVersionInUse(Version.LATEST);
         assertScalarRows();
 
         // with all the sstables upgraded, a vector index can be created without a restart
@@ -375,10 +376,10 @@ public class VersionPerTableTest extends VectorTester
         CompletableFuture<UntypedResultSet> read = CompletableFuture.supplyAsync(() -> execute("SELECT ck FROM %s WHERE n = 1"));
         try
         {
-            await().atMost(1, TimeUnit.MINUTES).until(() -> search.getCount() == 1);
+            long heldSince = awaitHeld(search, read);
             execute("INSERT INTO %s (pk, ck, n) VALUES (0, 0, 1)");
             execute("INSERT INTO %s (pk, ck, n) VALUES (0, 1, 1)");
-            assertThat(read).isNotDone();
+            assertStillHeld(heldSince, read);
         }
         finally
         {
@@ -423,10 +424,10 @@ public class VersionPerTableTest extends VectorTester
         CompletableFuture<Void> flush = CompletableFuture.runAsync(this::flush);
         try
         {
-            await().atMost(1, TimeUnit.MINUTES).until(() -> complete.getCount() == 1);
+            long heldSince = awaitHeld(complete, flush);
             setVersion(changed);
             execute("INSERT INTO %s (pk, ck, body) VALUES (?, 0, 'durian')", partitions);
-            assertThat(flush).isNotDone();
+            assertStillHeld(heldSince, flush);
         }
         finally
         {
@@ -481,6 +482,21 @@ public class VersionPerTableTest extends VectorTester
         assertRowsIgnoringOrder(execute("SELECT ck FROM %s WHERE n = 1 AND m = 1"), row(1), row(3));
         assertRowsIgnoringOrder(execute("SELECT ck FROM %s WHERE n = 1"), row(0), row(1), row(3));
         assertRowsIgnoringOrder(execute("SELECT ck FROM %s WHERE m = 1"), row(1), row(2), row(3));
+    }
+
+    // Returns when the operation was seen held at the barrier
+    private static long awaitHeld(Injections.Barrier barrier, Future<?> operation)
+    {
+        await().atMost(1, TimeUnit.MINUTES).until(() -> barrier.getCount() == 1 || operation.isDone());
+        assertThat(operation).isNotDone();
+        return System.nanoTime();
+    }
+
+    // The barrier lets the operation go after 20 seconds, which a test under load must not mistake for a held one
+    private static void assertStillHeld(long heldSince, Future<?> operation)
+    {
+        assertThat(operation).isNotDone();
+        assertThat(TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - heldSince)).isLessThan(15);
     }
 
     private static void setVersion(Version version)
