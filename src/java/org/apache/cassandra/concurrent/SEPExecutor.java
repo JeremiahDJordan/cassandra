@@ -231,7 +231,9 @@ public class SEPExecutor implements LocalAwareExecutorPlus, SEPExecutorMBean
     public void maybeExecuteImmediately(Runnable task)
     {
         task = taskFactory.toExecute(task);
-        if (!takeWorkPermit(false))
+        // only a worker of this pool runs the task itself: other callers, such as scheduled tasks, can be interrupted,
+        // and an interrupted read closes the FileChannel that all readers of the sstable share
+        if (!SEPWorker.isWorkerOf(pool) || !takeWorkPermit(false))
         {
             addTask(task);
         }
