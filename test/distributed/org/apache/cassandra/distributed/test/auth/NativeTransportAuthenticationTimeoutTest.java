@@ -21,13 +21,11 @@ package org.apache.cassandra.distributed.test.auth;
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
 
-import com.datastax.driver.core.EndPoint;
-import com.datastax.driver.core.PlainTextAuthProvider;
-
 import org.assertj.core.api.Assertions;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.auth.AuthTestUtils;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.distributed.Cluster;
@@ -107,7 +105,7 @@ public class NativeTransportAuthenticationTimeoutTest extends TestBaseImpl
             {
                 client.connect(false);
                 AuthSuccess response = (AuthSuccess) client.execute(new AuthResponse(
-                getToken("cassandra", "cassandra")));
+                AuthTestUtils.getToken("cassandra", "cassandra")));
                 Assertions.assertThat(response)
                           .as("Expected successful authentication")
                           .isNotNull();
@@ -142,7 +140,7 @@ public class NativeTransportAuthenticationTimeoutTest extends TestBaseImpl
             {
                 client.connect(false);
                 Assertions.assertThatThrownBy(() -> client.execute(new AuthResponse(
-                          getToken("cassandra", "wrong_password"))))
+                          AuthTestUtils.getToken("cassandra", "wrong_password"))))
                           .hasRootCauseInstanceOf(AuthenticationException.class);
                 assertConnectionEventuallyCloses(client);
             }
@@ -211,14 +209,6 @@ public class NativeTransportAuthenticationTimeoutTest extends TestBaseImpl
         // the default superuser is created asynchronously after a node starts
         Auth.waitForExistingRoles(cluster.get(1));
         return cluster;
-    }
-
-    /**
-     * @return token of SASL PLAIN mechanism as a client sends it in AUTH_RESPONSE message
-     */
-    private static byte[] getToken(String username, String password)
-    {
-        return new PlainTextAuthProvider(username, password).newAuthenticator((EndPoint) null, null).initialResponse();
     }
 
     private static void assertConnectionEventuallyCloses(SimpleClient client)

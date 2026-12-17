@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Iterator;
 import java.util.List;
+import java.util.UUID;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Iterables;
@@ -71,6 +72,7 @@ import org.apache.cassandra.service.accord.api.PartitionKey;
 import org.apache.cassandra.service.accord.serializers.TableMetadatas;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.Epoch;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static org.apache.cassandra.db.SerializationHeader.StableHeaderSerializer.STABLE;
@@ -713,12 +715,26 @@ public interface PartitionUpdate extends Partition
             }
         }
 
-        public static boolean isEmpty(ByteBuffer in, DeserializationHelper.Flag flag, DecoratedKey key, int version) throws IOException
+        /**
+         * Reads the empty flag from a serialized update without deserializing it.
+         *
+         * The table id and the partition key in the bytes must match {@code cfId} and
+         * {@code rowKey}. A mismatch means the bytes were not written at {@code version}, or belong
+         * to another partition, so the flags byte would be read from the wrong offset.
+         *
+         * @throws IOException if the table id or key does not match, or the buffer is too short
+         */
+        public static boolean isEmpty(ByteBuffer in, ByteBuffer rowKey, UUID cfId, int version) throws IOException
         {
             int position = in.position();
-            position += 16; // CFMetaData.serializer.deserialize(in, version);
-            if (position >= in.limit())
+            if (position + 16 >= in.limit())
                 throw new EOFException();
+
+            long msb = in.getLong(position);
+            long lsb = in.getLong(position + 8);
+            if (msb != cfId.getMostSignificantBits() || lsb != cfId.getLeastSignificantBits())
+                throw new IOException("table id " + new UUID(msb, lsb) + " in the update is not " + cfId);
+            position += 16;
 
             if (MessagingService.isVersion60OrLater(version))
             {
@@ -726,13 +742,18 @@ public interface PartitionUpdate extends Partition
                 position += VIntCoding.computeUnsignedVIntSize(epoch);
             }
 
-            // DecoratedKey key = metadata.decorateKey(ByteBufferUtil.readWithVIntLength(in));
             int keyLength = VIntCoding.getUnsignedVInt32(in, position);
-            position += keyLength + VIntCoding.computeUnsignedVIntSize(keyLength);
-            if (position >= in.limit())
+            if (keyLength != rowKey.remaining())
+                throw new IOException("partition key length " + keyLength + " in the update is not " + rowKey.remaining());
+
+            int keyStart = position + VIntCoding.computeUnsignedVIntSize(keyLength);
+            int keyEnd = keyStart + keyLength;
+            if (keyEnd >= in.limit())
                 throw new EOFException();
-            int flags = in.get(position) & 0xff;
-            return (flags & IS_EMPTY) != 0;
+            if (ByteBufferUtil.compareSubArrays(in, keyStart, rowKey, rowKey.position(), keyLength) != 0)
+                throw new IOException("partition key in the update is not the expected key");
+
+            return (in.get(keyEnd) & 0xff & IS_EMPTY) != 0;
         }
 
         public long serializedSize(PartitionUpdate update, int version)

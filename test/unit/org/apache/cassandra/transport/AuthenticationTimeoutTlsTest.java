@@ -28,8 +28,6 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.EncryptionOptions;
-import org.apache.cassandra.config.EncryptionOptions.ClientEncryptionOptions;
-import org.apache.cassandra.config.EncryptionOptions.ClientEncryptionOptions.ClientAuth;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.metrics.ClientMetrics;
@@ -53,17 +51,13 @@ import static org.junit.Assert.assertTrue;
 public class AuthenticationTimeoutTlsTest extends CQLTester
 {
     private static final long AWAIT_SECONDS = 30;
-    private static final String KEYSTORE_PATH = "test/conf/cassandra_ssl_test.keystore";
-    private static final String TRUSTSTORE_PATH = "test/conf/cassandra_ssl_test.truststore";
-    private static final String STORE_PASSWORD = "cassandra";
-
     private long originalAuthTimeout;
 
     @BeforeClass
     public static void setUpClass()
     {
         CQLTester.setUpClass();
-        DatabaseDescriptor.updateNativeProtocolEncryptionOptions(options -> withTestStores(options, ClientAuth.NOT_REQUIRED));
+        requireNativeProtocolClientEncryption();
         requireNetwork(server -> server.withTlsEncryptionPolicy(EncryptionOptions.TlsEncryptionPolicy.ENCRYPTED), cluster -> {});
     }
 
@@ -126,21 +120,9 @@ public class AuthenticationTimeoutTlsTest extends CQLTester
 
     private static SimpleClient newTlsClient()
     {
-        // a client uses the truststore to verify the certificate of a server only when require_client_auth is set;
-        // SimpleClient applies the options itself, so it gets a copy that isn't applied yet
-        return new SimpleClient(nativeAddr.getHostAddress(), nativePort, new ClientEncryptionOptions(withTestStores(new ClientEncryptionOptions(), ClientAuth.REQUIRED)));
-    }
-
-    private static ClientEncryptionOptions withTestStores(ClientEncryptionOptions options, ClientAuth clientAuth)
-    {
-        return new ClientEncryptionOptions.Builder(options).withEnabled(true)
-                                                           .withKeyStore(KEYSTORE_PATH)
-                                                           .withKeyStorePassword(STORE_PASSWORD)
-                                                           .withTrustStore(TRUSTSTORE_PATH)
-                                                           .withTrustStorePassword(STORE_PASSWORD)
-                                                           .withRequireEndpointVerification(false)
-                                                           .withRequireClientAuth(clientAuth)
-                                                           .build();
+        return SimpleClient.builder(nativeAddr.getHostAddress(), nativePort)
+                           .encryption(TlsTestUtils.getClientEncryptionOptions())
+                           .build();
     }
 
     private static void awaitTlsHandshake(SimpleClient client) throws InterruptedException

@@ -207,6 +207,8 @@ public class SSTableRewriter extends Transactional.AbstractTransactional impleme
                 {
                     reader.trySkipFileCacheBefore(key);
                 }
+                // reset here too, so the cache skip runs once per interval and not for every later partition
+                currentlyOpenedEarlyAt = writer.getFilePointer();
             }
             else
             {

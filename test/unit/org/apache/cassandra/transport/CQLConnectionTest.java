@@ -422,11 +422,11 @@ public class CQLConnectionTest
     {
         // a later frame of a request being accumulated is corrupt
         HoldingConsumer consumer = new HoldingConsumer();
-        List<ErrorMessage> errors = sendLargeMessageWhileHoldingRequest(consumer,
-                                                                        new AllocationObserver(false),
-                                                                        () -> {},
-                                                                        MAX_FRAMED_PAYLOAD_SIZE * 5 / 2,
-                                                                        corruptByteAt(MAX_FRAMED_PAYLOAD_SIZE + 1000));
+        Queue<ErrorMessage> errors = sendLargeMessageWhileHoldingRequest(consumer,
+                                                                         new AllocationObserver(false),
+                                                                         () -> {},
+                                                                         MAX_FRAMED_PAYLOAD_SIZE * 5 / 2,
+                                                                         corruptByteAt(MAX_FRAMED_PAYLOAD_SIZE + 1000));
         assertCrcErrorOnly(errors);
 
         // a request is rejected because the dispatcher queue is full, and its last frame is corrupt
@@ -483,11 +483,11 @@ public class CQLConnectionTest
 
         // the request is processed, and its capacity released as flushing its response would
         HoldingConsumer consumer = new HoldingConsumer();
-        List<ErrorMessage> errors = sendWhileHoldingRequest(consumer,
-                                                            new AllocationObserver(false),
-                                                            () -> {},
-                                                            Function.identity(),
-                                                            sendInUncontainedFrameThenClose(consumer, client -> consumer.dispatched.get() == 2));
+        Queue<ErrorMessage> errors = sendWhileHoldingRequest(consumer,
+                                                             new AllocationObserver(false),
+                                                             () -> {},
+                                                             Function.identity(),
+                                                             sendInUncontainedFrameThenClose(consumer, client -> consumer.dispatched.get() == 2));
         assertThat(errors).isEmpty();
 
         // the request is rejected because the dispatcher queue is full
@@ -498,13 +498,13 @@ public class CQLConnectionTest
                                          Function.identity(),
                                          sendInUncontainedFrameThenClose(queueFull, client -> !client.inboundMessages.isEmpty()));
         assertThat(errors).hasSize(1);
-        assertThat(errors.get(0).error.getMessage()).contains("Request has spent over");
+        assertThat(errors.peek().error.getMessage()).contains("Request has spent over");
     }
 
-    private static void assertCrcErrorOnly(List<ErrorMessage> errors)
+    private static void assertCrcErrorOnly(Queue<ErrorMessage> errors)
     {
         assertThat(errors).hasSize(1);
-        assertThat(errors.get(0).error.getMessage()).contains("unrecoverable CRC mismatch detected in frame body");
+        assertThat(errors.peek().error.getMessage()).contains("unrecoverable CRC mismatch detected in frame body");
     }
 
     // Flips a bit of the byte at the given offset of what the server receives
@@ -1766,11 +1766,11 @@ public class CQLConnectionTest
      * through the given transform. Once the server has closed the connection, checks that the endpoint reserve
      * holds exactly the first request's bytes, and returns the errors the client received.
      */
-    private List<ErrorMessage> sendLargeMessageWhileHoldingRequest(HoldingConsumer consumer,
-                                                                   AllocationObserver observer,
-                                                                   Runnable beforeLargeMessage,
-                                                                   int largeMessageSize,
-                                                                   Function<ByteBuf, ByteBuf> transform) throws Exception
+    private Queue<ErrorMessage> sendLargeMessageWhileHoldingRequest(HoldingConsumer consumer,
+                                                                    AllocationObserver observer,
+                                                                    Runnable beforeLargeMessage,
+                                                                    int largeMessageSize,
+                                                                    Function<ByteBuf, ByteBuf> transform) throws Exception
     {
         return sendWhileHoldingRequest(consumer, observer, beforeLargeMessage, transform,
                                        client -> client.send(randomEnvelope(2, Message.Type.OPTIONS, largeMessageSize, largeMessageSize)));
@@ -1781,11 +1781,11 @@ public class CQLConnectionTest
      * receives through the given transform. Once the server has closed the connection, checks that the endpoint
      * reserve holds exactly the first request's bytes, and returns the errors the client received.
      */
-    private List<ErrorMessage> sendWhileHoldingRequest(HoldingConsumer consumer,
-                                                       AllocationObserver observer,
-                                                       Runnable beforeSend,
-                                                       Function<ByteBuf, ByteBuf> transform,
-                                                       Consumer<Client> sender) throws Exception
+    private Queue<ErrorMessage> sendWhileHoldingRequest(HoldingConsumer consumer,
+                                                        AllocationObserver observer,
+                                                        Runnable beforeSend,
+                                                        Function<ByteBuf, ByteBuf> transform,
+                                                        Consumer<Client> sender) throws Exception
     {
         InboundProxyHandler.Controller controller = new InboundProxyHandler.Controller();
         ServerConfigurator configurator = ServerConfigurator.builder()
@@ -1817,7 +1817,7 @@ public class CQLConnectionTest
             assertThat(observer.endpoint.using()).isEqualTo(HELD_REQUEST_SIZE);
 
             assertTrue(client.channel.closeFuture().await(10, TimeUnit.SECONDS));
-            List<ErrorMessage> errors = new ArrayList<>();
+            Queue<ErrorMessage> errors = new LinkedBlockingQueue<>();
             Envelope received;
             while ((received = client.pollResponses()) != null)
             {

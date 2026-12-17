@@ -105,6 +105,7 @@ public class RateLimitingTest extends NativeProtocolLimitsTestBase
             }
         };
 
+        ClientResourceLimits.GLOBAL_REQUEST_LIMITER.reset(ticker);
         ClientResourceLimits.setGlobalLimit(MAX_LONG_CONFIG_VALUE);
     }
 

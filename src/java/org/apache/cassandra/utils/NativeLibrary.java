@@ -233,7 +233,7 @@ public class NativeLibrary implements INativeLibrary
             int sublen = (int) Math.min(Integer.MAX_VALUE, len);
             trySkipCache(fd, offset, sublen, fileName);
             len -= sublen;
-            offset -= sublen;
+            offset += sublen;
         }
     }
 

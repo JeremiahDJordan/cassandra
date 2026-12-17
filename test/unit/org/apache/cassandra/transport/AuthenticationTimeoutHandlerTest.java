@@ -21,9 +21,6 @@ package org.apache.cassandra.transport;
 import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 
-import com.datastax.driver.core.EndPoint;
-import com.datastax.driver.core.PlainTextAuthProvider;
-
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -47,6 +44,7 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.embedded.EmbeddedChannel;
 
+import static org.apache.cassandra.auth.AuthTestUtils.getToken;
 import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -321,13 +319,5 @@ public class AuthenticationTimeoutHandlerTest extends CQLTester
         await().atMost(AWAIT_SECONDS, TimeUnit.SECONDS)
                .untilAsserted(() -> assertNull("Authentication timeout handler should be removed after authentication",
                                                pipeline.get(AuthenticationTimeoutHandler.class)));
-    }
-
-    /**
-     * @return token of SASL PLAIN mechanism as a client sends it in AUTH_RESPONSE message
-     */
-    private static byte[] getToken(String username, String password)
-    {
-        return new PlainTextAuthProvider(username, password).newAuthenticator((EndPoint) null, null).initialResponse();
     }
 }
