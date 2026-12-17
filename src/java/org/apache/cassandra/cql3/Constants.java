@@ -282,13 +282,10 @@ public abstract class Constants
         {
             if (!testAssignment(keyspace, receiver).isAssignable())
             {
-                String msg = String.format("Invalid %s constant (%%s) for \"%s\" of type %s",
-                                           type,
-                                           receiver.name,
-                                           receiver.type.asCQL3Type());
-
-                throw new InvalidRequestException(String.format(msg, text),
-                                                  String.format(msg, RedactionUtil.redact(text.length())));
+                String msg = "Invalid %s constant (%s) for \"%s\" of type %s";
+                CQL3Type cqlType = receiver.type.asCQL3Type();
+                throw new InvalidRequestException(String.format(msg, type, text, receiver.name, cqlType),
+                                                  String.format(msg, type, RedactionUtil.redact(text.length()), receiver.name, cqlType));
             }
 
             return new Value(parsedValue(receiver.type));
