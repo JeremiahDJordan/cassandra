@@ -20,12 +20,16 @@ package org.apache.cassandra.concurrent;
 
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -41,6 +45,9 @@ import org.junit.Test;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.util.ChannelProxy;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -295,24 +302,32 @@ public class SEPExecutorTest
     }
 
     @Test
-    public void testMaybeExecuteImmediatelyCountsCompletedTask() throws InterruptedException, TimeoutException
+    public void testMaybeExecuteImmediatelyCountsCompletedTask() throws Exception
     {
-        // without a spinning worker the queued task stays unclaimed, so maybeExecuteImmediately runs on the calling thread
+        // without a spinning worker the queued task stays unclaimed while maybeExecuteImmediately runs on the calling worker
+        AtomicBoolean startSpinningWorkers = new AtomicBoolean(true);
         SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool")
         {
             @Override
             void maybeStartSpinningWorker()
             {
+                if (startSpinningWorkers.get())
+                    super.maybeStartSpinningWorker();
             }
         };
         try
         {
             LocalAwareExecutorPlus executor = sharedPool.newExecutor(1, "TEST", "TEST");
+            LocalAwareExecutorPlus caller = sharedPool.newExecutor(1, "TEST", "CALLER");
             CountDownLatch queuedTaskRan = new CountDownLatch(1);
-            executor.execute(queuedTaskRan::countDown);
-            AtomicReference<Thread> ranOn = new AtomicReference<>();
-            executor.maybeExecuteImmediately(() -> ranOn.set(Thread.currentThread()));
-            assertThat(ranOn.get()).isSameAs(Thread.currentThread());
+            boolean ranOnCaller = caller.submit(() -> {
+                startSpinningWorkers.set(false);
+                executor.execute(queuedTaskRan::countDown);
+                AtomicReference<Thread> ranOn = new AtomicReference<>();
+                executor.maybeExecuteImmediately(() -> ranOn.set(Thread.currentThread()));
+                return ranOn.get() == Thread.currentThread();
+            }).get(10, TimeUnit.SECONDS);
+            assertThat(ranOnCaller).isTrue();
             assertThat(queuedTaskRan.await(10, TimeUnit.SECONDS)).isTrue();
             Util.spinAssertEquals(0, executor::getActiveTaskCount, 10);
             assertThat(executor.getCompletedTaskCount()).isEqualTo(2);
@@ -332,10 +347,13 @@ public class SEPExecutorTest
         {
             LocalAwareExecutorPlus executor = sharedPool.newExecutor(1, "TEST", "InlineTermination");
             CountDownLatch started = new CountDownLatch(1);
-            Thread caller = new Thread(() -> executor.maybeExecuteImmediately(() -> {
-                started.countDown();
-                Uninterruptibles.awaitUninterruptibly(release);
-            }));
+            Thread caller = new Thread(() -> {
+                SEPWorker.setWorkerOf(sharedPool);
+                executor.maybeExecuteImmediately(() -> {
+                    started.countDown();
+                    Uninterruptibles.awaitUninterruptibly(release);
+                });
+            });
             caller.start();
             assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
 
@@ -371,10 +389,13 @@ public class SEPExecutorTest
             CountDownLatch queuedTaskRan = new CountDownLatch(1);
             CountDownLatch started = new CountDownLatch(1);
             executor.execute(queuedTaskRan::countDown);
-            Thread caller = new Thread(() -> executor.maybeExecuteImmediately(() -> {
-                started.countDown();
-                Uninterruptibles.awaitUninterruptibly(release);
-            }));
+            Thread caller = new Thread(() -> {
+                SEPWorker.setWorkerOf(sharedPool);
+                executor.maybeExecuteImmediately(() -> {
+                    started.countDown();
+                    Uninterruptibles.awaitUninterruptibly(release);
+                });
+            });
             caller.start();
             assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
 
@@ -440,7 +461,7 @@ public class SEPExecutorTest
             AtomicBoolean ran = new AtomicBoolean();
             executor.execute(() -> ran.set(true));
             // with a task queued the inline call takes a work permit, and must give it back
-            executor.maybeExecuteImmediately(() -> ran.set(true));
+            runAsWorkerOf(sharedPool, () -> executor.maybeExecuteImmediately(() -> ran.set(true)));
             // a spinning worker that read the executor list before shutdown() claims queued tasks this way
             assertThat(executor.takeWorkPermit(true)).isFalse();
             assertThat(ran.get()).isFalse();
@@ -488,6 +509,7 @@ public class SEPExecutorTest
                     Thread thread = new Thread(() -> {
                         if (inline)
                         {
+                            SEPWorker.setWorkerOf(sharedPool);
                             maybeExecuteImmediately(inlineTaskRan::countDown);
                         }
                         // as a spinning worker that read the executor list before shutdown() does
@@ -650,7 +672,7 @@ public class SEPExecutorTest
             assertThat(executor.shutdownNow().size()).isZero();
             AtomicBoolean ran = new AtomicBoolean();
             executor.execute(() -> ran.set(true));
-            executor.maybeExecuteImmediately(() -> ran.set(true));
+            runAsWorkerOf(sharedPool, () -> executor.maybeExecuteImmediately(() -> ran.set(true)));
             assertThat(executor.takeWorkPermit(true)).isFalse();
             assertThat(ran.get()).isFalse();
 
@@ -701,6 +723,71 @@ public class SEPExecutorTest
         {
             release.countDown();
             sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testMaybeExecuteImmediatelyOnInterruptedThread() throws Exception
+    {
+        // a read on an interrupted thread closes the channel, which other readers share
+        File file = FileUtils.createDeletableTempFile("SEPExecutorTest", ".db");
+        Files.write(file.toPath(), new byte[]{ 1 });
+        // without a spinning worker the queued task stays unclaimed, and the executor's work permit stays free
+        AtomicBoolean startSpinningWorkers = new AtomicBoolean(false);
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool")
+        {
+            @Override
+            void maybeStartSpinningWorker()
+            {
+                if (startSpinningWorkers.get())
+                    super.maybeStartSpinningWorker();
+            }
+        };
+        try (ChannelProxy channel = new ChannelProxy(file))
+        {
+            LocalAwareExecutorPlus executor = sharedPool.newExecutor(1, "TEST", "TEST");
+            executor.execute(() -> {});
+            CountDownLatch readDone = new CountDownLatch(1);
+            Thread.currentThread().interrupt();
+            try
+            {
+                executor.maybeExecuteImmediately(() -> {
+                    channel.read(ByteBuffer.allocate(1), 0);
+                    readDone.countDown();
+                });
+            }
+            finally
+            {
+                Thread.interrupted();
+            }
+            assertThat(channel.read(ByteBuffer.allocate(1), 0)).isEqualTo(1);
+
+            startSpinningWorkers.set(true);
+            sharedPool.maybeStartSpinningWorker();
+            assertThat(readDone.await(10, TimeUnit.SECONDS)).isTrue();
+        }
+        finally
+        {
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
+
+    /** Runs {@code task} on a thread that is a worker of {@code pool}, as the inline callers of a stage are. */
+    private static void runAsWorkerOf(SharedExecutorPool pool, Runnable task) throws InterruptedException, TimeoutException
+    {
+        FutureTask<Void> asWorker = new FutureTask<>(() -> {
+            SEPWorker.setWorkerOf(pool);
+            task.run();
+            return null;
+        });
+        new Thread(asWorker).start();
+        try
+        {
+            asWorker.get(10, TimeUnit.SECONDS);
+        }
+        catch (ExecutionException e)
+        {
+            throw new AssertionError(e.getCause());
         }
     }
 }
