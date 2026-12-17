@@ -246,34 +246,22 @@ public class CompactionController extends AbstractCompactionController
             return time -> false;
 
         Collection<? extends CompactionSSTable> filteredSSTables = overlapTracker.overlaps(key);
-        Iterable<Memtable> memtables = realm.getAllMemtables();
-        long minTimestampSeen = Long.MAX_VALUE;
-        boolean hasTimestamp = false;
+        long minTimestampSeen;
+        boolean hasTimestamp;
 
-        // TODO: Evaluate if doing this in sort order to minimize mayContainAssumingKeyIsRange calls is a performance improvement.
-        for (CompactionSSTable sstable: filteredSSTables)
+        // A flush releases a memtable after a barrier on the read ordering, which doesn't wait for groups started after
+        // it, so start the group before taking the memtables.
+        try (OpOrder.Group readGroup = startMemtableReadGroup())
         {
-            long sstableMinTimestamp = sstable.getMinTimestamp();
-            // if we don't have bloom filter(bf_fp_chance=1.0 or filter file is missing),
-            // we check index file instead.
-            if (sstableMinTimestamp < minTimestampSeen && sstable.mayContainAssumingKeyIsInRange(key))
-            {
-                minTimestampSeen = sstableMinTimestamp;
-                hasTimestamp = true;
-            }
-        }
+            Iterable<Memtable> memtables = readGroup == null ? Collections.emptyList() : realm.getAllMemtables();
+            minTimestampSeen = getMinTimestampContaining(filteredSSTables, key);
+            hasTimestamp = minTimestampSeen != Long.MAX_VALUE;
 
-        OpOrder.Group readGroup = null;
-        try
-        {
             for (Memtable memtable : memtables)
             {
                 long memtableMinTimestamp = memtable.getMinTimestamp();
                 if (memtableMinTimestamp >= minTimestampSeen || memtableMinTimestamp == Memtable.NO_MIN_TIMESTAMP)
                     continue;
-
-                if (readGroup == null)
-                    readGroup = memtable.readOrdering().start(); // the read order is the same for all memtables of a CFS
 
                 Partition partition = memtable.getPartition(key);
                 if (partition != null)
@@ -283,11 +271,6 @@ public class CompactionController extends AbstractCompactionController
                 }
             }
         }
-        finally
-        {
-            if (readGroup != null)
-                readGroup.close();
-        }
 
         if (!hasTimestamp)
             return time -> true;
@@ -296,6 +279,29 @@ public class CompactionController extends AbstractCompactionController
             final long finalTimestamp = minTimestampSeen;
             return time -> time < finalTimestamp;
         }
+    }
+
+    @Nullable
+    private OpOrder.Group startMemtableReadGroup()
+    {
+        // all memtables of a table share one read ordering
+        Memtable memtable = Iterables.getFirst(realm.getAllMemtables(), null);
+        return memtable == null ? null : memtable.readOrdering().start();
+    }
+
+    private static long getMinTimestampContaining(Collection<? extends CompactionSSTable> sstables, DecoratedKey key)
+    {
+        long minTimestamp = Long.MAX_VALUE;
+        // TODO: Evaluate if doing this in sort order to minimize mayContainAssumingKeyIsRange calls is a performance improvement.
+        for (CompactionSSTable sstable: sstables)
+        {
+            long sstableMinTimestamp = sstable.getMinTimestamp();
+            // if we don't have bloom filter(bf_fp_chance=1.0 or filter file is missing),
+            // we check index file instead.
+            if (sstableMinTimestamp < minTimestamp && sstable.mayContainAssumingKeyIsInRange(key))
+                minTimestamp = sstableMinTimestamp;
+        }
+        return minTimestamp;
     }
 
     public void close()
