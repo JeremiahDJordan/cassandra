@@ -30,9 +30,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  * {@link Memtable#getEstimatedAverageRowSize()}, so both must measure a row the same way. {@link TrieMemtable} does not
  * count the clustering in its live data size, so a table here has a long clustering key.
  * The SAI query planner and the EstimatedRowCount table metric use this estimate.
- * <p>
- * The live data size counts 8 bytes for a primary key liveness, 12 bytes for a row deletion, also when they are empty,
- * and 16 bytes plus the value and the cell path for a cell.
  */
 public class TrieMemtableRowCountEstimateTest extends CQLTester
 {
