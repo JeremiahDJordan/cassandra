@@ -42,12 +42,17 @@ public class CQLSSTableWriterSAIClientTest extends CQLSSTableWriterSAITest
                                                     config.data_file_directories = new String[]{ dataDir.absolutePath() };
                                                     config.default_compaction = new ParameterizedClass("LeveledCompactionStrategy");
                                                     config.num_tokens = 1;
+                                                    configure(config);
                                                     return config;
                                                 });
         DatabaseDescriptor.setDataDirectories(new File[] { dataDir});
         CassandraRelevantProperties.FORCE_LOAD_LOCAL_KEYSPACES.setBoolean(true);
         oldPartitioner = DatabaseDescriptor.setPartitionerUnsafe(ByteOrderedPartitioner.instance);
         Keyspace.setInitialized();
+    }
+
+    protected void configure(Config config)
+    {
     }
 
     @After

@@ -114,10 +114,12 @@ public class VersionTest
         StorageCompatibilityMode originalMode = DatabaseDescriptor.getStorageCompatibilityMode();
         try
         {
-            // a node that can still roll back to HCD 1.2 writes a version that HCD 1.2 reads
+            // a node that can still roll back to HCD 1.2 or HCD 2.0 writes a version that every such release reads
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
             assertEquals(Version.EC, Version.Selector.DEFAULT.select("ks"));
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_1);
+            assertEquals(Version.EC, Version.Selector.DEFAULT.select("ks"));
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_2);
             assertEquals(Version.EC, Version.Selector.DEFAULT.select("ks"));
 
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);

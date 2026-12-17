@@ -444,8 +444,9 @@ public class Version implements Comparable<Version>
 
         /**
          * Default version selector that uses the same version for all keyspaces. Unless the version
-         * is set explicitly, a node in a storage compatibility mode before 5.0 uses {@link #EC},
-         * which every HCD 1.2 release reads, so the node can still roll back.
+         * is set explicitly, writes for a storage compatibility mode before 5.0 or for HCD_2 use {@link #EC},
+         * which every HCD 1.2 and HCD 2.0 release reads, so the node can still roll back. Clients go by the
+         * mode they write for ({@link DatabaseDescriptor#getStorageCompatibilityModeForWrites()}).
          */
         Selector DEFAULT = CassandraRelevantProperties.SAI_CURRENT_VERSION.isPresent()
                            ? keyspace -> DEFAULT_VERSION
@@ -453,7 +454,8 @@ public class Version implements Comparable<Version>
 
         private static Version getCompatibleVersion()
         {
-            return StorageCompatibilityMode.current().isBefore(5) ? EC : DEFAULT_VERSION;
+            StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityModeForWrites();
+            return mode.isBefore(5) || mode == StorageCompatibilityMode.HCD_2 ? EC : DEFAULT_VERSION;
         }
 
         /**

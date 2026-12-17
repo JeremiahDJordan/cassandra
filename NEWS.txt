@@ -994,6 +994,13 @@ Upgrading
       with nodetool upgradesstables -a. CASSANDRA_5, HCD_2, CASSANDRA_6, UPGRADING and NONE write BTI da or ea
       or BIG oa or pa by default. In HCD_1, use BTI with -Dcassandra.trie_index_format_version=da once every
       node runs this release. CASSANDRA_4 cannot select BTI.
+    - The SAI on-disk version of the index components of new sstables follows storage_compatibility_mode. A node
+      writes "ec" in CASSANDRA_4, HCD_1 and HCD_2, Apache "aa" in CASSANDRA_5 and CASSANDRA_6, and "ga" in UPGRADING
+      and NONE. Every HCD 1.2 and HCD 2.0 release reads "ec"; HCD 2.0 releases before "ga" was added can't read "ga".
+      Clients and offline tools write the version of the mode they write sstables for. Outside CASSANDRA_5 and
+      CASSANDRA_6, -Dcassandra.sai.latest.version or a version selector (cassandra.sai.version.selector.class) sets
+      the version instead. For indexes added to or rebuilt on existing sstables, see the entry below on SAI reading
+      Apache Cassandra 5.0 and 6.0 index files.
     - A node in UPGRADING reads upgrade_source_mode in its metadata directory at startup. A record of HCD_1
       or CASSANDRA_4 keeps the 2038-01-19T03:14:06Z expiration limit for that run. A record of CASSANDRA_5
       or HCD_2 allows expirations up to 2106 once every node supports them. CMS initialization removes the

@@ -24,6 +24,7 @@ import java.util.HashSet;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Ignore;
 import org.junit.Rule;
@@ -31,6 +32,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
@@ -41,6 +43,7 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.util.File;
@@ -50,6 +53,7 @@ import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
@@ -142,6 +146,43 @@ public abstract class CQLSSTableWriterSAITest
 
         if (PathUtils.isDirectory(dataDir.toPath()))
             PathUtils.forEach(dataDir.toPath(), PathUtils::deleteRecursive);
+    }
+
+    /**
+     * The storage compatibility mode the test configures the writer to write for.
+     */
+    protected StorageCompatibilityMode writeMode()
+    {
+        return CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE.getEnum(true, StorageCompatibilityMode.class);
+    }
+
+    @Test
+    public void testSAIComponentVersion() throws Exception
+    {
+        // ec, which every HCD 1.2 and HCD 2.0 release reads, for HCD_1 and HCD_2, and ga for NONE
+        Assume.assumeFalse(CassandraRelevantProperties.SAI_CURRENT_VERSION.isPresent());
+        Assume.assumeTrue(CassandraRelevantProperties.SAI_VERSION_SELECTOR_CLASS.getString().isEmpty());
+        StorageCompatibilityMode mode = writeMode();
+        Version expected = mode == StorageCompatibilityMode.HCD_1 || mode == StorageCompatibilityMode.HCD_2
+                           ? Version.EC
+                           : mode == StorageCompatibilityMode.NONE ? Version.GA : null;
+        Assume.assumeNotNull(expected);
+
+        CQLSSTableWriter writer = CQLSSTableWriter.builder()
+                                                  .inDirectory(dataDir)
+                                                  .forTable("CREATE TABLE " + qualifiedTable + " (k int PRIMARY KEY, v int)")
+                                                  .using("INSERT INTO " + qualifiedTable + " (k, v) VALUES (?, ?)")
+                                                  .withIndexes("CREATE INDEX idx ON " + qualifiedTable + " (v) USING 'sai'")
+                                                  .withBuildIndexes(true)
+                                                  .withPartitioner(Murmur3Partitioner.instance)
+                                                  .build();
+        writer.addRow(1, 1);
+        writer.close();
+
+        File[] indexFiles = dataDir.tryList(f -> Version.tryParseFileName(f.name()).isPresent());
+        assertTrue(indexFiles.length > 0);
+        for (File indexFile : indexFiles)
+            assertEquals(indexFile.name(), expected, Version.tryParseFileName(indexFile.name()).get().buildId.version());
     }
 
     @Test

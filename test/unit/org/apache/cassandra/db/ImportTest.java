@@ -54,7 +54,6 @@ import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.index.sai.StorageAttachedIndexBuilder;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.FileUtils;
-import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.Component;
@@ -81,6 +80,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -140,8 +140,18 @@ public class ImportTest extends CQLTester
             for (Component component : sstable.components())
                 Files.copy(sstable.descriptor.fileFor(component).toPath(), new File(directory, sstable.descriptor.fileFor(component).name()).toPath());
         }
+        String groupMeta = null;
+        for (SSTableReader sstable : indexed)
+        {
+            for (Component component : sstable.components())
+            {
+                if (component.name.endsWith("+GroupMeta.db"))
+                    groupMeta = component.name;
+            }
+        }
+        assertNotNull(groupMeta);
         assertThatThrownBy(this::loadNewSSTablesInCassandra5Mode).rootCause()
-                                                                 .hasMessageContaining("SAI component SAI+" + Version.current(KEYSPACE) + "+GroupMeta.db");
+                                                                 .hasMessageContaining("SAI component " + groupMeta);
     }
 
     @Test
