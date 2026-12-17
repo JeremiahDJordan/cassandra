@@ -488,6 +488,11 @@ public final class JsonTransformer
                 json.writeEndObject();
                 objectIndenter.setCompact(false);
             }
+            else if (cell.valueSize() == 0)
+            {
+                json.writeFieldName("value");
+                json.writeString("");
+            }
             else
             {
                 json.writeFieldName("value");

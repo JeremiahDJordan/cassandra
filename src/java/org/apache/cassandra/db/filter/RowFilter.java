@@ -590,7 +590,7 @@ public class RowFilter
                 {
                     // If we purge deletions when reconciliation is required, we hide information replica filtering
                     // protection would require to filter rows that are no longer matches at the coordinator.
-                    Row staticRow = needsReconciliation() ? partition.staticRow() : partition.staticRow().purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.enforceStrictLiveness());
+                    Row staticRow = needsReconciliation() ? partition.staticRow() : partition.staticRow().purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.rowPurger());
 
                     // A null static row here just means the static row itself has nothing live left to offer, but we
                     // still need to evaluate expressions against partition key columns.
@@ -622,7 +622,7 @@ public class RowFilter
             {
                 // If we purge deletions when reconciliation is required, we hide information replica filtering
                 // protection would require to filter rows that are no longer matches are the coordinator.
-                Row purged = needsReconciliation() ? row : row.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.enforceStrictLiveness());
+                Row purged = needsReconciliation() ? row : row.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.rowPurger());
 
                 if (purged == null)
                     return null;
@@ -673,7 +673,7 @@ public class RowFilter
     public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
     {
         // We purge all tombstones as the expressions isSatisfiedBy methods expects it
-        Row purged = row.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.enforceStrictLiveness());
+        Row purged = row.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.rowPurger());
         if (purged == null)
             return root.isEmpty();
 

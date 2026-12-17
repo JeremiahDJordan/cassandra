@@ -59,6 +59,7 @@ import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.BaseRowIterator;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.RowPurger;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -558,7 +559,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
             }
 
             CachedPartition cachedPartition = (CachedPartition)cached;
-            if (cfs.isFilterFullyCoveredBy(clusteringIndexFilter(), limits(), cachedPartition, nowInSec(), metadata().enforceStrictLiveness()))
+            if (cfs.isFilterFullyCoveredBy(clusteringIndexFilter(), limits(), cachedPartition, nowInSec(), metadata().rowPurger()))
             {
                 cfs.metric.rowCacheHit.inc();
                 Tracing.trace("Row cache hit");
@@ -597,7 +598,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
             try
             {
                 final int rowsToCache = metadata().params.caching.rowsPerPartitionToCache();
-                final boolean enforceStrictLiveness = metadata().enforceStrictLiveness();
+                final RowPurger rowPurger = metadata().rowPurger();
 
                 UnfilteredRowIterator iter = fullPartitionRead(metadata(), nowInSec(), partitionKey()).queryMemtableAndDisk(cfs, executionController);
                 try
@@ -626,7 +627,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                             if (unfiltered.isRow())
                             {
                                 Row row = (Row) unfiltered;
-                                if (row.hasLiveData(nowInSec(), enforceStrictLiveness))
+                                if (row.hasLiveData(nowInSec(), rowPurger))
                                     rowsCounted++;
                             }
                             return unfiltered;

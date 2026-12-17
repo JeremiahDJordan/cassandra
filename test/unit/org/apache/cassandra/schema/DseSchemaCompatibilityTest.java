@@ -123,8 +123,6 @@ public class DseSchemaCompatibilityTest extends CQLTester
             .put("CREATE CUSTOM INDEX custom ON " + name + " (v) USING 'org.apache.cassandra.index.StubIndex'", ": index class 'org.apache.cassandra.index.StubIndex'")
             .put("CREATE INDEX equals ON " + name + " (v) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false', 'equals_behaviour_when_analyzed': 'MATCH'}",
                  ": option 'equals_behaviour_when_analyzed'")
-            .put("CREATE MATERIALIZED VIEW " + KEYSPACE + ".mv AS SELECT * FROM " + name + " WHERE v IS NOT NULL AND k IS NOT NULL PRIMARY KEY (v, k)",
-                 ": materialized view")
             .build();
         Map<String, String> refusedBy68 = ImmutableMap.<String, String>builder()
             .put("CREATE INDEX boolean_index ON " + name + " (o) USING 'StorageAttachedIndex'", "values of column o")

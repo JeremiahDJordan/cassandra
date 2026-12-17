@@ -43,6 +43,7 @@ import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.db.rows.RowPurger;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.transform.BasePartitions;
@@ -80,7 +81,7 @@ public abstract class DataLimits
     public static final DataLimits NONE = new CQLLimits(NO_LIMIT, NO_LIMIT, NO_LIMIT, false)
     {
         @Override
-        public boolean hasEnoughLiveData(CachedPartition cached, long nowInSec, boolean countPartitionsWithOnlyStaticData, boolean enforceStrictLiveness)
+        public boolean hasEnoughLiveData(CachedPartition cached, long nowInSec, boolean countPartitionsWithOnlyStaticData, RowPurger rowPurger)
         {
             return false;
         }
@@ -102,7 +103,7 @@ public abstract class DataLimits
         }
 
         @Override
-        public PartitionIterator filter(PartitionIterator iter, long nowInSec, boolean countPartitionsWithOnlyStaticData, boolean enforceStrictLiveness)
+        public PartitionIterator filter(PartitionIterator iter, long nowInSec, boolean countPartitionsWithOnlyStaticData, RowPurger rowPurger)
         {
             return iter;
         }
@@ -331,7 +332,7 @@ public abstract class DataLimits
     public abstract boolean hasEnoughLiveData(CachedPartition cached,
                                               long nowInSec,
                                               boolean countPartitionsWithOnlyStaticData,
-                                              boolean enforceStrictLiveness);
+                                              RowPurger rowPurger);
 
     /**
      * Returns a new {@code Counter} for this limits.
@@ -342,14 +343,14 @@ public abstract class DataLimits
      * {@code RowIterator} (since it only returns live rows), false otherwise.
      * @param countPartitionsWithOnlyStaticData if {@code true} the partitions with only static data should be counted
      * as 1 valid row.
-     * @param enforceStrictLiveness whether the row should be purged if there is no PK liveness info,
-     * normally retrieved from {@link org.apache.cassandra.schema.TableMetadata#enforceStrictLiveness()}
+     * @param rowPurger the rule of the table for live rows,
+     * {@link org.apache.cassandra.schema.TableMetadata#rowPurger()}
      * @return a new {@code Counter} for this limits.
      */
     public abstract Counter newCounter(long nowInSec,
                                        boolean assumeLiveData,
                                        boolean countPartitionsWithOnlyStaticData,
-                                       boolean enforceStrictLiveness);
+                                       RowPurger rowPurger);
 
     /**
      * The max number of bytes this limits enforces.
@@ -404,7 +405,7 @@ public abstract class DataLimits
         return this.newCounter(nowInSec,
                                false,
                                countPartitionsWithOnlyStaticData,
-                               iter.metadata().enforceStrictLiveness())
+                               iter.metadata().rowPurger())
                    .applyTo(iter);
     }
 
@@ -415,13 +416,13 @@ public abstract class DataLimits
         return this.newCounter(nowInSec,
                                false,
                                countPartitionsWithOnlyStaticData,
-                               iter.metadata().enforceStrictLiveness())
+                               iter.metadata().rowPurger())
                    .applyTo(iter);
     }
 
-    public PartitionIterator filter(PartitionIterator iter, long nowInSec, boolean countPartitionsWithOnlyStaticData, boolean enforceStrictLiveness)
+    public PartitionIterator filter(PartitionIterator iter, long nowInSec, boolean countPartitionsWithOnlyStaticData, RowPurger rowPurger)
     {
-        return this.newCounter(nowInSec, true, countPartitionsWithOnlyStaticData, enforceStrictLiveness).applyTo(iter);
+        return this.newCounter(nowInSec, true, countPartitionsWithOnlyStaticData, rowPurger).applyTo(iter);
     }
 
     /**
@@ -435,7 +436,7 @@ public abstract class DataLimits
     {
         protected final long nowInSec;
         protected final boolean assumeLiveData;
-        private final boolean enforceStrictLiveness;
+        private final RowPurger rowPurger;
 
         // false means we do not propagate our stop signals onto the iterator, we only count
         protected boolean enforceLimits = true;
@@ -446,11 +447,11 @@ public abstract class DataLimits
         // the partition started by countPartitionStart()
         private DecoratedKey countedPartitionKey;
 
-        protected Counter(long nowInSec, boolean assumeLiveData, boolean enforceStrictLiveness)
+        protected Counter(long nowInSec, boolean assumeLiveData, RowPurger rowPurger)
         {
             this.nowInSec = nowInSec;
             this.assumeLiveData = assumeLiveData;
-            this.enforceStrictLiveness = enforceStrictLiveness;
+            this.rowPurger = rowPurger;
         }
 
         public Counter onlyCount()
@@ -571,7 +572,7 @@ public abstract class DataLimits
 
         protected boolean isLive(Row row)
         {
-            return assumeLiveData || row.hasLiveData(nowInSec, enforceStrictLiveness);
+            return assumeLiveData || row.hasLiveData(nowInSec, rowPurger);
         }
 
         @Override
@@ -681,7 +682,7 @@ public abstract class DataLimits
             return new CQLLimits(bytesLimit, toFetch, perPartitionLimit, isDistinct);
         }
 
-        public boolean hasEnoughLiveData(CachedPartition cached, long nowInSec, boolean countPartitionsWithOnlyStaticData, boolean enforceStrictLiveness)
+        public boolean hasEnoughLiveData(CachedPartition cached, long nowInSec, boolean countPartitionsWithOnlyStaticData, RowPurger rowPurger)
         {
             // We want the number of row that are currently live. Getting that precise number forces
             // us to iterate the cached partition in general, but we can avoid that if:
@@ -696,7 +697,7 @@ public abstract class DataLimits
 
             // Otherwise, we need to re-count
 
-            DataLimits.Counter counter = newCounter(nowInSec, false, countPartitionsWithOnlyStaticData, enforceStrictLiveness);
+            DataLimits.Counter counter = newCounter(nowInSec, false, countPartitionsWithOnlyStaticData, rowPurger);
             try (UnfilteredRowIterator cacheIter = cached.unfilteredIterator(ColumnFilter.selection(cached.columns()), Slices.ALL, false);
                  UnfilteredRowIterator iter = counter.applyTo(cacheIter))
             {
@@ -710,9 +711,9 @@ public abstract class DataLimits
         public Counter newCounter(long nowInSec,
                                   boolean assumeLiveData,
                                   boolean countPartitionsWithOnlyStaticData,
-                                  boolean enforceStrictLiveness)
+                                  RowPurger rowPurger)
         {
-            return new CQLCounter(nowInSec, assumeLiveData, countPartitionsWithOnlyStaticData, enforceStrictLiveness);
+            return new CQLCounter(nowInSec, assumeLiveData, countPartitionsWithOnlyStaticData, rowPurger);
         }
 
         public int bytes()
@@ -783,9 +784,9 @@ public abstract class DataLimits
             public CQLCounter(long nowInSec,
                               boolean assumeLiveData,
                               boolean countPartitionsWithOnlyStaticData,
-                              boolean enforceStrictLiveness)
+                              RowPurger rowPurger)
             {
-                super(nowInSec, assumeLiveData, enforceStrictLiveness);
+                super(nowInSec, assumeLiveData, rowPurger);
                 this.countPartitionsWithOnlyStaticData = countPartitionsWithOnlyStaticData;
             }
 
@@ -947,9 +948,9 @@ public abstract class DataLimits
         }
 
         @Override
-        public Counter newCounter(long nowInSec, boolean assumeLiveData, boolean countPartitionsWithOnlyStaticData, boolean enforceStrictLiveness)
+        public Counter newCounter(long nowInSec, boolean assumeLiveData, boolean countPartitionsWithOnlyStaticData, RowPurger rowPurger)
         {
-            return new PagingAwareCounter(nowInSec, assumeLiveData, countPartitionsWithOnlyStaticData, enforceStrictLiveness);
+            return new PagingAwareCounter(nowInSec, assumeLiveData, countPartitionsWithOnlyStaticData, rowPurger);
         }
 
         private class PagingAwareCounter extends CQLCounter
@@ -957,9 +958,9 @@ public abstract class DataLimits
             private PagingAwareCounter(long nowInSec,
                                        boolean assumeLiveData,
                                        boolean countPartitionsWithOnlyStaticData,
-                                       boolean enforceStrictLiveness)
+                                       RowPurger rowPurger)
             {
-                super(nowInSec, assumeLiveData, countPartitionsWithOnlyStaticData, enforceStrictLiveness);
+                super(nowInSec, assumeLiveData, countPartitionsWithOnlyStaticData, rowPurger);
             }
 
             @Override
@@ -1126,9 +1127,9 @@ public abstract class DataLimits
         public Counter newCounter(long nowInSec,
                                   boolean assumeLiveData,
                                   boolean countPartitionsWithOnlyStaticData,
-                                  boolean enforceStrictLiveness)
+                                  RowPurger rowPurger)
         {
-            return new GroupByAwareCounter(nowInSec, assumeLiveData, countPartitionsWithOnlyStaticData, enforceStrictLiveness);
+            return new GroupByAwareCounter(nowInSec, assumeLiveData, countPartitionsWithOnlyStaticData, rowPurger);
         }
 
         @Override
@@ -1306,9 +1307,9 @@ public abstract class DataLimits
             private GroupByAwareCounter(long nowInSec,
                                         boolean assumeLiveData,
                                         boolean countPartitionsWithOnlyStaticData,
-                                        boolean enforceStrictLiveness)
+                                        RowPurger rowPurger)
             {
-                super(nowInSec, assumeLiveData, enforceStrictLiveness);
+                super(nowInSec, assumeLiveData, rowPurger);
                 this.groupMaker = groupBySpec.newGroupMaker(state);
                 this.countPartitionsWithOnlyStaticData = countPartitionsWithOnlyStaticData;
 
@@ -1598,10 +1599,10 @@ public abstract class DataLimits
         }
 
         @Override
-        public Counter newCounter(long nowInSec, boolean assumeLiveData, boolean countPartitionsWithOnlyStaticData, boolean enforceStrictLiveness)
+        public Counter newCounter(long nowInSec, boolean assumeLiveData, boolean countPartitionsWithOnlyStaticData, RowPurger rowPurger)
         {
             assert state == GroupingState.EMPTY_STATE || lastReturnedKey.equals(state.partitionKey());
-            return new PagingGroupByAwareCounter(nowInSec, assumeLiveData, countPartitionsWithOnlyStaticData, enforceStrictLiveness);
+            return new PagingGroupByAwareCounter(nowInSec, assumeLiveData, countPartitionsWithOnlyStaticData, rowPurger);
         }
 
         @Override
@@ -1626,9 +1627,9 @@ public abstract class DataLimits
 
         private class PagingGroupByAwareCounter extends GroupByAwareCounter
         {
-            private PagingGroupByAwareCounter(long nowInSec, boolean assumeLiveData, boolean countPartitionsWithOnlyStaticData, boolean enforceStrictLiveness)
+            private PagingGroupByAwareCounter(long nowInSec, boolean assumeLiveData, boolean countPartitionsWithOnlyStaticData, RowPurger rowPurger)
             {
-                super(nowInSec, assumeLiveData, countPartitionsWithOnlyStaticData, enforceStrictLiveness);
+                super(nowInSec, assumeLiveData, countPartitionsWithOnlyStaticData, rowPurger);
             }
 
             @Override

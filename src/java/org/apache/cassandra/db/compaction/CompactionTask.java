@@ -55,6 +55,7 @@ import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
 import org.apache.cassandra.db.compaction.writers.DefaultCompactionWriter;
 import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.RowPurger;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.Range;
@@ -317,7 +318,7 @@ public class CompactionTask extends AbstractCompactionTask
                                      || strategy != null && !strategy.supportsCursorCompaction()  // strategy does not support it
                                      || controller.shouldProvideTombstoneSources()  // garbagecollect
                                      || realm.getIndexManager().hasIndexes()  // indexes
-                                     || realm.metadata().enforceStrictLiveness();   // strict liveness
+                                     || realm.metadata().rowPurger() != RowPurger.PURGE_EMPTY_ROWS;   // strict liveness, required columns
 
         logger.debug("Compacting in {} by {}: {} {} {} {} {}",
                      realm.toString(),
@@ -328,7 +329,7 @@ public class CompactionTask extends AbstractCompactionTask
                                                                              : "",
                      controller.shouldProvideTombstoneSources() ? "tombstone sources" : "",
                      realm.getIndexManager().hasIndexes() ? "has indexes" : "",
-                     realm.metadata().enforceStrictLiveness() ? "strict liveness" : "");
+                     realm.metadata().rowPurger() != RowPurger.PURGE_EMPTY_ROWS ? "liveness rule" : "");
 
         if (compactByIterators)
             return new CompactionOperationIterator(controller, actuallyCompact, fullyExpiredSSTables.size());
