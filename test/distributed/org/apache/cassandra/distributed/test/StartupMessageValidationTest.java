@@ -153,7 +153,7 @@ public class StartupMessageValidationTest extends TestBaseImpl
                 Assert.assertTrue("Expected rows but received: " + response, response instanceof ResultMessage.Rows);
             }
 
-            // The rejected STARTUP holds no reference to the client's endpoint allocator once the connection closes.
+            // Once the client disconnects, no reference to the allocator of its address remains.
             await().atMost(1, TimeUnit.MINUTES)
                    .until(() -> cluster.get(1).callOnInstance(() -> ClientResourceLimits.ipUsageReservoir().size()) == 0);
         }

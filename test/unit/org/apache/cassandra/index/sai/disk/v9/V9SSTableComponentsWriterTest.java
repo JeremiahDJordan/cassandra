@@ -29,7 +29,12 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.index.sai.disk.format.IndexComponent;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.v1.MetadataSource;
+import org.apache.cassandra.index.sai.disk.v1.bitpack.NumericValuesMeta;
 import org.apache.cassandra.index.sai.utils.SaiRandomizedTest;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -54,7 +59,7 @@ public class V9SSTableComponentsWriterTest extends SaiRandomizedTest
     public void testKeysWithTheSameToken() throws Throwable
     {
         // three keys with one token, then a key with a greater token
-        List<DecoratedKey> keys = Util.murmurCollisions(Murmur3Partitioner.instance, "key", 3);
+        List<DecoratedKey> keys = Util.generateMurmurCollisions(Murmur3Partitioner.instance, "key", 3);
         DecoratedKey other = keys.get(0);
         for (int i = 0; other.getToken().compareTo(keys.get(0).getToken()) <= 0; i++)
             other = Murmur3Partitioner.instance.decorateKey(ByteBufferUtil.bytes(i));
@@ -69,7 +74,7 @@ public class V9SSTableComponentsWriterTest extends SaiRandomizedTest
     @Test
     public void testDuplicateKey() throws Throwable
     {
-        DecoratedKey key = Util.murmurCollisions(Murmur3Partitioner.instance, "key", 1).get(0);
+        DecoratedKey key = Util.generateMurmurCollisions(Murmur3Partitioner.instance, "key", 1).get(0);
         V9SSTableComponentsWriter writer = newWriter();
         add(writer, key);
         assertRejected(writer, key);
@@ -79,7 +84,7 @@ public class V9SSTableComponentsWriterTest extends SaiRandomizedTest
     @Test
     public void testKeysWithTheSameTokenOutOfOrder() throws Throwable
     {
-        List<DecoratedKey> keys = Util.murmurCollisions(Murmur3Partitioner.instance, "key", 2);
+        List<DecoratedKey> keys = Util.generateMurmurCollisions(Murmur3Partitioner.instance, "key", 2);
         V9SSTableComponentsWriter writer = newWriter();
         add(writer, keys.get(1));
         assertRejected(writer, keys.get(0));
@@ -97,6 +102,18 @@ public class V9SSTableComponentsWriterTest extends SaiRandomizedTest
         add(writer, keys.get(1));
         assertRejected(writer, keys.get(0));
         writer.abort(null);
+    }
+
+    @Test
+    public void testNoPartitions() throws Throwable
+    {
+        IndexDescriptor descriptor = newClusteringIndexDescriptor(TABLE);
+        new V9SSTableComponentsWriter(descriptor.newPerSSTableComponentsForWrite()).complete(Stopwatch.createStarted());
+
+        IndexComponents.ForRead components = descriptor.perSSTableComponents();
+        MetadataSource metadata = MetadataSource.loadMetadata(components);
+        IndexComponent.ForRead partitionSizes = components.get(IndexComponentType.PARTITION_TO_SIZE);
+        assertEquals(0, new NumericValuesMeta(metadata.get(partitionSizes)).valueCount);
     }
 
     private V9SSTableComponentsWriter newWriter() throws Throwable

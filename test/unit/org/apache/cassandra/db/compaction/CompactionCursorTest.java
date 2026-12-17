@@ -71,4 +71,5 @@ public class CompactionCursorTest extends CQLTester
         assertEquals(1, opened.size());
         Mockito.verify(opened.get(0)).close();
     }
+
 }

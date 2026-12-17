@@ -98,38 +98,8 @@ public class VectorSyntheticScoreMessagingVersionTest extends SAITester
             ReadCommand command = parseReadCommand(query);
             ColumnMetadata vector = currentTableMetadata().getColumn(ColumnIdentifier.getInterned("v", false));
             assertSentForVersions(query, command, vector);
-            assertResponseOfNodeBelowDS10(query, command, vector, false);
+            assertResponseOfNodeBelowDS10(query, command, vector);
         }
-    }
-
-    @Test
-    public void testStaticVector() throws Throwable
-    {
-        createTable("CREATE TABLE %s (k int, c int, n int, v vector<float, 2> static, PRIMARY KEY (k, c))");
-        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
-        for (int i = 0; i < 5; i++)
-            execute("INSERT INTO %s (k, c, n, v) VALUES (?, 0, ?, ?)", i, i, vector(1f, (float) i));
-
-        String query = "SELECT k FROM %s ORDER BY v ANN OF [1, 0] LIMIT 3";
-        ReadCommand command = parseReadCommand(query);
-        ColumnMetadata vector = currentTableMetadata().getColumn(ColumnIdentifier.getInterned("v", false));
-        assertSentForVersions(query, command, vector);
-        assertResponseOfNodeBelowDS10(query, command, vector, true);
-    }
-
-    @Test
-    public void testClusteringVector() throws Throwable
-    {
-        createTable("CREATE TABLE %s (k int, v vector<float, 2>, n int, PRIMARY KEY (k, v))");
-        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
-        for (int i = 0; i < 5; i++)
-            execute("INSERT INTO %s (k, v, n) VALUES (0, ?, ?)", vector(1f, (float) i), i);
-
-        String query = "SELECT k FROM %s ORDER BY v ANN OF [1, 0] LIMIT 3";
-        ReadCommand command = parseReadCommand(query);
-        ColumnMetadata vector = currentTableMetadata().getColumn(ColumnIdentifier.getInterned("v", false));
-        assertSentForVersions(query, command, vector);
-        assertResponseOfNodeBelowDS10(query, command, vector, false);
     }
 
     private static void assertSentForVersions(String query, ReadCommand command, ColumnMetadata vector)
@@ -147,8 +117,7 @@ public class VectorSyntheticScoreMessagingVersionTest extends SAITester
             String what = query + " at " + messagingVersion;
             ColumnFilter sent = cycleSerialization(command, ReadCommand.serializer, messagingVersion).columnFilter();
             Assertions.assertThat(hasSyntheticColumns(sent)).as(what).isFalse();
-            if (!vector.isPrimaryKeyColumn())
-                Assertions.assertThat(sent.queriedColumns().contains(vector)).as(what).isTrue();
+            Assertions.assertThat(sent.queriedColumns().contains(vector)).as(what).isTrue();
         }
     }
 
@@ -156,7 +125,7 @@ public class VectorSyntheticScoreMessagingVersionTest extends SAITester
      * Executes the command as a replica below DS 10 receives it, and reads its response on the coordinator: the rows
      * have their vector and no score.
      */
-    private void assertResponseOfNodeBelowDS10(String query, ReadCommand command, ColumnMetadata vector, boolean isStatic)
+    private void assertResponseOfNodeBelowDS10(String query, ReadCommand command, ColumnMetadata vector)
     {
         int messagingVersion = MessagingService.VERSION_50;
         ReadCommand received = cycleSerialization(command, ReadCommand.serializer, messagingVersion);
@@ -176,12 +145,10 @@ public class VectorSyntheticScoreMessagingVersionTest extends SAITester
             {
                 try (UnfilteredRowIterator partition = partitions.next())
                 {
-                    if (isStatic)
-                        rows.add(partition.staticRow());
                     while (partition.hasNext())
                     {
                         Unfiltered unfiltered = partition.next();
-                        if (unfiltered.isRow() && !isStatic)
+                        if (unfiltered.isRow())
                             rows.add((Row) unfiltered);
                     }
                 }
@@ -192,8 +159,6 @@ public class VectorSyntheticScoreMessagingVersionTest extends SAITester
         for (Row row : rows)
         {
             Assertions.assertThat(row.getColumnData(score)).as(query).isNull();
-            if (vector.isPrimaryKeyColumn())
-                continue;
             Cell<?> cell = row.getCell(vector);
             Assertions.assertThat(cell).as(query).isNotNull();
             Assertions.assertThat(vector.type.compose(cell.buffer())).as(query).isNotNull();

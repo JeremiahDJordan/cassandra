@@ -30,6 +30,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ExecutorLocals;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
@@ -144,7 +145,7 @@ public abstract class Message
 
         public static Type fromOpcode(int opcode, Direction direction)
         {
-            if (opcode >= opcodeIdx.length)
+            if (opcode < 0 || opcode >= opcodeIdx.length)
                 throw new ProtocolException(String.format("Unknown opcode %d", opcode));
             Type t = opcodeIdx[opcode];
             if (t == null)
@@ -231,6 +232,32 @@ public abstract class Message
 
             if (type.direction != Direction.REQUEST)
                 throw new IllegalArgumentException();
+        }
+
+        /**
+         * @return the string representation of this request, without redacting any sensitive data
+         */
+        @Override
+        public final String toString()
+        {
+            return toString(Redaction.NONE);
+        }
+
+        /**
+         * Returns a string representation of this request. Subclasses should override the method and redact sensitive
+         * data when requested. Examples of sensitive data are columns values in a CQL query, or any other value that
+         * shouldn't be printed into logs. Redaction should be applied when the string representation is written to logs,
+         * and it shouldn't be applied when it is meant for authorized users.
+         *
+         * @param redaction whether the sensitive data in the request should be redacted
+         * @return the string representation of this request
+         */
+        public String toString(Redaction redaction)
+        {
+            return "Request{" +
+                   "tracingRequested=" + tracingRequested +
+                   ", createdAtNanos=" + createdAtNanos +
+                   '}';
         }
 
         /**
@@ -352,15 +379,6 @@ public abstract class Message
         {
             return tracingRequested;
         }
-
-        @Override
-        public String toString()
-        {
-            return "Request{" +
-                   "tracingRequested=" + tracingRequested +
-                   ", createdAtNanos=" + createdAtNanos +
-                   '}';
-        }
     }
 
     public static abstract class Response extends Message
@@ -374,6 +392,25 @@ public abstract class Message
 
             if (type.direction != Direction.RESPONSE)
                 throw new IllegalArgumentException();
+        }
+
+        @Override
+        public final String toString()
+        {
+            return toString(Redaction.REDACT);
+        }
+
+        /**
+         * Returns a string representation of this response. Responses that can contain sensitive data, such as the
+         * message of an error, should redact it when asked to do so. Redaction should be applied when the
+         * representation is written to logs, and it shouldn't be applied when it is meant for authorized users.
+         *
+         * @param redaction whether the sensitive data in the response should be redacted
+         * @return the string representation of this response
+         */
+        public String toString(Redaction redaction)
+        {
+            return super.toString();
         }
 
         public Message setTracingId(TimeUUID tracingId)
@@ -412,6 +449,7 @@ public abstract class Message
         int flags = Flag.none();
         @SuppressWarnings("unchecked")
         Codec<Message> codec = (Codec<Message>)this.type.codec;
+        ByteBuf body = null;
         // if the driver attempted to connect with a protocol version lower than the minimum supported
         // version, respond with a protocol error message with the correct message header for that version
         ProtocolVersion responseVersion = forcedProtocolVersion == null
@@ -422,7 +460,6 @@ public abstract class Message
         try
         {
             int messageSize = codec.encodedSize(this, version);
-            ByteBuf body;
             if (this instanceof Response)
             {
                 Response message = (Response)this;
@@ -492,15 +529,7 @@ public abstract class Message
                 }
             }
 
-            try
-            {
-                codec.encode(this, body, version);
-            }
-            catch (Throwable e)
-            {
-                body.release();
-                throw e;
-            }
+            codec.encode(this, body, version);
 
             if (responseVersion.isBeta())
                 flags = Flag.add(flags, Flag.USE_BETA);
@@ -509,6 +538,8 @@ public abstract class Message
         }
         catch (Throwable e)
         {
+            if (body != null)
+                body.release();
             throw ErrorMessage.wrap(e, streamId);
         }
     }

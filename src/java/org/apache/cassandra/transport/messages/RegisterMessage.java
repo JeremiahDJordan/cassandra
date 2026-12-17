@@ -20,6 +20,7 @@ package org.apache.cassandra.transport.messages;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.transport.CBUtil;
 import org.apache.cassandra.transport.Connection;
@@ -93,7 +94,7 @@ public class RegisterMessage extends Message.Request
     }
 
     @Override
-    public String toString()
+    public String toString(Redaction redaction)
     {
         return "REGISTER " + eventTypes;
     }

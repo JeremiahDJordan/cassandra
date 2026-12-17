@@ -126,7 +126,8 @@ public class Ordering
             super(columnMetadata, tableMetadata);
             this.vectorValue = vectorValue;
             this.direction = direction;
-            useSyntheticScore = useSyntheticScore(Version.current(columnMetadata.ksName));
+            // a replica scores a row from the vector cell of the row, so the coordinator scores key and static vectors
+            useSyntheticScore = columnMetadata.isRegular() && useSyntheticScore(Version.current(columnMetadata.ksName));
         }
 
         public static boolean useSyntheticScore(Version version)

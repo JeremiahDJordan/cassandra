@@ -292,13 +292,14 @@ public class ApacheModeStreamingTest extends SAITester
         execute("INSERT INTO %s (pk, v) VALUES (0, 0)");
         flush();
         SSTableReader sstable = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+        Version written = Version.current(KEYSPACE);
 
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_5);
         CassandraOutgoingFile whole = outgoingFile(sstable, fullRange(sstable), CassandraOutgoingFile.Receiver.ENTIRE);
         assertThat(whole.computeShouldStreamEntireSSTables()).isTrue();
         assertThat(streamToSelfFailure(Collections.singletonList(whole)))
         .contains("storage_compatibility_mode CASSANDRA_5 doesn't take from " + FBUtilities.getBroadcastAddressAndPort() + " a whole sstable Apache Cassandra 5.0 can't read")
-        .contains("SAI component SAI+" + Version.current(KEYSPACE) + "+GroupMeta.db");
+        .contains("SAI component SAI+" + written + "+GroupMeta.db");
     }
 
     private static List<Range<Token>> fullRange(SSTableReader sstable)

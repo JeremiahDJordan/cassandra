@@ -685,16 +685,12 @@ public class TrieBackedPartitionStage3 implements Partition
 
     public UnfilteredRowIterator unfilteredIterator(ColumnFilter selection, ByteComparable[] bounds, boolean reversed)
     {
-        // With no slice to read, the static row must still be filtered to the selected columns, as UnfilteredIterator
-        // does: a response's serialization header only has the fetched static columns.
         if (bounds.length == 0)
         {
             Row staticRow = staticRow().filter(selection, metadata());
-            return UnfilteredRowIterators.noRowsIterator(metadata,
-                                                         partitionKey,
-                                                         staticRow != null ? staticRow : Rows.EMPTY_STATIC_ROW,
-                                                         partitionLevelDeletion(),
-                                                         reversed);
+            if (staticRow == null)
+                staticRow = Rows.EMPTY_STATIC_ROW;
+            return UnfilteredRowIterators.noRowsIterator(metadata, partitionKey, staticRow, partitionLevelDeletion(), reversed);
         }
 
         DeletionAwareTrie<Object, TrieTombstoneMarker> slicedTrie =

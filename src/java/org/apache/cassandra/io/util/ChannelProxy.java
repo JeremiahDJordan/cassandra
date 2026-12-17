@@ -59,6 +59,7 @@ public final class ChannelProxy extends SharedCloseableImpl
     private final File file;
     private final String filePath;
     private final FileChannel channel;
+    private final boolean direct;
 
     public static FileChannel openChannel(File file, OpenOption... openOptions)
     {
@@ -92,16 +93,22 @@ public final class ChannelProxy extends SharedCloseableImpl
 
     public ChannelProxy(File file, IOMode ioMode)
     {
-        this(file, openChannel(file, openOptions(ioMode)));
+        this(file, openChannel(file, openOptions(ioMode)), ioMode == IOMode.DIRECT);
     }
 
     public ChannelProxy(File file, FileChannel channel)
+    {
+        this(file, channel, false);
+    }
+
+    private ChannelProxy(File file, FileChannel channel, boolean direct)
     {
         super(new Cleanup(file.path(), channel));
 
         this.file = file;
         this.filePath = file.path();
         this.channel = channel;
+        this.direct = direct;
     }
 
     public ChannelProxy(ChannelProxy copy)
@@ -111,6 +118,7 @@ public final class ChannelProxy extends SharedCloseableImpl
         this.file = copy.file;
         this.filePath = copy.filePath;
         this.channel = copy.channel;
+        this.direct = copy.direct;
     }
 
     private final static class Cleanup implements RefCounted.Tidy
@@ -172,12 +180,34 @@ public final class ChannelProxy extends SharedCloseableImpl
         return file;
     }
 
+    /**
+     * Reads into the buffer from the given position until the buffer is full or the end of the file is reached.
+     * {@link FileChannel#read(ByteBuffer, long)} may return fewer bytes than requested without having reached the end
+     * of the file, so this keeps reading until it has what was asked for.
+     *
+     * @return the number of bytes read, which is {@code 0} if the buffer has no space left, or -1 if the position is
+     * at or past the end of the file and no byte was read. A result lower than the space available in the buffer means
+     * that the end of the file was reached. A channel opened for direct I/O reads once: its reads are aligned, so a
+     * short read is the end of the file, and a read from the unaligned position after it would fail.
+     * @throws FSReadError if the underlying channel fails, including with an {@link IllegalArgumentException} for a
+     * negative position
+     */
     public int read(ByteBuffer buffer, long position)
     {
         try
         {
-            // FIXME: consider wrapping in a while loop
-            return channel.read(buffer, position);
+            if (direct)
+                return channel.read(buffer, position);
+
+            int total = 0;
+            while (buffer.hasRemaining())
+            {
+                int read = channel.read(buffer, position + total);
+                if (read < 0)
+                    return total == 0 ? -1 : total;
+                total += read;
+            }
+            return total;
         }
         catch (Throwable e)
         {

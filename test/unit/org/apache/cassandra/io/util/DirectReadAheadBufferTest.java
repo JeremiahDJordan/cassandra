@@ -32,7 +32,6 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import org.apache.cassandra.io.compress.CorruptBlockException;
-import org.apache.cassandra.utils.Pair;
 
 public class DirectReadAheadBufferTest extends ReadAheadBufferTest
 {
@@ -67,9 +66,9 @@ public class DirectReadAheadBufferTest extends ReadAheadBufferTest
              ChannelProxy directChannel = new ChannelProxy(propertyInputs.file, ChannelProxy.IOMode.DIRECT))
         {
             ReadAheadBuffer rab = new DirectReadAheadBuffer(directChannel, bufferSize, blockSize);
-            for (Pair<Long, Integer> read : propertyInputs.positionsAndLengths)
+            for (Read read : propertyInputs.reads)
             {
-                testRead(read, bufferedChannel, rab);
+                testRead(read.position, read.length, bufferedChannel, rab);
             }
             rab.close();
         }

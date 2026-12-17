@@ -33,17 +33,27 @@ import net.bytebuddy.implementation.bind.annotation.SuperCall;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.batchlog.Batch;
+import org.apache.cassandra.batchlog.BatchlogManager;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.action.GossipHelper;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.tcm.membership.NodeId;
 import org.apache.cassandra.tcm.ownership.PlacementDeltas;
 import org.apache.cassandra.tcm.sequences.UnbootstrapStreams;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 
 import static java.util.concurrent.TimeUnit.DAYS;
@@ -183,6 +193,68 @@ public class DecommissionTest extends TestBaseImpl
             assertOperationMode(instance, NORMAL);
             instance.nodetoolResult("decommission", "--force").asserts().success();
             assertBootstrapState(instance, DECOMMISSIONED);
+        }
+    }
+
+    @Test
+    public void testDecommissionFailsAtUndecodableBatch() throws Throwable
+    {
+        testDecommissionFailsAtUndecodableBatch(StorageCompatibilityMode.NONE);
+    }
+
+    @Test
+    public void testDecommissionFailsAtUndecodableBatchInGossipMode() throws Throwable
+    {
+        testDecommissionFailsAtUndecodableBatch(StorageCompatibilityMode.HCD_2);
+    }
+
+    /** In NONE the decommission goes through the cluster metadata service, in HCD_2 through gossip. */
+    private void testDecommissionFailsAtUndecodableBatch(StorageCompatibilityMode mode) throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(2)
+                                           .withConfig(config -> config.with(GOSSIP)
+                                                                       .with(NETWORK)
+                                                                       .set("storage_compatibility_mode", mode.toString()))
+                                           .start()))
+        {
+            // the batchlog replay task of node 1 also reports its failure as uncaught
+            cluster.setUncaughtExceptionsFilter((node, t) -> node == 1 && t.getMessage() != null &&
+                                                             t.getMessage().contains("cannot be decoded"));
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int PRIMARY KEY, v int)");
+            cluster.get(1).runOnInstance(() -> {
+                // a batch naming a column this node does not have cannot be decoded
+                TableMetadata withAdded = Schema.instance.getTableMetadata(KEYSPACE, "tbl")
+                                                         .unbuild()
+                                                         .addRegularColumn("added", Int32Type.instance)
+                                                         .build();
+                DecoratedKey key = withAdded.partitioner.decorateKey(ByteBufferUtil.bytes(0));
+                Mutation.SimpleBuilder mutation = Mutation.simpleBuilder(KEYSPACE, key);
+                mutation.update(withAdded).row().add("added", 1);
+                // fresh, not backdated: no replay before the store can pass it, and the decommission sleeps at least
+                // the batchlog timeout before its own replay
+                TimeUUID id = TimeUUID.Generator.nextTimeUUID();
+                BatchlogManager.store(Batch.createLocal(id, FBUtilities.timestampMicros(), List.of(mutation.build())));
+
+                // the decommission fails at the batchlog replay, with the decoding error of the batch
+                try
+                {
+                    StorageService.instance.decommission(true);
+                    fail("the decommission should fail at the batch");
+                }
+                catch (Throwable t)
+                {
+                    assertTrue(t.getMessage(), t.getMessage().contains(id.toString()));
+                    assertTrue(t.getMessage(), t.getMessage().contains("Unknown column added"));
+                }
+                assertEquals(DECOMMISSION_FAILED.name(), StorageService.instance.getOperationMode());
+                // the batch is kept
+                assertFalse(executeInternal("SELECT id FROM system.batches WHERE id = ?", id).isEmpty());
+
+                // once the row is deleted, the decommission completes
+                executeInternal("DELETE FROM system.batches WHERE id = ?", id);
+                StorageService.instance.decommission(true);
+                assertEquals(DECOMMISSIONED.name(), StorageService.instance.getBootstrapState());
+            });
         }
     }
 

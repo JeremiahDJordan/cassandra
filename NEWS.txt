@@ -881,6 +881,12 @@ Upgrading
     - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
     return the same value as the address column. This avoids the risk of client connections overwhelming
     DNS. (CASSANDRA-21539)
+    - ADD IDENTITY now requires ALTER permission on the target role, in addition to CREATE on ALL ROLES, unless
+      the target is the caller's own role. Creators of a role are granted ALTER on it automatically. Roles that
+      bind identities to other existing roles must be granted ALTER on those roles. (CASSANDRA-21969)
+    - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
+      deprecated name and read in bytes. 4.0 does not accept native_transport_max_message_size, so keep the old name
+      while a rollback to 4.0 is possible. (CASSANDRA-21956)
     - Amazon Corretto Crypto Provider is upgraded to 2.6.0, which needs glibc 2.34 or later on Linux and macOS 15
       or later. On older systems the provider is not installed and the node uses the JRE's providers, or does
       not start when fail_on_missing_provider is true.
@@ -1463,6 +1469,14 @@ Upgrading
       and filter it with the old semantics.
     - Use range and inequality restrictions on SAI-indexed text, ascii, boolean and uuid columns only once all nodes
       are upgraded: older replicas don't serve them from the index.
+    - An SAI ORDER BY query executed as filter-then-sort switches on a replica to the ordered scan of the ordering
+      index, post-filtered by the WHERE clause, once the index returns more candidate keys, before the rows are checked,
+      than cassandra.sai.max_filter_then_sort_keys, also with hybrid_sort_order: filter_then_sort. The cap applies to
+      ANN in any key range, and to generic and BM25 ordering only when the replica reads the whole ring as a single
+      range. Results can differ across the cap: ANN recall can change; other rows with the same ordering value as the
+      last row can be returned; BM25 on indexes before version ED averages document lengths over different documents. By
+      default the cap is an eighth of the heap at 1 KiB per key divided by concurrent_reads (32768 keys for 8 GiB and 32
+      reads); 0 or a negative value turns the switch off.
     - When more than one index exists on a single column, the new flag `sai_options.prioritize_over_legacy_index` in
       `cassandra.yaml`, or `setPrioritizeSAIOverLegacyIndex(boolean)` in the JMX MBean
       `org.apache.cassandra.db:type=StorageService`, determines whether storage-attached indexes (SAI) or legacy

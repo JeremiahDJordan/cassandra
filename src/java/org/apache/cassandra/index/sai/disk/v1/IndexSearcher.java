@@ -127,6 +127,8 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
             keys,
             key ->
             {
+                // Each key costs an SSTable read, so check the query timeout before each one.
+                context.checkpoint();
                 // the keys may come from memtable indexes and hold a NativeClustering, which can't make slices
                 var slices = Slices.with(indexContext.comparator(), Slice.make(key.clustering().ensureAccessorFactorySupport()));
                 // TODO if we end up needing to read the row still, is it better to store offset and use reader.unfilteredAt?

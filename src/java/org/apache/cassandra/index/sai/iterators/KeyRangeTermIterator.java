@@ -136,11 +136,7 @@ public class KeyRangeTermIterator extends KeyRangeIterator
 
                 keyIterator = index.search(e, keyRange, queryContext, defer, subtractMatches);
 
-                if (keyIterator == null)
-                    continue;
-
-                // hasNext() reads the first key, which can time out
-                if (!keyIterator.hasNext())
+                if (keyIterator == null || !keyIterator.hasNext())
                 {
                     FileUtils.closeQuietly(keyIterator);
                     continue;
@@ -153,10 +149,9 @@ public class KeyRangeTermIterator extends KeyRangeIterator
                 if (logger.isDebugEnabled() && !(e1 instanceof AbortedOperationException))
                     logger.debug(String.format("Failed search an index %s, skipping.", index.getSSTable()), e1);
 
-                // Close the iterators that were successfully opened before the error, and the one that failed
-                if (keyIterator != null && !tokens.contains(keyIterator))
-                    FileUtils.closeQuietly(keyIterator);
+                // Close the iterators that were successfully opened before the error, and the one being opened
                 FileUtils.closeQuietly(tokens);
+                FileUtils.closeQuietly(keyIterator);
 
                 throw Throwables.cleaned(e1);
             }

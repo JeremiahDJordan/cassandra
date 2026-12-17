@@ -181,6 +181,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 plan = controller.buildPlan();
 
                 Iterator<? extends PrimaryKey> keysIterator = controller.buildIterator(plan);
+                plan = controller.optimizedPlan();
 
                 // Can't check for `command.isTopK()` because the planner could optimize sorting out
                 UnfilteredPartitionIterator result;
@@ -923,9 +924,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 if (isInRange(key.partitionKey()) && controller.selects(key) && !isPartitionFull(key.partitionKey())
                     && (processedPartitions == null || !processedPartitions.contains(key.partitionKey())))
                     return key;
-                // Skipped keys aren't read, so nothing else notices that the query has timed out. With a
-                // per-partition limit this loop can go through every key of the index (a few wide partitions, or
-                // fewer partitions than LIMIT / PER PARTITION LIMIT), so check here.
+                // Skipped keys aren't read, so nothing else checks the timeout.
                 queryContext.checkpoint();
             }
             return null;

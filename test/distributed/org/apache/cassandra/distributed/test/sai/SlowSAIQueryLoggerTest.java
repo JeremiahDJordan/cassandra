@@ -36,6 +36,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.Ordering;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
@@ -48,6 +49,7 @@ import org.apache.cassandra.distributed.api.ICoordinator;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.index.SecondaryIndexManager;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.plan.QueryMonitorableExecutionInfo;
 
 import static java.util.regex.Pattern.quote;
@@ -277,6 +279,7 @@ public class SlowSAIQueryLoggerTest extends TestBaseImpl
                           quote("predicate: Expression{name: s, op: EQ, lower: (?, true), upper: (?, true), exclusions: []}"));
 
         // test single ANN query
+        int annCellsReturned = 4 * (Ordering.Ann.useSyntheticScore(Version.current(KEYSPACE)) ? 5 : 4);
         mark = node.logs().mark();
         String annQuery = format("SELECT * FROM %s.%s ORDER BY v ANN OF [1, 1] LIMIT 10");
         coordinator.execute(annQuery, ConsistencyLevel.ONE);
@@ -292,7 +295,7 @@ public class SlowSAIQueryLoggerTest extends TestBaseImpl
                           "rowsReturned: 4",
                           "rowTombstonesFetched: 0",
                           "cellsFetched: 16",
-                          "cellsReturned: 16",
+                          "cellsReturned: " + annCellsReturned,
                           "trieSegmentsHit: 0",
                           "triePostingsSkips: 0",
                           "triePostingsDecodes: 0",
@@ -321,7 +324,7 @@ public class SlowSAIQueryLoggerTest extends TestBaseImpl
                           "rowsReturned: 4",
                           "rowTombstonesFetched: 0",
                           "cellsFetched: 16",
-                          "cellsReturned: 16",
+                          "cellsReturned: " + annCellsReturned,
                           "trieSegmentsHit: 0",
                           "triePostingsSkips: 0",
                           "triePostingsDecodes: 0",

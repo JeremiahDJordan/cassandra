@@ -26,7 +26,6 @@ import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.Test;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ICoordinator;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
@@ -71,15 +70,6 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
         FeaturesVersionSupportTester.version = version;
 
         cluster = init(Cluster.build(2)
-                              .withInstanceInitializer((cl, n) -> {
-                                  // Disable synthetic score to ensure compatibility between ED and older versions.
-                                  // ED enables it by default but older versions don't support it.
-                                  // Note: In 5.0, Ordering.useSyntheticScore() uses CassandraRelevantProperties
-                                  // which caches values at class loading time, so we must set this property before
-                                  // the classes are loaded. In the main branch, Ordering uses System.getProperty() directly,
-                                  // which is why this workaround isn't needed there.
-                                  CassandraRelevantProperties.SAI_ANN_USE_SYNTHETIC_SCORE.setBoolean(false);
-                              })
                               .withConfig(config -> config.with(GOSSIP).with(NETWORK))
                               .start(), 1);
 
@@ -185,6 +175,7 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
         String createIndexQuery = "CREATE CUSTOM INDEX ann_idx ON " + keyspace + ".ann(v) USING 'StorageAttachedIndex' " +
                                   "WITH OPTIONS = {'similarity_function' : 'euclidean'}";
         String annSelectQuery = "SELECT k FROM " + keyspace + ".ann ORDER BY v ANN OF [2.5, 3.5] LIMIT 3";
+        String annSelectQuery2 = "SELECT k FROM " + keyspace + ".ann ORDER BY v ANN OF [3.1, 4.1] LIMIT 3";
         String geoSelectQuery = "SELECT k FROM " + keyspace + ".ann WHERE GEO_DISTANCE(v, [2.5, 3.5]) < 157000";
 
         try
@@ -194,6 +185,7 @@ public abstract class FeaturesVersionSupportTester extends TestBaseImpl
                 cluster.schemaChange(createIndexQuery);
                 SAIUtil.waitForIndexQueryableOnAllNodes(cluster, keyspace);
                 Assertions.assertThat(coordinator.execute(annSelectQuery, ALL)).hasNumberOfRows(3);
+                assertRows(coordinator.execute(annSelectQuery2, ALL), row(2), row(3), row(1));
                 Assertions.assertThat(coordinator.execute(geoSelectQuery, ALL)).hasNumberOfRows(2);
             }
             else

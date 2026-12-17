@@ -20,6 +20,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
@@ -28,9 +29,9 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.io.sstable.SSTableId;
-import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.CloseableIterator;
 
@@ -127,7 +128,8 @@ public class BM25Utils
         }
     }
 
-    public static CloseableIterator<PrimaryKeyWithSortKey> computeScores(CloseableIterator<DocTF> docIterator,
+    public static CloseableIterator<PrimaryKeyWithSortKey> computeScores(QueryContext queryContext,
+                                                                         Iterator<DocTF> docIterator,
                                                                          List<ByteBuffer> queryTerms,
                                                                          DocBm25Stats docStats,
                                                                          IndexContext indexContext,
@@ -172,6 +174,7 @@ public class BM25Utils
 
             @Override
             public int pop() {
+                queryContext.checkpointPeriodically(current);
                 return current++;
             }
 
@@ -186,7 +189,7 @@ public class BM25Utils
         // pushMany is an O(n) operation where n is the final size of the queue. Iterative calls to push is O(n log n).
         nodeQueue.pushMany(iter, documents.size());
 
-        return new NodeQueueDocTFIterator(nodeQueue, documents, indexContext, source, docIterator);
+        return new NodeQueueDocTFIterator(nodeQueue, documents, indexContext, source);
     }
 
     private static float scoreDoc(DocTF doc, Map<ByteBuffer, Long> frequencies, long docCount, double avgDocLength, List<ByteBuffer> queryTerms)
@@ -215,15 +218,13 @@ public class BM25Utils
         private final List<DocTF> documents;
         private final IndexContext indexContext;
         private final Object source;
-        private final CloseableIterator<DocTF> docIterator;
 
-        NodeQueueDocTFIterator(NodeQueue nodeQueue, List<DocTF> documents, IndexContext indexContext, Object source, CloseableIterator<DocTF> docIterator)
+        NodeQueueDocTFIterator(NodeQueue nodeQueue, List<DocTF> documents, IndexContext indexContext, Object source)
         {
             this.nodeQueue = nodeQueue;
             this.documents = documents;
             this.indexContext = indexContext;
             this.source = source;
-            this.docIterator = docIterator;
         }
 
         @Override
@@ -239,12 +240,6 @@ public class BM25Utils
                 return doc.primaryKey(indexContext, (Memtable) source, score);
             else
                 return doc.primaryKey(indexContext, (SSTableId<?>) source, score);
-        }
-
-        @Override
-        public void close()
-        {
-            FileUtils.closeQuietly(docIterator);
         }
     }
 }

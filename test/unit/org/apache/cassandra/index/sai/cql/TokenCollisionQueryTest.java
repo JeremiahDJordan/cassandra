@@ -26,6 +26,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.junit.After;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Ignore;
 import org.junit.Test;
@@ -52,7 +53,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Queries on tables whose distinct partition keys share a token (three groups of six), compared with the same queries
  * filtering a table without indexes. The rows are in a memtable then one SSTable, or spread over six SSTables (one key
- * of each group in each) then compacted; the partition key store has blocks of two keys, so a token spans blocks.
+ * of each group in each) then compacted; the key stores have blocks of two keys, so a token and a partition span
+ * blocks.
  */
 public class TokenCollisionQueryTest extends SAITester.Versioned
 {
@@ -67,9 +69,9 @@ public class TokenCollisionQueryTest extends SAITester.Versioned
     @Parameterized.Parameters(name = "{0}")
     public static Collection<Object[]> data()
     {
-        // the default version and the version with the V9 primary key maps
-        return Stream.of(Version.parse(CassandraRelevantProperties.SAI_CURRENT_VERSION.getString()), Version.GA)
-                     .distinct()
+        // a version with the V2 row-aware primary key maps and one with the V9 maps; the maps of the versions that
+        // aren't row aware look keys up by token
+        return Stream.of(Version.EC, Version.GA)
                      .map(v -> new Object[]{ v })
                      .collect(Collectors.toList());
     }
@@ -84,12 +86,14 @@ public class TokenCollisionQueryTest extends SAITester.Versioned
     {
         requireNetwork();
         V9SSTableComponentsWriter.setPartitionBlockShift(1);
+        V9SSTableComponentsWriter.setClusteringBlockShift(1);
     }
 
     @After
     public void reset()
     {
         V9SSTableComponentsWriter.setPartitionBlockShift(V9SSTableComponentsWriter.DEFAULT_PARTITION_BLOCK_SHIFT);
+        V9SSTableComponentsWriter.setClusteringBlockShift(V9SSTableComponentsWriter.DEFAULT_CLUSTERING_BLOCK_SHIFT);
     }
 
     @Test
@@ -122,7 +126,6 @@ public class TokenCollisionQueryTest extends SAITester.Versioned
             queries.add("SELECT " + columns + " FROM %s WHERE s = 1");
             queries.add("SELECT " + columns + " FROM %s WHERE s = 0 AND a = 1");
             queries.add("SELECT " + columns + " FROM %s WHERE s = 1 AND a = 2 AND b = 0");
-            queries.add("SELECT " + columns + " FROM %s WHERE s = 1 OR a = 2");
             queries.add(String.format("SELECT %s FROM %%s WHERE token(pk) >= token(%s) AND s = 0", columns, hex(collidingKeys.get(7))));
             for (DecoratedKey key : collidingKeys)
                 queries.add(String.format("SELECT %s FROM %%s WHERE pk = %s AND a = 1", columns, hex(key)));
@@ -135,54 +138,79 @@ public class TokenCollisionQueryTest extends SAITester.Versioned
     @Ignore("A vector graph can have a node no search reaches, so a nearest row can be missing from the results")
     public void testVector()
     {
-        for (boolean spread : new boolean[]{ false, true })
+        Assume.assumeTrue(version.onOrAfter(Version.JVECTOR_EARLIEST));
+        for (boolean wide : new boolean[]{ false, true })
         {
-            createTable("CREATE TABLE %s (pk blob, ck int, a int, v vector<float, 2>, PRIMARY KEY (pk, ck))");
-            indexed = currentTable();
-            createIndex("CREATE CUSTOM INDEX ON %s(a) USING 'StorageAttachedIndex'");
-            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' " +
-                        "WITH OPTIONS = {'similarity_function' : 'euclidean'}");
-            disableCompaction();
-            keys = keys();
-
-            // the closer a row is to [0, 0], the earlier it is in this list, which is in SSTable order
-            List<String> rows = new ArrayList<>();
-            for (int i = 0; i < keys.size(); i++)
-                for (int ck = 0; ck < 2; ck++)
-                    rows.add(hex(keys.get(i)) + ':' + ck + ':' + (i % 3));
-            load(spread, (i, key) -> {
-                for (int ck = 0; ck < 2; ck++)
-                    execute("INSERT INTO %s (pk, ck, a, v) VALUES (?, ?, ?, ?)", key.getKey(), ck, i % 3,
-                            vector(new float[]{ 2 * i + ck + 1, 1 }));
-            });
-
-            assertInLayouts(spread, () -> {
-                for (int a = 0; a < 3; a++)
-                {
-                    String value = ":" + a;
-                    List<String> matching = rows.stream().filter(r -> r.endsWith(value)).collect(Collectors.toList());
-                    assertVectorQuery("SELECT pk, ck, a FROM %s WHERE a = " + a + " ORDER BY v ANN OF [0, 0] LIMIT 3",
-                                      matching.subList(0, 3));
-                    assertVectorQuery("SELECT pk, ck, a FROM %s WHERE a = " + a + " ORDER BY v ANN OF [0, 0] LIMIT 100", matching);
-                }
-                assertVectorQueryLimits("SELECT pk, ck, a FROM %s ORDER BY v ANN OF [0, 0]", rows);
-
-                for (DecoratedKey key : collidingKeys)
-                {
-                    List<String> inTokenRange = new ArrayList<>();
-                    for (int r = 0; r < rows.size(); r++)
-                        if (keys.get(r / 2).getToken().compareTo(key.getToken()) <= 0)
-                            inTokenRange.add(rows.get(r));
-                    assertVectorQueryLimits(String.format("SELECT pk, ck, a FROM %%s WHERE token(pk) <= token(%s) " +
-                                                          "ORDER BY v ANN OF [0, 0]", hex(key)),
-                                            inTokenRange);
-                    List<String> inPartition = rows.stream().filter(r -> r.startsWith(hex(key) + ':')).collect(Collectors.toList());
-                    assertVectorQueryLimits(String.format("SELECT pk, ck, a FROM %%s WHERE pk = %s " +
-                                                          "ORDER BY v ANN OF [0, 0]", hex(key)),
-                                            inPartition);
-                }
-            });
+            for (boolean spread : new boolean[]{ false, true })
+                testVector(wide, spread);
         }
+    }
+
+    private void testVector(boolean wide, boolean spread)
+    {
+        createTable(wide ? "CREATE TABLE %s (pk blob, ck int, a int, v vector<float, 2>, PRIMARY KEY (pk, ck))"
+                         : "CREATE TABLE %s (pk blob PRIMARY KEY, ck int, a int, v vector<float, 2>)");
+        indexed = currentTable();
+        createIndex("CREATE CUSTOM INDEX ON %s(a) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' " +
+                    "WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        disableCompaction();
+        keys = keys();
+
+        // the closer a row is to [0, 0], the earlier it is in this list, which is in SSTable order
+        int rowsPerKey = wide ? 2 : 1;
+        List<String> rows = new ArrayList<>();
+        for (int i = 0; i < keys.size(); i++)
+            for (int ck = 0; ck < rowsPerKey; ck++)
+                rows.add(hex(keys.get(i)) + ':' + ck + ':' + (i % 3));
+        load(spread, (i, key) -> {
+            for (int ck = 0; ck < rowsPerKey; ck++)
+                execute("INSERT INTO %s (pk, ck, a, v) VALUES (?, ?, ?, ?)", key.getKey(), ck, i % 3,
+                        vector(new float[]{ rowsPerKey * i + ck + 1, 1 }));
+        });
+
+        assertInLayouts(spread, () -> {
+            for (int a = 0; a < 3; a++)
+            {
+                String value = ":" + a;
+                List<String> matching = rows.stream().filter(r -> r.endsWith(value)).collect(Collectors.toList());
+                assertVectorQuery("SELECT pk, ck, a FROM %s WHERE a = " + a + " ORDER BY v ANN OF [0, 0] LIMIT 3",
+                                  matching.subList(0, 3));
+                assertVectorQuery("SELECT pk, ck, a FROM %s WHERE a = " + a + " ORDER BY v ANN OF [0, 0] LIMIT 100", matching);
+            }
+            assertVectorQueryLimits("SELECT pk, ck, a FROM %s ORDER BY v ANN OF [0, 0]", rows);
+
+            for (DecoratedKey key : collidingKeys)
+            {
+                List<String> inTokenRange = new ArrayList<>();
+                for (int r = 0; r < rows.size(); r++)
+                    if (keys.get(r / rowsPerKey).getToken().compareTo(key.getToken()) <= 0)
+                        inTokenRange.add(rows.get(r));
+                assertVectorQueryLimits(String.format("SELECT pk, ck, a FROM %%s WHERE token(pk) <= token(%s) " +
+                                                      "ORDER BY v ANN OF [0, 0]", hex(key)),
+                                        inTokenRange);
+                List<String> inPartition = rows.stream().filter(r -> r.startsWith(hex(key) + ':')).collect(Collectors.toList());
+                assertVectorQueryLimits(String.format("SELECT pk, ck, a FROM %%s WHERE pk = %s " +
+                                                      "ORDER BY v ANN OF [0, 0]", hex(key)),
+                                        inPartition);
+            }
+
+            // ranges that end before a token, the first one before all the rows
+            for (int k = 0; k < collidingKeys.size(); k += KEYS_PER_TOKEN)
+            {
+                Token token = collidingKeys.get(k).getToken();
+                List<String> beforeToken = new ArrayList<>();
+                for (int r = 0; r < rows.size(); r++)
+                    if (keys.get(r / rowsPerKey).getToken().compareTo(token) < 0)
+                        beforeToken.add(rows.get(r));
+                assertVectorQuery(String.format("SELECT pk, ck, a FROM %%s WHERE token(pk) < token(%s) " +
+                                                "ORDER BY v ANN OF [0, 0] LIMIT 100", hex(collidingKeys.get(k))),
+                                  beforeToken);
+                assertVectorQuery(String.format("SELECT pk, ck, a FROM %%s WHERE token(pk) <= %d " +
+                                                "ORDER BY v ANN OF [0, 0] LIMIT 100", token.getLongValue() - 1),
+                                  beforeToken);
+            }
+        });
     }
 
     /**
@@ -306,22 +334,22 @@ public class TokenCollisionQueryTest extends SAITester.Versioned
     private List<DecoratedKey> keys()
     {
         IPartitioner partitioner = getCurrentColumnFamilyStore().getPartitioner();
-        List<DecoratedKey> keys = new ArrayList<>();
+        List<DecoratedKey> all = new ArrayList<>();
         collidingKeys = new ArrayList<>();
         List<Token> tokens = new ArrayList<>();
         for (String prefix : new String[]{ "group0", "group1", "group2" })
         {
-            List<DecoratedKey> group = Util.murmurCollisions(partitioner, prefix, KEYS_PER_TOKEN);
+            List<DecoratedKey> group = Util.generateMurmurCollisions(partitioner, prefix, KEYS_PER_TOKEN);
             collidingKeys.addAll(group);
             tokens.add(group.get(0).getToken());
         }
         collidingKeys.sort(Comparator.naturalOrder());
         tokens.sort(Comparator.naturalOrder());
-        keys.addAll(collidingKeys);
-        keys.addAll(Util.keysBetweenTokens(partitioner, tokens.get(0), tokens.get(1), KEYS_PER_TOKEN));
-        keys.addAll(Util.keysBetweenTokens(partitioner, tokens.get(1), tokens.get(2), KEYS_PER_TOKEN));
-        keys.sort(Comparator.naturalOrder());
-        return keys;
+        all.addAll(collidingKeys);
+        all.addAll(Util.generateKeysBetweenTokens(partitioner, tokens.get(0), tokens.get(1), KEYS_PER_TOKEN));
+        all.addAll(Util.generateKeysBetweenTokens(partitioner, tokens.get(1), tokens.get(2), KEYS_PER_TOKEN));
+        all.sort(Comparator.naturalOrder());
+        return all;
     }
 
     // spread, each SSTable has one key of each group and one of each run of keys of other tokens

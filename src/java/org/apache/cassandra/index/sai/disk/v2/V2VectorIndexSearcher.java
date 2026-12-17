@@ -245,7 +245,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
                 if (threshold > 0)
                     return filterByBruteForce(queryVector, segmentOrdinalPairs, threshold);
                 else
-                    return orderByBruteForce(queryVector, segmentOrdinalPairs, limit, rerankK);
+                    return orderByBruteForce(queryVector, segmentOrdinalPairs, limit, rerankK, context);
             }
 
             // create a bitset of ordinals corresponding to the rows in the given key range
@@ -271,7 +271,11 @@ public class V2VectorIndexSearcher extends IndexSearcher
         }
     }
 
-    private CloseableIterator<RowIdWithScore> orderByBruteForce(VectorFloat<?> queryVector, SegmentRowIdOrdinalPairs segmentOrdinalPairs, int limit, int rerankK) throws IOException
+    private CloseableIterator<RowIdWithScore> orderByBruteForce(VectorFloat<?> queryVector,
+                                                                SegmentRowIdOrdinalPairs segmentOrdinalPairs,
+                                                                int limit,
+                                                                int rerankK,
+                                                                QueryContext context) throws IOException
     {
         if (segmentOrdinalPairs.size() == 0)
             return CloseableIterator.emptyIterator();
@@ -284,8 +288,8 @@ public class V2VectorIndexSearcher extends IndexSearcher
                              + rerankK * hrs(CostCoefficients.ANN_SCORED_KEY_COST);
         double onePassCost = segmentOrdinalPairs.size() * hrs(CostCoefficients.ANN_SCORED_KEY_COST);
         if (graph.getCompressedVectors() != null && twoPassCost < onePassCost)
-            return orderByBruteForce(graph.getCompressedVectors(), queryVector, segmentOrdinalPairs, limit, rerankK);
-        return orderByBruteForce(queryVector, segmentOrdinalPairs);
+            return orderByBruteForce(graph.getCompressedVectors(), queryVector, segmentOrdinalPairs, limit, rerankK, context);
+        return orderByBruteForce(queryVector, segmentOrdinalPairs, context);
     }
 
     /**
@@ -297,7 +301,8 @@ public class V2VectorIndexSearcher extends IndexSearcher
                                                                 VectorFloat<?> queryVector,
                                                                 SegmentRowIdOrdinalPairs segmentOrdinalPairs,
                                                                 int limit,
-                                                                int rerankK)
+                                                                int rerankK,
+                                                                QueryContext context)
     {
         // Use the jvector NodeQueue to avoid unnecessary object allocations since this part of the code operates on
         // many rows.
@@ -309,7 +314,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
         if (rerankK <= 0)
         {
             // Rerankless search, so we go straight to the NodeQueueRowIdIterator.
-            var iter = segmentOrdinalPairs.mapToSegmentRowIdScoreIterator(scoreFunction);
+            var iter = segmentOrdinalPairs.mapToSegmentRowIdScoreIterator(scoreFunction, context);
             approximateScores.pushMany(iter, segmentOrdinalPairs.size());
             return new NodeQueueRowIdIterator(approximateScores, true);
         }
@@ -317,10 +322,10 @@ public class V2VectorIndexSearcher extends IndexSearcher
         // Store the index of the (rowId, ordinal) pair from the segmentOrdinalPairs in the NodeQueue so that we can
         // retrieve both values with O(1) lookup when we need to resolve the full resolution score in the
         // BruteForceRowIdIterator.
-        var iter = segmentOrdinalPairs.mapToIndexScoreIterator(scoreFunction);
+        var iter = segmentOrdinalPairs.mapToIndexScoreIterator(scoreFunction, context);
         approximateScores.pushMany(iter, segmentOrdinalPairs.size());
         var reranker = new CloseableReranker(similarityFunction, queryVector, graph.getView());
-        return new BruteForceRowIdIterator(approximateScores, segmentOrdinalPairs, reranker, limit, rerankK, graph.usesNVQ(), columnQueryMetrics);
+        return new BruteForceRowIdIterator(approximateScores, segmentOrdinalPairs, reranker, limit, rerankK, graph.usesNVQ(), columnQueryMetrics, context);
     }
 
     /**
@@ -328,7 +333,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
      * vectors, read all vectors and put them into a priority queue to rank them lazily. It is assumed that the whole
      * PQ will often not be needed.
      */
-    private CloseableIterator<RowIdWithScore> orderByBruteForce(VectorFloat<?> queryVector, SegmentRowIdOrdinalPairs segmentOrdinalPairs) throws IOException
+    private CloseableIterator<RowIdWithScore> orderByBruteForce(VectorFloat<?> queryVector, SegmentRowIdOrdinalPairs segmentOrdinalPairs, QueryContext context) throws IOException
     {
         var scoredRowIds = new NodeQueue(new BoundedLongHeap(segmentOrdinalPairs.size()), NodeQueue.Order.MAX_HEAP);
         try (var vectorsView = graph.getView())
@@ -336,7 +341,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
             var similarityFunction = indexContext.getIndexWriterConfig().getSimilarityFunction();
             var esf = vectorsView.rerankerFor(queryVector, similarityFunction);
             // Because the scores are exact, we only store the rowid, score pair.
-            var iter = segmentOrdinalPairs.mapToSegmentRowIdScoreIterator(esf);
+            var iter = segmentOrdinalPairs.mapToSegmentRowIdScoreIterator(esf, context);
             scoredRowIds.pushMany(iter, segmentOrdinalPairs.size());
             columnQueryMetrics.onBruteForceNodesReranked(segmentOrdinalPairs.size());
             return new NodeQueueRowIdIterator(scoredRowIds, graph.usesNVQ());
@@ -376,10 +381,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
             return metadata.maxSSTableRowId;
 
         PrimaryKey lastPrimaryKey = keyFactory.createTokenOnly(right.getToken());
-        long max = primaryKeyMap.floor(lastPrimaryKey);
-        if (max < 0)
-            return metadata.maxSSTableRowId;
-        return max;
+        return primaryKeyMap.floor(lastPrimaryKey);
     }
 
     public V5VectorPostingsWriter.Structure getPostingsStructure()
@@ -492,7 +494,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
 
         int rerankK = orderer.rerankKFor(limit, graph.getCompression());
         // Convert PKs to segment row ids and map to ordinals, skipping any that don't exist in this segment
-        var segmentOrdinalPairs = flatmapPrimaryKeysToBitsAndRows(keys);
+        var segmentOrdinalPairs = flatmapPrimaryKeysToBitsAndRows(keys, context);
         var numRows = segmentOrdinalPairs.size();
         final CostEstimate cost = estimateCost(rerankK, numRows);
         Tracing.logAndTrace(logger, "{} relevant rows out of {} in range in index of {} nodes; estimate for LIMIT {} is {}",
@@ -504,7 +506,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
         {
             // brute force using the in-memory compressed vectors to cut down the number of results returned
             var queryVector = orderer.getVectorTerm();
-            return toMetaSortedIterator(this.orderByBruteForce(queryVector, segmentOrdinalPairs, limit, rerankK), context);
+            return toMetaSortedIterator(this.orderByBruteForce(queryVector, segmentOrdinalPairs, limit, rerankK, context), context);
         }
         // Create bits from the mapping
         var bits = bitSetForSearch();
@@ -520,10 +522,11 @@ public class V2VectorIndexSearcher extends IndexSearcher
      * Build a mapping of segment row id to ordinal for the given primary keys, skipping any that don't exist in this
      * segment.
      * @param keysInRange the primary keys to map
+     * @param context the query context, checked for the timeout
      * @return a mapping of segment row id to ordinal
      * @throws IOException
      */
-    private SegmentRowIdOrdinalPairs flatmapPrimaryKeysToBitsAndRows(List<PrimaryKey> keysInRange) throws IOException
+    private SegmentRowIdOrdinalPairs flatmapPrimaryKeysToBitsAndRows(List<PrimaryKey> keysInRange, QueryContext context) throws IOException
     {
         var segmentOrdinalPairs = new SegmentRowIdOrdinalPairs(keysInRange.size());
         int lastSegmentRowId = -1;
@@ -537,6 +540,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
 
             for (int i = 0; i < keysInRange.size();)
             {
+                context.checkpoint();
                 // turn the pk back into a row id, with a fast path for the case where the pk is from this sstable
                 PrimaryKey primaryKey = keysInRange.get(i);
                 long sstableRowId = primaryKeyMap.exactRowIdOrInvertedCeiling(primaryKey);
@@ -562,6 +566,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
                         int cmp = 1; // Need to initialize. The value is irrelevant.
                         for ( ; i + keysToSkip < keysInRange.size(); keysToSkip++)
                         {
+                            context.checkpointPeriodically(keysToSkip);
                             var nextPrimaryKey = keysInRange.get(i + keysToSkip);
                             cmp = PrimaryKey.STATIC_BEFORE_ROWS.compare(nextPrimaryKey, ceilingPrimaryKey);
                             if (cmp >= 0)

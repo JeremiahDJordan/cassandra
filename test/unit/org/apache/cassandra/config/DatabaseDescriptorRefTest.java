@@ -203,6 +203,7 @@ public class DatabaseDescriptorRefTest
     "org.apache.cassandra.db.guardrails.CustomGuardrailConfig",
     "org.apache.cassandra.db.compaction.unified.Reservations$Type",
     "org.apache.cassandra.db.guardrails.GuardrailsConfig",
+    "org.apache.cassandra.db.marshal.RedactionUtil$WithRedactedMessage",
     "org.apache.cassandra.dht.IPartitioner",
     "org.apache.cassandra.dht.RingPosition",
     "org.apache.cassandra.distributed.api.IInstance",

@@ -117,10 +117,10 @@ public class InitialConnectionHandler extends ByteToMessageDecoder
                     boolean modernPipeline = inbound.header.version.isGreaterOrEqualTo(ProtocolVersion.V5);
                     if (!modernPipeline)
                     {
-                        // no need to configure the pipeline asynchronously in this case
-                        // the capacity obtained from allocator for the STARTUP message
-                        // is released when flushed by the legacy dispatcher/flusher so
-                        // there's no need to explicitly release that here either.
+                        // no need to configure the pipeline asynchronously in this case.
+                        // No capacity is allocated for the STARTUP message, and the
+                        // LegacyDispatchHandler releases the allocator's reference when
+                        // the channel closes.
                         configurator.configureLegacyPipeline(ctx, ClientResourceLimits.getAllocatorForEndpoint(remoteAddress));
                     }
 

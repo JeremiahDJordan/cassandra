@@ -723,7 +723,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                     // of their numbering: a later build (a restart, a rebuild of one index) would write per-SSTable
                     // components that number the rows differently, and those indexes would load with them. Don't leave
                     // them behind.
-                    if (!indexDescriptor.perSSTableComponents().version().useImmutableComponentFiles())
+                    if (!indexDescriptor.perSSTableComponents().version().useImmutableComponentFiles(indexDescriptor.descriptor.ksname))
                         invalidateComponentsOfOtherIndexes(indexDescriptor, sstable, indexes, null);
                     throw new IllegalStateException(indexDescriptor.logMessage(message));
                 }
@@ -1032,6 +1032,9 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
     {
         long previousBytesRead = 0;
 
+        // The key reader already knows the data position of each partition. Looking it up with sstable#getPosition would
+        // read the key of partitions without a row index entry (BTI) from the data file through the chunk cache, which a
+        // scan must not populate.
         try (KeyReader keys = sstable.keyReaderForScan())
         {
             while (!keys.isExhausted())
@@ -1286,7 +1289,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
     /** Whether {@link #replaceListedComponents} unregisters the provided components before the build. */
     private static boolean unlistsBeforeBuild(IndexDescriptor indexDescriptor, Set<Component> listed)
     {
-        return !listed.isEmpty() && !indexDescriptor.versionForNewComponents().useImmutableComponentFiles();
+        return !listed.isEmpty() && !indexDescriptor.versionForNewComponents().useImmutableComponentFiles(indexDescriptor.descriptor.ksname);
     }
 
     /**
@@ -1315,7 +1318,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
     private static void deleteLeftoversUnderNewBuildNames(IndexDescriptor indexDescriptor, IndexContext context)
     {
         Version version = indexDescriptor.versionForNewComponents();
-        if (version.useImmutableComponentFiles())
+        if (version.useImmutableComponentFiles(indexDescriptor.descriptor.ksname))
             return;
         indexDescriptor.perIndexComponentsOfBuild(context, ComponentsBuildId.forNewSSTable(version), EnumSet.allOf(IndexComponentType.class))
                        .forceDeleteAllComponents();
@@ -1342,7 +1345,8 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         //     where immutable components was enabled, but then disabled for some reason. If that happens, we still
         //     want to ensure a new build removes the old files both from disk (happens below) and from the sstable TOC
         //     (which is what `replacedComponents` is about)).
-        if (components.version().useImmutableComponentFiles() || !components.buildId().equals(ComponentsBuildId.forNewSSTable(components.version())))
+        boolean useImmutableComponentFiles = components.version().useImmutableComponentFiles(components.descriptor().ksname);
+        if (useImmutableComponentFiles || !components.buildId().equals(ComponentsBuildId.forNewSSTable(components.version())))
             replacedComponents.addAll(components.allAsCustomComponents());
 
         if (deletesOnRebuild(components))
@@ -1356,7 +1360,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
     /** Whether {@link #prepareForRebuild} deletes the files of the provided components. */
     private static boolean deletesOnRebuild(IndexComponents.ForRead components)
     {
-        return (!components.version().isApache() || writesApacheFormat(components)) && !components.version().useImmutableComponentFiles();
+        return (!components.version().isApache() || writesApacheFormat(components)) && !components.version().useImmutableComponentFiles(components.descriptor().ksname);
     }
 
     /** Whether builds on the SSTable of the provided components write Apache Cassandra's format (see {@link Version#forNewComponents}). */

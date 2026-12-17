@@ -616,6 +616,10 @@ public enum CassandraRelevantProperties
      * files untouched, and create new files (with a different file name) instead.
      */
     IMMUTABLE_SAI_COMPONENTS("cassandra.sai.immutable_components", "false"),
+    /** The class to use for deciding whether to use immutable SAI components on a per-keyspace basis. If unset,
+     * {@link #IMMUTABLE_SAI_COMPONENTS} is used for all keyspaces.
+     */
+    IMMUTABLE_SAI_COMPONENTS_CONFIG_PROVIDER_CLASS("cassandra.sai.immutable_components.config_provider.class", ""),
     /** Minimum SAI index version to which immutable components can apply. If the SAI version used is strictly lower
      * that the version configured here, then immutable components will _not_ be used even if the previous flag is set
      * to `true`. You can set this to `aa` to enable immutable components on every version.
@@ -890,7 +894,7 @@ public enum CassandraRelevantProperties
     SAI_ANN_USE_SYNTHETIC_SCORE("cassandra.sai.ann_use_synthetic_score", "false"),
 
     /** The current version of the SAI on-disk index format. */
-    SAI_CURRENT_VERSION("cassandra.sai.latest.version", "ec"),
+    SAI_CURRENT_VERSION("cassandra.sai.latest.version", "ga"),
 
     SAI_CUSTOM_COMPONENTS_DISCOVERY_CLASS("cassandra.sai.custom_components_discovery_class"),
     SAI_ENABLE_EDGES_CACHE("cassandra.sai.enable_edges_cache", "false"),
@@ -926,6 +930,13 @@ public enum CassandraRelevantProperties
     SAI_HNSW_VECTOR_CACHE_BYTES("cassandra.sai.vector_search.vector_cache_bytes", String.valueOf(4 * 1024 * 1024)),
 
     /**
+     * Not read: a stopped SAI index build always fails by throwing
+     * {@link org.apache.cassandra.db.compaction.CompactionInterruptedException}. Processes that set it, such as CNDB
+     * compactors, get that behaviour without it.
+     */
+    SAI_INDEX_BUILD_FAIL_ON_STOP("cassandra.sai.index_build.fail_on_stop", "false"),
+
+    /**
      * Whether to enable SAI index metrics such as memtable flush metrics, compaction metrics, and disk usage metrics.
      * These metrics include timers, histograms, counters, and gauges for index operations.
      */
@@ -953,6 +964,20 @@ public enum CassandraRelevantProperties
     SAI_LATEST_VERSION("cassandra.sai.latest_version", "dc"),
 
     SAI_MAX_ANALYZED_SIZE("cassandra.sai.max_analyzed_size_kb", "8"),
+    /**
+     * Maximum number of primary keys that a replica collects for an SAI ORDER BY query executed as filter-then-sort.
+     * <p>
+     * Filter-then-sort collects the keys returned by the indexes and then sorts them. When there are more keys, the
+     * replica switches to sort-then-filter: it reads the ordering index in order and filters the rows with the WHERE
+     * clause. The switch also happens when the query sets {@code hybrid_sort_order: filter_then_sort}.
+     * <p>
+     * The cap applies to ANN ordering in any key range, and to other orderings only when the replica reads the whole
+     * ring as a single range.
+     * <p>
+     * Default: an eighth of the maximum heap size, divided by 1 KiB per key and by {@code concurrent_reads}.
+     * Zero or a negative value disables the switch.
+     */
+    SAI_MAX_FILTER_THEN_SORT_KEYS("cassandra.sai.max_filter_then_sort_keys"),
     SAI_MAX_FROZEN_TERM_SIZE("cassandra.sai.max_frozen_term_size_kb", "8"),
     SAI_MAX_STRING_TERM_SIZE("cassandra.sai.max_string_term_size_kb", "8"),
     SAI_MAX_VECTOR_TERM_SIZE("cassandra.sai.max_vector_term_size_kb", "16"),
@@ -1106,16 +1131,6 @@ public enum CassandraRelevantProperties
     // file sizes to store the empty nodes.
     SAI_VECTOR_ORDINAL_HOLE_DENSITY_LIMIT("cassandra.sai.vector.ordinal_hole_density_limit", "0.01"),
 
-    /**
-     * The maximum number of primary keys that a WHERE clause may materialize before the query planner switches
-     * from a search-then-sort execution strategy to an order-by-then-filter strategy. Increasing this limit allows
-     * more primary keys to be buffered in memory, enabling either (a) brute-force sorting or (b) graph traversal
-     * with a restrictive filter that admits only nodes whose primary keys matched the WHERE clause.
-     *
-     * Note also that the SAI_INTERSECTION_CLAUSE_LIMIT is applied to the WHERE clause before using a search to
-     * build a potential result set for search-then-sort query execution.
-     */
-    SAI_VECTOR_SEARCH_MAX_MATERIALIZE_KEYS("cassandra.sai.vector_search.max_materialized_keys", "16000"),
     /** Controls the maximum top-k limit for vector search */
     SAI_VECTOR_SEARCH_MAX_TOP_K("cassandra.sai.vector_search.max_top_k", "1000"),
     SAI_VECTOR_USE_PRUNING_DEFAULT("cassandra.sai.jvector.use_pruning_default", "false"),

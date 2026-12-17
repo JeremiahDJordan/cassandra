@@ -95,6 +95,7 @@ public class AutoResumingNodeScoreIterator extends AbstractIterator<SearchResult
         if (nodeScores.hasNext())
             return nodeScores.next();
 
+        context.checkpoint();
         long start = nanoTime();
 
         // Search deeper into the graph

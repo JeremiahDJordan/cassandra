@@ -60,7 +60,8 @@ public class V9SSTableComponentsWriter implements PerSSTableWriter
      * The blocks should not be too small and not be too large.
      * See {@link KeyStoreWriter} for details on how this affects index size and performance.
      */
-    private static final int DEFAULT_CLUSTERING_BLOCK_SHIFT = 4;
+    @VisibleForTesting
+    public static final int DEFAULT_CLUSTERING_BLOCK_SHIFT = 4;
 
     /**
      * Configurable partition block shift. Can be set for testing/benchmarking purposes.
@@ -192,7 +193,8 @@ public class V9SSTableComponentsWriter implements PerSSTableWriter
     @Override
     public void complete(Stopwatch stopwatch) throws IOException
     {
-        partitionSizeWriter.add(partitionRowCount);
+        if (partitionId >= 0)
+            partitionSizeWriter.add(partitionRowCount);
         IOUtils.close(tokenWriter, partitionSizeWriter, partitionRowsWriter,
                       partitionKeysWriter, clusteringKeysWriter, metadataWriter);
         perSSTableComponents.markComplete();

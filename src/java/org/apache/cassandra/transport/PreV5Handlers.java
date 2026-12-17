@@ -33,6 +33,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.auth.AuthEvents;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.exceptions.AuthenticationException;
 import org.apache.cassandra.exceptions.OverloadedException;
 import org.apache.cassandra.metrics.ClientMetrics;
@@ -43,6 +44,7 @@ import org.apache.cassandra.transport.ClientResourceLimits.Overload;
 import org.apache.cassandra.transport.messages.ErrorMessage;
 import org.apache.cassandra.transport.messages.EventMessage;
 import org.apache.cassandra.utils.JVMStabilityInspector;
+import org.apache.cassandra.utils.Throwables;
 
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelConfig;
@@ -250,7 +252,7 @@ public class PreV5Handlers
             if (logger.isTraceEnabled())
                 logger.trace("Discarded request of size {} with {} bytes in flight on channel. {} Global rate limiter: {} Request: {}",
                              requestSize, channelPayloadBytesInFlight, endpointPayloadTracker,
-                             GLOBAL_REQUEST_LIMITER, request);
+                             GLOBAL_REQUEST_LIMITER, request.toString(Redaction.REDACT));
 
             OverloadedException exception = CQLMessageHandler.buildOverloadedException(endpointPayloadTracker::toString,
                                                                                        GLOBAL_REQUEST_LIMITER,
@@ -355,8 +357,7 @@ public class PreV5Handlers
 
                     ChannelFuture future = ctx.writeAndFlush(errorMessage.encode(getConnectionVersion(ctx), streamId));
                     // On protocol exception, close the channel as soon as the message have been sent.
-                    // Most cases of PE are wrapped so the type check below is expected to fail more often than not.
-                    // At this moment Fatal exceptions are not thrown in v4, but just as a precaustion we check for them here
+                    // Most cases of PE are wrapped and not fatal, so the check below is expected to fail more often than not.
                     if (isFatal(cause))
                         future.addListener((ChannelFutureListener) f -> ctx.close());
                 }
@@ -386,7 +387,8 @@ public class PreV5Handlers
 
         private static boolean isFatal(Throwable cause)
         {
-            return cause instanceof ProtocolException; // this matches previous versions which didn't annotate exceptions as fatal or not
+            return cause instanceof ProtocolException // this matches previous versions which didn't annotate exceptions as fatal or not
+                   || Throwables.anyCauseMatches(cause, t -> t instanceof ProtocolException && ((ProtocolException) t).isFatal());
         }
 
         private static AuthenticationException maybeExtractAndWrapAuthenticationException(Throwable cause)

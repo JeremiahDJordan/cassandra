@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.zip.CRC32;
 
@@ -269,6 +270,65 @@ public class FramingTest
         Assert.assertTrue(decoder.frames.isEmpty());
         channel.close();
         Assert.assertTrue(inactive.get());
+    }
+
+    @Test
+    public void testDiscardAfterDeferredClose() throws IOException
+    {
+        CountingAllocator allocator = new CountingAllocator();
+        FrameDecoder decoder = FrameDecoderCrc.create(allocator);
+        EmbeddedChannel channel = channel(decoder, new AtomicBoolean());
+        AtomicInteger deliveries = new AtomicInteger();
+        // pauses on the first delivery, then discards on the next, as a handler does after a fatal error
+        decoder.activate(frame -> {
+            if (deliveries.getAndIncrement() > 0)
+                decoder.discard();
+            return false;
+        });
+
+        ByteBuf frame = crcFrame();
+        channel.writeInbound(copy(frame, 0, frame.readableBytes()));
+        frame.release();
+        channel.close();
+        Assert.assertEquals(0, allocator.released.get());
+
+        decoder.reactivate();
+        Assert.assertTrue(decoder.frames.isEmpty());
+        Assert.assertEquals(1, allocator.released.get());
+    }
+
+    @Test
+    public void testReactivateAfterDiscard() throws IOException
+    {
+        CountingAllocator allocator = new CountingAllocator();
+        FrameDecoder decoder = FrameDecoderCrc.create(allocator);
+        EmbeddedChannel channel = channel(decoder, new AtomicBoolean());
+        decoder.activate(frame -> {
+            ((FrameDecoder.IntactFrame) frame).consume();
+            return false;
+        });
+
+        ByteBuf frame = crcFrame();
+        channel.writeInbound(copy(frame, 0, frame.readableBytes()));
+        frame.release();
+        decoder.discard();
+        channel.close();
+        Assert.assertEquals(1, allocator.released.get());
+
+        decoder.reactivate();
+        Assert.assertFalse(decoder.isActive());
+        Assert.assertEquals(1, allocator.released.get());
+    }
+
+    private static class CountingAllocator extends BufferPoolAllocator
+    {
+        final AtomicInteger released = new AtomicInteger();
+
+        @Override
+        void release()
+        {
+            released.incrementAndGet();
+        }
     }
 
     private static EmbeddedChannel channel(FrameDecoder decoder, AtomicBoolean inactive)

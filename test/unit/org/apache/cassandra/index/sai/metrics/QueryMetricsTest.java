@@ -670,7 +670,7 @@ public class QueryMetricsTest extends AbstractMetricsTest
         // The rows of top-k and hybrid queries also have the synthetic score cell, if the index version uses it.
         name = "TotalCellsReturned";
         int annCells = Ordering.Ann.useSyntheticScore(Version.current(KEYSPACE)) ? 3 : 2;
-        waitForEquals(objectName(name, TABLE_QUERY_METRIC_TYPE), 2 * (numRowsPerPartition + numRows) + 2 * annCells * (numRowsPerPartition + numRows));
+        waitForEquals(objectName(name, TABLE_QUERY_METRIC_TYPE), 2 * (annCells + 1) * (numRowsPerPartition + numRows));
         waitForEqualsIfExists(perTable, objectName(name, TABLE_SP_FILTER_QUERY_METRIC_TYPE), 2 * numRowsPerPartition);
         waitForEqualsIfExists(perTable, objectName(name, TABLE_MP_FILTER_QUERY_METRIC_TYPE), 2 * numRows);
         waitForEqualsIfExists(perTable, objectName(name, TABLE_SP_TOPK_QUERY_METRIC_TYPE), annCells * numRowsPerPartition);

@@ -348,14 +348,15 @@ public class SSTableIndexComponentsStateTest
             createFakePerSSTableComponents(descriptor, SAIUtil.currentVersion(), 0, 1 * 1024 * 1024); // 1mb per file
             createFakePerIndexComponents(descriptor, idx1, SAIUtil.currentVersion(), 1, 2 * 1024 * 1024); // 2mb per file but the marker
             createFakePerIndexComponents(descriptor, idx2, Version.DB, 0, 3 * 1024 * 1024); // 3mb per file but the marker
+            int perSSTableSizeInMB = SAIUtil.currentVersion().onDiskFormat().perSSTableComponentTypes(false).size();
 
             SSTableReader sstable = Mockito.mock(SSTableReader.class);
             Mockito.when(sstable.getDescriptor()).thenReturn(descriptor);
             SSTableIndexComponentsState discovered = IndexComponentDiscovery.instance().discoverComponents(sstable);
-            assertEquals(6, discovered.perSSTable().sizeInMB);
+            assertEquals(perSSTableSizeInMB, discovered.perSSTable().sizeInMB);
             assertEquals(6, discovered.perIndex(idx1.getIndexName()).sizeInMB);
             assertEquals(9, discovered.perIndex(idx2.getIndexName()).sizeInMB);
-            assertEquals(21, discovered.totalSizeInMB());
+            assertEquals(perSSTableSizeInMB + 15, discovered.totalSizeInMB());
 
             IndexDescriptor indexDescriptor = loadDescriptor(descriptor, idx1, idx2);
 
@@ -366,7 +367,7 @@ public class SSTableIndexComponentsStateTest
 
             assertEquals(SAIUtil.currentVersion(), state.perSSTable().buildId.version());
             assertEquals(0, state.perSSTable().buildId.generation());
-            assertEquals(6, state.perSSTable().sizeInMB);
+            assertEquals(perSSTableSizeInMB, state.perSSTable().sizeInMB);
 
             assertEquals(SAIUtil.currentVersion(), state.perIndex(idx1.getIndexName()).buildId.version());
             assertEquals(1, state.perIndex(idx1.getIndexName()).buildId.generation());
@@ -376,7 +377,7 @@ public class SSTableIndexComponentsStateTest
             assertEquals(0, state.perIndex(idx2.getIndexName()).buildId.generation());
             assertEquals(9, state.perIndex(idx2.getIndexName()).sizeInMB);
 
-            assertEquals(21, state.totalSizeInMB());
+            assertEquals(perSSTableSizeInMB + 15, state.totalSizeInMB());
         }
         finally
         {

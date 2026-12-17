@@ -24,6 +24,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -38,9 +39,12 @@ import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.ListType;
+import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.exceptions.ConfigurationException;
-import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -58,9 +62,9 @@ import static org.apache.cassandra.cql3.QueryProcessor.executeInternal;
 import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.setsRow;
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
-import static org.junit.Assert.assertThrows;
 
 public class BatchlogTest
 {
@@ -68,6 +72,9 @@ public class BatchlogTest
     private static final String CF_STANDARD = "Standard";
     private static final String CF_SETS = "Sets";
     private static final String CF_INTS = "Ints";
+
+    /** A table with every kind of column: partition key k, clustering c, static s, regular v, list l and map m. */
+    private static TableMetadata CORPUS_TABLE;
 
     @BeforeClass
     public static void defineSchema() throws ConfigurationException
@@ -78,6 +85,15 @@ public class BatchlogTest
                                     SchemaLoader.standardCFMD(KEYSPACE, CF_STANDARD, 1, BytesType.instance),
                                     CreateTableStatement.parse("CREATE TABLE \"" + CF_SETS + "\" (k int PRIMARY KEY, a set<int>, b set<int>)", KEYSPACE),
                                     CreateTableStatement.parse("CREATE TABLE \"" + CF_INTS + "\" (k int PRIMARY KEY, v int)", KEYSPACE));
+        CORPUS_TABLE = TableMetadata.builder(KEYSPACE, "corpus")
+                                    .addPartitionKeyColumn("k", Int32Type.instance)
+                                    .addClusteringColumn("c", Int32Type.instance)
+                                    .addStaticColumn("s", Int32Type.instance)
+                                    .addRegularColumn("v", Int32Type.instance)
+                                    .addRegularColumn("l", ListType.getInstance(Int32Type.instance, true))
+                                    .addRegularColumn("m", MapType.getInstance(Int32Type.instance,
+                                                                               Int32Type.instance, true))
+                                    .build();
     }
 
     @Test
@@ -124,6 +140,130 @@ public class BatchlogTest
             {
                 assertEquals(it1.next().toString(), Mutation.serializer.deserialize(in, version).toString());
             }
+        }
+    }
+
+    /**
+     * {@link Mutation#serializer} writes the same bytes at 12 and at DS 22 for these mutations, none of which has a
+     * LIVE complex deletion next to another complex column of its kind (see {@link #testStoreAsReceived}). In the
+     * storage compatibility modes HCD_1 and CASSANDRA_4 the batchlog stores the mutations of a batch received at DS 22
+     * under the version 12, keeping the bytes such mutations arrived in.
+     */
+    @Test
+    public void testMutationBytesDoNotDependOnTheVersion() throws IOException
+    {
+        // given: one mutation for each kind of content a mutation can hold
+        long timestamp = FBUtilities.timestampMicros();
+        List<Mutation> corpus = List.of(liveRows(timestamp),
+                                        staticRow(timestamp),
+                                        rangeRowAndColumnDeletions(timestamp),
+                                        partitionDeletion(timestamp),
+                                        expiringCells(timestamp),
+                                        deletionsAfter2038(timestamp));
+
+        // (the last one still serializes what its partition deletion covers: the two bounds of the range tombstone and
+        // the three rows, read as the serializer reads them, after shadowing)
+        PartitionUpdate after2038 = corpus.get(corpus.size() - 1).getPartitionUpdates().iterator().next();
+        int markers = 0;
+        int rows = 0;
+        try (UnfilteredRowIterator partition = after2038.unfilteredIterator())
+        {
+            while (partition.hasNext())
+            {
+                if (partition.next().isRangeTombstoneMarker())
+                    markers++;
+                else
+                    rows++;
+            }
+        }
+        assertEquals(2, markers);
+        assertEquals(3, rows);
+
+        for (Mutation mutation : corpus)
+        {
+            // when: it is serialized at 12 and at DS 22
+            byte[] at12 = serialized(mutation, MessagingService.VERSION_40);
+            byte[] atDS22 = serialized(mutation, MessagingService.VERSION_DS_22);
+
+            // then: the bytes are the same
+            assertArrayEquals(mutation.toString(), at12, atDS22);
+        }
+    }
+
+    /** Partition 1: a row with a simple cell, and a row that also sets a list and a map. */
+    private static Mutation liveRows(long timestamp)
+    {
+        PartitionUpdate.SimpleBuilder partition = PartitionUpdate.simpleBuilder(CORPUS_TABLE, 1).timestamp(timestamp);
+        partition.row(1).add("v", 1);
+        // setting a whole collection also writes a deletion of its previous content (a complex deletion)
+        partition.row(2).add("v", 2).add("l", List.of(1, 2)).add("m", Map.of(1, 2));
+        return partition.buildAsMutation();
+    }
+
+    /** Partition 2: only the static row. */
+    private static Mutation staticRow(long timestamp)
+    {
+        PartitionUpdate.SimpleBuilder partition = PartitionUpdate.simpleBuilder(CORPUS_TABLE, 2).timestamp(timestamp);
+        partition.row().add("s", 3);
+        return partition.buildAsMutation();
+    }
+
+    /** Partition 3: a range tombstone over c in [1, 5], row 6 deleted, and in row 7 a cell and a list deleted. */
+    private static Mutation rangeRowAndColumnDeletions(long timestamp)
+    {
+        PartitionUpdate.SimpleBuilder partition = PartitionUpdate.simpleBuilder(CORPUS_TABLE, 3).timestamp(timestamp);
+        partition.addRangeTombstone().start(1).end(5);
+        partition.row(6).delete();
+        partition.row(7).delete("v").delete("l");
+        return partition.buildAsMutation();
+    }
+
+    /** Partition 4: the whole partition deleted. */
+    private static Mutation partitionDeletion(long timestamp)
+    {
+        return PartitionUpdate.simpleBuilder(CORPUS_TABLE, 4).timestamp(timestamp).delete().buildAsMutation();
+    }
+
+    /** Partition 5: a simple cell and a list written with a TTL of one hour. */
+    private static Mutation expiringCells(long timestamp)
+    {
+        PartitionUpdate.SimpleBuilder partition = PartitionUpdate.simpleBuilder(CORPUS_TABLE, 5).timestamp(timestamp)
+                                                                 .ttl(3600);
+        partition.row(1).add("v", 1).add("l", List.of(1));
+        return partition.buildAsMutation();
+    }
+
+    /**
+     * Partition 6: every kind of deletion and an expiring cell, written as if the clock were after 2038. The local
+     * deletion times of the deletions, in seconds, are then above {@link Integer#MAX_VALUE} in every mode: the one
+     * value that the readers at 12 and at DS 22 do not understand the same way, so the one most likely to be written
+     * differently. The expiration of the expiring cell and of its row is above it too in the storage compatibility
+     * modes that allow expirations after 2038, such as HCD_2, the default of the unit tests, and NONE (test-latest): in
+     * HCD_1 and CASSANDRA_4 it is capped below 2038 when the cell is built
+     * ({@link CellData#getVersionedMaxDeletiontionTime}). The partition
+     * deletion and the range tombstone are older than what they cover, or they would shadow it when the update is
+     * read for serialization, and the partition deletion alone would be serialized.
+     */
+    private static Mutation deletionsAfter2038(long timestamp)
+    {
+        long after2038InSeconds = 3_000_000_000L;
+        PartitionUpdate.SimpleBuilder partition = PartitionUpdate.simpleBuilder(CORPUS_TABLE, 6)
+                                                                 .nowInSec(after2038InSeconds);
+        partition.timestamp(timestamp - 2).delete();                              // partition deletion
+        partition.timestamp(timestamp - 1).addRangeTombstone().start(1).end(4);   // range tombstone over rows 3 and 4
+        partition.timestamp(timestamp);
+        partition.row(3).delete();                                                // row deletion
+        partition.row(4).delete("v").delete("m");                                 // cell and complex (map) deletion
+        partition.ttl(3600).row(5).add("v", 5);                                   // expiring cell
+        return partition.buildAsMutation();
+    }
+
+    private static byte[] serialized(Mutation mutation, int version) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            Mutation.serializer.serialize(mutation, out, version);
+            return out.toByteArray();
         }
     }
 
@@ -185,22 +325,25 @@ public class BatchlogTest
             assertEquals(Collections.emptyList(), batch.getEncodedMutations());
             assertEquals(1, batch.getDecodedMutations().size());
 
+            int storageVersion = StorageCompatibilityMode.current().storageMessagingVersion();
             batch = receive(Arrays.asList(standardMutation, intsAndSetsMutation), MessagingService.VERSION_DS_22);
-            assertEquals(Collections.emptyList(), batch.getEncodedMutations());
-            assertEquals(2, batch.getDecodedMutations().size());
+            assertEquals(Arrays.asList(serialize(standardMutation, MessagingService.VERSION_DS_22), serialize(intsAndSetsMutation, storageVersion)),
+                         batch.getEncodedMutations());
+            assertEquals(Collections.emptyList(), batch.getDecodedMutations());
 
             TableMetadata unknown = TableMetadata.builder(KEYSPACE, "Unknown")
                                                  .addPartitionKeyColumn("k", Int32Type.instance)
                                                  .addRegularColumn("v", Int32Type.instance)
                                                  .build();
             Mutation unknownMutation = new RowUpdateBuilder(unknown, FBUtilities.timestampMicros(), 0).add("v", 0).build();
-            assertThrows(UnknownTableException.class, () -> receive(Collections.singletonList(unknownMutation), MessagingService.VERSION_DS_22));
+            batch = receive(Collections.singletonList(unknownMutation), MessagingService.VERSION_DS_22);
+            assertEquals(Collections.singletonList(serialize(unknownMutation, MessagingService.VERSION_DS_22)), batch.getEncodedMutations());
 
             batch = receive(Arrays.asList(setsMutation, standardMutation), MessagingService.VERSION_DS_22);
-            assertEquals(Collections.emptyList(), batch.getEncodedMutations());
+            assertEquals(Arrays.asList(serialize(setsMutation, storageVersion), serialize(standardMutation, MessagingService.VERSION_DS_22)),
+                         batch.getEncodedMutations());
             BatchlogManager.store(batch);
 
-            int storageVersion = StorageCompatibilityMode.current().storageMessagingVersion();
             UntypedResultSet.Row row = executeInternal("SELECT version, mutations FROM system.batches WHERE id = ?", batch.id).one();
             assertEquals(storageVersion, row.getInt("version"));
             assertEquals(Arrays.asList(serialize(setsMutation, storageVersion), serialize(standardMutation, storageVersion)),

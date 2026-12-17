@@ -220,8 +220,9 @@ public final class GossipTopologyDriver
         catch (ExecutionException e)
         {
             StorageService.instance.markDecommissionFailed();
-            logger.error("Error while decommissioning node: {}", e.getCause().getMessage());
-            throw new RuntimeException("Error while decommissioning node: " + e.getCause().getMessage());
+            String message = BatchlogManager.failureMessage(e.getCause());
+            logger.error("Error while decommissioning node: {}", message);
+            throw new RuntimeException("Error while decommissioning node: " + message);
         }
         catch (InterruptedException e)
         {

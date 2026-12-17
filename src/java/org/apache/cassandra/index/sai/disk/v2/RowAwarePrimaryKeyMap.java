@@ -224,7 +224,7 @@ public class RowAwarePrimaryKeyMap implements PrimaryKeyMap
             // No match found, return the inverted ceiling
             return rowId;
         // The first index might not have been the correct match in the case of token collisions.
-        return tokenCollisionDetection(key, rowId);
+        return exactRowIdOrInvertedCeilingInToken(key, rowId);
     }
 
     /**
@@ -293,7 +293,7 @@ public class RowAwarePrimaryKeyMap implements PrimaryKeyMap
     @Override
     public boolean isBefore(long sstableRowId, PrimaryKey key)
     {
-        if (clusteringComparator.size() > 0)
+        if (clusteringComparator.size() > 0 || key.isTokenOnly())
             return false;
 
         if (hasRowIdOf(key))
@@ -362,14 +362,15 @@ public class RowAwarePrimaryKeyMap implements PrimaryKeyMap
     }
 
     /**
-     * Finds the key among the rows with its token, which are in the order of their partition keys: distinct partition
-     * keys can share a token.
+     * Looks up a key of a table without clustering columns among the rows with its token. Distinct partition keys can
+     * share a token, so the key is compared with the key of each row of the token, in key order.
      *
-     * @param rowId the first row with the token of the key
-     * @return the row of the key, or the inverted row of the next greater key, or {@link Long#MIN_VALUE} if there is
-     * no greater key
+     * @param primaryKey the key to look up
+     * @param rowId      the first row with the token of the key
+     * @return the row of the key, or the inverted row of the next greater key, or {@link Long#MIN_VALUE} if no key is
+     * greater
      */
-    protected long tokenCollisionDetection(PrimaryKey primaryKey, long rowId)
+    protected long exactRowIdOrInvertedCeilingInToken(PrimaryKey primaryKey, long rowId)
     {
         long token = primaryKey.token().getLongValue();
         while (rowId < rowIdToToken.length() && rowIdToToken.get(rowId) == token)

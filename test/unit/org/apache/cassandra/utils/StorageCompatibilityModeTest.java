@@ -21,6 +21,8 @@ package org.apache.cassandra.utils;
 import org.assertj.core.api.Assertions;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
@@ -59,6 +61,30 @@ public class StorageCompatibilityModeTest
                 default:
                     throw new AssertionError("Undefined behaviour for mode " + mode);
             }
+        }
+    }
+
+    @Test
+    public void testMaxDeletionTimePerMode()
+    {
+        StorageCompatibilityMode configured = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
+            {
+                // the other modes go by the messaging versions of the cluster, and UPGRADING by the mode the node
+                // upgrades from (UpgradeSourceRecordTest)
+                if (!mode.isBefore(5) && mode != StorageCompatibilityMode.NONE)
+                    continue;
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                assertEquals("Mode " + mode,
+                             mode == StorageCompatibilityMode.NONE ? CellData.MAX_DELETION_TIME : CellData.MAX_DELETION_TIME_2038_LEGACY_CAP,
+                             CellData.getVersionedMaxDeletiontionTime());
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(configured);
         }
     }
 

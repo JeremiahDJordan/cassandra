@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.transport.messages;
 
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.transport.Event;
 import org.apache.cassandra.transport.Message;
 import org.apache.cassandra.transport.ProtocolVersion;
@@ -54,7 +55,7 @@ public class EventMessage extends Message.Response
     }
 
     @Override
-    public String toString()
+    public String toString(Redaction redaction)
     {
         return "EVENT " + event;
     }

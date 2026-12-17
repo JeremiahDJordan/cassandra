@@ -156,12 +156,10 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
         OnDiskFormat onDiskFormat = version.onDiskFormat();
         this.skipRowsWithoutLiveData = version.isApache();
         this.indexDescriptor = indexDescriptor;
-        // Note: I think there is a silent assumption here. That is, the PK factory we use here must be for the current
-        // format version, because that is what `IndexContext.keyFactory` always uses (see ctor)
         this.primaryKeyFactory = onDiskFormat.newPrimaryKeyFactory(tableMetadata.comparator);
         this.indices = indices;
         this.opType = txn.opType();
-        this.rowMapping = RowMapping.create(opType);
+        this.rowMapping = RowMapping.create(opType, primaryKeyFactory);
         this.perIndexWriters = indices.stream().map(i -> onDiskFormat.newPerIndexWriter(i,
                                                                                         indexDescriptor,
                                                                                         txn,

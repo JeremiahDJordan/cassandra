@@ -173,9 +173,15 @@ public class ChunkCacheScanBypassTest
             RebuffererFactory factory = cache.wrap(reader);
             Rebufferer scan = factory.instantiateRebufferer(true);
             assertThat(scan).as("a scan must bypass the chunk cache").isNotSameAs(factory);
-
-            rebufferWholeFile(scan, reader.fileLength(), reader.chunkSize());
-            assertThat(cache.size()).as("a scan must not populate the chunk cache").isZero();
+            try
+            {
+                rebufferWholeFile(scan, reader.fileLength(), reader.chunkSize());
+                assertThat(cache.size()).as("a scan must not populate the chunk cache").isZero();
+            }
+            finally
+            {
+                scan.closeReader();
+            }
         }
         finally
         {

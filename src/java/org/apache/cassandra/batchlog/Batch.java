@@ -22,13 +22,16 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.rows.SerializationHelper;
+import org.apache.cassandra.exceptions.IncompatibleSchemaException;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.Schema;
@@ -156,7 +159,7 @@ public final class Batch
              * The encoded mutations are stored verbatim, tagged with the storage version, so if the version doesn't
              * serialize as the storage one, we decode them instead, to deal with compatibility. Between the versions
              * from 4.0 to before 6.0, except DSE 6.8's partition updates, mutations serialize differently only in the
-             * form of a LIVE deletion, so they are only if one of them can hold one in another form.
+             * form of a LIVE deletion, so only those that can hold one in another form are decoded.
              */
             int storageVersion = StorageCompatibilityMode.current().storageMessagingVersion();
             if (MessagingService.serializationVersion(version) == MessagingService.serializationVersion(storageVersion))
@@ -180,22 +183,38 @@ public final class Batch
 
         /**
          * Reads mutations serialized at {@code version}, from 4.0 to before 6.0, to store at {@code storageVersion}:
-         * encoded if they all serialize the same at both, decoded otherwise.
+         * each as it arrived if it serializes the same at both, and serialized again at {@code storageVersion}
+         * otherwise.
          */
         private static Batch readMutations(TimeUUID id, long creationTime, DataInputPlus in, int version, int storageVersion) throws IOException
         {
             Collection<ByteBuffer> encoded = readEncodedMutations(in);
+            List<ByteBuffer> stored = new ArrayList<>(encoded.size());
             for (ByteBuffer mutation : encoded)
+                stored.add(serializesAs(mutation, version, storageVersion) ? mutation : reserialize(mutation, version, storageVersion));
+            return createRemote(id, creationTime, stored);
+        }
+
+        /**
+         * Serializes the given mutation, serialized at {@code version}, at {@code storageVersion}. A mutation of a
+         * table or column this node doesn't know yet can't be decoded, and is kept as it arrived.
+         */
+        private static ByteBuffer reserialize(ByteBuffer mutation, int version, int storageVersion) throws IOException
+        {
+            Mutation decoded;
+            try
             {
-                if (!serializesAs(mutation, version, storageVersion))
-                {
-                    ArrayList<Mutation> decoded = new ArrayList<>(encoded.size());
-                    for (ByteBuffer m : encoded)
-                        decoded.add(Mutation.serializer.deserialize(new DataInputBuffer(m, false), version));
-                    return createLocal(id, creationTime, decoded);
-                }
+                decoded = Mutation.serializer.deserialize(new DataInputBuffer(mutation, true), version);
             }
-            return createRemote(id, creationTime, encoded);
+            catch (IncompatibleSchemaException e)
+            {
+                return mutation;
+            }
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                Mutation.serializer.serialize(decoded, out, storageVersion);
+                return out.buffer();
+            }
         }
 
         /**

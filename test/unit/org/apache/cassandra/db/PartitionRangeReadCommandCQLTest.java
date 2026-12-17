@@ -21,13 +21,20 @@ import java.util.Collections;
 import java.util.List;
 
 import org.assertj.core.api.Assertions;
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.Ordering;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.index.StubIndex;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 
@@ -37,8 +44,31 @@ import static org.apache.cassandra.cql3.Operator.LIKE_MATCHES;
 import static org.apache.cassandra.cql3.Operator.LIKE_PREFIX;
 import static org.apache.cassandra.cql3.Operator.LIKE_SUFFIX;
 
+@RunWith(Parameterized.class)
 public class PartitionRangeReadCommandCQLTest extends ReadCommandCQLTester<PartitionRangeReadCommand>
 {
+    @Parameterized.Parameter
+    public Version version;
+
+    @Parameterized.Parameters(name = "version={0}")
+    public static List<Object[]> data()
+    {
+        return List.of(new Object[]{ Version.EC }, new Object[]{ Version.LATEST });
+    }
+
+    @Before
+    public void setup()
+    {
+        SAIUtil.setCurrentVersion(version);
+    }
+
+    @After
+    public void teardown() throws Throwable
+    {
+        execute("DROP KEYSPACE IF EXISTS \"K\"");
+        SAIUtil.resetCurrentVersion();
+    }
+
     @Test
     public void testToCQLString()
     {
@@ -119,13 +149,14 @@ public class PartitionRangeReadCommandCQLTest extends ReadCommandCQLTester<Parti
         createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
         String truncationError = "no viable alternative at input '..'";
+        String annSelection = Ordering.Ann.useSyntheticScore(Version.current(KEYSPACE)) ? "\"+:!score\", n, v" : "*";
         assertToCQLString("SELECT * FROM %s ORDER BY v ANN OF [1, 2] LIMIT 10",
-                          "SELECT * FROM %s ORDER BY v ANN OF [1.0, ... LIMIT 10 ALLOW FILTERING",
-                          "SELECT * FROM %s ORDER BY v ANN OF ? LIMIT 10 ALLOW FILTERING",
+                          "SELECT " + annSelection + " FROM %s ORDER BY v ANN OF [1.0, ... LIMIT 10 ALLOW FILTERING",
+                          "SELECT " + annSelection + " FROM %s ORDER BY v ANN OF ? LIMIT 10 ALLOW FILTERING",
                           truncationError);
         assertToCQLString("SELECT * FROM %s WHERE n = 0 ORDER BY v ANN OF [1, 2] LIMIT 10",
-                          "SELECT * FROM %s WHERE n = 0 ORDER BY v ANN OF [1.0, ... LIMIT 10 ALLOW FILTERING",
-                          "SELECT * FROM %s WHERE n = ? ORDER BY v ANN OF ? LIMIT 10 ALLOW FILTERING",
+                          "SELECT " + annSelection + " FROM %s WHERE n = 0 ORDER BY v ANN OF [1.0, ... LIMIT 10 ALLOW FILTERING",
+                          "SELECT " + annSelection + " FROM %s WHERE n = ? ORDER BY v ANN OF ? LIMIT 10 ALLOW FILTERING",
                           truncationError);
 
         // test literals

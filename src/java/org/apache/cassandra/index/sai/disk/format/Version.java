@@ -26,6 +26,7 @@ import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Objects;
+import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 
 import org.slf4j.Logger;
@@ -276,10 +277,20 @@ public class Version implements Comparable<Version>
         return fileNameFormatter;
     }
 
-    public boolean useImmutableComponentFiles()
+    /**
+     * @param keyspace the keyspace of the sstable whose index components are built.
+     * @return whether new builds of index components of this version for the provided keyspace should use immutable
+     * component files (see {@link IndexComponents} for details).
+     */
+    public boolean useImmutableComponentFiles(String keyspace)
     {
-        return CassandraRelevantProperties.IMMUTABLE_SAI_COMPONENTS.getBoolean()
-               && onOrAfter(parse(CassandraRelevantProperties.IMMUTABLE_SAI_COMPONENTS_MIN_VERSION.getString()));
+        Preconditions.checkNotNull(keyspace, "Keyspace name must not be null");
+        return supportsImmutableComponentFiles() && ImmutableSAIComponentsConfigProvider.INSTANCE.useImmutableComponentsForKeyspace(keyspace);
+    }
+
+    public boolean supportsImmutableComponentFiles()
+    {
+        return onOrAfter(parse(CassandraRelevantProperties.IMMUTABLE_SAI_COMPONENTS_MIN_VERSION.getString()));
     }
 
     @Override
@@ -432,9 +443,18 @@ public class Version implements Comparable<Version>
         Version DEFAULT_VERSION = Version.parse(CassandraRelevantProperties.SAI_CURRENT_VERSION.getString());
 
         /**
-         * Default version selector that uses the same version for all keyspaces.
+         * Default version selector that uses the same version for all keyspaces. Unless the version
+         * is set explicitly, a node in a storage compatibility mode before 5.0 uses {@link #EC},
+         * which every HCD 1.2 release reads, so the node can still roll back.
          */
-        Selector DEFAULT = keyspace -> DEFAULT_VERSION;
+        Selector DEFAULT = CassandraRelevantProperties.SAI_CURRENT_VERSION.isPresent()
+                           ? keyspace -> DEFAULT_VERSION
+                           : keyspace -> getCompatibleVersion();
+
+        private static Version getCompatibleVersion()
+        {
+            return StorageCompatibilityMode.current().isBefore(5) ? EC : DEFAULT_VERSION;
+        }
 
         /**
          * @param keyspace the keyspace for which to select a version, assumed to belong to an existing keyspace.

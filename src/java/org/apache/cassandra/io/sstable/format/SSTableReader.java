@@ -1695,7 +1695,7 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
 
     public RandomAccessReader openDataReaderForScan(DiskAccessMode diskAccessMode, RateLimiter limiter)
     {
-        assert limiter != null;
+        Preconditions.checkNotNull(limiter);
         return openDataReaderInternal(diskAccessMode, limiter, true);
     }
 

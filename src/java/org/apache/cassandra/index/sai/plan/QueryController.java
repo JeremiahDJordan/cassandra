@@ -48,6 +48,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
@@ -137,6 +138,12 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private static final Logger logger = LoggerFactory.getLogger(QueryController.class);
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
 
+    /** The heap a filter-then-sort holds per key with short values and a few overlapping indexes. */
+    private static final int FILTER_THEN_SORT_BYTES_PER_KEY = 1024;
+
+    /** The share of the heap, as a divisor, that the keys of concurrent filter-then-sort reads may take by default. */
+    private static final int FILTER_THEN_SORT_HEAP_SHARE = 8;
+
     private final ColumnFamilyStore cfs;
     private final ReadCommand command;
     private final Orderer orderer;
@@ -176,6 +183,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * filters representing the filtering effect of BM25, as done by {@link #intersectWhereClauseWithBM25Terms}.
      */
     private Plan.KeysIteration whereKeysPlan;
+
+    /**
+     * The plan built by {@link #buildPlan()} before and after optimization. The optimized plan is updated if a
+     * filter-then-sort switches to sort-then-filter as it is executed.
+     */
+    private Plan.RowsIteration originalPlan;
+    private Plan.RowsIteration optimizedPlan;
 
     /**
      * Holds the primary key iterators for indexed expressions in the query (i.e. leaves of the expression tree).
@@ -511,6 +525,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         // (The optimizer replaces any KeysSort back to a ScoredIndexScan for non-selective WHERE clauses.)
         plan = applyHybridSortOrderOverrideToRows(plan);
         queryContext.recordQueryPlan(origPlan, plan);
+        originalPlan = origPlan;
+        optimizedPlan = plan;
         updateIndexMetricsQueriesCount(plan);
 
         if (logger.isTraceEnabled())
@@ -525,7 +541,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                               optimizerOptions.useTermStatistics(),
                               optimizerOptions.hybridSortOrder());
 
-            Tracing.trace("Query execution plan:\n" + plan.toStringRecursive(Redaction.NONE));
+            Tracing.traceSensitive("Query execution plan:\n{}",
+                                   plan.toStringRecursive(Redaction.NONE),
+                                   plan.toStringRecursive(Redaction.REDACT));
+
             List<Plan.IndexScan> origIndexScans = keysIterationPlan.nodesOfType(Plan.IndexScan.class);
             List<Plan.IndexScan> selectedIndexScans = plan.nodesOfType(Plan.IndexScan.class);
             Tracing.trace("Selecting {} {} of {} out of {} indexes",
@@ -535,6 +554,15 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                           origIndexScans.size());
         }
         return plan;
+    }
+
+    /**
+     * Returns the plan being executed: the plan built by {@link #buildPlan()} or, after the execution switched to
+     * sort-then-filter, that plan with its {@link Plan.KeysSort} node replaced by the ordered scan.
+     */
+    Plan optimizedPlan()
+    {
+        return optimizedPlan;
     }
 
     private Plan.KeysIteration buildKeysIterationPlan()
@@ -1125,33 +1153,77 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
-     * Use the configured {@link Orderer} to sort the rows from the given source iterator.
+     * Sorts the keys of the given source with the configured {@link Orderer} (filter-then-sort).
+     * <p>
+     * If the source has more than {@link CassandraRelevantProperties#SAI_MAX_FILTER_THEN_SORT_KEYS} keys, it runs the
+     * ordered scan of the ordering index, with the rows post-filtered by the WHERE clause, instead of sorting the
+     * keys. The cap applies to ANN, and to the other orderers only when the read is a single range covering the whole
+     * ring, because their ordered scans read the whole index whatever the key range.
+     *
+     * @param source the keys produced/returned by the index; closed by this method or by the returned iterator
+     * @param softLimit the estimated number of rows that the parent node expects from this sort
+     * @return the rows in the order of the {@link Orderer}
+     * @throws AbortedOperationException if the query times out
      */
     public CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(KeyRangeIterator source, int softLimit)
     {
+        int maxKeys;
+        List<PrimaryKey> primaryKeys;
+        boolean sourceReturned = false;
         try
         {
             // Checked before reading the keys, so the rejection doesn't depend on whether the other indexes match
             validateOrderingSupported();
 
-            var primaryKeys = expandPartitionKeys(materializeKeys(source));
-            if (primaryKeys.isEmpty())
+            maxKeys = orderer.isANN() || (ranges.size() == 1 && RangeUtil.coversFullRing(mergeRange))
+                      ? maxFilterThenSortKeys()
+                      : 0;
+            primaryKeys = materializeKeys(source, maxKeys);
+            if (primaryKeys != null)
+                primaryKeys = expandPartitionKeys(primaryKeys, maxKeys);
+            if (primaryKeys != null && !primaryKeys.isEmpty())
             {
-                FileUtils.closeQuietly(source);
-                return CloseableIterator.emptyIterator();
+                keepFilterThenSortKeys(primaryKeys);
+                var result = getTopKRows(primaryKeys, softLimit);
+                // We cannot close the source iterator eagerly because it produces partially loaded PrimaryKeys
+                // that might not be needed until a deeper search into the ordering index, which happens after
+                // we exit this block.
+                CloseableIterator<PrimaryKeyWithSortKey> sorted = CloseableIterator.withOnClose(result, source);
+                sourceReturned = true;
+                return sorted;
             }
-            keepFilterThenSortKeys(primaryKeys);
-            var result = getTopKRows(primaryKeys, softLimit);
-            // We cannot close the source iterator eagerly because it produces partially loaded PrimaryKeys
-            // that might not be needed until a deeper search into the ordering index, which happens after
-            // we exit this block.
-            return CloseableIterator.withOnClose(result, source);
         }
-        catch (Throwable t)
+        finally
         {
-            FileUtils.closeQuietly(source);
-            throw t;
+            if (!sourceReturned)
+                FileUtils.closeQuietly(source);
         }
+
+        // Outside the try, so that a failing switch doesn't close the source again.
+        return primaryKeys == null
+               ? switchToSortThenFilter(maxKeys, softLimit)
+               : CloseableIterator.emptyIterator();
+    }
+
+    /**
+     * Returns {@link CassandraRelevantProperties#SAI_MAX_FILTER_THEN_SORT_KEYS}, or if it isn't set, the cap derived
+     * from the maximum heap size and {@code concurrent_reads}.
+     */
+    private static int maxFilterThenSortKeys()
+    {
+        return CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.getInt(maxFilterThenSortKeys(Runtime.getRuntime().maxMemory(),
+                                                                                                      DatabaseDescriptor.getConcurrentReaders()));
+    }
+
+    /**
+     * Returns the number of keys that {@code concurrentReaders} filter-then-sort reads can collect in an eighth of
+     * the given heap size.
+     */
+    @VisibleForTesting
+    static int maxFilterThenSortKeys(long maxHeapBytes, int concurrentReaders)
+    {
+        long keys = maxHeapBytes / FILTER_THEN_SORT_HEAP_SHARE / FILTER_THEN_SORT_BYTES_PER_KEY / max(1, concurrentReaders);
+        return (int) Math.min(Integer.MAX_VALUE, max(1, keys));
     }
 
     /**
@@ -1209,11 +1281,16 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     /**
      * Materialize the keys from the given source iterator. If there is a meaningful {@link #mergeRange}, the keys
-     * are filtered to only include those within the range. Note: does not close the source iterator.
+     * are filtered to only include those within the range. Stops and returns null as soon as there are more than
+     * {@code maxKeys} keys. Checks the query timeout every 1024 keys. Note: does not close the source iterator.
      * @param source The source iterator to materialize keys from.
-     * @return The list of materialized keys within the {@link #mergeRange}.
+     * @param maxKeys The maximum number of keys to materialize, or zero or less for no maximum.
+     * @return The list of materialized keys within the {@link #mergeRange}, or null if there are more than
+     * {@code maxKeys} of them.
+     * @throws AbortedOperationException if the query times out
      */
-    private List<PrimaryKey> materializeKeys(KeyRangeIterator source)
+    @Nullable
+    private List<PrimaryKey> materializeKeys(KeyRangeIterator source, int maxKeys)
     {
         // Skip to the first key (which is really just a token) in the range if it is not the minimum token
         if (!mergeRange.left.isMinimum())
@@ -1230,9 +1307,33 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             var next = source.next();
             if (hasLimitingMaxToken && next.compareTo(maxToken) > 0)
                 break;
+            if (maxKeys > 0 && primaryKeys.size() >= maxKeys)
+                return null;
             primaryKeys.add(next);
+            queryContext.checkpointPeriodically(primaryKeys.size());
         }
         return primaryKeys;
+    }
+
+    /**
+     * Run the ordered scan of the ordering index instead of sorting the keys produced by the WHERE clause, when
+     * these are too many to be kept in memory, even if the query sets {@code hybrid_sort_order: filter_then_sort}.
+     * The rows are post-filtered with the whole WHERE clause in either case.
+     */
+    private CloseableIterator<PrimaryKeyWithSortKey> switchToSortThenFilter(int maxKeys, int softLimit)
+    {
+        Tracing.logAndTrace(logger, "SAI predicates produced more than {} keys, switching to sort-then-filter", maxKeys);
+        Plan.KeysSort keysSort = optimizedPlan.firstNodeOfType(Plan.KeysSort.class);
+        Plan.IndexScan restriction = keysSort.getOrderingRestriction();
+        Plan.KeysIteration scan = keysSort.getSortThenFilterScan(restriction);
+        optimizedPlan = (Plan.RowsIteration) optimizedPlan.replaceNode(keysSort.id, scan);
+        // estimated while the query views are open, because the slow query log formats the plan after they're closed
+        optimizedPlan.fullCost();
+        queryContext.recordQueryPlan(originalPlan, optimizedPlan);
+        // the estimates can open iterators that the ordered scan doesn't use
+        closeUnusedIterators();
+        int scanSoftLimit = keysSort.calculateSortThenFilterSoftLimit(softLimit, maxKeys);
+        return getTopKRows(restriction == null ? null : restriction.predicate, scanSoftLimit);
     }
 
     /**
@@ -1241,9 +1342,12 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * such a key by the keys of its rows that have a value for the ordered column in the ordering index's memtables
      * and sstables: for a primary key column, the keys of its live rows, or, for a partition key column and no live
      * row, the clustering-less key, which the ordering answers with the static row. The keys of a partition are
-     * adjacent, since they are sorted by partition first.
+     * adjacent, since they are sorted by partition first. The rows count against the cap on the keys of a
+     * filter-then-sort: this stops reading them and returns null as soon as there are more than {@code maxKeys} keys, if
+     * it is positive.
      */
-    private List<PrimaryKey> expandPartitionKeys(List<PrimaryKey> keys)
+    @Nullable
+    private List<PrimaryKey> expandPartitionKeys(List<PrimaryKey> keys, int maxKeys)
     {
         TableMetadata table = cfs.metadata();
         ColumnMetadata orderedColumn = orderer.context.getDefinition();
@@ -1280,7 +1384,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 // Every row has a value for a primary key column, so the key of a dead row is never stale by its
                 // value: decide from the merged partition. The keys of its live rows, or, if no row is live, the key
                 // of the static row, which answers for a partition without live rows with a partition key column.
-                if (!addLiveRowKeys(partitionKey, columnFilter, expanded) && orderedColumn.isPartitionKey())
+                if (!addLiveRowKeys(partitionKey, columnFilter, expanded, maxKeys) && orderedColumn.isPartitionKey())
                 {
                     for (int i = start; i < end; i++)
                     {
@@ -1294,35 +1398,48 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             }
             else if (wholePartition)
             {
-                addRowKeys(partitionKey, orderedColumn, columnFilter, expanded);
+                if (!addRowKeys(partitionKey, orderedColumn, columnFilter, expanded, maxKeys))
+                    return null;
             }
             else if (expanded != null)
                 expanded.addAll(keys.subList(start, end));
+            if (expanded != null && maxKeys > 0 && expanded.size() > maxKeys)
+                return null;
             start = end;
         }
         return expanded == null ? keys : expanded;
     }
 
-    private void addRowKeys(DecoratedKey partitionKey, ColumnMetadata orderedColumn, ColumnFilter columnFilter, List<PrimaryKey> keys)
+    /**
+     * Adds the keys of the rows of the partition to {@code keys}, unless that makes more than {@code maxKeys} keys (if
+     * it is positive).
+     *
+     * @return whether the keys were added
+     */
+    private boolean addRowKeys(DecoratedKey partitionKey, ColumnMetadata orderedColumn, ColumnFilter columnFilter, List<PrimaryKey> keys, int maxKeys)
     {
         QueryView view = getQueryView(orderer.context);
         NavigableSet<Clustering<?>> clusterings = new TreeSet<>(cfs.metadata().comparator);
+        int maxClusterings = maxKeys > 0 ? maxKeys - keys.size() : Integer.MAX_VALUE;
         for (Memtable memtable : view.viewFragment.memtables)
-            addClusterings(memtable, partitionKey, orderedColumn, columnFilter, clusterings, queryContext);
+            if (!addClusterings(memtable, partitionKey, orderedColumn, columnFilter, clusterings, maxClusterings, queryContext))
+                return false;
         for (SSTableReader sstable : view.viewFragment.sstables)
-            addClusterings(sstable, partitionKey, orderedColumn, columnFilter, clusterings, queryContext);
+            if (!addClusterings(sstable, partitionKey, orderedColumn, columnFilter, clusterings, maxClusterings, queryContext))
+                return false;
 
         for (Clustering<?> clustering : clusterings)
             keys.add(primaryKeyFactory().create(partitionKey, clustering));
+        return true;
     }
 
     /**
      * Adds the keys of the live rows of the given partition, merged over the memtables and sstables of the ordering
-     * index's view.
+     * index's view. Stops once there are more than {@code maxKeys} keys, if it is positive.
      *
      * @return whether the partition has a live row
      */
-    private boolean addLiveRowKeys(DecoratedKey partitionKey, ColumnFilter columnFilter, List<PrimaryKey> keys)
+    private boolean addLiveRowKeys(DecoratedKey partitionKey, ColumnFilter columnFilter, List<PrimaryKey> keys, int maxKeys)
     {
         QueryView view = getQueryView(orderer.context);
         List<UnfilteredRowIterator> sources = new ArrayList<>();
@@ -1355,6 +1472,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 {
                     keys.add(primaryKeyFactory().create(partitionKey, ((Row) unfiltered).clustering()));
                     anyLive = true;
+                    if (maxKeys > 0 && keys.size() > maxKeys)
+                        break;
                 }
             }
         }
@@ -1369,12 +1488,16 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             sources.add(rows);
     }
 
-    private static void addClusterings(UnfilteredSource source,
-                                       DecoratedKey partitionKey,
-                                       ColumnMetadata orderedColumn,
-                                       ColumnFilter columnFilter,
-                                       NavigableSet<Clustering<?>> clusterings,
-                                       QueryContext queryContext)
+    /**
+     * @return false if this made more than {@code maxClusterings} clusterings
+     */
+    private static boolean addClusterings(UnfilteredSource source,
+                                          DecoratedKey partitionKey,
+                                          ColumnMetadata orderedColumn,
+                                          ColumnFilter columnFilter,
+                                          NavigableSet<Clustering<?>> clusterings,
+                                          int maxClusterings,
+                                          QueryContext queryContext)
     {
         try (UnfilteredRowIterator rows = source.rowIterator(partitionKey, Slices.ALL, columnFilter, false, SSTableReadsListener.NOOP_LISTENER))
         {
@@ -1388,10 +1511,11 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                     continue;
                 // Rows without a value for the ordered column in this source can't be ordered by it from this source.
                 Row row = (Row) unfiltered;
-                if (row.getCell(orderedColumn) != null)
-                    clusterings.add(row.clustering());
+                if (row.getCell(orderedColumn) != null && clusterings.add(row.clustering()) && clusterings.size() > maxClusterings)
+                    return false;
             }
         }
+        return true;
     }
 
     private CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(List<PrimaryKey> sourceKeys, int softLimit)

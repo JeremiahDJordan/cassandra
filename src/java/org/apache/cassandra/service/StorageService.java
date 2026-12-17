@@ -615,6 +615,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
             Gossiper.instance.forceNewerGeneration();
             Gossiper.instance.start((int) (currentTimeMillis() / 1000), true);
+
+            // Publish any index status changes made while gossip was disabled
+            IndexStatusManager.instance.republishLocalIndexStatus();
         }
     }
 
@@ -875,7 +878,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         Gossiper.instance.addLocalApplicationState(ApplicationState.NET_VERSION, valueFactory.networkVersion());
         Gossiper.instance.addLocalApplicationState(ApplicationState.SSTABLE_VERSIONS,
                                                    valueFactory.sstableVersions(sstablesTracker.versionsInUse()));
-        IndexStatusManager.instance.propagateLocalIndexStatus();
+        IndexStatusManager.instance.republishLocalIndexStatus();
 
         Gossiper.instance.triggerRoundWithCMS();
 

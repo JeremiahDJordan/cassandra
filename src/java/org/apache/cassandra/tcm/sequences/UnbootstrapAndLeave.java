@@ -29,6 +29,7 @@ import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.batchlog.BatchlogManager;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -202,8 +203,9 @@ public class UnbootstrapAndLeave extends MultiStepOperation<Epoch>
                     if (startLeave.nodeId().equals(ClusterMetadata.current().myNodeId()))
                         StorageService.instance.markDecommissionFailed();
                     JVMStabilityInspector.inspectThrowable(e);
-                    logger.error("Error while decommissioning node: {}", e.getCause().getMessage());
-                    throw new RuntimeException("Error while decommissioning node: " + e.getCause().getMessage());
+                    String message = BatchlogManager.failureMessage(e.getCause());
+                    logger.error("Error while decommissioning node: {}", message);
+                    throw new RuntimeException("Error while decommissioning node: " + message);
                 }
                 catch (Throwable t)
                 {

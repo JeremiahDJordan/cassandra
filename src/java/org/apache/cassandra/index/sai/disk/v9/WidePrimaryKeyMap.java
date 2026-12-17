@@ -18,7 +18,6 @@
 
 package org.apache.cassandra.index.sai.disk.v9;
 
-import java.io.IOException;
 import java.util.Arrays;
 
 import javax.annotation.concurrent.NotThreadSafe;
@@ -28,6 +27,7 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
@@ -99,9 +99,10 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
                                                          clusteringKeyMeta, clusteringKeyBlockOffsetsMeta,
                                                          byteComparableVersion);
             }
-            catch (IOException e)
+            catch (Throwable t)
             {
-                throw Throwables.unchecked(Throwables.close(e, clusteringKeyBlockOffsetsFileLocal, clustingingKeyBlocksFileLocal, partitionToSizeFileLocal));
+                t = Throwables.close(t, clusteringKeyBlockOffsetsFileLocal, clustingingKeyBlocksFileLocal, partitionToSizeFileLocal);
+                throw Throwables.unchecked(Throwables.perform(t, super::close));
             }
             this.clusteringComparator = sstable.metadata().comparator;
 
@@ -176,6 +177,13 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
     @Override
     public long exactRowIdOrInvertedCeiling(PrimaryKey key)
     {
+        return exactRowIdOrInvertedCeiling(key, true);
+    }
+
+    // The clustering seek finds the ceiling row of the key. checkExact reads and compares the clustering of that row to
+    // return an exact match as is; ceiling, which returns that row either way, passes false and gets it inverted.
+    private long exactRowIdOrInvertedCeiling(PrimaryKey key, boolean checkExact)
+    {
         if (key instanceof PrimaryKeyWithSource)
         {
             PrimaryKeyWithSource pkws = (PrimaryKeyWithSource) key;
@@ -192,20 +200,8 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
         if (rowIdToTokenArray.get(rowId) != token)
             return rowId;
 
-        // rowId is the first row of the first partition with the token: look for the key's partition from there
-        int partitionCmp;
-        while ((partitionCmp = comparePartitionKey(rowId, key)) < 0)
-        {
-            rowId = jumpToNextPartitionStart(rowId);
-            if (rowId >= rowIdToTokenArray.length())
-                return Long.MIN_VALUE;
-            if (rowIdToTokenArray.get(rowId) != token)
-                return ~rowId;
-        }
-        // The partition of the key is not here: the first row of the next partition is the ceiling
-        if (partitionCmp > 0)
-            return ~rowId;
-        if (isPartitionKey(key))
+        rowId = partitionOfKey(key, rowId);
+        if (rowId < 0 || isPartitionKey(key))
             return rowId;
 
         // Now search within the partition for the clustering key
@@ -220,7 +216,7 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
 
         // If clusteringRowId points to the next partition, it means the search key is greater
         // than all keys in the current partition. Return the inverted ceiling.
-        if (clusteringRowId >= nextPartitionStart)
+        if (clusteringRowId >= nextPartitionStart || !checkExact)
             return ~clusteringRowId;
 
         Clustering<?> foundClustering = readClusteringKey(clusteringRowId);
@@ -249,7 +245,7 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
     @Override
     public long ceiling(PrimaryKey key)
     {
-        long rowId = exactRowIdOrInvertedCeiling(key);
+        long rowId = exactRowIdOrInvertedCeiling(key, false);
         if (rowId >= 0)
             return rowId;
         else if (rowId == Long.MIN_VALUE)
@@ -258,7 +254,6 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
             return ~rowId;
     }
 
-    // A skip into a partition seeks its clustering instead of passing its rows one by one.
     @Override
     public long ceilingOfToken(PrimaryKey key)
     {
@@ -276,7 +271,7 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
      * Returns -1 if no such key exists (i.e., the given key is less than all keys in the map).
      * <p>
      * For wide tables, this method handles both token-only keys and full primary keys with clustering.
-     * For token-only keys, it returns the last row of the matching partition if found.
+     * For token-only keys, it returns the last row of the last partition with the token if found.
      *
      * @param key the primary key to find the floor for
      * @return the row ID of the floor key, or -1 if no floor exists
@@ -291,7 +286,7 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
                 return pkws.getSourceRowId();
         }
 
-        long rowId = exactRowIdOrInvertedCeiling(key);
+        long rowId = exactRowIdOrInvertedCeiling(key, true);
 
         // Exact match
         if (rowId >= 0)
@@ -300,16 +295,9 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
             // the floor is the *greatest* row ID associated with this prefix.
             if (key.isTokenOnly())
                 return lastRowOfToken(rowId);
+            // rowId is the first row of the partition
             if (isPartitionKey(key))
-                return startOfNextPartition(rowId) - 1;
-
-            // If STATIC CLUSTERING, then rowID is the last row in the matching partition.
-            // Floor reverts to return the first row in the partition instead.
-            if (readClusteringKey(rowId).isEmpty())
-            {
-                long partitionId = rowIdToPartitionIdArray.get(rowId);
-                return rowIdToPartitionIdArray.ceilingIndex(partitionId);
-            }
+                return jumpToNextPartitionStart(rowId) - 1;
 
             return rowId;
         }
@@ -329,9 +317,9 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
     }
 
     @Override
-    protected PrimaryKey supplier(long sstableRowId)
+    protected PrimaryKey supplier(Token token, long sstableRowId)
     {
-        return primaryKeyFactory.create(readPartitionKey(sstableRowId), readClusteringKey(sstableRowId));
+        return primaryKeyFactory.create(readPartitionKey(token, sstableRowId), readClusteringKey(sstableRowId));
     }
 
     private Clustering<?> readClusteringKey(long sstableRowId)
@@ -363,6 +351,29 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
         return partitionSize == -1 ? rowIdToPartitionIdArray.length() : partitionStartRowId + partitionSize;
     }
 
+    /**
+     * Token collision detection: finds the partition of the key among the partitions with its token, which are in the
+     * order of their keys.
+     *
+     * @param rowId the first row of the first partition with the token of the key
+     * @return the first row of the key's partition, or the inverted first row of the next partition if the key's
+     * partition isn't in the map, or {@link Long#MIN_VALUE} if there is no next partition
+     */
+    private long partitionOfKey(PrimaryKey key, long rowId)
+    {
+        long token = key.token().getLongValue();
+        int partitionCmp;
+        while ((partitionCmp = comparePartitionKey(rowId, key)) < 0)
+        {
+            rowId = jumpToNextPartitionStart(rowId);
+            if (rowId >= rowIdToTokenArray.length())
+                return Long.MIN_VALUE;
+            if (rowIdToTokenArray.get(rowId) != token)
+                return ~rowId;
+        }
+        return partitionCmp == 0 ? rowId : ~rowId;
+    }
+
     // Returns the last rowId of the last partition with the token of the partition starting at the supplied rowId
     private long lastRowOfToken(long partitionStartRowId)
     {
@@ -371,18 +382,5 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
         while (nextPartitionStart < rowIdToTokenArray.length() && rowIdToTokenArray.get(nextPartitionStart) == token)
             nextPartitionStart = jumpToNextPartitionStart(nextPartitionStart);
         return nextPartitionStart - 1;
-    }
-
-    // Returns the first rowId of the next partition or the number of rows if supplied rowId is in the last partition
-    private long startOfNextPartition(long rowId)
-    {
-        long partitionId = rowIdToPartitionIdArray.get(rowId);
-        long partitionSize = partitionIdToSizeArray.get(partitionId);
-        if (partitionSize == -1)
-            return rowIdToPartitionIdArray.length();
-
-        // Find the first row of this partition, then add partition size
-        long firstRowOfPartition = rowIdToPartitionIdArray.ceilingIndex(partitionId);
-        return firstRowOfPartition + partitionSize;
     }
 }

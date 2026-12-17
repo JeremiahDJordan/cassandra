@@ -38,6 +38,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -1191,21 +1192,22 @@ public class Util
         return collision;
     }
 
-    /** Distinct keys that share a token: {@code prefix} with {@code count} suffixes, in SSTable order. */
-    public static List<DecoratedKey> murmurCollisions(IPartitioner partitioner, String prefix, int count)
+    /** Generates distinct keys that share a token: {@code prefix} with {@code count} suffixes, in SSTable order. */
+    public static List<DecoratedKey> generateMurmurCollisions(IPartitioner partitioner, String prefix, int count)
     {
         List<DecoratedKey> keys = new ArrayList<>();
         for (int i = 0; i < count; i++)
             keys.add(partitioner.decorateKey(generateMurmurCollision(ByteBufferUtil.bytes(prefix), (byte) i)));
-        Collections.sort(keys);
+        keys.sort(Comparator.naturalOrder());
         return keys;
     }
 
     /**
-     * The first {@code count} keys of {@code ByteBufferUtil.bytes(0), bytes(1), ...} whose tokens are strictly between
-     * the given ones.
+     * Generates the first {@code count} keys of {@code ByteBufferUtil.bytes(0), bytes(1), ...} whose tokens are
+     * strictly between the given ones.
      */
-    public static List<DecoratedKey> keysBetweenTokens(IPartitioner partitioner, Token low, Token high, int count)
+    public static List<DecoratedKey> generateKeysBetweenTokens(IPartitioner partitioner, Token low, Token high,
+                                                               int count)
     {
         List<DecoratedKey> keys = new ArrayList<>();
         for (int i = 0; keys.size() < count; i++)

@@ -73,6 +73,10 @@ public class QueriesTableTest extends TestBaseImpl
     private static com.datastax.driver.core.Cluster DRIVER_CLUSTER;
     private static Session SESSION;
 
+    private static final String INSERT = "INSERT INTO " + KEYSPACE + ".tbl (k, v) VALUES (0, 0)";
+    private static final String SELECT = "SELECT * FROM " + KEYSPACE + ".tbl WHERE k = 0";
+    private static final String CAS_UPDATE = "UPDATE " + KEYSPACE + ".cas_tbl SET v = 10 WHERE k = 0 IF v = 0";
+
     @BeforeClass
     public static void createCluster() throws IOException
     {
@@ -104,8 +108,8 @@ public class QueriesTableTest extends TestBaseImpl
     public void shouldExposeReadsAndWrites() throws Throwable
     {
         SHARED_CLUSTER.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (k int primary key, v int)");
-        SESSION.executeAsync("INSERT INTO " + KEYSPACE + ".tbl (k, v) VALUES (0, 0)");
-        SESSION.executeAsync("SELECT * FROM " + KEYSPACE + ".tbl WHERE k = 0");
+        SESSION.executeAsync(INSERT);
+        SESSION.executeAsync(SELECT);
 
         // Wait until the coordinator/local read and write are visible:
         Awaitility.await()
@@ -115,8 +119,8 @@ public class QueriesTableTest extends TestBaseImpl
                   .untilAsserted(QueriesTableTest::assertReadsAndWritesVisible);
 
         // Issue another read and write to unblock the original queries in progress:
-        SESSION.execute("INSERT INTO " + KEYSPACE + ".tbl (k, v) VALUES (0, 0)");
-        SESSION.execute("SELECT * FROM " + KEYSPACE + ".tbl WHERE k = 0");
+        SESSION.execute(INSERT);
+        SESSION.execute(SELECT);
 
         waitForQueriesToFinish();
     }
@@ -140,11 +144,13 @@ public class QueriesTableTest extends TestBaseImpl
             // QUERY in a task name is used as a way to differentiate a local replica read vs a coordinator read
             readVisible |= localReaderThread && task.contains("SELECT") && !task.contains("QUERY");
             boolean coordReaderThread = threadId.contains("Native-Transport-Requests") || threadId.contains("SharedPool-Worker");
-            coordinatorReadVisible |= coordReaderThread && task.contains("SELECT") && task.contains("QUERY");
+            // the queries on the coordinator are not redacted, since this table is meant for authorized users,
+            // so we check for the whole unredacted query string rather than just for its keywords
+            coordinatorReadVisible |= coordReaderThread && task.contains(SELECT) && task.contains("QUERY");
             boolean localWriterThread = threadId.contains("Mutation") || threadId.contains("SharedPool-Worker");
             writeVisible |= localWriterThread && task.contains("Mutation") && !task.contains("QUERY");
             boolean coordWriterThread = threadId.contains("Native-Transport-Requests") || threadId.contains("SharedPool-Worker");
-            coordinatorWriteVisible |= coordWriterThread && task.contains("INSERT") && task.contains("QUERY");
+            coordinatorWriteVisible |= coordWriterThread && task.contains(INSERT) && task.contains("QUERY");
         }
 
         assertTrue(readVisible);
@@ -157,7 +163,7 @@ public class QueriesTableTest extends TestBaseImpl
     public void shouldExposeCAS() throws Throwable
     {
         SHARED_CLUSTER.schemaChange("CREATE TABLE " + KEYSPACE + ".cas_tbl (k int primary key, v int)");
-        SESSION.executeAsync("UPDATE " + KEYSPACE + ".cas_tbl SET v = 10 WHERE k = 0 IF v = 0");
+        SESSION.executeAsync(CAS_UPDATE);
 
         // Wait until the coordinator update and local read required by the CAS operation are visible:
         Awaitility.await()
@@ -189,7 +195,8 @@ public class QueriesTableTest extends TestBaseImpl
             // QUERY in a task name is used as a way to differentiate a local replica read vs a coordinator read
             readVisible |= localReaderThread && task.contains("SELECT") && !task.contains("QUERY");
             boolean coordUpdateThread = threadId.contains("Native-Transport-Requests") || threadId.contains("SharedPool-Worker");
-            coordinatorUpdateVisible |= coordUpdateThread && task.contains("UPDATE") && task.contains("QUERY");
+            // the queries on the coordinator are not redacted, so we check for the whole unredacted query string
+            coordinatorUpdateVisible |= coordUpdateThread && task.contains(CAS_UPDATE) && task.contains("QUERY");
         }
 
         assertTrue(readVisible);

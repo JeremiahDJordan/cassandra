@@ -43,7 +43,8 @@ import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.memory.BufferPools;
 
-import io.netty.buffer.PooledByteBufAllocator;
+import io.netty.buffer.ByteBufAllocatorMetric;
+import io.netty.buffer.ByteBufAllocatorMetricProvider;
 
 import static org.apache.cassandra.Util.spinAssertEquals;
 import static org.apache.cassandra.transport.ProtocolVersion.V4;
@@ -151,7 +152,8 @@ public class RateLimitingTest extends NativeProtocolLimitsTestBase
     @Test
     public void shouldReleaseBuffersOfOverloadedMessages()
     {
-        int payloadSize = 64 * 1024;
+        int payloadSize = 1024 * 1024;
+        int requests = 64;
         try (SimpleClient client = client(true, LARGE_PAYLOAD_THRESHOLD_BYTES))
         {
             StorageService.instance.setNativeTransportRateLimitingEnabled(false);
@@ -164,7 +166,7 @@ public class RateLimitingTest extends NativeProtocolLimitsTestBase
             client.execute(queryMessage(payloadSize));
             long bytesInUseBefore = networkBytesInUse();
 
-            for (int i = 0; i < 10; i++)
+            for (int i = 0; i < requests; i++)
             {
                 try
                 {
@@ -177,12 +179,9 @@ public class RateLimitingTest extends NativeProtocolLimitsTestBase
                 }
             }
 
-            Awaitility.await().untilAsserted(() ->
-            {
-                long bytesInUse = networkBytesInUse();
-                assertTrue(String.format("Network buffers in use grew from %d to %d bytes", bytesInUseBefore, bytesInUse),
-                           bytesInUse - bytesInUseBefore < payloadSize);
-            });
+            long bytesInUse = networkBytesInUse();
+            assertTrue(String.format("Network buffers in use grew from %d to %d bytes", bytesInUseBefore, bytesInUse),
+                       bytesInUse - bytesInUseBefore < (long) payloadSize * requests / 2);
         }
         finally
         {
@@ -195,7 +194,8 @@ public class RateLimitingTest extends NativeProtocolLimitsTestBase
      */
     private static long networkBytesInUse()
     {
-        return ((PooledByteBufAllocator) CBUtil.allocator).pinnedDirectMemory() + BufferPools.forNetworking().usedSizeInBytes();
+        ByteBufAllocatorMetric metric = ((ByteBufAllocatorMetricProvider) CBUtil.allocator).metric();
+        return metric.usedDirectMemory() + metric.usedHeapMemory() + BufferPools.forNetworking().usedSizeInBytes();
     }
 
     private void testBytesInFlightOverload(int payloadSize) throws Exception

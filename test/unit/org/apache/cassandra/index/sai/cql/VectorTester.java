@@ -34,6 +34,8 @@ import org.junit.Ignore;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
@@ -78,6 +80,16 @@ public class VectorTester extends SAITester
         // Some tests enable parallel graph writing together with FusedPQ. Restore the default (disabled) so the
         // static flag does not leak into other test classes running in the same JVM.
         SAIUtil.setParallelEncodingWriting(false);
+    }
+
+    @After
+    public void resetVectorSearchSettings()
+    {
+        // Restore what setup() overrides, so it does not leak into other test classes running in the same JVM.
+        setMaxBruteForceRows(Integer.MAX_VALUE);
+        V2VectorIndexSearcher.BRUTE_FORCE_EXPENSE_FACTOR = DatabaseDescriptor.getAnnBruteForceExpenseFactor();
+        V5VectorPostingsWriter.GLOBAL_HOLES_ALLOWED =
+            CassandraRelevantProperties.SAI_VECTOR_ORDINAL_HOLE_DENSITY_LIMIT.getDouble();
     }
 
     public static void setMaxBruteForceRows(int n)

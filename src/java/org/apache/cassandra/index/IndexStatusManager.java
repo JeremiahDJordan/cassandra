@@ -219,10 +219,10 @@ public class IndexStatusManager
     }
 
     /**
-     * Propagates the status of the local indexes once the gossiper has started, as the changes made before it started
-     * were not propagated.
+     * Propagates the status of the local indexes once the gossiper has started, as the changes made while it was not
+     * running were not propagated.
      */
-    public synchronized void propagateLocalIndexStatus()
+    public synchronized void republishLocalIndexStatus()
     {
         Map<String, Index.Status> statusMap = peerIndexStatus.get(FBUtilities.getBroadcastAddressAndPort());
         if (statusMap != null)

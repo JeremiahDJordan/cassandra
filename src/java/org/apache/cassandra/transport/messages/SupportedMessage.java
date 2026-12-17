@@ -20,6 +20,7 @@ package org.apache.cassandra.transport.messages;
 import java.util.List;
 import java.util.Map;
 
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.transport.CBUtil;
 import org.apache.cassandra.transport.Message;
 import org.apache.cassandra.transport.ProtocolVersion;
@@ -58,7 +59,7 @@ public class SupportedMessage extends Message.Response
     }
 
     @Override
-    public String toString()
+    public String toString(Redaction redaction)
     {
         return "SUPPORTED " + supported;
     }
