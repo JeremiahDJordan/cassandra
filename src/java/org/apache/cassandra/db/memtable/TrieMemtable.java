@@ -322,6 +322,7 @@ public class TrieMemtable extends AbstractAllocatorMemtable
      */
     private MemtableAverageRowSize sampleAverageRowSize()
     {
+        long operations = getOperations();
         long rowCount = 0;
         long totalSize = 0;
         try (OpOrder.Group protectData = readOrdering().start())
@@ -339,7 +340,7 @@ public class TrieMemtable extends AbstractAllocatorMemtable
                 }
             }
         }
-        return new MemtableAverageRowSize(rowCount > 0 ? totalSize / rowCount : 0, getOperations());
+        return new MemtableAverageRowSize(rowCount > 0 ? totalSize / rowCount : 0, operations);
     }
 
     /**

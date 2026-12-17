@@ -39,6 +39,7 @@ class MemtableAverageRowSize
 
     public MemtableAverageRowSize(Memtable memtable)
     {
+        this.operations = memtable.getOperations();
         DataRange range = DataRange.allData(memtable.metadata().partitioner);
         ColumnFilter columnFilter = ColumnFilter.allRegularColumnsBuilder(memtable.metadata(), true).build();
 
@@ -61,7 +62,6 @@ class MemtableAverageRowSize
                 }
             }
         }
-        this.operations = memtable.getOperations();
         this.rowSize = (rowCount > 0)
                        ? totalSize / rowCount
                        : 0;
