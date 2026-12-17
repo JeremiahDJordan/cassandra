@@ -18,6 +18,7 @@ package org.apache.cassandra.io.sstable;
 import java.nio.ByteBuffer;
 
 import com.google.common.util.concurrent.RateLimiter;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -32,6 +33,7 @@ import org.apache.cassandra.io.sstable.compaction.IteratorFromCursor;
 import org.apache.cassandra.io.sstable.compaction.SortedStringTableCursor;
 import org.apache.cassandra.io.sstable.format.ForwardingSSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.utils.OutputHandler;
 
@@ -39,7 +41,8 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 /**
- * Compaction, verification and key reads read sstables with scan readers, which bypass the chunk cache; range reads use it.
+ * Compaction, verification and key reads for a scan read sstables with scan readers, which bypass the chunk cache; range
+ * reads and key readers use it.
  */
 public class ScanReaderChunkCacheTest extends CQLTester
 {
@@ -89,14 +92,27 @@ public class ScanReaderChunkCacheTest extends CQLTester
     }
 
     @Test
-    public void testKeyReaderBypassesChunkCache() throws Exception
+    public void testKeyReaderForScanBypassesChunkCache() throws Exception
     {
-        try (KeyReader keys = sstable.keyReader())
+        try (KeyReader keys = sstable.keyReaderForScan())
         {
             //noinspection StatementWithEmptyBody
             while (keys.advance());
         }
         assertEquals(0, ChunkCache.instance.sizeOfFile(sstable.getDataFile()));
+    }
+
+    @Test
+    public void testKeyReaderUsesChunkCache() throws Exception
+    {
+        // only the BTI key reader reads keys from the data file
+        Assume.assumeTrue(BtiFormat.is(sstable.descriptor.version.format));
+        try (KeyReader keys = sstable.keyReader())
+        {
+            //noinspection StatementWithEmptyBody
+            while (keys.advance());
+        }
+        assertTrue(ChunkCache.instance.sizeOfFile(sstable.getDataFile()) > 0);
     }
 
     @Test
