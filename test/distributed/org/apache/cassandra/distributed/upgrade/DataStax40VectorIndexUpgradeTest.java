@@ -40,7 +40,7 @@ import static org.junit.Assert.assertEquals;
 public class DataStax40VectorIndexUpgradeTest extends DataStax40UpgradeTestBase
 {
     // Enough rows for the first SSTable's graph to train a PQ that the second SSTable's graph is built with. The node
-    // has one data directory, so each flush writes one SSTable.
+    // has one data directory, so each flush writes one SSTable, and one compactor, so the build indexes them in turn.
     private static final int ROWS_PER_SSTABLE = CassandraOnHeapGraph.MIN_PQ_ROWS;
 
     private final float[][] vectors = randomVectors(2 * ROWS_PER_SSTABLE);
@@ -49,7 +49,9 @@ public class DataStax40VectorIndexUpgradeTest extends DataStax40UpgradeTestBase
     public void testRollbackAfterBuildOn50() throws Throwable
     {
         Version v40 = dataStax40Version();
-        try (UpgradeableCluster cluster = clusterBuilder(1, v40).withDataDirCount(1).createWithoutStarting())
+        try (UpgradeableCluster cluster = clusterBuilder(1, v40).withDataDirCount(1)
+                                                                .appendConfig(config -> config.set("concurrent_compactors", 1))
+                                                                .createWithoutStarting())
         {
             writeSSTablesWithOlderComponents(cluster);
 
