@@ -345,7 +345,7 @@ public class StorageProxy implements StorageProxyMBean
                     splitMutationsIntoAccordAndNormal(cm, mutationList, splitConsumer);
                     attributeNonAccordLatency = !wrappers.isEmpty();
                     cleanup.setMutationsWaitingFor(wrappers.size() + (accordMutations.isEmpty() ? 0 : 1));
-                    Tracing.trace("Split batch into Accord {} and normal {}", accordMutations, wrappers);
+                    traceSplit("batch", accordMutations, accordMutations.size(), wrappers, wrappers.size());
 
                     // If the entire batch can execute on Accord then we can skip the batch log entirely
                     // Write to the batch log first in case it fails so we don't end up with Accord applying
@@ -1851,6 +1851,17 @@ public class StorageProxy implements StorageProxyMBean
             dispatchMutationsWithRetryOnDifferentSystem(mutations, consistencyLevel, requestTime, accordTimestamps, metrics, state);
     }
 
+    /**
+     * Traces how a request was split between Accord and the other paths. The parts hold the keys and values the request
+     * writes or reads, which the message written to the logs leaves out.
+     */
+    private static void traceSplit(String parts, Object accord, int accordCount, Object normal, int normalCount)
+    {
+        if (Tracing.isTracing())
+            Tracing.traceSensitive(String.format("Split %s into Accord %s and normal %s", parts, accord, normal),
+                                   String.format("Split %s into %d for Accord and %d normal", parts, accordCount, normalCount));
+    }
+
     public static void dispatchMutationsWithRetryOnDifferentSystem(List<? extends IMutation> mutations, ConsistencyLevel consistencyLevel, Dispatcher.RequestTime requestTime, AccordTimestamps accordTimestamps, ClientRequestsMetrics metrics, ClientState state)
     {
         // mutations are never normalised; they are normalised (if necessary) once their consensus system is known
@@ -1874,7 +1885,9 @@ public class StorageProxy implements StorageProxyMBean
                 if (accordMutations != null && accordTimestamps == AccordTimestamps.MIXED)
                     checkMixedTimeSourceHandling();
                 IAccordResult<TxnResult> accordResult = accordMutations != null ? mutateWithAccordAsync(cm, accordMutations, consistencyLevel, requestTime, accordTimestamps) : null;
-                Tracing.trace("Split mutations into Accord {} and normal {}", accordMutations, normalMutations);
+                traceSplit("mutations",
+                           accordMutations, accordMutations == null ? 0 : accordMutations.size(),
+                           normalMutations, normalMutations == null ? 0 : normalMutations.size());
 
                 Throwable failure = null;
                 try
@@ -3137,7 +3150,9 @@ public class StorageProxy implements StorageProxyMBean
                 SinglePartitionReadCommand.Group accordReads = splitReads.accordReads;
                 IAccordResult<TxnResult> accordResult = accordReads != null ? readWithAccordAsync(cm, accordReads, consistencyLevel, requestTime) : null;
                 SinglePartitionReadCommand.Group normalReads = splitReads.normalReads;
-                Tracing.trace("Split reads into Accord {} and normal {}", accordReads, normalReads);
+                traceSplit("reads",
+                           accordReads, accordReads == null ? 0 : accordReads.queries.size(),
+                           normalReads, normalReads == null ? 0 : normalReads.queries.size());
 
                 Throwable failure = null;
                 PartitionIterator normalPartitions = null;

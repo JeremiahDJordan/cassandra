@@ -26,6 +26,7 @@ import com.datastax.driver.core.PreparedStatement;
 import com.datastax.driver.core.QueryTrace;
 import com.datastax.driver.core.Session;
 import com.datastax.driver.core.SimpleStatement;
+import com.datastax.driver.core.Statement;
 
 import org.assertj.core.api.Assertions;
 import org.junit.AfterClass;
@@ -50,6 +51,7 @@ import static org.apache.cassandra.distributed.api.Feature.NATIVE_PROTOCOL;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 
 /// Tests for redaction of sensitive data in logs.
+@RequiresClusterMetadataService
 public class RedactionTest extends TestBaseImpl
 {
     private static Cluster cluster;
@@ -374,6 +376,39 @@ public class RedactionTest extends TestBaseImpl
 
         // ... but no sensitive data should make it to the logs, where tracing messages are redacted
         assertNoSecretsInLogs(mark);
+    }
+
+    /// Verify that the traces of requests split between Accord and the other paths keep the keys and values of the
+    /// Accord part for the client, and leave them out of the logs.
+    @Test
+    public void testAccordSplitTracing()
+    {
+        table = "accord_split_trace";
+        cluster.schemaChange(format("CREATE TABLE %s.%s (k text PRIMARY KEY, v text) WITH transactional_mode = 'full'"));
+        cluster.schemaChange(format("CREATE TABLE %s.%s_normal (k text PRIMARY KEY, v text)"));
+
+        assertSplitTracing(new SimpleStatement(format("INSERT INTO %s.%s (k, v) VALUES ('secret_k1', 'secret_v1')")),
+                           "mutations", "Split mutations into 1 for Accord and 0 normal");
+        assertSplitTracing(new SimpleStatement(format("SELECT * FROM %s.%s WHERE k = 'secret_k1'")),
+                           "reads", "Split reads into 1 for Accord and 0 normal");
+
+        // a logged batch over two partitions, one of them written through Accord
+        BatchStatement batch = new BatchStatement();
+        batch.add(new SimpleStatement(format("INSERT INTO %s.%s (k, v) VALUES ('secret_k2', 'secret_v2')")));
+        batch.add(new SimpleStatement(format("INSERT INTO %s.%s_normal (k, v) VALUES ('secret_k3', 'secret_v3')")));
+        assertSplitTracing(batch, "batch", "Split batch into 1 for Accord and 1 normal");
+    }
+
+    private void assertSplitTracing(Statement statement, String parts, String redactedEvent)
+    {
+        long mark = node.logs().mark();
+        statement.setConsistencyLevel(com.datastax.driver.core.ConsistencyLevel.ONE).enableTracing();
+        QueryTrace trace = driverSession.execute(statement).getExecutionInfo().getQueryTrace();
+
+        List<String> descriptions = trace.getEvents().stream().map(QueryTrace.Event::getDescription).collect(Collectors.toList());
+        Assertions.assertThat(descriptions).anyMatch(description -> description.startsWith("Split " + parts + " into Accord ") &&
+                                                                    description.contains("secret_"));
+        assertNoSecretsInLogs(mark, quote("Adding <" + redactedEvent + "> to trace events"));
     }
 
     /// Verify that the log messages for the guardrails about read size use redaction.
