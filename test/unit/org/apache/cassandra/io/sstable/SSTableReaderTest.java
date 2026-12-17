@@ -36,6 +36,7 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -59,6 +60,7 @@ import org.junit.rules.ExpectedException;
 
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.Util;
+import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.BufferDecoratedKey;
@@ -1548,6 +1550,7 @@ public class SSTableReaderTest
         final ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_STANDARD);
 
         SSTableReader sstable;
+        Runnable resumeTidying = pauseSSTableTidying();
         long bfSpace = BloomFilter.memoryLimiter.maxMemory - BloomFilter.memoryLimiter.memoryAllocated() - 100;
         try
         {
@@ -1567,6 +1570,7 @@ public class SSTableReaderTest
         }
         finally
         {
+            resumeTidying.run();
             // reset
             BloomFilter.memoryLimiter.decrement(bfSpace);
         }
@@ -1580,6 +1584,7 @@ public class SSTableReaderTest
         final ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF_STANDARD);
 
         SSTableReader sstable;
+        Runnable resumeTidying = pauseSSTableTidying();
         long bfSpace = BloomFilter.memoryLimiter.maxMemory - BloomFilter.memoryLimiter.memoryAllocated() - 100;
         try
         {
@@ -1591,9 +1596,34 @@ public class SSTableReaderTest
         }
         finally
         {
+            resumeTidying.run();
             // reset
             BloomFilter.memoryLimiter.decrement(bfSpace);
         }
+    }
+
+    /**
+     * Holds back the tidying of released sstable readers, which frees their bloom filters. Readers leaked by other
+     * tests are released whenever they are garbage collected.
+     */
+    private static Runnable pauseSSTableTidying() throws InterruptedException
+    {
+        CountDownLatch paused = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        ScheduledExecutors.nonPeriodicTasks.execute(() -> {
+            paused.countDown();
+            Uninterruptibles.awaitUninterruptibly(resume);
+        });
+        try
+        {
+            paused.await();
+        }
+        catch (InterruptedException e)
+        {
+            resume.countDown();
+            throw e;
+        }
+        return resume::countDown;
     }
 
     private void checkSSTableOpenedWithGivenFPChance(SSTableReader sstable, double fpChance, boolean bfShouldExist, int numKeys, boolean expectRecreated) throws IOException
@@ -1607,10 +1637,10 @@ public class SSTableReaderTest
         SSTableReader target = null;
         try
         {
+            // backdate the filter so that a rewrite gives a newer mtime whatever the file system's timestamp granularity
+            if (bfFile.exists())
+                Files.setLastModifiedTime(bfFile.toPath(), FileTime.from(Instant.EPOCH));
             FileTime bf0Time = bfFile.exists() ? Files.getLastModifiedTime(bfFile.toPath()) : FileTime.from(Instant.MIN);
-
-            // make sure we wait enough - some JDK implementations use seconds granularity and we need to wait a bit to actually see the change
-            Uninterruptibles.sleepUninterruptibly(1, Util.supportedMTimeGranularity);
 
             target = desc.getFormat().getReaderFactory().open(desc,
                                                               SSTableReader.discoverComponentsFor(desc),

@@ -19,6 +19,7 @@
 package org.apache.cassandra.utils.concurrent;
 
 import java.lang.ref.WeakReference;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedList;
@@ -34,9 +35,10 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Assert;
 import org.junit.Test;
 
+import org.awaitility.Awaitility;
+
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
-import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.Ref.Visitor;
 
@@ -91,6 +93,30 @@ public class RefCountedTest
     }
 
     @Test
+    public void testOnLeak()
+    {
+        Queue<Object> leaked = new ConcurrentLinkedQueue<>();
+        Ref.setOnLeak(leaked::add);
+        try
+        {
+            Ref<?> ref = new Ref(null, new Tidier());
+            Object state = ref.state;
+            ref = null;
+            Awaitility.await().atMost(Duration.ofSeconds(30)).pollDelay(Duration.ofSeconds(1)).untilAsserted(() -> {
+                System.gc();
+                System.gc();
+                System.gc();
+                System.gc();
+                Assert.assertTrue(leaked.contains(state));
+            });
+        }
+        finally
+        {
+            Ref.setOnLeak(null);
+        }
+    }
+
+    @Test
     public void testDoubleRelease() throws InterruptedException
     {
         Tidier tidier = null;
@@ -112,12 +138,9 @@ public class RefCountedTest
     {
         Tidier tidier = new Tidier();
         Ref<Object> ref = new Ref(null, tidier);
-        long initialSize = ObjectSizes.measureDeep(ref);
         for (int i = 0 ; i < 1000 ; i++)
             ref.ref().release();
-        long finalSize = ObjectSizes.measureDeep(ref);
-        if (finalSize > initialSize * 2)
-            throw new AssertionError();
+        Assert.assertEquals(1, ref.state.globalState.locallyExtantCount());
         ref.release();
     }
 

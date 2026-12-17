@@ -168,11 +168,9 @@ public class Expression
     private List<ByteBuffer> allTerms;
     // Whether the query analyzer makes no terms of the value of this expression (see #withoutTerms)
     private boolean withoutTerms;
-    // The map entry comparison this expression filters with when no index scan serves it, without bounds: its key or
-    // value can be too large for a CompositeType component
-    RowFilter.MapComparisonExpression unindexedMapEntry;
-    // The row filter expression this expression filters with, without bounds, when no index scan serves it: an
-    // analyzed != (see Operation#analyzeGroup)
+    // The row filter expression this expression filters with, without bounds, when no index scan serves it: a map
+    // entry comparison, whose key or value can be too large for a CompositeType component, or an analyzed != (see
+    // Operation#analyzeGroup)
     RowFilter.Expression unindexed;
 
     public Expression(IndexContext indexContext)
@@ -200,18 +198,6 @@ public class Expression
     public boolean isWithoutTerms()
     {
         return withoutTerms;
-    }
-
-    /**
-     * @return an expression that filters the rows with the given map entry comparison, on a column that no index scan
-     * serves
-     */
-    static Expression unindexedMapEntry(IndexContext indexContext, RowFilter.MapComparisonExpression mapEntry)
-    {
-        Expression expression = new Expression(indexContext);
-        expression.operation = Op.valueOf(mapEntry.operator());
-        expression.unindexedMapEntry = mapEntry;
-        return expression;
     }
 
     /**
@@ -709,7 +695,6 @@ public class Expression
                                     .append(exclusions)
                                     .append(allTerms)
                                     .append(withoutTerms)
-                                    .append(unindexedMapEntry)
                                     .append(unindexed).build();
     }
 
@@ -731,7 +716,6 @@ public class Expression
                 && exclusions.equals(o.exclusions)
                 && Objects.equals(allTerms, o.allTerms)
                 && withoutTerms == o.withoutTerms
-                && Objects.equals(unindexedMapEntry, o.unindexedMapEntry)
                 && Objects.equals(unindexed, o.unindexed);
     }
 
