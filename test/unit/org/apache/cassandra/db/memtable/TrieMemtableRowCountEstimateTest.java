@@ -87,6 +87,6 @@ public class TrieMemtableRowCountEstimateTest extends CQLTester
         Memtable memtable = cfs.getTracker().getView().getCurrentMemtable();
         assertThat(memtable).isInstanceOf(TrieMemtable.class);
         // allow for the average row size being truncated to whole bytes
-        assertThat(Memtable.estimateRowCount(memtable)).isBetween((long) (ROWS * 0.95), (long) (ROWS * 1.05));
+        assertThat(Memtable.estimateRowCount(memtable)).isBetween((long) (ROWS * 0.99), (long) (ROWS * 1.01));
     }
 }

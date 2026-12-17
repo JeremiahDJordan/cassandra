@@ -49,9 +49,7 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.partitions.TriePartitionUpdate;
 import org.apache.cassandra.db.partitions.TriePartitionUpdater;
-import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.EncodingStats;
-import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.InMemoryTrie;
@@ -312,22 +310,36 @@ public class TrieMemtable extends AbstractAllocatorMemtable
     public long getEstimatedAverageRowSize()
     {
         if (estimatedAverageRowSize == null || currentOperations.get() > estimatedAverageRowSize.operations * 1.5)
-            estimatedAverageRowSize = new MemtableAverageRowSize(this, TrieMemtable::rowDataSizeForEstimate);
+            estimatedAverageRowSize = sampleAverageRowSize();
         return estimatedAverageRowSize.rowSize;
     }
 
     /**
-     * The size of a row measured the way {@link TriePartitionUpdater} adds to {@link #getLiveDataSize}: the primary key
-     * liveness, the row deletion time and the cells. Rows are read back as {@code BTreeRow}s, whose {@link Row#dataSize}
-     * also counts the clustering, which is part of the trie, and the shadowable flag of the row deletion, and would
-     * make {@link Memtable#estimateRowCount} underestimate.
+     * Samples the rows like {@link MemtableAverageRowSize}, taking the size of each from its
+     * {@link TrieBackedPartition.RowData}, which is what {@link TriePartitionUpdater} adds to {@link #getLiveDataSize}.
+     * {@code Row.dataSize()} also counts the clustering, which is part of the trie, and the shadowable flag of the row
+     * deletion, and would make {@link Memtable#estimateRowCount} underestimate.
      */
-    private static long rowDataSizeForEstimate(Row row)
+    private MemtableAverageRowSize sampleAverageRowSize()
     {
-        long size = row.primaryKeyLivenessInfo().dataSize() + row.deletion().time().dataSize();
-        for (ColumnData cd : row)
-            size += cd.dataSize();
-        return size;
+        long rowCount = 0;
+        long totalSize = 0;
+        try (OpOrder.Group protectData = readOrdering().start())
+        {
+            Iterator<Map.Entry<ByteComparable.Preencoded, Trie<Object>>> partitions =
+                mergedTrie.tailTries(Direction.FORWARD, PartitionData.class).iterator();
+            while (rowCount < MemtableAverageRowSize.MAX_ROWS && partitions.hasNext())
+            {
+                // the static row sorts before BOTTOM_PATH
+                Iterator<Object> rows = partitions.next().getValue().subtrie(TrieBackedPartition.BOTTOM_PATH, null).valueIterator();
+                while (rowCount < MemtableAverageRowSize.MAX_ROWS && rows.hasNext())
+                {
+                    rowCount++;
+                    totalSize += ((TrieBackedPartition.RowData) rows.next()).dataSize();
+                }
+            }
+        }
+        return new MemtableAverageRowSize(rowCount > 0 ? totalSize / rowCount : 0, getOperations());
     }
 
     /**

@@ -18,8 +18,6 @@
 
 package org.apache.cassandra.db.memtable;
 
-import java.util.function.ToLongFunction;
-
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.rows.Row;
@@ -28,16 +26,18 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 
 class MemtableAverageRowSize
 {
-    private final static long MAX_ROWS = 100;
+    static final long MAX_ROWS = 100;
 
     public final long rowSize;
     public final long operations;
 
-    /**
-     * @param rowDataSize the size of a row, which must be measured the same way as {@link Memtable#getLiveDataSize()},
-     *                    because {@link Memtable#estimateRowCount} divides the latter by the average of the former
-     */
-    public MemtableAverageRowSize(Memtable memtable, ToLongFunction<Row> rowDataSize)
+    MemtableAverageRowSize(long rowSize, long operations)
+    {
+        this.rowSize = rowSize;
+        this.operations = operations;
+    }
+
+    public MemtableAverageRowSize(Memtable memtable)
     {
         DataRange range = DataRange.allData(memtable.metadata().partitioner);
         ColumnFilter columnFilter = ColumnFilter.allRegularColumnsBuilder(memtable.metadata(), true).build();
@@ -56,7 +56,7 @@ class MemtableAverageRowSize
                     if (uRow.isRow())
                     {
                         rowCount++;
-                        totalSize += rowDataSize.applyAsLong((Row) uRow);
+                        totalSize += ((Row) uRow).dataSize();
                     }
                 }
             }
