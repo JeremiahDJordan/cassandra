@@ -94,7 +94,9 @@ Behaviour that differs from HCD 1.2:
       once per hour per column. `cassandra.types.map.duration_in_map_compatibility_mode` from main-4.0 (CNDB-9753),
       which HCD 1.2 needs to load durations in map keys, is no longer needed, because such schemas and sstables
       always load, and the property is ignored. CREATE TABLE, ALTER TABLE ADD and ALTER TYPE still reject such a type
-      for a new column, and slice restrictions and CREATE INDEX on such a column are still rejected.
+      for a new column, ALTER TYPE rejects adding a field with a duration to a user type where a column sorts its
+      values, even a column that already has such a duration, and slice restrictions and CREATE INDEX on such a column
+      are still rejected.
 
 5.0.9
 =====
