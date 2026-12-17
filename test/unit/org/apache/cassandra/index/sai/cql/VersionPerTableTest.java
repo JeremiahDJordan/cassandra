@@ -74,10 +74,10 @@ public class VersionPerTableTest extends VectorTester
     {
         SAIUtil.setCurrentVersion(version);
         String otherTable = createTable("CREATE TABLE %s (k int PRIMARY KEY, n int)");
-        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        createIndex("CREATE INDEX ON %s(n) USING 'sai'");
         createTable("CREATE TABLE %s (k int PRIMARY KEY, n int, v vector<float, 2>)");
-        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
-        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        createIndex("CREATE INDEX ON %s(n) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
         execute("INSERT INTO %s (k, n, v) VALUES (0, 0, [1.0, 2.0])");
         execute("INSERT INTO %s (k, n, v) VALUES (1, 1, [2.0, 3.0])");
         flush();
@@ -107,8 +107,8 @@ public class VersionPerTableTest extends VectorTester
                     "{'class': 'UnifiedCompactionStrategy', 'base_shard_count': 4, 'min_sstable_size': '0B', " +
                     "'parallelize_output_shards': 'false'}");
         disableCompaction();
-        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
-        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        createIndex("CREATE INDEX ON %s(n) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
         int rows = 40;
         Object[][] odd = new Object[rows / 2][];
         for (int k = 0; k < rows; k++)
@@ -135,7 +135,7 @@ public class VersionPerTableTest extends VectorTester
     {
         SAIUtil.setCurrentVersion(Version.FB);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v vector<float, 2>)");
-        String index = createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        String index = createIndex("CREATE INDEX ON %s(v) USING 'sai'");
         disableCompaction();
         execute("INSERT INTO %s (k, v) VALUES (0, [1.0, 2.0])");
         flush();
@@ -167,8 +167,8 @@ public class VersionPerTableTest extends VectorTester
 
         // the table has no SAI components on disk yet, so the vector index moves it to the latest version, which the
         // index created next uses too
-        String vectorIndex = createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
-        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        String vectorIndex = createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(n) USING 'sai'");
         execute("INSERT INTO %s (k, n, v) VALUES (2, 0, [3.0, 4.0])");
         assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE n = 0"), row(0), row(2));
         flush();
@@ -188,8 +188,8 @@ public class VersionPerTableTest extends VectorTester
     {
         SAIUtil.setCurrentVersion(Version.AA);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, n int, v vector<float, 2>)");
-        String vectorIndex = createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
-        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        String vectorIndex = createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(n) USING 'sai'");
         execute("INSERT INTO %s (k, n, v) VALUES (0, 0, [1.0, 2.0])");
         flush();
 
@@ -225,14 +225,14 @@ public class VersionPerTableTest extends VectorTester
         SAIUtil.setCurrentVersion(Version.AA);
         createTable("CREATE TABLE %s (pk int, ck int, n int, m int, v vector<float, 2>, PRIMARY KEY (pk, ck))");
         disableCompaction();
-        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        createIndex("CREATE INDEX ON %s(n) USING 'sai'");
         execute("INSERT INTO %s (pk, ck, n, m) VALUES (0, 0, 1, 0)");
         execute("INSERT INTO %s (pk, ck, n, m) VALUES (0, 1, 1, 1)");
         flush();
 
         // the table writes ga from its next memtable on, while its aa sstables keep their version
         setVersion(Version.GA);
-        createIndex("CREATE CUSTOM INDEX ON %s(m) USING 'StorageAttachedIndex'");
+        createIndex("CREATE INDEX ON %s(m) USING 'sai'");
         execute("INSERT INTO %s (pk, ck, n, m) VALUES (0, 2, 0, 1)");
         execute("INSERT INTO %s (pk, ck, n, m) VALUES (0, 3, 1, 1)");
         assertScalarRows();
@@ -243,7 +243,7 @@ public class VersionPerTableTest extends VectorTester
         assertScalarRows();
 
         // with all the sstables upgraded, a vector index can be created without a restart
-        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
         execute("INSERT INTO %s (pk, ck, n, m, v) VALUES (1, 0, 1, 1, [9, 9])");
         execute("INSERT INTO %s (pk, ck, n, m, v) VALUES (1, 1, 1, 1, [1, 1])");
         beforeAndAfterFlush(() -> assertFilteredAnn("WHERE n = 1 AND m = 1", row(1, 1)));
@@ -271,9 +271,9 @@ public class VersionPerTableTest extends VectorTester
     {
         SAIUtil.setCurrentVersion(initial);
         createTable("CREATE TABLE %s (pk int, ck int, n int, v vector<float, 2>, PRIMARY KEY (pk, ck))");
-        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        createIndex("CREATE INDEX ON %s(n) USING 'sai'");
         setVersion(selected);
-        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
         execute("INSERT INTO %s (pk, ck, n, v) VALUES (0, 0, 1, [9, 9])");
         execute("INSERT INTO %s (pk, ck, n, v) VALUES (0, 1, 1, [1, 1])");
         beforeAndAfterFlush(() -> assertFilteredAnn("WHERE n = 1", row(0, 1)));
@@ -295,8 +295,8 @@ public class VersionPerTableTest extends VectorTester
         SAIUtil.setCurrentVersion(Version.DB);
         createTable("CREATE TABLE %s (pk int, ck int, n int, body text, PRIMARY KEY (pk, ck))");
         disableCompaction();
-        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
-        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE INDEX ON %s(n) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(body) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
         execute("INSERT INTO %s (pk, ck, n, body) VALUES (0, 0, 1, 'apple extra words')");
         flush();
 
@@ -344,14 +344,14 @@ public class VersionPerTableTest extends VectorTester
     {
         SAIUtil.setCurrentVersion(Version.LATEST);
         createTable("CREATE TABLE %s (pk int, ck int, v ascii, n int, PRIMARY KEY (pk, ck))");
-        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
         execute("INSERT INTO %s (pk, ck, v, n) VALUES (0, 0, 'z', 1)");
         execute("INSERT INTO %s (pk, ck, v, n) VALUES (0, 1, 'a', 1)");
         flush();
 
         // the table takes aa while its only index files are in the latest version
         setVersion(Version.AA);
-        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        createIndex("CREATE INDEX ON %s(n) USING 'sai'");
         verifySAIVersionInUse(Version.LATEST);
         assertRows(execute("SELECT ck, v FROM %s ORDER BY v ASC LIMIT 1"), row(1, "a"));
     }
@@ -361,7 +361,7 @@ public class VersionPerTableTest extends VectorTester
     {
         SAIUtil.setCurrentVersion(Version.AA);
         createTable("CREATE TABLE %s (pk int, ck int, n int, PRIMARY KEY (pk, ck))");
-        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        createIndex("CREATE INDEX ON %s(n) USING 'sai'");
 
         // the query is planned on the empty table, then reads rows written before it reads the indexes, whose keys
         // have no clustering in the partition-aware version aa only
@@ -401,7 +401,7 @@ public class VersionPerTableTest extends VectorTester
         setVersion(initial);
         createTable("CREATE TABLE %s (pk int, ck int, body text, PRIMARY KEY (pk, ck))");
         disableCompaction();
-        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE INDEX ON %s(body) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
         int partitions = 50;
         Object[][] apple = new Object[partitions][];
         Object[][] cherry = new Object[partitions][];
@@ -445,12 +445,12 @@ public class VersionPerTableTest extends VectorTester
     {
         SAIUtil.setCurrentVersion(Version.AA);
         createTable("CREATE TABLE %s (pk int, ck int, n int, body text, v vector<float, 2>, PRIMARY KEY (pk, ck))");
-        String vectorIndex = createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
-        String bodyIndex = createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        String vectorIndex = createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+        String bodyIndex = createIndex("CREATE INDEX ON %s(body) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
         dropIndex("DROP INDEX %s." + vectorIndex);
 
         // without the vector index, the table writes aa again, which doesn't support BM25
-        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        createIndex("CREATE INDEX ON %s(n) USING 'sai'");
         execute("INSERT INTO %s (pk, ck, n, body) VALUES (0, 0, 1, 'apple extra words')");
         execute("INSERT INTO %s (pk, ck, n, body) VALUES (0, 1, 1, 'apple')");
         beforeAndAfterFlush(() -> {
