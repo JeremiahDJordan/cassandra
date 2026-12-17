@@ -39,6 +39,7 @@ import io.netty.util.concurrent.PromiseNotifier;
 import io.netty.util.concurrent.SucceededFuture;
 import org.apache.cassandra.concurrent.NamedThreadFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DseModeChecks;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
@@ -220,7 +221,7 @@ class InboundSockets
         InboundConnectionSettings       settings = template.withDefaults();
         InboundConnectionSettings legacySettings = template.withLegacySslStoragePortDefaults();
 
-        if (settings.encryption.legacy_ssl_storage_port_enabled)
+        if (settings.encryption.legacy_ssl_storage_port_enabled || DseModeChecks.listensOnSslStoragePort(settings.encryption))
         {
             // Initialize hot reloading here rather than in org.apache.cassandra.security.SSLFactory.initHotReloading
             // as the legacySettings.encryption.sslContextFactory is not shared outside the messaging system.

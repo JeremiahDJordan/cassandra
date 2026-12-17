@@ -41,6 +41,7 @@ import org.apache.cassandra.exceptions.RepairException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.nodes.Nodes;
@@ -188,6 +189,11 @@ public abstract class RepairMessage
     {
         if (!ALLOWS_RETRY.contains(verb))
             throw new AssertionError("Repair verb " + verb + " does not support retry, but a request to send with retry was given!");
+        if (isOneWayTo(endpoint, verb))
+        {
+            ctx.messaging().send(Message.out(verb, request), endpoint);
+            return;
+        }
         RequestCallback<T> callback = new RequestCallback<>()
         {
             @Override
@@ -320,13 +326,50 @@ public abstract class RepairMessage
 
     public static void sendFailureResponse(SharedContext ctx, Message<?> respondTo)
     {
+        if (sendFailedCompletion(ctx, respondTo))
+            return;
         Message<?> reply = respondTo.failureResponse(RequestFailureReason.UNKNOWN);
         ctx.messaging().send(reply, respondTo.from());
     }
 
+    /**
+     * Tells a DSE 6 node that the validation or sync it requested failed, as it learns of that only from the completion
+     * (see {@link Verb#isOneWayInPre40Dialect()}); does nothing for other requests and peers.
+     *
+     * @return whether {@code respondTo} came from a DSE 6 node that expects no answer to it
+     */
+    public static boolean sendFailedCompletion(SharedContext ctx, Message<?> respondTo)
+    {
+        if (!isOneWayTo(respondTo.from(), respondTo.verb()))
+            return false;
+        if (respondTo.payload instanceof ValidationRequest)
+        {
+            ValidationRequest request = (ValidationRequest) respondTo.payload;
+            ctx.messaging().send(Message.out(Verb.VALIDATION_RSP, new ValidationResponse(request.desc)), respondTo.from());
+        }
+        else if (respondTo.payload instanceof SyncRequest)
+        {
+            SyncRequest request = (SyncRequest) respondTo.payload;
+            ctx.messaging().send(Message.out(Verb.SYNC_RSP, new SyncResponse(request.desc, request.src, request.dst, false, Collections.emptyList())),
+                                 respondTo.from());
+        }
+        return true;
+    }
+
     public static void sendAck(SharedContext ctx, Message<? extends RepairMessage> message)
     {
+        if (isOneWayTo(message.from(), message.verb()))
+            return;
         ctx.messaging().send(message.emptyResponse(), message.from());
+    }
+
+    /**
+     * Whether {@code endpoint} is a DSE 6 node, which speaks a messaging version before 4.0 in the DSE modes, and
+     * neither answers {@code verb} nor expects an answer to it (see {@link Verb#isOneWayInPre40Dialect()}).
+     */
+    private static boolean isOneWayTo(InetAddressAndPort endpoint, Verb verb)
+    {
+        return verb.isOneWayInPre40Dialect() && MessagingService.instance().isDse6Node(endpoint);
     }
 
     private static boolean areTimeoutsAlwaysSupported()

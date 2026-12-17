@@ -78,6 +78,7 @@ import org.apache.cassandra.repair.state.CoordinatorState;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.ActiveRepairService.ParentRepairStatus;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tracing.TraceKeyspace;
@@ -318,6 +319,10 @@ public class RepairCoordinator implements Runnable, ProgressEventNotifier, Repai
     {
         state.phase.setup();
         ctx.repair().recordRepairStatus(state.cmd, ParentRepairStatus.IN_PROGRESS, ImmutableList.of());
+
+        String refusal = state.options.isIncremental() && !state.options.isPreview() ? ApacheUpgradePath.incrementalRepairRefusal() : null;
+        if (refusal != null)
+            throw new IllegalArgumentException(refusal);
 
         List<ColumnFamilyStore> columnFamilies = getColumnFamilies();
         String[] cfnames = columnFamilies.stream().map(cfs -> cfs.name).toArray(String[]::new);

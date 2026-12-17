@@ -72,6 +72,7 @@ import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.schema.Indexes;
 import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.schema.SchemaKeyspaceTables;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.auth.AuthKeyspace;
@@ -569,6 +570,57 @@ public class DirectoriesTest
         File dir = new File(tmpDir, "sub_dir");
         dir.tryCreateDirectories();
         Assert.assertTrue(Directories.verifyFullPermissions(dir));
+    }
+
+    @Test
+    public void testReadOnlyLocation()
+    {
+        TableMetadata cfm = CFM.iterator().next();
+        File readOnlyDir = new File(tempDataDir.parent(), tempDataDir.name() + "-readonly");
+        readOnlyDir.tryCreateDirectories();
+        try
+        {
+            DataDirectory readOnly = new DataDirectory(readOnlyDir, true);
+            Directories directories = new Directories(cfm, new DataDirectory[]{ readOnly, new DataDirectory(tempDataDir) });
+
+            // nothing is created or written in the read-only location, and listing doesn't need the table's directory there
+            File tableDir = new File(readOnlyDir, cfm.keyspace + File.pathSeparator() + cfm.name + '-' + cfm.id.toHexString());
+            assertFalse(tableDir.exists());
+            assertThat(directories.getWriteableLocations()).containsExactly(new DataDirectory(tempDataDir));
+            assertEquals(new DataDirectory(tempDataDir), directories.getWriteableLocation(0));
+            assertThat(directories.getWriteableLocationAsFile(0).toPath()).startsWith(tempDataDir.toPath());
+            assertThat(directories.sstableLister(Directories.OnTxnErr.THROW).listFiles()).containsExactlyInAnyOrderElementsOf(
+                new Directories(cfm, toDataDirectories(tempDataDir)).sstableLister(Directories.OnTxnErr.THROW).listFiles());
+
+            // the sstables there are read, and one loaded from that disk goes to a data directory
+            tableDir.tryCreateDirectories();
+            List<File> sstable = createFakeSSTable(tableDir, cfm.name, 7);
+            assertThat(directories.sstableLister(Directories.OnTxnErr.THROW).listFiles()).containsAll(sstable);
+            assertThat(directories.getWriteableLocationToLoadFile(sstable.get(0)).toPath()).startsWith(tempDataDir.toPath());
+
+            // the table of a legacy secondary index has no directory there either
+            TableMetadata.Builder builder = TableMetadata.builder(KS, "cf")
+                                                         .addPartitionKeyColumn("thekey", UTF8Type.instance)
+                                                         .addClusteringColumn("col", UTF8Type.instance);
+            IndexMetadata indexDef = IndexMetadata.fromIndexTargets(Collections.singletonList(new IndexTarget(ColumnIdentifier.getInterned("col", true), IndexTarget.Type.VALUES)),
+                                                                    "idx",
+                                                                    IndexMetadata.Kind.KEYS,
+                                                                    Collections.emptyMap());
+            TableMetadata indexCfm = CassandraIndex.indexCfsMetadata(builder.indexes(Indexes.of(indexDef)).build(), indexDef);
+            Directories indexDirectories = new Directories(indexCfm, new DataDirectory[]{ readOnly, new DataDirectory(tempDataDir) });
+            assertThat(indexDirectories.getWriteableLocationAsFile(0).toPath()).startsWith(tempDataDir.toPath());
+            assertThat(new File(readOnlyDir, KS).tryList(dir -> dir.name().startsWith("cf-"))).isEmpty();
+
+            // the tables of the local system keyspaces don't read there
+            DataDirectories dataDirectories = new DataDirectories(new File[]{ tempDataDir }, new File[]{ tempDataDir }, new File[]{ readOnlyDir });
+            assertThat(dataDirectories.getDataDirectoriesFor(cfm)).contains(readOnly);
+            assertThat(dataDirectories.getDataDirectoriesFor(SchemaKeyspace.metadata().tables.getNullable(SchemaKeyspaceTables.TABLES))).doesNotContain(readOnly);
+            assertThat(dataDirectories.getAllDirectories()).contains(readOnly);
+        }
+        finally
+        {
+            readOnlyDir.deleteRecursive();
+        }
     }
 
     @Test

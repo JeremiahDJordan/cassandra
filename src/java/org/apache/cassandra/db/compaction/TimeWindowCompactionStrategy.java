@@ -63,8 +63,13 @@ public class TimeWindowCompactionStrategy extends LegacyAbstractCompactionStrate
 
     public TimeWindowCompactionStrategy(CompactionStrategyFactory factory, Map<String, String> options)
     {
+        this(factory, options, new TimeWindowCompactionStrategyOptions(options));
+    }
+
+    protected TimeWindowCompactionStrategy(CompactionStrategyFactory factory, Map<String, String> options, TimeWindowCompactionStrategyOptions twcsOptions)
+    {
         super(factory, options);
-        this.twcsOptions = new TimeWindowCompactionStrategyOptions(options);
+        this.twcsOptions = twcsOptions;
         String[] tsOpts = { UNCHECKED_TOMBSTONE_COMPACTION_OPTION, TOMBSTONE_COMPACTION_INTERVAL_OPTION, TOMBSTONE_THRESHOLD_OPTION };
         if (Arrays.stream(tsOpts).map(options::get).filter(Objects::nonNull).anyMatch(v -> !v.equals("false")))
         {

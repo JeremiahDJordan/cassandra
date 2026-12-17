@@ -255,6 +255,34 @@ public class GcCompactionTest extends CQLTester
     }
 
     @Test
+    public void testGarbageCollectSplitsAtUCSShards() throws Throwable
+    {
+        createTable("CREATE TABLE %s(" +
+                    "  key int," +
+                    "  column int," +
+                    "  data int," +
+                    "  PRIMARY KEY ((key), column)" +
+                    ") WITH compaction = { 'class' : 'SizeTieredCompactionStrategy' };");
+
+        for (int i = 0; i < 100; ++i)
+            execute("INSERT INTO %s (key, column, data) VALUES (?, ?, ?)", i, 0, i);
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        flush();
+        assertEquals(1, cfs.getLiveSSTables().size());
+
+        execute("ALTER TABLE %s WITH compaction = { 'class' : 'UnifiedCompactionStrategy', 'base_shard_count' : '4', 'min_sstable_size' : '0B' };");
+        cfs.disableAutoCompaction();
+
+        CompactionManager.AllSSTableOpStatus status = CompactionManager.instance.performGarbageCollection(cfs, TombstoneOption.ROW, 1);
+        assertEquals(CompactionManager.AllSSTableOpStatus.SUCCESSFUL, status);
+
+        assertEquals(4, cfs.getLiveSSTables().size());
+        assertEquals(100, cfs.getLiveSSTables().stream().mapToInt(this::countRows).sum());
+    }
+
+    @Test
     public void testGarbageCollectOrder() throws Throwable
     {
         // partition-level deletions, 0 gc_grace

@@ -32,6 +32,7 @@ import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.functions.types.utils.Bytes;
 import org.apache.cassandra.cql3.statements.PropertyDefinitions;
+import org.apache.cassandra.db.compaction.TimeWindowCompactionStrategyOptions;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
@@ -61,7 +62,7 @@ public final class TableAttributes extends PropertyDefinitions
         "dse_edge_label_property"
     );
 
-    private static final Set<String> UNSUPPORTED_DSE_COMPACTION_STRATEGIES = ImmutableSet.of(
+    private static final Set<String> DSE_COMPACTION_STRATEGIES = ImmutableSet.of(
         "org.apache.cassandra.db.compaction.TieredCompactionStrategy",
         "TieredCompactionStrategy",
         "org.apache.cassandra.db.compaction.MemoryOnlyStrategy",
@@ -93,6 +94,13 @@ public final class TableAttributes extends PropertyDefinitions
                                                  + "; set storage_compatibility_mode to UPGRADING or NONE");
         }
 
+        // DataStax 4.0 nodes, which share a cluster with nodes in HCD_1, don't have them
+        if (hasOption(Option.COMPACTION) && !hasUnsupportedDseCompaction()
+            && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1
+            && DSE_COMPACTION_STRATEGIES.contains(getMap(Option.COMPACTION).get(CompactionParams.Option.CLASS.toString())))
+            throw new ConfigurationException(getMap(Option.COMPACTION).get(CompactionParams.Option.CLASS.toString())
+                                             + " is not supported while storage_compatibility_mode is HCD_1; set storage_compatibility_mode to UPGRADING or NONE");
+
         build(TableParams.builder(keyspace)).validate();
     }
 
@@ -117,7 +125,25 @@ public final class TableAttributes extends PropertyDefinitions
     {
         if (getId() != null)
             throw new ConfigurationException("Cannot alter table id.");
+        checkNoNewDseStrategy(previous.compaction);
         return build(previous.unbuild());
+    }
+
+    /**
+     * Throws if these attributes name a compaction strategy that only the tables DSE created with it use, unless
+     * {@code current}, the table's compaction or null for a new table, is that strategy, or DSE's split_during_flush
+     * option in a compaction this release doesn't replace with the default.
+     */
+    void checkNoNewDseStrategy(CompactionParams current)
+    {
+        if (!hasOption(Option.COMPACTION) || hasUnsupportedDseCompaction())
+            return;
+        Map<String, String> compaction = getMap(Option.COMPACTION);
+        if (compaction.containsKey(TimeWindowCompactionStrategyOptions.SPLIT_DURING_FLUSH_KEY))
+            throw new ConfigurationException(String.format("%s is a DSE option, which this release ignores in the tables DSE created with it",
+                                                           TimeWindowCompactionStrategyOptions.SPLIT_DURING_FLUSH_KEY));
+        CompactionParams.checkNoNewDseStrategy(compaction.get(CompactionParams.Option.CLASS.toString()), current);
+        CompactionParams.validateOptionsForChange(compaction);
     }
 
     public TableId getId() throws ConfigurationException
@@ -153,12 +179,24 @@ public final class TableAttributes extends PropertyDefinitions
         {
             Map<String, String> compactionOptions = getMap(Option.COMPACTION);
             String strategy = compactionOptions.get(CompactionParams.Option.CLASS.toString());
-            return UNSUPPORTED_DSE_COMPACTION_STRATEGIES.contains(strategy);
+            return !DatabaseDescriptor.isDseTableFeaturesEnabled() && DSE_COMPACTION_STRATEGIES.contains(strategy);
         }
         else
         {
             return false;
         }
+    }
+
+    /**
+     * The client warning for a DSE compaction strategy {@link #hasUnsupportedDseCompaction()} replaces.
+     */
+    String unsupportedDseCompactionWarning()
+    {
+        String strategy = getMap(Option.COMPACTION).get(CompactionParams.Option.CLASS.toString());
+        return String.format("The given compaction strategy (%s) is not supported. ", strategy) +
+               "The compaction strategy parameter was overridden with the default " +
+               String.format("(%s). ", CompactionParams.defaultCompaction().klass().getCanonicalName()) +
+               "Inspect your schema and adjust other table properties if needed.";
     }
 
     private TableParams build(TableParams.Builder builder)

@@ -333,7 +333,7 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
      */
     static int pre40HandshakeVersion(int version)
     {
-        return version == VERSION_3014 && DatabaseDescriptor.getStorageCompatibilityMode().isDse() ? VERSION_40 : version;
+        return isDse6Version(version) ? VERSION_40 : version;
     }
 
     private static int currentVersion()
@@ -654,6 +654,23 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         }
 
         outboundSink.accept(message, to, specifyConnection);
+    }
+
+    /**
+     * Whether a peer at {@code version} is a DSE 6 node: this node runs in DSE_6_8 or DSE_6_9, and the version is before
+     * 4.0.
+     */
+    public static boolean isDse6Version(int version)
+    {
+        return version < VERSION_40 && DatabaseDescriptor.getStorageCompatibilityMode().isDse();
+    }
+
+    /**
+     * Whether {@code peer} is a DSE 6 node (see {@link #isDse6Version}); a peer of unknown version isn't.
+     */
+    public boolean isDse6Node(InetAddressAndPort peer)
+    {
+        return isDse6Version(versions.get(peer));
     }
 
     private void doSend(Message message, InetAddressAndPort to, ConnectionType specifyConnection)

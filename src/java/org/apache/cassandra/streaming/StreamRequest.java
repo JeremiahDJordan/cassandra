@@ -20,6 +20,7 @@ package org.apache.cassandra.streaming;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 
@@ -35,6 +36,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.net.MessagingService;
 
 import static org.apache.cassandra.locator.InetAddressAndPort.Serializer.inetAddressAndPortSerializer;
 
@@ -80,6 +82,15 @@ public class StreamRequest
         public void serialize(StreamRequest request, DataOutputPlus out, int version) throws IOException
         {
             out.writeUTF(request.keyspace);
+            if (version < MessagingService.VERSION_40)
+            {
+                // DSE 6's layout: the full ranges, then the tables
+                serializeReplicas(request.full, out, version);
+                out.writeInt(request.columnFamilies.size());
+                for (String cf : request.columnFamilies)
+                    out.writeUTF(cf);
+                return;
+            }
             out.writeInt(request.columnFamilies.size());
 
             inetAddressAndPortSerializer.serialize(request.full.endpoint(), out, version);
@@ -105,6 +116,16 @@ public class StreamRequest
         public StreamRequest deserialize(DataInputPlus in, int version) throws IOException
         {
             String keyspace = in.readUTF();
+            if (version < MessagingService.VERSION_40)
+            {
+                // the ranges of DSE 6, which streams only full replicas, at no particular endpoint, as for repair
+                RangesAtEndpoint full = deserializeReplicas(in, version, RangesAtEndpoint.toDummyList(Collections.emptyList()).endpoint(), true);
+                int count = in.readInt();
+                List<String> columnFamilies = new ArrayList<>(count);
+                for (int i = 0; i < count; i++)
+                    columnFamilies.add(in.readUTF());
+                return new StreamRequest(keyspace, full, RangesAtEndpoint.empty(full.endpoint()), columnFamilies);
+            }
             int cfCount = in.readInt();
             InetAddressAndPort endpoint = inetAddressAndPortSerializer.deserialize(in, version);
 
@@ -137,6 +158,13 @@ public class StreamRequest
         public long serializedSize(StreamRequest request, int version)
         {
             long size = TypeSizes.sizeof(request.keyspace);
+            if (version < MessagingService.VERSION_40)
+            {
+                size += replicasSerializedSize(request.full, version) + TypeSizes.sizeof(request.columnFamilies.size());
+                for (String cf : request.columnFamilies)
+                    size += TypeSizes.sizeof(cf);
+                return size;
+            }
             size += TypeSizes.sizeof(request.columnFamilies.size());
             size += inetAddressAndPortSerializer.serializedSize(request.full.endpoint(), version);
             size += replicasSerializedSize(request.full, version);

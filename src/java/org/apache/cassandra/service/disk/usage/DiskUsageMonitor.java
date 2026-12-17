@@ -208,6 +208,8 @@ public class DiskUsageMonitor
         {
             for (Directories.DataDirectory dir : Directories.dataDirectories.getAllDirectories())
             {
+                if (dir.readOnly)
+                    continue;
                 FileStore store = Files.getFileStore(dir.location.toPath());
                 directories.put(store, dir);
             }

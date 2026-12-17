@@ -49,6 +49,7 @@ import javax.management.JMX;
 import javax.management.MBeanServerConnection;
 import javax.management.MalformedObjectNameException;
 import javax.management.ObjectName;
+import javax.management.ReflectionException;
 import javax.management.openmbean.CompositeData;
 import javax.management.openmbean.OpenDataException;
 import javax.management.openmbean.TabularData;
@@ -515,6 +516,23 @@ public class NodeProbe implements AutoCloseable
     public void relocateSSTables(int jobs, String keyspace, String[] cfnames) throws IOException, ExecutionException, InterruptedException
     {
         ssProxy.relocateSSTables(jobs, keyspace, cfnames);
+    }
+
+    /**
+     * @return what {@link StorageServiceMBean#relocationSpace} returns, or null from a node without that operation
+     */
+    public List<String> relocationSpace(boolean failIfShort, List<String> keyspaces, String[] cfnames) throws IOException
+    {
+        try
+        {
+            return ssProxy.relocationSpace(failIfShort, keyspaces.toArray(new String[0]), cfnames);
+        }
+        catch (UndeclaredThrowableException e)
+        {
+            if (e.getCause() instanceof ReflectionException)
+                return null;
+            throw e;
+        }
     }
 
     /**

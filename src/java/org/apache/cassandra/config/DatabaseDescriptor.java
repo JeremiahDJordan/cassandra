@@ -35,6 +35,8 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -68,6 +70,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.datastax.bdp.cassandra.db.tiered.TieredStorageConfigurations;
 import com.googlecode.concurrenttrees.common.Iterables;
 import org.apache.cassandra.audit.AuditLogOptions;
 import org.apache.cassandra.auth.AllowAllInternodeAuthenticator;
@@ -208,6 +211,7 @@ public class DatabaseDescriptor
     private static long preparedStatementsCacheSizeInMiB;
     
     private static File[] dataDirectories = new File[0];
+    private static File[] extraDataDirectories = new File[0];
     private static File localSystemDataFileDirectory;
     private static File commitlogDirectory;
     private static File hintsDirectory;
@@ -2117,6 +2121,8 @@ public class DatabaseDescriptor
                 cdcRawDirectory = StorageProvider.instance.createDirectory(conf.cdc_raw_directory, StorageProvider.DirectoryType.CDC);
             }
 
+            setExtraDataFileLocations(TieredStorageConfigurations.init(conf.tiered_storage_options));
+
             boolean created = maybeCreateHeapDumpPath();
             if (!created && conf.dump_heap_on_uncaught_exception)
             {
@@ -2986,16 +2992,67 @@ public class DatabaseDescriptor
      */
     public static File[] getAllDataFileLocations()
     {
+        return ArrayUtils.addAll(getDataFileLocations(), extraDataDirectories);
+    }
+
+    private static File[] getDataFileLocations()
+    {
         if (!useSpecificLocationForLocalSystemData())
             return dataDirectories;
 
         return ArrayUtils.addFirst(dataDirectories, localSystemDataFileDirectory);
     }
 
+    /**
+     * Returns the directories, other than the data directories, where the compaction strategies of some tables put
+     * their data files. Every table reads data files there, but nothing else writes there.
+     */
+    public static File[] getExtraDataFileLocations()
+    {
+        return extraDataDirectories;
+    }
+
     @VisibleForTesting
     public static void setDataDirectories(File[] newDataDirectories)
     {
         dataDirectories = newDataDirectories;
+    }
+
+    /**
+     * Sets the extra data file locations, leaving out duplicates and those that are data directories. Refuses one that
+     * contains or is in a data directory or another extra location, or is, contains or is in another directory of the
+     * node.
+     */
+    public static void setExtraDataFileLocations(File[] directories)
+    {
+        Set<File> dataLocations = new HashSet<>();
+        for (File directory : dataDirectories)
+            dataLocations.add(directory.toCanonical());
+        List<File> others = new ArrayList<>();
+        for (File directory : getDataFileLocations())
+            others.add(directory.toCanonical());
+        for (File other : new File[]{ commitlogDirectory, hintsDirectory, savedCachesDirectory, metadataDirectory, cdcRawDirectory })
+        {
+            if (other != null)
+                others.add(other.toCanonical());
+        }
+        Set<File> canonical = new LinkedHashSet<>();
+        for (File directory : directories)
+            canonical.add(directory.toCanonical());
+        List<File> extras = new ArrayList<>();
+        for (File directory : canonical)
+        {
+            if (dataLocations.contains(directory))
+                continue;
+            for (File other : others)
+            {
+                if (directory.toPath().startsWith(other.toPath()) || other.toPath().startsWith(directory.toPath()))
+                    throw new ConfigurationException(String.format("The data location %s can't be, contain or be in %s", directory, other), false);
+            }
+            extras.add(directory);
+            others.add(directory);
+        }
+        extraDataDirectories = extras.toArray(new File[0]);
     }
 
     /**
@@ -5342,6 +5399,17 @@ public class DatabaseDescriptor
             logger.info("Setting streaming_slow_events_log to " + value);
             conf.streaming_slow_events_log_timeout = next;
         }
+    }
+
+    public static boolean isDseTableFeaturesEnabled()
+    {
+        return conf.dse_table_features_enabled;
+    }
+
+    @VisibleForTesting
+    public static void setDseTableFeaturesEnabled(boolean enabled)
+    {
+        conf.dse_table_features_enabled = enabled;
     }
 
     public static boolean isUUIDSSTableIdentifiersEnabled()

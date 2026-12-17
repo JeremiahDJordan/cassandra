@@ -175,12 +175,22 @@ public class DseModeReadDigestTest extends CQLTester
         return dataResponse ? command : command.copyAsDigestQuery();
     }
 
+    // in NONE: this JVM writes the sstable format of the mode it started in, which a DSE mode doesn't import
     private void reopenSSTables()
     {
         LifecycleTransaction.waitForDeletions();
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         cfs.clearUnsafe();
-        cfs.loadNewSSTables();
+        StorageCompatibilityMode current = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        try
+        {
+            cfs.loadNewSSTables();
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(current);
+        }
     }
 
     /**

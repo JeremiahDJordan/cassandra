@@ -45,6 +45,7 @@ import com.google.common.collect.Lists;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.DiskBoundaries;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
@@ -137,6 +138,7 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
     @SuppressWarnings("thread-safe")
     private volatile CompactionParams metadataParams;
     private volatile boolean supportsEarlyOpen;
+    private volatile boolean choosesSSTableLocations;
     private volatile int fanout;
     private volatile long maxSSTableSizeBytes;
     private volatile String name;
@@ -318,6 +320,7 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
             }
             holders.forEach(AbstractStrategyHolder::startup);
             supportsEarlyOpen = repaired.first().supportsEarlyOpen();
+            choosesSSTableLocations = repaired.first().choosesSSTableLocations();
             maxSSTableSizeBytes = repaired.first().getMaxSSTableBytes();
             name = repaired.first().getName();
         }
@@ -1240,6 +1243,18 @@ public class CompactionStrategyManager implements CompactionStrategyContainer
     public boolean supportsEarlyOpen()
     {
         return supportsEarlyOpen;
+    }
+
+    @Override
+    public boolean choosesSSTableLocations()
+    {
+        return choosesSSTableLocations;
+    }
+
+    @Override
+    public Directories getDirectoriesForRewrite(CompactionSSTable sstable)
+    {
+        return getCompactionStrategyFor(sstable).getDirectoriesForRewrite(sstable);
     }
 
     @Override

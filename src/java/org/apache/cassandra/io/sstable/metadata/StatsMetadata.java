@@ -202,36 +202,20 @@ public class StatsMetadata extends MetadataComponent
 
     public StatsMetadata mutateLevel(int newLevel)
     {
-        return new StatsMetadata(estimatedPartitionSize,
-                                 estimatedCellPerPartitionCount,
-                                 commitLogIntervals,
-                                 minTimestamp,
-                                 maxTimestamp,
-                                 minLocalDeletionTime,
-                                 maxLocalDeletionTime,
-                                 minTTL,
-                                 maxTTL,
-                                 compressionRatio,
-                                 estimatedTombstoneDropTime,
-                                 newLevel,
-                                 clusteringTypes,
-                                 coveredClustering,
-                                 hasLegacyCounterShards,
-                                 repairedAt,
-                                 totalColumnsSet,
-                                 totalRows,
-                                 tokenSpaceCoverage,
-                                 originatingHostId,
-                                 pendingRepair,
-                                 isTransient,
-                                 hasPartitionLevelDeletions,
-                                 firstKey,
-                                 lastKey,
-                                 maxColumnValueLengths,
-                                 zeroCopyMetadata);
+        return copy(newLevel, repairedAt, pendingRepair, isTransient, zeroCopyMetadata);
     }
 
     public StatsMetadata mutateRepairedMetadata(long newRepairedAt, TimeUUID newPendingRepair, boolean newIsTransient)
+    {
+        return copy(sstableLevel, newRepairedAt, newPendingRepair, newIsTransient, zeroCopyMetadata);
+    }
+
+    public StatsMetadata mutateZeroCopyMetadata(ZeroCopyMetadata newZeroCopyMetadata)
+    {
+        return copy(sstableLevel, repairedAt, pendingRepair, isTransient, newZeroCopyMetadata);
+    }
+
+    private StatsMetadata copy(int sstableLevel, long repairedAt, TimeUUID pendingRepair, boolean isTransient, ZeroCopyMetadata zeroCopyMetadata)
     {
         return new StatsMetadata(estimatedPartitionSize,
                                  estimatedCellPerPartitionCount,
@@ -248,13 +232,13 @@ public class StatsMetadata extends MetadataComponent
                                  clusteringTypes,
                                  coveredClustering,
                                  hasLegacyCounterShards,
-                                 newRepairedAt,
+                                 repairedAt,
                                  totalColumnsSet,
                                  totalRows,
                                  tokenSpaceCoverage,
                                  originatingHostId,
-                                 newPendingRepair,
-                                 newIsTransient,
+                                 pendingRepair,
+                                 isTransient,
                                  hasPartitionLevelDeletions,
                                  firstKey,
                                  lastKey,

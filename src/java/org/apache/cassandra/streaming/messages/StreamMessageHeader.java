@@ -25,7 +25,9 @@ import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.streaming.StreamSession;
 import org.apache.cassandra.utils.TimeUUID;
 
@@ -113,6 +115,9 @@ public class StreamMessageHeader
             out.writeBoolean(header.sendByFollower);
             out.writeInt(header.sessionIndex);
             out.writeInt(header.sequenceNumber);
+            // DSE 6 sends the repair info with the stream's own header (see CassandraStreamHeader)
+            if (version < MessagingService.VERSION_40)
+                return;
             out.writeLong(header.repairedAt);
             out.writeBoolean(header.pendingRepair != null);
             if (header.pendingRepair != null)
@@ -129,6 +134,8 @@ public class StreamMessageHeader
             boolean sendByFollower = in.readBoolean();
             int sessionIndex = in.readInt();
             int sequenceNumber = in.readInt();
+            if (version < MessagingService.VERSION_40)
+                return new StreamMessageHeader(tableId, sender, planId, sendByFollower, sessionIndex, sequenceNumber, ActiveRepairService.UNREPAIRED_SSTABLE, null);
             long repairedAt = in.readLong();
             TimeUUID pendingRepair = in.readBoolean() ? TimeUUID.deserialize(in) : null;
 
@@ -143,6 +150,8 @@ public class StreamMessageHeader
             size += TypeSizes.sizeof(header.sendByFollower);
             size += TypeSizes.sizeof(header.sessionIndex);
             size += TypeSizes.sizeof(header.sequenceNumber);
+            if (version < MessagingService.VERSION_40)
+                return size;
             size += TypeSizes.sizeof(header.repairedAt);
             size += TypeSizes.sizeof(header.pendingRepair != null);
             size += header.pendingRepair != null ? TimeUUID.sizeInBytes() : 0;

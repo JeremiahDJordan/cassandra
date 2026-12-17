@@ -669,6 +669,12 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
 
             return keyspace.withSwapped(keyspace.tables.withSwapped(builder.build()));
         }
+
+        @Override
+        Set<String> clientWarnings(KeyspacesDiff diff)
+        {
+            return attrs.hasUnsupportedDseCompaction() ? ImmutableSet.of(attrs.unsupportedDseCompactionWarning()) : ImmutableSet.of();
+        }
     }
 
 

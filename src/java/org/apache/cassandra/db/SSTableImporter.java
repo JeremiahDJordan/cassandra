@@ -24,10 +24,12 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableSet;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -41,6 +43,7 @@ import org.apache.cassandra.index.TargetParser;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.compress.CompressionMetadataReaderType;
 import org.apache.cassandra.io.sstable.ApacheReadability;
 import org.apache.cassandra.io.sstable.Component;
@@ -53,7 +56,9 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.SchemaCompatibility;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.StorageService;
@@ -65,6 +70,10 @@ import org.apache.cassandra.utils.concurrent.Refs;
 public class SSTableImporter
 {
     private static final Logger logger = LoggerFactory.getLogger(ColumnFamilyStore.class);
+
+    // the SAI versions DSE 6.8 and 6.9 read, which they name without a build generation
+    private static final Set<Version> DSE_6_8_SAI_VERSIONS = ImmutableSet.of(Version.AA);
+    private static final Set<Version> DSE_6_9_SAI_VERSIONS = ImmutableSet.of(Version.AA, Version.BA, Version.CA);
 
     private final ColumnFamilyStore cfs;
 
@@ -106,6 +115,19 @@ public class SSTableImporter
         for (SSTableReader sstable : cfs.getSSTables(SSTableSet.CANONICAL))
             currentDescriptors.add(sstable.descriptor);
         List<String> failedDirectories = new ArrayList<>();
+
+        // in a DSE mode, the whole import fails before loading anything if DSE can't read one of its sstables
+        if (DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+        {
+            for (Pair<Directories.SSTableLister, String> listerPair : listers)
+            {
+                for (Map.Entry<Descriptor, Set<Component>> entry : listerPair.left.list(true).entrySet())
+                {
+                    if (!currentDescriptors.contains(entry.getKey()))
+                        checkDseReadable(entry.getKey(), entry.getValue());
+                }
+            }
+        }
 
         // verify first to avoid starting to copy sstables to the data directories and then have to abort.
         boolean cassandra5Mode = DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_5;
@@ -429,6 +451,43 @@ public class SSTableImporter
             // no logging here as for moveSSTablesBack case above as logging is done in delete method
             movedSSTable.newDescriptor.getFormat().delete(movedSSTable.newDescriptor);
         }
+    }
+
+    /**
+     * Throws if the DSE release of this node's DSE mode can't read the sstable of {@code descriptor}, with its SAI
+     * components: the node couldn't go back to that release once the sstable is imported.
+     */
+    private void checkDseReadable(Descriptor descriptor, Set<Component> components)
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        List<String> unreadable = new ArrayList<>();
+        if (descriptor.version.isNewerThanStorageCompatibilityMode())
+            unreadable.add(descriptor.version.format.name() + " version " + descriptor.version.version);
+        String checksum = ApacheReadability.checksumProblem(components);
+        if (checksum != null)
+            unreadable.add(checksum);
+        CompressionParams compression = null;
+        try
+        {
+            compression = CompressionInfoComponent.readCompressionParamsIfExists(descriptor, CompressionMetadataReaderType.READ_TIME);
+        }
+        catch (RuntimeException e)
+        {
+            unreadable.add("compression info: " + e.getMessage());
+        }
+        if (compression != null)
+            unreadable.addAll(SchemaCompatibility.compressionIncompatibilities(SchemaCompatibility.Target.dse(mode), "compression", compression));
+        Set<Version> saiVersions = mode == StorageCompatibilityMode.DSE_6_8 ? DSE_6_8_SAI_VERSIONS : DSE_6_9_SAI_VERSIONS;
+        for (Component component : components)
+        {
+            Optional<Version.ParsedFileName> sai = Version.tryParseFileName(component.name);
+            if (Version.isApacheComponentFileName(component.name)
+                || sai.isPresent() && (!saiVersions.contains(sai.get().buildId.version()) || sai.get().buildId.generation() != 0))
+                unreadable.add("SAI component " + component.name);
+        }
+        if (!unreadable.isEmpty())
+            throw new IllegalStateException(String.format("storage_compatibility_mode %s doesn't import %s, which the DSE release of the mode can't read: %s",
+                                                          mode, descriptor, String.join("; ", unreadable)));
     }
 
     /**

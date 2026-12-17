@@ -39,20 +39,16 @@ public class PrepareSynMessage extends StreamMessage
             for (int i = 0; i < numRequests; i++)
                 message.requests.add(StreamRequest.serializer.deserialize(input, version));
             // summaries
-            int numSummaries = input.readInt();
-            for (int i = 0; i < numSummaries; i++)
-                message.summaries.add(StreamSummary.serializer.deserialize(input, version));
+            StreamSummary.deserializeForPrepare(input, version, message.summaries);
             return message;
         }
 
         public long serializedSize(PrepareSynMessage message, int version)
         {
-            long size = 4 + 4; // count of requests and count of summaries
+            long size = 4; // count of requests
             for (StreamRequest request : message.requests)
                 size += StreamRequest.serializer.serializedSize(request, version);
-            for (StreamSummary summary : message.summaries)
-                size += StreamSummary.serializer.serializedSize(summary, version);
-            return size;
+            return size + StreamSummary.serializedSizeForPrepare(message.summaries, version);
         }
 
         public void serialize(PrepareSynMessage message, StreamingDataOutputPlus out, int version, StreamSession session) throws IOException
@@ -62,9 +58,7 @@ public class PrepareSynMessage extends StreamMessage
             for (StreamRequest request : message.requests)
                 StreamRequest.serializer.serialize(request, out, version);
             // summaries
-            out.writeInt(message.summaries.size());
-            for (StreamSummary summary : message.summaries)
-                StreamSummary.serializer.serialize(summary, out, version);
+            StreamSummary.serializeForPrepare(message.summaries, out, version);
         }
     };
 

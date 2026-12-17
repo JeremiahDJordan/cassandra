@@ -28,7 +28,13 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.db.compaction.DateTieredCompactionStrategy;
+import org.apache.cassandra.db.compaction.MemoryOnlyStrategy;
+import org.apache.cassandra.db.compaction.TieredCompactionStrategy;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.index.NoopIndex;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.ApacheUpgradePath;
@@ -194,6 +200,29 @@ public class DseSchemaCompatibilityTest extends CQLTester
         schemaChange(change);
     }
 
+    @Test
+    public void testDseTableSettings()
+    {
+        // as DSE stores them
+        assertDseIncompatibilities(table().compaction(CompactionParams.create(DateTieredCompactionStrategy.class, ImmutableMap.of("max_window_size_seconds", "3600"))));
+        assertDseIncompatibilities(table().compaction(CompactionParams.create(MemoryOnlyStrategy.class, ImmutableMap.of("mos_min_threshold", "4"))));
+        assertDseIncompatibilities(tiered("TimeWindowStorageStrategy", "compaction_window_unit", "HOURS"));
+        assertDseIncompatibilities(tiered("DateTieredStorageStrategy", "base_time_seconds", "60"));
+        assertDseIncompatibilities(table().compaction(CompactionParams.twcs(ImmutableMap.of("split_during_flush", "true"))));
+        assertDseIncompatibilities(table().indexes(Indexes.of(customIndex("sasi", ImmutableMap.of("class_name", NoopIndex.DSE_SASI_INDEX, "target", "v")),
+                                                              customIndex("config", ImmutableMap.of("class_name", NoopIndex.DSE_CONFIG_ONLY_INDEX)),
+                                                              customIndex("search", ImmutableMap.of("class_name", "com.datastax.bdp.search.solr.Cql3SolrSecondaryIndex", "target", "v")))));
+        // options of this release that DSE doesn't have
+        assertDseIncompatibilities(table().compaction(CompactionParams.create(DateTieredCompactionStrategy.class, ImmutableMap.of("log", "all"))),
+                                   "table dse_settings.t: compaction option 'log' of DateTieredCompactionStrategy");
+        assertDseIncompatibilities(table().compaction(CompactionParams.create(MemoryOnlyStrategy.class, ImmutableMap.of("log", "all"))),
+                                   "table dse_settings.t: compaction option 'log' of MemoryOnlyStrategy");
+        assertDseIncompatibilities(tiered("TimeWindowStorageStrategy", "enabled", "true"),
+                                   "table dse_settings.t: compaction option 'enabled' of TieredCompactionStrategy");
+        assertDseIncompatibilities(tiered("DateTieredStorageStrategy", "bucket_low", "0.5"),
+                                   "table dse_settings.t: compaction option 'bucket_low' of TieredCompactionStrategy");
+    }
+
     /**
      * Asserts that each statement is refused, naming what {@code release} doesn't support.
      */
@@ -202,6 +231,43 @@ public class DseSchemaCompatibilityTest extends CQLTester
         statements.forEach((statement, refused) -> assertThatThrownBy(() -> schemaChange(statement)).as(statement)
                                                                                                     .hasMessageStartingWith("Refused in " + mode + ", as " + release + " doesn't support: ")
                                                                                                     .hasMessageContaining(refused));
+    }
+
+    /**
+     * Asserts that both DSE releases find {@code incompatibilities} in an ALTER TABLE of the table {@code table} builds.
+     */
+    private static void assertDseIncompatibilities(TableMetadata.Builder table, String... incompatibilities)
+    {
+        TableMetadata before = table.build();
+        Keyspaces altered = keyspace(before.unbuild().comment("altered").build());
+        for (SchemaCompatibility.Target target : new SchemaCompatibility.Target[]{ SchemaCompatibility.Target.DSE_6_8, SchemaCompatibility.Target.DSE_6_9 })
+            assertThat(SchemaCompatibility.incompatibilities(target, keyspace(before), altered)).as(target.toString()).containsExactly(incompatibilities);
+    }
+
+    private static Keyspaces keyspace(TableMetadata table)
+    {
+        return Keyspaces.of(KeyspaceMetadata.create("dse_settings", KeyspaceParams.simple(1), Tables.of(table)));
+    }
+
+    private static IndexMetadata customIndex(String name, Map<String, String> options)
+    {
+        return IndexMetadata.fromSchemaMetadata(name, IndexMetadata.Kind.CUSTOM, options);
+    }
+
+    private static TableMetadata.Builder tiered(String tieringStrategy, String option, String value)
+    {
+        return table().compaction(CompactionParams.create(TieredCompactionStrategy.class, ImmutableMap.of("tiering_strategy", tieringStrategy,
+                                                                                                          "config", "strategy1",
+                                                                                                          "max_tier_ages", "3600",
+                                                                                                          option, value)));
+    }
+
+    private static TableMetadata.Builder table()
+    {
+        return TableMetadata.builder("dse_settings", "t")
+                            .addPartitionKeyColumn("k", Int32Type.instance)
+                            .addRegularColumn("v", UTF8Type.instance)
+                            .compaction(CompactionParams.stcs(ImmutableMap.of()));
     }
 
     /**

@@ -194,6 +194,19 @@ public abstract class AbstractCompactionTask
         }
     }
 
+    /**
+     * Gives up this task, which hasn't started, to a task that runs its transaction instead, such as one that wraps it.
+     *
+     * @return false if this task was rejected, which closed its transaction
+     */
+    boolean handOver()
+    {
+        if (!executionState.compareAndSet(ExecutionState.CREATED, ExecutionState.COMPLETE))
+            return false;
+        CompactionManager.instance.active.removeTaskFromScheduled(this);
+        return true;
+    }
+
     public void cancelledOnStart()
     {
         // Called when the task starts after being cancelled. Normally nothing to do, overridden by tests.

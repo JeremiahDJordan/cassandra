@@ -33,6 +33,7 @@ import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -112,6 +113,7 @@ import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.Config.PaxosStatePurging;
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DseModeChecks;
 import org.apache.cassandra.config.DurationSpec;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -187,6 +189,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.repair.RepairCoordinator;
 import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.nodes.DseTruncationRecords;
+import org.apache.cassandra.nodes.IPeerInfo;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.repair.autorepair.AutoRepairUtils;
 import org.apache.cassandra.repair.messages.RepairOption;
@@ -221,6 +224,7 @@ import org.apache.cassandra.streaming.StreamState;
 import org.apache.cassandra.tracing.TraceKeyspace;
 import org.apache.cassandra.transport.ClientResourceLimits;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
@@ -228,6 +232,7 @@ import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MBeanWrapper;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.WrappedRunnable;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -1216,6 +1221,11 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     {
         if (!joined)
         {
+            if (replacing)
+                DseModeChecks.refuseStartInDseMode("Replacing a node");
+            else if (shouldBootstrap())
+                DseModeChecks.refuseStartInDseMode("Bootstrap");
+            seedDsePeerVersions();
             Map<ApplicationState, VersionedValue> appStates = new EnumMap<>(ApplicationState.class);
 
             if (SystemKeyspace.wasDecommissioned())
@@ -1610,6 +1620,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public void rebuild(String sourceDc, String keyspace, String tokens, String specificSources, boolean excludeLocalDatacenterNodes)
     {
+        DseModeChecks.refuseInDseMode("Rebuild", DseModeChecks.STREAMS_ONLY_FOR_REPAIR);
         // fail if source DC is local and --exclude-local-dc is set
         if (sourceDc != null && sourceDc.equals(DatabaseDescriptor.getLocalDataCenter()) && excludeLocalDatacenterNodes)
         {
@@ -3026,6 +3037,29 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         IndexStatusManager.instance.receivePeerIndexStatus(endpoint, versionedValue);
     }
 
+    /**
+     * In a DSE mode, takes the saved peers whose release is the mode's DSE release, as DSE gossips it (4.0.0.6866 for
+     * DSE 6.8.66), for nodes that speak the 3.0.14 dialect, so that this node doesn't first try its own handshake with
+     * them, which DSE logs as an error. A peer that runs this release since answers in the dialect too, until its
+     * gossiped version replaces this one.
+     */
+    @VisibleForTesting
+    static void seedDsePeerVersions()
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        if (!mode.isDse())
+            return;
+        String dseRelease = "4.0.0." + mode.dseRelease.replace(".", "");
+        for (Iterator<IPeerInfo> iter = Nodes.peers().get().iterator(); iter.hasNext(); )
+        {
+            IPeerInfo peer = iter.next();
+            CassandraVersion release = peer.getReleaseVersion();
+            InetAddressAndPort endpoint = peer.getPeerAddressAndPort();
+            if (release != null && release.toString().startsWith(dseRelease) && !MessagingService.instance().versions.knows(endpoint))
+                MessagingService.instance().versions.set(endpoint, MessagingService.VERSION_3014);
+        }
+    }
+
     private void updateNetVersion(InetAddressAndPort endpoint, VersionedValue value)
     {
         try
@@ -4357,6 +4391,28 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public int relocateSSTables(int jobs, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
     {
+        relocationSpace(true, new String[]{ keyspaceName }, tableNames);
+        return relocate(jobs, keyspaceName, tableNames);
+    }
+
+    @Override
+    public List<String> relocationSpace(boolean failIfShort, String[] keyspaceNames, String... tableNames) throws IOException
+    {
+        Map<File, Long> writeSizes = new HashMap<>();
+        for (String keyspaceName : keyspaceNames)
+        {
+            for (ColumnFamilyStore cfs : getValidColumnFamilies(false, false, keyspaceName, tableNames))
+                CompactionManager.relocationWriteSizes(cfs).forEach((directory, size) -> writeSizes.merge(directory, size, Long::sum));
+        }
+        List<String> shortfalls = new ArrayList<>();
+        List<String> space = CompactionManager.relocationSpace(writeSizes, shortfalls);
+        if (failIfShort && !shortfalls.isEmpty())
+            throw new IllegalStateException("Not enough space to relocate the sstables of " + String.join(", ", keyspaceNames) + ", nothing was relocated: " + String.join("; ", shortfalls));
+        return space;
+    }
+
+    private int relocate(int jobs, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
+    {
         CompactionManager.AllSSTableOpStatus status = CompactionManager.AllSSTableOpStatus.SUCCESSFUL;
         logger.info("Starting {} on {}.{}", OperationType.RELOCATE, keyspaceName, Arrays.toString(tableNames));
         for (ColumnFamilyStore cfs : getValidColumnFamilies(false, false, keyspaceName, tableNames))
@@ -5364,6 +5420,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public void decommission(boolean force) throws InterruptedException
     {
+        DseModeChecks.refuseInDseMode("Decommission", DseModeChecks.STREAMS_ONLY_FOR_REPAIR);
         if (operationMode == DECOMMISSIONED)
         {
             logger.info("This node was already decommissioned. There is no point in decommissioning it again.");
@@ -5830,6 +5887,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
      */
     private void move(Token newToken) throws IOException
     {
+        DseModeChecks.refuseInDseMode("Move", DseModeChecks.STREAMS_ONLY_FOR_REPAIR);
         if (newToken == null)
             throw new IOException("Can't move to the undefined (null) token.");
 
@@ -5939,6 +5997,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     {
         if (!replicatingNodes.isEmpty()  || getTokenMetadata().getSizeOfLeavingEndpoints() > 0)
         {
+            DseModeChecks.warnInDseMode("Forced removal", getTokenMetadata().getLeavingEndpoints());
             logger.warn("Removal not confirmed for for {}", StringUtils.join(this.replicatingNodes, ","));
             for (InetAddressAndPort endpoint : getTokenMetadata().getLeavingEndpoints())
             {
@@ -5966,6 +6025,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
      */
     public void removeNode(String hostIdString)
     {
+        DseModeChecks.refuseInDseMode("Removing a node", DseModeChecks.STREAMS_ONLY_FOR_REPAIR);
         InetAddressAndPort myAddress = FBUtilities.getBroadcastAddressAndPort();
         UUID localHostId = getTokenMetadata().getHostId(myAddress);
         UUID hostId = UUID.fromString(hostIdString);
@@ -6938,6 +6998,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public void resetLocalSchema() throws IOException
     {
+        DseModeChecks.refuseInDseMode("Resetting the local schema", "DSE nodes don't answer the schema pulls of this release");
         Schema.instance.resetLocalSchema();
     }
 

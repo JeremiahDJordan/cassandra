@@ -98,6 +98,9 @@ public class CompactionTask extends AbstractCompactionTask
     @Nullable
     private final CompactionStrategy strategy;
     protected OperationTotals totals;
+    /** The tombstone option of a garbage collection, see {@link #setGarbageCollection}. */
+    @Nullable
+    private CompactionParams.TombstoneOption tombstoneOption;
 
     public CompactionTask(CompactionRealm realm,
                           ILifecycleTransaction txn,
@@ -142,20 +145,10 @@ public class CompactionTask extends AbstractCompactionTask
 
     public static class GarbageCollectionTask extends CompactionTask
     {
-        private final CompactionParams.TombstoneOption tombstoneOption;
-
         public GarbageCollectionTask(CompactionRealm realm, ILifecycleTransaction txn, long gcBefore, CompactionParams.TombstoneOption tombstoneOption)
         {
             super(realm, txn, gcBefore, false, null);
-            this.tombstoneOption = tombstoneOption;
-            setCompactionType(OperationType.GARBAGE_COLLECT);
-            setUserDefined(true);
-        }
-
-        @Override
-        protected CompactionController getCompactionController(Set<SSTableReader> toCompact)
-        {
-            return new CompactionController(realm, toCompact, gcBefore, null, tombstoneOption);
+            setGarbageCollection(tombstoneOption);
         }
 
         @Override
@@ -644,6 +637,25 @@ public class CompactionTask extends AbstractCompactionTask
         }
 
         @Override
+        public List<File> getTargetDirectories()
+        {
+            List<File> directories = getOutputDirectories();
+            return directories != null ? directories : CompactionProgress.super.getTargetDirectories();
+        }
+
+        @Override
+        public String targetDirectory()
+        {
+            List<File> directories = getOutputDirectories();
+            if (directories == null)
+                return CompactionProgress.super.targetDirectory();
+            List<String> paths = new ArrayList<>(directories.size());
+            for (File directory : directories)
+                paths.add(directory.path());
+            return String.join(",", paths);
+        }
+
+        @Override
         public String toString()
         {
             return progressToString();
@@ -1030,11 +1042,7 @@ public class CompactionTask extends AbstractCompactionTask
             {
                 // TODO verify this, I'm not sure if this is ok
                 writeSize = realm.getExpectedCompactedFileSize(nonExpiredSSTables, compactionType);
-                Map<File, Long> expectedNewWriteSize = new HashMap<>();
-                List<File> newCompactionDatadirs = realm.getDirectoriesForFiles(nonExpiredSSTables);
-                long writeSizePerOutputDatadir = writeSize / Math.max(newCompactionDatadirs.size(), 1);
-                for (File directory : newCompactionDatadirs)
-                    expectedNewWriteSize.put(directory, writeSizePerOutputDatadir);
+                Map<File, Long> expectedNewWriteSize = getExpectedWriteSizes(nonExpiredSSTables, writeSize);
 
                 Map<File, Long> expectedWriteSize = CompactionManager.instance.active.estimatedRemainingWriteToDiskBytes();
 
@@ -1093,9 +1101,44 @@ public class CompactionTask extends AbstractCompactionTask
         return 0;
     }
 
+    /**
+     * The bytes out of {@code writeSize} that compacting {@code sstables} is expected to write to each directory, whose
+     * space is checked first.
+     */
+    protected Map<File, Long> getExpectedWriteSizes(Set<SSTableReader> sstables, long writeSize)
+    {
+        Map<File, Long> expectedWriteSizes = new HashMap<>();
+        List<File> newCompactionDatadirs = realm.getDirectoriesForFiles(sstables);
+        long writeSizePerOutputDatadir = writeSize / Math.max(newCompactionDatadirs.size(), 1);
+        for (File directory : newCompactionDatadirs)
+            expectedWriteSizes.put(directory, writeSizePerOutputDatadir);
+        return expectedWriteSizes;
+    }
+
+    /**
+     * The directories this task writes to while it runs, or null for those of the realm for its sstables.
+     */
+    @Nullable
+    protected List<File> getOutputDirectories()
+    {
+        return null;
+    }
+
     protected CompactionController getCompactionController(Set<SSTableReader> toCompact)
     {
-        return new CompactionController(realm, toCompact, gcBefore);
+        return new CompactionController(realm, toCompact, gcBefore, null,
+                                        tombstoneOption != null ? tombstoneOption : realm.getCompactionParams().tombstoneOption());
+    }
+
+    /**
+     * Makes this task collect deleted data: its controller purges with the given tombstone option.
+     */
+    public CompactionTask setGarbageCollection(CompactionParams.TombstoneOption tombstoneOption)
+    {
+        this.tombstoneOption = tombstoneOption;
+        setCompactionType(OperationType.GARBAGE_COLLECT);
+        setUserDefined(true);
+        return this;
     }
 
     protected boolean partialCompactionsAcceptable()

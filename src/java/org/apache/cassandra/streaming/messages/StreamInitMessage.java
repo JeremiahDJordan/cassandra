@@ -22,6 +22,7 @@ import java.io.IOException;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.streaming.StreamingChannel;
 import org.apache.cassandra.streaming.StreamingDataOutputPlus;
 import org.apache.cassandra.streaming.StreamOperation;
@@ -86,6 +87,9 @@ public class StreamInitMessage extends StreamMessage
             out.writeInt(message.sessionIndex);
             message.planId.serialize(out);
             out.writeUTF(message.streamOperation.getDescription());
+            // DSE 6's keepSSTableLevels
+            if (version < MessagingService.VERSION_40)
+                out.writeBoolean(false);
 
             out.writeBoolean(message.pendingRepair != null);
             if (message.pendingRepair != null)
@@ -99,6 +103,8 @@ public class StreamInitMessage extends StreamMessage
             int sessionIndex = in.readInt();
             TimeUUID planId = TimeUUID.deserialize(in);
             String description = in.readUTF();
+            if (version < MessagingService.VERSION_40)
+                in.readBoolean();
 
             TimeUUID pendingRepair = in.readBoolean() ? TimeUUID.deserialize(in) : null;
             PreviewKind previewKind = PreviewKind.deserialize(in.readInt());
@@ -112,6 +118,8 @@ public class StreamInitMessage extends StreamMessage
             size += TypeSizes.sizeof(message.sessionIndex);
             size += TimeUUID.sizeInBytes();
             size += TypeSizes.sizeof(message.streamOperation.getDescription());
+            if (version < MessagingService.VERSION_40)
+                size += TypeSizes.sizeof(false);
             size += TypeSizes.sizeof(message.pendingRepair != null);
             if (message.pendingRepair != null)
                 size += TimeUUID.sizeInBytes();

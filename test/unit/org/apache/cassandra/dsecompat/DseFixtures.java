@@ -189,19 +189,26 @@ public final class DseFixtures
     /**
      * Single DSE nodes with materialized views in keyspace {@code v}, of cluster {@code dse_fixture}, DC {@code dc1},
      * rack {@code rack1} and one token, whose files {@link #viewsNodeDirectory} holds, with the schema version each
-     * gossiped when it was drained.
+     * gossiped when it was drained: those of directory {@code views}, and those of {@code views-filtered}, whose legacy
+     * views filter on columns outside their primary key.
      */
     public enum DseViewsNode
     {
-        DSE_6_8_66("dse-6.8.66", "b2461fb3-d724-3d98-a7c8-15c87e4d7687", "1340326297122284446"),
-        DSE_6_9_26("dse-6.9.26", "72d6cd33-3d0a-3de8-987c-bd8abaf8ec84", "1054942250772450058");
+        DSE_6_8_66("views", "dse-6.8.66", "b2461fb3-d724-3d98-a7c8-15c87e4d7687", "1340326297122284446"),
+        DSE_6_9_26("views", "dse-6.9.26", "72d6cd33-3d0a-3de8-987c-bd8abaf8ec84", "1054942250772450058"),
+        FILTERED_DSE_6_8_66("views-filtered", "dse-6.8.66", "c391bbdd-978a-3356-a3c4-e69d672d0f73", "1198511599491486965"),
+        FILTERED_DSE_6_9_26("views-filtered", "dse-6.9.26", "c167a0ab-4341-3d86-abf2-e69c4f9fde12", "1521647563984483274"),
+        ANALYZED_DSE_6_8_66("views-analyzed", "dse-6.8.66", "54ca3d66-1c0f-305f-9cf3-8551af1ce0be", "-4029876375561503780"),
+        ANALYZED_DSE_6_9_26("views-analyzed", "dse-6.9.26", "cd44ea66-5548-381f-b834-5377c4d80315", "-8081376001022851187");
 
+        public final String fixture;
         public final String dir;
         public final UUID schemaVersion;
         public final String token;
 
-        DseViewsNode(String dir, String schemaVersion, String token)
+        DseViewsNode(String fixture, String dir, String schemaVersion, String token)
         {
+            this.fixture = fixture;
             this.dir = dir;
             this.schemaVersion = UUID.fromString(schemaVersion);
             this.token = token;
@@ -215,7 +222,7 @@ public final class DseFixtures
      */
     public static Path viewsNodeDirectory(DseViewsNode node)
     {
-        return existing(ROOT.resolve("views").resolve(node.dir));
+        return existing(ROOT.resolve(node.fixture).resolve(node.dir));
     }
 
     /**
@@ -224,13 +231,27 @@ public final class DseFixtures
      */
     public static List<String> viewsWrites(String table) throws IOException
     {
+        return writes(ROOT.resolve("views").resolve("writes.cql"), "v.t1 ", table);
+    }
+
+    /**
+     * The writes the DSE nodes with filtered legacy views made to {@code v.f}, as statements on {@code table}, as
+     * {@link #viewsWrites} gives them.
+     */
+    public static List<String> filteredViewsWrites(String table) throws IOException
+    {
+        return writes(ROOT.resolve("views-filtered").resolve("writes.cql"), "v.f ", table);
+    }
+
+    private static List<String> writes(Path file, String base, String table) throws IOException
+    {
         List<String> lines = new ArrayList<>();
-        for (String line : Files.readAllLines(existing(ROOT.resolve("views").resolve("writes.cql"))))
+        for (String line : Files.readAllLines(existing(file)))
         {
             if (line.equals("-- flush") || line.startsWith("-- sleep "))
                 lines.add(line);
             else if (!line.isEmpty() && !line.startsWith("--"))
-                lines.add(line.replace("v.t1 ", "v." + table + ' '));
+                lines.add(line.replace(base, "v." + table + ' '));
         }
         return lines;
     }

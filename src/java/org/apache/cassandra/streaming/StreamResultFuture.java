@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit;
 import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.config.DseModeChecks;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.TimeUUID;
 import org.apache.cassandra.utils.concurrent.AsyncFuture;
@@ -32,6 +33,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.streaming.StreamingChannel.Factory.Global.streamingFactory;
@@ -117,6 +119,10 @@ public final class StreamResultFuture extends AsyncFuture<StreamState>
                                                                  TimeUUID pendingRepair,
                                                                  PreviewKind previewKind)
     {
+        if (messagingVersion < MessagingService.VERSION_40)
+            StreamSession.checkOperationWithDse6Node(streamOperation, from);
+        if (streamOperation == StreamOperation.BULK_LOAD)
+            DseModeChecks.refuseInDseMode("Loading sstables (sstableloader) from " + from, "sstableloader can stream sstables of versions DSE doesn't read");
         StreamResultFuture future = StreamManager.instance.getReceivingStream(planId);
         if (future == null)
         {

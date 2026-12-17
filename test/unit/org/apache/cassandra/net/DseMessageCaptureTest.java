@@ -23,6 +23,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.primitives.Bytes;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -31,7 +32,12 @@ import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.repair.messages.FailSession;
+import org.apache.cassandra.repair.messages.PrepareMessage;
+import org.apache.cassandra.repair.messages.ValidationResponse;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Hex;
 import org.apache.cassandra.utils.TimeUUID;
@@ -77,6 +83,24 @@ public class DseMessageCaptureTest
         "c0c80011f191f6dffc55650c1a0477ce2bf510fd3d871297d42c000002016e01" +
         "760124000663616e617279000800000000000020aa080d35653538313963373a" +
         "3833363201";
+
+    /**
+     * DSE 6.8.66 at messaging version 12 acknowledging the PREPARE of a repair (message id 1): an INTERNAL_RESPONSE whose
+     * payload is the byte that names the message it answers, 5.
+     */
+    private static final String DSE_PREPARE_ACK = "ca552dfa000000014c05df67047f00000100000017000000000000000105";
+
+    /** DSE 6.8.66 at messaging version 12: REPAIR_MESSAGE with the byte of VALIDATION_COMPLETE, 1, for the table g.n. */
+    private static final String DSE_VALIDATION_COMPLETE =
+        "ca552dfaffffffff4c0621f0047f0000010000002000000000000000ef0101b8" +
+        "e44980f18b11f1b9d702708686d52fbbe05d72f18b11f1b9d702708686d52f00" +
+        "016700016e000000010500000008831993af1d7c000000000008831993af1d7c" +
+        "000001000000017e00000000000000040000000000000004002b6f72672e6170" +
+        "616368652e63617373616e6472612e6468742e4d75726d757233506172746974" +
+        "696f6e657200000008831993af1d7c000000000008831993af1d7c0000020000" +
+        "0008031993af1d7bffff0200000008c31993af1d7bffff0100012041c1cbb9a8" +
+        "8f1df79fb36b6e123a9efe9b5794a9a477e22ae4c139437d3abfe60200000008" +
+        "431993af1d7bffff01000100";
 
     private static final int CREATED_AT_OFFSET = 4 + 4;
     private static final int ADDRESS_OFFSET = CREATED_AT_OFFSET + 4;
@@ -227,6 +251,63 @@ public class DseMessageCaptureTest
         finally
         {
             MessagingService.instance().callbacks.removeAndRespond(44, peer, request);
+        }
+    }
+
+    @Test
+    public void testDseRepairMessages() throws Exception
+    {
+        PrepareMessage prepare = new PrepareMessage(TimeUUID.Generator.nextTimeUUID(), ImmutableList.of(), ImmutableList.of(), false,
+                                                    ActiveRepairService.UNREPAIRED_SSTABLE, false, PreviewKind.NONE);
+        Message<PrepareMessage> request = Message.builder(Verb.PREPARE_MSG, prepare).withId(1).from(FBUtilities.getBroadcastAddressAndPort()).build();
+        MessagingService.instance().callbacks.addWithExpiration((RequestCallback<Object>) msg -> {}, request, peer);
+        byte[] validation = Hex.hexToBytes(DSE_VALIDATION_COMPLETE);
+        try (DataInputBuffer in = new DataInputBuffer(Hex.hexToBytes(DSE_PREPARE_ACK + DSE_VALIDATION_COMPLETE)))
+        {
+            // the acknowledgement's byte is skipped, and the next message is read from its start
+            assertThat(Message.serializer.deserialize(in, peer, VERSION_3014).verb()).isEqualTo(Verb.INTERNAL_RSP);
+            Message<?> received = Message.serializer.deserialize(in, peer, VERSION_3014);
+            assertThat(received.verb()).isEqualTo(Verb.VALIDATION_RSP);
+            ValidationResponse response = (ValidationResponse) received.payload;
+            assertThat(response.desc.columnFamily).isEqualTo("n");
+            assertThat(response.success()).isTrue();
+            assertThat(in.available()).isZero();
+        }
+        finally
+        {
+            MessagingService.instance().callbacks.removeAndRespond(1, peer, request);
+        }
+        assertThat(Message.serializer.extractHeader(ByteBuffer.wrap(validation), peer, approxTime.now(), VERSION_3014).verb).isEqualTo(Verb.VALIDATION_RSP);
+
+        // this node's repair messages: REPAIR_MESSAGE, then the byte that names the message
+        Message<?> message = Message.builder(Verb.FAILED_SESSION_MSG, new FailSession(prepare.parentRepairSession)).withId(2).from(peer).build();
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            Message.serializer.serialize(message, out, VERSION_3014);
+            byte[] bytes = out.toByteArray();
+            assertThat(ByteBuffer.wrap(bytes).getInt(VERB_OFFSET)).isEqualTo(32);
+            assertThat(bytes[VERB_OFFSET + 4 + 4 + 4]).isEqualTo((byte) 11);
+            // its size is known once that byte is read
+            assertThat(Message.serializer.inferMessageSize(ByteBuffer.wrap(bytes), 0, VERB_OFFSET + 4 + 4 + 4, VERSION_3014)).isEqualTo(-1);
+            assertThat(Message.serializer.inferMessageSize(ByteBuffer.wrap(bytes), 0, VERB_OFFSET + 4 + 4 + 4 + 1, VERSION_3014)).isEqualTo(bytes.length);
+            try (DataInputBuffer in = new DataInputBuffer(bytes))
+            {
+                Message<?> received = Message.serializer.deserialize(in, peer, VERSION_3014);
+                assertThat(received.verb()).isEqualTo(Verb.FAILED_SESSION_MSG);
+                assertThat(((FailSession) received.payload).sessionID).isEqualTo(prepare.parentRepairSession);
+            }
+
+            // one of DSE's incremental repair messages, here a STATUS_REQUEST, is dropped unread
+            byte[] statusRequest = bytes.clone();
+            statusRequest[VERB_OFFSET + 4 + 4 + 4] = 12;
+            long now = approxTime.now();
+            Message.Header header = Message.serializer.extractHeader(ByteBuffer.wrap(statusRequest), peer, now, VERSION_3014);
+            assertThat(approxTime.isAfter(now, header.expiresAtNanos)).isTrue();
+            try (DataInputBuffer in = new DataInputBuffer(Bytes.concat(statusRequest, bytes)))
+            {
+                assertThat(Message.serializer.deserialize(in, peer, VERSION_3014).payload).isNull();
+                assertThat(Message.serializer.deserialize(in, peer, VERSION_3014).verb()).isEqualTo(Verb.FAILED_SESSION_MSG);
+            }
         }
     }
 

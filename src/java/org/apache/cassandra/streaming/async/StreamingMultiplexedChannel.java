@@ -41,6 +41,7 @@ import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.streaming.StreamDeserializingTask;
 import org.apache.cassandra.streaming.StreamingChannel;
 import org.apache.cassandra.streaming.StreamingDataOutputPlus;
@@ -125,7 +126,7 @@ public class StreamingMultiplexedChannel
         this.session = session;
         this.factory = factory;
         this.to = to;
-        assert messagingVersion >= VERSION_40;
+        assert messagingVersion >= VERSION_40 || MessagingService.isDse6Version(messagingVersion);
         this.messagingVersion = messagingVersion;
         this.controlChannel = controlChannel;
 
@@ -140,6 +141,11 @@ public class StreamingMultiplexedChannel
     public InetAddressAndPort peer()
     {
         return to;
+    }
+
+    public int messagingVersion()
+    {
+        return messagingVersion;
     }
 
     public InetSocketAddress connectedTo()

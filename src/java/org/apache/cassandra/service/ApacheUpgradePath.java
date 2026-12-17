@@ -136,6 +136,10 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     private volatile StorageCompatibilityMode lastCompatibilityMode;
     private volatile boolean recordChanged;
 
+    // the DSE mode this node runs in or its record named at its start
+    @Nullable
+    private volatile StorageCompatibilityMode dseModeRecorded;
+
     // whether a ring member runs Apache Cassandra 5.0 or CASSANDRA_5 at messaging version 13
     private volatile boolean apachePeer;
 
@@ -188,6 +192,30 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     }
 
     /**
+     * The DSE mode this node runs in or, at its start, ran in last: in UPGRADING after a DSE mode and at the first start
+     * in NONE after it; null otherwise.
+     */
+    @Nullable
+    public static StorageCompatibilityMode dseModeRecorded()
+    {
+        return instance.dseModeRecorded;
+    }
+
+    /**
+     * {@link #isOnDsePath()} by the record on disk, for what this node sets up before {@link #initialize()} reads it,
+     * such as its internode listeners.
+     */
+    public static boolean isOnDsePathByRecord()
+    {
+        StorageCompatibilityMode mode = mode();
+        if (mode != UPGRADING)
+            return mode.isDse();
+        File file = file();
+        StorageCompatibilityMode recorded = file.exists() ? read(file) : null;
+        return recorded != null && recorded.isDse();
+    }
+
+    /**
      * Throws if this node is on the DSE upgrade path (see {@link #isOnDsePath()}), where the identities and the network
      * and CIDR restrictions of roles don't have their tables until NONE.
      *
@@ -196,8 +224,23 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
     public static void refuseOnDsePath(String changes)
     {
         if (isOnDsePath())
-            throw new InvalidRequestException(String.format("%s refused in %s until every node runs in storage_compatibility_mode %s",
-                                                            changes, dsePathDescription(), NONE));
+            throw new InvalidRequestException(refusalOnDsePath(changes));
+    }
+
+    /**
+     * Why this node doesn't take part in an incremental repair, as coordinator or participant: it is on the DSE upgrade
+     * path (see {@link #isOnDsePath()}); null if it does.
+     */
+    @Nullable
+    public static String incrementalRepairRefusal()
+    {
+        return isOnDsePath() ? refusalOnDsePath("Incremental repair is") + "; run a full repair (nodetool repair --full)" : null;
+    }
+
+    private static String refusalOnDsePath(String changes)
+    {
+        return String.format("%s refused in %s until every node runs in storage_compatibility_mode %s",
+                             changes, dsePathDescription(), NONE);
     }
 
     /**
@@ -367,7 +410,10 @@ public final class ApacheUpgradePath implements IEndpointStateChangeSubscriber
                                              false);
 
         File file = file();
-        StorageCompatibilityMode previous = mode == NONE || !file.exists() ? null : read(file);
+        StorageCompatibilityMode recorded = file.exists() ? read(file) : null;
+        // read in NONE too, whose first start deletes the record
+        dseModeRecorded = mode.isDse() ? mode : recorded != null && recorded.isDse() ? recorded : null;
+        StorageCompatibilityMode previous = mode == NONE ? null : recorded;
         lastCompatibilityMode = recordAfterStart(mode, previous);
         recordChanged = lastCompatibilityMode != previous || (lastCompatibilityMode == null && file.exists());
         // the versions of the ring members are unknown until gossip starts, so a node in UPGRADING after CASSANDRA_5

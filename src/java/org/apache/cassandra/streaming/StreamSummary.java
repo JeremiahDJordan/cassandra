@@ -19,13 +19,18 @@ package org.apache.cassandra.streaming;
 
 import java.io.IOException;
 import java.io.Serializable;
+import java.util.Collection;
 
 import com.google.common.base.Objects;
 
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableId;
 
 /**
@@ -99,6 +104,74 @@ public class StreamSummary implements Serializable
             size += TypeSizes.sizeof(summary.files);
             size += TypeSizes.sizeof(summary.totalSize);
             return size;
+        }
+    }
+
+    /**
+     * Writes the summaries of a stream session's prepare message; before messaging version 4.0 as DSE 6 does, each
+     * with the ranges it streams, which only DSE's NodeSync reads, here none.
+     */
+    public static void serializeForPrepare(Collection<StreamSummary> summaries, DataOutputPlus out, int version) throws IOException
+    {
+        out.writeInt(summaries.size());
+        for (StreamSummary summary : summaries)
+        {
+            if (version < MessagingService.VERSION_40)
+            {
+                summary.tableId.serialize(out);
+                out.writeUnsignedVInt32(0);
+                out.writeInt(summary.files);
+                out.writeLong(summary.totalSize);
+            }
+            else
+            {
+                serializer.serialize(summary, out, version);
+            }
+        }
+    }
+
+    public static void deserializeForPrepare(DataInputPlus in, int version, Collection<StreamSummary> summaries) throws IOException
+    {
+        int count = in.readInt();
+        for (int i = 0; i < count; i++)
+        {
+            if (version < MessagingService.VERSION_40)
+            {
+                TableId tableId = TableId.deserialize(in);
+                int ranges = in.readUnsignedVInt32();
+                for (int j = 0; j < ranges; j++)
+                    AbstractBounds.tokenSerializer.deserialize(in, IPartitioner.global(), MessagingService.VERSION_3014);
+                summaries.add(new StreamSummary(tableId, in.readInt(), in.readLong()));
+            }
+            else
+            {
+                summaries.add(serializer.deserialize(in, version));
+            }
+        }
+    }
+
+    public static long serializedSizeForPrepare(Collection<StreamSummary> summaries, int version)
+    {
+        long size = TypeSizes.sizeof(summaries.size());
+        for (StreamSummary summary : summaries)
+            size += serializer.serializedSize(summary, version) + (version < MessagingService.VERSION_40 ? TypeSizes.sizeofUnsignedVInt(0) : 0);
+        return size;
+    }
+
+    /**
+     * Skips DSE 6's acknowledgements of the summaries of a prepare message, before messaging version 4.0: the
+     * receiver's disk boundaries for each table, which only DSE's zero-copy streaming reads. This node sends none,
+     * which DSE takes as acknowledgements without disk boundaries.
+     */
+    public static void skipPre40Acks(DataInputPlus in) throws IOException
+    {
+        int acks = in.readInt();
+        for (int i = 0; i < acks; i++)
+        {
+            TableId.deserialize(in);
+            int boundaries = in.readInt();
+            for (int j = 0; j < boundaries; j++)
+                PartitionPosition.serializer.deserialize(in, IPartitioner.global(), MessagingService.VERSION_3014);
         }
     }
 }

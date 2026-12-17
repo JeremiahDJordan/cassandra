@@ -36,6 +36,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.ParameterizedClass;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.exceptions.ConfigurationException;
@@ -249,6 +250,10 @@ public final class CompressionParams
         // predicate on maxCompressedLength.
         if (strict && compressorClass != null && Encryptor.class.isAssignableFrom(compressorClass) && maxCompressedLength != Integer.MAX_VALUE)
             throw minCompressRatioWithEncryptionException(compressorClass);
+
+        // DSE's transparent data encryption has the name of this release's Encryptor, which can't read what DSE encrypted
+        if (!strict && Encryptor.class.equals(compressorClass) && DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+            throw new ConfigurationException("DSE's transparent data encryption (" + sstableCompressionClass + ')');
 
         ICompressor compressor = createCompressor(compressorClass, options);
 
@@ -772,7 +777,8 @@ public final class CompressionParams
     {
         public void serialize(CompressionParams parameters, DataOutputPlus out, int version) throws IOException
         {
-            assert version >= MessagingService.VERSION_40;
+            // DSE 6 streams them as 4.0 does
+            assert version >= MessagingService.VERSION_3014;
             String compressorName = prepareCompressorName(parameters.sstableCompressor.getClass());
             out.writeUTF(compressorName);
             out.writeInt(parameters.otherOptions.size());
@@ -787,7 +793,8 @@ public final class CompressionParams
 
         public CompressionParams deserialize(DataInputPlus in, int version) throws IOException
         {
-            assert version >= MessagingService.VERSION_40;
+            // DSE 6 streams them as 4.0 does
+            assert version >= MessagingService.VERSION_3014;
             String compressorName = in.readUTF();
             int optionCount = in.readInt();
             Map<String, String> options = new HashMap<>();
@@ -814,7 +821,8 @@ public final class CompressionParams
 
         public long serializedSize(CompressionParams parameters, int version)
         {
-            assert version >= MessagingService.VERSION_40;
+            // DSE 6 streams them as 4.0 does
+            assert version >= MessagingService.VERSION_3014;
             long size = TypeSizes.sizeof(parameters.sstableCompressor.getClass().getSimpleName());
             size += TypeSizes.sizeof(parameters.otherOptions.size());
             for (Map.Entry<String, String> entry : parameters.otherOptions.entrySet())

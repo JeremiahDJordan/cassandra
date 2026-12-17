@@ -466,6 +466,19 @@ public class ActiveRepairServiceTest
         }
     }
 
+    @Test
+    public void testParentSessionWithoutTables() throws Exception
+    {
+        // DSE 6.8 and 6.9 prepare a session without tables when they skip every table of the keyspace for NodeSync
+        TimeUUID prsId = nextTimeUUID();
+        Token minimum = DatabaseDescriptor.getPartitioner().getMinimumToken();
+        ActiveRepairService.instance().registerParentRepairSession(prsId, FBUtilities.getBroadcastAddressAndPort(), Collections.emptyList(),
+                                                                   Collections.singleton(new Range<>(minimum, minimum)),
+                                                                   false, ActiveRepairService.UNREPAIRED_SSTABLE, true, PreviewKind.NONE);
+        assertTrue(ActiveRepairService.instance().getParentRepairSession(prsId).getColumnFamilyStores().isEmpty());
+        ActiveRepairService.instance().removeParentRepairSession(prsId);
+    }
+
     private ColumnFamilyStore prepareColumnFamilyStore()
     {
         Keyspace keyspace = Keyspace.open(KEYSPACE5);

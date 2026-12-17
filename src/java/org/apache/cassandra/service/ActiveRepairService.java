@@ -935,7 +935,7 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
         {
             if (message.verb() == VALIDATION_RSP || message.verb() == SYNC_RSP)
             {
-                    ctx.messaging().send(message.emptyResponse(), message.from());
+                    RepairMessage.sendAck(ctx, message);
             }
             if (payload instanceof ValidationResponse)
             {
@@ -988,8 +988,9 @@ public class ActiveRepairService implements IEndpointStateChangeSubscriber, IFai
                 this.columnFamilyStores.put(cfs.metadata.id, cfs);
             }
 
-            Preconditions.checkArgument(keyspaces.size() == 1, "repair sessions cannot operate on multiple keyspaces");
-            this.keyspace = Iterables.getOnlyElement(keyspaces);
+            // a DSE 6 coordinator prepares a session without tables when it skips them all for NodeSync
+            Preconditions.checkArgument(keyspaces.size() <= 1, "repair sessions cannot operate on multiple keyspaces");
+            this.keyspace = Iterables.getOnlyElement(keyspaces, null);
 
             this.ranges = ranges;
             this.repairedAt = repairedAt;

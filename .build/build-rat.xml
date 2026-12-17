@@ -74,6 +74,7 @@
                  <exclude name="test/data/**/*.db"/>
                  <exclude name="test/data/**/*.sha1"/>
                  <exclude name="test/data/**/*.keep"/>
+                 <exclude name="test/data/**/*.hex"/>
                  <exclude name="test/data/CASSANDRA-15313/lz4-jvm-crash-failure.txt"/>
                  <exclude name="test/data/dse-compat/**/nodes/**"/>
                  <exclude name="test/data/jmxdump/cassandra-*-jmx.yaml"/>

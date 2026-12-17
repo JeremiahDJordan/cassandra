@@ -144,7 +144,8 @@ public class CassandraStreamManager implements TableStreamManager
             List<Range<Token>> normalizedFullRanges = Range.normalize(replicas.onlyFull().ranges());
             List<Range<Token>> normalizedAllRanges = Range.normalize(replicas.ranges());
             //Create outgoing file streams for ranges possibly skipping repaired ranges in sstables
-            CassandraOutgoingFile.BtiDaReceiver receiver = CassandraOutgoingFile.BtiDaReceiver.of(session.peer);
+            CassandraOutgoingFile.BtiDaReceiver receiver = session.isWithDse6Node() ? CassandraOutgoingFile.BtiDaReceiver.DSE
+                                                                                   : CassandraOutgoingFile.BtiDaReceiver.of(session.peer);
             for (SSTableReader sstable : new ArrayList<>(refs))
             {
                 List<Range<Token>> ranges = sstable.isRepaired() ? normalizedFullRanges : normalizedAllRanges;

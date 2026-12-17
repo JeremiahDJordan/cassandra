@@ -29,6 +29,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import org.apache.commons.io.FileUtils;
@@ -97,6 +99,12 @@ public class DseViewsTest extends TestBaseImpl
         .build();
     // the views DSE built over t1 after the writes, as t1_b<name>
     private static final String[] BUILT_VIEWS = { "_v", "_keyonly", "_filt", "_two" };
+    // the legacy views of f and rf in the fixture views-filtered
+    private static final String[] FILTERED_VIEWS = { "_a", "_av", "_sel", "_v1", "_b", "_s" };
+    // the keys whose writes in that fixture move a row out of a view's filter, into it, or both
+    private static final List<Integer> MEMBERSHIP_KEYS = List.of(2, 3, 5, 6, 7, 9, 18, 20, 23, 24);
+    private static final Pattern WRITE_KEY = Pattern.compile("(WHERE k = |VALUES \\()(\\d+)");
+    private static final Pattern ROW_KEY = Pattern.compile("(^|, )k=(\\d+)");
 
     @Test
     public void testDseFormatViews68() throws Throwable
@@ -166,6 +174,88 @@ public class DseViewsTest extends TestBaseImpl
                 assertLegacyTwinRows(cluster, dseRows);
             }
         }
+    }
+
+    @Test
+    public void testFilteredLegacyViews68() throws Throwable
+    {
+        testFilteredLegacyViews(DseViewsNode.FILTERED_DSE_6_8_66, "DSE_6_8");
+    }
+
+    @Test
+    public void testFilteredLegacyViews69() throws Throwable
+    {
+        testFilteredLegacyViews(DseViewsNode.FILTERED_DSE_6_9_26, "DSE_6_9");
+    }
+
+    /**
+     * A node in DSE_6_8 or DSE_6_9 starts on the files of a DSE node with legacy views that filter on columns outside
+     * their primary key and reads them as DSE did, and the writes DSE made give the view cells DSE wrote on twin
+     * tables. The writes that move rows out of a view's filter and into it give the rows DSE gave, also in UPGRADING
+     * and NONE.
+     */
+    private static void testFilteredLegacyViews(DseViewsNode dse, String mode) throws Throwable
+    {
+        try (WithProperties properties = new WithProperties().set(AUTOCOMPACTION_ON_STARTUP_ENABLED, false);
+             Cluster cluster = cluster(dse, mode))
+        {
+            IInvokableInstance node = cluster.get(1);
+            node.startup();
+            assertThat(node.callOnInstance(() -> org.apache.cassandra.schema.Schema.instance.getVersion())).isEqualTo(dse.schemaVersion);
+            Map<String, List<String>> dseRows = dseRows(dse);
+            for (String view : FILTERED_VIEWS)
+                assertThat(namedRows(cluster, "f" + view)).describedAs(view).isEqualTo(dseRows.get("f" + view));
+            replay(cluster, DseFixtures.filteredViewsWrites("rf"));
+            for (String view : FILTERED_VIEWS)
+                assertThat(cells(node, "rf" + view)).describedAs(view).isEqualTo(cells(node, "f" + view));
+
+            List<String> membership = new ArrayList<>();
+            for (String statement : DseFixtures.filteredViewsWrites("rf"))
+            {
+                if (MEMBERSHIP_KEYS.contains(writeKey(statement)))
+                    membership.add(statement);
+            }
+            int offset = 0;
+            for (String phase : new String[]{ mode, "UPGRADING", "NONE" })
+            {
+                if (!phase.equals(mode))
+                    restart(node, phase);
+                offset += 100;
+                List<String> moved = new ArrayList<>();
+                for (String statement : membership)
+                    moved.add(withWriteKey(statement, writeKey(statement) + offset));
+                replay(cluster, moved);
+                for (String view : FILTERED_VIEWS)
+                    assertThat(rowsOfKeys(namedRows(cluster, "rf" + view), MEMBERSHIP_KEYS, offset)).describedAs(phase + ' ' + view)
+                                                                                                    .containsExactlyInAnyOrderElementsOf(rowsOfKeys(dseRows.get("f" + view), MEMBERSHIP_KEYS, 0));
+            }
+        }
+    }
+
+    private static int writeKey(String statement)
+    {
+        Matcher matcher = WRITE_KEY.matcher(statement);
+        return matcher.find() ? Integer.parseInt(matcher.group(2)) : -1;
+    }
+
+    private static String withWriteKey(String statement, int key)
+    {
+        return WRITE_KEY.matcher(statement).replaceFirst("$1" + key);
+    }
+
+    /**
+     * The rows of {@code rows} of a key of {@code keys} plus {@code offset}, with that key.
+     */
+    private static List<String> rowsOfKeys(List<String> rows, List<Integer> keys, int offset)
+    {
+        List<String> selected = new ArrayList<>();
+        for (String row : rows)
+        {
+            Matcher matcher = ROW_KEY.matcher(row);
+            if (matcher.find() && keys.contains(Integer.parseInt(matcher.group(2)) - offset))
+                selected.add(matcher.replaceFirst("$1k=" + (Integer.parseInt(matcher.group(2)) - offset)));
+        }
+        return selected;
     }
 
     private static void assertLegacyTwinRows(Cluster cluster, Map<String, List<String>> dseRows)
@@ -285,7 +375,7 @@ public class DseViewsTest extends TestBaseImpl
     private static Map<String, List<String>> dseRows(DseViewsNode node) throws IOException
     {
         Map<String, List<String>> rows = new HashMap<>();
-        List<String> lines = Files.readAllLines(DseFixtures.ROOT.resolve("views").resolve(node.dir + "-rows.txt"));
+        List<String> lines = Files.readAllLines(DseFixtures.ROOT.resolve(node.fixture).resolve(node.dir + "-rows.txt"));
         for (int i = 0; i < lines.size(); i++)
         {
             String view = lines.get(i).substring("> SELECT * FROM v.".length());
@@ -395,10 +485,19 @@ public class DseViewsTest extends TestBaseImpl
      */
     private static void replay(Cluster cluster, String base, List<String> skipped) throws IOException, InterruptedException
     {
-        for (String statement : DseFixtures.viewsWrites(base))
+        List<String> statements = new ArrayList<>(DseFixtures.viewsWrites(base));
+        statements.removeAll(skipped);
+        replay(cluster, statements);
+    }
+
+    /**
+     * Makes the writes {@code statements}, with the {@code -- flush} and {@code -- sleep <seconds>} lines of the
+     * fixtures, and flushes.
+     */
+    private static void replay(Cluster cluster, List<String> statements) throws InterruptedException
+    {
+        for (String statement : statements)
         {
-            if (skipped.contains(statement))
-                continue;
             if (statement.equals("-- flush"))
                 cluster.get(1).flush("v");
             else if (statement.startsWith("-- sleep "))

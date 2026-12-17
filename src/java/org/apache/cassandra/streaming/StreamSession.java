@@ -68,6 +68,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.StreamingMetrics;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.streaming.async.StreamingMultiplexedChannel;
@@ -278,6 +279,16 @@ public class StreamSession
         this.previewKind = previewKind;
     }
 
+    /**
+     * Throws unless {@code operation} is a repair: this release streams with a DSE 6 node only for repair.
+     */
+    static void checkOperationWithDse6Node(StreamOperation operation, InetAddressAndPort peer)
+    {
+        if (operation != StreamOperation.REPAIR)
+            throw new IllegalStateException(String.format("Refusing a %s stream session with DSE 6 node %s: only repair streams with DSE 6 nodes",
+                                                          operation.getDescription(), peer));
+    }
+
     public boolean isFollower()
     {
         return isFollower;
@@ -314,6 +325,14 @@ public class StreamSession
     public TimeUUID getPendingRepair()
     {
         return pendingRepair;
+    }
+
+    /**
+     * Whether the peer is a DSE 6 node, which streams in its own dialect, before messaging version 4.0.
+     */
+    public boolean isWithDse6Node()
+    {
+        return channel.messagingVersion() < MessagingService.VERSION_40;
     }
 
     public boolean isPreview()
@@ -711,6 +730,15 @@ public class StreamSession
      * after completion or because the peer was down, otherwise sends a {@link SessionFailedMessage} and closes
      * the session as {@link State#FAILED}.
      */
+    /**
+     * Fails this session, which hasn't started, without connecting to its peer.
+     */
+    void failUnstarted(String reason)
+    {
+        channel.close();
+        closeSession(State.FAILED, reason);
+    }
+
     public Future<?> onError(Throwable e)
     {
         boolean isEofException = e instanceof EOFException || e instanceof ClosedChannelException;
@@ -945,7 +973,8 @@ public class StreamSession
         for (Map.Entry<TableId, Long> entry : perTableIdIncomingBytes.entrySet())
         {
             ColumnFamilyStore cfs = cfsGetter.apply(entry.getKey());
-            if (cfs == null || perTableIdIncomingBytes.get(entry.getKey()) == 0)
+            // a strategy that writes elsewhere than the data directories checks the space there
+            if (cfs == null || perTableIdIncomingBytes.get(entry.getKey()) == 0 || cfs.getCompactionStrategyContainer().choosesSSTableLocations())
                 continue;
 
             Set<FileStore> allWriteableFileStores = cfs.getDirectories().allFileStores(fileStoreMapper);

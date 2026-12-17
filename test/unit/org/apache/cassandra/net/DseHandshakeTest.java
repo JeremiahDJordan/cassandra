@@ -38,6 +38,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -52,6 +53,7 @@ import org.apache.cassandra.locator.AbstractNetworkTopologySnitch;
 import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.streaming.async.NettyStreamingChannel;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Hex;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -73,6 +75,8 @@ public class DseHandshakeTest
     /** The first message of a DSE 6.8.65 node: 0xFF where a pre-4.0 node puts its version, then relative version 4. */
     private static final String DSE_68_FIRST_MESSAGE = "ca552dfa0400ff00";
     private static final String DSE_69_FIRST_MESSAGE = "ca552dfa0600ff00";
+    /** The first message of a stream connection of DSE 6.8 and 6.9: DSE's stream version 3 and the streaming flag. */
+    private static final String DSE_STREAMING_FIRST_MESSAGE = "ca552dfa0300ff08";
     /** The answers of DSE 6.8.65 and 6.9.26 nodes with their own version. */
     private static final int DSE_68_VERSION = 0x400;
     private static final int DSE_69_VERSION = 0x600;
@@ -210,6 +214,25 @@ public class DseHandshakeTest
         {
             DatabaseDescriptor.setEndpointSnitch(snitch);
         }
+    }
+
+    /**
+     * DSE 6.8 and 6.9 open a stream connection with one message, which isn't answered: in the DSE modes a stream session
+     * reads it in DSE's stream dialect, at version 11.
+     */
+    @Test
+    public void testDseStreamingFirstMessage() throws Exception
+    {
+        ByteBuf ours = HandshakeProtocol.dseStreamingFirstMessage(Unpooled.buffer().alloc());
+        assertThat(Hex.bytesToHex(ByteBufUtil.getBytes(ours))).isEqualTo(DSE_STREAMING_FIRST_MESSAGE);
+        ours.release();
+
+        dseMode();
+        InboundChannel channel = new InboundChannel();
+        channel.writeInbound(Unpooled.wrappedBuffer(Hex.hexToBytes(DSE_STREAMING_FIRST_MESSAGE)));
+        assertThat((Object) channel.readOutbound()).isNull();
+        assertThat(channel.attr(NettyStreamingChannel.STREAMING_VERSION_ATTR).get()).isEqualTo(VERSION_3014);
+        channel.close();
     }
 
     @Test

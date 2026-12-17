@@ -61,6 +61,18 @@ class HandshakeProtocol
     static final int DSE_VERSION_BYTE = 0xFF;
 
     /**
+     * The only handshake message of a stream connection of a DSE 6 node, which isn't answered: the protocol magic, then
+     * the streaming flag (bit 3), {@link #DSE_VERSION_BYTE} and DSE's stream version of 6.8 and 6.9, 3, in the top byte.
+     */
+    static ByteBuf dseStreamingFirstMessage(ByteBufAllocator allocator)
+    {
+        ByteBuf buffer = allocator.directBuffer(8);
+        buffer.writeInt(Message.PROTOCOL_MAGIC);
+        buffer.writeInt((3 << 24) | (DSE_VERSION_BYTE << 8) | (1 << 3));
+        return buffer;
+    }
+
+    /**
      * The initial message sent when a node creates a new connection to a remote peer. This message contains:
      *   1) the {@link Message#PROTOCOL_MAGIC} number (4 bytes).
      *   2) the connection flags (4 bytes), which encodes:

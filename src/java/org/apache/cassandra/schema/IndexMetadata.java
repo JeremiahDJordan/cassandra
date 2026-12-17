@@ -46,6 +46,7 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnknownIndexException;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.NoopIndex;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -183,7 +184,9 @@ public final class IndexMetadata
             // Find any aliases to the fully qualified index class name:
             String className = expandAliases(options.get(IndexTarget.CUSTOM_INDEX_OPTION_NAME));
 
-            Class<? extends Index> indexerClass = FBUtilities.classForNameWithoutInitialization(className, "custom indexer", Index.class);
+            Class<? extends Index> indexerClass = NoopIndex.isDseStandIn(className)
+                                                  ? NoopIndex.class
+                                                  : FBUtilities.classForNameWithoutInitialization(className, "custom indexer", Index.class);
             validateCustomIndexOptions(table, indexerClass, options);
         }
     }

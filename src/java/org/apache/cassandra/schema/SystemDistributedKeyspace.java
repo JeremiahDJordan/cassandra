@@ -285,8 +285,11 @@ public final class SystemDistributedKeyspace
     public static void startRepairs(TimeUUID id, TimeUUID parent_id, String keyspaceName, String[] cfnames, CommonRange commonRange)
     {
         // Don't record repair history if an upgrade is in progress as version 3 nodes generates errors
-        // due to schema differences
-        boolean includeNewColumns = !Gossiper.instance.hasMajorVersion3OrUnknownNodes();
+        // due to schema differences; the definition of DSE 6, which a node on the DSE upgrade path keeps, has no such
+        // columns either
+        TableMetadata history = Schema.instance.getTableMetadata(SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, REPAIR_HISTORY);
+        boolean includeNewColumns = !Gossiper.instance.hasMajorVersion3OrUnknownNodes()
+                                    && history != null && history.getColumn(bytes("coordinator_port")) != null;
 
         InetAddressAndPort coordinator = FBUtilities.getBroadcastAddressAndPort();
         Set<String> participants = Sets.newHashSet();

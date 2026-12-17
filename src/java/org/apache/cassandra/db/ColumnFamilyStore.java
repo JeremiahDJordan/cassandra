@@ -565,6 +565,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     {
         try
         {
+            CompactionParams.validateOptionsForChange(options);
             reloadCompactionStrategy(CompactionParams.fromMap(options), CompactionStrategyContainer.ReloadReason.JMX_REQUEST);
         }
         catch (Throwable t)
@@ -4235,6 +4236,12 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         }
     }
 
+    @Override
+    public boolean choosesSSTableLocations()
+    {
+        return getCompactionStrategyContainer().choosesSSTableLocations();
+    }
+
     /*
      * Check SSTables whether or not they are misplaced.
      * @return true if any of the SSTables is misplaced.
@@ -4243,7 +4250,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     @Override
     public boolean hasMisplacedSSTables()
     {
-        if (!getPartitioner().splitter().isPresent())
+        if (!getPartitioner().splitter().isPresent() || getCompactionStrategyContainer().choosesSSTableLocations())
             return false;
 
         final DiskBoundaries diskBoundaries = getDiskBoundaries();
