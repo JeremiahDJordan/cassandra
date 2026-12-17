@@ -69,6 +69,8 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
     public static final String NAME = "bti";
     // the version written by default in storage compatibility mode HCD_1, the newest one its releases read
     public static final String STORAGE_COMPATIBILITY_HCD_1_VERSION = "cc";
+    // the version written in storage compatibility modes DSE_6_8 and DSE_6_9, the newest one DSE 6.8 reads
+    public static final String STORAGE_COMPATIBILITY_DSE_VERSION = "bb";
 
     private final String currentVersion = currentVersion();
     private final Version latestVersion = new BtiVersion(this, currentVersion);
@@ -135,14 +137,33 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
 
     /**
      * @return the version written: the one set by -Dcassandra.trie_index_format_version, else
-     * {@link #STORAGE_COMPATIBILITY_HCD_1_VERSION} in storage compatibility mode HCD_1 and "da", as Apache Cassandra
-     * writes, in the others
+     * {@link #STORAGE_COMPATIBILITY_HCD_1_VERSION} in storage compatibility mode HCD_1,
+     * {@link #STORAGE_COMPATIBILITY_DSE_VERSION} in DSE_6_8 and DSE_6_9 and "da", as Apache Cassandra writes, in the
+     * others; in DSE_6_8 and DSE_6_9, for the node, tools and clients alike, the property can't set another version
      */
     private static String currentVersion()
     {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityModeForWrites();
         if (CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent())
-            return BtiVersion.checkWritable(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getString());
-        return DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.HCD_1 ? STORAGE_COMPATIBILITY_HCD_1_VERSION : "da";
+        {
+            String version = CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getString();
+            if (mode.isDse() && !STORAGE_COMPATIBILITY_DSE_VERSION.equals(version))
+                throw new ConfigurationException(String.format("-D%s=%s isn't allowed in storage_compatibility_mode %s, which writes bti %s, the version DSE reads",
+                                                               CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getKey(), version, mode,
+                                                               STORAGE_COMPATIBILITY_DSE_VERSION),
+                                                 false);
+            return BtiVersion.checkWritable(version);
+        }
+        return mode.newestBtiVersion != null ? mode.newestBtiVersion : "da";
+    }
+
+    /**
+     * @return the newest version the releases of storage compatibility mode HCD_1, DSE_6_8 or DSE_6_9 read, in that
+     * mode
+     */
+    public static String newestVersionOfStorageCompatibilityMode()
+    {
+        return DatabaseDescriptor.getStorageCompatibilityMode().isDse() ? STORAGE_COMPATIBILITY_DSE_VERSION : STORAGE_COMPATIBILITY_HCD_1_VERSION;
     }
 
     public static boolean is(SSTableFormat<?, ?> format)
@@ -556,9 +577,10 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
         @Override
         public boolean isNewerThanStorageCompatibilityMode()
         {
+            StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
             return isSupported(version)
-                   && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1
-                   && version.charAt(0) > STORAGE_COMPATIBILITY_HCD_1_VERSION.charAt(0);
+                   && (mode == StorageCompatibilityMode.HCD_1 || mode.isDse())
+                   && version.charAt(0) > newestVersionOfStorageCompatibilityMode().charAt(0);
         }
 
         private static boolean isSupported(String version)

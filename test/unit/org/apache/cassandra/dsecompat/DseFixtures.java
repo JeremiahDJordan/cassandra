@@ -1,0 +1,392 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.dsecompat;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.UUID;
+import java.util.stream.Stream;
+
+import org.apache.cassandra.service.paxos.Ballot;
+import org.apache.cassandra.utils.Hex;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+/**
+ * Access to the files real DataStax Enterprise 6.8.65 and 6.9.26 nodes wrote: node metadata files, sstables with SAI
+ * components, a {@code system_schema} and {@code system_auth.role_permissions} data directory, and
+ * {@code system.paxos} rows and sstables. The files live under {@code test/data/dse-compat}; the README there says
+ * where each comes from.
+ */
+public final class DseFixtures
+{
+    public static final Path ROOT = Paths.get("test", "data", "dse-compat");
+
+    /** The two DSE versions the fixtures were produced with. */
+    public enum DseVersion
+    {
+        DSE_6_8_65("dse-6.8.65"),
+        DSE_6_9_26("dse-6.9.26");
+
+        /** Directory name under the fixture root. */
+        public final String dir;
+
+        DseVersion(String dir)
+        {
+            this.dir = dir;
+        }
+    }
+
+    private DseFixtures()
+    {
+    }
+
+    /** {@code nodes/local} of a node of the given version (a msgpack map). */
+    public static Path nodesLocal(DseVersion version)
+    {
+        return existing(ROOT.resolve("nodes").resolve(version.dir).resolve("local"));
+    }
+
+    /** {@code nodes/peers} of a node of the given version with at least one peer (a msgpack array). */
+    public static Path nodesPeers(DseVersion version)
+    {
+        return existing(ROOT.resolve("nodes").resolve(version.dir).resolve("peers"));
+    }
+
+    /**
+     * {@code nodes/peers} as DSE 6.9.26 writes it on a single node: an empty msgpack map. The file is
+     * version-independent: {@link #installNodesDirectory} uses it for either version.
+     */
+    public static Path nodesPeersEmpty()
+    {
+        return existing(ROOT.resolve("nodes").resolve(DseVersion.DSE_6_9_26.dir).resolve("peers-empty"));
+    }
+
+    /** {@code nodes/local} of DSE 6.9.26 after a {@code TRUNCATE}: carries one truncation record. */
+    public static Path nodesLocalAfterTruncate()
+    {
+        return existing(ROOT.resolve("nodes").resolve(DseVersion.DSE_6_9_26.dir).resolve("local-after-truncate"));
+    }
+
+    /**
+     * Copies the node files of a version into {@code <metadataDir>/nodes/} as a DSE node leaves them,
+     * so that a reader can be pointed at {@code metadataDir}. With {@code emptyPeers} the peers file is
+     * {@link #nodesPeersEmpty()}, the same version-independent empty map whatever the version.
+     */
+    public static Path installNodesDirectory(Path metadataDir, DseVersion version, boolean emptyPeers) throws IOException
+    {
+        Path nodes = Files.createDirectories(metadataDir.resolve("nodes"));
+        Files.copy(nodesLocal(version), nodes.resolve("local"), StandardCopyOption.REPLACE_EXISTING);
+        Files.copy(emptyPeers ? nodesPeersEmpty() : nodesPeers(version), nodes.resolve("peers"), StandardCopyOption.REPLACE_EXISTING);
+        return nodes;
+    }
+
+    /**
+     * Directory holding one complete trie ({@code bb}) sstable of the collection table {@code test_ks.t} with an SAI
+     * index on {@code v}, written by the given version (README, {@code sstables/}).
+     */
+    public static Path sstableDirectory(DseVersion version)
+    {
+        return existing(ROOT.resolve("sstables").resolve(version.dir + "-t"));
+    }
+
+    /** Every component file of {@link #sstableDirectory(DseVersion)}. */
+    public static List<Path> sstableComponents(DseVersion version) throws IOException
+    {
+        List<Path> files = new ArrayList<>();
+        try (Stream<Path> s = Files.list(sstableDirectory(version)))
+        {
+            s.filter(p -> p.getFileName().toString().startsWith("bb-1-bti-")).sorted().forEach(files::add);
+        }
+        assertTrue("expected the 8 sstable components and the SAI ones under " + sstableDirectory(version) + ", found " + files,
+                   files.size() > 8);
+        return files;
+    }
+
+    /**
+     * A data directory of a DSE 6.8.65 node holding only its {@code system_auth/role_permissions} sstables, copied from
+     * the second node of the three-node test cluster {@code dse-lab} on 2026-10-02, while nodes 1 and 2 ran DSE and
+     * node 3 already ran this software: the grants DSE and the test setup made.
+     */
+    public static Path schemaDataDirectory()
+    {
+        return existing(ROOT.resolve("schema").resolve(DseVersion.DSE_6_8_65.dir).resolve("sstables"));
+    }
+
+    /** {@code system_auth.role_permissions}, in {@link #schemaDataDirectory()}. */
+    public static final UUID ROLE_PERMISSIONS_TABLE_ID = UUID.fromString("3afbe79f-2194-31a7-add7-f5ab90d8ec9c");
+
+    /** The id of {@code lab.lwt} ({@code id int PRIMARY KEY, v int}) on the DSE 6.8.65 test cluster of {@link #paxosRows()}. */
+    public static final UUID PAXOS_LWT_TABLE_ID = UUID.fromString("a77c0571-b80b-11f1-acb3-9d12a1a4d70a");
+
+    /** The id of {@code bbtest.t} (the collection table) on the DSE 6.8.65 test cluster of {@link #paxosRows()}. */
+    public static final UUID PAXOS_COLLECTION_TABLE_ID = UUID.fromString("9f201230-b811-11f1-acb3-9d12a1a4d70a");
+
+    /**
+     * The TTL DSE wrote the rows of {@link #paxosRows()} and of {@link #dse6926PaxosSSTableDirectory()} with: the
+     * gc_grace_seconds of their tables on the two test clusters.
+     */
+    public static final int PAXOS_DSE_TTL_SECONDS = 864000;
+
+    /**
+     * The id of {@code lab.lwt} ({@code id int PRIMARY KEY, v int}) on the DSE 6.9.26 test cluster of
+     * {@link #dse6926PaxosSSTableDirectory()}, another cluster than the one of {@link #paxosRows()}: not
+     * {@link #PAXOS_LWT_TABLE_ID}.
+     */
+    public static final UUID PAXOS_DSE_6_9_26_LWT_TABLE_ID = UUID.fromString("1fab9c81-bb0f-11f1-91d0-b3b5fc586fca");
+
+    /** The messaging version DSE 6.9.26 stores in {@code proposal_version} and {@code most_recent_commit_version}. */
+    public static final int PAXOS_DSE_6_9_26_VERSION = 1536;
+
+    /**
+     * The rows of the sstable of {@link #dse6926PaxosSSTableDirectory()}: 100 left by the test data set, 3 by later
+     * lightweight transactions through the same node (ids 9001 to 9003).
+     */
+    public static final int PAXOS_DSE_6_9_26_ROWS = 103;
+
+    /**
+     * Directory holding the {@code system.paxos} sstable DSE 6.9.26 left on the first node of its test cluster (README,
+     * {@code paxos/dse-6.9.26/}), as DSE wrote it: trie {@code bb}, generation 4, {@link #PAXOS_DSE_6_9_26_ROWS}
+     * committed rows of {@link #PAXOS_DSE_6_9_26_LWT_TABLE_ID} tagged {@link #PAXOS_DSE_6_9_26_VERSION}, every cell with
+     * the TTL {@link #PAXOS_DSE_TTL_SECONDS} from the second of its ballot (or the next).
+     */
+    public static Path dse6926PaxosSSTableDirectory()
+    {
+        return existing(ROOT.resolve("paxos").resolve(DseVersion.DSE_6_9_26.dir));
+    }
+
+    /** Every component file of {@link #dse6926PaxosSSTableDirectory()}. */
+    public static List<Path> dse6926PaxosSSTableComponents() throws IOException
+    {
+        List<Path> files = new ArrayList<>();
+        try (Stream<Path> s = Files.list(dse6926PaxosSSTableDirectory()))
+        {
+            s.filter(p -> p.getFileName().toString().startsWith("bb-4-bti-")).sorted().forEach(files::add);
+        }
+        assertEquals("components under " + dse6926PaxosSSTableDirectory() + ": " + files, 8, files.size());
+        return files;
+    }
+
+    /**
+     * The CQL creating the two tables of {@link #paxosRows()} with their ids on the DSE 6.8.65 test cluster, keyspaces
+     * {@code lab} and {@code bbtest} with {@code SimpleStrategy} and the given replication factor.
+     */
+    public static List<String> paxosSchema(int replicationFactor)
+    {
+        String replication = " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': " + replicationFactor + '}';
+        return Arrays.asList("CREATE KEYSPACE lab" + replication,
+                             "CREATE TABLE lab.lwt (id int PRIMARY KEY, v int) WITH ID = " + PAXOS_LWT_TABLE_ID,
+                             "CREATE KEYSPACE bbtest" + replication,
+                             "CREATE TYPE bbtest.addr (street text, zip int)",
+                             "CREATE TABLE bbtest.t (id int, ck text, fu frozen<addr>, l list<int>, m map<text, int>, " +
+                             "n bigint, s int static, tp frozen<tuple<int, text>>, u addr, v text, PRIMARY KEY (id, ck)) WITH ID = " +
+                             PAXOS_COLLECTION_TABLE_ID);
+    }
+
+    /** A CQL statement and its bound values. */
+    public static final class Statement
+    {
+        public final String cql;
+        public final Object[] values;
+
+        private Statement(String cql, Object... values)
+        {
+            this.cql = cql;
+            this.values = values;
+        }
+    }
+
+    /** A row of DSE 6.8.65's {@code system.paxos}; a null field is a column DSE left null. */
+    public static final class PaxosRow
+    {
+        public final ByteBuffer rowKey;
+        public final UUID cfId;
+        public final UUID inProgressBallot;
+        public final UUID proposalBallot;
+        public final ByteBuffer proposal;
+        public final Integer proposalVersion;
+        public final UUID mostRecentCommitAt;
+        public final ByteBuffer mostRecentCommit;
+        public final Integer mostRecentCommitVersion;
+
+        private PaxosRow(String[] f)
+        {
+            rowKey = ByteBuffer.wrap(hex(f[0]));
+            cfId = UUID.fromString(f[1]);
+            inProgressBallot = uuidOrNull(f[2]);
+            proposalBallot = uuidOrNull(f[3]);
+            proposal = blobOrNull(f[4]);
+            proposalVersion = "null".equals(f[5]) ? null : Integer.valueOf(f[5]);
+            mostRecentCommitAt = uuidOrNull(f[6]);
+            mostRecentCommit = blobOrNull(f[7]);
+            mostRecentCommitVersion = "null".equals(f[8]) ? null : Integer.valueOf(f[8]);
+        }
+
+        private PaxosRow(PaxosRow row, UUID inProgressBallot, UUID proposalBallot, ByteBuffer proposal, UUID mostRecentCommitAt,
+                         ByteBuffer mostRecentCommit)
+        {
+            rowKey = row.rowKey;
+            cfId = row.cfId;
+            this.inProgressBallot = inProgressBallot;
+            this.proposalBallot = proposalBallot;
+            this.proposal = proposal;
+            proposalVersion = row.proposalVersion;
+            this.mostRecentCommitAt = mostRecentCommitAt;
+            this.mostRecentCommit = mostRecentCommit;
+            mostRecentCommitVersion = row.mostRecentCommitVersion;
+        }
+
+        private static UUID uuidOrNull(String s)
+        {
+            return "null".equals(s) ? null : UUID.fromString(s);
+        }
+
+        private static ByteBuffer blobOrNull(String s)
+        {
+            return "null".equals(s) ? null : ByteBuffer.wrap(hex(s));
+        }
+
+        /**
+         * This row with its updates as DSE 6.0 serializes them (WRITES version OSS_30): without the maximum timestamp
+         * that follows the table id from DSE 6.8 on.
+         */
+        public PaxosRow withoutMaxTimestamp()
+        {
+            return new PaxosRow(this, inProgressBallot, proposalBallot, withoutMaxTimestamp(proposal), mostRecentCommitAt,
+                                withoutMaxTimestamp(mostRecentCommit));
+        }
+
+        private static ByteBuffer withoutMaxTimestamp(ByteBuffer update)
+        {
+            if (update == null)
+                return null;
+            byte[] bytes = new byte[update.remaining()];
+            update.duplicate().get(bytes);
+            assertTrue("an update of " + bytes.length + " bytes, shorter than its table id and maximum timestamp", bytes.length >= 24);
+            byte[] stripped = new byte[bytes.length - 8];
+            System.arraycopy(bytes, 0, stripped, 0, 16);
+            System.arraycopy(bytes, 24, stripped, 16, bytes.length - 24);
+            return ByteBuffer.wrap(stripped);
+        }
+
+        /**
+         * This row with its ballots moved by {@code micros}, keeping their flag and their unique part: the update bytes do
+         * not depend on the ballots, and a test that runs the Paxos of this software over the row needs ballots within the
+         * gc_grace_seconds of the table, since older state is purged.
+         */
+        public PaxosRow withBallotsShiftedBy(long micros)
+        {
+            return new PaxosRow(this, shift(inProgressBallot, micros), shift(proposalBallot, micros), proposal,
+                                shift(mostRecentCommitAt, micros), mostRecentCommit);
+        }
+
+        private static UUID shift(UUID ballot, long micros)
+        {
+            if (ballot == null)
+                return null;
+            Ballot b = Ballot.fromUuid(ballot);
+            return Ballot.atUnixMicrosWithLsb(b.unixMicros() + micros, b.lsb(), b.flag()).asUUID();
+        }
+
+        /** The partition key of the row in the user table, an {@code int} in both tables. */
+        public int key()
+        {
+            return rowKey.getInt(rowKey.position());
+        }
+
+        /**
+         * The statements writing this row to {@code system.paxos} as DSE wrote it, its versions replaced by
+         * {@code storedVersion}: each column with the timestamp of its ballot and the TTL {@link #PAXOS_DSE_TTL_SECONDS}.
+         * DSE nulls the proposal at commit but leaves its version, written with the commit.
+         */
+        public List<Statement> saveStatements(int storedVersion)
+        {
+            String update = "UPDATE system.paxos USING TIMESTAMP ? AND TTL ? SET ";
+            String where = " WHERE row_key = ? AND cf_id = ?";
+            long commitMicros = Ballot.fromUuid(mostRecentCommitAt).unixMicros();
+            List<Statement> statements = new ArrayList<>();
+            statements.add(new Statement(update + "most_recent_commit_at = ?, most_recent_commit = ?, most_recent_commit_version = ?" + where,
+                                         commitMicros, PAXOS_DSE_TTL_SECONDS, mostRecentCommitAt, mostRecentCommit, storedVersion, rowKey, cfId));
+            if (inProgressBallot != null)
+                statements.add(new Statement(update + "in_progress_ballot = ?" + where,
+                                             Ballot.fromUuid(inProgressBallot).unixMicros(), PAXOS_DSE_TTL_SECONDS, inProgressBallot, rowKey, cfId));
+            if (proposalBallot != null)
+                statements.add(new Statement(update + "proposal_ballot = ?, proposal = ?, proposal_version = ?" + where,
+                                             Ballot.fromUuid(proposalBallot).unixMicros(), PAXOS_DSE_TTL_SECONDS, proposalBallot, proposal,
+                                             storedVersion, rowKey, cfId));
+            else if (proposalVersion != null)
+                statements.add(new Statement(update + "proposal_version = ?" + where,
+                                             commitMicros, PAXOS_DSE_TTL_SECONDS, storedVersion, rowKey, cfId));
+            return statements;
+        }
+
+        /**
+         * The statement writing this row's committed update to {@code system.paxos} as a proposal DSE accepted but did not
+         * commit, at its commit ballot, with no commit: DSE nulls the proposal at commit, so the fixture has none.
+         */
+        public Statement saveCommitAsAcceptedProposal(int storedVersion)
+        {
+            return new Statement("UPDATE system.paxos USING TIMESTAMP ? AND TTL ? SET in_progress_ballot = ?, proposal_ballot = ?, " +
+                                 "proposal = ?, proposal_version = ? WHERE row_key = ? AND cf_id = ?",
+                                 Ballot.fromUuid(mostRecentCommitAt).unixMicros(), PAXOS_DSE_TTL_SECONDS, mostRecentCommitAt,
+                                 mostRecentCommitAt, mostRecentCommit, storedVersion, rowKey, cfId);
+        }
+    }
+
+    /**
+     * Rows tagged with DSE 6.8.65's messaging version 1024 in {@code system.paxos} of the first node of the DSE 6.8.65
+     * test cluster after its upgrade to this software, as {@code cqlsh} printed them (README, {@code paxos/}): one of
+     * {@code lab.lwt} and two of {@code bbtest.t}.
+     */
+    public static List<PaxosRow> paxosRows() throws IOException
+    {
+        Path file = existing(ROOT.resolve("paxos").resolve(DseVersion.DSE_6_8_65.dir).resolve("system-paxos.tsv"));
+        List<String> lines = Files.readAllLines(file);
+        assertFalse("empty " + file, lines.isEmpty());
+        assertEquals("row_key\tcf_id\tin_progress_ballot\tproposal_ballot\tproposal\tproposal_version\t" +
+                     "most_recent_commit_at\tmost_recent_commit\tmost_recent_commit_version", lines.get(0));
+        List<PaxosRow> rows = new ArrayList<>();
+        for (String line : lines.subList(1, lines.size()))
+        {
+            String[] f = line.split("\t");
+            assertEquals("expected 9 columns in " + line, 9, f.length);
+            rows.add(new PaxosRow(f));
+        }
+        return rows;
+    }
+
+    private static Path existing(Path path)
+    {
+        assertTrue("missing fixture " + path.toAbsolutePath(), Files.exists(path));
+        return path;
+    }
+
+    private static byte[] hex(String s)
+    {
+        assertTrue("not an even number of hex digits: " + s, s.matches("([0-9a-fA-F]{2})+"));
+        return Hex.hexToBytes(s);
+    }
+}

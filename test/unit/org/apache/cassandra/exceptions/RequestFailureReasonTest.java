@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.exceptions;
 import java.io.IOException;
+import java.util.EnumSet;
 
 import org.junit.Test;
 
@@ -23,6 +24,7 @@ import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.schema.TableId;
 
+import static org.apache.cassandra.net.MessagingService.VERSION_3014;
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.MessagingService.VERSION_50;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
@@ -104,6 +106,40 @@ public class RequestFailureReasonTest
         {
             assertEquals(RequestFailureReason.UNKNOWN_COLUMN, roundTrip(RequestFailureReason.UNKNOWN_COLUMN, version));
             assertEquals(RequestFailureReason.UNKNOWN_TABLE, roundTrip(RequestFailureReason.UNKNOWN_TABLE, version));
+        }
+    }
+
+    @Test
+    public void testPre40Reasons() throws IOException
+    {
+        // the reasons DSE 6 also has, which it writes at 12 with its own codes
+        EnumSet<RequestFailureReason> shared = EnumSet.of(RequestFailureReason.READ_TOO_MANY_TOMBSTONES, RequestFailureReason.INDEX_NOT_AVAILABLE,
+                                                          RequestFailureReason.UNKNOWN_TABLE, RequestFailureReason.UNKNOWN_COLUMN);
+        for (RequestFailureReason reason : RequestFailureReason.values())
+        {
+            RequestFailureReason expected = shared.contains(reason) ? reason : RequestFailureReason.UNKNOWN;
+            assertEquals(expected, roundTrip(reason, VERSION_3014));
+        }
+
+        // DSE 6's codes: 0 unknown, 1 too many tombstones, 2 index not available, 3 CDC segment full, 4 counter
+        // forwarding failure, 5 unknown table, 6 unknown keyspace, 7 unknown column, 256 and up its own
+        RequestFailureReason[] dse = { RequestFailureReason.UNKNOWN, RequestFailureReason.READ_TOO_MANY_TOMBSTONES, RequestFailureReason.INDEX_NOT_AVAILABLE,
+                                       RequestFailureReason.UNKNOWN, RequestFailureReason.UNKNOWN, RequestFailureReason.UNKNOWN_TABLE,
+                                       RequestFailureReason.UNKNOWN, RequestFailureReason.UNKNOWN_COLUMN };
+        for (int code = 0; code < dse.length; code++)
+            assertEquals(dse[code], readPre40(code));
+        assertEquals(RequestFailureReason.UNKNOWN, readPre40(260));
+    }
+
+    private static RequestFailureReason readPre40(int code) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            out.writeShort(code);
+            try (DataInputBuffer in = new DataInputBuffer(out.getData()))
+            {
+                return RequestFailureReason.serializer.deserialize(in, VERSION_3014);
+            }
         }
     }
 

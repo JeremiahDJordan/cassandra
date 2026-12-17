@@ -441,13 +441,17 @@ public class Version implements Comparable<Version>
         Version DEFAULT_VERSION = Version.parse(CassandraRelevantProperties.SAI_CURRENT_VERSION.getString());
 
         /**
-         * Default version selector that uses the same version for all keyspaces. Unless the version
-         * is set explicitly, a node in a storage compatibility mode before 5.0 uses {@link #EC},
-         * which every HCD 1.2 release reads, so the node can still roll back.
+         * Default version selector that uses the same version for all keyspaces: in storage_compatibility_mode
+         * DSE_6_8 and DSE_6_9 the version that DSE release reads, {@link #AA} or {@link #CA}. Otherwise, unless the
+         * version is set explicitly, a node in a storage compatibility mode before 5.0 uses {@link #EC}, which every
+         * HCD 1.2 release reads, so the node can still roll back.
          */
-        Selector DEFAULT = CassandraRelevantProperties.SAI_CURRENT_VERSION.isPresent()
-                           ? keyspace -> DEFAULT_VERSION
-                           : keyspace -> getCompatibleVersion();
+        Selector DEFAULT = keyspace -> {
+            String dseVersion = DatabaseDescriptor.getStorageCompatibilityModeForWrites().saiVersion;
+            if (dseVersion != null)
+                return parse(dseVersion);
+            return CassandraRelevantProperties.SAI_CURRENT_VERSION.isPresent() ? DEFAULT_VERSION : getCompatibleVersion();
+        };
 
         private static Version getCompatibleVersion()
         {

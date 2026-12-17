@@ -64,6 +64,7 @@ import static java.lang.Math.min;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.cassandra.net.InternodeConnectionUtils.isSSLError;
 import static org.apache.cassandra.net.MessagingService.current_version;
+import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.OutboundConnectionInitiator.*;
 import static org.apache.cassandra.net.OutboundConnections.LARGE_MESSAGE_THRESHOLD;
 import static org.apache.cassandra.net.ResourceLimits.*;
@@ -485,6 +486,16 @@ public class OutboundConnection
     }
 
     /**
+     * Refuses a request queued before the connection was made at a version before 4.0, to a DSE 6 node, which closes
+     * the connection on a verb it doesn't map.
+     */
+    private static void checkVerbExists(Message<?> message, int messagingVersion)
+    {
+        if (messagingVersion < VERSION_40 && !message.verb().existsInPre40Dialect())
+            throw new IncompatibleMessagingVersionException(String.format("%s doesn't exist at messaging version %d", message.verb(), messagingVersion));
+    }
+
+    /**
      * Take any necessary cleanup action after a message has been selected to be discarded from the queue.
      *
      * Only to be invoked by the delivery thread
@@ -822,6 +833,7 @@ public class OutboundConnection
                         }
 
                         Tracing.instance.traceOutgoingMessage(next, messageSize, settings.connectTo);
+                        checkVerbExists(next, messagingVersion);
                         Message.serializer.serialize(next, out, messagingVersion);
 
                         if (sending.length() != sendingBytes + messageSize)
@@ -989,6 +1001,7 @@ public class OutboundConnection
                     throw new Message.OversizedMessageException(messageSize);
 
                 Tracing.instance.traceOutgoingMessage(send, messageSize, established.settings.connectTo);
+                checkVerbExists(send, established.messagingVersion);
                 Message.serializer.serialize(send, out, established.messagingVersion);
 
                 if (out.position() != messageSize)
@@ -1092,6 +1105,8 @@ public class OutboundConnection
 
             // our connection settings, possibly updated on retry
             int messagingVersion = template.endpointToVersion().get(template.to);
+            // the version of the peer, null if unknown, when the current attempt began
+            Integer attemptedRawVersion;
             OutboundConnectionSettings settings;
 
             /**
@@ -1175,6 +1190,10 @@ public class OutboundConnection
                         // the messaging version we connected with was incorrect; try again with the one supplied by the remote host
                         messagingVersion = result.retry().withMessagingVersion;
                         settings.endpointToVersion.set(settings.to, messagingVersion);
+                        // a DSE 6 node answered: the other connections and the features gated on its version learn it too,
+                        // unless the node learnt another version since this attempt began
+                        if (messagingVersion < VERSION_40)
+                            MessagingService.instance().setVersionIfUnchanged(settings.to, attemptedRawVersion, messagingVersion);
 
                         initiate();
                         break;
@@ -1212,7 +1231,12 @@ public class OutboundConnection
                  * as a result of an inbound connection) and can result in the wrong outbound
                  * port being selected if configured with legacy_ssl_storage_port_enabled=true.
                  */
-                int knownMessagingVersion = messagingVersion();
+                // read first, so that a version recorded after it fails the check of a retry
+                attemptedRawVersion = MessagingService.instance().versions.getRawIfKnown(template.to);
+                // in the DSE modes a peer's version can cross 12 after this connection copied the versions
+                int knownMessagingVersion = DatabaseDescriptor.getStorageCompatibilityMode().isDse()
+                                            ? MessagingService.instance().versions.get(template.to)
+                                            : messagingVersion();
                 if (knownMessagingVersion != messagingVersion)
                 {
                     logger.trace("Endpoint version changed from {} to {} since connection initialized, updating.",
@@ -1224,6 +1248,8 @@ public class OutboundConnection
                 if (messagingVersion > settings.acceptVersions.max)
                     messagingVersion = settings.acceptVersions.max;
 
+                settings = settings.withLegacyPortIfNecessary();
+
                 // In mixed mode operation, some nodes might be configured to use SSL for internode connections and
                 // others might be configured to not use SSL. When a node is configured in optional SSL mode, It should
                 // be able to handle SSL and Non-SSL internode connections. We take care of this when accepting NON-SSL
@@ -1231,13 +1257,18 @@ public class OutboundConnection
                 // For outbound connections, if the authentication fails, we should fall back to other SSL strategies
                 // while talking to older nodes in the cluster which are configured to make NON-SSL connections
                 SslFallbackConnectionType[] fallBackSslFallbackConnectionTypes = SslFallbackConnectionType.values();
-                int index = sslFallbackEnabled && settings.withEncryption() && settings.encryption.getOptional() ?
+                // DSE 6 nodes accept no plain text where they expect TLS
+                int index = sslFallbackEnabled && settings.withEncryption() && settings.encryption.getOptional()
+                            && !DatabaseDescriptor.getStorageCompatibilityMode().isDse() ?
                             (int) (connectionAttempts - 1) % fallBackSslFallbackConnectionTypes.length : 0;
                 if (fallBackSslFallbackConnectionTypes[index] != SslFallbackConnectionType.SERVER_CONFIG)
                 {
                     logger.info("ConnectionId {} is falling back to {} reconnect strategy for retry", id(), fallBackSslFallbackConnectionTypes[index]);
                 }
-                initiateMessaging(eventLoop, type, fallBackSslFallbackConnectionTypes[index], settings, result)
+                // the pre-4.0 handshake is only spoken in the DSE modes
+                int requestMessagingVersion = messagingVersion < VERSION_40 && !DatabaseDescriptor.getStorageCompatibilityMode().isDse()
+                                              ? VERSION_40 : messagingVersion;
+                initiateMessaging(eventLoop, type, fallBackSslFallbackConnectionTypes[index], settings, requestMessagingVersion, result)
                 .addListener(future -> {
                     if (future.isCancelled())
                         return;

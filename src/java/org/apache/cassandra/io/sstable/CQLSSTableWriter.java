@@ -745,7 +745,10 @@ public class CQLSSTableWriter implements Closeable
                                                      : new SSTableSimpleUnsortedWriter(directory, ref, preparedModificationStatement.updatedColumns(), maxSSTableSizeInMiB);
 
                 if (format != null)
+                {
+                    DatabaseDescriptor.getStorageCompatibilityModeForWrites().validateSstableFormat(format);
                     writer.setSSTableFormatType(format);
+                }
 
                 if (buildIndexes && !indexStatements.isEmpty())
                 {

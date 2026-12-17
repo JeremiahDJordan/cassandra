@@ -443,6 +443,16 @@ public class OutboundConnectionSettings
                                         : MessagingService.accept_messaging;
     }
 
+    /**
+     * In the DSE modes an encrypted connection dials {@code ssl_storage_port}: DSE 6.8 accepts TLS only there.
+     */
+    public OutboundConnectionSettings withLegacyPortIfNecessary()
+    {
+        if (!withEncryption() || !DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+            return this;
+        return withConnectTo(connectTo().withPort(DatabaseDescriptor.getSSLStoragePort()));
+    }
+
     public InetAddressAndPort connectTo()
     {
         InetAddressAndPort connectTo = this.connectTo;

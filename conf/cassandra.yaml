@@ -1298,6 +1298,7 @@ sstable_preemptive_open_interval: 50MiB
 # not readable by previous Cassandra versions. At some point, this option will become true by default
 # and eventually get removed from the configuration.
 # In Converged Cassandra, we enable this option by default
+# storage_compatibility_mode DSE_6_8 and DSE_6_9 ignore it and write numeric generations, as DSE reads them.
 uuid_sstable_identifiers_enabled: true
 
 # When enabled, permits Cassandra to zero-copy stream entire eligible
@@ -2404,6 +2405,9 @@ drop_compact_storage_enabled: false
 #                 5.0.9 or later, as NEWS.txt describes. DataStax-only features stay unavailable until the upgrade
 #                 from Apache Cassandra is finished. Use it to upgrade from Apache Cassandra 5.0, then move to
 #                 UPGRADING and NONE.
+# ** DSE_6_8, DSE_6_9: Write the sstables and system tables DSE 6.8 or DSE 6.9 reads, so that a cluster upgraded in
+#                      place from that release can go back to it as NEWS.txt describes. Use it to upgrade from DSE
+#                      6.8 or 6.9, then move to UPGRADING and NONE.
 # ** UPGRADING:   The cluster monitors the version of each node during this interim stage. This has a cost but ensures
 #                all new features, formats, versions, etc. are enabled safely.
 # ** NONE:        Start with all the new features and formats enabled.

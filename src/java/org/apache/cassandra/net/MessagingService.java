@@ -25,12 +25,14 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.IntPredicate;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
@@ -43,6 +45,7 @@ import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
@@ -52,6 +55,7 @@ import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
@@ -296,6 +300,9 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public static final int current_version = currentVersion();
     // DSE 6.8 version for backward compatibility
     public static final int VERSION_DSE_68 = 168;
+    // DSE 6's versions in the handshake and in gossip, its relative version shifted left by 8: 1024 for DSE 6.8.1+,
+    // 1536 for DSE 6.9.7+. DSE 6 speaks the 3.0.14 dialect, VERSION_3014, to other nodes.
+    public static final int MIN_DSE_VERSION = 1 << 8;
     // DS Converged Cassandra 6.0, which this release doesn't speak but exchanges schema with
     public static final int VERSION_DS_30 = 120;
     static AcceptVersions accept_messaging;
@@ -318,6 +325,17 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
     static Map<Integer, Integer> versionOrdinalMap = Arrays.stream(Version.values()).collect(Collectors.toMap(v -> v.value, Enum::ordinal));
 
+    /**
+     * The version a pre-4.0 handshake carries for {@code version}: in the DSE modes, 12 for {@link #VERSION_3014}, at
+     * which DSE 6 also carries repair messages and sends its column filters and failure reasons as at 12 (see
+     * {@link org.apache.cassandra.db.filter.ColumnFilter.Serializer}, {@link RequestFailureReason.Serializer}); every
+     * other message keeps the 3.0.14 layout.
+     */
+    static int pre40HandshakeVersion(int version)
+    {
+        return version == VERSION_3014 && DatabaseDescriptor.getStorageCompatibilityMode().isDse() ? VERSION_40 : version;
+    }
+
     private static int currentVersion()
     {
         // per node rather than per JVM, so that in-JVM tests can run nodes in several modes
@@ -334,11 +352,14 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
 
     /**
-     * The messaging version whose features this node uses for its own requests: {@link #VERSION_50} while the Apache
-     * upgrade path is active, as Apache Cassandra 5.0 nodes may share the cluster, {@link #current_version} otherwise.
+     * The messaging version whose features this node uses for its own requests: {@link #VERSION_3014} in the DSE modes,
+     * as DSE 6 nodes may share the cluster, {@link #VERSION_50} while the Apache upgrade path is active, as Apache
+     * Cassandra 5.0 nodes may share the cluster, {@link #current_version} otherwise.
      */
     public static int featureVersion()
     {
+        if (DatabaseDescriptor.getStorageCompatibilityMode() != null && DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+            return VERSION_3014;
         return ApacheUpgradePath.isActive() ? VERSION_50 : current_version;
     }
 
@@ -373,6 +394,41 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public static boolean isDataStax50OrLater(int version)
     {
         return version >= VERSION_DS_20 && version != VERSION_DSE_68;
+    }
+
+    /**
+     * The messaging version to decode a mutation stored in system.batches or system.paxos with {@code storedVersion}.
+     * DSE 6 stores its own messaging versions, whose rows outlive any storage compatibility mode: 256 and 512 (DSE 6.0)
+     * with the layout of {@link #VERSION_40}, 768, 1024, 1280 and 1536 (DSE 6.8 and 6.9) with that of
+     * {@link #VERSION_DSE_68}. A version below 256 is returned as it is.
+     *
+     * @throws IllegalArgumentException for another version of 256 or more
+     */
+    public static int storedDecodingVersion(int storedVersion)
+    {
+        if (storedVersion < 256)
+            return storedVersion;
+        if (!isDseStoredVersion(storedVersion))
+            throw new IllegalArgumentException(String.format("Messaging version %d is not one of DSE 6 (256, 512, 768, 1024, 1280 or 1536)",
+                                                             storedVersion));
+        return storedVersion < 768 ? VERSION_40 : VERSION_DSE_68;
+    }
+
+    /** Whether {@code storedVersion} is one of the messaging versions DSE 6 stores with its mutations. */
+    public static boolean isDseStoredVersion(int storedVersion)
+    {
+        switch (storedVersion)
+        {
+            case 256:
+            case 512:
+            case 768:
+            case 1024:
+            case 1280:
+            case 1536:
+                return true;
+            default:
+                return false;
+        }
     }
 
     /**
@@ -602,6 +658,18 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
 
     private void doSend(Message message, InetAddressAndPort to, ConnectionType specifyConnection)
     {
+        if (DatabaseDescriptor.getStorageCompatibilityMode().isDse() && !message.verb().existsInPre40Dialect())
+        {
+            int version = versions.get(to);
+            if (version < VERSION_40)
+            {
+                String error = String.format("Not sending %s to %s: a node at messaging version %d does not know it", message.verb(), to, version);
+                NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, MINUTES, error);
+                callbacks.onFailedSerialize(message, to, version, 0, new IncompatibleMessagingVersionException(error));
+                return;
+            }
+        }
+
         // expire the callback if the message failed to enqueue (failed to establish a connection or exceeded queue capacity)
         while (true)
         {
@@ -703,6 +771,37 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
             return messagingPool.reconnectWithNewIp(preferredAddress);
 
         return null;
+    }
+
+    /**
+     * Records the messaging version of a peer, as {@link #setVersion}, if the version recorded for it, or its absence, is
+     * still {@code expected}.
+     */
+    public synchronized void setVersionIfUnchanged(InetAddressAndPort endpoint, @Nullable Integer expected, int version)
+    {
+        if (Objects.equals(versions.getRawIfKnown(endpoint), expected))
+            setVersion(endpoint, version);
+    }
+
+    /**
+     * Records the messaging version of a peer. In the DSE modes, when the version crosses {@link #VERSION_40}, in either
+     * direction, the outbound connections to the peer are made again, keeping their queues, so that they use the
+     * handshake and dialect of the new version.
+     */
+    public synchronized void setVersion(InetAddressAndPort endpoint, int version)
+    {
+        // the connections to a peer of unknown version use the current one
+        int previous = versions.get(endpoint);
+        versions.set(endpoint, version);
+        if ((previous < VERSION_40) != (version < VERSION_40) && DatabaseDescriptor.getStorageCompatibilityMode().isDse())
+        {
+            OutboundConnections connections = channelManagers.get(endpoint);
+            if (connections != null)
+            {
+                logger.info("Messaging version of {} changed from {} to {}; reconnecting", endpoint, previous, version);
+                connections.reconnect();
+            }
+        }
     }
 
     /**

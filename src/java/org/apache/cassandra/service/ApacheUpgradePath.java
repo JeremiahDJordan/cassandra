@@ -56,7 +56,7 @@ import static org.apache.cassandra.utils.StorageCompatibilityMode.UPGRADING;
  * or such a member runs, it computes its schema version over Apache's schema columns and writes none of the
  * DataStax-only ones, so that every node agrees on it.
  * <p>
- * Each node records in {@link #FILE} of its metadata directory the last of CASSANDRA_4, HCD_1 and CASSANDRA_5 it
+ * Each node records in {@link #FILE} of its metadata directory the last mode other than UPGRADING and NONE it
  * started in, keeps it in UPGRADING and removes it in NONE. It advertises its mode and that record in
  * {@link #GOSSIP_STATE} as {@code mode=<mode>;compat=<mode or none>}.
  */

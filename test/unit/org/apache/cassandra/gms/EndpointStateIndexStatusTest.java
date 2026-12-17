@@ -36,7 +36,6 @@ import org.apache.cassandra.utils.CassandraVersion;
 import org.json.simple.JSONValue;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
@@ -180,10 +179,10 @@ public class EndpointStateIndexStatusTest
     }
 
     @Test
-    public void testIndexStatusDroppedForPre40Peers() throws Exception
+    public void testIndexStatusCarriedForPre40Peers() throws Exception
     {
         String compact = IndexStatusFormat.toSerializedFormat(STATUSES);
-        assertNull(roundTrip(compact, MessagingService.VERSION_30).getApplicationState(ApplicationState.INDEX_STATUS));
+        assertEquals(compact, roundTrip(compact, MessagingService.VERSION_3014).getApplicationState(ApplicationState.INDEX_STATUS).value);
     }
 
     @Test

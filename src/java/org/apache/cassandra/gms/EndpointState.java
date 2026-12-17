@@ -26,6 +26,7 @@ import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -54,6 +55,7 @@ import org.apache.cassandra.nodes.LocalInfo;
 import org.apache.cassandra.nodes.NodeInfo;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.NullableSerializer;
+import org.apache.cassandra.utils.Pair;
 
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import org.apache.cassandra.utils.FBUtilities;
@@ -93,6 +95,8 @@ public class EndpointState
     private volatile long updateTimestamp;
     private volatile boolean isAlive;
     private volatile Consumer<UnaryOperator<NodeInfo<?>>> updater;
+    // the application states in DSE 6's ordinals, made once for the size and the serialization of a message to DSE 6
+    private volatile Pair<Map<ApplicationState, VersionedValue>, Set<Map.Entry<ApplicationState, VersionedValue>>> dseStates;
 
     public EndpointState(HeartBeatState initialHbState)
     {
@@ -216,6 +220,15 @@ public class EndpointState
     public Set<Map.Entry<ApplicationState, VersionedValue>> states()
     {
         return ref.get().applicationState.entrySet();
+    }
+
+    Set<Map.Entry<ApplicationState, VersionedValue>> dseStates()
+    {
+        Map<ApplicationState, VersionedValue> applicationState = ref.get().applicationState;
+        Pair<Map<ApplicationState, VersionedValue>, Set<Map.Entry<ApplicationState, VersionedValue>>> states = dseStates;
+        if (states == null || states.left != applicationState)
+            dseStates = states = Pair.create(applicationState, EndpointStateSerializer.toDseStates(applicationState.entrySet()));
+        return states.right;
     }
 
     public void addApplicationState(ApplicationState key, VersionedValue value)
@@ -502,7 +515,7 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
         HeartBeatState.serializer.serialize(hbState, out, version);
 
         /* serialize the map of ApplicationState objects */
-        Set<Map.Entry<ApplicationState, VersionedValue>> states = filterOutgoingStates(epState.states(), version);
+        Set<Map.Entry<ApplicationState, VersionedValue>> states = filterOutgoingStates(epState, version);
         out.writeInt(states.size());
         for (Map.Entry<ApplicationState, VersionedValue> state : states)
         {
@@ -517,20 +530,24 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
 
         int appStateSize = in.readInt();
         Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        Map<Integer, VersionedValue> dseStates = version < MessagingService.VERSION_40 ? new HashMap<>() : null;
         for (int i = 0; i < appStateSize; ++i)
         {
             int key = in.readInt();
             VersionedValue value = VersionedValue.serializer.deserialize(in, version);
-            states.put(Gossiper.STATES[key], value);
+            if (dseStates != null)
+                dseStates.put(key, value);
+            else
+                states.put(Gossiper.STATES[key], value);
         }
 
-        return new EndpointState(hbState, filterIncomingStates(states, version));
+        return new EndpointState(hbState, dseStates != null ? fromDseStates(dseStates) : states);
     }
 
     public long serializedSize(EndpointState epState, int version)
     {
         long size = HeartBeatState.serializer.serializedSize(epState.getHeartBeatState(), version);
-        Set<Map.Entry<ApplicationState, VersionedValue>> states = filterOutgoingStates(epState.states(), version);
+        Set<Map.Entry<ApplicationState, VersionedValue>> states = filterOutgoingStates(epState, version);
         size += TypeSizes.sizeof(states.size());
         for (Map.Entry<ApplicationState, VersionedValue> state : states)
         {
@@ -549,16 +566,11 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
                 : value;
     }
 
-    @VisibleForTesting
-    static Set<Map.Entry<ApplicationState, VersionedValue>> filterOutgoingStates(Set<Map.Entry<ApplicationState, VersionedValue>> states, int version)
+    private static Set<Map.Entry<ApplicationState, VersionedValue>> filterOutgoingStates(EndpointState epState, int version)
     {
         if (version < MessagingService.VERSION_40)
-        {
-            Set<Map.Entry<ApplicationState, VersionedValue>> filteredStates = new HashSet<>();
-            for (Map.Entry<ApplicationState, VersionedValue> state : states)
-                filteredStates.addAll(filterOutgoingState(state, version).entrySet());
-            return filteredStates;
-        }
+            return epState.dseStates();
+        Set<Map.Entry<ApplicationState, VersionedValue>> states = epState.states();
         if (version == MessagingService.VERSION_40)
             states = withApache40States(states);
         if (version < MessagingService.VERSION_DS_20)
@@ -614,91 +626,179 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
         return states;
     }
 
-    private static Map<ApplicationState, VersionedValue> filterOutgoingState(Map.Entry<ApplicationState, VersionedValue> state, int version)
+    /*
+     * Below messaging version 4.0 the peer is a DSE 6 node: application states are exchanged by the ordinals of DSE 6,
+     * which are ours up to RPC_READY (14), with DSE's native address at 8 (our RPC_ADDRESS) and DSE_GOSSIP_STATE at 9
+     * (our X_11_PADDING). DSE 6 then has NATIVE_TRANSPORT_PORT, NATIVE_TRANSPORT_PORT_SSL, STORAGE_PORT,
+     * STORAGE_PORT_SSL, JMX_PORT, SCHEMA_COMPATIBILITY_VERSION (15 to 20), which we keep in our padding states X1 to X6
+     * to relay them to other DSE nodes, DISK_USAGE (21), and padding states (22 to 31), which DSE 6 doesn't use: our
+     * states that DSE 6 doesn't define travel there, so that nodes of this software learn them about each other through
+     * DSE nodes and over connections at 11.
+     */
+
+    private static final int DSE_NATIVE_TRANSPORT_PORT = 15;
+    private static final int DSE_STORAGE_PORT = 17;
+    private static final int DSE_DISK_USAGE = 21;
+    private static final int DSE_PADDING = 22;
+    private static final ApplicationState[] CARRIED_STATES = { ApplicationState.STATUS_WITH_PORT, ApplicationState.INTERNAL_ADDRESS_AND_PORT,
+                                                               ApplicationState.NATIVE_ADDRESS_AND_PORT, ApplicationState.SSTABLE_VERSIONS,
+                                                               ApplicationState.INDEX_STATUS, ApplicationState.X7, ApplicationState.X8,
+                                                               ApplicationState.X9, ApplicationState.X10 };
+    private static final int DSE_STATUS_WITH_PORT = DSE_PADDING;
+    private static final int DSE_INTERNAL_ADDRESS_AND_PORT = DSE_PADDING + 1;
+    private static final int DSE_NATIVE_ADDRESS_AND_PORT = DSE_PADDING + 2;
+    private static final ApplicationState[] DSE_ONLY_STATES = { ApplicationState.X1, ApplicationState.X2, ApplicationState.X3,
+                                                                ApplicationState.X4, ApplicationState.X5, ApplicationState.X6 };
+
+    static Set<Map.Entry<ApplicationState, VersionedValue>> toDseStates(Set<Map.Entry<ApplicationState, VersionedValue>> states)
     {
-        assert version < MessagingService.VERSION_40;
-        VersionedValue vv = state.getValue();
-        if (logger.isTraceEnabled())
-            logger.trace("Fetching the key from state {}({}) with value of {}", state.getKey(), state.getKey().ordinal(), vv);
-        String[] values;
-        switch (state.getKey())
+        Map<Integer, VersionedValue> dseStates = new HashMap<>();
+        // the state of a DSE node, whose address and port states we derived from the ones it gave us
+        boolean dseNode = false;
+        for (Map.Entry<ApplicationState, VersionedValue> state : states)
+            dseNode |= state.getKey() == ApplicationState.X_11_PADDING || Arrays.asList(DSE_ONLY_STATES).contains(state.getKey());
+
+        // our own states first, then DSE-format ones, which take precedence unless older than ours
+        for (Map.Entry<ApplicationState, VersionedValue> state : states)
         {
-            case INTERNAL_ADDRESS_AND_PORT:
-                values = splitAddressAndPort(vv);
-                if (values.length > 1)
-                    return Map.of(ApplicationState.values()[7], VersionedValue.unsafeMakeVersionedValue(values[0], vv.version),
-                                  ApplicationState.values()[17], VersionedValue.unsafeMakeVersionedValue(values[1], vv.version));
-                else
-                    return Map.of(ApplicationState.values()[17], VersionedValue.unsafeMakeVersionedValue(vv.value, vv.version));
-            case NATIVE_ADDRESS_AND_PORT:
-                values = splitAddressAndPort(vv);
-                if (values.length > 1)
-                    return Map.of(ApplicationState.values()[15], VersionedValue.unsafeMakeVersionedValue(values[1], vv.version));
-                else
-                    return Map.of(ApplicationState.values()[15], VersionedValue.unsafeMakeVersionedValue(vv.value, vv.version));
-            case STATUS_WITH_PORT:
-                values = splitStatusAndPort(vv);
-                if (values.length > 1)
-                    return Map.of(ApplicationState.values()[0], VersionedValue.unsafeMakeVersionedValue(values[0], vv.version));
-                else
-                    return Map.of(ApplicationState.values()[0], VersionedValue.unsafeMakeVersionedValue(vv.value, vv.version));
-            case DISK_USAGE:
-                return Map.of(ApplicationState.values()[21], state.getValue());
-            case SSTABLE_VERSIONS:
-                return Map.of();
-            case INDEX_STATUS:
-                return Map.of();
-            case RELEASE_VERSION:
-                return Map.of(ApplicationState.RELEASE_VERSION, filterValue(state.getKey(), vv, version));
-            default:
-                return Map.of(state.getKey(), state.getValue());
-        }
-    }
-
-    private static String[] splitStatusAndPort(VersionedValue vv)
-    {
-        return vv.value.split("[:,]");
-    }
-
-    private static String[] splitAddressAndPort(VersionedValue vv)
-    {
-        return vv.value.split(":");
-    }
-
-    @VisibleForTesting
-    static Map<ApplicationState, VersionedValue> filterIncomingStates(Map<ApplicationState, VersionedValue> states, int version)
-    {
-        if (version < MessagingService.VERSION_40)
-        {
-            Map<ApplicationState, VersionedValue> filteredStates = new EnumMap<>(ApplicationState.class);
-            for (Map.Entry<ApplicationState, VersionedValue> state : states.entrySet())
+            VersionedValue vv = state.getValue();
+            switch (state.getKey())
             {
-                VersionedValue vv = state.getValue();
-                if (logger.isTraceEnabled())
-                    logger.trace("Storing the key to state {}({}) with value of {}", state.getKey(), state.getKey().ordinal(), vv);
-                switch (state.getKey().ordinal())
-                {
-                    case 15:
-                        filteredStates.put(ApplicationState.NATIVE_ADDRESS_AND_PORT, vv);
-                        break;
-                    case 16:
-                        break;
-                    case 17:
-                        filteredStates.put(ApplicationState.INTERNAL_ADDRESS_AND_PORT, vv);
-                        break;
-                    case 18:
-                    case 19:
-                    case 20:
-                        break;
-                    case 21:
-                        filteredStates.put(ApplicationState.DISK_USAGE, vv);
-                        break;
-                    default:
-                        filteredStates.put(state.getKey(), vv);
-                }
+                case INTERNAL_ADDRESS_AND_PORT:
+                    putAddressAndPort(dseStates, ApplicationState.INTERNAL_IP.ordinal(), DSE_STORAGE_PORT, vv);
+                    break;
+                case NATIVE_ADDRESS_AND_PORT:
+                    putAddressAndPort(dseStates, ApplicationState.RPC_ADDRESS.ordinal(), DSE_NATIVE_TRANSPORT_PORT, vv);
+                    break;
+                case STATUS_WITH_PORT:
+                    dseStates.put(ApplicationState.STATUS.ordinal(), VersionedValue.unsafeMakeVersionedValue(withoutPorts(vv.value), vv.version));
+                    break;
+                case DISK_USAGE:
+                    dseStates.put(DSE_DISK_USAGE, vv);
+                    break;
+                case RELEASE_VERSION:
+                    dseStates.put(ApplicationState.RELEASE_VERSION.ordinal(), filterValue(state.getKey(), vv, MessagingService.VERSION_3014));
+                    break;
+                default:
+                    if (state.getKey().ordinal() <= ApplicationState.RPC_READY.ordinal()
+                        && state.getKey() != ApplicationState.STATUS && state.getKey() != ApplicationState.INTERNAL_IP
+                        && state.getKey() != ApplicationState.RPC_ADDRESS && state.getKey() != ApplicationState.X_11_PADDING)
+                        dseStates.put(state.getKey().ordinal(), vv);
             }
-            return filteredStates;
         }
+        for (Map.Entry<ApplicationState, VersionedValue> state : states)
+        {
+            ApplicationState key = state.getKey();
+            if (key == ApplicationState.STATUS || key == ApplicationState.INTERNAL_IP || key == ApplicationState.RPC_ADDRESS || key == ApplicationState.X_11_PADDING)
+                putIfNewer(dseStates, key.ordinal(), state.getValue(), dseNode);
+            else if (key.ordinal() >= ApplicationState.X1.ordinal() && key.ordinal() < ApplicationState.X1.ordinal() + DSE_ONLY_STATES.length)
+                putIfNewer(dseStates, DSE_NATIVE_TRANSPORT_PORT + key.ordinal() - ApplicationState.X1.ordinal(), state.getValue(), dseNode);
+
+            int carried = Arrays.asList(CARRIED_STATES).indexOf(key);
+            boolean derived = dseNode && (key == ApplicationState.STATUS_WITH_PORT || key == ApplicationState.INTERNAL_ADDRESS_AND_PORT
+                                          || key == ApplicationState.NATIVE_ADDRESS_AND_PORT);
+            if (carried >= 0 && !derived)
+                dseStates.put(DSE_PADDING + carried, state.getValue());
+        }
+
+        Set<Map.Entry<ApplicationState, VersionedValue>> filteredStates = new HashSet<>();
+        for (Map.Entry<Integer, VersionedValue> state : dseStates.entrySet())
+            filteredStates.add(new AbstractMap.SimpleImmutableEntry<>(Gossiper.STATES[state.getKey()], state.getValue()));
+        return filteredStates;
+    }
+
+    private static void putIfNewer(Map<Integer, VersionedValue> dseStates, int key, VersionedValue vv, boolean dseNode)
+    {
+        VersionedValue current = dseStates.get(key);
+        if (dseNode || current == null || vv.version >= current.version)
+            dseStates.put(key, vv);
+    }
+
+    private static void putAddressAndPort(Map<Integer, VersionedValue> dseStates, int addressState, int portState, VersionedValue vv)
+    {
+        try
+        {
+            InetAddressAndPort address = InetAddressAndPort.getByName(vv.value);
+            dseStates.put(addressState, VersionedValue.unsafeMakeVersionedValue(address.getHostAddress(false), vv.version));
+            dseStates.put(portState, VersionedValue.unsafeMakeVersionedValue(Integer.toString(address.getPort()), vv.version));
+        }
+        catch (UnknownHostException e)
+        {
+            logger.debug("Not sending {} to DSE nodes: it is not an address and port", vv.value);
+        }
+    }
+
+    private static final Pattern ADDRESS_AND_PORT = Pattern.compile("^\\[?([0-9a-fA-F.:]+?)\\]?:[0-9]+$");
+
+    /** A status with the ports of its addresses removed: the STATUS of DSE nodes has none. */
+    private static String withoutPorts(String status)
+    {
+        String[] pieces = status.split(VersionedValue.DELIMITER_STR, -1);
+        for (int i = 1; i < pieces.length; i++)
+            pieces[i] = ADDRESS_AND_PORT.matcher(pieces[i]).replaceFirst("$1");
+        return String.join(VersionedValue.DELIMITER_STR, pieces);
+    }
+
+    private static Map<ApplicationState, VersionedValue> fromDseStates(Map<Integer, VersionedValue> dseStates)
+    {
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        for (Map.Entry<Integer, VersionedValue> state : dseStates.entrySet())
+        {
+            int key = state.getKey();
+            if (isDerivedFromCarriedState(key, dseStates))
+                continue;
+            if (key >= 0 && key <= ApplicationState.RPC_READY.ordinal())
+                states.put(Gossiper.STATES[key], state.getValue());
+            else if (key >= DSE_NATIVE_TRANSPORT_PORT && key < DSE_NATIVE_TRANSPORT_PORT + DSE_ONLY_STATES.length)
+                states.put(DSE_ONLY_STATES[key - DSE_NATIVE_TRANSPORT_PORT], state.getValue());
+            else if (key == DSE_DISK_USAGE)
+                states.put(ApplicationState.DISK_USAGE, state.getValue());
+            else if (key >= DSE_PADDING && key < DSE_PADDING + CARRIED_STATES.length)
+                states.put(CARRIED_STATES[key - DSE_PADDING], state.getValue());
+        }
+        // a status DSE wrote, such as the shutdown of a node it relays, has no port, and is the newer one
+        VersionedValue status = states.get(ApplicationState.STATUS);
+        if (status != null)
+            states.put(ApplicationState.STATUS_WITH_PORT, status);
+        if (!states.containsKey(ApplicationState.INTERNAL_ADDRESS_AND_PORT))
+            withAddressAndPort(states, dseStates, ApplicationState.INTERNAL_IP, DSE_STORAGE_PORT, ApplicationState.INTERNAL_ADDRESS_AND_PORT);
+        if (!states.containsKey(ApplicationState.NATIVE_ADDRESS_AND_PORT))
+            withAddressAndPort(states, dseStates, ApplicationState.RPC_ADDRESS, DSE_NATIVE_TRANSPORT_PORT, ApplicationState.NATIVE_ADDRESS_AND_PORT);
         return states;
+    }
+
+    /** Whether a DSE-format state was made from one of our states that travels with it, so it isn't kept. */
+    private static boolean isDerivedFromCarriedState(int key, Map<Integer, VersionedValue> dseStates)
+    {
+        if (key == ApplicationState.STATUS.ordinal())
+        {
+            VersionedValue carried = dseStates.get(DSE_STATUS_WITH_PORT);
+            return carried != null && carried.version >= dseStates.get(key).version;
+        }
+        if (key == ApplicationState.INTERNAL_IP.ordinal() || key == DSE_STORAGE_PORT)
+            return dseStates.containsKey(DSE_INTERNAL_ADDRESS_AND_PORT);
+        if (key == ApplicationState.RPC_ADDRESS.ordinal() || key == DSE_NATIVE_TRANSPORT_PORT)
+            return dseStates.containsKey(DSE_NATIVE_ADDRESS_AND_PORT);
+        return false;
+    }
+
+    private static void withAddressAndPort(Map<ApplicationState, VersionedValue> states, Map<Integer, VersionedValue> dseStates,
+                                           ApplicationState addressState, int portState, ApplicationState addressAndPortState)
+    {
+        VersionedValue address = dseStates.get(addressState.ordinal());
+        VersionedValue port = dseStates.get(portState);
+        if (address == null || port == null)
+            return;
+
+        try
+        {
+            InetAddressAndPort addressAndPort = InetAddressAndPort.getByNameOverrideDefaults(address.value, Integer.parseInt(port.value));
+            states.put(addressAndPortState, VersionedValue.unsafeMakeVersionedValue(addressAndPort.getHostAddressAndPort(),
+                                                                                    Math.max(address.version, port.version)));
+        }
+        catch (UnknownHostException | NumberFormatException e)
+        {
+            logger.debug("Ignoring the {} {} and port {} of a DSE node", addressState, address.value, port.value);
+        }
     }
 }
