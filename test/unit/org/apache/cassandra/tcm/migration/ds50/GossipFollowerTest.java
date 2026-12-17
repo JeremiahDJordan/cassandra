@@ -42,6 +42,8 @@ import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.schema.ReplicationParams;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class GossipFollowerTest
@@ -54,11 +56,19 @@ public class GossipFollowerTest
     private static final InetAddressAndPort NODE3 = peer(3);
     private static final InetAddressAndPort NODE4 = peer(4);
     private static final InetAddressAndPort JOINER = peer(5);
+    private static final InetAddressAndPort OLD_OWNER = peer(6);
+    private static final InetAddressAndPort NEW_OWNER = peer(7);
 
     private final Set<InetAddressAndPort> alive = new HashSet<>();
-    private final Map<InetAddressAndPort, UUID> hostIds = ImmutableMap.of(NODE1, UUID.randomUUID(), NODE2, UUID.randomUUID(),
-                                                                          NODE3, UUID.randomUUID(), NODE4, UUID.randomUUID(),
-                                                                          JOINER, UUID.randomUUID());
+    private final Map<InetAddressAndPort, UUID> hostIds = ImmutableMap.<InetAddressAndPort, UUID>builder()
+                                                                      .put(NODE1, UUID.randomUUID())
+                                                                      .put(NODE2, UUID.randomUUID())
+                                                                      .put(NODE3, UUID.randomUUID())
+                                                                      .put(NODE4, UUID.randomUUID())
+                                                                      .put(JOINER, UUID.randomUUID())
+                                                                      .put(OLD_OWNER, UUID.randomUUID())
+                                                                      .put(NEW_OWNER, UUID.randomUUID())
+                                                                      .build();
 
     @BeforeClass
     public static void beforeClass()
@@ -115,6 +125,25 @@ public class GossipFollowerTest
         assertPending(follower, 250);
         assertNatural(follower, 250, NODE3, NODE1);
         assertNatural(follower, 350, NODE1, NODE2);
+    }
+
+    @Test
+    public void testNewNodeTakingAllVnodeTokensRemovesOldOwner()
+    {
+        GossipFollower follower = ring();
+        Set<Token> tokens = new HashSet<>();
+        for (int i = 0; i < 8; i++)
+            tokens.add(token(1000 + 10 * i));
+        follower.apply(OLD_OWNER, 1, withStatus(identity(OLD_OWNER), tokens, values.normal(tokens)));
+        assertEquals(tokens, new HashSet<>(follower.tokenMetadata().getTokens(OLD_OWNER)));
+
+        // a node that started later announces the same tokens, without replacing the old owner
+        follower.apply(NEW_OWNER, 2, withStatus(identity(NEW_OWNER), tokens, values.normal(tokens)));
+
+        assertEquals(tokens, new HashSet<>(follower.tokenMetadata().getTokens(NEW_OWNER)));
+        // the old owner is removed, not only left without tokens
+        assertNull(follower.tokenMetadata().getHostId(OLD_OWNER));
+        assertFalse(follower.tokenMetadata().getAllEndpoints().contains(OLD_OWNER));
     }
 
     /** Four nodes at tokens 100 to 400 and a SimpleStrategy keyspace with two replicas. */

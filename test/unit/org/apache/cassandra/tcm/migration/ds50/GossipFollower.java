@@ -53,7 +53,7 @@ import org.apache.cassandra.utils.Pair;
 import static com.google.common.collect.Iterables.tryFind;
 
 /**
- * What a DataStax 5.0 node ({@code 31ed944dafe}) makes of the ring from gossip: the order in which
+ * What a DataStax 5.0 node ({@code f5564097b4d}) makes of the ring from gossip: the order in which
  * {@code Gossiper.applyNewStates} notifies a peer's new states, and the parts of {@code StorageService}'s
  * {@code onJoin}, {@code onChange} and {@code onRemove} handlers that change its {@code TokenMetadata}, with pending
  * ranges calculated for every keyspace as {@code PendingRangeCalculatorService} does. Liveness is given by the
@@ -323,6 +323,7 @@ public class GossipFollower
     private void updateTokenMetadata(InetAddressAndPort endpoint, Iterable<Token> tokens, Set<InetAddressAndPort> endpointsToRemove)
     {
         Set<Token> tokensToUpdateInMetadata = new HashSet<>();
+        Multimap<InetAddressAndPort, Token> epToTokenCopy = null;
 
         for (final Token token : tokens)
         {
@@ -345,7 +346,8 @@ public class GossipFollower
 
                 // currentOwner is no longer current, endpoint is.  Keep track of these moves, because when
                 // a host no longer has any tokens, we'll want to remove it.
-                Multimap<InetAddressAndPort, Token> epToTokenCopy = tokenMetadata.getEndpointToTokenMapForReading();
+                if (epToTokenCopy == null)
+                    epToTokenCopy = tokenMetadata.getEndpointToTokenMapForReading();
                 epToTokenCopy.get(currentOwner).remove(token);
                 if (epToTokenCopy.get(currentOwner).isEmpty())
                     endpointsToRemove.add(currentOwner);
