@@ -281,6 +281,16 @@ public class VersionPerTableTest extends VectorTester
     @Test
     public void testRuntimeVersionChanges() throws Throwable
     {
+        // from ed, the first version with the total terms count that BM25 scores use
+        for (Version version : Version.ALL)
+        {
+            if (version.onOrAfter(Version.ED))
+                testRuntimeVersionChanges(version);
+        }
+    }
+
+    private void testRuntimeVersionChanges(Version upgraded) throws Throwable
+    {
         SAIUtil.setCurrentVersion(Version.DB);
         createTable("CREATE TABLE %s (pk int, ck int, n int, body text, PRIMARY KEY (pk, ck))");
         disableCompaction();
@@ -290,39 +300,39 @@ public class VersionPerTableTest extends VectorTester
         flush();
 
         // BM25 is refused while an sstable has components older than ec
-        setVersion(Version.GA);
+        setVersion(upgraded);
         execute("INSERT INTO %s (pk, ck, n, body) VALUES (0, 1, 1, 'apple')");
         assertScoredQueriesRefused();
         flush();
-        verifySAIVersionInUse(Version.DB, Version.GA);
+        verifySAIVersionInUse(Version.DB, upgraded);
 
         // and while the analyzed index has a memtable older than ec, even with all sstables upgraded
         setVersion(Version.DB);
         execute("INSERT INTO %s (pk, ck, body) VALUES (0, 2, 'apple pie')");
-        setVersion(Version.GA);
+        setVersion(upgraded);
         upgradeSSTables();
-        verifySAIVersionInUse(Version.GA);
+        verifySAIVersionInUse(upgraded);
         assertScoredQueriesRefused();
         flush();
 
         // a memtable with aa makes queries read partitions, and refuses scored queries
         setVersion(Version.AA);
         execute("INSERT INTO %s (pk, ck, n) VALUES (0, 3, 1)");
-        setVersion(Version.GA);
+        setVersion(upgraded);
         upgradeSSTables();
-        verifySAIVersionInUse(Version.GA);
+        verifySAIVersionInUse(upgraded);
         assertRowsIgnoringOrder(execute("SELECT ck FROM %s WHERE n = 1"), row(0), row(1), row(3));
         assertScoredQueriesRefused();
         flush();
         upgradeSSTables();
-        verifySAIVersionInUse(Version.GA);
+        verifySAIVersionInUse(upgraded);
         for (String plan : PLANS)
             assertRows(execute(FILTERED_BM25 + plan), row(1));
 
         setVersion(Version.AA);
         execute("INSERT INTO %s (pk, ck, n, body) VALUES (0, 4, 1, 'apple tart')");
         flush();
-        verifySAIVersionInUse(Version.GA, Version.AA);
+        verifySAIVersionInUse(upgraded, Version.AA);
         compact();
         verifySAIVersionInUse(Version.AA);
         assertRowsIgnoringOrder(execute("SELECT ck FROM %s WHERE n = 1"), row(0), row(1), row(3), row(4));
