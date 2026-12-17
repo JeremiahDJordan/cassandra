@@ -195,7 +195,9 @@ public class SEPExecutor extends AbstractLocalAwareExecutorService implements SE
     public void maybeExecuteImmediately(Runnable command)
     {
         FutureTask<?> ft = newTaskFor(command, null);
-        if (!takeWorkPermit(false))
+        // only a worker of this pool runs the task itself: other callers, such as scheduled tasks, can be interrupted,
+        // and an interrupted read closes the FileChannel that all readers of the sstable share
+        if (!SEPWorker.isWorkerOf(pool) || !takeWorkPermit(false))
         {
             addTask(ft);
         }
