@@ -255,9 +255,15 @@ public class VersionPerTableTest extends VectorTester
     }
 
     @Test
+    public void testVectorIndexAtConstantLatestVersion() throws Throwable
+    {
+        testVectorIndexNextToIndexOfOtherVersion(Version.LATEST, Version.LATEST);
+    }
+
+    @Test
     public void testVectorIndexAfterRuntimeChangeFromPartitionAwareVersion() throws Throwable
     {
-        testVectorIndexNextToIndexOfOtherVersion(Version.AA, Version.GA);
+        testVectorIndexNextToIndexOfOtherVersion(Version.AA, Version.LATEST);
     }
 
     private void testVectorIndexNextToIndexOfOtherVersion(Version initial, Version selected) throws Throwable
@@ -325,16 +331,17 @@ public class VersionPerTableTest extends VectorTester
     @Test
     public void testOrderByAfterRuntimeChangeToPartitionAwareVersion()
     {
-        SAIUtil.setCurrentVersion(Version.GA);
+        SAIUtil.setCurrentVersion(Version.LATEST);
         createTable("CREATE TABLE %s (pk int, ck int, v ascii, n int, PRIMARY KEY (pk, ck))");
         createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
         execute("INSERT INTO %s (pk, ck, v, n) VALUES (0, 0, 'z', 1)");
         execute("INSERT INTO %s (pk, ck, v, n) VALUES (0, 1, 'a', 1)");
         flush();
 
-        // the table takes aa while its only index files are ga
+        // the table takes aa while its only index files are in the latest version
         setVersion(Version.AA);
         createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        verifySAIVersionInUse(Version.LATEST);
         assertRows(execute("SELECT ck, v FROM %s ORDER BY v ASC LIMIT 1"), row(1, "a"));
     }
 
@@ -345,7 +352,8 @@ public class VersionPerTableTest extends VectorTester
         createTable("CREATE TABLE %s (pk int, ck int, n int, PRIMARY KEY (pk, ck))");
         createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
 
-        // the query is planned on the empty table, then reads rows written before it reads the indexes
+        // the query is planned on the empty table, then reads rows written before it reads the indexes, whose keys
+        // have no clustering in the partition-aware version aa only
         Injections.Barrier search = Injections.newBarrier("sai_search", 2, false)
                                               .add(InvokePointBuilder.newInvokePoint()
                                                                      .onClass(StorageAttachedIndexSearcher.class)
@@ -371,8 +379,8 @@ public class VersionPerTableTest extends VectorTester
     @Test
     public void testAnalyzedFlushWhileVersionChanges() throws Throwable
     {
-        testAnalyzedFlushWhileVersionChanges(Version.AA, Version.GA);
-        testAnalyzedFlushWhileVersionChanges(Version.GA, Version.DB);
+        testAnalyzedFlushWhileVersionChanges(Version.AA, Version.LATEST);
+        testAnalyzedFlushWhileVersionChanges(Version.LATEST, Version.DB);
     }
 
     // The next memtable takes another version, across ec, while a memtable index is flushed at its own version
