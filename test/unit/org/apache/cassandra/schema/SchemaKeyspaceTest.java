@@ -55,6 +55,7 @@ import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.reads.repair.ReadRepairStrategy;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
@@ -135,6 +136,26 @@ public class SchemaKeyspaceTest
                                                      FBUtilities.getBroadcastAddressAndPort(),
                                                      (RequestCallback<Collection<Mutation>>) msg -> p.complete(msg.payload));
         return p.join();
+    }
+
+    @Test
+    public void testPullResponseHasOnlyPresentColumns()
+    {
+        TableMetadata tables = Schema.instance.getTableMetadata(SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.TABLES);
+        // a column of the tables schema table that this node never writes
+        ColumnMetadata nodesync = tables.getColumn(ByteBufferUtil.bytes("nodesync"));
+        assertNotNull(nodesync);
+
+        boolean hasTables = false;
+        for (Mutation mutation : SchemaKeyspace.convertSchemaToMutations())
+        {
+            PartitionUpdate update = mutation.getPartitionUpdate(tables);
+            if (update == null)
+                continue;
+            hasTables = true;
+            assertFalse(update.columns().contains(nodesync));
+        }
+        assertTrue(hasTables);
     }
 
     @Test

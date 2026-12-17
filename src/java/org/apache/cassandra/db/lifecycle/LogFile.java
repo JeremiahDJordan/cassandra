@@ -36,11 +36,13 @@ import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LogRecord.Type;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.Throwables;
 
 import static org.apache.cassandra.utils.Throwables.merge;
@@ -66,6 +68,28 @@ final class LogFile implements AutoCloseable
     static char SEP = '_';
     // cc_txn_opname_id.log (where cc is one of the sstable versions defined in BigVersion)
     static Pattern FILE_REGEX = Pattern.compile(String.format("^(.{2})_txn_(.*)_(.*)%s$", EXT));
+
+    // the operations Apache Cassandra 4.0 has (cassandra-4.0.21 OperationType), which it requires in log file names
+    private static final Set<OperationType> CASSANDRA_4_OPERATIONS = EnumSet.of(OperationType.COMPACTION,
+                                                                                OperationType.VALIDATION,
+                                                                                OperationType.KEY_CACHE_SAVE,
+                                                                                OperationType.ROW_CACHE_SAVE,
+                                                                                OperationType.COUNTER_CACHE_SAVE,
+                                                                                OperationType.CLEANUP,
+                                                                                OperationType.SCRUB,
+                                                                                OperationType.UPGRADE_SSTABLES,
+                                                                                OperationType.INDEX_BUILD,
+                                                                                OperationType.TOMBSTONE_COMPACTION,
+                                                                                OperationType.UNKNOWN,
+                                                                                OperationType.ANTICOMPACTION,
+                                                                                OperationType.VERIFY,
+                                                                                OperationType.FLUSH,
+                                                                                OperationType.STREAM,
+                                                                                OperationType.WRITE,
+                                                                                OperationType.VIEW_BUILD,
+                                                                                OperationType.INDEX_SUMMARY,
+                                                                                OperationType.RELOCATE,
+                                                                                OperationType.GARBAGE_COLLECT);
 
     // A set of physical files on disk, each file is an identical replica
     private final LogReplicaSet replicas = new LogReplicaSet();
@@ -524,11 +548,15 @@ final class LogFile implements AutoCloseable
 
     private String getFileName()
     {
+        // Apache Cassandra 4.0 names the logs of truncating or dropping a table UNKNOWN, and can't parse other names
+        OperationType fileType = DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_4 && !CASSANDRA_4_OPERATIONS.contains(type)
+                                 ? OperationType.UNKNOWN
+                                 : type;
         return StringUtils.join(BigFormat.latestVersion,
                                 LogFile.SEP,
                                 "txn",
                                 LogFile.SEP,
-                                type.fileName,
+                                fileType.fileName,
                                 LogFile.SEP,
                                 id.toString(),
                                 LogFile.EXT);

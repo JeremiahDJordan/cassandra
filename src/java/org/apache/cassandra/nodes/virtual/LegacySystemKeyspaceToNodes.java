@@ -46,6 +46,7 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.RebufferingInputStream;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.nodes.ApacheNodeTables;
 import org.apache.cassandra.nodes.BootstrapState;
 import org.apache.cassandra.nodes.LocalInfo;
 import org.apache.cassandra.nodes.NodeInfo;
@@ -88,7 +89,8 @@ public final class LegacySystemKeyspaceToNodes
     {
         try
         {
-            if (!Nodes.local().localInfoWasPresent())
+            // a node keeping Apache Cassandra 4.0's node tables rebuilds the node files from them at every start
+            if (!ApacheNodeTables.areKept() && !Nodes.local().localInfoWasPresent())
                 new LegacySystemKeyspaceToNodes(Nodes.nodes()).convertToNodesFiles();
         }
         catch (Exception e)

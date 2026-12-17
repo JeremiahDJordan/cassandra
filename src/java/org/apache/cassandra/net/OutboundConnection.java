@@ -49,6 +49,7 @@ import io.netty.util.concurrent.Promise;
 import io.netty.util.concurrent.PromiseNotifier;
 import io.netty.util.concurrent.SucceededFuture;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.io.util.DataOutputBufferFixed;
 import org.apache.cassandra.net.OutboundConnectionInitiator.Result.MessagingSuccess;
 import org.apache.cassandra.tracing.Tracing;
@@ -59,6 +60,9 @@ import org.apache.cassandra.utils.NoSpamLogger;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static org.apache.cassandra.net.MessagingService.VERSION_3014;
+import static org.apache.cassandra.net.MessagingService.VERSION_40;
+import static org.apache.cassandra.net.MessagingService.VERSION_DSE_68;
 import static org.apache.cassandra.net.MessagingService.current_version;
 import static org.apache.cassandra.net.OutboundConnectionInitiator.*;
 import static org.apache.cassandra.net.OutboundConnections.LARGE_MESSAGE_THRESHOLD;
@@ -67,6 +71,7 @@ import static org.apache.cassandra.net.ResourceLimits.Outcome.*;
 import static org.apache.cassandra.net.SocketFactory.*;
 import static org.apache.cassandra.utils.FBUtilities.prettyPrintMemory;
 import static org.apache.cassandra.utils.MonotonicClock.approxTime;
+import static org.apache.cassandra.utils.Throwables.getCauseOfType;
 import static org.apache.cassandra.utils.Throwables.isCausedBy;
 
 /**
@@ -144,6 +149,7 @@ public class OutboundConnection
     private long sentBytes;                     // updated by delivery thread only
     private long successfulConnections;         // updated by event loop only
     private long connectionAttempts;            // updated by event loop only
+    private Integer appliedKnownVersion;        // updated by event loop only
 
     private static final int pendingByteBits = 42;
     private static boolean isMaxPendingCount(long pendingCountAndBytes)
@@ -485,7 +491,14 @@ public class OutboundConnection
      */
     private void onFailedSerialize(Message<?> message, int messagingVersion, int bytesWrittenToNetwork, Throwable t)
     {
-        logger.warn("{} dropping message of type {} due to error", id(), message.verb(), t);
+        IncompatibleMessagingVersionException incompatible =
+            getCauseOfType(t, IncompatibleMessagingVersionException.class).orElse(null);
+        // keyed by connection and reason, to log each kind of refusal once a minute
+        if (incompatible != null)
+            NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, id() + incompatible.getMessage(), 1, TimeUnit.MINUTES,
+                             "{} dropping message of type {}: {}", id(), message.verb(), incompatible.getMessage());
+        else
+            logger.warn("{} dropping message of type {} due to error", id(), message.verb(), t);
         JVMStabilityInspector.inspectThrowable(t);
         releaseCapacity(1, canonicalSize(message));
         errorCount += 1;
@@ -1117,6 +1130,16 @@ public class OutboundConnection
                         assert !state.isClosed();
 
                         MessagingSuccess success = result.success();
+                        // the peer was learned to be on 4.0 or later while connecting: connect again on that version
+                        Integer learnedVersion = learnedVersionAbove(success.messagingVersion);
+                        if (learnedVersion != null && !learnedVersion.equals(appliedKnownVersion))
+                        {
+                            logger.debug("{} peer is now known to be on version {}; reconnecting", id(), learnedVersion);
+                            success.channel.close();
+                            initiate();
+                            break;
+                        }
+
                         messagingVersion = success.messagingVersion;
                         settings.endpointToVersion.set(settings.to, messagingVersion);
                         debug.onConnect(success.messagingVersion, settings);
@@ -1190,6 +1213,20 @@ public class OutboundConnection
              */
             private void attempt(Promise<Result<MessagingSuccess>> result)
             {
+                // the connection's versions are a copy taken when it was created (CNDB-13203): take what the node has
+                // learned for the peer since, from its handshakes or gossip, each time that changes; a DSE 6.x peer
+                // announces a version above ours but only connects on one before 4.0; a DSE 6.9 peer connects on
+                // VERSION_30 but answers reads on it with columns we can't decode, and a peer that only accepts
+                // VERSION_30 answers VERSION_3014 with it
+                Integer knownVersion = MessagingService.instance().versions.getRawIfKnown(template.to);
+                if (knownVersion != null && (knownVersion >= VERSION_DSE_68 || knownVersion < VERSION_3014))
+                    knownVersion = VERSION_3014;
+                if (knownVersion != null && !knownVersion.equals(appliedKnownVersion))
+                {
+                    appliedKnownVersion = knownVersion;
+                    template.endpointToVersion().set(template.to, knownVersion);
+                }
+
                 ++connectionAttempts;
 
                 /*
@@ -1307,6 +1344,7 @@ public class OutboundConnection
         Promise<Void> done = AsyncPromise.uncancellable(eventLoop);
         delivery.stopAndRunOnEventLoop(() -> {
             template = newTemplate;
+            appliedKnownVersion = null;
             // delivery will immediately continue after this, triggering a reconnect if necessary;
             // this might mean a slight delay for large message delivery, as the connect will be scheduled
             // asynchronously, so we must wait for a second turn on the eventLoop
@@ -1323,6 +1361,36 @@ public class OutboundConnection
             done.setSuccess(null);
         });
         return done;
+    }
+
+    /**
+     * Reconnect on the version learned for the peer if this connection is on a version before 4.0 while the peer is
+     * learned to be on 4.0 or later
+     */
+    Future<?> reconnectBelowLearnedVersion()
+    {
+        return runOnEventLoop(() -> {
+            if (isClosed() || learnedVersionAbove(messagingVersion()) == null)
+                return;
+
+            appliedKnownVersion = null;
+            if (state.isEstablished())
+                disconnectGracefully(state.established());
+        });
+    }
+
+    /**
+     * The version learned for the peer if it is 4.0 or later, other than a DSE 6.x version, while {@code messagingVersion}
+     * is before 4.0 and this node accepts 4.0 or later; null otherwise
+     */
+    @Nullable
+    private Integer learnedVersionAbove(int messagingVersion)
+    {
+        if (messagingVersion >= VERSION_40 || template.acceptVersions.max < VERSION_40)
+            return null;
+
+        Integer learnedVersion = MessagingService.instance().versions.getRawIfKnown(template.to);
+        return learnedVersion != null && learnedVersion >= VERSION_40 && learnedVersion < VERSION_DSE_68 ? learnedVersion : null;
     }
 
     /**

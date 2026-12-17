@@ -62,6 +62,7 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.cassandra.net.MessagingService.VERSION_30;
 import static org.apache.cassandra.net.MessagingService.VERSION_3014;
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
+import static org.apache.cassandra.net.MessagingService.VERSION_DSE_68;
 import static org.apache.cassandra.net.MessagingService.current_version;
 import static org.apache.cassandra.net.MessagingService.instance;
 import static org.apache.cassandra.net.MessagingService.minimum_version;
@@ -198,6 +199,7 @@ public class InboundConnectionInitiator
         private final InboundConnectionSettings settings;
 
         private HandshakeProtocol.Initiate initiate;
+        private int pre40ResponseVersion;
         private HandshakeProtocol.ConfirmOutboundPre40 confirmOutboundPre40;
 
         /**
@@ -218,11 +220,26 @@ public class InboundConnectionInitiator
         public void handlerAdded(ChannelHandlerContext ctx) throws Exception
         {
             handshakeTimeout = ctx.executor().schedule(() -> {
-                logger.error("Timeout handshaking with {} (on {})", SocketFactory.addressId(initiate.from, (InetSocketAddress) ctx.channel().remoteAddress()), settings.bindAddress);
+                // closed, but not yet removed from the pipeline, which cancels this timeout
+                if (!ctx.channel().isActive())
+                    return;
+                if (initiate == null)
+                    logger.error("Timeout handshaking with {} (on {}): no handshake initiation message received", ctx.channel().remoteAddress(), settings.bindAddress);
+                else if (initiate.from == null) // the initiation message of a version before 4.0 has no address
+                    logger.error("Timeout handshaking with {} (on {})", ctx.channel().remoteAddress(), settings.bindAddress);
+                else
+                    logger.error("Timeout handshaking with {} (on {})", SocketFactory.addressId(initiate.from, (InetSocketAddress) ctx.channel().remoteAddress()), settings.bindAddress);
                 failHandshake(ctx);
             }, HandshakeProtocol.TIMEOUT_MILLIS, MILLISECONDS);
 
             authenticate(ctx.channel().remoteAddress());
+        }
+
+        @Override
+        protected void handlerRemoved0(ChannelHandlerContext ctx)
+        {
+            if (handshakeTimeout != null)
+                handshakeTimeout.cancel(true);
         }
 
         private void authenticate(SocketAddress socketAddress) throws IOException
@@ -326,7 +343,10 @@ public class InboundConnectionInitiator
                     }
                     else
                     {
-                        setupMessagingPipeline(initiate.from, useMessagingVersion, initiate.acceptVersions.max, ctx.pipeline());
+                        // record the "true" endpoint, i.e. the one the peer is identified with, as opposed to the socket it connected over
+                        instance().versions.set(initiate.from, initiate.acceptVersions.max);
+                        instance().reconnectBelowLearnedVersion(initiate.from);
+                        setupMessagingPipeline(initiate.from, useMessagingVersion, ctx.pipeline());
                     }
                 }
             }
@@ -353,14 +373,12 @@ public class InboundConnectionInitiator
                 }
                 else
                 {
-                    // if this version is < the MS version the other node is trying to connect with, the other node will disconnect
-                    ByteBuf response;
                     if (version >= settings.acceptMessaging.min && settings.acceptMessaging.acceptsDse())
                     {
-                        // `initiate.acceptVersions == null` from a dse legacy peer is the second/retry `(10,0,0)` connection (after we intentionally failed the first `(255,0,4)` attempt)
+                        // `initiate.acceptVersions == null` from a cndb-6.8 peer is the second/retry `(10,0,0)` connection (after we intentionally failed the first `(255,0,4)` attempt);
+                        // a DSE 6.x peer asks for 12 here and goes on with the lower of that and our response;
+                        // with the override, a node may ask for a later version than our minimum and retries with our response
                         //  background info: https://github.com/datastax/cassandra/pull/1801#discussion_r2173173862
-                        assert !MessagingService.current_version_override || version == settings.acceptMessaging.min
-                                : String.format("cndb-6.8 peer with bad requestMessagingVersion: %s == %s", version, settings.acceptMessaging.min);
 
                         // Min protocol is used for DSE CNDB compatibility
                         // we bump it up to 3014 when possible (so to avoid the 'select *' column filter bug)
@@ -368,12 +386,13 @@ public class InboundConnectionInitiator
                                 ? settings.acceptMessaging.min
                                 : Math.min(Math.max(settings.acceptMessaging.min, VERSION_3014), settings.acceptMessaging.max);
 
-                        response = HandshakeProtocol.Accept.respondPre40(minProtocolVersion, ctx.alloc());
+                        pre40ResponseVersion = minProtocolVersion;
                     }
                     else
                     {
-                        response = HandshakeProtocol.Accept.respondPre40(settings.acceptMessaging.max, ctx.alloc());
+                        pre40ResponseVersion = settings.acceptMessaging.max;
                     }
+                    ByteBuf response = HandshakeProtocol.Accept.respondPre40(pre40ResponseVersion, ctx.alloc());
 
                     AsyncChannelPromise.writeAndFlush(ctx, response,
                           (ChannelFutureListener) future -> {
@@ -411,7 +430,18 @@ public class InboundConnectionInitiator
                 return;
 
             logger.trace("Received third handshake message from peer {}, message = {}", ctx.channel().remoteAddress(), confirmOutboundPre40);
-            setupMessagingPipeline(confirmOutboundPre40.from, initiate.requestMessagingVersion, confirmOutboundPre40.maxMessagingVersion, ctx.pipeline());
+            int version = initiate.requestMessagingVersion;
+            // a DSE 6.x peer that asked for a later version than the one we responded with goes on with ours
+            if (initiate.acceptVersions == null)
+                version = min(version, pre40ResponseVersion);
+            // a node on 4.0 or later still holding an older version for this node confirms one before 4.0: keep a version
+            // of 4.0 or later learned for it; DSE and 3.x nodes connect with no connection type
+            if (initiate.type == ConnectionType.LEGACY_MESSAGES)
+                instance().versions.set(confirmOutboundPre40.from, confirmOutboundPre40.maxMessagingVersion);
+            else
+                instance().versions.setUnless(confirmOutboundPre40.from, confirmOutboundPre40.maxMessagingVersion,
+                                              known -> known >= VERSION_40 && known < VERSION_DSE_68);
+            setupMessagingPipeline(confirmOutboundPre40.from, version, ctx.pipeline());
         }
 
         @Override
@@ -479,11 +509,9 @@ public class InboundConnectionInitiator
         }
 
         @VisibleForTesting
-        void setupMessagingPipeline(InetAddressAndPort from, int useMessagingVersion, int maxMessagingVersion, ChannelPipeline pipeline)
+        void setupMessagingPipeline(InetAddressAndPort from, int useMessagingVersion, ChannelPipeline pipeline)
         {
             handshakeTimeout.cancel(true);
-            // record the "true" endpoint, i.e. the one the peer is identified with, as opposed to the socket it connected over
-            instance().versions.set(from, maxMessagingVersion);
 
             BufferPools.forNetworking().setRecycleWhenFreeForCurrentThread(false);
             BufferPoolAllocator allocator = GlobalBufferPoolAllocator.instance;

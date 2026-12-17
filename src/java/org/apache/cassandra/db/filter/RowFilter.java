@@ -45,6 +45,7 @@ import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.*;
 import org.apache.cassandra.db.transform.Transformation;
+import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.guardrails.Guardrails;
 import org.apache.cassandra.index.Index;
@@ -57,6 +58,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -81,6 +83,13 @@ public class RowFilter
     public static final Serializer serializer = new Serializer();
     public static final RowFilter NONE = new RowFilter(FilterElement.NONE, IndexHints.NONE);
 
+    public static final String DATASTAX_ONLY_FEATURE_ERROR =
+    "%s is not supported while Apache Cassandra 4.0 nodes may be in the cluster";
+
+    private static final String INCOMPATIBLE_VERSION_ERROR =
+    "Cannot serialize a row filter for messaging version %d: %s is not supported by nodes on a messaging version " +
+    "below DS 10, such as Apache Cassandra nodes";
+
     public final FilterElement root;
     public final IndexHints indexHints;
 
@@ -96,6 +105,45 @@ public class RowFilter
     public List<Expression> expressions()
     {
         return root.traversedExpressions();
+    }
+
+    /**
+     * Rejects this filter if it has a part that only DataStax nodes read the same way (see {@link
+     * #dataStaxOnlyFeature()}) while Apache Cassandra 4.0 nodes can be in the cluster (see
+     * {@link ApacheUpgradePath#checksSchemaChanges()}). This doesn't know whether the query is sent to other nodes, so
+     * queries that only run locally are rejected too.
+     *
+     * @throws InvalidRequestException if this filter uses a DataStax-only feature and Apache nodes can be in the cluster
+     */
+    public void validateForPeers()
+    {
+        if (root.isAlwaysTrue() || !ApacheUpgradePath.checksSchemaChanges())
+            return;
+
+        String feature = dataStaxOnlyFeature();
+        if (feature != null)
+            throw new InvalidRequestException(String.format(DATASTAX_ONLY_FEATURE_ERROR, feature));
+    }
+
+    /**
+     * The exception a serializer throws when the filter has the given DataStax-only feature, which a node on the given
+     * messaging version can't read (see {@link #validateForPeers}).
+     */
+    private static IncompatibleMessagingVersionException incompatibleVersion(int version, String feature)
+    {
+        return new IncompatibleMessagingVersionException(String.format(INCOMPATIBLE_VERSION_ERROR, version, feature));
+    }
+
+    /**
+     * Returns a description of the first part of this filter that nodes on a messaging version below
+     * {@link MessagingService#VERSION_DS_10}, such as Apache Cassandra 4.0 and 4.1 nodes, can't deserialize or
+     * evaluate the same way, or {@code null} if there is none: see {@link Expression#dataStaxOnlyFeature(Expression)},
+     * plus disjunctions (OR) and nested restrictions, which aren't serialized for those nodes.
+     */
+    @Nullable
+    public String dataStaxOnlyFeature()
+    {
+        return root.dataStaxOnlyFeature();
     }
 
     /**
@@ -645,6 +693,23 @@ public class RowFilter
             return expressions;
         }
 
+        @Nullable
+        private String dataStaxOnlyFeature()
+        {
+            // nodes below DS 10 don't know about disjunctions, nor nested elements, which are not serialized for them
+            if (isDisjunction || !children.isEmpty())
+                return "The OR operator";
+
+            for (Expression expression : expressions)
+            {
+                String feature = Expression.dataStaxOnlyFeature(expression);
+                if (feature != null)
+                    return feature;
+            }
+
+            return null;
+        }
+
         private List<Expression> traversedExpressions()
         {
             List<Expression> allExpressions = new ArrayList<>(expressions);
@@ -833,10 +898,21 @@ public class RowFilter
 
         public static class Serializer
         {
+            /**
+             * Refuses to serialize disjunctions and nested elements for nodes below DS 10, which would read a
+             * different filter (see {@link RowFilter#validateForPeers}). Only checked by {@link #serialize}, as for
+             * expressions (see Expression.Serializer#checkSerializable).
+             */
+            private static void checkSerializable(FilterElement operation, int version)
+            {
+                boolean hasDisjunctions = operation.isDisjunction || !operation.children.isEmpty();
+                if (version < MessagingService.VERSION_DS_10 && hasDisjunctions)
+                    throw incompatibleVersion(version, "The OR operator");
+            }
+
             public void serialize(FilterElement operation, DataOutputPlus out, int version) throws IOException
             {
-                assert (!operation.isDisjunction && operation.children().isEmpty()) || version >= MessagingService.VERSION_DS_10 :
-                "Attempting to serialize a disjunct row filter to a node that doesn't support disjunction";
+                checkSerializable(operation, version);
 
                 out.writeUnsignedVInt(operation.expressions.size());
                 for (Expression expr : operation.expressions)
@@ -918,6 +994,48 @@ public class RowFilter
         }
 
         protected abstract Kind kind();
+
+        /**
+         * Returns a description of the given expression if nodes on a messaging version below
+         * {@link MessagingService#VERSION_DS_10}, such as Apache Cassandra 4.0 and 4.1 nodes, can't deserialize it or
+         * would evaluate it differently, or {@code null} if they can use it.
+         */
+        @Nullable
+        public static String dataStaxOnlyFeature(Expression expression)
+        {
+            if (expression.kind() == Kind.VECTOR_RADIUS || expression.operator() == Operator.BOUNDED_ANN)
+                return "GEO_DISTANCE";
+
+            Operator operator = expression.operator();
+            if (operator == null)
+                return null;
+
+            if (expression.kind() == Kind.MAP_COMPARISON && operator != Operator.EQ)
+                return String.format("The %s operator on a map entry", operator);
+
+            // nodes below DS 10 have no analyzers, and compare raw values
+            if (expression.analyzer() != null && !operator.isDataStaxOnly())
+                return operator == Operator.NEQ
+                       ? "A != or NOT IN on an analyzed index"
+                       : String.format("The %s operator on an analyzed index", operator);
+
+            // Apache Cassandra 4.0 fails to evaluate IN in a row filter (4.1 evaluates it)
+            if (!operator.isDataStaxOnly() && operator != Operator.IN)
+                return null;
+
+            switch (operator)
+            {
+                case ANALYZER_MATCHES:
+                    return "The : operator (and = on an analyzed index)";
+                case ORDER_BY_ASC:
+                case ORDER_BY_DESC:
+                    return "ORDER BY on a non-clustering column";
+                case BM25:
+                    return "ORDER BY BM25";
+                default:
+                    return String.format("The %s operator", operator);
+            }
+        }
 
         protected final ColumnMetadata column;
         protected final Operator operator;
@@ -1105,8 +1223,28 @@ public class RowFilter
 
         public static class Serializer
         {
+            /**
+             * Refuses to serialize the DataStax-only parts of a filter (see {@link #dataStaxOnlyFeature(Expression)})
+             * for nodes below DS 10, which would fail to deserialize them or read something else. The
+             * coordinator normally rejects such queries first (see {@link RowFilter#validateForPeers}), but it may not
+             * know the version of a node yet. The read then fails for that replica, right away.
+             * <p>
+             * This is only checked by {@link #serialize}, never by {@link #serializedSize}: a messaging connection
+             * handles a failed serialization by computing the size of the message again, which must not fail too.
+             */
+            private static void checkSerializable(Expression expression, int version)
+            {
+                if (version >= MessagingService.VERSION_DS_10)
+                    return;
+
+                String feature = dataStaxOnlyFeature(expression);
+                if (feature != null)
+                    throw incompatibleVersion(version, feature);
+            }
+
             public void serialize(Expression expression, DataOutputPlus out, int version) throws IOException
             {
+                checkSerializable(expression, version);
                 out.writeByte(expression.kind().getVal());
 
                 // Custom expressions include neither a column or operator, but all
@@ -1178,7 +1316,10 @@ public class RowFilter
                     case SIMPLE:
                         ByteBuffer value = ByteBufferUtil.readWithShortLength(in);
                         ANNOptions annOptions = operator == Operator.ANN ? ANNOptions.serializer.deserialize(in, version) : null;
-                        Index.Analyzer analyzer = indexRegistry.getAnalyzerFor(column, operator, value, indexHints).orElse(null);
+                        // nodes below DS 10 compare raw values
+                        Index.Analyzer analyzer = version < MessagingService.VERSION_DS_10
+                                                  ? null
+                                                  : indexRegistry.getAnalyzerFor(column, operator, value, indexHints).orElse(null);
                         return new SimpleExpression(column, operator, value, analyzer, annOptions);
                     case MAP_COMPARISON:
                         ByteBuffer key = ByteBufferUtil.readWithShortLength(in);

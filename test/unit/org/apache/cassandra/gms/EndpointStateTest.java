@@ -56,6 +56,12 @@ public class EndpointStateTest
     private static final ApplicationState DSE__SCHEMA_COMPATIBILITY_VERSION = ApplicationState.values()[20];
     private static final ApplicationState DSE__DISK_USAGE = ApplicationState.values()[21];
 
+    // Apache Cassandra 4.0 applicationState ordinals
+    private static final ApplicationState APACHE_40__SSTABLE_VERSIONS = ApplicationState.values()[18];
+    private static final ApplicationState APACHE_40__X8 = ApplicationState.values()[26];
+    private static final ApplicationState APACHE_40__X9 = ApplicationState.values()[27];
+    private static final ApplicationState APACHE_40__X10 = ApplicationState.values()[28];
+
     public volatile VersionedValue.VersionedValueFactory valueFactory =
         new VersionedValue.VersionedValueFactory(DatabaseDescriptor.getPartitioner());
 
@@ -247,6 +253,38 @@ public class EndpointStateTest
     }
 
     @Test
+    public void testFilterOutgoingIPv6States_30() throws UnknownHostException
+    {
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.INTERNAL_ADDRESS_AND_PORT, valueFactory.internalAddressAndPort(InetAddressAndPort.getByName("[2001:db8::1]:7000")));
+        states.put(ApplicationState.NATIVE_ADDRESS_AND_PORT, valueFactory.nativeaddressAndPort(InetAddressAndPort.getByName("[2001:db8::2]:9042")));
+
+        Map<ApplicationState, VersionedValue> filtered = new EnumMap<>(ApplicationState.class);
+        for (Map.Entry<ApplicationState, VersionedValue> entry : EndpointStateSerializer.filterOutgoingStates(states.entrySet(), MessagingService.VERSION_30))
+            filtered.put(entry.getKey(), entry.getValue());
+
+        assertEquals(InetAddress.getByName("2001:db8::1").getHostAddress(), filtered.get(DSE__INTERNAL_IP).value);
+        assertEquals("7000", filtered.get(DSE__STORAGE_PORT).value);
+        assertEquals("9042", filtered.get(DSE__NATIVE_TRANSPORT_PORT).value);
+        assertEquals(3, filtered.size());
+    }
+
+    @Test
+    public void testFilterOutgoingPaddingStates_3014()
+    {
+        VersionedValue dc = valueFactory.datacenter("datacenter1");
+        VersionedValue rpcReady = valueFactory.rpcReady(true);
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.DC, dc);
+        states.put(ApplicationState.RPC_READY, rpcReady);
+        states.put(ApplicationState.X1, VersionedValue.unsafeMakeVersionedValue("x1", 1));
+        states.put(ApplicationState.X10, VersionedValue.unsafeMakeVersionedValue("x10", 1));
+
+        assertEquals(Set.of(Map.entry(ApplicationState.DC, dc), Map.entry(ApplicationState.RPC_READY, rpcReady)),
+                     EndpointStateSerializer.filterOutgoingStates(states.entrySet(), MessagingService.VERSION_3014));
+    }
+
+    @Test
     public void testFilterOutgoingStates_40() throws UnknownHostException
     {
         Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
@@ -261,9 +299,49 @@ public class EndpointStateTest
     }
 
     @Test
+    public void testFilterStatesApache40Ordinals_40()
+    {
+        VersionedValue dc = valueFactory.datacenter("datacenter1");
+        VersionedValue sstableVersions = valueFactory.sstableVersions(Collections.singleton(VersionAndType.fromString("big-nb")));
+        VersionedValue diskUsage = valueFactory.diskUsage("u:0.5");
+        VersionedValue indexStatus = valueFactory.indexStatus("test_index_status");
+        VersionedValue x10 = VersionedValue.unsafeMakeVersionedValue("x10", 1);
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.DC, dc);
+        states.put(ApplicationState.SSTABLE_VERSIONS, sstableVersions);
+        states.put(ApplicationState.DISK_USAGE, diskUsage);
+        states.put(ApplicationState.INDEX_STATUS, indexStatus);
+        states.put(ApplicationState.X8, VersionedValue.unsafeMakeVersionedValue("x8", 1));
+        states.put(ApplicationState.X10, x10);
+
+        Map<ApplicationState, VersionedValue> outgoing = new EnumMap<>(ApplicationState.class);
+        for (Map.Entry<ApplicationState, VersionedValue> entry : EndpointStateSerializer.filterOutgoingStates(states.entrySet(), MessagingService.VERSION_40))
+            outgoing.put(entry.getKey(), entry.getValue());
+        assertEquals(Map.of(ApplicationState.DC, dc,
+                            APACHE_40__SSTABLE_VERSIONS, sstableVersions,
+                            APACHE_40__X8, diskUsage,
+                            APACHE_40__X9, indexStatus,
+                            APACHE_40__X10, x10),
+                     outgoing);
+
+        Map<ApplicationState, VersionedValue> incoming = EndpointStateSerializer.filterIncomingStates(outgoing, MessagingService.VERSION_40);
+        assertEquals(Map.of(ApplicationState.DC, dc,
+                            ApplicationState.SSTABLE_VERSIONS, sstableVersions,
+                            ApplicationState.DISK_USAGE, diskUsage,
+                            ApplicationState.INDEX_STATUS, indexStatus,
+                            ApplicationState.X10, x10),
+                     incoming);
+
+        assertEquals(states.entrySet(), EndpointStateSerializer.filterOutgoingStates(states.entrySet(), MessagingService.VERSION_DS_12));
+        assertEquals(states, EndpointStateSerializer.filterIncomingStates(states, MessagingService.VERSION_DS_12));
+    }
+
+    @Test
     public void testFilterIncomingStates_30()
     {
         Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(DSE__INTERNAL_IP, VersionedValue.unsafeMakeVersionedValue("10.0.0.1", 1));
+        states.put(ApplicationState.RPC_ADDRESS, VersionedValue.unsafeMakeVersionedValue("127.0.0.3", 1));
         states.put(DSE__NATIVE_TRANSPORT_PORT, VersionedValue.unsafeMakeVersionedValue("9042", 1));
         states.put(DSE__STORAGE_PORT, VersionedValue.unsafeMakeVersionedValue("7000", 1));
         states.put(DSE__DISK_USAGE, VersionedValue.unsafeMakeVersionedValue("u:0.5", 1));
@@ -272,10 +350,25 @@ public class EndpointStateTest
 
         Map<ApplicationState, VersionedValue> filtered = EndpointStateSerializer.filterIncomingStates(states, MessagingService.VERSION_30);
 
-        assertEquals("9042", filtered.get(ApplicationState.NATIVE_ADDRESS_AND_PORT).value);
-        assertEquals("7000", filtered.get(ApplicationState.INTERNAL_ADDRESS_AND_PORT).value);
+        assertEquals("10.0.0.1", filtered.get(ApplicationState.INTERNAL_IP).value);
+        assertEquals("127.0.0.3", filtered.get(ApplicationState.RPC_ADDRESS).value);
         assertEquals("u:0.5", filtered.get(ApplicationState.DISK_USAGE).value);
+        assertFalse(filtered.containsKey(ApplicationState.NATIVE_ADDRESS_AND_PORT));
+        assertFalse(filtered.containsKey(ApplicationState.INTERNAL_ADDRESS_AND_PORT));
         assertEquals(3, filtered.size());
+    }
+
+    @Test
+    public void testFilterIncomingPortOnlyStates()
+    {
+        VersionedValue dc = valueFactory.datacenter("datacenter1");
+        Map<ApplicationState, VersionedValue> states = new EnumMap<>(ApplicationState.class);
+        states.put(ApplicationState.DC, dc);
+        states.put(ApplicationState.NATIVE_ADDRESS_AND_PORT, VersionedValue.unsafeMakeVersionedValue("9042", 1));
+        states.put(ApplicationState.INTERNAL_ADDRESS_AND_PORT, VersionedValue.unsafeMakeVersionedValue("7000", 1));
+
+        assertEquals(Map.of(ApplicationState.DC, dc), EndpointStateSerializer.filterIncomingStates(states, MessagingService.VERSION_DS_12));
+        assertEquals(Map.of(ApplicationState.DC, dc), EndpointStateSerializer.filterIncomingStates(states, MessagingService.VERSION_40));
     }
 
     @Test

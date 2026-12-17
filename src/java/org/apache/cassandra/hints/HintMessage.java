@@ -110,10 +110,7 @@ public final class HintMessage implements SerializableHintMessage
             {
                 Encoded message = (Encoded) obj;
 
-                if (version != message.version)
-                    throw new IllegalArgumentException("serializedSize() called with non-matching version " + version +
-                                                       " for message with version " + message.version);
-
+                // the size doesn't depend on the version, as the host ID, the length and the stored hint bytes don't
                 long size = UUIDSerializer.serializer.serializedSize(message.hostId, version);
                 size += TypeSizes.sizeofUnsignedVInt(message.hint.remaining());
                 size += message.hint.remaining();
@@ -147,9 +144,8 @@ public final class HintMessage implements SerializableHintMessage
             {
                 Encoded message = (Encoded) obj;
 
-                if (version != message.version)
-                    throw new IllegalArgumentException("serialize() called with non-matching version " + version);
-
+                // the stored hint bytes go out unchanged: mutations are encoded alike at messaging versions 12 and
+                // 100 to 102
                 UUIDSerializer.serializer.serialize(message.hostId, out, version);
                 out.writeUnsignedVInt(message.hint.remaining());
                 out.write(message.hint);
