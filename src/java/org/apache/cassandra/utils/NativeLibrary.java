@@ -319,7 +319,7 @@ public class NativeLibrary implements INativeLibrary
         }
         catch (NativeError e)
         {
-            logger.error("open({}, O_RDONLY) failed, error {}", path, e.getMessage());
+            NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, 10, TimeUnit.MINUTES, "open(" + path + ", O_RDONLY) failed, error {}", e.getMessage());
         }
         return -1;
     }

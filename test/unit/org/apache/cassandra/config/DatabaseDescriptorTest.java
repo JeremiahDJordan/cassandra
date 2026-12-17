@@ -40,10 +40,14 @@ import org.junit.rules.TemporaryFolder;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.locator.IEndpointSnitch;
+import org.apache.cassandra.utils.ClassLoadingTestNonAssignable;
+import org.apache.cassandra.utils.ClassLoadingTestSupport;
 import org.apache.cassandra.utils.MBeanWrapper;
 import org.mockito.Mockito;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -61,6 +65,25 @@ public class DatabaseDescriptorTest
     public static void setupDatabaseDescriptor()
     {
         DatabaseDescriptor.daemonInitialization();
+    }
+
+    @Test
+    public void testCreateEndpointSnitchWrongTypeRejectedWithoutInitializing()
+    {
+        ClassLoadingTestSupport.assertNotInitialized(ClassLoadingTestNonAssignable.class);
+
+        assertThatThrownBy(() -> DatabaseDescriptor.createEndpointSnitch(false, ClassLoadingTestNonAssignable.class.getName()))
+        .isInstanceOf(ConfigurationException.class)
+        .hasMessageContaining("must extend or implement " + IEndpointSnitch.class.getName());
+
+        assertThat(ClassLoadingTestSupport.wasInitialized(ClassLoadingTestNonAssignable.class)).isFalse();
+    }
+
+    @Test
+    public void testCreateEndpointSnitchValidClassResolves()
+    {
+        IEndpointSnitch snitch = DatabaseDescriptor.createEndpointSnitch(false, "SimpleSnitch");
+        assertThat(snitch).isNotNull();
     }
 
     // this came as a result of CASSANDRA-995
@@ -446,6 +469,29 @@ public class DatabaseDescriptorTest
         finally
         {
             DatabaseDescriptor.setRepairSessionMaxTreeDepth(previousDepth);
+        }
+    }
+
+    @Test
+    public void testNativeTransportMaxMessageSizeFollowsInFlightLimits()
+    {
+        long endpointLimit = DatabaseDescriptor.getNativeTransportMaxConcurrentRequestsInBytesPerIp();
+        long globalLimit = DatabaseDescriptor.getNativeTransportMaxConcurrentRequestsInBytes();
+        try
+        {
+            assertEquals(Math.min(DatabaseDescriptor.getMaxMutationSize(), Math.min(endpointLimit, globalLimit)),
+                         DatabaseDescriptor.getNativeTransportMaxMessageSizeInBytes());
+
+            DatabaseDescriptor.setNativeTransportMaxConcurrentRequestsInBytesPerIp(1000);
+            assertEquals(1000, DatabaseDescriptor.getNativeTransportMaxMessageSizeInBytes());
+
+            DatabaseDescriptor.setNativeTransportMaxConcurrentRequestsInBytes(500);
+            assertEquals(500, DatabaseDescriptor.getNativeTransportMaxMessageSizeInBytes());
+        }
+        finally
+        {
+            DatabaseDescriptor.setNativeTransportMaxConcurrentRequestsInBytesPerIp(endpointLimit);
+            DatabaseDescriptor.setNativeTransportMaxConcurrentRequestsInBytes(globalLimit);
         }
     }
 

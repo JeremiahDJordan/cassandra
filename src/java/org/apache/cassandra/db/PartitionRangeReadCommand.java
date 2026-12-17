@@ -20,6 +20,8 @@ package org.apache.cassandra.db;
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.memtable.Memtable;
@@ -54,7 +56,8 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
 
     private final DataRange dataRange;
 
-    private PartitionRangeReadCommand(boolean isDigest,
+    @VisibleForTesting
+    protected PartitionRangeReadCommand(boolean isDigest,
                                      int digestVersion,
                                      boolean acceptsTransient,
                                      TableMetadata metadata,

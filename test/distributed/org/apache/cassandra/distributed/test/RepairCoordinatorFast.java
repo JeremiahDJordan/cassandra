@@ -40,6 +40,7 @@ import org.apache.cassandra.service.StorageService;
 
 import static java.lang.String.format;
 import static org.apache.cassandra.distributed.api.IMessageFilters.Matcher.of;
+import static org.apache.cassandra.distributed.test.DistributedRepairUtils.assertNoSSTableLeak;
 import static org.apache.cassandra.distributed.test.DistributedRepairUtils.assertParentRepairFailedWithMessageContains;
 import static org.apache.cassandra.distributed.test.DistributedRepairUtils.assertParentRepairNotExist;
 import static org.apache.cassandra.distributed.test.DistributedRepairUtils.assertParentRepairSuccess;
@@ -82,6 +83,26 @@ public abstract class RepairCoordinatorFast extends RepairCoordinatorBase
             }
 
             Assert.assertEquals(repairExceptions, getRepairExceptions(CLUSTER, 2));
+            assertNoSSTableLeak(CLUSTER, KEYSPACE, table);
+        });
+    }
+
+    @Test
+    public void streamedSSTablesAreNotLeaked()
+    {
+        Assume.assumeTrue("only incremental repair streams sstables pending repair", repairType == RepairType.INCREMENTAL);
+
+        String table = tableName("streamedsstables");
+        assertTimeoutPreemptively(Duration.ofMinutes(1), () -> {
+            // assertNoSSTableLeak checks only tables whose compaction runs through CompactionStrategyManager
+            CLUSTER.schemaChange(format("CREATE TABLE %s.%s (key text, PRIMARY KEY (key)) WITH compaction = {'class': 'SizeTieredCompactionStrategy'}", KEYSPACE, table));
+            CLUSTER.get(1).executeInternal(format("INSERT INTO %s.%s (key) VALUES (?)", KEYSPACE, table), "some text");
+            CLUSTER.get(1).flush(KEYSPACE);
+
+            repair(2, KEYSPACE, table).asserts().success();
+            assertParentRepairSuccess(CLUSTER, KEYSPACE, table);
+            Assert.assertEquals(1, CLUSTER.get(2).executeInternal(format("SELECT key FROM %s.%s", KEYSPACE, table)).length);
+            assertNoSSTableLeak(CLUSTER, KEYSPACE, table);
         });
     }
 
@@ -398,6 +419,7 @@ public abstract class RepairCoordinatorFast extends RepairCoordinatorBase
                 {
                     assertParentRepairNotExist(CLUSTER, KEYSPACE, table);
                 }
+                assertNoSSTableLeak(CLUSTER, KEYSPACE, table);
             }
             finally
             {

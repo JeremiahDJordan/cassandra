@@ -56,6 +56,8 @@ import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
+import org.apache.cassandra.db.transform.BasePartitions;
+import org.apache.cassandra.db.transform.BaseRows;
 import org.apache.cassandra.db.transform.RTBoundCloser;
 import org.apache.cassandra.db.transform.RTBoundValidator;
 import org.apache.cassandra.db.transform.RTBoundValidator.Stage;
@@ -176,6 +178,16 @@ public abstract class ReadCommand extends AbstractReadQuery
     protected abstract long selectionSerializedSize(int version);
 
     public abstract boolean isLimitedToOnePartition();
+
+    /**
+     * Whether this command is a single partition read
+     *
+     * @return true if the command is a single partition read, false otherwise
+     */
+    public boolean isSinglePartitionRead()
+    {
+        return kind == Kind.SINGLE_PARTITION;
+    }
 
     public abstract boolean isRangeRequest();
 
@@ -735,6 +747,22 @@ public abstract class ReadCommand extends AbstractReadQuery
         long lastCheckedAt = 0;
 
         @Override
+        protected void attachTo(BasePartitions partitions)
+        {
+            Preconditions.checkArgument(this.partitions == null || this.partitions == partitions,
+                                        "Attempted to attach 2nd different BasePartitions in StoppingTransformation; this is a bug.");
+            this.partitions = partitions;
+        }
+
+        @Override
+        protected void attachTo(BaseRows rows)
+        {
+            Preconditions.checkArgument(this.rows == null || this.rows == rows,
+                                        "Attempted to attach 2nd different BaseRows in StoppingTransformation; this is a bug.");
+            this.rows = rows;
+        }
+
+        @Override
         protected UnfilteredRowIterator applyToPartition(UnfilteredRowIterator partition)
         {
             maybeCancel();
@@ -773,8 +801,9 @@ public abstract class ReadCommand extends AbstractReadQuery
     }
 
     /**
-     *  A transformation used for simulating slow queries by tests.
+     * A transformation used for simulating slow queries by tests.
      */
+    @VisibleForTesting
     private static class DelayInjector extends Transformation<UnfilteredRowIterator>
     {
         @Override
@@ -794,7 +823,7 @@ public abstract class ReadCommand extends AbstractReadQuery
 
     private UnfilteredPartitionIterator maybeSlowDownForTesting(UnfilteredPartitionIterator iter)
     {
-        if (TEST_ITERATION_DELAY_MILLIS > 0 && !metadata().keyspace.startsWith("system"))
+        if (TEST_ITERATION_DELAY_MILLIS > 0 && !SchemaConstants.isSystemKeyspace(metadata().keyspace))
             return Transformation.apply(iter, new DelayInjector());
         else
             return iter;
