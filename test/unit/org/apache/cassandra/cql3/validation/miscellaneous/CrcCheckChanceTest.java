@@ -45,7 +45,7 @@ public class CrcCheckChanceTest extends CQLTester
     {
         createTable("CREATE TABLE %s (p text, c text, v text, s text static, PRIMARY KEY (p, c)) WITH compression = {'class': 'LZ4Compressor'} AND crc_check_chance = 0.99;");
 
-        execute("CREATE INDEX foo ON %s(v)");
+        createIndex("CREATE INDEX foo ON %s(v)");
 
         execute("INSERT INTO %s(p, c, v, s) values (?, ?, ?, ?)", "p1", "k1", "v1", "sv1");
         execute("INSERT INTO %s(p, c, v) values (?, ?, ?)", "p1", "k2", "v2");
@@ -54,7 +54,8 @@ public class CrcCheckChanceTest extends CQLTester
         ColumnFamilyStore cfs = Keyspace.open(CQLTester.KEYSPACE).getColumnFamilyStore(currentTable());
         ColumnFamilyStore indexCfs = Iterables.getFirst(cfs.indexManager.getAllIndexColumnFamilyStores(), null);
         cfs.disableAutoCompaction();
-        indexCfs.disableAutoCompaction();
+        if (indexCfs != null)
+            indexCfs.disableAutoCompaction();
         Util.flush(cfs);
 
         Assert.assertEquals(0.99, cfs.getCrcCheckChance(), 0.0);

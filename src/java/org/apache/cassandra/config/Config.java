@@ -43,6 +43,7 @@ import org.apache.cassandra.fql.FullQueryLoggerOptions;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
 import org.apache.cassandra.service.StartupChecks.StartupCheckType;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
@@ -141,6 +142,8 @@ public class Config
 
     @Replaces(oldName = "native_transport_idle_timeout_in_ms", converter = Converters.MILLIS_DURATION_LONG, deprecated = true)
     public DurationSpec.LongMillisecondsBound native_transport_idle_timeout = new DurationSpec.LongMillisecondsBound("0ms");
+
+    public volatile DurationSpec.LongMillisecondsBound native_transport_auth_timeout = new DurationSpec.LongMillisecondsBound("15000ms");
 
     @Replaces(oldName = "request_timeout_in_ms", converter = Converters.MILLIS_DURATION_LONG, deprecated = true)
     public volatile DurationSpec.LongMillisecondsBound request_timeout = new DurationSpec.LongMillisecondsBound("10000ms");
@@ -303,6 +306,7 @@ public class Config
     public DataStorageSpec.IntMebibytesBound native_transport_max_frame_size = new DataStorageSpec.IntMebibytesBound("16MiB");
     /** do bcrypt hashing in a limited pool to prevent cpu load spikes; note: any value < 1 will be set to 1 on init **/
     public int native_transport_max_auth_threads = 4;
+    @Replaces(oldName = "native_transport_max_message_size_in_bytes", converter = Converters.BYTES_CUSTOM_DATASTORAGE, deprecated = true)
     public volatile DataStorageSpec.LongBytesBound native_transport_max_message_size = null;
     public volatile long native_transport_max_concurrent_connections = -1L;
     public volatile long native_transport_max_concurrent_connections_per_ip = -1L;
@@ -366,6 +370,8 @@ public class Config
 
     // The number of executors to use for building secondary indexes
     public volatile int concurrent_index_builders = 2;
+
+    public volatile double repair_disk_headroom_reject_ratio = 0.0; // disabled by default on 5.0 for backward-compatibility
 
     /**
      * @deprecated retry support removed on CASSANDRA-10992
@@ -617,6 +623,10 @@ public class Config
     @Replaces(oldName = "enable_materialized_views", converter = Converters.IDENTITY, deprecated = true)
     public boolean materialized_views_enabled = false;
 
+    // When true, materialized views data in SSTable go through commit logs during internodes streaming, e.g. repair
+    // When false, it behaves the same as normal streaming.
+    public volatile boolean materialized_views_on_repair_enabled = true;
+
     @Replaces(oldName = "enable_transient_replication", converter = Converters.IDENTITY, deprecated = true)
     public boolean transient_replication_enabled = false;
 
@@ -717,6 +727,11 @@ public class Config
     public volatile int max_concurrent_automatic_sstable_upgrades = 1;
     public boolean stream_entire_sstables = true;
     public boolean netty_zerocopy_enabled = true;
+
+    /**
+     * When receiving a zero-copy stream, validate Digest.crc32 before the sstable is made visible.
+     */
+    public volatile boolean entire_sstable_stream_digest_validation_enabled = false;
 
     public volatile boolean skip_stream_disk_space_check = false;
 
@@ -1015,6 +1030,8 @@ public class Config
     // Limit the number of column value filters per SELECT query (after applying analyzers, in case they are used)
     public volatile int query_filters_warn_threshold = -1;
     public volatile int query_filters_fail_threshold = -1;
+
+    public volatile AutoRepairConfig auto_repair = new AutoRepairConfig();
 
     /**
      * The variants of paxos implementation and semantics supported by Cassandra.

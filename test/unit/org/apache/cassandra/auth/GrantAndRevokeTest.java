@@ -498,7 +498,7 @@ public class GrantAndRevokeTest extends CQLTester
         useSuperUser();
 
         executeNet(String.format("CREATE ROLE %s WITH LOGIN = TRUE AND password='%s'", user, pass));
-        executeNet(String.format("GRANT CREATE ON ALL ROLES TO %s", user));
+        executeNet(String.format("GRANT CREATE, ALTER ON ALL ROLES TO %s", user));
 
         useUser(user, pass);
         executeNet(String.format("ADD IDENTITY 'id1' TO ROLE '%s'", user));
@@ -506,6 +506,101 @@ public class GrantAndRevokeTest extends CQLTester
         // Should disallow binding an identity to a superuser role for regular users
         assertUnauthorizedQuery("Only superusers can bind identities to a role with superuser status",
                                 "ADD IDENTITY 'adminId' TO ROLE 'cassandra'");
+    }
+
+    @Test
+    public void testAddIdentityToRoleWithInheritedSuperuserStatus() throws Throwable
+    {
+        Assume.assumeFalse("ADD IDENTITY requires Cassandra 5.0+",
+                          DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major));
+
+        String baseSuper = "base_super";
+        String intermediate = "intermediate";
+        String inheritsSuper = "inherits_super";
+        String inheritsSuperTwoHops = "inherits_super_two_hops";
+        String regular = "regular_role";
+
+        useSuperUser();
+
+        try
+        {
+            executeNet(String.format("CREATE ROLE %s WITH LOGIN = TRUE AND password='%s'", user, pass));
+            executeNet(String.format("GRANT CREATE, ALTER ON ALL ROLES TO %s", user));
+            executeNet(String.format("CREATE ROLE %s WITH SUPERUSER = true AND LOGIN = false", baseSuper));
+            executeNet(String.format("CREATE ROLE %s WITH LOGIN = false", intermediate));
+            executeNet(String.format("CREATE ROLE %s WITH LOGIN = true", inheritsSuper));
+            executeNet(String.format("CREATE ROLE %s WITH LOGIN = true", inheritsSuperTwoHops));
+            executeNet(String.format("CREATE ROLE %s WITH LOGIN = true", regular));
+            executeNet(String.format("GRANT %s TO %s", baseSuper, inheritsSuper));
+            executeNet(String.format("GRANT %s TO %s", baseSuper, intermediate));
+            executeNet(String.format("GRANT %s TO %s", intermediate, inheritsSuperTwoHops));
+
+            useUser(user, pass);
+            assertUnauthorizedQuery("Only superusers can bind identities to a role with superuser status",
+                                    String.format("ADD IDENTITY 'inheritedId' TO ROLE '%s'", inheritsSuper));
+            assertUnauthorizedQuery("Only superusers can bind identities to a role with superuser status",
+                                    String.format("ADD IDENTITY 'twoHopsId' TO ROLE '%s'", inheritsSuperTwoHops));
+            assertUnauthorizedQuery("Only superusers can bind identities to a role with superuser status",
+                                    String.format("ADD IDENTITY 'intermediateId' TO ROLE '%s'", intermediate));
+            executeNet(String.format("ADD IDENTITY 'regularId' TO ROLE '%s'", regular));
+
+            useSuperUser();
+            // SuperUsers can still bind identities to roles with inherited superuser status
+            executeNet(String.format("ADD IDENTITY 'inheritedId' TO ROLE '%s'", inheritsSuper));
+        }
+        finally
+        {
+            useSuperUser();
+            for (String identity : Arrays.asList("inheritedId", "twoHopsId", "intermediateId", "regularId"))
+                executeNet(String.format("DROP IDENTITY IF EXISTS '%s'", identity));
+            for (String role : Arrays.asList(inheritsSuperTwoHops, inheritsSuper, intermediate, baseSuper, regular))
+                executeNet(String.format("DROP ROLE IF EXISTS %s", role));
+        }
+    }
+
+    @Test
+    public void testAddIdentityRequiresAlterOnTargetRole() throws Throwable
+    {
+        Assume.assumeFalse("ADD IDENTITY requires Cassandra 5.0+",
+                          DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major));
+
+        String privileged = "privileged_role";
+        String altered = "altered_role";
+        String created = "created_role";
+
+        useSuperUser();
+        try
+        {
+            executeNet(String.format("CREATE ROLE %s WITH LOGIN = TRUE AND password='%s'", user, pass));
+            executeNet(String.format("GRANT CREATE ON ALL ROLES TO %s", user));
+            executeNet(String.format("CREATE ROLE %s WITH LOGIN = true", privileged));
+            executeNet(String.format("CREATE ROLE %s WITH LOGIN = true", altered));
+            executeNet(String.format("GRANT ALTER ON ROLE %s TO %s", altered, user));
+
+            useUser(user, pass);
+
+            String unauthorized = String.format("User %s does not have sufficient privileges to perform the requested operation", user);
+            assertUnauthorizedQuery(unauthorized, String.format("ADD IDENTITY 'privilegedId' TO ROLE '%s'", privileged));
+            assertUnauthorizedQuery(unauthorized, "ADD IDENTITY 'superId' TO ROLE 'cassandra'");
+            assertUnauthorizedQuery(unauthorized, "ADD IDENTITY 'missingId' TO ROLE 'non_existent_role'");
+
+            // ALTER permission for the "altered" user granted to user
+            executeNet(String.format("ADD IDENTITY 'alteredId' TO ROLE '%s'", altered));
+
+            executeNet(String.format("CREATE ROLE %s WITH LOGIN = true", created));
+            executeNet(String.format("ADD IDENTITY 'createdId' TO ROLE '%s'", created));
+
+            executeNet(String.format("ADD IDENTITY 'selfId' TO ROLE '%s'", user));
+
+            useSuperUser();
+            assertRowsNet(executeNet("SELECT identity, role FROM system_auth.identity_to_role WHERE identity = 'privilegedId'"));
+        }
+        finally
+        {
+            useSuperUser();
+            for (String role : Arrays.asList(privileged, altered, created))
+                executeNet(String.format("DROP ROLE IF EXISTS %s", role));
+        }
     }
 
     @Test

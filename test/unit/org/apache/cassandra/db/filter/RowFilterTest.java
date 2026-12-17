@@ -31,6 +31,7 @@ import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.SingletonUnfilteredPartitionIterator;
@@ -140,6 +141,8 @@ public class RowFilterTest
                                               .addPartitionKeyColumn("pk", Int32Type.instance)
                                               .addRegularColumn("r", Int32Type.instance)
                                               .addRegularColumn("t", UTF8Type.instance)
+                                              .addRegularColumn("s", SetType.getInstance(Int32Type.instance, true))
+                                              .addRegularColumn("fs", SetType.getInstance(Int32Type.instance, false))
                                               .build();
 
         // Empty filter - no expressions
@@ -169,6 +172,25 @@ public class RowFilterTest
         builder.add(t, Operator.EQ, ByteBufferUtil.EMPTY_BYTE_BUFFER);
         filter = builder.build();
         assertTrue(filter.isMutableIntersection());
+
+        ColumnMetadata s = metadata.getColumn(new ColumnIdentifier("s", true));
+        builder = RowFilter.builder(false);
+        builder.add(s, Operator.CONTAINS, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+        filter = builder.build();
+        assertFalse(filter.isMutableIntersection());
+
+        // Two expressions against the same multi-cell collection column target different cells, which can be split
+        // across replicas just like two different columns, so this is a mutable intersection.
+        builder.add(s, Operator.CONTAINS, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+        filter = builder.build();
+        assertTrue(filter.isMutableIntersection());
+
+        ColumnMetadata fs = metadata.getColumn(new ColumnIdentifier("fs", true));
+        builder = RowFilter.builder(false);
+        builder.add(fs, Operator.EQ, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+        builder.add(fs, Operator.EQ, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+        filter = builder.build();
+        assertFalse(filter.isMutableIntersection());
     }
 
     /**

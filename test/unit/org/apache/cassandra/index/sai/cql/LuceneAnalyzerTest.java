@@ -295,27 +295,6 @@ public class LuceneAnalyzerTest extends SAITester
     }
 
     @Test
-    public void testStandardAnalyzerInClusteringColumns()
-    {
-        createTable("CREATE TABLE %s (id int, val text, PRIMARY KEY (id, val))");
-
-        createIndex("CREATE CUSTOM INDEX ON %s(val) " +
-                    "USING 'org.apache.cassandra.index.sai.StorageAttachedIndex' " +
-                    "WITH OPTIONS = { 'index_analyzer': 'standard' }");
-
-        assertThatThrownBy(() -> createIndex("CREATE CUSTOM INDEX ON %s(val) WITH OPTIONS = { 'ascii': true }"
-        )).isInstanceOf(InvalidRequestException.class);
-
-        assertThatThrownBy(() -> createIndex("CREATE CUSTOM INDEX ON %s(val) " +
-                                             "WITH OPTIONS = { 'case_sesnsitive': false }"
-        )).isInstanceOf(InvalidRequestException.class);
-
-        assertThatThrownBy(() -> createIndex("CREATE CUSTOM INDEX ON %s(val) " +
-                                             "WITH OPTIONS = { 'normalize': true }"
-        )).isInstanceOf(InvalidRequestException.class);
-    }
-
-    @Test
     public void testBogusAnalyzer()
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY, val text)");

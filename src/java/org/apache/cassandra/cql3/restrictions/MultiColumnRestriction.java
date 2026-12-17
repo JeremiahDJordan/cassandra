@@ -308,7 +308,8 @@ public abstract class MultiColumnRestriction implements SingleRestriction
         @Override
         protected boolean isSupportedBy(Index index, ColumnMetadata column)
         {
-            return index.supportsExpression(column, Operator.IN);
+            // addToRowFilter supports only single-column IN
+            return getColumnDefs().size() == 1 && index.supportsExpression(column, Operator.IN);
         }
 
         @Override

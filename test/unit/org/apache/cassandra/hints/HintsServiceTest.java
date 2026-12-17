@@ -681,7 +681,14 @@ public class HintsServiceTest
 
         // verify that we have a dispatch offset set for the page we're currently stuck at
         HintsStore store = HintsService.instance.getCatalog().get(StorageService.instance.getLocalHostUUID());
-        HintsDescriptor descriptor = store.poll();
+        AtomicReference<HintsDescriptor> hintDescriptorRef = new AtomicReference<>();
+        Awaitility.waitAtMost(20, TimeUnit.SECONDS).until(() -> {
+            HintsDescriptor descriptor = store.poll();
+            if (descriptor != null)
+                hintDescriptorRef.set(descriptor);
+            return descriptor != null;
+        });
+        HintsDescriptor descriptor = hintDescriptorRef.get();
         store.offerFirst(descriptor); // add again for cleanup during re-instanciation
         InputPosition dispatchOffset = store.getDispatchOffset(descriptor);
         assertTrue(dispatchOffset != null);

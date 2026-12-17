@@ -2048,6 +2048,40 @@ public class SelectMultiColumnRelationTest extends CQLTester
     }
 
     @Test
+    public void testMultiColumnInRestrictionsWithSAIIndexes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, c1 text, c2 int, c3 int, v int, primary key(pk, c1, c2, c3))");
+        createIndex("CREATE CUSTOM INDEX ON %s (c3) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, c1, c2, c3, v) values (?, ?, ?, ?, ?)", 1, "0", 0, 1, 3);
+        execute("INSERT INTO %s (pk, c1, c2, c3, v) values (?, ?, ?, ?, ?)", 1, "1", 0, 2, 4);
+
+        assertRows(execute("SELECT * FROM %s WHERE (c3) IN ((?), (?))", 1, 2),
+                   row(1, "0", 0, 1, 3),
+                   row(1, "1", 0, 2, 4));
+
+        String error = "PRIMARY KEY column \"c2\" cannot be restricted as preceding column \"c1\" is not restricted";
+        String query = "SELECT * FROM %s WHERE (c2, c3) IN ((?, ?), (?, ?))";
+        assertInvalidMessage(error, query, 0, 2, 1, 3);
+
+        createIndex("CREATE CUSTOM INDEX ON %s (c2) USING 'StorageAttachedIndex'");
+        assertInvalidMessage(error, query, 0, 2, 1, 3);
+    }
+
+    @Test
+    public void testMultiColumnInFilteringWithSAIIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, c1 text, c2 int, c3 int, v int, primary key(pk, c1, c2, c3))");
+        createIndex("CREATE CUSTOM INDEX ON %s (c3) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, c1, c2, c3, v) values (?, ?, ?, ?, ?)", 1, "1", 0, 2, 4);
+        execute("INSERT INTO %s (pk, c1, c2, c3, v) values (?, ?, ?, ?, ?)", 1, "1", 0, 3, 5);
+        execute("INSERT INTO %s (pk, c1, c2, c3, v) values (?, ?, ?, ?, ?)", 1, "1", 1, 3, 6);
+
+        assertRows(execute("SELECT * FROM %s WHERE c1 = ? AND (c2, c3) IN ((?, ?), (?, ?)) ALLOW FILTERING", "1", 0, 2, 1, 3),
+                   row(1, "1", 0, 2, 4),
+                   row(1, "1", 1, 3, 6));
+    }
+
+    @Test
     public void testInRestrictionsWithIndex() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, c1 text, c2 int, c3 int, v int, primary key(pk, c1, c2, c3))");
