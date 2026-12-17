@@ -77,16 +77,7 @@ public class RedactionTest extends TestBaseImpl
         driverSession = driverCluster.connect(KEYSPACE);
 
         // set max log level everywhere, so we can verify that no sensitive data is logged at any level
-        node.runOnInstance(() -> {
-            try
-            {
-                StorageService.instance.setLoggingLevel(Logger.ROOT_LOGGER_NAME, "ALL");
-            }
-            catch (Exception e)
-            {
-                throw new RuntimeException(e);
-            }
-        });
+        setLoggingLevel(Logger.ROOT_LOGGER_NAME, "ALL");
     }
 
     @AfterClass
@@ -343,6 +334,27 @@ public class RedactionTest extends TestBaseImpl
         assertNoSecretsInLogs(mark, quote("Received: BATCH of [INSERT INTO ... with 0 values, UPDATE ... with 0 values]"));
     }
 
+    /// Verify that received requests and their responses are logged at the trace level of the `Message` logger,
+    /// whatever the level of the `Dispatcher` logger.
+    @Test
+    public void testReceivedMessagesWithDispatcherLoggerAtInfo()
+    {
+        table = "received_messages_dispatcher_info";
+
+        String dispatcher = "org.apache.cassandra.transport.Dispatcher";
+        setLoggingLevel(dispatcher, "INFO");
+        try
+        {
+            long mark = node.logs().mark();
+            driverSession.execute(format("CREATE TABLE %s.%s (k text PRIMARY KEY, v text)"));
+            assertNoSecretsInLogs(mark, quote("Received: QUERY CREATE TABLE ..."), "Responding: ");
+        }
+        finally
+        {
+            setLoggingLevel(dispatcher, "ALL");
+        }
+    }
+
     /// Verify that client `Tracing` don't use redaction, since it's meant to be consumed by the client.
     /// Also verify that it doesn't emit logs with sensitive information.
     @Test
@@ -428,6 +440,20 @@ public class RedactionTest extends TestBaseImpl
 
         for (String s : expected)
             Assertions.assertThat(node.logs().grep(mark, s).getResult()).isNotEmpty();
+    }
+
+    private static void setLoggingLevel(String logger, String level)
+    {
+        node.runOnInstance(() -> {
+            try
+            {
+                StorageService.instance.setLoggingLevel(logger, level);
+            }
+            catch (Exception e)
+            {
+                throw new RuntimeException(e);
+            }
+        });
     }
 
     private static String format(String query)
