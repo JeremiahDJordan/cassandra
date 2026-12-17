@@ -20,6 +20,8 @@ package org.apache.cassandra.concurrent;
 
 import java.io.OutputStream;
 import java.io.PrintStream;
+import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.CountDownLatch;
@@ -34,6 +36,9 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.util.ChannelProxy;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -286,4 +291,49 @@ public class SEPExecutorTest
         }
     }
 
+    @Test
+    public void testMaybeExecuteImmediatelyOnInterruptedThread() throws Exception
+    {
+        // a read on an interrupted thread closes the channel, which other readers share
+        File file = FileUtils.createDeletableTempFile("SEPExecutorTest", ".db");
+        Files.write(file.toPath(), new byte[]{ 1 });
+        // without a spinning worker the queued task stays unclaimed, which lets the executor take another task inline
+        AtomicBoolean startSpinningWorkers = new AtomicBoolean(false);
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool")
+        {
+            @Override
+            void maybeStartSpinningWorker()
+            {
+                if (startSpinningWorkers.get())
+                    super.maybeStartSpinningWorker();
+            }
+        };
+        try (ChannelProxy channel = new ChannelProxy(file))
+        {
+            LocalAwareExecutorService executor = sharedPool.newExecutor(1, "TEST", "TEST");
+            executor.execute(() -> {});
+            CountDownLatch readDone = new CountDownLatch(1);
+            Thread.currentThread().interrupt();
+            try
+            {
+                executor.maybeExecuteImmediately(() -> {
+                    channel.read(ByteBuffer.allocate(1), 0);
+                    readDone.countDown();
+                });
+            }
+            finally
+            {
+                Thread.interrupted();
+            }
+            Assert.assertEquals(1, channel.read(ByteBuffer.allocate(1), 0));
+
+            startSpinningWorkers.set(true);
+            sharedPool.maybeStartSpinningWorker();
+            Assert.assertTrue(readDone.await(10, TimeUnit.SECONDS));
+        }
+        finally
+        {
+            sharedPool.shutdownAndWait(1, TimeUnit.SECONDS);
+        }
+    }
 }
