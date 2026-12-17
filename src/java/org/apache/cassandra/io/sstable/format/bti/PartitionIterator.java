@@ -61,8 +61,28 @@ class PartitionIterator extends PartitionIndex.IndexPosIterator implements KeyRe
     private TrieIndexEntry nextEntry;
 
     static PartitionIterator create(PartitionIndex partitionIndex, IPartitioner partitioner, FileHandle rowIndexFile, FileHandle dataFile,
-                                    PartitionPosition left, int inclusiveLeft, PartitionPosition right, int exclusiveRight, Version version,
-                                    boolean forScan) throws IOException
+                                    PartitionPosition left, int inclusiveLeft, PartitionPosition right, int exclusiveRight, Version version) throws IOException
+    {
+        return create(partitionIndex, partitioner, rowIndexFile, dataFile, left, inclusiveLeft, right, exclusiveRight, version, false);
+    }
+
+    static PartitionIterator create(PartitionIndex partitionIndex, IPartitioner partitioner, FileHandle rowIndexFile, FileHandle dataFile, Version version) throws IOException
+    {
+        return create(partitionIndex, partitioner, rowIndexFile, dataFile, partitionIndex.firstKey(), -1, partitionIndex.lastKey(), 0, version);
+    }
+
+    /**
+     * Creates an iterator over all keys of the sstable, for a pass over the whole file: it reads the data file through a
+     * scan reader, which bypasses the chunk cache.
+     */
+    static PartitionIterator createForScan(PartitionIndex partitionIndex, IPartitioner partitioner, FileHandle rowIndexFile, FileHandle dataFile, Version version) throws IOException
+    {
+        return create(partitionIndex, partitioner, rowIndexFile, dataFile, partitionIndex.firstKey(), -1, partitionIndex.lastKey(), 0, version, true);
+    }
+
+    private static PartitionIterator create(PartitionIndex partitionIndex, IPartitioner partitioner, FileHandle rowIndexFile, FileHandle dataFile,
+                                            PartitionPosition left, int inclusiveLeft, PartitionPosition right, int exclusiveRight, Version version,
+                                            boolean forScan) throws IOException
     {
         PartitionIterator partitionIterator = null;
         PartitionIndex partitionIndexCopy = null;
@@ -98,11 +118,6 @@ class PartitionIterator extends PartitionIndex.IndexPosIterator implements KeyRe
             }
             throw ex;
         }
-    }
-
-    static PartitionIterator create(PartitionIndex partitionIndex, IPartitioner partitioner, FileHandle rowIndexFile, FileHandle dataFile, Version version) throws IOException
-    {
-        return create(partitionIndex, partitioner, rowIndexFile, dataFile, partitionIndex.firstKey(), -1, partitionIndex.lastKey(), 0, version, true);
     }
 
     static PartitionIterator empty(PartitionIndex partitionIndex)
