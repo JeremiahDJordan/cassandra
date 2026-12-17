@@ -280,6 +280,15 @@ public class InsertTest extends CQLTester
     }
 
     @Test
+    public void testInvalidConstantForColumnWithPercentInName() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, \"rate%%\" int)");
+
+        assertInvalidMessage("Invalid STRING constant (oops) for \"rate%\" of type int",
+                             "INSERT INTO %s (k, \"rate%%\") VALUES (1, 'oops')");
+    }
+
+    @Test
     public void testPKInsertWithValueOver64K() throws Throwable
     {
         createTable("CREATE TABLE %s (a text, b text, PRIMARY KEY (a, b))");
