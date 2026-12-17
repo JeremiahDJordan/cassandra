@@ -237,6 +237,15 @@ public class NodesPersistence implements INodesPersistence
         }
     }
 
+    /** @return the gossip generation stored in {@code system.local}, or {@code null} if there is none */
+    protected Integer loadGossipGeneration()
+    {
+        UntypedResultSet results = QueryProcessor.executeInternal("SELECT gossip_generation FROM system." + LOCAL + " WHERE key = ?", LOCAL);
+        if (results == null || results.isEmpty() || !results.one().has("gossip_generation"))
+            return null;
+        return results.one().getInt("gossip_generation");
+    }
+
     private <T extends NodeInfo<T>> T readCommonInfo(T info, Row row)
     {
         info.setDataCenter(row.has("data_center") ? row.getString("data_center") : null)

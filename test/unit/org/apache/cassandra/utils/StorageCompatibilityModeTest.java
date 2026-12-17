@@ -44,6 +44,7 @@ public class StorageCompatibilityModeTest
             switch (mode)
             {
                 case HCD_1:
+                case CASSANDRA_5:
                 case UPGRADING:
                 case NONE:
                     mode.validateSstableFormat(big);
@@ -69,6 +70,9 @@ public class StorageCompatibilityModeTest
         {
             for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
             {
+                // CASSANDRA_5 goes by the messaging version of the cluster, as Apache Cassandra 5.0 does
+                if (mode == StorageCompatibilityMode.CASSANDRA_5)
+                    continue;
                 DatabaseDescriptor.setStorageCompatibilityMode(mode);
                 assertEquals("Mode " + mode,
                              mode == StorageCompatibilityMode.NONE ? CellData.MAX_DELETION_TIME : CellData.MAX_DELETION_TIME_2038_LEGACY_CAP,
@@ -88,9 +92,13 @@ public class StorageCompatibilityModeTest
         assertEquals(MessagingService.VERSION_40, StorageCompatibilityMode.CASSANDRA_4.storageMessagingVersion());
         assertEquals(MessagingService.VERSION_40, StorageCompatibilityMode.HCD_1.storageMessagingVersion());
 
-        // UPGRADING and NONE should use the current messaging version
-        assertEquals(MessagingService.current_version, StorageCompatibilityMode.UPGRADING.storageMessagingVersion());
-        assertEquals(MessagingService.current_version, StorageCompatibilityMode.NONE.storageMessagingVersion());
+        // UPGRADING and NONE should use the serialization version of the current messaging version
+        int current = MessagingService.serializationVersion(MessagingService.current_version);
+        assertEquals(current, StorageCompatibilityMode.UPGRADING.storageMessagingVersion());
+        assertEquals(current, StorageCompatibilityMode.NONE.storageMessagingVersion());
+
+        // CASSANDRA_5 stores what Apache Cassandra 5.0 reads
+        assertEquals(MessagingService.VERSION_50, StorageCompatibilityMode.CASSANDRA_5.storageMessagingVersion());
     }
 
     @Test
@@ -107,10 +115,13 @@ public class StorageCompatibilityModeTest
                     assertEquals("Mode " + mode + " should use VERSION_40 for storage",
                                  MessagingService.VERSION_40, version);
                     break;
+                case CASSANDRA_5:
+                    assertEquals("Mode " + mode + " should use VERSION_50 for storage", MessagingService.VERSION_50, version);
+                    break;
                 case UPGRADING:
                 case NONE:
-                    assertEquals("Mode " + mode + " should use current_version for storage",
-                                 MessagingService.current_version, version);
+                    assertEquals("Mode " + mode + " should use the serialization version of current_version",
+                                 MessagingService.serializationVersion(MessagingService.current_version), version);
                     break;
                 default:
                     throw new AssertionError("Undefined storage messaging version behaviour for mode " + mode);

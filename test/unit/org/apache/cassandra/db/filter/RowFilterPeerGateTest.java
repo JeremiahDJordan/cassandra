@@ -1,0 +1,185 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.db.filter;
+
+import java.util.UUID;
+
+import org.junit.Test;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.FailureDetector;
+import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.EndpointMessagingVersions;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.nodes.Nodes;
+import org.apache.cassandra.service.StorageService;
+import org.slf4j.LoggerFactory;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.Assert.assertEquals;
+
+/**
+ * Tests which ring members make {@link RowFilter#validateForPeers} reject a DataStax-only query (an OR), depending on
+ * what is known of them.
+ */
+public class RowFilterPeerGateTest extends CQLTester
+{
+    private static final String TABLE = "CREATE TABLE %s (k int PRIMARY KEY, a int, b int)";
+    private static final String OR = "SELECT k FROM %s WHERE a = 1 OR b = 2 ALLOW FILTERING";
+
+    @Test
+    public void testPeers() throws Throwable
+    {
+        createTable(TABLE);
+        execute("INSERT INTO %s (k, a, b) VALUES (1, 1, 2)");
+
+        // with gossip enabled, the failure detector logs an error when asked about an endpoint gossip doesn't know
+        ListAppender<ILoggingEvent> failureDetectorLog = new ListAppender<>();
+        failureDetectorLog.start();
+        ((Logger) LoggerFactory.getLogger(FailureDetector.class)).addAppender(failureDetectorLog);
+        Gossiper.instance.start(1);
+        try
+        {
+            testPeers(failureDetectorLog);
+        }
+        finally
+        {
+            Gossiper.instance.stop();
+            ((Logger) LoggerFactory.getLogger(FailureDetector.class)).detachAppender(failureDetectorLog);
+        }
+    }
+
+    private void testPeers(ListAppender<ILoggingEvent> failureDetectorLog) throws Throwable
+    {
+        assertAccepted();
+
+        EndpointMessagingVersions versions = MessagingService.instance().versions;
+
+        // A ring member that isn't a known peer (see Nodes), of unknown version, isn't counted: only known peers are
+        // asked about to the failure detector, which would log an error for this one, unknown to gossip too.
+        InetAddressAndPort unknown = InetAddressAndPort.getByName("127.0.0.3");
+        addToRing(unknown);
+        assertAccepted();
+        assertThat(failureDetectorLog.list).noneMatch(e -> e.getLevel() == Level.ERROR);
+
+        // a known peer, alive, of unknown version, is counted as below DS 10
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.2");
+        UUID hostId = addToRing(peer);
+        Nodes.peers().update(peer, info -> info.setHostId(hostId), true);
+        Gossiper.instance.initializeNodeUnsafe(peer, hostId, 1);
+        EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(peer);
+        assertRejected();
+
+        // The same, removed from the known peers (soft removal, as when a node leaves the cluster): it isn't counted, as
+        // Nodes is what says which peers there are, even though gossip still has it alive here.
+        Nodes.peers().remove(peer, true, false);
+        assertAccepted();
+        Nodes.peers().update(peer, info -> info.setHostId(hostId), true);
+        assertRejected();
+
+        // the same, down: it can't be sent a read anyway
+        state.markDead();
+        assertAccepted();
+
+        // a known version below DS 10 is counted, alive or not; a DataStax version isn't
+        versions.set(peer, MessagingService.VERSION_50);
+        assertRejected();
+        versions.set(peer, MessagingService.current_version);
+        assertAccepted();
+        state.markAlive();
+        assertAccepted();
+        versions.set(peer, MessagingService.VERSION_50);
+        assertRejected();
+        versions.set(peer, MessagingService.current_version);
+        assertAccepted();
+
+        // a node below DS 10 is counted while it's in the ring and its version is known
+        InetAddressAndPort other = InetAddressAndPort.getByName("127.0.0.4");
+        versions.set(other, MessagingService.VERSION_50);
+        assertAccepted();
+        addToRing(other);
+        assertRejected();
+        StorageService.instance.getTokenMetadata().removeEndpoint(other);
+        assertAccepted();
+        addToRing(other);
+        assertRejected();
+        versions.reset(other);
+        assertAccepted();
+        StorageService.instance.getTokenMetadata().removeEndpoint(other);
+
+        // a down peer removed from gossip, which forgets its version, isn't counted
+        state.markDead();
+        versions.set(peer, MessagingService.VERSION_50);
+        assertRejected();
+        Gossiper.runInGossipStageBlocking(() -> Gossiper.instance.removeEndpoint(peer));
+        assertAccepted();
+    }
+
+    /**
+     * A query whose restrictions match no row, such as a contradictory range, reads nothing, so it isn't rejected while
+     * a node it can contact is below DS 10.
+     */
+    @Test
+    public void testUnsatisfiableFilterBelowDS10() throws Throwable
+    {
+        createTable(TABLE);
+        execute("INSERT INTO %s (k, a, b) VALUES (1, 1, 2)");
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        addToRing(peer);
+        MessagingService.instance().versions.set(peer, MessagingService.VERSION_50);
+        try
+        {
+            assertRejected();
+            assertEmpty(execute("SELECT k FROM %s WHERE a > 2 AND a < 1 ALLOW FILTERING"));
+            assertEmpty(execute("SELECT k FROM %s WHERE (a > 2 AND a < 1) OR (b > 3 AND b < 2) ALLOW FILTERING"));
+        }
+        finally
+        {
+            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
+    }
+
+    private static UUID addToRing(InetAddressAndPort endpoint)
+    {
+        UUID hostId = UUID.randomUUID();
+        StorageService.instance.getTokenMetadata().updateHostId(hostId, endpoint);
+        StorageService.instance.getTokenMetadata().updateNormalToken(DatabaseDescriptor.getPartitioner().getRandomToken(), endpoint);
+        return hostId;
+    }
+
+    private void assertAccepted()
+    {
+        assertEquals(1, execute(OR).size());
+    }
+
+    private void assertRejected()
+    {
+        assertThatThrownBy(() -> execute(OR)).isInstanceOf(InvalidRequestException.class)
+                                             .hasMessageContaining("The OR operator is not supported");
+    }
+}

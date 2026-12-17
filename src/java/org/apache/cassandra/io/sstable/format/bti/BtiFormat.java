@@ -35,6 +35,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.GaugeProvider;
@@ -55,6 +56,7 @@ import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Pair;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /**
@@ -65,8 +67,11 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
     private final static Logger logger = LoggerFactory.getLogger(BtiFormat.class);
 
     public static final String NAME = "bti";
+    // the version written by default in storage compatibility mode HCD_1, the newest one its releases read
+    public static final String STORAGE_COMPATIBILITY_HCD_1_VERSION = "cc";
 
-    private final Version latestVersion = new BtiVersion(this, BtiVersion.current_version);
+    private final String currentVersion = currentVersion();
+    private final Version latestVersion = new BtiVersion(this, currentVersion);
     static final BtiTableReaderFactory readerFactory = new BtiTableReaderFactory();
     static final BtiTableWriterFactory writerFactory = new BtiTableWriterFactory();
 
@@ -125,6 +130,19 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
     public BtiFormat(Map<String, String> options)
     {
         super(NAME, options);
+        logger.debug("Trie index format current version: {}", currentVersion);
+    }
+
+    /**
+     * @return the version written: the one set by -Dcassandra.trie_index_format_version, else
+     * {@link #STORAGE_COMPATIBILITY_HCD_1_VERSION} in storage compatibility mode HCD_1 and "da", as Apache Cassandra
+     * writes, in the others
+     */
+    private static String currentVersion()
+    {
+        if (CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.isPresent())
+            return BtiVersion.checkWritable(CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getString());
+        return DatabaseDescriptor.getStorageCompatibilityModeForWrites() == StorageCompatibilityMode.HCD_1 ? STORAGE_COMPATIBILITY_HCD_1_VERSION : "da";
     }
 
     public static boolean is(SSTableFormat<?, ?> format)
@@ -300,16 +318,12 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
 
     static class BtiVersion extends Version
     {
-        private static final Logger logger = LoggerFactory.getLogger(BtiVersion.class);
-
-        public static final String current_version = CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getString();
-
-        static
-        {
-            logger.info("Trie index format current version: {}", current_version);
-        }
+        // the versions that can be written: the released ones
+        private static final Set<String> WRITABLE_VERSIONS = ImmutableSet.of("aa", "ac", "ad", "ba", "bb", "ca", "cb", "cc", "da");
 
         public static final String earliest_supported_version = "aa";
+        // the newest version read, whatever version is written
+        public static final String latest_supported_version = "da";
 
         // aa (DSE 6.0): trie index format
         // ab (DSE pre-6.8): ILLEGAL - handled as 'ba' (it was renamed to 'ba'). Pre-GA "LABS" releases of DSE 6.8
@@ -329,8 +343,10 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
 
         // versions aa-cz are not supported in OSS
         // da (5.0): initial version of the BIT format
-        // NOTE: when adding a new version, please add that to LegacySSTableTest, too.
+        // NOTE: when adding a new version, please add that to LegacySSTableTest and update latest_supported_version, too.
 
+        // the version its format writes
+        private final String currentVersion;
         private final boolean isLatestVersion;
 
         /**
@@ -363,7 +379,8 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
         {
             super(format, version);
 
-            isLatestVersion = version.compareTo(current_version) == 0;
+            currentVersion = format.currentVersion;
+            isLatestVersion = version.compareTo(currentVersion) == 0;
             // the features below are computed for 'ba' when the version is 'ab'
             version = mapAb(version);
 
@@ -533,13 +550,37 @@ public class BtiFormat extends AbstractSSTableFormat<BtiTableReader, BtiTableWri
         @Override
         public boolean isCompatible()
         {
-            return version.compareTo(earliest_supported_version) >= 0 && version.charAt(0) <= current_version.charAt(0);
+            return isSupported(version);
+        }
+
+        @Override
+        public boolean isNewerThanStorageCompatibilityMode()
+        {
+            return isSupported(version)
+                   && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.HCD_1
+                   && version.charAt(0) > STORAGE_COMPATIBILITY_HCD_1_VERSION.charAt(0);
+        }
+
+        private static boolean isSupported(String version)
+        {
+            return version.compareTo(earliest_supported_version) >= 0 && version.charAt(0) <= latest_supported_version.charAt(0);
+        }
+
+        // the version written must be a released one: "ab" and "b" were pre-release versions
+        private static String checkWritable(String version)
+        {
+            if (!WRITABLE_VERSIONS.contains(version))
+                throw new ConfigurationException(String.format("Unsupported %s %s: the bti versions written are %s",
+                                                               CassandraRelevantProperties.TRIE_INDEX_FORMAT_VERSION.getKey(),
+                                                               version,
+                                                               String.join(", ", WRITABLE_VERSIONS)));
+            return version;
         }
 
         @Override
         public boolean isCompatibleForStreaming()
         {
-            return isCompatible() && version.charAt(0) == current_version.charAt(0);
+            return isCompatible() && version.charAt(0) == currentVersion.charAt(0);
         }
 
         @Override

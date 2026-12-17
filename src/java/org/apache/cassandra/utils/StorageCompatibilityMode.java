@@ -33,6 +33,7 @@ public enum StorageCompatibilityMode
      * Stay compatible with Cassandra 4.x, opting out from any new features that will prevent a rollback to 4.x.
      * At the moment, this means:
      *  - Deletion times will be limited to 2038, instead of the year 2106 limit introduced by 5.0.
+     *  - system_schema.functions and system_schema.aggregates have no deterministic and monotonic columns.
      */
     CASSANDRA_4(4),
 
@@ -43,9 +44,19 @@ public enum StorageCompatibilityMode
      *       as {@code frozen<map<text, text>>} (CC4 format) instead of {@code text} (CC5 format).
      *       This ensures safe downgrades to CC4.</li>
      *   <li>SSTable format: Allows BTI format in {@link #validateSstableFormat}.</li>
+     *   <li>SSTable versions: Reads the versions newer than those its releases read, such as those written in
+     *       {@link #UPGRADING} or {@link #NONE}, and warns that a downgrade isn't possible while they exist.</li>
      * </ul>
      */
     HCD_1(4),
+
+    /**
+     * Write only what Apache Cassandra 5.0 reads, and talk to the other nodes as Apache Cassandra 5.0 does, so that
+     * Apache Cassandra 5.0 nodes can share the cluster and every node can go back to Apache Cassandra 5.0: messaging
+     * version {@link MessagingService#VERSION_50} for storage and internode connections, and Apache Cassandra 5.0's
+     * schema tables. Use it to upgrade from Apache Cassandra 5.0, then move to {@link #UPGRADING} and {@link #NONE}.
+     */
+    CASSANDRA_5(5),
 
     /**
      * Use the storage formats of the current version, but disabling features that are not compatible with any
@@ -83,6 +94,18 @@ public enum StorageCompatibilityMode
         return this.major < major;
     }
 
+    /**
+     * Throws if this node runs in {@link #CASSANDRA_5} with another messaging version than
+     * {@link MessagingService#VERSION_50}, which happens when {@link MessagingService} was initialized before the mode
+     * was known.
+     */
+    public void validateMessagingVersion()
+    {
+        if (this == CASSANDRA_5 && MessagingService.current_version != MessagingService.VERSION_50)
+            throw new IllegalStateException(String.format("Messaging version %d in storage_compatibility_mode %s, which uses %d",
+                                                          MessagingService.current_version, this, MessagingService.VERSION_50));
+    }
+
     public void validateSstableFormat(SSTableFormat<?, ?> selectedFormat)
     {
         if (selectedFormat.name().equals(BtiFormat.NAME) && this == StorageCompatibilityMode.CASSANDRA_4)
@@ -105,10 +128,12 @@ public enum StorageCompatibilityMode
             case CASSANDRA_4:
             case HCD_1:
                 return MessagingService.VERSION_40;
+            case CASSANDRA_5:
+                return MessagingService.VERSION_50;
             case UPGRADING:
             case NONE:
             default:
-                return MessagingService.current_version;
+                return MessagingService.serializationVersion(MessagingService.current_version);
         }
     }
 }

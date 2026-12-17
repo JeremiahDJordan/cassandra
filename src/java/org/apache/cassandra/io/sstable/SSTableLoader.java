@@ -32,8 +32,11 @@ import java.util.stream.Collectors;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Multimap;
+import com.google.common.collect.Sets;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.streaming.CassandraOutgoingFile;
@@ -73,6 +76,8 @@ public class SSTableLoader implements StreamEventHandler
     private final int connectionsPerHost;
     private final OutputHandler outputHandler;
     private final Set<InetAddressAndPort> failedHosts = new HashSet<>();
+
+    private static final Set<Component> DIGESTS = ImmutableSet.of(Components.DIGEST, Components.DIGEST_CRC32C, Components.DIGEST_CRC64NVME);
 
     private final List<SSTableReader> sstables = new ArrayList<>();
 
@@ -143,7 +148,9 @@ public class SSTableLoader implements StreamEventHandler
                                               return false;
                                           }
 
-                                          Set<Component> components = desc.getComponents(desc.getFormat().primaryComponents(), desc.getFormat().uploadComponents());
+                                          // with the digest, which a node that reads only what Apache Cassandra 5.0 reads needs
+                                          Set<Component> components = desc.getComponents(desc.getFormat().primaryComponents(),
+                                                                                          Sets.union(desc.getFormat().uploadComponents(), DIGESTS));
 
                                           try
                                           {
@@ -168,7 +175,11 @@ public class SSTableLoader implements StreamEventHandler
 
                                                   long estimatedKeys = sstable.estimatedKeysForRanges(tokenRanges);
                                                   Ref<SSTableReader> ref = sstable.ref();
-                                                  CassandraOutgoingFile stream = new CassandraOutgoingFile(StreamOperation.BULK_LOAD, ref, sstableSections, tokenRanges, estimatedKeys);
+                                                  // sstableloader doesn't know the messaging versions of its targets, a node loading sstables does
+                                                  CassandraOutgoingFile.BtiDaReceiver receiver = DatabaseDescriptor.isClientInitialized()
+                                                                                               ? CassandraOutgoingFile.BtiDaReceiver.PARTITIONS
+                                                                                               : CassandraOutgoingFile.BtiDaReceiver.of(endpoint);
+                                                  CassandraOutgoingFile stream = new CassandraOutgoingFile(StreamOperation.BULK_LOAD, ref, sstableSections, tokenRanges, estimatedKeys, receiver);
                                                   streamingDetails.put(endpoint, stream);
                                               }
 

@@ -66,7 +66,8 @@ class SSTableSimpleUnsortedWriter extends AbstractSSTableSimpleWriter
 
     // Used to compute the row serialized size
     private final SerializationHeader header;
-    private final SerializationHelper helper;
+    // created with the first row, once the format is set
+    private SerializationHelper helper;
 
     private final BlockingQueue<Buffer> writeQueue = newBlockingQueue(0);
     private final DiskWriter diskWriter = new DiskWriter();
@@ -76,7 +77,6 @@ class SSTableSimpleUnsortedWriter extends AbstractSSTableSimpleWriter
         super(directory, metadata, columns);
         this.maxSStableSizeInBytes = maxSSTableSizeInMiB * 1024L * 1024L;
         this.header = new SerializationHeader(true, metadata.get(), columns, EncodingStats.NO_STATS);
-        this.helper = new SerializationHelper(this.header);
         diskWriter.start();
     }
 
@@ -103,6 +103,8 @@ class SSTableSimpleUnsortedWriter extends AbstractSSTableSimpleWriter
         // improve that. In particular, what we count is closer to the serialized value, but it's debatable that it's the right thing
         // to count since it will take a lot more space in memory and the bufferSize is first and foremost used to avoid OOM when
         // using this writer.
+        if (helper == null)
+            helper = new SerializationHelper(header, format.getLatestVersion());
         currentSize += UnfilteredSerializer.serializer.serializedSize(row, helper, 0, format.getLatestVersion().correspondingMessagingVersion());
     }
 

@@ -474,6 +474,15 @@ public class Expression
     }
 
     /**
+     * @return whether the bounds are reversed: for a column whose terms are reversed (see {@link #isReversedTerms()}),
+     * the lower bound holds the greatest value of the range
+     */
+    public boolean hasReversedBounds()
+    {
+        return isReversedTerms();
+    }
+
+    /**
      * Returns the lower bound of the expression as a ByteComparable with an encoding based on the version and the
      * validator.
      * @param version the version of the index

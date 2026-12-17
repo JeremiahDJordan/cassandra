@@ -65,6 +65,7 @@ import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.NoPayload;
 import org.apache.cassandra.net.RequestCallback;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
@@ -374,22 +375,23 @@ public class MigrationCoordinator
         final String releaseVersion = releaseVersionValue.value;
         final String ourMajorVersion = FBUtilities.getReleaseVersionMajor();
 
-        if (!releaseVersion.startsWith(ourMajorVersion))
-        {
-            logger.debug("Not pulling schema from {} because release version in Gossip is not major version {}, it is {}",
-                         endpoint, ourMajorVersion, releaseVersion);
-            return false;
-        }
-
         if (!messagingService.versions.knows(endpoint))
         {
             logger.debug("Not pulling schema from {} because their messaging version is unknown", endpoint);
             return false;
         }
 
-        if (messagingService.versions.getRaw(endpoint) != MessagingService.current_version)
+        int version = messagingService.versions.getRaw(endpoint);
+        if (version != MessagingService.VERSION_DS_30 && !releaseVersion.startsWith(ourMajorVersion))
         {
-            if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major) && messagingService.versions.getRaw(endpoint) == MessagingService.VERSION_50)
+            logger.debug("Not pulling schema from {} because release version in Gossip is not major version {}, it is {}",
+                         endpoint, ourMajorVersion, releaseVersion);
+            return false;
+        }
+
+        if (!exchangesSchemaWith(endpoint, version))
+        {
+            if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(CassandraVersion.CASSANDRA_5_0.major) && version == MessagingService.VERSION_50)
             {
                 logger.debug("Allowing schema pull from {} because we are in {} compatibility mode", endpoint, DatabaseDescriptor.getStorageCompatibilityMode());
                 return true;
@@ -580,9 +582,22 @@ public class MigrationCoordinator
 
     void announce(UUID schemaVersion)
     {
+        // not synchronized as a whole: gossip notifications take this coordinator's lock while holding the gossiper's
+        markLocalVersionReceived(schemaVersion);
         if (gossiper.isEnabled())
             gossiper.addLocalApplicationState(ApplicationState.SCHEMA, StorageService.instance.valueFactory.schema(schemaVersion));
         SchemaDiagnostics.versionAnnounced(Schema.instance);
+    }
+
+    /**
+     * Marks the local schema version as received if endpoints we have not pulled from reported it before it became ours,
+     * for example after merging the schema of an endpoint with another version.
+     */
+    private synchronized void markLocalVersionReceived(UUID schemaVersion)
+    {
+        VersionInfo info = versionInfo.get(schemaVersion);
+        if (info != null)
+            info.markReceived();
     }
 
     private Future<?> submitToMigrationIfNotShutdown(Runnable task)
@@ -776,10 +791,21 @@ public class MigrationCoordinator
 
     private boolean shouldPushSchemaTo(InetAddressAndPort endpoint)
     {
-        // only push schema to nodes with known and equal versions
-        return !endpoint.equals(FBUtilities.getBroadcastAddressAndPort())
-               && messagingService.versions.knows(endpoint)
-               && messagingService.versions.getRaw(endpoint) == MessagingService.current_version;
+        // only push schema to nodes with known versions we exchange schema with
+        if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()) || !messagingService.versions.knows(endpoint))
+            return false;
+        return exchangesSchemaWith(endpoint, messagingService.versions.getRaw(endpoint));
+    }
+
+    /**
+     * Whether this node exchanges schema with {@code endpoint}, which speaks messaging {@code version}: a node with an
+     * equal version, one across the Apache upgrade path's bridge, or a DataStax 6.0 node.
+     */
+    private static boolean exchangesSchemaWith(InetAddressAndPort endpoint, int version)
+    {
+        return MessagingService.isCurrentSerializationVersion(version)
+               || version == MessagingService.VERSION_DS_30
+               || ApacheUpgradePath.bridges(endpoint, version);
     }
 
 }

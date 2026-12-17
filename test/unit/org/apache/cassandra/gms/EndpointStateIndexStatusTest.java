@@ -204,6 +204,11 @@ public class EndpointStateIndexStatusTest
         states.put(ApplicationState.HOST_ID, VersionedValue.unsafeMakeVersionedValue("other", 7));
         EndpointState state = new EndpointState(new HeartBeatState(1, 2), states);
 
+        return roundTrip(state, version);
+    }
+
+    static EndpointState roundTrip(EndpointState state, int version) throws IOException
+    {
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
             EndpointState.serializer.serialize(state, out, version);

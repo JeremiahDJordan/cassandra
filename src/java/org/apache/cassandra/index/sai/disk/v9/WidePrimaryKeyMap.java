@@ -38,12 +38,12 @@ import org.apache.cassandra.index.sai.disk.v2.PrimaryKeyWithSource;
 import org.apache.cassandra.index.sai.disk.v9.keystore.KeyLookup;
 import org.apache.cassandra.index.sai.disk.v9.keystore.KeyLookupMeta;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
-import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.Throwables;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
 /**
@@ -96,7 +96,8 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
                 NumericValuesMeta clusteringKeyBlockOffsetsMeta = new NumericValuesMeta(metadataSource.get(perSSTableComponents.get(IndexComponentType.CLUSTERING_KEY_BLOCK_OFFSETS)));
                 KeyLookupMeta clusteringKeyMeta = new KeyLookupMeta(metadataSource.get(perSSTableComponents.get(IndexComponentType.CLUSTERING_KEY_BLOCKS)));
                 this.clusteringKeyReader = new KeyLookup(clustingingKeyBlocksFileLocal, clusteringKeyBlockOffsetsFileLocal,
-                                                         clusteringKeyMeta, clusteringKeyBlockOffsetsMeta);
+                                                         clusteringKeyMeta, clusteringKeyBlockOffsetsMeta,
+                                                         byteComparableVersion);
             }
             catch (Throwable t)
             {
@@ -127,7 +128,9 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
                                          primaryKeyFactory,
                                          clusteringComparator,
                                          sstableId,
-                                         hasStaticColumns);
+                                         rowIdSpace,
+                                         hasStaticColumns,
+                                         byteComparableVersion);
         }
 
         @Override
@@ -151,10 +154,12 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
                               V9RowAwarePrimaryKeyFactory primaryKeyFactory,
                               ClusteringComparator clusteringComparator, 
                               SSTableId<?> sstableId,
-                              boolean hasStaticColumns)
+                              Object rowIdSpace,
+                              boolean hasStaticColumns,
+                              ByteComparable.Version byteComparableVersion)
     {
         super(rowIdToTokenArray, rowIdToPartitionIdArray, partitionKeyCursor, partitioner, primaryKeyFactory,
-              sstableId, hasStaticColumns);
+              sstableId, rowIdSpace, hasStaticColumns, byteComparableVersion);
 
         this.partitionIdToSizeArray = partitionIdToSizeArray;
         this.clusteringComparator = clusteringComparator;
@@ -182,7 +187,7 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
         if (key instanceof PrimaryKeyWithSource)
         {
             PrimaryKeyWithSource pkws = (PrimaryKeyWithSource) key;
-            if (pkws.getSourceSstableId().equals(sstableId))
+            if (pkws.hasRowIdsOf(this))
                 return pkws.getSourceRowId();
         }
 
@@ -265,7 +270,7 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
         if (key instanceof PrimaryKeyWithSource)
         {
             PrimaryKeyWithSource pkws = (PrimaryKeyWithSource) key;
-            if (pkws.getSourceSstableId().equals(sstableId))
+            if (pkws.hasRowIdsOf(this))
                 return pkws.getSourceRowId();
         }
 
@@ -308,9 +313,9 @@ public class WidePrimaryKeyMap extends SkinnyPrimaryKeyMap
     private Clustering<?> readClusteringKey(long sstableRowId)
     {
         ByteSource.Peekable peekable = ByteSource.peekable(clusteringKeyCursor.seekToPointId(sstableRowId)
-                                                                              .asComparableBytes(TypeUtil.BYTE_COMPARABLE_VERSION));
+                                                                              .asComparableBytes(byteComparableVersion));
 
-        Clustering<?> clustering = clusteringComparator.clusteringFromByteComparable(ByteBufferAccessor.instance, v -> peekable, TypeUtil.BYTE_COMPARABLE_VERSION);
+        Clustering<?> clustering = clusteringComparator.clusteringFromByteComparable(ByteBufferAccessor.instance, v -> peekable, byteComparableVersion);
 
         if (clustering == null)
             clustering = Clustering.EMPTY;
