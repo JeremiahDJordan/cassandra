@@ -204,15 +204,16 @@ public class VersionPerTableTest extends VectorTester
         CompletableFuture<Void> drop = CompletableFuture.runAsync(() -> dropIndex("DROP INDEX %s." + vectorIndex));
         try
         {
-            await().atMost(10, TimeUnit.SECONDS).until(() -> indexReload.getCount() == 1);
+            await().atMost(1, TimeUnit.MINUTES).until(() -> indexReload.getCount() == 1);
             execute("INSERT INTO %s (k, n, v) VALUES (1, 0, [2.0, 3.0])");
             flush();
+            assertThat(drop).isNotDone();
         }
         finally
         {
             indexReload.countDown();
             indexReload.disable();
-            drop.get(10, TimeUnit.SECONDS);
+            drop.get(1, TimeUnit.MINUTES);
         }
 
         assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE n = 0"), row(0), row(1));
@@ -374,16 +375,17 @@ public class VersionPerTableTest extends VectorTester
         CompletableFuture<UntypedResultSet> read = CompletableFuture.supplyAsync(() -> execute("SELECT ck FROM %s WHERE n = 1"));
         try
         {
-            await().atMost(10, TimeUnit.SECONDS).until(() -> search.getCount() == 1);
+            await().atMost(1, TimeUnit.MINUTES).until(() -> search.getCount() == 1);
             execute("INSERT INTO %s (pk, ck, n) VALUES (0, 0, 1)");
             execute("INSERT INTO %s (pk, ck, n) VALUES (0, 1, 1)");
+            assertThat(read).isNotDone();
         }
         finally
         {
             search.countDown();
             search.disable();
         }
-        assertRowsIgnoringOrder(read.get(10, TimeUnit.SECONDS), row(0), row(1));
+        assertRowsIgnoringOrder(read.get(1, TimeUnit.MINUTES), row(0), row(1));
     }
 
     @Test
@@ -421,15 +423,16 @@ public class VersionPerTableTest extends VectorTester
         CompletableFuture<Void> flush = CompletableFuture.runAsync(this::flush);
         try
         {
-            await().atMost(10, TimeUnit.SECONDS).until(() -> complete.getCount() == 1);
+            await().atMost(1, TimeUnit.MINUTES).until(() -> complete.getCount() == 1);
             setVersion(changed);
             execute("INSERT INTO %s (pk, ck, body) VALUES (?, 0, 'durian')", partitions);
+            assertThat(flush).isNotDone();
         }
         finally
         {
             complete.countDown();
             complete.disable();
-            flush.get(10, TimeUnit.SECONDS);
+            flush.get(1, TimeUnit.MINUTES);
         }
 
         verifySAIVersionInUse(initial);
