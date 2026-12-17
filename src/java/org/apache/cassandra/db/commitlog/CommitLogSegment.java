@@ -20,6 +20,7 @@ package org.apache.cassandra.db.commitlog;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -29,6 +30,7 @@ import java.util.concurrent.locks.LockSupport;
 import java.util.zip.CRC32;
 
 import com.google.common.annotations.VisibleForTesting;
+import net.openhft.chronicle.core.util.ThrowingFunction;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileWriter;
 import org.cliffc.high_scale_lib.NonBlockingHashMap;
@@ -46,6 +48,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.INativeLibrary;
 import org.apache.cassandra.utils.IntegerInterval;
 import org.apache.cassandra.utils.SyncUtil;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.WaitQueue;
 
@@ -95,6 +98,13 @@ public abstract class CommitLogSegment
     // No need to be volatile as writes are protected by appendOrder barrier.
     private int endOfBuffer;
 
+    // The end of a section whose write failed, or -1. The next sync writes that section first, so that the sync
+    // marker reserved for it is not left blank inside a later section.
+    private int unwrittenSectionEnd = -1;
+
+    // Set once sync has discarded the unused tail, so that a sync retried after a failure still closes the segment.
+    private boolean closing;
+
     // Set once a flush has synced the directory, which holds the new segment file's entry.
     private boolean directorySynced;
 
@@ -124,13 +134,21 @@ public abstract class CommitLogSegment
     {
         Configuration config = commitLog.configuration;
         CommitLogSegment segment = config.useEncryption()
-                                   ? new EncryptedSegment(commitLog, manager)
+                                   ? new EncryptedSegment(commitLog, manager, CommitLogSegment::openChannel)
                                    : config.useCompression()
-                                     ? new CompressedSegment(commitLog, manager)
+                                     ? new CompressedSegment(commitLog, manager, CommitLogSegment::openChannel)
                                      : DatabaseDescriptor.getDiskAccessMode() == Config.DiskAccessMode.standard
-                                       ? new UncompressedSegment(commitLog, manager)
-                                       : new MemoryMappedSegment(commitLog, manager);
-        segment.writeLogHeader();
+                                       ? new UncompressedSegment(commitLog, manager, CommitLogSegment::openChannel)
+                                       : new MemoryMappedSegment(commitLog, manager, CommitLogSegment::openChannel);
+        try
+        {
+            segment.writeLogHeader();
+        }
+        catch (Throwable t)
+        {
+            segment.abortCreation(t);
+            throw t;
+        }
         return segment;
     }
 
@@ -150,7 +168,7 @@ public abstract class CommitLogSegment
     /**
      * Constructs a new segment file.
      */
-    CommitLogSegment(CommitLog commitLog, AbstractCommitLogSegmentManager manager)
+    CommitLogSegment(CommitLog commitLog, AbstractCommitLogSegmentManager manager, ThrowingFunction<Path, FileChannel, IOException> channelFactory)
     {
         this.manager = manager;
 
@@ -162,12 +180,7 @@ public abstract class CommitLogSegment
 
         try
         {
-            // We need both READ and WRITE for Memory mapped segments (there is no write only shared mapping) but
-            // some storage type doesn't support mmapped segments
-            if (DatabaseDescriptor.getDiskAccessMode() == Config.DiskAccessMode.standard)
-                channel = FileChannel.open(logFile.toPath(), StandardOpenOption.WRITE, StandardOpenOption.CREATE);
-            else
-                channel = FileChannel.open(logFile.toPath(), StandardOpenOption.WRITE, StandardOpenOption.READ, StandardOpenOption.CREATE);
+            channel = channelFactory.apply(logFile.toPath());
             fd = INativeLibrary.instance.getfd(channel);
         }
         catch (IOException e)
@@ -175,7 +188,25 @@ public abstract class CommitLogSegment
             throw new FSWriteError(e, logFile);
         }
 
-        buffer = createBuffer(commitLog);
+        try
+        {
+            buffer = createBuffer(commitLog);
+        }
+        catch (Throwable t)
+        {
+            Throwables.perform(t, channel::close, () -> FileUtils.deleteWithConfirm(logFile));
+            throw t;
+        }
+    }
+
+    static FileChannel openChannel(Path path) throws IOException
+    {
+        // We need both READ and WRITE for Memory mapped segments (there is no write only shared mapping) but
+        // some storage type doesn't support mmapped segments
+        if (DatabaseDescriptor.getDiskAccessMode() == Config.DiskAccessMode.standard)
+            return FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.CREATE);
+        else
+            return FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.READ, StandardOpenOption.CREATE);
     }
 
     /**
@@ -300,8 +331,14 @@ public abstract class CommitLogSegment
             throw new IllegalStateException("commit log header has not been written");
         assert lastMarkerOffset >= lastSyncedOffset : String.format("commit log segment positions are incorrect: last marked = %d, last synced = %d",
                                                                     lastMarkerOffset, lastSyncedOffset);
+        if (unwrittenSectionEnd >= 0)
+        {
+            write(lastMarkerOffset, unwrittenSectionEnd);
+            lastMarkerOffset = unwrittenSectionEnd;
+            unwrittenSectionEnd = -1;
+        }
         // check we have more work to do
-        final boolean needToMarkData = allocatePosition.get() > lastMarkerOffset + SYNC_MARKER_SIZE;
+        final boolean needToMarkData = !closing && allocatePosition.get() > lastMarkerOffset + SYNC_MARKER_SIZE;
         final boolean hasDataToFlush = lastSyncedOffset != lastMarkerOffset;
         if (!(needToMarkData || hasDataToFlush))
             return;
@@ -311,7 +348,6 @@ public abstract class CommitLogSegment
         // succeeded in the previous sync.
         assert buffer != null;  // Only close once.
 
-        boolean close = false;
         int startMarker = lastMarkerOffset;
         int nextMarker, sectionEnd;
         if (needToMarkData)
@@ -323,7 +359,7 @@ public abstract class CommitLogSegment
             {
                 // Ensure no more of this CLS is writeable, and mark ourselves for closing.
                 discardUnusedTail();
-                close = true;
+                closing = true;
 
                 // We use the buffer size as the synced position after a close instead of the end of the actual data
                 // to make sure we only close the buffer once.
@@ -332,32 +368,34 @@ public abstract class CommitLogSegment
             }
             // Wait for mutations to complete as well as endOfBuffer to have been written.
             waitForModifications();
-            sectionEnd = close ? endOfBuffer : nextMarker;
+            sectionEnd = closing ? endOfBuffer : nextMarker;
 
             // Possibly perform compression or encryption and update the chained markers
+            unwrittenSectionEnd = sectionEnd;
             write(startMarker, sectionEnd);
             lastMarkerOffset = sectionEnd;
+            unwrittenSectionEnd = -1;
         }
         else
         {
             // note: we don't need to waitForModifications() as, once we get to this block, we are only doing the flush
             // and any mutations have already been fully written into the segment (as we wait for it in the previous block).
-            nextMarker = lastMarkerOffset;
-            sectionEnd = nextMarker;
+            nextMarker = closing ? buffer.capacity() : lastMarkerOffset;
+            sectionEnd = lastMarkerOffset;
         }
 
 
-        if (flush || close)
+        if (flush || closing)
         {
             // Here rather than when the segment is created, so that the allocation of segments does not wait for it.
             if (!directorySynced)
                 directorySynced = SyncUtil.trySyncDir(logFile.parent());
             flush(startMarker, sectionEnd);
             if (cdcState == CDCState.CONTAINS)
-                writeCDCIndexFile(descriptor, sectionEnd, close);
+                writeCDCIndexFile(descriptor, sectionEnd, closing);
             lastSyncedOffset = lastMarkerOffset = nextMarker;
 
-            if (close)
+            if (closing)
                 internalClose();
 
             syncComplete.signalAll();
@@ -426,6 +464,17 @@ public abstract class CommitLogSegment
         if (deleteFile)
             FileUtils.deleteWithConfirm(logFile);
         manager.addSize(-onDiskSize());
+    }
+
+    /**
+     * Closes and deletes a segment whose creation failed with {@code cause}, adding any failure to do so to it.
+     */
+    void abortCreation(Throwable cause)
+    {
+        Throwables.perform(cause,
+                           this::internalClose,
+                           () -> FileUtils.deleteWithConfirm(logFile),
+                           () -> manager.addSize(-onDiskSize()));
     }
 
     /**

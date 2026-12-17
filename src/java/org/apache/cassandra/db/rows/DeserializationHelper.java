@@ -53,17 +53,28 @@ public class DeserializationHelper
     private ColumnFilter.Tester tester;
 
     private final boolean hasDroppedColumns;
+    private final boolean mayHaveDroppedColumnsNewerThanDrop;
     private final Map<ByteBuffer, DroppedColumn> droppedColumns;
     private DroppedColumn currentDroppedComplex;
 
 
     public DeserializationHelper(TableMetadata metadata, int version, Flag flag, ColumnFilter columnsToFetch)
     {
+        this(metadata, version, flag, columnsToFetch, true);
+    }
+
+    /**
+     * @param mayHaveDroppedColumnsNewerThanDrop false if the data cannot have cells newer than the drop of a dropped
+     * column that {@code columnsToFetch} does not fetch
+     */
+    public DeserializationHelper(TableMetadata metadata, int version, Flag flag, ColumnFilter columnsToFetch, boolean mayHaveDroppedColumnsNewerThanDrop)
+    {
         this.flag = flag;
         this.version = version;
         this.columnsToFetch = columnsToFetch;
         this.droppedColumns = metadata.droppedColumns;
         this.hasDroppedColumns = droppedColumns.size() > 0;
+        this.mayHaveDroppedColumnsNewerThanDrop = hasDroppedColumns && mayHaveDroppedColumnsNewerThanDrop;
     }
 
     public DeserializationHelper(TableMetadata metadata, int version, Flag flag)
@@ -73,7 +84,18 @@ public class DeserializationHelper
 
     public boolean includes(ColumnMetadata column)
     {
-        return columnsToFetch == null || columnsToFetch.fetches(column);
+        if (columnsToFetch == null)
+            return true;
+
+        if (!columnsToFetch.fetches(column))
+            return false;
+
+        // A filter that fetches all columns accepts any column, including a dropped one, whose cells that are newer
+        // than the drop are kept. Such a column is not part of the fetched columns, which the result of a read must
+        // only contain (for instance to be serialized), so it is skipped.
+        return !mayHaveDroppedColumnsNewerThanDrop
+               || !columnsToFetch.fetchesAllColumns(column.isStatic())
+               || columnsToFetch.fetchedColumns().contains(column);
     }
 
     public boolean includes(Cell<?> cell, LivenessInfo rowLiveness)
@@ -85,20 +107,36 @@ public class DeserializationHelper
         // we always need to distinguish between having a row (with potentially only null values) and not
         // having a row at all (see #CASSANDRA-7085 for background). In the case where the column is not
         // actually requested by the user however (canSkipValue), we can skip the full cell if the cell
-        // timestamp is lower than the row one, because in that case, the row timestamp is enough proof
-        // of the liveness of the row. Otherwise, we'll only be able to skip the values of those cells.
+        // timestamp is lower than the row one and the row's liveness can't expire, because in that case, the row
+        // timestamp is enough proof of the liveness of the row (see ReadCommand#sourceColumnFilter for a newer
+        // liveness of another source). Otherwise, we'll only be able to skip the values of those cells.
         ColumnMetadata column = cell.column();
         if (column.isComplex())
         {
             if (!includes(cell.path()))
                 return false;
 
-            return !canSkipValue(cell.path()) || cell.timestamp() >= rowLiveness.timestamp();
+            return !canSkipValue(cell.path()) || !isOlderThanDroppingLiveness(cell, rowLiveness);
         }
         else
         {
-            return columnsToFetch.fetchedColumnIsQueried(column) || cell.timestamp() >= rowLiveness.timestamp();
+            return columnsToFetch.fetchedColumnIsQueried(column) || !isOlderThanDroppingLiveness(cell, rowLiveness);
         }
+    }
+
+    /**
+     * Whether a row liveness info proves that its row exists for good, so that the cells of fetched but not queried
+     * columns that are older than it can be dropped: a live liveness info that can't expire, unless the filter keeps
+     * those cells (see {@link ColumnFilter#withOlderNotQueriedCellsKept}).
+     */
+    public static boolean dropsOlderNotQueriedCells(ColumnFilter filter, LivenessInfo rowLiveness)
+    {
+        return !filter.keepsOlderNotQueriedCells() && !rowLiveness.isEmpty() && !rowLiveness.isExpiring();
+    }
+
+    private boolean isOlderThanDroppingLiveness(Cell<?> cell, LivenessInfo rowLiveness)
+    {
+        return dropsOlderNotQueriedCells(columnsToFetch, rowLiveness) && cell.timestamp() < rowLiveness.timestamp();
     }
 
     public boolean includes(CellPath path)

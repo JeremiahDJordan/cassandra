@@ -74,7 +74,7 @@ public class BloomFilterTest
         }
         else
         {
-            f.getSerializer().serialize((BloomFilter) f, out);
+            f.getSerializer().serialize((BloomFilter) f, out, false);
         }
 
         ByteArrayInputStream in = new ByteArrayInputStream(out.getData(), 0, out.getLength());
@@ -235,7 +235,7 @@ public class BloomFilterTest
         BloomFilter filter = (BloomFilter) FilterFactory.getFilter(((long) Integer.MAX_VALUE / 8) + 1, 0.01d);
         filter.add(FilterTestHelper.wrap(test));
         DataOutputStreamPlus out = new FileOutputStreamPlus(file);
-        filter.getSerializer().serialize(filter, out);
+        filter.getSerializer().serialize(filter, out, false);
         out.close();
         filter.close();
 
@@ -366,7 +366,7 @@ public class BloomFilterTest
         try (IFilter filter = FilterFactory.getFilter(allocSize, fpChance, memoryLimiter))
         {
             size = filter.offHeapSize();
-            filter.getSerializer().serialize((BloomFilter) filter, out);
+            filter.getSerializer().serialize((BloomFilter) filter, out, false);
         }
         assertNotEquals(0, size);
 

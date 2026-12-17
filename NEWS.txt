@@ -68,7 +68,8 @@ Cassandra 4.0.21.
       outside the mode aren't supported: finish their move to NONE.
     - The path: roll the Apache nodes to DataStax in CASSANDRA_4, then to UPGRADING, then to NONE. While any node still
       runs Apache or CASSANDRA_4, start new and replacement nodes in CASSANDRA_4 and don't start a node in NONE. On a
-      node that hasn't run in CASSANDRA_4, UPGRADING acts as NONE.
+      node that hasn't run in CASSANDRA_4, UPGRADING acts as NONE. In UPGRADING, legacy indexes on the values of a
+      static list or map always write their entries as in CASSANDRA_4.
     - The path ends when no node runs Apache or CASSANDRA_4 any more and every member's version is known.
       DataStax-only features, DDL and schema columns then turn on cluster-wide, new sstables take the format of
       -Dcassandra.sstable.format.default (BTI by default), tables created without a compaction take default_compaction
@@ -255,6 +256,58 @@ Upgrading
       to load durations in map keys, is no longer needed and is ignored. CREATE TABLE, ALTER TABLE ADD and ALTER TYPE
       still reject such a type for a new column, and slice restrictions and CREATE INDEX on such a column are still
       rejected.
+    - A list or map literal passed to a function parameter of another type (e.g. count([i, j]) or blobasint({1: 2}))
+      is refused with an InvalidRequestException instead of failing with a server error, and with overloads such as
+      f(list<bigint>) and f(blob), f([1]) and f({1: 2}) call the overload that fits instead of being refused.
+    - CONTAINS, CONTAINS KEY, NOT CONTAINS and NOT CONTAINS KEY on a frozen collection clustering column with
+      descending order are accepted (CASSANDRA-21742) instead of being refused with "Cannot use CONTAINS on
+      non-collection column" or "Cannot use CONTAINS KEY on non-map column".
+    - Sets and maps returned by Java user-defined functions and aggregates are sorted as their type sorts them, also
+      where a call is used as a primary key, IN or condition value or in a selector. A primary key written before
+      from such a call keeps its unsorted bytes, and lookups and conditions that use the call miss it: write such
+      rows again and delete the old ones.
+    - The sets and maps in bound tuples, UDTs and vectors, and in the bound value of a descending clustering column,
+      are sorted and deduplicated, as in literals. A primary key written before from such an unsorted bound value
+      keeps its unsorted bytes: a lookup, update or delete that binds the same value misses that row, and a write
+      that binds it creates a second row. Scans still return such rows; write them again under the sorted key and
+      remove the old rows, for example with a range or partition deletion.
+    - In a selection, a descending clustering column has the type of an ascending one, so functions, operations and
+      field, element and slice selections on it, its UDT fields and collection elements are accepted (e.g. sum(u.x),
+      m[1] + 1, similarity_cosine(v, ...)), max and min over list and tuple selections of it are no longer swapped,
+      and a cast of it to its own type is a no-op whose result column is named after the column (ck, not
+      cast(ck as int)).
+    - ALTER TABLE ... RENAME refuses to rename a primary key column to the name of a dropped column, after which the
+      sstables holding data of the dropped column failed to open. Tables already renamed that way open again.
+    - GROUP BY queries with a limit or a page size, at consistency levels that read several replicas, now make short
+      read protection requests when a replica returns as many groups as the limit and the reconciled result doesn't
+      have as many groups, or doesn't have all the rows of the replica's last group: such a replica may have more
+      groups, and it used to be taken for a replica without more data, so groups were lost. This applies to queries
+      over several partitions, and to queries restricted to one partition when the replicas' digests don't match. When
+      the replicas agree on the rows and their data, no such request is made, except for queries with a PER PARTITION LIMIT.
+    - The rows of the short read protection requests above add to the rows that replica filtering protection caches,
+      so GROUP BY queries with a filter can now reach the cached_rows_fail_threshold of replica_filtering_protection.
+    - The digest of a read by name leaves out the data of a row that is older than the row's queried data, so replicas
+      that grouped the same rows into different sstables no longer mismatch and run a blocking read repair. During the
+      upgrade, upgraded and older replicas compute different digests for such rows and may see extra read repairs until
+      every replica is upgraded.
+    - Legacy secondary indexes on the values of a static list or map keep an index entry per element holding the value
+      in storage_compatibility_mode NONE, as for a list or map that isn't static. CASSANDRA_4 and UPGRADING keep one
+      entry per partition and value, as Apache Cassandra 4.0 and earlier releases write and read it: removing any of
+      the elements holding the value deletes the entry, and the partition is then missing from index queries for the
+      value. Once all nodes run this release in NONE, rebuild such indexes on each node (`nodetool rebuild_index`), also
+      when queries still look right: an entry written by an earlier release or before NONE stays shared, and can expire
+      while another element still holds the value. Earlier releases return a partition once per entry of
+      such an index. An element whose key is an empty int, uuid, timestamp or similar value (blobAsInt(0x)) keeps
+      sharing the entry written before NONE, with its limitation.
+    - nodetool clearsnapshot refuses a snapshot name that is an absolute path or has . or .. components with an
+      IllegalArgumentException, before deleting anything; such names deleted directories outside the snapshots
+      directories. An empty name still clears every snapshot.
+    - Commit log replay fails at startup when the compressor or the encryption key provider of the last segment
+      can't be loaded, as for the other segments, instead of skipping that segment's mutations.
+    - A node that receives a hint for a table it doesn't know fails it with INCOMPATIBLE_SCHEMA unless it has the
+      sender's schema version, and the sender keeps the hint and sends it again later; it used to be acknowledged and
+      deleted. While the schema versions differ, a hint for a dropped table waits, with the hints after it, until the
+      versions agree or the hints expire, and a decommission whose hint transfer keeps failing fails.
 
 4.0.20
 ======

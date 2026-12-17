@@ -361,7 +361,7 @@ public class BigTableWriter extends SortedTableWriter
                 File path = descriptor.fileFor(Component.FILTER);
                 try (FileOutputStreamPlus stream = new FileOutputStreamPlus(path))
                 {
-                    bf.getSerializer().serialize(bf, stream);
+                    bf.getSerializer().serialize(bf, stream, descriptor.version.hasOldBfFormat());
                     stream.flush();
                     stream.sync();
                 }

@@ -25,6 +25,7 @@ import java.util.concurrent.locks.LockSupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import io.netty.util.concurrent.FastThreadLocal;
 import io.netty.util.concurrent.FastThreadLocalThread;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 
@@ -35,6 +36,7 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
 {
     private static final Logger logger = LoggerFactory.getLogger(SEPWorker.class);
     private static final boolean SET_THREAD_NAME = Boolean.parseBoolean(System.getProperty("cassandra.set_sep_thread_name", "true"));
+    private static final FastThreadLocal<SharedExecutorPool> workerPool = new FastThreadLocal<>();
 
     final Long workerId;
     final Thread thread;
@@ -46,6 +48,14 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
     // strategy can only work when there are multiple threads spinning (as more sleep time must elapse than real time)
     long prevStopCheck = 0;
     long soleSpinnerSpinTime = 0;
+
+    /**
+     * @return true if the current thread is a worker of {@code pool}
+     */
+    static boolean isWorkerOf(SharedExecutorPool pool)
+    {
+        return workerPool.getIfExists() == pool;
+    }
 
     SEPWorker(Long workerId, Work initialState, SharedExecutorPool pool)
     {
@@ -71,6 +81,7 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
          *      task will be processed immediately if work permits are available
          */
 
+        workerPool.set(pool);
         SEPExecutor assigned = null;
         Runnable task = null;
         try

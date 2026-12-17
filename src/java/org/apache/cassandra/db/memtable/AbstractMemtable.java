@@ -48,6 +48,8 @@ public abstract class AbstractMemtable implements Memtable
     protected final StatsCollector statsCollector = new StatsCollector();
     // The smallest timestamp for all partitions stored in this memtable
     protected AtomicLong minTimestamp = new AtomicLong(Long.MAX_VALUE);
+    // Whether some data of this memtable has a TTL
+    protected volatile boolean hasExpiringData;
 
     private final AtomicReference<LifecycleTransaction> flushTransaction = new AtomicReference<>(null);
     protected TableMetadataRef metadata;
@@ -86,6 +88,12 @@ public abstract class AbstractMemtable implements Memtable
     public long getMinTimestamp()
     {
         return minTimestamp.get() != EncodingStats.NO_STATS.minTimestamp ? minTimestamp.get() : NO_MIN_TIMESTAMP;
+    }
+
+    @Override
+    public boolean hasExpiringData()
+    {
+        return hasExpiringData;
     }
 
     protected void updateMin(AtomicLong minTracker, long newValue)

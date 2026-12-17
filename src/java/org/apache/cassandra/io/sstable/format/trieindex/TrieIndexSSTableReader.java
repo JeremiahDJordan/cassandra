@@ -984,7 +984,7 @@ public class TrieIndexSSTableReader extends SSTableReader
             try (SeekableByteChannel fos = Files.newByteChannel(path.toPath(), StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
                  DataOutputStreamPlus stream = new BufferedDataOutputStreamPlus(fos))
             {
-                bf.getSerializer().serialize(bf, stream);
+                bf.getSerializer().serialize(bf, stream, descriptor.version.hasOldBfFormat());
                 stream.flush();
                 SyncUtil.sync((FileChannel) fos);
             }
