@@ -309,9 +309,38 @@ public class TrieMemtable extends AbstractAllocatorMemtable
     @Override
     public long getEstimatedAverageRowSize()
     {
-        if (estimatedAverageRowSize == null || currentOperations.get() > estimatedAverageRowSize.operations * 1.5)
-            estimatedAverageRowSize = new MemtableAverageRowSize(this);
+        if (estimatedAverageRowSize == null || getOperations() > estimatedAverageRowSize.operations * 1.5)
+            estimatedAverageRowSize = sampleAverageRowSize();
         return estimatedAverageRowSize.rowSize;
+    }
+
+    /**
+     * Samples the rows like {@link MemtableAverageRowSize}, taking the size of each from its
+     * {@link TrieBackedPartition.RowData}, which is what {@link TriePartitionUpdater} adds to {@link #getLiveDataSize}.
+     * {@code Row.dataSize()} also counts the clustering, which is part of the trie, and the shadowable flag of the row
+     * deletion, and would make {@link Memtable#estimateRowCount} underestimate.
+     */
+    private MemtableAverageRowSize sampleAverageRowSize()
+    {
+        long operations = getOperations();
+        long rowCount = 0;
+        long totalSize = 0;
+        try (OpOrder.Group protectData = readOrdering().start())
+        {
+            Iterator<Map.Entry<ByteComparable.Preencoded, Trie<Object>>> partitions =
+                mergedTrie.tailTries(Direction.FORWARD, PartitionData.class).iterator();
+            while (rowCount < MemtableAverageRowSize.MAX_ROWS && partitions.hasNext())
+            {
+                // the static row sorts before BOTTOM_PATH
+                Iterator<Object> rows = partitions.next().getValue().subtrie(TrieBackedPartition.BOTTOM_PATH, null).valueIterator();
+                while (rowCount < MemtableAverageRowSize.MAX_ROWS && rows.hasNext())
+                {
+                    rowCount++;
+                    totalSize += ((TrieBackedPartition.RowData) rows.next()).dataSize();
+                }
+            }
+        }
+        return new MemtableAverageRowSize(rowCount > 0 ? totalSize / rowCount : 0, operations);
     }
 
     /**
