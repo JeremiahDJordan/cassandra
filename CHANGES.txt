@@ -1,5 +1,5 @@
 6.0-alpha3
- * Release the buffer of a commit log segment whose creation failed (CASSANDRA-XXXXX)
+ * Close and delete a commit log segment whose creation fails (CASSANDRA-XXXXX)
  * Limit commit log segment buffers by size with commitlog_buffer_space (CASSANDRA-XXXXX)
  * Fix CommitLogSegment.dirtyString for a table that is no longer in the schema (CASSANDRA-XXXXX)
  * Retry the pre-initialize entry of the cluster metadata log after a CAS timeout (CASSANDRA-XXXXX)
