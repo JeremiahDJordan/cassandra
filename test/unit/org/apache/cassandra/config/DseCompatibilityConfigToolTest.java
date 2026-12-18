@@ -166,7 +166,8 @@ public class DseCompatibilityConfigToolTest
                 Config dse6 = new Config();
                 dse6.storage_compatibility_mode = StorageCompatibilityMode.DSE_6_8;
                 DseCompatibilityConfig.apply(dse6);
-                assertThatThrownBy(() -> DataComponent.buildWriter(descriptor, metadata, SequentialWriterOption.DEFAULT,
+                assertThatThrownBy(() -> DataComponent.buildWriter(descriptor, metadata.params.compression,
+                                                                   SequentialWriterOption.DEFAULT,
                                                                    new MetadataCollector(metadata.comparator),
                                                                    OperationType.WRITE))
                 .isInstanceOf(ConfigurationException.class)
@@ -177,7 +178,8 @@ public class DseCompatibilityConfigToolTest
                 Config dse6 = new Config();
                 dse6.storage_compatibility_mode = StorageCompatibilityMode.DSE_6_8;
                 DseCompatibilityConfig.apply(dse6);
-                assertThatThrownBy(() -> DataComponent.buildWriter(descriptor, metadata, SequentialWriterOption.DEFAULT,
+                assertThatThrownBy(() -> DataComponent.buildWriter(descriptor, metadata.params.compression,
+                                                                   SequentialWriterOption.DEFAULT,
                                                                    new MetadataCollector(metadata.comparator),
                                                                    OperationType.WRITE))
                 .isInstanceOf(ConfigurationException.class)
@@ -192,7 +194,7 @@ public class DseCompatibilityConfigToolTest
                 dir.tryCreateDirectories();
                 Descriptor written = new Descriptor(dir, "ks", "tbl", new SequenceBasedSSTableId(1),
                                                     DatabaseDescriptor.getSelectedSSTableFormat());
-                try (SequentialWriter writer = DataComponent.buildWriter(written, metadata,
+                try (SequentialWriter writer = DataComponent.buildWriter(written, metadata.params.compression,
                                                                          SequentialWriterOption.DEFAULT,
                                                                          new MetadataCollector(metadata.comparator),
                                                                          OperationType.WRITE))
