@@ -35,6 +35,7 @@ import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.CompactionParams.TombstoneOption;
 import org.apache.cassandra.utils.OverlapIterator;
+import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.Refs;
 
 import static org.apache.cassandra.db.lifecycle.SSTableIntervalTree.buildIntervals;
@@ -247,9 +248,24 @@ public class CompactionController extends AbstractCompactionController
 
         overlapIterator.update(key);
         Set<SSTableReader> filteredSSTables = overlapIterator.overlaps();
-        Iterable<Memtable> memtables = cfs.getTracker().getView().getAllMemtables();
         long minTimestampSeen = Long.MAX_VALUE;
         boolean hasTimestamp = false;
+
+        // a flush releases a memtable after a barrier on the read ordering, so start it before taking the memtables
+        try (OpOrder.Group readGroup = cfs.readOrdering.start())
+        {
+            for (Memtable memtable : cfs.getTracker().getView().getAllMemtables())
+            {
+                if (memtable.getMinTimestamp() != Memtable.NO_MIN_TIMESTAMP)
+                {
+                    if (memtable.rowIterator(key) != null)
+                    {
+                        minTimestampSeen = Math.min(minTimestampSeen, memtable.getMinTimestamp());
+                        hasTimestamp = true;
+                    }
+                }
+            }
+        }
 
         for (SSTableReader sstable: filteredSSTables)
         {
@@ -257,18 +273,6 @@ public class CompactionController extends AbstractCompactionController
             {
                 minTimestampSeen = Math.min(minTimestampSeen, sstable.getMinTimestamp());
                 hasTimestamp = true;
-            }
-        }
-
-        for (Memtable memtable : memtables)
-        {
-            if (memtable.getMinTimestamp() != Memtable.NO_MIN_TIMESTAMP)
-            {
-                if (memtable.rowIterator(key) != null)
-                {
-                    minTimestampSeen = Math.min(minTimestampSeen, memtable.getMinTimestamp());
-                    hasTimestamp = true;
-                }
             }
         }
 
